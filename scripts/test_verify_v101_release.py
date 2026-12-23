@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,7 +27,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import check_support_scope as css
 import verify_v101_release as v101
-from test_signer_registry import signer_entry, write_registry
+import signer_registry
+from test_signer_registry import fingerprint_of, signer_entry, write_registry
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TAG_NAME = v101.DEFAULT_TAG
@@ -84,6 +85,9 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         cls.untrusted_key = cls._base_dir / "untrusted_ed25519"
         _generate_ssh_key(cls.trusted_key)
         _generate_ssh_key(cls.untrusted_key)
+        pinned = patch.object(signer_registry, "ROOT_FINGERPRINT", fingerprint_of(cls.trusted_key))
+        pinned.start()
+        cls.addClassCleanup(pinned.stop)
 
         # Build reusable template repository with commit S, signed tag on S, and valid completion commit S'.
         cls.template_repo = cls._base_dir / "template-repo"
@@ -124,7 +128,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
             target.write_text("// stub test entry for offline fixture\n", encoding="utf-8")
 
         _git(cls.template_repo, "add", ".")
-        _git(cls.template_repo, "commit", "-m", "Base release commit S")
+        _git(cls.template_repo, "commit", "-S", "-m", "Base release commit S")
         cls.commit_s = _git(cls.template_repo, "rev-parse", "HEAD").stdout.strip()
 
         # Create 17 per-record log assets + 1 shared build-inputs asset in template assets dir.
@@ -351,6 +355,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         buf = io.StringIO()
         with redirect_stdout(buf):
             code = v101.main([
+                "--trusted-tip", self.commit_s,
                 "--phase", "tag",
                 "--repo-root", str(repo),
                 "--tag", TAG_NAME,
@@ -373,7 +378,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         ci_no_jobs = {k: v for k, v in self.valid_ci_run.items() if k != "jobs"}
         _write_json(ci_json, ci_no_jobs)
         report = v101.verify_release(
-            phase="tag",
+            trusted_tip=self.commit_s, phase="tag",
             repo_root=repo,
             tag=TAG_NAME,
             ci_run_json=ci_json,
@@ -419,7 +424,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
             raise AssertionError(f"unexpected gh invocation: {args}")
 
         with patch.object(v101, "_run_gh", side_effect=fake_gh):
-            report = v101.verify_release(phase="tag", repo_root=repo, tag=TAG_NAME)
+            report = v101.verify_release(trusted_tip=self.commit_s, phase="tag", repo_root=repo, tag=TAG_NAME)
         self.assertTrue(report.valid, report.errors)
         self.assertEqual(report.ci_run["source"], "gh")
         self.assertEqual(report.assets["source"], "gh")
@@ -431,7 +436,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         _git(repo, "tag", "-d", TAG_NAME)
         _git(repo, "tag", "-a", TAG_NAME, "-m", self.valid_annotation, self.commit_s)
         report = v101.verify_release(
-            phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+            trusted_tip=self.commit_s, phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
         )
         self.assertFalse(report.valid)
         self.assertTrue(any("git tag -v" in e for e in report.errors), report.errors)
@@ -440,7 +445,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         _git(repo, "tag", "-d", TAG_NAME)
         _git(repo, "tag", TAG_NAME, self.commit_s)
         report = v101.verify_release(
-            phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+            trusted_tip=self.commit_s, phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
         )
         self.assertFalse(report.valid)
         self.assertTrue(any("not a signed annotated tag" in e for e in report.errors), report.errors)
@@ -450,7 +455,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         _git(repo, "config", "user.signingkey", str(self.untrusted_key))
         _git(repo, "tag", "-s", TAG_NAME, "-m", self.valid_annotation, self.commit_s)
         report = v101.verify_release(
-            phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+            trusted_tip=self.commit_s, phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
         )
         self.assertFalse(report.valid)
         self.assertTrue(any("git tag -v" in e for e in report.errors), report.errors)
@@ -461,24 +466,38 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         other_oid = _git(repo2, "rev-parse", "refs/tags/other-tag").stdout.strip()
         _git(repo2, "update-ref", f"refs/tags/{TAG_NAME}", other_oid)
         report = v101.verify_release(
-            phase="tag", repo_root=repo2, tag=TAG_NAME, ci_run_json=ci_json2, release_assets_dir=assets2
+            trusted_tip=self.commit_s, phase="tag", repo_root=repo2, tag=TAG_NAME, ci_run_json=ci_json2, release_assets_dir=assets2
         )
         self.assertFalse(report.valid)
         self.assertTrue(any("does not match ref name" in e for e in report.errors), report.errors)
 
     def test_phase_tag_reads_the_signer_registry_from_the_tagged_commit(self) -> None:
         repo, assets, ci_json, _ = self._clone_fixture()
-        _git(repo, "checkout", "-q", self.commit_s)
-        _git(repo, "rm", "-q", "governance/signers.toml")
+        _git(repo, "checkout", "-q", "--orphan", "no-registry", self.commit_s)
+        _git(repo, "rm", "-q", "-f", "governance/signers.toml")
         _git(repo, "commit", "-q", "-m", "Commit without a signer registry")
         _git(repo, "tag", "-f", "-s", TAG_NAME, "-m", self.valid_annotation, "HEAD")
         # A registry in the working tree is not the tagged commit's registry.
         write_registry(repo, signer_entry(self.trusted_key, valid_from="2020-01-01T00:00:00Z"))
         report = v101.verify_release(
-            phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+            trusted_tip=self.commit_s, phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
         )
         self.assertFalse(report.valid)
         self.assertTrue(any("signer_registry_missing" in e for e in report.errors), report.errors)
+
+    def test_phase_tag_requires_a_trusted_tip(self) -> None:
+        repo, assets, ci_json, _ = self._clone_fixture()
+        args = ["--phase", "tag", "--repo-root", str(repo), "--ci-run-json", str(ci_json), "--release-assets-dir", str(assets)]
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+            v101.main(args)
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("--trusted-tip", stderr.getvalue())
+        report = v101.verify_release(
+            trusted_tip=None, phase="tag", repo_root=repo, ci_run_json=ci_json, release_assets_dir=assets
+        )
+        self.assertFalse(report.valid)
+        self.assertTrue(any("trusted_tip_required" in e for e in report.errors), report.errors)
 
     def test_default_github_repository_is_the_canonical_one(self) -> None:
         self.assertEqual(v101.DEFAULT_GITHUB_REPO, "openwrok/RSIAgent")
@@ -489,7 +508,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         bad_ann = self.valid_annotation.replace(self.commit_s, "0" * 40)
         _git(repo, "tag", "-f", "-s", TAG_NAME, "-m", bad_ann, self.commit_s)
         report = v101.verify_release(
-            phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+            trusted_tip=self.commit_s, phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
         )
         self.assertFalse(report.valid)
         self.assertTrue(any("head_sha" in e for e in report.errors), report.errors)
@@ -512,7 +531,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
                 mutate(data)
                 _write_json(ci_c, data)
                 rep = v101.verify_release(
-                    phase="tag", repo_root=repo_c, tag=TAG_NAME, ci_run_json=ci_c, release_assets_dir=assets_c
+                    trusted_tip=self.commit_s, phase="tag", repo_root=repo_c, tag=TAG_NAME, ci_run_json=ci_c, release_assets_dir=assets_c
                 )
                 self.assertFalse(rep.valid, f"{label} unexpectedly passed")
 
@@ -540,7 +559,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
                 repo, assets, ci_json, _ = self._clone_fixture()
                 _git(repo, "tag", "-f", "-s", TAG_NAME, "-m", ann, self.commit_s)
                 rep = v101.verify_release(
-                    phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+                    trusted_tip=self.commit_s, phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
                 )
                 self.assertFalse(rep.valid, f"{label} unexpectedly passed")
 
@@ -551,7 +570,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         repo, assets, ci_json, _ = self._clone_fixture()
         (assets / first_asset).write_bytes(b"tampered bytes\n")
         rep = v101.verify_release(
-            phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+            trusted_tip=self.commit_s, phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
         )
         self.assertFalse(rep.valid)
         self.assertTrue(any("SHA-256 mismatch" in e for e in rep.errors), rep.errors)
@@ -560,7 +579,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         repo, assets, ci_json, _ = self._clone_fixture()
         (assets / first_asset).unlink()
         rep = v101.verify_release(
-            phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+            trusted_tip=self.commit_s, phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
         )
         self.assertFalse(rep.valid)
         self.assertTrue(any("missing annotated asset" in e for e in rep.errors), rep.errors)
@@ -569,7 +588,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         repo, assets, ci_json, _ = self._clone_fixture()
         (assets / "unannotated.log").write_bytes(b"sneaky\n")
         rep = v101.verify_release(
-            phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+            trusted_tip=self.commit_s, phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
         )
         self.assertFalse(rep.valid)
         self.assertTrue(any("unannotated extra asset" in e for e in rep.errors), rep.errors)
@@ -581,7 +600,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         (assets / first_asset).unlink()
         (assets / first_asset).symlink_to(outside)
         rep = v101.verify_release(
-            phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+            trusted_tip=self.commit_s, phase="tag", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
         )
         self.assertFalse(rep.valid)
         self.assertTrue(any("symlink" in e for e in rep.errors), rep.errors)
@@ -601,14 +620,14 @@ class VerifyV101ReleaseTests(unittest.TestCase):
                 mutate(data)
                 _write_json(rel_m, data)
                 rep = v101.verify_release(
-                    phase="tag", repo_root=repo_m, tag=TAG_NAME, ci_run_json=ci_m, release_manifest_json=rel_m
+                    trusted_tip=self.commit_s, phase="tag", repo_root=repo_m, tag=TAG_NAME, ci_run_json=ci_m, release_manifest_json=rel_m
                 )
                 self.assertFalse(rep.valid, f"{label} unexpectedly passed")
 
     def test_phase_tag_rejects_commit_mismatch_and_complete_commit_flag(self) -> None:
         repo, assets, ci_json, _ = self._clone_fixture()
         rep = v101.verify_release(
-            phase="tag",
+            trusted_tip=self.commit_s, phase="tag",
             repo_root=repo,
             tag=TAG_NAME,
             expected_tag_commit=self.commit_sp,
@@ -619,7 +638,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         self.assertTrue(any("--commit" in e for e in rep.errors), rep.errors)
 
         rep2 = v101.verify_release(
-            phase="tag",
+            trusted_tip=self.commit_s, phase="tag",
             repo_root=repo,
             tag=TAG_NAME,
             complete_commit_ref=self.commit_sp,
@@ -636,6 +655,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         buf = io.StringIO()
         with redirect_stdout(buf):
             code = v101.main([
+                "--trusted-tip", self.commit_s,
                 "--phase", "complete",
                 "--repo-root", str(repo),
                 "--tag", TAG_NAME,
@@ -656,7 +676,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         _git(repo, "add", "README.tmp")
         _git(repo, "commit", "-m", "Follow-up commit")
         rep = v101.verify_release(
-            phase="complete",
+            trusted_tip=self.commit_s, phase="complete",
             repo_root=repo,
             tag=TAG_NAME,
             complete_commit_ref=self.commit_sp,
@@ -669,7 +689,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         # 1. S' == S
         repo, assets, ci_json, _ = self._clone_fixture()
         rep = v101.verify_release(
-            phase="complete",
+            trusted_tip=self.commit_s, phase="complete",
             repo_root=repo,
             tag=TAG_NAME,
             complete_commit_ref=self.commit_s,
@@ -684,7 +704,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         _git(repo, "commit", "-m", "Divergent commit with copied tree")
         divergent_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
         rep = v101.verify_release(
-            phase="complete",
+            trusted_tip=self.commit_s, phase="complete",
             repo_root=repo,
             tag=TAG_NAME,
             complete_commit_ref=divergent_sha,
@@ -703,7 +723,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
 
         self._commit_manifest_mutation(repo2, mutate_manifest=mutate_source_sha)
         rep = v101.verify_release(
-            phase="complete", repo_root=repo2, tag=TAG_NAME, ci_run_json=ci_json2, release_assets_dir=assets2
+            trusted_tip=self.commit_s, phase="complete", repo_root=repo2, tag=TAG_NAME, ci_run_json=ci_json2, release_assets_dir=assets2
         )
         self.assertFalse(rep.valid)
         self.assertTrue(any("source_sha must equal tag commit" in e for e in rep.errors), rep.errors)
@@ -712,7 +732,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         repo3, assets3, ci_json3, _ = self._clone_fixture()
         (repo3 / v101.SUPPORT_SCOPE_REL).write_text("{\"dirty\": true}\n", encoding="utf-8")
         rep = v101.verify_release(
-            phase="complete", repo_root=repo3, tag=TAG_NAME, ci_run_json=ci_json3, release_assets_dir=assets3
+            trusted_tip=self.commit_s, phase="complete", repo_root=repo3, tag=TAG_NAME, ci_run_json=ci_json3, release_assets_dir=assets3
         )
         self.assertFalse(rep.valid)
         self.assertTrue(any("working tree" in e for e in rep.errors), rep.errors)
@@ -731,7 +751,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
 
         self._commit_manifest_mutation(repo, mutate_manifest=drop_one_rerun)
         rep = v101.verify_release(
-            phase="complete", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+            trusted_tip=self.commit_s, phase="complete", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
         )
         self.assertFalse(rep.valid)
         self.assertTrue(any("missing 1 rerun record" in e for e in rep.errors), rep.errors)
@@ -747,7 +767,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
 
         self._commit_manifest_mutation(repo2, mutate_manifest=add_extra_rerun)
         rep = v101.verify_release(
-            phase="complete", repo_root=repo2, tag=TAG_NAME, ci_run_json=ci_json2, release_assets_dir=assets2
+            trusted_tip=self.commit_s, phase="complete", repo_root=repo2, tag=TAG_NAME, ci_run_json=ci_json2, release_assets_dir=assets2
         )
         self.assertFalse(rep.valid)
         self.assertTrue(any("unexpected extra rerun record" in e for e in rep.errors), rep.errors)
@@ -762,7 +782,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
 
         self._commit_manifest_mutation(repo3, mutate_manifest=mutate_original)
         rep = v101.verify_release(
-            phase="complete", repo_root=repo3, tag=TAG_NAME, ci_run_json=ci_json3, release_assets_dir=assets3
+            trusted_tip=self.commit_s, phase="complete", repo_root=repo3, tag=TAG_NAME, ci_run_json=ci_json3, release_assets_dir=assets3
         )
         self.assertFalse(rep.valid)
         self.assertTrue(any("was modified or moved" in e for e in rep.errors), rep.errors)
@@ -796,7 +816,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
 
                 self._commit_manifest_mutation(repo, mutate_manifest=apply)
                 rep = v101.verify_release(
-                    phase="complete", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+                    trusted_tip=self.commit_s, phase="complete", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
                 )
                 self.assertFalse(rep.valid, f"{label} unexpectedly passed")
 
@@ -810,7 +830,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
             repo, mutate_manifest=lambda m: self._first_rerun(m)[1].update(input_digest="e" * 64)
         )
         rep = v101.verify_release(
-            phase="complete", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+            trusted_tip=self.commit_s, phase="complete", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
         )
         self.assertFalse(rep.valid)
         self.assertTrue(any("input_digest" in e for e in rep.errors), rep.errors)
@@ -822,7 +842,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
             repo, mutate_manifest=lambda m: self._first_rerun(m)[1].update(input_digest=other_digest)
         )
         rep = v101.verify_release(
-            phase="complete", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+            trusted_tip=self.commit_s, phase="complete", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
         )
         self.assertFalse(rep.valid)
         self.assertTrue(any("does not match annotated digest" in e for e in rep.errors), rep.errors)
@@ -836,7 +856,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
             ),
         )
         rep = v101.verify_release(
-            phase="complete", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+            trusted_tip=self.commit_s, phase="complete", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
         )
         self.assertFalse(rep.valid)
         self.assertTrue(any("missing from reports/evidence-missing.json" in e for e in rep.errors), rep.errors)
@@ -863,7 +883,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
 
                 self._commit_manifest_mutation(repo_e, mutate_missing=mut_reg)
                 rep = v101.verify_release(
-                    phase="complete", repo_root=repo_e, tag=TAG_NAME, ci_run_json=ci_e, release_assets_dir=assets_e
+                    trusted_tip=self.commit_s, phase="complete", repo_root=repo_e, tag=TAG_NAME, ci_run_json=ci_e, release_assets_dir=assets_e
                 )
                 self.assertFalse(rep.valid, f"{label} unexpectedly passed")
 
@@ -875,7 +895,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
             sync_missing_sha=False,
         )
         rep = v101.verify_release(
-            phase="complete", repo_root=repo_s, tag=TAG_NAME, ci_run_json=ci_s, release_assets_dir=assets_s
+            trusted_tip=self.commit_s, phase="complete", repo_root=repo_s, tag=TAG_NAME, ci_run_json=ci_s, release_assets_dir=assets_s
         )
         self.assertFalse(rep.valid)
         self.assertTrue(any("evidence_missing_register pointer" in e for e in rep.errors), rep.errors)
@@ -899,7 +919,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
 
         self._commit_manifest_mutation(repo, mutate_manifest=dup_log_path)
         rep = v101.verify_release(
-            phase="complete", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
+            trusted_tip=self.commit_s, phase="complete", repo_root=repo, tag=TAG_NAME, ci_run_json=ci_json, release_assets_dir=assets
         )
         self.assertFalse(rep.valid)
         self.assertTrue(any("shared by multiple records" in e for e in rep.errors), rep.errors)
@@ -921,7 +941,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
 
         self._commit_manifest_mutation(repo2, mutate_manifest=move_wrong_task)
         rep = v101.verify_release(
-            phase="complete", repo_root=repo2, tag=TAG_NAME, ci_run_json=ci_json2, release_assets_dir=assets2
+            trusted_tip=self.commit_s, phase="complete", repo_root=repo2, tag=TAG_NAME, ci_run_json=ci_json2, release_assets_dir=assets2
         )
         self.assertFalse(rep.valid)
         self.assertTrue(any("registered under task" in e for e in rep.errors), rep.errors)
@@ -939,7 +959,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
                     ),
                 )
                 rep = v101.verify_release(
-                    phase="complete", repo_root=repo_f, tag=TAG_NAME, ci_run_json=ci_f, release_assets_dir=assets_f
+                    trusted_tip=self.commit_s, phase="complete", repo_root=repo_f, tag=TAG_NAME, ci_run_json=ci_f, release_assets_dir=assets_f
                 )
                 self.assertFalse(rep.valid)
                 self.assertTrue(any(f"{target_field}" in e for e in rep.errors), rep.errors)
@@ -963,7 +983,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
             ),
         )
         rep_ok = v101.verify_release(
-            phase="complete", repo_root=repo_t, tag=TAG_NAME, ci_run_json=ci_t, release_assets_dir=assets_t
+            trusted_tip=self.commit_s, phase="complete", repo_root=repo_t, tag=TAG_NAME, ci_run_json=ci_t, release_assets_dir=assets_t
         )
         self.assertTrue(rep_ok.valid, rep_ok.errors)
 
@@ -972,7 +992,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         _git(repo_t, "add", "docs/v101-tracked-input.json")
         _git(repo_t, "commit", "-m", "Tamper tracked input_ref")
         rep_bad = v101.verify_release(
-            phase="complete", repo_root=repo_t, tag=TAG_NAME, ci_run_json=ci_t, release_assets_dir=assets_t
+            trusted_tip=self.commit_s, phase="complete", repo_root=repo_t, tag=TAG_NAME, ci_run_json=ci_t, release_assets_dir=assets_t
         )
         self.assertFalse(rep_bad.valid)
         self.assertTrue(any("input_ref" in e and "SHA-256" in e for e in rep_bad.errors), rep_bad.errors)
@@ -1006,7 +1026,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
             raise AssertionError(f"unexpected gh invocation: {args}")
 
         with patch.object(v101, "_run_gh", side_effect=fake_gh_tampered):
-            rep = v101.verify_release(phase="tag", repo_root=repo, tag=TAG_NAME)
+            rep = v101.verify_release(trusted_tip=self.commit_s, phase="tag", repo_root=repo, tag=TAG_NAME)
         self.assertFalse(rep.valid)
         self.assertTrue(any("SHA-256 mismatch" in e for e in rep.errors), rep.errors)
 
@@ -1014,7 +1034,7 @@ class VerifyV101ReleaseTests(unittest.TestCase):
             return subprocess.CompletedProcess(["gh", *args], 1, "", "HTTP 404 Not Found")
 
         with patch.object(v101, "_run_gh", side_effect=fake_gh_error):
-            rep_err = v101.verify_release(phase="tag", repo_root=repo, tag=TAG_NAME)
+            rep_err = v101.verify_release(trusted_tip=self.commit_s, phase="tag", repo_root=repo, tag=TAG_NAME)
         self.assertFalse(rep_err.valid)
         self.assertTrue(any("gh api failed" in e for e in rep_err.errors), rep_err.errors)
 

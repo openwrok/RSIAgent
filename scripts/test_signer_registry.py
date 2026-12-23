@@ -23,11 +23,15 @@ def make_key(directory: Path, name: str) -> Path:
     return key
 
 
-def signer_entry(key: Path, name: str = "Test Owner", valid_from: str = "2027-01-01T00:00:00Z", revoked: str | None = None, **override: str) -> str:
-    public_key = Path(f"{key}.pub").read_text(encoding="utf-8").strip()
-    listed = subprocess.run(
+def fingerprint_of(key: Path) -> str:
+    return subprocess.run(
         ["ssh-keygen", "-l", "-E", "sha256", "-f", f"{key}.pub"], check=True, capture_output=True, text=True,
     ).stdout.split()[1]
+
+
+def signer_entry(key: Path, name: str = "Test Owner", valid_from: str = "2027-01-01T00:00:00Z", revoked: str | None = None, **override: str) -> str:
+    public_key = Path(f"{key}.pub").read_text(encoding="utf-8").strip()
+    listed = fingerprint_of(key)
     values = {
         "name": name, "role": "owner", "key_type": "ed25519", "public_key": public_key,
         "fingerprint_sha256": listed, "valid_from_utc": valid_from,
@@ -42,6 +46,11 @@ def write_registry(repo: Path, text: str) -> None:
     path = repo / registry.SIGNERS_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+
+
+def verify_with_registry_of(repo: Path, command: list[str], commit: str) -> subprocess.CompletedProcess[bytes]:
+    """The signature layer alone, without the trust anchor (test_signer_anchor covers that)."""
+    return registry._run_verification(repo, command, registry.load_signer_registry(repo, commit))
 
 
 class SignerRegistryTests(unittest.TestCase):
@@ -88,7 +97,7 @@ class SignerRegistryTests(unittest.TestCase):
 
     def results(self, sha: str) -> list[int]:
         return [
-            registry.verify_signature(self.repo, command, sha).returncode
+            verify_with_registry_of(self.repo, command, sha).returncode
             for command in (["verify-commit", sha], ["tag", "-v", "--", "release"])
         ]
 
@@ -101,7 +110,7 @@ class SignerRegistryTests(unittest.TestCase):
 
     def assert_code(self, code: str, sha: str) -> None:
         with self.assertRaises(registry.SignerRegistryError) as caught:
-            registry.verify_signature(self.repo, ["verify-commit", sha], sha)
+            verify_with_registry_of(self.repo, ["verify-commit", sha], sha)
         self.assertEqual(caught.exception.code, code, caught.exception.message)
 
     def test_registered_key_inside_its_window_is_accepted(self) -> None:
@@ -125,7 +134,7 @@ class SignerRegistryTests(unittest.TestCase):
     def test_unregistered_key_and_unsigned_commit_refuse(self) -> None:
         self.assert_refused(self.commit(signer_entry(self.owner), self.stranger))
         sha = self.commit(signer_entry(self.owner), date="2027-06-02T00:00:00Z")
-        self.assertNotEqual(registry.verify_signature(self.repo, ["verify-commit", sha], sha).returncode, 0)
+        self.assertNotEqual(verify_with_registry_of(self.repo, ["verify-commit", sha], sha).returncode, 0)
 
     def test_fingerprint_mismatch_refuses(self) -> None:
         entry = signer_entry(self.owner, fingerprint_sha256="SHA256:" + "A" * 43)
@@ -216,7 +225,7 @@ class SignerRegistryTests(unittest.TestCase):
         liar.chmod(0o755)
         self.git("config", "gpg.program", str(liar))
         self.git("config", "gpg.openpgp.program", str(liar))
-        self.assertNotEqual(registry.verify_signature(self.repo, ["verify-commit", forged], sha).returncode, 0)
+        self.assertNotEqual(verify_with_registry_of(self.repo, ["verify-commit", forged], sha).returncode, 0)
 
     def test_registry_is_strictly_validated(self) -> None:
         good = signer_entry(self.owner)

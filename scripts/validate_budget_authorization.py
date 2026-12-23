@@ -1206,6 +1206,7 @@ def verify_file_git_commit(
     repo_root: Path | None = None,
     commit_ref: str = "HEAD",
     explicit_commit: bool = False,
+    trusted_tip: str | None = None,
     source: str | None = None,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Verify commit tracking, zero drift, commit signature, and timestamp <= committer time."""
@@ -1363,20 +1364,12 @@ def verify_file_git_commit(
         signed_commits.append(("target", target_commit))
     signature_errors = []
     for label, sha in signed_commits:
-        # Each commit is judged by the signer registry that commit itself holds.
+        # The registry is anchored on the pinned root key and the trusted tip (see signer_registry).
         try:
-            verified = signer_registry.verify_signature(git_root, ["verify-commit", sha], sha)
+            signer_registry.verify_commit(git_root, sha, trusted_tip)
         except signer_registry.SignerRegistryError as exc:
-            signature_errors.append(_error(exc.code, f"{label} commit {sha}: {exc.message}", source=source))
-            continue
-        if verified.returncode != 0:
-            signature_errors.append(
-                _error(
-                    "git_commit_signature_invalid",
-                    f"git verify-commit failed for {label} commit {sha}",
-                    source=source,
-                )
-            )
+            code = "git_commit_signature_invalid" if exc.code == "signature_not_by_registered_key" else exc.code
+            signature_errors.append(_error(code, f"{label} commit {sha}: {exc.message}", source=source))
     errors.extend(signature_errors)
 
     committer_dt = datetime.fromtimestamp(committer_unix, tz=timezone.utc)
@@ -1449,6 +1442,7 @@ def validate_files(
     verify_git_commit: bool = False,
     commit_ref: str = "HEAD",
     explicit_commit: bool = False,
+    trusted_tip: str | None = None,
 ) -> dict[str, Any]:
     """Validate one or more authorization JSON files on disk."""
     _validate_max_attempts_m(max_attempts_m)
@@ -1546,6 +1540,7 @@ def validate_files(
                     repo_root=Path(repo_root) if repo_root is not None else None,
                     commit_ref=commit_ref,
                     explicit_commit=explicit_commit,
+                    trusted_tip=trusted_tip,
                     source=label,
                 )
                 errors.extend(git_errors)
@@ -1589,6 +1584,7 @@ def validate_repo(
     verify_git_commit: bool = False,
     commit_ref: str = "HEAD",
     explicit_commit: bool = False,
+    trusted_tip: str | None = None,
 ) -> dict[str, Any]:
     """Discover and validate all committed authorization files under repo_root."""
     _validate_max_attempts_m(max_attempts_m)
@@ -1616,6 +1612,7 @@ def validate_repo(
         verify_git_commit=verify_git_commit,
         commit_ref=commit_ref,
         explicit_commit=explicit_commit,
+        trusted_tip=trusted_tip,
     )
 
 
@@ -1700,6 +1697,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Git commit reference to verify against when --verify-git-commit is enabled (default: HEAD).",
     )
+    parser.add_argument(
+        "--trusted-tip",
+        default=None,
+        help=(
+            "Full commit id of canonical main, obtained by the caller; required with --verify-git-commit. "
+            "The signer registry is anchored on it."
+        ),
+    )
     return parser
 
 
@@ -1712,6 +1717,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.commit is not None and not args.verify_git_commit:
         parser.error("--commit requires --verify-git-commit")
+    if args.verify_git_commit and args.trusted_tip is None:
+        parser.error("--verify-git-commit requires --trusted-tip <full commit id of canonical main>")
+    if args.trusted_tip is not None and not args.verify_git_commit:
+        parser.error("--trusted-tip requires --verify-git-commit")
 
     expected_canary = args.expected_canary_micros
     expected_price_sha: str | None = None
@@ -1750,6 +1759,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             verify_git_commit=args.verify_git_commit,
             commit_ref=commit_ref,
             explicit_commit=explicit_commit,
+            trusted_tip=args.trusted_tip,
         )
     else:
         check_series = bool(args.check_series or len(args.files) > 1)
@@ -1764,6 +1774,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             verify_git_commit=args.verify_git_commit,
             commit_ref=commit_ref,
             explicit_commit=explicit_commit,
+            trusted_tip=args.trusted_tip,
         )
 
     print(json.dumps(report, indent=2, sort_keys=True))

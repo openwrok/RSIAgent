@@ -17,7 +17,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import validate_budget_authorization as vba
-from test_signer_registry import signer_entry, write_registry
+import signer_registry
+from test_signer_registry import fingerprint_of, signer_entry, write_registry
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HEX_A = "a" * 64
@@ -1084,12 +1085,39 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
             capture_output=True,
         )
         write_registry(repo, signer_entry(key_path))
+        pinned = patch.object(signer_registry, "ROOT_FINGERPRINT", fingerprint_of(key_path))
+        pinned.start()
+        self.addCleanup(pinned.stop)
         self._git(repo, "add", "governance/signers.toml")
 
         self._git(repo, "config", "gpg.format", "ssh")
         self._git(repo, "config", "user.signingkey", str(key_path))
         self._git(repo, "config", "gpg.ssh.program", "ssh-keygen")
         return repo
+
+    def _verify_cli(self, repo: Path, *args: str) -> tuple[int, str, str]:
+        tip = self._git(repo, "rev-parse", "HEAD").stdout.strip()
+        return self.run_cli("--repo-root", str(repo), "--verify-git-commit", "--trusted-tip", tip, *args)
+
+    def test_verify_git_commit_requires_a_trusted_tip(self) -> None:
+        repo = self._init_ssh_signed_repo()
+        auth_rel = vba.canonical_relative_path("B-05")
+        write_json(repo / auth_rel, make_valid_doc("B-05", authorized_at_utc="2027-06-01T00:00:00Z"))
+        self._git(repo, "add", auth_rel)
+        when = {"GIT_AUTHOR_DATE": "2027-06-01T00:00:00Z", "GIT_COMMITTER_DATE": "2027-06-01T00:00:00Z"}
+        self._git(repo, "commit", "-S", "-m", "Signed budget authorization", env_extra=when)
+        code, _, stderr = self.run_cli("--repo-root", str(repo), "--verify-git-commit")
+        self.assertEqual(code, 2)
+        self.assertIn("--verify-git-commit requires --trusted-tip", stderr)
+        report = vba.validate_repo(repo, verify_git_commit=True)
+        self.assertFalse(report["valid"])
+        self.assertEqual(error_codes(report["files"][0]["errors"]), {"trusted_tip_required"})
+        self.assertFalse(report["files"][0]["git_commit"]["signature_verified"])
+        code, stdout, _ = self.run_cli("--repo-root", str(repo), "--verify-git-commit", "--trusted-tip", "HEAD")
+        self.assertEqual(code, 1)
+        self.assertIn("trusted_tip_invalid", error_codes(json.loads(stdout)["files"][0]["errors"]))
+        code, stdout, _ = self._verify_cli(repo)
+        self.assertEqual(code, 0, stdout)
 
     def test_verify_git_commit_signed_timestamp_drift_unsigned_and_env_isolation(self) -> None:
         repo = self._init_ssh_signed_repo()
@@ -1123,8 +1151,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 "GIT_CONFIG_VALUE_0": "/nonexistent/evil-hooks",
             },
         ):
-            code, stdout, _ = self.run_cli(
-                "--repo-root", str(repo), "--verify-git-commit"
+            code, stdout, _ = self._verify_cli(repo,
             )
         self.assertEqual(code, 0, stdout)
         report = json.loads(stdout)
@@ -1138,7 +1165,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         # Working-tree drift fails closed.
         original_bytes = auth_path.read_bytes()
         auth_path.write_bytes(original_bytes + b"\n")
-        code, stdout, _ = self.run_cli("--repo-root", str(repo), "--verify-git-commit")
+        code, stdout, _ = self._verify_cli(repo)
         self.assertEqual(code, 1)
         self.assertIn(
             "git_working_tree_drift",
@@ -1149,7 +1176,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         # Untracked file fails closed.
         untracked_rel = vba.canonical_relative_path("B-03")
         write_json(repo / untracked_rel, make_valid_doc("B-03"))
-        code, stdout, _ = self.run_cli("--repo-root", str(repo), "--verify-git-commit")
+        code, stdout, _ = self._verify_cli(repo)
         self.assertEqual(code, 1)
         by_path = {entry["path"]: entry for entry in json.loads(stdout)["files"]}
         self.assertIn("git_untracked_file", error_codes(by_path[untracked_rel]["errors"]))
@@ -1167,7 +1194,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 "GIT_COMMITTER_DATE": "2027-06-02T00:00:00Z",
             },
         )
-        code, stdout, _ = self.run_cli("--repo-root", str(repo), "--verify-git-commit")
+        code, stdout, _ = self._verify_cli(repo)
         self.assertEqual(code, 1)
         by_path = {entry["path"]: entry for entry in json.loads(stdout)["files"]}
         self.assertIn(
@@ -1179,10 +1206,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
 
         # Explicit --commit pointing to unsigned HEAD fails even for B-05.
         head_sha = self._git(repo, "rev-parse", "HEAD").stdout.strip()
-        code, stdout, _ = self.run_cli(
-            "--repo-root",
-            str(repo),
-            "--verify-git-commit",
+        code, stdout, _ = self._verify_cli(repo,
             "--commit",
             head_sha,
             str(auth_path),
@@ -1211,10 +1235,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 "GIT_COMMITTER_DATE": "2027-06-05T00:00:00Z",
             },
         )
-        code, stdout, _ = self.run_cli(
-            "--repo-root",
-            str(repo),
-            "--verify-git-commit",
+        code, stdout, _ = self._verify_cli(repo,
             str(repo / future_rel),
         )
         self.assertEqual(code, 1)
@@ -1228,10 +1249,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         auth_path.write_bytes(auth_bytes + b"\n")
         self._git(repo, "add", auth_rel)
         auth_path.write_bytes(auth_bytes)
-        code, stdout, _ = self.run_cli(
-            "--repo-root",
-            str(repo),
-            "--verify-git-commit",
+        code, stdout, _ = self._verify_cli(repo,
             str(auth_path),
         )
         self.assertEqual(code, 1)
@@ -1251,7 +1269,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
 
         # The registry still sits in the working tree, which is not evidence.
         self.assertTrue((repo / "governance/signers.toml").is_file())
-        code, stdout, _ = self.run_cli("--repo-root", str(repo), "--verify-git-commit")
+        code, stdout, _ = self._verify_cli(repo)
         self.assertEqual(code, 1)
         entry = json.loads(stdout)["files"][0]
         self.assertIn("signer_registry_missing", error_codes(entry["errors"]))
@@ -1335,7 +1353,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
             make_valid_doc("B-05"),
         )
         code, stdout, _ = self.run_cli(
-            "--repo-root", str(non_git), "--verify-git-commit", str(non_git_file)
+            "--repo-root", str(non_git), "--verify-git-commit", "--trusted-tip", "0" * 40, str(non_git_file)
         )
         self.assertEqual(code, 1)
         self.assertIn("git_repo_error", error_codes(json.loads(stdout)["files"][0]["errors"]))

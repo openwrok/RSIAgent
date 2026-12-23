@@ -262,7 +262,7 @@ def _git_read_regular_blob(repo_root: Path, commit: str, rel_path: str, what: st
     return proc.stdout
 
 
-def _verify_signed_tag(repo_root: Path, tag: str) -> tuple[str, str]:
+def _verify_signed_tag(repo_root: Path, tag: str, trusted_tip: str | None) -> tuple[str, str]:
     """Verify signed annotated tag with real `git tag -v` and return (tag_commit_S, annotation_text)."""
     ref = f"refs/tags/{tag}"
     type_proc = _run_git(repo_root, ["cat-file", "-t", ref])
@@ -273,16 +273,13 @@ def _verify_signed_tag(repo_root: Path, tag: str) -> tuple[str, str]:
     if obj_type != "tag":
         raise VerificationError(f"tag {tag!r} is a {obj_type!r} object, not a signed annotated tag")
 
-    # Production fail-closed signature check: always execute real `git tag -v`, trusting only the
-    # signer registry committed at the tagged commit.
+    # Production fail-closed signature check: always a real `git tag -v`, against the registry anchored
+    # on the pinned root key and the trusted tip (see signer_registry).
     tag_commit = _resolve_commit(repo_root, ref, f"tag {tag!r}")
     try:
-        verify_proc = signer_registry.verify_signature(repo_root, ["tag", "-v", "--", tag], tag_commit)
+        signer_registry.verify_tag(repo_root, tag, trusted_tip)
     except signer_registry.SignerRegistryError as exc:
         raise VerificationError(f"git tag -v {tag!r} refused: {exc}") from exc
-    if verify_proc.returncode != 0:
-        detail = (verify_proc.stderr or verify_proc.stdout).decode("utf-8", errors="replace").strip()
-        raise VerificationError(f"git tag -v {tag!r} failed: {detail or f'exit {verify_proc.returncode}'}")
 
     sig_proc = _run_git(repo_root, ["for-each-ref", "--format=%(contents:signature)", ref])
     if sig_proc.returncode != 0:
@@ -1249,6 +1246,7 @@ def verify_release(
     *,
     phase: str,
     repo_root: Path,
+    trusted_tip: str | None,
     tag: str = DEFAULT_TAG,
     expected_tag_commit: str | None = None,
     complete_commit_ref: str | None = None,
@@ -1292,7 +1290,7 @@ def verify_release(
 
     # (1) Signed annotated tag verification (always real `git tag -v`).
     try:
-        tag_commit, annotation = _verify_signed_tag(repo_root, tag)
+        tag_commit, annotation = _verify_signed_tag(repo_root, tag, trusted_tip)
         report.tag_commit = tag_commit
     except VerificationError as exc:
         report.fail(str(exc))
@@ -1567,6 +1565,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Signed annotated release tag name (default: {DEFAULT_TAG}).",
     )
     parser.add_argument(
+        "--trusted-tip",
+        required=True,
+        help="Full commit id of canonical main, obtained by the caller; the signer registry is anchored on it.",
+    )
+    parser.add_argument(
         "--commit",
         default=None,
         help="Optional expected tag target commit S (verified against the resolved signed tag commit).",
@@ -1609,6 +1612,7 @@ def main(argv: list[str] | None = None) -> int:
     report = verify_release(
         phase=args.phase,
         repo_root=args.repo_root,
+        trusted_tip=args.trusted_tip,
         tag=args.tag,
         expected_tag_commit=args.commit,
         complete_commit_ref=args.complete_commit,
