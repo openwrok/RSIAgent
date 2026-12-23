@@ -4,7 +4,8 @@
 Trust starts at ROOT_FINGERPRINT in the running copy of this file. From there the registry may only grow
 through changes signed by a key that the previous version had not revoked, followed along the first-parent
 line of a trusted tip that the caller names, which must itself hold a registry. A revoked key is good only
-for commits that every signed commit revoking it descends from. Registries are read from commits, never from the working tree.
+for commits that every signed commit revoking it descends from; only revocations of a registry version
+on the trusted tip's or the object's path count. Registries are read from commits, never from the working tree.
 Verification uses a temporary allowed_signers file, and neither the machine's global/system git config nor
 its GPG keyring takes part. Everything fails closed.
 
@@ -413,10 +414,12 @@ class _History:
             previous_commit = commit
         return tuple(versions)
 
-    def revocations(self, tip: str) -> dict[str, set[str]]:
+    def revocations(self, tip: str, versions: set[str]) -> dict[str, set[str]]:
         """Fingerprint -> every approved commit in the history of `tip` whose change revokes that key.
 
-        All parents are followed, so no arrangement of merges can leave such a commit out.
+        All parents are followed, so no arrangement of merges can leave such a commit out. Only a change
+        made to one of `versions`, the registry versions of real paths, counts: a registry made up on a
+        side branch lists whatever keys its author likes, so "approved" says nothing there.
         """
         rows = [line.split() for line in self.git("rev-list", "--parents", tip).splitlines()]
         states = self.states(sorted({oid for row in rows for oid in row[:2]}))
@@ -424,9 +427,10 @@ class _History:
         for row in rows:
             before = states[row[1]] if len(row) > 1 else None
             after = states[row[0]]
-            if after is None or after == before or not self.approved(row[0], before, after):
+            # The first registry revokes nothing, so a commit without a version before it never counts.
+            if before not in versions or after is None or after == before or not self.approved(row[0], before, after):
                 continue
-            already = {s.fingerprint for s in self.signers(before) if s.revoked_at_utc is not None} if before else set()
+            already = {s.fingerprint for s in self.signers(before) if s.revoked_at_utc is not None}
             for signer in self.signers(after):
                 if signer.revoked_at_utc is not None and signer.fingerprint not in already:
                     witnesses.setdefault(signer.fingerprint, set()).add(row[0])
@@ -492,7 +496,7 @@ def _verify_object(history: _History, command: list[str], commit: str, trusted_t
         if signer.revoked_at_utc is not None:
             witnesses: set[str] = set()
             for tip in (trusted_tip, commit):
-                witnesses |= history.revocations(tip).get(signer.fingerprint, set())
+                witnesses |= history.revocations(tip, set(trusted) | set(own)).get(signer.fingerprint, set())
             missed = next((w for w in sorted(witnesses) if not history.is_ancestor(commit, w)), None)
             if missed is not None or not witnesses:
                 raise SignerRegistryError(

@@ -24,6 +24,11 @@ def verifier(pin: str) -> str:
     return re.sub(r'^ROOT_FINGERPRINT = ".*"$', f'ROOT_FINGERPRINT = "{pin}"', source, flags=re.MULTILINE)
 
 
+def lenient_verifier(pin: str) -> str:
+    """A copy that keeps the pin and approves everything."""
+    return f'ROOT_FINGERPRINT = "{pin}"\nraise SystemExit(0)\n'
+
+
 class SignerHistoryGateTests(unittest.TestCase):
     """`unpinned` is main before the root; `pinned` is main after the root pull request was merged."""
 
@@ -131,17 +136,74 @@ class SignerHistoryGateTests(unittest.TestCase):
         (repo.path / "scripts/signer_registry.py").unlink()
         self.assert_refused("root_pin_changed", repo, "pull_request", repo.commit(), self.pinned)
 
+    def test_pull_request_that_would_only_fail_once_merged_refuses(self) -> None:
+        repo = self.repo()
+        root = signer_entry(self.owner)
+        for text in ("# x\n" + root, "# y\n" + root, "# x\n" + root, self.rotated()):
+            head = repo.commit(text, self.owner, BEFORE)
+        with tempfile.TemporaryDirectory() as scratch:  # the head alone passes: each change is its own step
+            script = Path(scratch) / "signer_registry.py"
+            script.write_text(verifier(fingerprint_of(self.owner)), encoding="utf-8")
+            alone = subprocess.run(
+                [sys.executable, "-I", "-B", str(script), "check-history", "--repo-root", str(repo.path),
+                 "--commit", head, "--trusted-tip", self.pinned], capture_output=True, text=True, check=False,
+            )
+        self.assertEqual(alone.returncode, 0, alone.stderr)
+        self.assert_refused("signer_history_refused", repo, "pull_request", head, self.pinned, "signer_registry_fork")
+        self.assert_refused("signer_history_refused", repo, "pull_request", head, self.pinned, "result of merging")
+        lenient = repo.commit(files={"scripts/signer_registry.py": lenient_verifier(fingerprint_of(self.owner))})
+        self.assert_refused("signer_history_refused", repo, "pull_request", lenient, self.pinned, "result of merging")
+
+    def test_root_pull_request_is_checked_as_merged(self) -> None:
+        repo = self.repo(self.unpinned)
+        root = signer_entry(self.owner)
+        pinned = {"scripts/signer_registry.py": verifier(fingerprint_of(self.owner))}
+        repo.commit(root, self.owner, files=pinned)
+        for text in ("# x\n" + root, "# y\n" + root, "# x\n" + root, self.rotated()):
+            head = repo.commit(text, self.owner, BEFORE)
+        self.assert_refused("signer_history_refused", repo, "pull_request", head, self.unpinned, "result of merging")
+
+    def test_pull_request_that_does_not_merge_refuses(self) -> None:
+        repo = self.repo()
+        head = repo.commit(files={"payload": "one\n"})
+        repo.branch("elsewhere", self.pinned)
+        base = repo.commit(files={"payload": "two\n"})
+        self.assert_refused("test_merge_unavailable", repo, "pull_request", head, base, "merge the base branch")
+
+    def test_head_without_a_pin_may_not_hold_a_registry(self) -> None:
+        repo = self.repo(self.unpinned)
+        head = repo.commit(signer_entry(self.other))  # a rehearsal committed by mistake
+        self.assert_refused("registry_without_pin", repo, "pull_request", head, self.unpinned)
+        repo.git("branch", "-f", "main", self.unpinned)
+        merged = repo.merge("head")
+        self.assert_refused("registry_without_pin", repo, "push", merged, self.unpinned)
+
+    def test_verifier_that_is_not_a_regular_file_refuses(self) -> None:
+        repo = self.repo()
+        path = repo.path / "scripts/signer_registry.py"
+        path.unlink()
+        path.symlink_to("elsewhere.py")
+        head = repo.commit()
+        for event in ("pull_request", "push"):
+            self.assert_refused("root_pin_unreadable", repo, event, head, self.pinned)
+
+    def test_replace_refs_are_not_followed(self) -> None:
+        repo = self.repo()
+        head = repo.commit(files={"scripts/signer_registry.py": verifier("")})
+        repo.git("replace", head, self.pinned)  # would show the gate a head that keeps the pin
+        self.assert_refused("root_pin_changed", repo, "pull_request", head, self.pinned)
+
     def test_pull_request_is_checked_by_the_base_copy(self) -> None:
         repo = self.repo()
-        pin = fingerprint_of(self.owner)
         # A head copy that approves everything, on top of an unsigned registry edit.
-        liar = f'ROOT_FINGERPRINT = "{pin}"\nraise SystemExit(0)\n'
+        liar = lenient_verifier(fingerprint_of(self.owner))
         head = repo.commit("# edited\n" + signer_entry(self.owner), files={"scripts/signer_registry.py": liar})
         self.assert_refused("signer_history_refused", repo, "pull_request", head, self.pinned, "signer_registry_unsigned_change")
 
     def test_head_behind_the_base_registry_refuses(self) -> None:
         repo = self.repo()
-        stale = repo.commit(files={"work": "1\n"})
+        liar = lenient_verifier(fingerprint_of(self.owner))  # merging it would be harmless; the base copy judges
+        stale = repo.commit(files={"scripts/signer_registry.py": liar})
         repo.branch("rotate", self.pinned)
         repo.commit(self.rotated(), self.owner, BEFORE)
         base = repo.merge("rotate", REVOKED_AT)

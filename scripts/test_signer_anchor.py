@@ -294,6 +294,13 @@ class TrustAnchorTests(AnchorCase):
                 tip = repo.merge("alter")
                 self.refuse("signer_registry_unsigned_change", repo, tip, tip)
 
+    def test_signed_change_that_removes_the_last_entry_refuses(self) -> None:
+        repo = self.repo()
+        tip = self.rotate(repo)
+        repo.branch("remove")
+        changed = repo.commit(signer_entry(self.owner, revoked=REVOKED_AT), self.owner2, AFTER)
+        self.refuse("signer_registry_unsigned_change", repo, changed, tip)
+
     def test_revocation_may_move_earlier_but_not_later_or_away(self) -> None:
         later = self.rotated("2027-04-01T00:00:00Z")
         away = signer_entry(self.owner) + signer_entry(self.owner2, valid_from=REVOKED_AT, revoked=AFTER)
@@ -463,6 +470,40 @@ class RevocationWitnessTests(AnchorCase):
                 repo = self.repo()
                 forged, tip = self.forged_inside_rotation_branch(repo, through_a_comment=through_a_comment)
                 self.refuse("signer_key_revoked", repo, forged, tip)
+
+    def test_made_up_registry_on_a_side_branch_cannot_revoke(self) -> None:
+        """Anyone can write a registry that lists their own key and sign a "revocation" of the owner's on it."""
+        for plant_first in (False, True):
+            with self.subTest("planted before the rotation" if plant_first else "planted after the rotation"):
+                repo = self.repo()
+                old = repo.commit(files={"budget": "1\n"}, key=self.owner, date=BEFORE)
+                repo.tag("release", old, self.owner, BEFORE)
+                if not plant_first:
+                    self.rotate(repo)
+                main = repo.head()
+                repo.git("checkout", "-q", "--orphan", "made-up")
+                repo.commit(signer_entry(self.window), date=BEFORE)
+                repo.commit(signer_entry(self.window) + signer_entry(self.owner, revoked=REVOKED_AT), self.window, BEFORE)
+                repo.git("checkout", "-q", "main")
+                repo.git(
+                    "merge", "-q", "--no-ff", "--no-gpg-sign", "--allow-unrelated-histories", "-s", "ours",
+                    "-m", "innocent", "made-up",
+                )
+                self.assertNotEqual(repo.head(), main)
+                tip = self.rotate(repo) if plant_first else repo.head()
+                self.accept(repo, old, tip)
+                registry.verify_tag(repo.path, "release", tip)
+
+    def test_revocation_that_is_not_signed_by_a_registered_key_does_not_count(self) -> None:
+        repo = self.repo()
+        start = repo.head()
+        old = repo.commit(files={"budget": "1\n"}, key=self.owner, date=BEFORE)
+        self.rotate(repo)
+        repo.branch("unapproved", start)  # the real registry, changed legally but signed by nobody registered
+        repo.commit(self.rotated(), self.window, BACKDATED)
+        repo.git("checkout", "-q", "main")
+        repo.git("merge", "-q", "--no-ff", "--no-gpg-sign", "-s", "ours", "-m", "innocent", "unapproved")
+        self.accept(repo, old, repo.head())
 
     def test_every_revoking_commit_is_kept_not_only_one(self) -> None:
         repo = self.repo()
