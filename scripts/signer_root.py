@@ -23,6 +23,9 @@ ROOT_COMMIT_PATHS = sorted([registry.SIGNERS_PATH, AUTHORIZATION_PATH, PIN_SOURC
 PIN_LINE_RE = re.compile(r'^ROOT_FINGERPRINT = "([^"\n]*)"$', re.MULTILINE)
 AUTHORIZATION_FIELDS = ("Authorizing party", "Authorized party (GitHub account)", "Date", "Form", "Evidence SHA-256")
 SCOPE_HEADING = "## Scope (excerpt from the original)"
+# The example texts of docs/operations.md, and what to put in their place.
+EXAMPLE_TEXTS = {"YOUR NAME OR HANDLE": "your name or handle", "YOUR EMAIL": "your email address"}
+ANGLE_PLACEHOLDER_RE = re.compile(r"<[^<>\n]*>")
 
 Refusal = registry.SignerRegistryError
 
@@ -57,8 +60,19 @@ def _pin_of(source: str) -> str:
     return pins[0]
 
 
+def _refuse_placeholder(text: str, where: str, then: str) -> None:
+    """Refuse a documented example text, or any `<...>`, left in `text`."""
+    for example, wanted in EXAMPLE_TEXTS.items():
+        if example.casefold() in text.casefold():
+            raise Refusal("placeholder_left", f'{where} still says "{example}"; put {wanted} there, {then}')
+    left = ANGLE_PLACEHOLDER_RE.search(text)
+    if left:
+        raise Refusal("placeholder_left", f'{where} still holds "{left[0]}"; replace it, angle brackets included, {then}')
+
+
 def write(repo_root: Path, public_key: Path, name: str, valid_from: str | None) -> str:
     """Write the first registry and set the pin; return the fingerprint. Nothing is written on refusal."""
+    _refuse_placeholder(name, "--name", "and run write again")
     key, fingerprint = _read_public_key(public_key)  # the comment is dropped: the repository is public
     env = registry._isolated_env()
     in_head = registry._git(repo_root, ["cat-file", "-e", f"HEAD:{registry.SIGNERS_PATH}"], env).returncode == 0
@@ -156,6 +170,14 @@ def self_check(repo_root: Path) -> str:
     problems = authorization_problems(git("cat-file", "blob", f"{head}:{AUTHORIZATION_PATH}"))
     if problems:
         raise Refusal("authorization_incomplete", f"{AUTHORIZATION_PATH}: not filled in: {', '.join(problems)}")
+
+    redo = "then repeat the commit of step 6 with --amend"
+    _refuse_placeholder(git("cat-file", "blob", f"{head}:{AUTHORIZATION_PATH}"), AUTHORIZATION_PATH, f"git add it, {redo}")
+    for signer in signers:
+        _refuse_placeholder(signer.name, f"the name in {registry.SIGNERS_PATH}", "starting again from step 4")
+    identity = git("log", "-1", "--format=%an%x00%ae%x00%cn%x00%ce", head).rstrip("\n").split("\0")
+    for where, value in zip(("author name", "author email", "committer name", "committer email"), identity):
+        _refuse_placeholder(value, f"the commit's {where}", f"{redo} --reset-author")
 
     registry.verify_commit(repo_root, head, head)
     return pin

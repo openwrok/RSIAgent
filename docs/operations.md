@@ -73,7 +73,7 @@ ssh-keygen -l -f ~/.ssh/rsiagent_signing.pub
 Use removable media that is then unplugged and stored. The key file is encrypted with the passphrase; keep the passphrase somewhere else. Replace `NAME` with the name of the drive (macOS mounts it under `/Volumes`). The last command reads the backed-up private key itself: it asks for the passphrase and must print the fingerprint from step 1.
 
 ```sh
-BACKUP=/Volumes/NAME
+BACKUP="/Volumes/NAME"
 cp ~/.ssh/rsiagent_signing ~/.ssh/rsiagent_signing.pub "$BACKUP"/
 ssh-keygen -y -f "$BACKUP"/rsiagent_signing | ssh-keygen -l -f -
 ```
@@ -180,21 +180,26 @@ git rev-parse HEAD
 ssh-keygen -l -f ~/.ssh/rsiagent_signing.pub
 ```
 
-After the pull request is merged, check that `main` pins that fingerprint and no other:
+After the pull request is merged, check in your own checkout that `main` pins that fingerprint and no other, and that its signer history holds:
 
 ```sh
 git fetch origin
 git show origin/main:scripts/signer_registry.py | grep '^ROOT_FINGERPRINT'
+TIP="$(git rev-parse origin/main)"
+python3.12 scripts/signer_registry.py check-history --commit "$TIP" --trusted-tip "$TIP"
 ```
 
-It must print one line, `ROOT_FINGERPRINT = "SHA256:..."`, with the fingerprint from step 1.
+The second command must print one line, `ROOT_FINGERPRINT = "SHA256:..."`, with the fingerprint from step 1. The last must say that the signer registry history is approved. If either does not, see "When the check after a merge fails". The pin alone is not enough: a squash-merged `main` shows it too.
 
 ### Merging signed commits
 
 Before the root pull request is merged, the owner sets the repository up so that the mistakes below cannot happen:
 
-- squash merging and rebase merging are turned off;
-- the `signer-history` check (workflow `Signer history`) is a required check on `main`, and branches must be up to date before merging.
+- squash merging and rebase merging are turned off (Settings > General > Pull Requests);
+- the `signer-history` check (workflow `Signer history`) is a required check on `main`, and branches must be up to date before merging;
+- force pushes to `main` and deleting it are blocked.
+
+The last two are under Settings > Rules > Rulesets, or Settings > Branches. GitHub's menu names may differ slightly.
 
 The check catches mistakes only. A pull request can change what checks it: any pull request that touches `.github/workflows/`, `scripts/signer_history_ci.py` or the pin in `scripts/signer_registry.py` needs a human to read it.
 
@@ -242,7 +247,7 @@ No later commit repairs it; `main` has to go back to the commit before the merge
 - A revoked key stays good only for commits that the rotation commit descends from. Anything else signed with it is refused once the rotation is merged, including commits that reached `main` after the rotation commit was made.
 - Loss (no usable backup): the old key cannot sign its successor. Recovery needs an owner ruling and a change to the verifier; a new pinned constant alone does not do it.
 - Leak: rotate at once, with `revoked_at_utc` no later than the leak. A tag newly made with the leaked key, with a backdated time, on a commit that the rotation commit descends from, still verifies; to close that, move `revoked_at_utc` to just after the key's `valid_from_utc` and sign the affected objects again. Record an ER.
-- Whoever holds a leaked key and gets a commit merged can make everything that key signed unverifiable. Read what you merge after a leak.
+- Whoever holds a leaked key and gets a commit merged, even on a side branch of a merge, can make everything signed with that key unverifiable. This does not reach signatures made with another key. Read what you merge after a leak, side branches included.
 - A tag signed again with a newer key must point at a commit whose registry already lists that key.
 
 ### Verifying

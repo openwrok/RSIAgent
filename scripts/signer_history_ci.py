@@ -89,6 +89,13 @@ def _test_merge(repo_root: Path, base: str, head: str) -> str:
     """The commit that merging `head` into `base` would make, computed here so that it cannot be stale."""
     merged = _git(repo_root, "merge-tree", "--write-tree", base, head)
     if merged.returncode != 0:
+        version = _git(repo_root, "version").stdout.decode("utf-8", errors="replace").strip()
+        number = re.search(r"(\d+)\.(\d+)", version)
+        if number and (int(number[1]), int(number[2])) < (2, 38):
+            raise Refused(
+                "test_merge_unavailable",
+                f"checking the result of a merge needs git 2.38 or newer; this runner has {version}",
+            )
         raise Refused(
             "test_merge_unavailable",
             f"cannot merge {head} into {base} to check the result; merge the base branch into the pull request",

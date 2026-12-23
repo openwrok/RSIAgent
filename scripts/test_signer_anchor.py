@@ -22,6 +22,7 @@ SCRIPTS = Path(__file__).resolve().parent
 ROOT_AT = "2027-02-01T00:00:00Z"
 BEFORE = "2027-02-10T00:00:00Z"
 BACKDATED = "2027-02-15T00:00:00Z"
+ROT_COMMIT = "2027-02-28T00:00:00Z"
 REVOKED_AT = "2027-03-01T00:00:00Z"
 AFTER = "2027-03-05T00:00:00Z"
 
@@ -30,7 +31,7 @@ class Repo:
     def __init__(self, path: Path) -> None:
         self.path = path
 
-    def git(self, *args: str, key: Path | None = None, date: str = ROOT_AT) -> str:
+    def git(self, *args: str, key: Path | None = None, date: str = ROOT_AT, extra_env: dict[str, str] | None = None) -> str:
         env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         env.update(
             GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
@@ -38,6 +39,7 @@ class Repo:
             GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid",
             GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date,
         )
+        env.update(extra_env or {})
         signing = ["-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen", "-c", f"user.signingkey={key}"] if key else []
         return subprocess.run(
             ["git", "-C", str(self.path), *signing, *args], env=env, check=True, capture_output=True, text=True,
@@ -111,7 +113,7 @@ class AnchorCase(unittest.TestCase):
 
     def rotate(self, repo: Repo, *, signer: Path | None = None, merge: bool = True) -> str:
         repo.branch("rotate")
-        commit = repo.commit(self.rotated(), signer or self.owner, "2027-02-28T00:00:00Z")
+        commit = repo.commit(self.rotated(), signer or self.owner, ROT_COMMIT)
         return repo.merge("rotate", REVOKED_AT) if merge else commit
 
     # Verdicts
@@ -494,6 +496,66 @@ class RevocationWitnessTests(AnchorCase):
                 self.accept(repo, old, tip)
                 registry.verify_tag(repo.path, "release", tip)
 
+    def test_revocation_on_top_of_an_unsigned_registry_edit_still_counts(self) -> None:
+        """The revoking commit's parent registry is on no approved path; its key is still the one in use."""
+        repo = self.repo()
+        old = repo.commit(files={"budget": "1\n"}, key=self.owner, date=BEFORE)
+        start = repo.head()
+        repo.branch("rotate")
+        repo.commit("# draft\n" + self.root())  # unsigned
+        revoking = repo.commit("# draft\n" + self.rotated(), self.owner, ROT_COMMIT)
+        repo.branch("thief", start)
+        repo.git(
+            "merge", "-q", "--no-ff", "-S", "-s", "ours", "-m", "forged", revoking, key=self.owner, date=BACKDATED,
+        )
+        forged = repo.head()
+        repo.branch("carry", start)
+        repo.git("merge", "-q", "--no-ff", "--no-commit", "-s", "ours", forged)
+        tip_registry = "# draft\n" + self.rotated()
+        repo.commit(tip_registry, self.owner, ROT_COMMIT)  # the signed merge that carries the change
+        tip = repo.merge("carry", REVOKED_AT)
+        self.accept(repo, old, tip)
+        self.refuse("signer_key_revoked", repo, forged, tip)
+
+    def test_old_key_cannot_revoke_the_next_key(self) -> None:
+        """A leaked first key adds the next key, already revoked, to the real first registry on a side branch."""
+        repo = self.repo()
+        early = repo.head()
+        self.rotate(repo)
+        work = repo.commit(files={"work": "1\n"}, key=self.owner2, date=AFTER)
+        repo.tag("work", work, self.owner2, AFTER)
+        repo.branch("forged", early)
+        repo.commit(
+            self.root() + signer_entry(self.owner2, valid_from=REVOKED_AT, revoked="2027-03-02T00:00:00Z"),
+            self.owner, BEFORE,
+        )
+        repo.git("checkout", "-q", "main")
+        repo.git("merge", "-q", "--no-ff", "--no-gpg-sign", "-s", "ours", "-m", "innocent", "forged")
+        later = "2027-06-01T00:00:00Z"
+        repo.branch("rotate-again")
+        repo.commit(
+            signer_entry(self.owner, revoked=REVOKED_AT)
+            + signer_entry(self.owner2, valid_from=REVOKED_AT, revoked=later)
+            + signer_entry(self.window, valid_from=later),
+            self.owner2, "2027-05-30T00:00:00Z",
+        )
+        tip = repo.merge("rotate-again", later)
+        self.accept(repo, work, tip)
+        registry.verify_tag(repo.path, "work", tip)
+
+    def test_next_key_cannot_reach_what_the_old_key_signed(self) -> None:
+        """A leaked second key moves the first key's revocation earlier, on a side branch that predates its work."""
+        repo = self.repo()
+        early = repo.head()
+        old = repo.commit(files={"budget": "1\n"}, key=self.owner, date=BEFORE)
+        self.rotate(repo)
+        repo.branch("forged", early)
+        repo.commit(self.rotated())  # unsigned
+        repo.commit(self.rotated(revoked="2027-02-05T00:00:00Z"), self.owner2, AFTER)
+        repo.git("checkout", "-q", "main")
+        repo.git("merge", "-q", "--no-ff", "--no-gpg-sign", "-s", "ours", "-m", "innocent", "forged")
+        self.accept(repo, old, repo.head())
+
     def test_revocation_that_is_not_signed_by_a_registered_key_does_not_count(self) -> None:
         repo = self.repo()
         start = repo.head()
@@ -835,6 +897,62 @@ class SignerRootHelperTests(AnchorCase):
         repo = self.written()
         self.commit_root(repo, key=self.owner, authorization=cases["Scope"])
         self.assert_refused(self.helper(repo, "self-check"), "authorization_incomplete")
+
+    def test_write_refuses_the_example_name(self) -> None:
+        repo = self.repo("owner-checkout")
+        for name in ("YOUR NAME OR HANDLE", "your name or handle", "<name>"):
+            with self.subTest(name=name):
+                result = self.helper(repo, "write", "--public-key", f"{self.owner}.pub", "--name", name)
+                self.assert_refused(result, "placeholder_left")
+                self.assertEqual(len(result.stderr.strip().splitlines()), 1, result.stderr)
+        self.assertEqual(repo.git("status", "--porcelain"), "")
+
+    def test_self_check_refuses_example_texts_in_the_authorization_file(self) -> None:
+        for left in ("YOUR NAME OR HANDLE", "YOUR EMAIL", "example <account>"):
+            with self.subTest(left=left):
+                repo = self.written()
+                text = self.AUTHORIZATION.replace("- Authorized party (GitHub account): example", f"- Authorized party (GitHub account): {left}")
+                self.commit_root(repo, key=self.owner, authorization=text)
+                self.assert_refused(self.helper(repo, "self-check"), "placeholder_left")
+        repo = self.written()  # a placeholder outside the six fields and next to a filled scope line
+        self.commit_root(repo, key=self.owner, authorization=self.AUTHORIZATION + "> signed, <name>\n")
+        result = self.helper(repo, "self-check")
+        self.assert_refused(result, "placeholder_left")
+        self.assertIn('"<name>"', result.stderr)
+
+    def test_self_check_refuses_the_example_name_in_the_registry(self) -> None:
+        repo = self.written()
+        path = repo.path / registry.SIGNERS_PATH
+        path.write_text(path.read_text().replace('Test \\"Owner\\"', "YOUR NAME OR HANDLE"))
+        self.commit_root(repo, key=self.owner)
+        result = self.helper(repo, "self-check")
+        self.assert_refused(result, "placeholder_left")
+        self.assertIn("signers.toml", result.stderr)
+
+    def test_self_check_refuses_example_texts_as_author_or_committer(self) -> None:
+        for variable, value in (
+            ("GIT_AUTHOR_NAME", "YOUR NAME OR HANDLE"), ("GIT_AUTHOR_EMAIL", "YOUR EMAIL"),
+            ("GIT_COMMITTER_NAME", "YOUR NAME OR HANDLE"), ("GIT_COMMITTER_EMAIL", "YOUR EMAIL"),
+        ):
+            with self.subTest(variable=variable):
+                repo = self.written()
+                self.commit_root(repo, key=self.owner)
+                repo.git(
+                    "commit", "-q", "--amend", "--no-edit", "--reset-author", "-S", key=self.owner,
+                    date="2099-01-01T00:00:00Z", extra_env={variable: value},
+                )
+                result = self.helper(repo, "self-check")
+                self.assert_refused(result, "placeholder_left")
+                self.assertIn(variable.split("_", 1)[1].lower().replace("_", " "), result.stderr)
+
+    def test_every_documented_example_text_is_refused(self) -> None:
+        text = (SCRIPTS.parent / "docs/operations.md").read_text(encoding="utf-8")
+        for example in signer_root.EXAMPLE_TEXTS:
+            self.assertIn(f'="{example}"', text)
+        layout = text.split("```markdown\n")[1].split("```")[0]
+        placeholders = signer_root.ANGLE_PLACEHOLDER_RE.findall(layout)
+        self.assertEqual(len(placeholders), layout.count("<"))
+        self.assertEqual(len(placeholders), 6)
 
     def test_self_check_runs_the_path_check(self) -> None:
         repo = self.written()

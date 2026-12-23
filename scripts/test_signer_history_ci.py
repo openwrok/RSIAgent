@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import non_rust_delivery as delivery
 import signer_history_ci as gate
@@ -162,6 +163,27 @@ class SignerHistoryGateTests(unittest.TestCase):
         for text in ("# x\n" + root, "# y\n" + root, "# x\n" + root, self.rotated()):
             head = repo.commit(text, self.owner, BEFORE)
         self.assert_refused("signer_history_refused", repo, "pull_request", head, self.unpinned, "result of merging")
+
+    def test_merge_result_that_loses_the_pin_refuses(self) -> None:
+        repo = self.repo()
+        base = repo.commit(files={"scripts/signer_registry.py": verifier("")})  # a base that lost its pin
+        repo.branch("work", self.pinned)
+        head = repo.commit(files={"payload": "work\n"})
+        self.assert_refused("root_pin_changed", repo, "pull_request", head, base, "merging the head into the base")
+
+    def test_old_git_is_named_when_the_test_merge_fails(self) -> None:
+        repo = self.repo()
+        head = repo.commit(files={"payload": "work\n"})
+        with tempfile.TemporaryDirectory() as shim:
+            script = Path(shim) / "git"
+            script.write_text(
+                '#!/bin/sh\nfor arg; do\n  case "$arg" in\n    version) echo "git version 2.34.1"; exit 0 ;;\n'
+                f'    merge-tree) exit 128 ;;\n  esac\ndone\nexec "{shutil.which("git")}" "$@"\n',
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            with patch.dict(os.environ, {"PATH": f"{shim}{os.pathsep}{os.environ['PATH']}"}):
+                self.assert_refused("test_merge_unavailable", repo, "pull_request", head, self.pinned, "needs git 2.38 or newer")
 
     def test_pull_request_that_does_not_merge_refuses(self) -> None:
         repo = self.repo()
