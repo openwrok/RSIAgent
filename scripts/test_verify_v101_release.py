@@ -469,6 +469,14 @@ class VerifyV101ReleaseTests(unittest.TestCase):
             trusted_tip=self.commit_s, phase="tag", repo_root=repo2, tag=TAG_NAME, ci_run_json=ci_json2, release_assets_dir=assets2
         )
         self.assertFalse(report.valid)
+        self.assertTrue(any("signed_tag_name_mismatch" in e for e in report.errors), report.errors)
+
+        # The release verifier's own comparison holds even if the signature layer let the object through.
+        with patch.object(signer_registry, "verify_tag"):
+            report = v101.verify_release(
+                trusted_tip=self.commit_s, phase="tag", repo_root=repo2, tag=TAG_NAME,
+                ci_run_json=ci_json2, release_assets_dir=assets2,
+            )
         self.assertTrue(any("does not match ref name" in e for e in report.errors), report.errors)
 
     def test_phase_tag_reads_the_signer_registry_from_the_tagged_commit(self) -> None:

@@ -3,14 +3,19 @@
 
 Trust starts at ROOT_FINGERPRINT in the running copy of this file. From there the registry may only grow
 through changes signed by a key that the previous version had not revoked, followed along the first-parent
-line of a trusted tip that the caller names. Registries are read from commits, never from the working tree.
+line of a trusted tip that the caller names, which must itself hold a registry. A revoked key is good only
+for commits that every signed commit revoking it descends from. Registries are read from commits, never from the working tree.
 Verification uses a temporary allowed_signers file, and neither the machine's global/system git config nor
 its GPG keyring takes part. Everything fails closed.
 
 Acceptance runs the copy of this file on canonical main, never the copy in the branch under test.
+
+`check-history --commit X --trusted-tip T` checks registry histories alone; X need not be signed.
+This file imports only the standard library, so that CI can run a single committed copy of it.
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import binascii
 from dataclasses import dataclass, field, replace
@@ -21,6 +26,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 
@@ -211,7 +217,7 @@ def load_signer_registry(repo_root: Path, commit: str) -> list[Signer]:
 def _run_verification(
     repo_root: Path, command: list[str], signers: list[Signer]
 ) -> subprocess.CompletedProcess[bytes]:
-    """Run `git verify-commit <oid>` or `git tag -v -- <name>` accepting only the keys in `signers`."""
+    """Run `git verify-commit <oid>` or `git verify-tag <oid>` accepting only the keys in `signers`."""
     ssh_keygen = shutil.which("ssh-keygen")
     if ssh_keygen is None:
         raise SignerRegistryError("signature_tool_missing", "ssh-keygen is not on PATH")
@@ -239,12 +245,6 @@ def _run_verification(
 # or "!<id>" when the path is not a regular file.
 
 
-@dataclass(frozen=True)
-class _RegistryPath:
-    versions: tuple[str, ...]  # registry states along a first-parent line, oldest first
-    revoked_at_commit: dict[str, str]  # fingerprint -> first commit on the line that shows it revoked
-
-
 def _legal_change(old: list[Signer] | None, new: list[Signer]) -> str | None:
     """Why `new` may not follow `old` (None: it is the first registry), or None when it may."""
     if old is None:
@@ -263,6 +263,17 @@ def _legal_change(old: list[Signer] | None, new: list[Signer]) -> str | None:
         ):
             return "a revocation was removed or moved later"
     return None
+
+
+def _reachable(start: str | None, edges: dict[str | None, set[str | None]]) -> set[str | None]:
+    seen = {start}
+    pending = [start]
+    while pending:
+        for following in edges.get(pending.pop(), ()):
+            if following not in seen:
+                seen.add(following)
+                pending.append(following)
+    return seen
 
 
 class _History:
@@ -346,16 +357,16 @@ class _History:
             after = states[row[0]]
             if after is not None and after != before and self.approved(row[0], before, after):
                 edges.setdefault(before, set()).add(after)
-        found: list[list[str]] = []
-        pending: list[tuple[str | None, list[str]]] = [(previous, [])]
-        while pending:
-            at, walked = pending.pop()
-            for following in edges.get(at, ()):
-                if following == current:
-                    found.append([*walked, following])
-                elif following != previous and following not in walked:
-                    pending.append((following, [*walked, following]))
-        if not found:
+        forward: dict[str | None, set[str | None]] = {}
+        backward: dict[str | None, set[str | None]] = {}
+        for before, afters in edges.items():
+            for after in afters:
+                # A way from `previous` to `current` never returns to the one or goes on past the other.
+                if after != previous and before != current:
+                    forward.setdefault(before, set()).add(after)
+                    backward.setdefault(after, set()).add(before)
+        between = _reachable(previous, forward) & _reachable(current, backward)
+        if current not in between:
             try:
                 new = self.signers(current)
                 why = _legal_change(None if previous is None else self.signers(previous), new)
@@ -363,26 +374,31 @@ class _History:
                 why = str(exc)
             raise SignerRegistryError(
                 "signer_registry_unsigned_change",
-                f"{commit}: no approved path from the previous registry to this one"
-                + (f" ({why})" if why else ""),
+                f"{commit}: no approved path from the previous registry to this one" + (f" ({why})" if why else ""),
             )
-        # An owner-signed merge of a branch with several changes also approves the jump over them. Keep the
-        # sequence that passes through every version; sequences that disagree are refused.
-        longest = max(found, key=len)
-        for other in found:
-            remaining = iter(longest)
-            if not all(version in remaining for version in other):
-                raise SignerRegistryError(
-                    "signer_registry_fork",
-                    f"{commit}: approved changes lead to this registry through conflicting sequences",
-                )
-        return longest
+        # The versions between the two must have exactly one order. It then holds every one of them, and
+        # every other way through them (an owner-signed merge jumps over versions) is part of it.
+        waiting = {version: len(backward.get(version, set()) & between) for version in between}
+        ready = [version for version, count in waiting.items() if count == 0]
+        order: list[str | None] = []
+        while len(ready) == 1:
+            order.append(ready.pop())
+            for following in forward.get(order[-1], set()) & between:
+                waiting[following] -= 1
+                if waiting[following] == 0:
+                    ready.append(following)
+        if len(order) != len(between):
+            raise SignerRegistryError(
+                "signer_registry_fork",
+                f"{commit}: approved changes lead to this registry through conflicting or circular sequences",
+            )
+        return order[1:]
 
-    def path(self, tip: str) -> _RegistryPath:
+    def path(self, tip: str) -> tuple[str, ...]:
+        """The approved registry states along the first-parent line of `tip`, oldest first."""
         line = self.git("rev-list", "--first-parent", "--reverse", tip).split()
         states = self.states(line)
         versions: list[str] = []
-        revoked: dict[str, str] = {}
         previous: str | None = None
         previous_commit: str | None = None
         for commit in line:
@@ -393,12 +409,28 @@ class _History:
                 if current.startswith("!"):
                     raise _invalid(f"{SIGNERS_PATH} at commit {commit} is not a regular file")
                 versions.extend(self.step(commit, previous_commit, previous, current))
-                for signer in self.signers(current):
-                    if signer.revoked_at_utc is not None:
-                        revoked.setdefault(signer.fingerprint, commit)
                 previous = current
             previous_commit = commit
-        return _RegistryPath(tuple(versions), revoked)
+        return tuple(versions)
+
+    def revocations(self, tip: str) -> dict[str, set[str]]:
+        """Fingerprint -> every approved commit in the history of `tip` whose change revokes that key.
+
+        All parents are followed, so no arrangement of merges can leave such a commit out.
+        """
+        rows = [line.split() for line in self.git("rev-list", "--parents", tip).splitlines()]
+        states = self.states(sorted({oid for row in rows for oid in row[:2]}))
+        witnesses: dict[str, set[str]] = {}
+        for row in rows:
+            before = states[row[1]] if len(row) > 1 else None
+            after = states[row[0]]
+            if after is None or after == before or not self.approved(row[0], before, after):
+                continue
+            already = {s.fingerprint for s in self.signers(before) if s.revoked_at_utc is not None} if before else set()
+            for signer in self.signers(after):
+                if signer.revoked_at_utc is not None and signer.fingerprint not in already:
+                    witnesses.setdefault(signer.fingerprint, set()).add(row[0])
+        return witnesses
 
     def is_ancestor(self, ancestor: str, descendant: str) -> bool:
         result = _git(self.repo_root, ["merge-base", "--is-ancestor", ancestor, descendant], self.env)
@@ -429,38 +461,65 @@ def _open_history(repo_root: Path, trusted_tip: str | None) -> _History:
     return history
 
 
-def _verify_object(history: _History, command: list[str], commit: str, trusted_tip: str) -> str:
-    """Check the signature that `command` verifies on `commit` (or a tag of it); return the signing fingerprint."""
+def _paths(history: _History, commit: str, trusted_tip: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The registry paths of the trusted tip and of `commit`; both must hold a registry."""
     trusted = history.path(trusted_tip)
+    if not trusted:
+        raise SignerRegistryError(
+            "signer_registry_missing", f"the trusted tip {trusted_tip} holds no {SIGNERS_PATH}"
+        )
     own = history.path(commit)
-    if not own.versions:
+    if not own:
         raise SignerRegistryError("signer_registry_missing", f"{SIGNERS_PATH} does not exist at commit {commit}")
-    common = min(len(own.versions), len(trusted.versions))
-    if own.versions[:common] != trusted.versions[:common]:
+    common = min(len(own), len(trusted))
+    if own[:common] != trusted[:common]:
         raise SignerRegistryError(
             "signer_registry_fork", f"the registry history of {commit} departs from the trusted tip's"
         )
-    longer = own if len(own.versions) > len(trusted.versions) else trusted
-    effective = history.signers(longer.versions[-1])
-    listed = {signer.fingerprint for signer in history.signers(own.versions[-1])}
+    return trusted, own
+
+
+def _verify_object(history: _History, command: list[str], commit: str, trusted_tip: str) -> str:
+    """Check the signature that `command` verifies on `commit` (or a tag of it); return the signing fingerprint."""
+    trusted, own = _paths(history, commit, trusted_tip)
+    effective = history.signers((own if len(own) > len(trusted) else trusted)[-1])
+    listed = {signer.fingerprint for signer in history.signers(own[-1])}
     for signer in effective:
         if signer.fingerprint not in listed:
             continue
         if _run_verification(history.repo_root, command, [signer]).returncode != 0:
             continue
         if signer.revoked_at_utc is not None:
-            # The trusted tip's record wins over one made on the object's own line.
-            recorded = {**own.revoked_at_commit, **trusted.revoked_at_commit}[signer.fingerprint]
-            if not history.is_ancestor(commit, recorded):
+            witnesses: set[str] = set()
+            for tip in (trusted_tip, commit):
+                witnesses |= history.revocations(tip).get(signer.fingerprint, set())
+            missed = next((w for w in sorted(witnesses) if not history.is_ancestor(commit, w)), None)
+            if missed is not None or not witnesses:
                 raise SignerRegistryError(
                     "signer_key_revoked",
-                    f"signed with a revoked key, and {commit} was not in history when {recorded} recorded that",
+                    f"signed with a revoked key, and {commit} was not in history when {missed} revoked it",
                 )
         return signer.fingerprint
     raise SignerRegistryError(
         "signature_not_by_registered_key",
         f"no signature on {commit} (or its tag) by a registered key inside that key's validity window",
     )
+
+
+def check_history(repo_root: Path, commit: str, trusted_tip: str | None) -> None:
+    """Raise unless the registry history of `commit` is approved and extends the trusted tip's.
+
+    `commit` itself need not be signed.
+    """
+    history = _open_history(repo_root, trusted_tip)
+    if not OBJECT_ID_RE.fullmatch(commit) or history.object_type(commit) != "commit":
+        raise SignerRegistryError("signed_object_invalid", f"not a full commit id of this clone: {commit!r}")
+    trusted, own = _paths(history, commit, trusted_tip)
+    if len(own) < len(trusted):
+        raise SignerRegistryError(
+            "signer_registry_behind",
+            f"{commit} does not hold the trusted tip's latest registry; merge the trusted branch into it",
+        )
 
 
 def verify_commit(repo_root: Path, commit: str, trusted_tip: str | None) -> str:
@@ -472,12 +531,53 @@ def verify_commit(repo_root: Path, commit: str, trusted_tip: str | None) -> str:
 
 
 def verify_tag(repo_root: Path, tag: str, trusted_tip: str | None) -> str:
-    """Raise SignerRegistryError unless tag `tag` is signed by the owner; return the key's fingerprint."""
+    """Raise SignerRegistryError unless tag `tag` is signed by the owner; return the key's fingerprint.
+
+    The signed tag object must name itself `tag`: a ref can be pointed at another tag's object by anyone.
+    """
     history = _open_history(repo_root, trusted_tip)
     ref = f"refs/tags/{tag}"
     if _git(repo_root, ["check-ref-format", ref], history.env).returncode != 0:
         raise SignerRegistryError("signed_object_invalid", f"not a tag name: {tag!r}")
-    target = _git(repo_root, ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], history.env)
-    if target.returncode != 0:
-        raise SignerRegistryError("signed_object_invalid", f"tag {tag!r} does not resolve to a commit")
-    return _verify_object(history, ["tag", "-v", "--", tag], target.stdout.decode("ascii").strip(), trusted_tip)
+    resolved = _git(repo_root, ["rev-parse", "--verify", "--quiet", ref], history.env)
+    oid = resolved.stdout.decode("ascii", errors="replace").strip()
+    if resolved.returncode != 0 or history.object_type(oid) != "tag":
+        raise SignerRegistryError("signed_object_invalid", f"{ref} is not an annotated tag")
+    raw = _git(repo_root, ["cat-file", "tag", oid], history.env)
+    if raw.returncode != 0:
+        raise _read_failure(f"cannot read tag object {oid}", raw)
+    header = raw.stdout.split(b"\n", 3)
+    target = header[0].removeprefix(b"object ").decode("ascii", errors="replace")
+    if (
+        len(header) < 4
+        or not header[0].startswith(b"object ")
+        or header[1] != b"type commit"
+        or not OBJECT_ID_RE.fullmatch(target)
+    ):
+        raise SignerRegistryError("signed_object_invalid", f"tag {tag!r} does not target a commit")
+    if header[2] != b"tag " + os.fsencode(tag):
+        raise SignerRegistryError(
+            "signed_tag_name_mismatch", f"the signed object of {ref} carries another tag name"
+        )
+    return _verify_object(history, ["verify-tag", oid], target, trusted_tip)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Signer registry checks (A0A-13).")
+    commands = parser.add_subparsers(dest="command", required=True)
+    check = commands.add_parser("check-history", help="check that a commit's registry history is approved")
+    check.add_argument("--commit", required=True, help="full commit id to check; it need not be signed")
+    check.add_argument("--trusted-tip", required=True, help="full commit id of canonical main")
+    check.add_argument("--repo-root", type=Path, default=Path("."))
+    args = parser.parse_args(argv)
+    try:
+        check_history(args.repo_root.resolve(), args.commit, args.trusted_tip)
+    except (SignerRegistryError, OSError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 1
+    print(f"signer registry history of {args.commit} is approved and extends {args.trusted_tip}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

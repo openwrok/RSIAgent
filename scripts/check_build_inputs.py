@@ -321,6 +321,9 @@ def _workflow_errors(name: str, text: str) -> list[str]:
     if name == "non-rust-delivery.yml":
         from non_rust_delivery import workflow_errors
         return workflow_errors(text)
+    if name == "signer-history.yml":
+        from non_rust_delivery import signer_workflow_errors
+        return signer_workflow_errors(text)
     errors = []
     if name not in BUILD_WORKFLOWS:
         errors.append(f"{name}: unknown workflow requires a reviewed contract")

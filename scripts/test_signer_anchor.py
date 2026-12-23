@@ -1,13 +1,16 @@
 """Trust anchor and owner helper counterexamples (A0A-13), with throwaway keys only."""
 from __future__ import annotations
 
+import io
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -215,11 +218,14 @@ class TrustAnchorTests(AnchorCase):
 
     def test_stale_branch_cannot_supply_its_own_revocation_record(self) -> None:
         repo = self.repo()
+        old_tip = repo.head()
         repo.git("branch", "stale")
         tip = self.rotate(repo)
         repo.git("checkout", "-q", "stale")
         forged = repo.commit(files={"budget": "stale\n"}, key=self.owner, date=BACKDATED)
-        repo.commit(self.rotated(), self.owner, BACKDATED)  # the same registry, recorded after the forged commit
+        repo.commit(self.rotated(), self.owner, BACKDATED)  # the same rotation, recorded on top of the forged commit
+        # The branch's own record covers the forged commit: that is all a tip from before the rotation can see.
+        self.accept(repo, forged, old_tip)
         self.refuse("signer_key_revoked", repo, forged, tip)
 
     def test_rotation_signed_only_by_the_new_key_refuses(self) -> None:
@@ -332,7 +338,8 @@ class TrustAnchorTests(AnchorCase):
         root_tip = repo.head()
         first = repo.git("rev-list", "--max-parents=0", "main")
         self.refuse("signer_registry_missing", repo, first, root_tip)
-        self.accept(repo, repo.commit(files={"budget": "1\n"}, key=self.owner, date=BEFORE), first)
+        signed = repo.commit(files={"budget": "1\n"}, key=self.owner, date=BEFORE)
+        self.refuse("signer_registry_missing", repo, signed, first)  # a trusted tip must hold a registry
 
     def test_shallow_clone_refuses(self) -> None:
         repo = self.repo()
@@ -391,6 +398,284 @@ class TrustAnchorTests(AnchorCase):
             with self.subTest(tip=tip):
                 self.refuse(code, repo, head, tip)
                 self.refuse_tag(code, repo, "release", tip)
+
+
+class RevocationWitnessTests(AnchorCase):
+    """A revoked key is good only for what every signed commit revoking it descends from."""
+
+    def forged(self, repo: Repo, text: str = "forged") -> str:
+        return repo.commit(files={"budget": f"{text}\n"}, key=self.owner, date=BACKDATED)
+
+    def test_old_key_commit_on_the_rotation_branch_after_the_rotation_commit_refuses(self) -> None:
+        repo = self.repo()
+        repo.branch("rotate")
+        rotation = repo.commit(self.rotated(), self.owner, "2027-02-28T00:00:00Z")
+        forged = self.forged(repo)
+        tip = repo.merge("rotate", REVOKED_AT)
+        self.refuse("signer_key_revoked", repo, forged, tip)
+        self.accept(repo, rotation, tip)
+
+    def test_old_key_commit_merged_between_the_rotation_commit_and_its_merge_refuses(self) -> None:
+        repo = self.repo()
+        legitimate = repo.commit(files={"work": "1\n"}, key=self.owner, date=BEFORE)
+        repo.branch("rotate")
+        repo.commit(self.rotated(), self.owner, "2027-02-28T00:00:00Z")
+        repo.branch("other", legitimate)
+        forged = self.forged(repo)
+        repo.merge("other")
+        tip = repo.merge("rotate", REVOKED_AT)
+        self.refuse("signer_key_revoked", repo, forged, tip)
+        self.accept(repo, legitimate, tip)
+
+    def test_reversed_merge_cannot_make_a_forged_commit_history(self) -> None:
+        """Main fast-forwarded to a merge whose first parent is a line from before the rotation."""
+        for label, forge_after in (("forged after the merge on main", False), ("forged on the stale line", True)):
+            with self.subTest(label):
+                repo = self.repo()
+                repo.git("branch", "stale")
+                self.rotate(repo)
+                if forge_after:
+                    repo.git("checkout", "-q", "stale")
+                forged = self.forged(repo)
+                if not forge_after:
+                    repo.git("checkout", "-q", "stale")
+                    repo.commit(files={"side": "1\n"}, date=AFTER)
+                repo.git("merge", "-q", "--no-ff", "--no-gpg-sign", "-m", "reverse", "main", date=AFTER)
+                tip = repo.head()
+                self.refuse("signer_key_revoked", repo, forged, tip)
+
+    def forged_inside_rotation_branch(self, repo: Repo, *, through_a_comment: bool) -> tuple[str, str]:
+        """rotation -> forged merge that keeps the old registry -> the rotation applied again, merged."""
+        old = repo.head()
+        repo.branch("rotate")
+        rotation = repo.commit(self.rotated(), self.owner, "2027-02-28T00:00:00Z")
+        repo.branch("hide", old)
+        repo.git("merge", "-q", "--no-ff", "--no-commit", "-s", "ours", rotation)
+        forged = self.forged(repo)  # parents: the old line and the rotation; registry: the old one
+        if through_a_comment:
+            repo.commit("# again\n" + self.root(), self.owner, BACKDATED)
+        repo.commit(self.rotated(), self.owner, BACKDATED)
+        return forged, repo.merge("hide", REVOKED_AT)
+
+    def test_second_application_of_the_rotation_does_not_cover_a_forged_commit(self) -> None:
+        for through_a_comment in (False, True):
+            with self.subTest(through_a_comment=through_a_comment):
+                repo = self.repo()
+                forged, tip = self.forged_inside_rotation_branch(repo, through_a_comment=through_a_comment)
+                self.refuse("signer_key_revoked", repo, forged, tip)
+
+    def test_every_revoking_commit_is_kept_not_only_one(self) -> None:
+        repo = self.repo()
+        old = repo.head()
+        covered = []
+        for name in ("one", "two"):
+            repo.branch(name, old)
+            covered.append(repo.commit(files={name: "1\n"}, key=self.owner, date=BACKDATED))
+            repo.commit(self.rotated(), self.owner, BACKDATED)
+        repo.git("merge", "-q", "--no-ff", "--no-gpg-sign", "-m", "both", "one")
+        tip = repo.merge("two", BACKDATED)
+        for commit in covered:  # each is covered by one of the two revoking commits, not by both
+            self.refuse("signer_key_revoked", repo, commit, tip)
+
+    def test_revocation_pending_on_the_objects_own_line_binds_it(self) -> None:
+        repo = self.repo()
+        tip = repo.head()
+        repo.branch("pending")
+        repo.commit(self.rotated(), self.owner, "2027-02-28T00:00:00Z")
+        self.refuse("signer_key_revoked", repo, self.forged(repo), tip)
+
+    def test_octopus_and_criss_cross_merges_keep_history_accepted(self) -> None:
+        repo = self.repo()
+        old = repo.commit(files={"work": "0\n"}, key=self.owner, date=BEFORE)
+        branches = []
+        for name in ("a", "b"):
+            repo.branch(name, old)
+            branches.append(repo.commit(files={name: "1\n"}, key=self.owner, date=BEFORE))
+        repo.branch("rotate", old)
+        repo.commit(files={"budget": "1\n"}, key=self.owner, date=BEFORE)
+        repo.commit(self.rotated(), self.owner, "2027-02-28T00:00:00Z")
+        repo.git("checkout", "-q", "main")
+        repo.git("merge", "-q", "--no-ff", "--no-gpg-sign", "-m", "octopus", "a", "b", "rotate", date=REVOKED_AT)
+        self.accept(repo, old, repo.head())
+        # The branches the rotation does not descend from were not covered by it, octopus or not.
+        self.refuse("signer_key_revoked", repo, branches[0], repo.head())
+
+        repo = self.repo()
+        old = repo.commit(files={"work": "0\n"}, key=self.owner, date=BEFORE)
+        repo.branch("side")
+        repo.commit(files={"side": "1\n"}, date=BEFORE)
+        side = repo.head()
+        rotation_tip = self.rotate(repo)
+        repo.git("checkout", "-q", "side")
+        repo.git("merge", "-q", "--no-ff", "--no-gpg-sign", "-m", "cross", rotation_tip, date=AFTER)
+        repo.git("checkout", "-q", "main")
+        repo.git("merge", "-q", "--no-ff", "--no-gpg-sign", "-m", "cross back", side, date=AFTER)
+        tip = repo.merge("side", AFTER)
+        self.accept(repo, old, tip)
+        after = repo.commit(files={"work": "1\n"}, key=self.owner2, date=AFTER)
+        self.accept(repo, after, after)
+
+
+class HistoryCheckAndTagTests(AnchorCase):
+    def check(self, code: str | None, repo: Repo, commit: str, tip: str) -> None:
+        if code is None:
+            registry.check_history(repo.path, commit, tip)
+            return
+        with self.assertRaises(registry.SignerRegistryError) as caught:
+            registry.check_history(repo.path, commit, tip)
+        self.assertEqual(caught.exception.code, code, caught.exception.message)
+
+    def test_history_check_needs_no_signature_on_the_commit(self) -> None:
+        repo = self.repo()
+        old = repo.head()
+        unsigned = repo.commit(files={"work": "1\n"})
+        self.check(None, repo, unsigned, old)
+        pending = self.rotate(repo, merge=False)
+        self.check(None, repo, pending, old)
+
+    def test_leak_rotation_signed_after_its_own_revocation_time_passes_the_history_check(self) -> None:
+        repo = self.repo()
+        old = repo.head()
+        repo.branch("leak")
+        rotation = repo.commit(self.rotated("2027-02-02T00:00:00Z"), self.owner, AFTER)
+        self.refuse("signature_not_by_registered_key", repo, rotation, old)
+        self.check(None, repo, rotation, old)
+        tip = repo.merge("leak", AFTER)
+        self.check(None, repo, tip, old)
+        self.accept(repo, repo.commit(files={"work": "1\n"}, key=self.owner2, date=AFTER), tip)
+
+    def test_history_check_refusals(self) -> None:
+        repo = self.repo()
+        old = repo.head()
+        tip = self.rotate(repo)
+        self.check("signer_registry_behind", repo, old, tip)
+        first = repo.git("rev-list", "--max-parents=0", "main")
+        self.check("signer_registry_missing", repo, first, tip)
+        self.check("signer_registry_missing", repo, tip, first)
+        repo.branch("edit", tip)
+        edited = repo.commit("# edited\n" + self.rotated())
+        self.check("signer_registry_unsigned_change", repo, edited, tip)
+        with patch.object(registry, "ROOT_FINGERPRINT", ""):
+            self.check("signer_root_not_pinned", repo, tip, tip)
+
+    def test_history_check_command_line(self) -> None:
+        repo = self.repo()
+        head = repo.head()
+        arguments = ["check-history", "--repo-root", str(repo.path), "--commit", head, "--trusted-tip", head]
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(registry.main(arguments), 0)
+        self.assertIn("is approved and extends", output.getvalue())
+        # A separate process runs this file as committed, where no key is pinned yet or another one is.
+        result = subprocess.run(
+            [sys.executable, str(SCRIPTS / "signer_registry.py"), *arguments], capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertRegex(result.stderr, "refused: signer_(root_not_pinned|registry_unsigned_change):")
+
+    def test_tag_is_verified_only_under_its_own_name(self) -> None:
+        repo = self.repo()
+        signed = repo.commit(files={"budget": "1\n"}, key=self.owner, date=BEFORE)
+        repo.tag("eval-config-pilot", signed, self.owner, BEFORE)
+        registry.verify_tag(repo.path, "eval-config-pilot", signed)
+        repo.git("update-ref", "refs/tags/rsia-v2.2", repo.git("rev-parse", "refs/tags/eval-config-pilot"))
+        self.refuse_tag("signed_tag_name_mismatch", repo, "rsia-v2.2", signed)
+        repo.git("update-ref", "refs/tags/lightweight", signed)
+        self.refuse_tag("signed_object_invalid", repo, "lightweight", signed)
+        repo.git("tag", "-s", "nested", "-m", "nested", "eval-config-pilot", key=self.owner, date=BEFORE)
+        self.refuse_tag("signed_object_invalid", repo, "nested", signed)
+
+    def test_replace_refs_are_not_followed(self) -> None:
+        repo = self.repo()
+        signed = repo.commit(files={"budget": "1\n"}, key=self.owner, date=BEFORE)
+        unsigned = repo.commit(files={"budget": "2\n"}, date=BEFORE)
+        repo.git("replace", unsigned, signed)
+        self.refuse("signature_not_by_registered_key", repo, unsigned, signed)
+
+    def test_grafts_are_not_followed(self) -> None:
+        repo = self.repo()
+        repo.git("branch", "stale")
+        self.rotate(repo)
+        rotation = repo.git("rev-parse", "rotate")
+        repo.git("checkout", "-q", "stale")
+        forged = repo.commit(files={"budget": "forged\n"}, key=self.owner, date=BACKDATED)
+        parent = repo.git("rev-parse", f"{rotation}^")
+        grafts = repo.path / ".git/info/grafts"
+        grafts.parent.mkdir(exist_ok=True)
+        grafts.write_text(f"{rotation} {parent} {forged}\n", encoding="ascii")  # claims it descends from the forgery
+        self.refuse("signer_key_revoked", repo, forged, repo.git("rev-parse", "main"))
+
+    def test_openpgp_and_x509_programs_from_the_repository_config_never_run(self) -> None:
+        repo = self.repo()
+        signed = repo.commit(files={"budget": "1\n"}, key=self.owner, date=BEFORE)
+        header, _, body = repo.git("cat-file", "commit", signed).partition("\n\n")
+        header = header.split("\ngpgsig ")[0]
+        liar = repo.path.parent / "liar"
+        liar.write_text(
+            "#!/bin/sh\ncat >/dev/null\n"
+            "printf '\\n[GNUPG:] NEWSIG\\n[GNUPG:] GOODSIG 0123456789ABCDEF x\\n[GNUPG:] TRUST_ULTIMATE 0 pgp\\n'\n",
+            encoding="utf-8",
+        )
+        liar.chmod(0o755)
+        for name in ("gpg.program", "gpg.openpgp.program", "gpg.x509.program"):
+            repo.git("config", name, str(liar))
+        for armor in ("PGP SIGNATURE", "SIGNED MESSAGE"):
+            with self.subTest(armor=armor):
+                forged = repo.path.parent / "forged"
+                forged.write_text(
+                    f"{header}\ngpgsig -----BEGIN {armor}-----\n \n iQ==\n -----END {armor}-----\n\n{body}\n",
+                    encoding="utf-8",
+                )
+                oid = repo.git("hash-object", "-t", "commit", "-w", str(forged))
+                repo.git("verify-commit", oid)  # the lying program convinces git under the repository's config
+                self.refuse("signature_not_by_registered_key", repo, oid, signed)
+
+    def test_versions_that_go_back_and_forth_are_refused_and_a_detour_is_not(self) -> None:
+        x, y = "# x\n" + self.root(), "# y\n" + self.root()
+        repo = self.repo()
+        repo.branch("toggle")
+        for text in (x, y, x, self.rotated()):
+            repo.commit(text, self.owner, BEFORE)
+        tip = repo.merge("toggle", BEFORE)
+        self.refuse("signer_registry_fork", repo, tip, tip)
+
+        repo = self.repo()
+        repo.branch("detour")
+        for text in (x, self.root(), y):  # back to where the step starts, then on
+            repo.commit(text, self.owner, BEFORE)
+        tip = repo.merge("detour", BEFORE)
+        self.accept(repo, repo.commit(files={"budget": "1\n"}, key=self.owner, date=BEFORE), tip)
+
+    def test_many_parallel_versions_are_searched_in_linear_time(self) -> None:
+        """24 layers of two versions each: 2**24 ways through, built as objects without a work tree."""
+        repo = self.repo()
+        root_tip = repo.head()
+        base_tree = repo.git("rev-parse", f"{root_tip}^{{tree}}")
+
+        def tree(text: str) -> str:
+            (repo.path.parent / "version").write_text(text, encoding="utf-8")
+            blob = repo.git("hash-object", "-w", str(repo.path.parent / "version"))
+            repo.git("read-tree", base_tree)
+            repo.git("update-index", "--add", "--cacheinfo", f"100644,{blob},{registry.SIGNERS_PATH}")
+            return repo.git("write-tree")
+
+        def signed(content: str, parent: str) -> str:
+            return repo.git("commit-tree", "-S", content, "-p", parent, "-m", "x", key=self.owner, date=BEFORE)
+
+        holders, commits = [root_tip], []
+        for layer in range(24):
+            following = []
+            for content in (tree(f"# {layer}{side}\n" + self.root()) for side in "ab"):
+                built = [signed(content, holder) for holder in holders]
+                commits += built
+                following.append(built[0])
+            holders = following
+        final = tree("# end\n" + self.root())
+        commits += [signed(final, holder) for holder in holders]
+        parents = [argument for commit in (root_tip, *commits) for argument in ("-p", commit)]
+        tip = repo.git("commit-tree", final, *parents, "-m", "all")
+        started = time.monotonic()
+        self.refuse("signer_registry_fork", repo, tip, tip)
+        self.assertLess(time.monotonic() - started, 30)
 
 
 class SignerRootHelperTests(AnchorCase):

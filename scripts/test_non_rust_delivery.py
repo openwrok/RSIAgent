@@ -132,6 +132,24 @@ class NonRustDeliveryTests(unittest.TestCase):
         self.assertTrue(delivery.inspect_contract(self.root))
         self.assertEqual(outside.read_bytes(), before)
 
+    def test_signer_history_workflow_is_required_and_fixed(self):
+        path = self.root / delivery.SIGNER_WORKFLOW_PATH
+        original = path.read_text()
+        self.assertEqual(original, delivery.SIGNER_WORKFLOW)
+        self.assertIn("fetch-depth: 0", original)
+        self.assertNotIn("secrets.", original)
+        self.assertNotRegex(original.partition("run: |")[2], r"\$\{\{")  # no event text inside shell code
+        for changed in (
+            original.replace("11d5960a326750d5838078e36cf38b85af677262", "v4"),
+            original.replace("contents: read", "contents: write"),
+            original.replace('--repo-root "$GITHUB_WORKSPACE"', "--repo-root . || true"),
+            original.replace("  pull_request:\n    branches: [main]\n", ""),
+        ):
+            path.write_text(changed)
+            self.assertTrue(any("signer-history.yml" in error for error in delivery.inspect_contract(self.root)))
+        path.unlink()
+        self.assertTrue(delivery.inspect_contract(self.root))
+
     def test_unknown_workflow_extra_sender_or_mutable_action_refuses(self):
         path = self.root / delivery.WORKFLOW_PATH
         source = path.read_text()

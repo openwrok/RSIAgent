@@ -51,6 +51,7 @@ PYTHON_PATHS = (
     'scripts/non_rust_delivery.py',
     'scripts/restore_backup.py',
     'scripts/sampler_sha256_rank.py',
+    'scripts/signer_history_ci.py',
     'scripts/signer_registry.py',
     'scripts/signer_root.py',
     'scripts/signflip_descriptive.py',
@@ -72,6 +73,7 @@ PYTHON_PATHS = (
     'scripts/test_restore_backup.py',
     'scripts/test_sampler_sha256_rank.py',
     'scripts/test_signer_anchor.py',
+    'scripts/test_signer_history_ci.py',
     'scripts/test_signer_registry.py',
     'scripts/test_signflip_descriptive.py',
     'scripts/test_validate_budget_authorization.py',
@@ -84,11 +86,16 @@ CI_PATHS = (
     '.github/workflows/dependency-audit.yml',
     '.github/workflows/non-rust-delivery.yml',
     '.github/workflows/offline-build-kit.yml',
+    '.github/workflows/signer-history.yml',
     'docs/ci-egress-register.json',
     'docs/non-rust-delivery-register.json',
 )
 NODE_SOURCES = tuple(path for path in FRONTEND_PATHS if path.endswith(".mjs"))
 WORKFLOW = "name: Non-Rust delivery\non:\n  push:\n    branches: [main]\n    paths: ['frontend/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  pull_request:\n    paths: ['frontend/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  frontend:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    env:\n      PYTHONOPTIMIZE: '0'\n      PYTHONDONTWRITEBYTECODE: '1'\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065\n        with:\n          python-version: '3.12'\n      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38\n        with:\n          node-version: '26.10.0'\n          package-manager-cache: false\n      - name: Non-Rust commands and complete console receipt\n        run: python3 -B scripts/non_rust_delivery.py\n"
+
+
+SIGNER_WORKFLOW_PATH = ".github/workflows/signer-history.yml"
+SIGNER_WORKFLOW = 'name: Signer history\non:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  signer-history:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    env:\n      PYTHONDONTWRITEBYTECODE: \'1\'\n      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}\n      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}\n      DRIVER_SHA: ${{ github.event.pull_request.base.sha || github.sha }}\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          fetch-depth: 0\n          persist-credentials: false\n      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065\n        with:\n          python-version: \'3.12\'\n      - name: Signer registry history\n        run: |\n          set -eu\n          printf \'%s\\n\' "$DRIVER_SHA" | grep -Eqx \'[0-9a-f]{40}\'\n          driver="$RUNNER_TEMP/signer_history_ci.py"\n          git cat-file blob "$DRIVER_SHA:scripts/signer_history_ci.py" > "$driver" 2>/dev/null || git cat-file blob HEAD:scripts/signer_history_ci.py > "$driver"\n          python3 -I -B "$driver" --repo-root "$GITHUB_WORKSPACE"\n'
 
 
 def _unique(pairs):
@@ -222,6 +229,10 @@ def workflow_errors(text):
     return [] if text == WORKFLOW else ["non-rust-delivery.yml: fixed frontend job, commands, triggers or Actions differ"]
 
 
+def signer_workflow_errors(text):
+    return [] if text == SIGNER_WORKFLOW else ["signer-history.yml: fixed job, commands, triggers or Actions differ"]
+
+
 def _inventory(root, directory, suffix=None):
     start = root
     for part in PurePosixPath(directory).parts:
@@ -264,6 +275,7 @@ def inspect_contract(root):
         for path in CI_PATHS:
             _regular(root, path)
         errors.extend(workflow_errors(_regular(root, WORKFLOW_PATH).decode()))
+        errors.extend(signer_workflow_errors(_regular(root, SIGNER_WORKFLOW_PATH).decode()))
     except (OSError, ValueError, TypeError, UnicodeError) as error:
         errors.append(str(error))
     try:

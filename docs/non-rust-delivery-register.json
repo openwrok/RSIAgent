@@ -55,6 +55,7 @@
         "scripts/non_rust_delivery.py",
         "scripts/restore_backup.py",
         "scripts/sampler_sha256_rank.py",
+        "scripts/signer_history_ci.py",
         "scripts/signer_registry.py",
         "scripts/signer_root.py",
         "scripts/signflip_descriptive.py",
@@ -76,6 +77,7 @@
         "scripts/test_restore_backup.py",
         "scripts/test_sampler_sha256_rank.py",
         "scripts/test_signer_anchor.py",
+        "scripts/test_signer_history_ci.py",
         "scripts/test_signer_registry.py",
         "scripts/test_signflip_descriptive.py",
         "scripts/test_validate_budget_authorization.py",
@@ -94,6 +96,7 @@
         ".github/workflows/dependency-audit.yml",
         ".github/workflows/non-rust-delivery.yml",
         ".github/workflows/offline-build-kit.yml",
+        ".github/workflows/signer-history.yml",
         "docs/ci-egress-register.json",
         "docs/non-rust-delivery-register.json"
       ],
