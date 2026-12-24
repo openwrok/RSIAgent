@@ -91,14 +91,14 @@ CLI（`apps/rsia`）はエージェントツール面と認証付き管理・レ
 - `rsia manage <operation>` — 認証付きの管理・進化ジョブを投入または照会（`--url` のデフォルトは `http://127.0.0.1:7788`。環境変数 `RSIA_MANAGEMENT_TOKEN` を読み込み、`--request-file` と `--job-id` をサポート）。
 - `rsia review --kind <typed_candidate|stage_fact|formal_report> --id <id> [--detail metadata|exact]` — 認証付き読み取り専用 `Role::Admin` 経路で保存済み候補・ステージファクト・公式レポートを閲覧（環境変数 `RSIA_MANAGEMENT_TOKEN` を使用し、`RSIA_ADMIN_TOKEN` と一致が必要）。
 
-### 4. 標準 7 ステップ・ホストループ
+### 4. 目標の 7 ステップ・ホストループ
 
 1. **ランタイム起動** — stdio MCP（`rsia mcp`）またはローカル HTTP（`rsia serve`）で RSIAgent を起動し、MCP ハンドシェイクまたは `/healthz`・`/v1/health` で準備完了を確認。  
-2. **Prepare（スナップショット生成）** — タスク目標とホスト機能を渡し、バージョン固定のアクティブスキルスナップショットを取得。  
+2. **Prepare（スナップショット生成）** — タスク目標とホスト機能を渡し、バージョン固定のアクティブスキルスナップショットを取得。このバージョンでは、同梱の `rsia serve` と `rsia mcp` は現行形式で登録されたリリースを配信しないため、そのスナップショットにはスキルが含まれません。  
 3. **タスク実行** — 進化経路によるブロックなしで、ホストエージェント内でタスクを実行。  
 4. **Feedback（フィードバック記録）** — 実行結果と失敗カテゴリ（推論、ドメイン知識、ツール使用など）を報告。  
 5. **Proposal（候補提案）** — 学習可能な失敗から、根拠・適用境界・反例を備えた有界な候補資産を生成。  
-6. **Evaluate & Release（評価・リリース）** — 独立 `Evaluator` の受入判定 → `Approved` → `Canary` → `Active`。  
+6. **Evaluate & Release（評価・リリース）** — 独立 `Evaluator` の受入判定 → `Approved` → `Canary` → `Active`。このバージョンでは、評価の実行とリリースの配信には独自のホストが必要です。  
 7. **Application（適用レシート）** — 各実行でどのスキルが提示・添付・使用されたかをホストが報告し、ランタイムがそれを保存します。検証済みの効果は記録しません。
 
 ### 5. リポジトリ構成
@@ -268,6 +268,7 @@ RSIAgent は `default_local_single_tenant` 保証ティアのもとで厳格な�
 - ソースの取り消し後における派生テキストの完全な削除（[docs/known-limits.md](docs/known-limits.md) の「Revocation cleanup」を参照）
 - 親が別のリリースである候補の正式な評価または有効化（対応するのは親が `EmptyRoot` の候補のみ）
 - 同梱プログラムだけで正式な評価を最後まで行うこと：`rsia` と `formal_local_host` は登録、ステージング、チケット発行はできますが、評価の実行はできません（[docs/known-limits.md](docs/known-limits.md) の「Who is affected」を参照）
+- 正式な評価を経たリリースを、同梱の `rsia serve` や `rsia mcp` で配信すること：現行形式で登録されたリリースには独自のホストが必要です（[docs/known-limits.md](docs/known-limits.md) の「Delivering a release」を参照）
 - スキルごとの検証済みの効果：適用レシートが記録するのは提示・添付・使用のみです
 
 ---

@@ -286,12 +286,12 @@ RSIA_MANAGEMENT_TOKEN="$RSIA_ADMIN_TOKEN" \
 
 Because `rsia` bootstraps with `model_id = "disabled"` and `CapabilityLevel::ToolOnly`, it incurs **zero external LLM API charges**. Your host agent drives the online loop using its own model quota:
 
-1. **`evo_prepare`**: Pass `{request_key, goal, capabilities}` → receive a version-locked active skill snapshot and `run_id`.
+1. **`evo_prepare`**: Pass `{request_key, goal, capabilities}` → receive a `run_id` and a fixed snapshot. With the shipped `rsia serve` and `rsia mcp`, an empty `skills` list is the normal answer, not an error. Do not tell the user that proposals will come back as skills: a release registered in the current formats can only be delivered by a custom host. If every call with a new `request_key` returns `conflict` without `details`, do not keep retrying; read "Delivering a release" in https://github.com/openwrok/RSIAgent/blob/main/docs/known-limits.md.
 2. **Execute task**: Your host completes the task normally without evolution blocking.
 3. **`evo_feedback`**: Record `{request_key, run_id, outcome, details, failure_class}`.
 4. **`evo_propose`**: When a reusable lesson/fix emerges, the host drafts and submits a bounded candidate (`{request_key, run_id, kind, parent_snapshot, hypothesis, applicability, counterexample, content, evidence_refs, required_capabilities, dependencies}`). Proposals **never self-approve**.
 5. **`evo_inspect`**: Read authorized redacted objects (`{kind, id}`) in the caller's fixed scope.
-6. **Independent Governance (`Admin` / `Evaluator`)**: Inspect candidates via `rsia review` and manage lifecycle transitions via `rsia manage` before any candidate becomes `Active`.
+6. **Independent Governance (`Admin`)**: Inspect stored candidates with `rsia review`. The shipped programs cannot take a proposal to `Active`: `rsia manage` refuses the `release.*` operations with `management_operation_plane_mismatch`, and running a formal evaluation needs a custom host.
 
 > **Known Phase-1 Boundaries**:
 > - `development.probe_compose.{enable,disable}` (`HS01`) is **OFF by default** and requires explicit opt-in via management operations.

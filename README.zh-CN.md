@@ -91,14 +91,14 @@ CLI 入口（`apps/rsia`）将模型工具面与管理审阅面严格分离（�
 - `rsia manage <operation>` — 提交或查询经鉴权的管理与演进作业（`--url` 默认 `http://127.0.0.1:7788`；仅从环境变量读取 `RSIA_MANAGEMENT_TOKEN`，支持 `--request-file` 与 `--job-id`）。
 - `rsia review --kind <typed_candidate|stage_fact|formal_report> --id <id> [--detail metadata|exact]` — 通过只读 `Role::Admin` 安全通道审阅已存候选、阶段事实与正式报告（从环境变量读取 `RSIA_MANAGEMENT_TOKEN`，须对应 `RSIA_ADMIN_TOKEN`）。
 
-### 4. 标准宿主闭环（7 步受控演进）
+### 4. 目标宿主闭环（7 步受控演进）
 
 1. **启动运行时**：以 stdio MCP（`rsia mcp`）或本地 HTTP（`rsia serve`）方式挂载 RSIAgent，并通过握手或 `/healthz` & `/v1/health` 核验就绪状态。  
-2. **Prepare（快照装配）**：传入任务目标与宿主能力，获取当前版本锁定的活跃技能快照。  
+2. **Prepare（快照装配）**：传入任务目标与宿主能力，获取当前版本锁定的活跃技能快照。本版本随附的 `rsia serve` 与 `rsia mcp` 不送达以现行格式登记的发布，因此其快照不含技能。  
 3. **执行业务任务**：宿主智能体在自身环境中完成编码、分析或工具调用。  
 4. **Feedback（反馈归类）**：上报执行结果与失败类别（推理、领域知识、工具调用等）。  
 5. **Proposal（候选提炼）**：从可学习失败中生成携带证据、适用面与反例的有界候选资产。  
-6. **Evaluation & Release（验收与发布）**：独立 Evaluator 验收通过 → 审批（Approved）→ 灰度（Canary）→ 激活（Active）。  
+6. **Evaluation & Release（验收与发布）**：独立 Evaluator 验收通过 → 审批（Approved）→ 灰度（Canary）→ 激活（Active）。本版本中，执行评测与送达发布都需要自写宿主。  
 7. **Application（生效回执）**：宿主上报每次运行中哪些技能被提供、挂载和使用，运行时予以保存；不记录已验证的收益。
 
 ### 5. 仓库结构
@@ -265,6 +265,7 @@ RSIAgent 在默认档（`default_local_single_tenant`）下按严格证据门禁
 - 来源撤销后彻底清除派生正文（见 [docs/known-limits.md](docs/known-limits.md) 中的「Revocation cleanup」）
 - 对父版本是另一个发布的候选进行正式评测或激活：仅支持父版本为 `EmptyRoot` 的候选
 - 仅用随附程序完成一次完整的正式评测：`rsia` 与 `formal_local_host` 可以注册、暂存和签发评测票据，但无法执行评测（见 [docs/known-limits.md](docs/known-limits.md) 的「Who is affected」一节）
+- 经随附的 `rsia serve` 或 `rsia mcp` 送达经过正式评测的发布：以现行格式登记的发布需要自写宿主（见 [docs/known-limits.md](docs/known-limits.md) 的「Delivering a release」一节）
 - 每个技能的已验证收益：生效回执只记录提供、挂载和使用
 
 ---

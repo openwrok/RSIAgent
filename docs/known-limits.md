@@ -14,12 +14,13 @@ These can lose data or block an instance for good.
 - **Record one throwaway revocation in each namespace before real use.** Until a namespace has its watermark (a counter that the first revocation in a namespace creates), backup, restore and evaluation steps are refused. Do it first, because a later revocation makes staged candidates and releases unusable. See [the steps](#start-each-namespace-with-one-throwaway-revocation).
 - **Do not issue evaluation tickets you cannot run.** A ticket is the permission to run one evaluation on protected test tasks, and issuing it uses them up. See [What can be evaluated](#what-can-be-evaluated).
 - **Keep the old authority program while you may need to roll back.** A new build cannot roll back releases approved under the old one. See [Registrations and builds](#registrations-and-builds).
+- **Do not activate a release under the `profile_id` `default` in a namespace that `rsia serve` or `rsia mcp` uses.** If the release was registered in the current formats, these programs then refuse every new `evo_prepare` call in that namespace, and no command takes the activation back. See [Delivering a release](#delivering-a-release).
 
 ## Who is affected
 
 The **shipped programs** are the `rsia` command (`serve`, `mcp`, `manage`, `review`), `formal_local_host` and `scripts/restore_backup.py`. A **custom host** is a program you build on the library.
 
-The shipped programs cannot complete a formal evaluation from start to finish. They can register, stage an already compiled package, and issue a ticket. They stop at `formal_local_host execute`, which is refused with `data_directory_insecure`. The later commands (`grade`, `finalize`, `approve`, `canary`, `activate`) exist but have nothing to work on without an execution. Compiling a package and running the evaluation need a custom host. Changing file ownership by hand is not tested.
+The shipped programs cannot complete a formal evaluation from start to finish. They can register, stage an already compiled package, and issue a ticket. They stop at `formal_local_host execute`, which is refused with `data_directory_insecure`. The later commands (`grade`, `finalize`, `approve`, `canary`, `activate`) exist but have nothing to work on without an execution. Compiling a package and running the evaluation need a custom host. So does delivering a release that was registered in the current record formats: see [Delivering a release](#delivering-a-release). Changing file ownership by hand is not tested.
 
 | Section | Affects |
 |---|---|
@@ -117,6 +118,21 @@ Read this section before you rely on any backup. `restore_backup.py` accepts a b
 - **Monitoring diagnoses (custom hosts).** A candidate that depends on a tool-only monitoring diagnosis cannot be staged for evaluation.
 - **Old provider registrations.** Provider registrations of the old `v1` or `v2` schema cannot run evaluations on any host; register a `v3` provider.
 
+### Delivering a release
+
+These items concern the shipped programs too.
+
+- **`rsia serve` and `rsia mcp` do not deliver releases registered in the current formats.** These are a host in the format `rsia.registered_formal_host.v2` and a profile in the format `rsia.frozen_compiler_profile.v2`. A release is delivered only in the environment written in its profile, and that environment includes the tool definitions. A formal host is registered without tools, while the shipped programs always present their four tools, so the two never match. As long as no release is active under `default`, `evo_prepare` returns an empty `skills` list and `no_active_release_zero_skill_baseline` in `limitations`. To deliver a release, a custom host calls the library function `HostService::prepare_complete` with the registered environment. The library's HTTP and MCP adapters cannot be used for this, for the same reason.
+- **An activation under `default` cannot be taken back.** `rsia serve` and `rsia mcp` always use the `profile_id` `default`. If the release active there does not match their environment, every `evo_prepare` with a new `request_key` is answered with `conflict`, without `details`. Nothing is logged, and `/v1/health` still answers 200. The refused calls do not use up run places. No command clears the active release; a rollback only switches to an earlier release. Give the profile of a custom host another `profile_id`: a release that is active under another `profile_id` does not affect the shipped programs. If it has already happened, start `rsia` with another `--namespace` or with a new data directory. It starts empty there and does not see the runs and skills of the old namespace. These stay in the database, and a custom host can still deliver the release from the old namespace.
+
+  No shipped command shows the active release. To look it up, run this in the data directory:
+
+  ```sh
+  sqlite3 -readonly rsia.sqlite3 "SELECT namespace, json_extract(body,'$.active_release_id') FROM objects WHERE id='profile-pointer-default'"
+  ```
+
+- **A profile in the older `v1` format does not show where its release was evaluated.** The operator commands still accept `rsia.frozen_compiler_profile.v1`. Its `environment_digest` is not compared with the registered host; it is taken on the administrator's word. Such a release can be delivered in an environment in which it was never evaluated, and its evaluation report says nothing about that environment. Register new hosts and profiles in the `v2` formats only.
+
 ### After revocation, activation or rollback
 
 - **Every release must be replaced after a revocation.** Any revocation stops the existing releases of the whole namespace, also those unrelated to the revoked source. They do not become usable again: evaluate and promote a changed package.
@@ -128,7 +144,18 @@ Read this section before you rely on any backup. `restore_backup.py` accepts a b
 These items concern the shipped programs too.
 
 - **A `profile_id` is tied to one registration.** Freezing a `profile_id` to a different registration permanently stops delivery of every release issued under the previous one. Freezing the earlier registration again does not restore it. Use a new `profile_id`.
-- **A host registration is bound to one build of the authority program.** After you change the build, register the host, the provider and the resource meter again under new ids, freeze a new `profile_id` that names them, and authorize a new `EmptyRoot` for it. Packages must then be compiled and staged again. The new build cannot finish open evaluations of the old registration, nor approve, activate or roll back its releases; delivery of active releases continues. Finish open evaluations first, and keep the old authority program as long as you may need to roll back.
+- **A host registration is bound to one build of the authority program.** The new build does not start with the old host record. After you change the build:
+  1. Finish open evaluations with the old program. The new build cannot finish them, and it cannot approve, activate or roll back releases of the old registration. Keep the old program as long as you may need to roll back.
+  2. Choose a new `profile_id`. Whenever the authority program runs, stop every other program that uses the data directory: only one can hold it, and the second one does not start (`conflict`).
+  3. Register the host with the new code digests **and the new `profile_id` in its system snapshot**. Its id is computed from the record; the principal set must name it. The old host record stays.
+  4. Register the provider and the resource meter again, under new ids and for the new host.
+  5. Freeze the new `profile_id`, then authorize a new `EmptyRoot` for it.
+  6. Compile, stage, evaluate, approve and activate again. The first package starts from the empty root; an old release cannot be its parent.
+  7. Only then let your host ask for the new `profile_id`. Before that it gets no skills; the answer only lists `no_active_release_zero_skill_baseline` under `limitations`.
+
+  If freezing the new `profile_id` is refused as `forbidden`, check the `profile_id` in the host record. **Do not freeze the old `profile_id` instead:** that succeeds and permanently stops its releases.
+
+  Your host can still deliver releases under the old `profile_id`, as long as it sends the same system snapshot (host version, model, tools) as before.
 - **A provider registration is bound to one version of the engine's authority source.** Only a build with an identical `formal_authority.rs` can register that record, freeze a profile with it, connect to the provider, issue a ticket or start an execution. For another build, `rsia manage evaluation.start` reports `conflict`, and a `formal_local_host` `operator` command reports `forbidden`. Both codes have other causes too. To check for this one, compare the record's `transport_code_digest` with the SHA-256 of `crates/evo-engine/src/formal_authority.rs` in the source your programs were built from. If they differ, follow the steps in the previous item, or keep using programs built from the old source. The new provider record needs new values for `transport_code_digest` (also inside `model_identity_material`) and `model_digest`. No shipped program computes them; the library function `RegisteredExternalProviderV3::from_configuration` does.
 
   No shipped command shows the stored record. Read its digest from the database in the data directory:
@@ -137,7 +164,7 @@ These items concern the shipped programs too.
   sqlite3 -readonly rsia.sqlite3 "SELECT id, json_extract(body,'$.transport_code_digest') FROM objects WHERE json_extract(body,'$.schema_version')='rsia.registered_external_provider.v3'"
   ```
 
-- **Releases evaluated with an older provider registration** can still be read and delivered. Registering the provider again does not touch them. Freezing a new version of the same `profile_id` with the new provider stops them (see the first item of this section).
+- **Releases evaluated with an older provider registration** can still be read, and delivered by a custom host. Registering the provider again does not touch them. Freezing a new version of the same `profile_id` with the new provider stops them (see the first item of this section).
 - **Optimization calls outside formal evaluation** can still be compiled by another build on an old profile, and a custom host can run them through its own model transport. Their results cannot get a ticket, so check the build before you spend money.
-- **A repeated command is refused as `forbidden` although the credential is right.** Often nothing is damaged: the answer is the same when an id is sent again with different content, and when `bootstrap` is repeated after the authority program was restarted. If the first command succeeded, do not repeat it. Otherwise the record that the first command stored may be damaged; it is not replaced. Send the command again with a new id. For `freeze_profile` use a new `profile_id` as well, or the existing releases stop. Whatever names the old id must also be made again with the new one: a profile names its host and provider, an evaluation names its candidate.
+- **A repeated command is refused as `forbidden` although the credential is right.** Often nothing is damaged: the answer is the same when an id is sent again with different content, and when `bootstrap` is repeated after the authority program was restarted. If the first command succeeded, do not repeat it. Otherwise the record that the first command stored may be damaged; it is not replaced. Send the command again with a new id. For `freeze_profile` use a new `profile_id` as well, or the existing releases stop; a new `profile_id` also needs a new host registration (see the host item above). Whatever names the old id must also be made again with the new one: a profile names its host and provider, an evaluation names its candidate.
 - **Damage from repeated commands in earlier builds is not repaired.** If an earlier build ran the same registration command twice, what depended on the first run stays unusable. Restore a backup taken before the repeat, if the restore accepts it (this path has not been tested), or promote a new, different candidate. After such a promotion the earlier releases stay unreadable and cannot be rollback targets.

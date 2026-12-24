@@ -91,14 +91,14 @@ CLI 入口（`apps/rsia`）將智能體工具面與管理審閱面嚴格分離�
 - `rsia manage <operation>` — 提交或查詢經身分驗證的管理與演進作業（`--url` 預設 `http://127.0.0.1:7788`；僅從環境變數讀取 `RSIA_MANAGEMENT_TOKEN`，支援 `--request-file` 與 `--job-id`）。
 - `rsia review --kind <typed_candidate|stage_fact|formal_report> --id <id> [--detail metadata|exact]` — 透過唯讀 `Role::Admin` 安全通道審閱已存候選、階段事實與正式報告（從環境變數讀取 `RSIA_MANAGEMENT_TOKEN`，須對應 `RSIA_ADMIN_TOKEN`）。
 
-### 4. 標準宿主閉環（7 步受控演進）
+### 4. 目標宿主閉環（7 步受控演進）
 
 1. **啟動執行時期**：以 stdio MCP（`rsia mcp`）或本機 HTTP（`rsia serve`）掛載 RSIAgent，並透過 MCP 握手或 `/healthz` 與 `/v1/health` 確認就緒狀態。  
-2. **Prepare（快照裝配）**：提交任務目標與宿主能力，取得目前版本鎖定的活躍技能快照。  
+2. **Prepare（快照裝配）**：提交任務目標與宿主能力，取得目前版本鎖定的活躍技能快照。本版本隨附的 `rsia serve` 與 `rsia mcp` 不送達以現行格式登記的發布，因此其快照不含技能。  
 3. **執行業務任務**：宿主智能體於自身環境中完成編碼、分析或工具呼叫，不受進化路徑阻塞。  
 4. **Feedback（回饋歸類）**：回報執行結果與失敗類別（推理、領域知識、工具呼叫等）。  
 5. **Proposal（候選提煉）**：從可學習失敗中產出攜帶證據、適用邊界與反例的有界候選資產。  
-6. **Evaluation & Release（驗收與發布）**：獨立 `Evaluator` 驗收通過 → 審批（`Approved`）→ 灰階（`Canary`）→ 啟用（`Active`）。  
+6. **Evaluation & Release（驗收與發布）**：獨立 `Evaluator` 驗收通過 → 審批（`Approved`）→ 灰階（`Canary`）→ 啟用（`Active`）。本版本中，執行評估與送達發布都需要自行編寫的宿主。  
 7. **Application（生效回執）**：宿主回報每次執行中哪些技能被提供、掛載與使用，執行時期予以儲存；不記錄已驗證的效益。
 
 ### 5. 儲存庫結構
@@ -265,6 +265,7 @@ RSIAgent 在預設保證層級（`default_local_single_tenant`）下依嚴格證
 - 來源撤銷後徹底清除派生內文（見 [docs/known-limits.md](docs/known-limits.md) 中的「Revocation cleanup」）
 - 對父版本是另一個發布的候選進行正式評估或啟用：僅支援父版本為 `EmptyRoot` 的候選
 - 僅用隨附程式完成一次完整的正式評估：`rsia` 與 `formal_local_host` 可以註冊、暫存並簽發評估票據，但無法執行評估（見 [docs/known-limits.md](docs/known-limits.md) 的「Who is affected」一節）
+- 經隨附的 `rsia serve` 或 `rsia mcp` 送達經過正式評估的發布：以現行格式登記的發布需要自行編寫的宿主（見 [docs/known-limits.md](docs/known-limits.md) 的「Delivering a release」一節）
 - 每個技能的已驗證效益：生效回執只記錄提供、掛載與使用
 
 ---

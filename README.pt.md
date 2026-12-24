@@ -94,11 +94,11 @@ A CLI (`apps/rsia`) separa estritamente as superfícies de ferramentas do agente
 ### 4. Loop host alvo em 7 passos
 
 1. **Iniciar o runtime** — executar o RSIAgent por stdio MCP (`rsia mcp`) ou HTTP local (`rsia serve`) e validar prontidão via handshake MCP ou `/healthz` & `/v1/health`.  
-2. **Prepare** — enviar objetivo da tarefa + capacidades do host → receber um snapshot com versão travada das habilidades ativas.  
+2. **Prepare** — enviar objetivo da tarefa + capacidades do host → receber um snapshot com versão travada das habilidades ativas. Nesta versão, os programas incluídos `rsia serve` e `rsia mcp` não entregam releases registrados nos formatos atuais, portanto o snapshot deles não contém habilidades.  
 3. **Executar tarefa** — executar a tarefa dentro do seu agente host sem bloqueio do caminho de evolução.  
 4. **Feedback** — reportar resultado e classe de falha (raciocínio, conhecimento de domínio, uso de ferramentas etc.).  
 5. **Proposal** — falhas aprendíveis geram candidatos limitados com evidências, limites de aplicabilidade e contraexemplos.  
-6. **Evaluate & Release** — aceitação independente por `Evaluator` → `Approved` → `Canary` → `Active`.  
+6. **Evaluate & Release** — aceitação independente por `Evaluator` → `Approved` → `Canary` → `Active`. Nesta versão, executar a avaliação e entregar o release exigem um host próprio.  
 7. **Recibos de aplicação** — o host informa quais habilidades foram oferecidas, anexadas e usadas em cada execução, e o runtime armazena essa informação. Nenhum benefício verificado é registrado.
 
 ### 5. Estrutura do repositório
@@ -268,6 +268,7 @@ Este repositório é um **runtime e superfície de contratos**, não uma base de
 - Remoção completa do texto derivado após a revogação de uma fonte (veja "Revocation cleanup" em [docs/known-limits.md](docs/known-limits.md))
 - Avaliação formal ou ativação de um candidato cujo pai é outro release: só há suporte a candidatos com pai `EmptyRoot`
 - Uma avaliação formal completa só com os programas incluídos: `rsia` e `formal_local_host` podem registrar, fazer staging e emitir tickets, mas não executar a avaliação (veja "Who is affected" em [docs/known-limits.md](docs/known-limits.md))
+- A entrega de um release avaliado formalmente por meio dos programas incluídos `rsia serve` ou `rsia mcp`: um release registrado nos formatos atuais exige um host próprio (veja "Delivering a release" em [docs/known-limits.md](docs/known-limits.md))
 - Um benefício verificado por habilidade: os recibos de aplicação registram apenas oferecida, anexada e usada
 
 ---

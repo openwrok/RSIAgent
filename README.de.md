@@ -91,14 +91,14 @@ Die CLI (`apps/rsia`) trennt Agent-Werkzeugschnittstellen strikt von authentifiz
 - `rsia manage <operation>` — übermittelt oder inspiziert authentifizierte Verwaltungs- und Evolutionsjobs (`--url` standardmäßig `http://127.0.0.1:7788`; liest `RSIA_MANAGEMENT_TOKEN` aus der Umgebung; unterstützt `--request-file` und `--job-id`).
 - `rsia review --kind <typed_candidate|stage_fact|formal_report> --id <id> [--detail metadata|exact]` — prüft gespeicherte Kandidaten, Stage-Fakten und formale Berichte über den authentifizierten Nur-Lese-Pfad `Role::Admin` (liest `RSIA_MANAGEMENT_TOKEN`, passend zu `RSIA_ADMIN_TOKEN`).
 
-### 4. Standard-7-Schritte-Host-Schleife
+### 4. Angestrebte 7-Schritte-Host-Schleife
 
 1. **Laufzeit starten** — RSIAgent via stdio MCP (`rsia mcp`) oder lokalem HTTP (`rsia serve`) starten und Bereitschaft über MCP-Handshake oder `/healthz` & `/v1/health` prüfen.  
-2. **Prepare** — Aufgabenziel + Host-Fähigkeiten übermitteln → versionsfixierten aktiven Skill-Snapshot erhalten.  
+2. **Prepare** — Aufgabenziel + Host-Fähigkeiten übermitteln → versionsfixierten aktiven Skill-Snapshot erhalten. In dieser Version liefern die mitgelieferten `rsia serve` und `rsia mcp` keine Releases aus, die in den aktuellen Formaten registriert sind; ihr Snapshot enthält daher keine Skills.  
 3. **Aufgabe ausführen** — Aufgabe im Host-Agenten ohne Blockierung durch den Evolutionspfad ausführen.  
 4. **Feedback** — Ergebnis und Fehlerklasse melden (Schlussfolgern, Domänenwissen, Werkzeugnutzung usw.).  
 5. **Proposal** — Lernbare Fehler erzeugen begrenzte Kandidaten mit Evidenz, Anwendungsbereich und Gegenbeispielen.  
-6. **Evaluate & Release** — Unabhängige `Evaluator`-Abnahme → `Approved` → `Canary` → `Active`.  
+6. **Evaluate & Release** — Unabhängige `Evaluator`-Abnahme → `Approved` → `Canary` → `Active`. Das Ausführen der Evaluation und das Ausliefern des Releases erfordern in dieser Version einen eigenen Host.  
 7. **Application-Belege** — Der Host meldet, welche Skills jedem Lauf angeboten, angehängt und von ihm verwendet wurden, und die Runtime speichert das. Ein verifizierter Nutzen wird nicht festgehalten.
 
 ### 5. Repository-Struktur
@@ -268,6 +268,7 @@ Dieses Repository ist eine **Laufzeit- und Vertragsschicht** — keine Codebasis
 - Vollständige Entfernung abgeleiteten Texts nach dem Widerruf einer Quelle (siehe „Revocation cleanup“ in [docs/known-limits.md](docs/known-limits.md))
 - Formale Evaluation oder Aktivierung eines Kandidaten, dessen Parent ein anderes Release ist: Unterstützt werden nur Kandidaten mit `EmptyRoot`-Parent
 - Eine vollständige formale Evaluation allein mit den mitgelieferten Programmen: `rsia` und `formal_local_host` können registrieren, stagen und Tickets ausstellen, die Evaluation aber nicht ausführen (siehe „Who is affected“ in [docs/known-limits.md](docs/known-limits.md))
+- Die Auslieferung eines formal evaluierten Releases über die mitgelieferten `rsia serve` oder `rsia mcp`: Ein in den aktuellen Formaten registriertes Release erfordert einen eigenen Host (siehe „Delivering a release“ in [docs/known-limits.md](docs/known-limits.md))
 - Ein verifizierter Nutzen pro Skill: Anwendungsbelege halten nur „angeboten“, „angehängt“ und „verwendet“ fest
 
 ---

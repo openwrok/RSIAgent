@@ -91,14 +91,14 @@ CLI(`apps/rsia`)는 에이전트 도구 표면과 인증된 관리·검토 작�
 - `rsia manage <operation>` — 인증된 관리 및 진화 작업을 제출하거나 조회합니다(`--url` 기본값 `http://127.0.0.1:7788`; 환경 변수 `RSIA_MANAGEMENT_TOKEN`을 읽으며 `--request-file`과 `--job-id` 지원).
 - `rsia review --kind <typed_candidate|stage_fact|formal_report> --id <id> [--detail metadata|exact]` — 인증된 읽기 전용 `Role::Admin` 검토 경로를 통해 저장된 후보, 스테이지 팩트, 공식 보고서를 조회합니다(`RSIA_ADMIN_TOKEN`과 일치하는 `RSIA_MANAGEMENT_TOKEN` 사용).
 
-### 4. 표준 7단계 호스트 루프
+### 4. 목표 7단계 호스트 루프
 
 1. **런타임 시작** — stdio MCP(`rsia mcp`) 또는 로컬 HTTP(`rsia serve`)로 RSIAgent를 실행하고 MCP 핸드셰이크 또는 `/healthz` & `/v1/health`로 준비 상태를 확인합니다.  
-2. **Prepare (스냅샷 조립)** — 작업 목표와 호스트 기능을 전달하여 버전이 고정된 활성 스킬 스냅샷을 수신합니다.  
+2. **Prepare (스냅샷 조립)** — 작업 목표와 호스트 기능을 전달하여 버전이 고정된 활성 스킬 스냅샷을 수신합니다. 이 버전에서 기본 제공 `rsia serve`와 `rsia mcp`는 현행 형식으로 등록된 릴리스를 전달하지 않으므로, 그 스냅샷에는 스킬이 없습니다.  
 3. **작업 실행** — 진화 경로의 차단 없이 호스트 에이전트 내부에서 실제 작업을 수행합니다.  
 4. **Feedback (피드백 보고)** — 실행 결과와 실패 유형(추론, 도메인 지식, 도구 사용 등)을 보고합니다.  
 5. **Proposal (후보 제안)** — 학습 가능한 실패로부터 근거, 적용 범위, 반례를 포함한 경계 지어진 후보를 생성합니다.  
-6. **Evaluate & Release (평가 및 배포)** — 독립 `Evaluator` 승인 → `Approved` → `Canary` → `Active`.  
+6. **Evaluate & Release (평가 및 배포)** — 독립 `Evaluator` 승인 → `Approved` → `Canary` → `Active`. 이 버전에서 평가 실행과 릴리스 전달에는 직접 작성한 호스트가 필요합니다.  
 7. **Application (적용 영수증)** — 각 실행에서 어떤 스킬이 제공, 첨부, 사용되었는지를 호스트가 보고하면 런타임이 이를 저장합니다. 검증된 효과는 기록하지 않습니다.
 
 ### 5. 저장소 구조
@@ -268,6 +268,7 @@ RSIAgent는 `default_local_single_tenant` 보장 티어 아래에서 엄격한 �
 - 소스 철회 후 파생 텍스트의 완전한 삭제([docs/known-limits.md](docs/known-limits.md)의 "Revocation cleanup" 참조)
 - 부모가 다른 릴리스인 후보의 정식 평가 또는 활성화: 부모가 `EmptyRoot`인 후보만 지원
 - 기본 제공 프로그램만으로 정식 평가를 끝까지 수행하는 것: `rsia`와 `formal_local_host`는 등록, 스테이징, 티켓 발급은 할 수 있지만 평가는 실행할 수 없습니다([docs/known-limits.md](docs/known-limits.md)의 "Who is affected" 참조)
+- 정식 평가를 거친 릴리스를 기본 제공 `rsia serve`나 `rsia mcp`로 전달하는 것: 현행 형식으로 등록된 릴리스에는 직접 작성한 호스트가 필요합니다([docs/known-limits.md](docs/known-limits.md)의 "Delivering a release" 참조)
 - 스킬별 검증된 효과: 적용 영수증은 제공, 첨부, 사용만 기록합니다
 
 ---

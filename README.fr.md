@@ -94,11 +94,11 @@ La CLI (`apps/rsia`) sépare strictement les surfaces d'outils agent des opérat
 ### 4. Boucle hôte cible en 7 étapes
 
 1. **Démarrer le runtime** — lancer RSIAgent via stdio MCP (`rsia mcp`) ou HTTP local (`rsia serve`), puis vérifier la disponibilité via la poignée de main MCP ou `/healthz` & `/v1/health`.  
-2. **Prepare** — soumettre l'objectif de tâche + les capacités hôte → recevoir un instantané figé des compétences actives.  
+2. **Prepare** — soumettre l'objectif de tâche + les capacités hôte → recevoir un instantané figé des compétences actives. Dans cette version, les programmes livrés `rsia serve` et `rsia mcp` ne délivrent pas les releases enregistrées dans les formats actuels ; leur instantané ne contient donc aucune compétence.  
 3. **Exécuter la tâche** — exécuter la tâche dans l'agent hôte sans blocage lié au chemin d'évolution.  
 4. **Feedback** — remonter le résultat et la classe d'échec (raisonnement, connaissances métier, utilisation d'outils, etc.).  
 5. **Proposal** — les échecs exploitables produisent des candidats bornés assortis de preuves, limites d'applicabilité et contre-exemples.  
-6. **Evaluate & Release** — acceptation indépendante par `Evaluator` → `Approved` → `Canary` → `Active`.  
+6. **Evaluate & Release** — acceptation indépendante par `Evaluator` → `Approved` → `Canary` → `Active`. Dans cette version, exécuter l'évaluation et délivrer la release nécessitent un hôte personnalisé.  
 7. **Reçus d'application** — l'hôte signale quelles compétences ont été proposées, jointes et utilisées à chaque exécution, et le runtime l'enregistre. Aucun bénéfice vérifié n'est consigné.
 
 ### 5. Organisation du dépôt
@@ -268,6 +268,7 @@ Ce dépôt constitue un **runtime et une surface contractuelle**, non une base d
 - Suppression complète du texte dérivé après la révocation d'une source (voir « Revocation cleanup » dans [docs/known-limits.md](docs/known-limits.md))
 - Évaluation formelle ou activation d'un candidat dont le parent est une autre release : seuls les candidats ayant un parent `EmptyRoot` sont pris en charge
 - Une évaluation formelle complète avec les seuls programmes livrés : `rsia` et `formal_local_host` peuvent enregistrer, mettre en staging et émettre des tickets, mais pas exécuter l'évaluation (voir « Who is affected » dans [docs/known-limits.md](docs/known-limits.md))
+- La délivrance d'une release évaluée formellement par les programmes livrés `rsia serve` ou `rsia mcp` : une release enregistrée dans les formats actuels nécessite un hôte personnalisé (voir « Delivering a release » dans [docs/known-limits.md](docs/known-limits.md))
 - Un bénéfice vérifié par compétence : les reçus d'application n'enregistrent que « proposée », « jointe » et « utilisée »
 
 ---
