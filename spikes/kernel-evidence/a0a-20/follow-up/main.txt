@@ -1,0 +1,15 @@
+fmt rc=0
+clippy rc=0
+build-inputs rc=0
+ledger rc=0
+lib rc=101
+provider_source_history_v42 rc=0 ok. 9 passed; 0 failed; 0 ignored; 0 measured; 
+streaming_evaluator rc=0 ok. 15 passed; 0 failed; 0 ignored; 0 measured;
+dispatch_management rc=0 ok. 34 passed; 0 failed; 0 ignored; 0 measured;
+candidate_review rc=0 ok. 17 passed; 0 failed; 0 ignored; 0 measured;
+formal_candidate_dependency_binding_v42 rc=0 ok. 27 passed; 0 failed; 0 ignored; 0 measured;
+management_job_versions_v43 rc=0 ok. 8 passed; 0 failed; 0 ignored; 0 measured; 
+management_registry_boundary_v43 rc=0 ok. 12 passed; 0 failed; 0 ignored; 0 measured;
+formal_external_host_authority_v42 rc=0 ok. 18 passed; 0 failed; 0 ignored; 0 measured;
+exploration_recovery_counting_v42 rc=101 FAILED. 14 passed; 3 failed; 0 ignored; 0 measu
+MAIN-DONE

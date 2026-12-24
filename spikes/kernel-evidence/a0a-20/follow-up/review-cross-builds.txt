@@ -1,0 +1,55 @@
+== read kv
+STEP [A] stored record schema_version=rsia.authenticated_bundle.v3
+STEP [A] ticket status ok sha256=beb517b7521ced1436693543330736243ca64c5ff93ca8939447d44903586c80
+STEP [A] report view ok sha256=92d1e0899b07c5be7164a57637e4ec221cf56077da83d0f8f88d4cbd1e2efb15
+STEP [A] dependency closure ok nodes=206 sha256=299484ca8ab858ba191a43aed1dd74657a323f6fddc00e9ade706868dea1526a
+STEP [A] public prepare -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 16.65s
+== read kvv1
+STEP [A] stored record schema_version=rsia.authenticated_bundle.v3
+STEP [A] ticket status ok sha256=15c6097468849f6a5db5c00c0c3f764620501dd2455cde2b1742d4ffa75a37b8
+STEP [A] report view ok sha256=f1011efec57dc97e9efe2cf7e8425b82d30d6821174d8be84b9a249daa48d1fc
+STEP [A] dependency closure ok nodes=206 sha256=2cc956d0599f7c16fe0210645e07bd16986ca801ee0a9cb099ad15e4bf758cc8
+STEP [A] public prepare -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 16.16s
+== read nb
+STEP [A] stored record schema_version=rsia.authenticated_bundle.v3
+STEP [A] ticket status ok sha256=ef7a43782b9fc22a5fd47352e4bae5000c815f9f2863be4c51f76fcff6ba0643
+STEP [A] report view ok sha256=2108a520ab88165a6bab4666f40721bbb3b192a01948b04b4f76352ec87ffdf6
+STEP [A] dependency closure ok nodes=206 sha256=2bdac237f87e5eb515c3ddf09c3c1cced4a2dcd270783578be3754e6f6f99efb
+STEP [A] read frozen run R1 ok sha256=a7feaff4840de01de2a54e992a85aa9c3618ec1fa26c308f1d865b6353508246
+STEP [A] public prepare -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 20.75s
+== read pb
+STEP [A] stored record schema_version=rsia.authenticated_bundle.v3
+STEP [A] ticket status ok sha256=478d2649d9c0089f0d9d8b63ccec688bdbea58a8ccf1e41cd7f93968e02d72b1
+STEP [A] report view ok sha256=3946727851e4df481358b27f8ea496a9d8a6c8c57db144f1dd891fce9906576f
+STEP [A] dependency closure ok nodes=206 sha256=0bea6f03a78b8cb37fe629851aa99cb6cab24942b400f31329a53a129431d74f
+STEP [A] read frozen run R1 ok sha256=57379b8ba8e3f4a6c3ae2b29cef4a64acab229e01898285d008c709a5272ec2e
+STEP [A] public prepare -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 19.68s
+== read pbv1
+STEP [A] stored record schema_version=rsia.authenticated_bundle.v3
+STEP [A] ticket status ok sha256=02542fa66d8495b684a84b8a9b1720b9615aaa59762bdf195c61549c4e1f3ef3
+STEP [A] report view ok sha256=c3c2603ba7b412a2b43d518f457c446bdc2217e924d4baf1cf7e2949b2fc7011
+STEP [A] dependency closure ok nodes=206 sha256=573527c6618e82feb19ddaa933adfa39fb9f32db38ee4762c91c995870c9f49c
+STEP [A] read frozen run R1 ok sha256=1108d4cdbc168b02ca7dcd18d7913df6367d629d0e20070056567920383403ef
+STEP [A] public prepare -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 17.65s
+== issue kv
+STEP [issue] -> Err(Conflict("provider was registered by another build; register it again"))
+STEP [issue] tables unchanged=true
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.42s
+== task kv
+STEP [task] prepare_formal_task -> Err Conflict("provider was registered by another build; register it again")
+STEP [task] connect -> Err Conflict("provider was registered by another build; register it again")
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.44s
+== issue nb
+STEP [issue] -> Err(Conflict("provider was registered by another build; register it again"))
+STEP [issue] tables unchanged=true
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.44s
+== task nb
+STEP [task] prepare_formal_task -> Err Conflict("provider was registered by another build; register it again")
+STEP [task] connect -> Err Conflict("provider was registered by another build; register it again")
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.46s
+READ-DONE

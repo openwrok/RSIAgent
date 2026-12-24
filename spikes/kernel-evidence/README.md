@@ -94,5 +94,7 @@ Commit `4cdaa4b`, base `dbcad43`. The runs used the source before a last `cargo 
 | `new-tests.txt`, `streaming-verdicts.txt` | the new tests, and the slow suite at opt-level 2 |
 | `run-final.txt`, `run-final.sh` | static checks, and the targets that fail as root compared with the base commit |
 | `chain_harness.rs` | the test that generated the databases; it needs root |
+| `follow-up/main.txt`, `follow-up/mut.txt`, `follow-up/user.txt` and the three test logs | commit `688fde4`: the review follow-up on top of plan2:A0A-18, as root and as an ordinary user, with five more mutants |
+| `follow-up/review-*`, `follow-up/review_refreeze_and_repeat.rs` | the reviewer's runs on `4cdaa4b` merged with plan2:A0A-18, plus probes: the whole chain, nine resealed bindings, repeated registrations, a newer version of the same profile, and the saved databases read again |
 
 More runs, including recovery attempts on a damaged database, are on the branch `spike/p0-8-cleanup-gaps` under `spikes/p0-8/cleanup-gaps/evidence/`.
