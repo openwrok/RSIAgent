@@ -1,0 +1,40 @@
+baseline: df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6
+撤销清理对各记录类型的处理（crates/evo-storage/src/lifecycle.rs 的 cleanup_node_content：preserve 与 redact 两个 match，都不认的记 blocked_unknown_scope）。
+数据来源：经真实操作口批准→canary→激活后的库（正式路径夹具），按依赖边逐条计算“是否在来源 run 下游”。下游才会被撤销清理走到。
+路径缩写：E=crates/evo-engine/src。
+“自带程序”列：serve=出厂 rsia serve 能否写出；host=formal_local_host 能否写出；“段”=该记录在哪一段写出。
+formal_local_host 只走得到登记、冻结、空根、stage、签票；执行、报告、批准、激活走不到（集成窗口实测：execute 须以 host uid 直开主库，主库目录归 grader uid 且 0700，报 data_directory_insecure；.v1 供应商登记另会拒 LegacyUnboundSampling）。
+因此“执行后/评分后/签发后/批准后/激活后”的记录只有自写宿主代码或手工改过主库属主的部署能写出。
+
+类型（schema / record_kind）                         写入点                          下游  清理认可            内容归类与处理依据                          serve / host
+rsia.actual_formal_provider_capture.v1               E/formal_authority.rs:4819      是    否（首个卡住处）    含模型原始回复 provider_response_utf8 → 清  段：执行后  否 / 否
+rsia.independent_grade_capture.v1                    E/formal_authority.rs:5491      是    否                  id、摘要、pid/uid、评分工作目录 → 可保留  段：评分后  否 / 否
+rsia.issued_formal_authority.v3                      E/formal_authority.rs:5981      是    否                  id、摘要、闭包元数据；正文字节查无 → 可保留  段：签发后  否 / 否
+rsia.formal_parent_selection.v1（以发布为父）        E/formal_authority.rs:4173      是    否                  仅 id → 可保留  段：批准后  否 / 否
+rsia.formal_parent_selection.v1（EmptyRoot）         E/formal_authority.rs:3724      否    走不到              仅 id  段：空根（stage 前）  否 / 是
+rsia.release_candidate.v2                            E/release_store.rs:3175        是    redact              技能正文  段：stage  否 / 是
+rsia.authenticated_bundle.v2                         E/compiler.rs:574               否    名单里有，但走不到  技能正文全文（清理后仍可查询）  段：stage  否 / 是
+rsia.run_application.v3                              E/release_store.rs:1232         是    redact              送达的技能正文  段：激活后 prepare  含发布正文：否 / 否
+rsia.monitoring.environment.v2 tool_only_diagnostic  E/monitoring.rs:176             是    redact              运行诊断  段：记录应用时  是 / 否
+rsia.budget_call_ref.v1                              evo-storage/src/budget.rs:5729  是    preserve            账目引用  段：预算调用时  装配优化运行时后 / 执行段：否
+rsia.persistent_release.v1                           E/release_store.rs:1978 起      是    preserve            id、状态  段：批准后  否 / 否
+formal_evaluation_v2                                 E/streaming_evaluator.rs:4145   是    preserve            结论与摘要  段：签发后  否 / 否
+evaluation_ticket_v2                                 E/streaming_evaluator.rs:3101   是    preserve            id、摘要  段：签票  否 / 是
+execution_receipt_v2                                 E/streaming_evaluator.rs:3400   是    preserve            摘要、用量  段：执行后  否 / 否
+independent_grader_receipt_v2                        E/streaming_evaluator.rs:3727   是    preserve            摘要、分数  段：评分后  否 / 否
+evaluation_resource_evidence_v1                      E/streaming_evaluator.rs:4100   是    清理后正文已不在    清理前含候选正文与模型回复  段：finalize 后  否 / 否
+
+不在任何来源 run 下游（撤销清理不会走到）：
+evaluation_execution_output_v1、protected_holdout_v41、registered_evaluation_control_v41、evaluation_ticket_issue_receipt_v1、
+alpha_claim_reservation_v1、exposure_ledger_v1、persisted_compiler_binding.v2、registered_formal_host.v1、
+registered_external_provider.v1、registered_resource_instrumentation.v1、frozen_compiler_profile.v1、empty_root_authorization.v1、
+formal_principal_set_observation.v1、formal_profile_selection.v1、observed_principal_action.v1、observed_control_principal_action.v2、
+trusted_resource_meter.v1、complete_episode_cost.v1、host_surface_record.v2、host_application.v1（本数据中无下游边）、profile_pointer.v1。
+其中带来源派生内容的有两种：
+- authenticated_bundle.v2：技能正文全文（字节查命中）。
+- evaluation_execution_output_v1：output_utf8 是模型执行候选（及基线）后的输出原文（streaming_evaluator.rs:2063-2071）。它在清除名单里，
+  但走不到：边的方向是“执行回执 → 输出”（streaming_evaluator.rs:3407-3415），输出自己没有任何出边。
+  evidence/a-cleanup-four-types.txt 的字节查没有以输出原文为检索词，所以没有列出它；该文件里 complete 作业的节点清单中也没有它。
+  夹具每轮评测有 42 条，正文是 {"answer":"ok"} 一类短答案。
+
+静态名单差集的其余项（本数据里没有出现，未实测）：registered_external_provider.v2/v3、issued_formal_authority.v2、principal/登记类的历史版本。
