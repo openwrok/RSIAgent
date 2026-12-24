@@ -99,7 +99,7 @@ CLI 入口（`apps/rsia`）将模型工具面与管理审阅面严格分离（�
 4. **Feedback（反馈归类）**：上报执行结果与失败类别（推理、领域知识、工具调用等）。  
 5. **Proposal（候选提炼）**：从可学习失败中生成携带证据、适用面与反例的有界候选资产。  
 6. **Evaluation & Release（验收与发布）**：独立 Evaluator 验收通过 → 审批（Approved）→ 灰度（Canary）→ 激活（Active）。  
-7. **Application（生效回执）**：后续任务回传 `Returned → Attached → Observed → VerifiedBenefit` 闭环证据。
+7. **Application（生效回执）**：宿主上报每次运行中哪些技能被提供、挂载和使用，运行时予以保存；不记录已验证的收益。
 
 ### 5. 仓库结构
 
@@ -121,7 +121,7 @@ docs/               机器生成验证台账（generated-ledger.md）、实施�
 
 ## 核心架构：双环认知与受控进化
 
-传统 Agent 的「自我改进」往往停留在单次反射提示词拼接或只增不减的技能堆砌——不仅拉高在线时延，还会因错误经验混入导致检索漂移（Library Drift）。RSIAgent 借鉴认知科学的**双系统（System 1 快执行 + System 2 慢演进）**分工，将运行时划分为两条速率与权限截然不同的闭环：
+传统 Agent 的「自我改进」往往停留在单次反射提示词拼接或把越来越大的技能库整个注入上下文——不仅拉高在线时延，还会因带入嘈杂或相互冲突的指令而导致检索漂移（Library Drift）。RSIAgent 借鉴认知科学的**双系统（System 1 快执行 + System 2 慢演进）**分工，将运行时划分为两条速率与权限截然不同的闭环：
 
 ```text
 外部智能体 / 多宿主客户端 (Claude Code / Cursor / Codex / Antigravity / Custom Agents)
@@ -131,7 +131,7 @@ docs/               机器生成验证台账（generated-ledger.md）、实施�
 │ RSIAgent Runtime (Rust) — 一次部署 · 单一运行时 · 单写者 SQLite 数据面│
 │                                                                      │
 │  [System 1 · 在线快路径]  Prepare 快照装配 ──► 任务执行 ──► Feedback │
-│                           与 Application 四阶段回执（零进化阻塞）     │
+│                           与 Application 回执（零进化阻塞）           │
 │                                    │                                 │
 │                                    ▼ 不可信证据入库（单写者事实层）   │
 │  [System 2 · 离线慢演进]  可学习失败归因 ──► 回放 / 可选 Probe-Compose│
@@ -157,17 +157,17 @@ docs/               机器生成验证台账（generated-ledger.md）、实施�
 
 | 层级 | 记录内容 | 准入策略 | 核心结构与治理要求 |
 | --- | --- | --- | --- |
-| **事实层（Stage Facts & Receipts）** | 本次任务实际发生了什么：目标、工具轨迹、成功/失败分类、参数截断覆盖计数（`HS07`）、四阶段生效回执 | **零门槛完整留存**（Append-only 不可篡改事实） | 区分 `Returned → Attached → Observed → VerifiedBenefit` 四阶段回执，如实记录成功与失败证据 |
+| **事实层（Stage Facts & Receipts）** | 本次任务实际发生了什么：目标、工具轨迹、成功/失败分类、参数截断覆盖计数（`HS07`）、生效回执 | **零门槛完整留存**（只追加写入；撤销后的清理作业会清除相应正文） | 记录哪些技能被提供、挂载和使用（不记录已验证的收益），如实保留成功与失败结果 |
 | **资产层（Evolvable Assets）** | 下次遇到同类任务或同类改进瓶颈时可复用的**技能（Skill）**与**元改进策略（Improver）** | **高门槛受控准入**（须经反例校验与独立对照验收） | **Skill**：窄范围文本技能（证据 + 适用边界 + 反例）<br>**Improver**：可演进策略 JSON（`evo.strategy.v1`，改进「如何提炼、过滤和生成经验」） |
 
-- **双向血缘追溯与级联撤销**：每一份派生候选（`Skill` / `Improver`）及优化历史观察记录（`HS04`）均强绑定上游事实与证据 ID。上游证据一经撤销，由它派生的内容立即拒绝使用；随后由管理员运行清理作业，清除派生记录中保存的正文，未覆盖的范围见 [docs/known-limits.md](docs/known-limits.md)。任何一次撤销之后，同一命名空间内已有的发布都须重新评测并晋升，才能继续使用。
+- **双向血缘追溯与级联撤销**：每一份派生候选（`Skill` / `Improver`）及优化历史观察记录（`HS04`）均强绑定上游事实与证据 ID。上游证据一经撤销，记录为由它派生的内容立即拒绝使用；随后由管理员运行清理作业，清除派生记录中保存的正文，未覆盖的范围见 [docs/known-limits.md](docs/known-limits.md)。任何一次撤销之后，同一命名空间内已有的发布都不能再使用；须改动技能包，重新评测并晋升。
 - **技能记录与容量上限（不自动淘汰）**：每个技能候选都是一条带内容摘要的存储记录。宿主上报应用情况时，运行时记录该次运行中哪些技能被提供、挂载和使用。整个实例有固定上限（例如 1000 个技能、1000 次运行、10000 个事件），每个整合认领（consolidation claim）只允许一个提案和一个暂存包。一个 `Prepare` 快照最多携带一个技能，即该档案当前激活发布中的技能。技能不会按实测效用自动淘汰：运行时不计算任何效用分数。
 
 ### 2. 为什么需要版本演进链与反例保留（拒绝「总结即学习」）
 
 在长程编码与复杂工具调用中，单纯的模型总结必然丢失**曾尝试但被回退的失败方案**以及**不再处于当前 HEAD 的中间演进细节**。RSIAgent 在进化链路中强制保留完整演进脉络：
 
-- **有界原子编辑与版本演进链**：候选资产沿 `Proposed → Validated → AcceptancePassed → Approved → Canary → Active`（及 `Retired / Rejected / Revoked`）形成不可篡改的版本演进链，精确记录每次策略或技能修订的差分、逐编辑观察假设标注（`HS03`）与原因，而非用新文本直接覆盖历史。
+- **有界原子编辑与版本演进链**：存储的技能提案保持 `Proposed` 状态。通过正式评测的候选经批准后成为发布，按 `Approved → Canary → Active` 推进，最终可能变为 `Superseded` 或 `RolledBack`。新的修订不会覆盖旧的修订。修订由程序库的优化步骤生成时，运行时记录被删除和插入的确切文本及其证据。优化历史条目还可以带上由宿主提供的逐编辑探针观察（`HS03`）。
 - **反例（Counterexample）一等公民**：任何新 Skill 除声明适用条件外，必须显式保留反例与失效边界，防止旧坑重踩。
 - **结构性递归 ≠ 有效性递归**：修改了改进机制（Structural Recursion）不代表变得更强；只有当新 `Improver` 在同等资源预算、固定保护锚点与独立留出任务（Held-out Tasks）上产生实测更优的后继资产且不退化历史已解任务时，才承认有效性递归（Effective Recursion）。
 
@@ -183,7 +183,7 @@ docs/               机器生成验证台账（generated-ledger.md）、实施�
 | **L1** | 执行自主 | 在受控边界内执行人类指定的持久更新（技能或策略补丁） |
 | **L2** | 策略自主 | 在已开放的方法空间中自主选择改进手段（`evo.strategy.v1` Improver） |
 | **L3** | 经验获取自主 | 根据 `Feedback` 失败分类与学习者当前状态，自主决定下一步学什么、练什么 |
-| **L4** | 环境适应自主 | 依据 `Application` 四阶段回执（`Attached → Observed → VerifiedBenefit`）持续自适应调整 |
+| **L4** | 环境适应自主 | 依据 `Application` 回执（提供 → 挂载 → 使用）调整；尚未实现「已验证收益」信号 |
 | **L5** | 递归元改进 | 演进 **Improver 本身**——升级「如何提炼、过滤、评估与验收经验」的程序，并由后继轮次实际继承 |
 
 ---
@@ -195,7 +195,7 @@ docs/               机器生成验证台账（generated-ledger.md）、实施�
 1. **一次部署、单写者数据面、多宿主隔离复用**  
    共享数据目录强制单写者（`.max_connections(1)` + `WAL` + `synchronous=FULL` + 锁文件）串行化事务写入，配合安全只读 SQLite 审阅通道，杜绝多客户端并发写坏状态；按命名空间（`namespace`）、执行者（`actor`）与五类角色（`Agent` / `Host` / `Evaluator` / `Admin` / `Worker`）实施严格权限隔离。
 2. **经验必须真正生效，而非停留在总结文本**  
-   严格区分「已返回（Returned）→ 已挂载（Attached）→ 已观测使用（Observed）→ 已验证收益（VerifiedBenefit）」；结合正负向证据、反例保留和有界原子编辑，拒绝把模型自评或漂亮总结当成学习成果。
+   运行时记录哪些技能被提供、挂载和使用，保留正反两方面的证据与反例，拒绝把模型自评当作学习成果的证明。目前尚不记录已验证的收益。
 3. **预测必须接受现实检验，允许提前拒绝、禁止提前批准**  
    历史回放与离线仿真仅用于有限支持范围内的候选初筛；正式收益必须通过独立真实任务对照验证，采用固定保护锚点、轮换独立留出集、最小样本量、收益下限、回归上限与全链路成本比核算。
 4. **改进绝不绕过治理边界**  
@@ -262,8 +262,10 @@ RSIAgent 在默认档（`default_local_single_tenant`）下按严格证据门禁
 - 真实付费模型实验、实测有效递归收益或 Gate 0 / `E14` / `E15` 效果成立（`effect = not_claimed`，默认货币预算为 `0`）
 - 企业多租户保证（当前为 `guarantee_tier = "default_local_single_tenant"`）或二期动态记忆能力（`0009` / `PrepareV2` / `v2.0-memory`）
 - `repair_template.register` / `direction_hint.register` 的生产写入接线（维持 `400 management_operation_not_wired`）、`HS05 / HS06`（一期排除），或由非生产评价支撑的生产批准、灰度与 Active
-- 来源撤销后彻底清除派生正文（见 [docs/known-limits.md](docs/known-limits.md) 中的“Revocation cleanup”）
+- 来源撤销后彻底清除派生正文（见 [docs/known-limits.md](docs/known-limits.md) 中的「Revocation cleanup」）
 - 对父版本是另一个发布的候选进行正式评测或激活：仅支持父版本为 `EmptyRoot` 的候选
+- 仅用随附程序完成一次完整的正式评测：`rsia` 与 `formal_local_host` 可以注册、暂存和签发评测票据，但无法执行评测（见 [docs/known-limits.md](docs/known-limits.md) 的「Who is affected」一节）
+- 每个技能的已验证收益：生效回执只记录提供、挂载和使用
 
 ---
 

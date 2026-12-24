@@ -99,7 +99,7 @@ Die CLI (`apps/rsia`) trennt Agent-Werkzeugschnittstellen strikt von authentifiz
 4. **Feedback** — Ergebnis und Fehlerklasse melden (Schlussfolgern, Domänenwissen, Werkzeugnutzung usw.).  
 5. **Proposal** — Lernbare Fehler erzeugen begrenzte Kandidaten mit Evidenz, Anwendungsbereich und Gegenbeispielen.  
 6. **Evaluate & Release** — Unabhängige `Evaluator`-Abnahme → `Approved` → `Canary` → `Active`.  
-7. **Application-Belege** — Nachfolgende Läufe protokollieren `Returned → Attached → Observed → VerifiedBenefit`.
+7. **Application-Belege** — Der Host meldet, welche Skills jedem Lauf angeboten, angehängt und von ihm verwendet wurden, und die Runtime speichert das. Ein verifizierter Nutzen wird nicht festgehalten.
 
 ### 5. Repository-Struktur
 
@@ -121,7 +121,7 @@ docs/               Maschinell erzeugtes Ledger (generated-ledger.md), Implement
 
 ## Kernarchitektur: Dual-Loop-Kognition & kontrollierte Evolution
 
-„Agenten-Selbstverbesserung“ bedeutet heute meist ad-hoc Reflexions-Prompts oder eine nur wachsende Skill-Bibliothek (`Add only`), die Latenzen aufbläht und widersprüchliche oder verrauschte Anweisungen einschleust (Library Drift). Inspiriert von kognitiven Zwei-Prozess-Architekturen (**System 1 schnelle Ausführung + System 2 langsame Evolution**) teilt RSIAgent Laufzeitausführung und rekursive Evolution in zwei Schleifen mit klar getrennten Latenz- und Autoritätsgrenzen:
+„Agenten-Selbstverbesserung“ bedeutet heute meist ad-hoc Reflexions-Prompts oder eine immer größere, komplett eingespeiste Skill-Bibliothek, die Latenzen aufbläht und verrauschte oder widersprüchliche Anweisungen hinzufügt (Library Drift). Inspiriert von kognitiven Zwei-Prozess-Architekturen (**System 1 schnelle Ausführung + System 2 langsame Evolution**) teilt RSIAgent Laufzeitausführung und rekursive Evolution in zwei Schleifen mit klar getrennten Latenz- und Autoritätsgrenzen:
 
 ```text
 Externe Aufgaben-Agenten / Multi-Host-Clients (Claude Code / Cursor / Codex / Antigravity / Custom Agents)
@@ -131,7 +131,7 @@ Externe Aufgaben-Agenten / Multi-Host-Clients (Claude Code / Cursor / Codex / An
 │ RSIAgent Runtime (Rust) — Eine Runtime · Single-Writer-SQLite-Ebene  │
 │                                                                      │
 │  [System 1 · Online-Schnellpfad]  Prepare-Snapshot ──► Ausführung    │
-│                                   ──► Feedback & 4-Stufen-Belege     │
+│                                   ──► Feedback & Application-Belege  │
 │                                       (keine Evolutionsblockade)     │
 │                                           │                          │
 │                                           ▼ Nicht vertrauenswürdig   │
@@ -160,17 +160,17 @@ Aufbauend auf langfristigen Produktivitäts- und Software-Engineering-Speicherko
 
 | Schicht | Was erfasst wird | Aufnahmepolitik | Struktur- & Governance-Vertrag |
 | --- | --- | --- | --- |
-| **Faktenschicht (`StageFact` & Belege)** | Was im Lauf tatsächlich geschah: Ziel, Tool-Trace, Erfolgs-/Fehlerklasse, Parameter-Kürzungsabdeckung (`HS07`) und vierstufige Anwendungsbelege | **Vollständige unveränderte Aufbewahrung ohne Schwelle** (append-only, unveränderlich) | Verfolgt `Returned → Attached → Observed → VerifiedBenefit`; bewahrt positive wie negative Ergebnisse |
+| **Faktenschicht (`StageFact` & Belege)** | Was im Lauf tatsächlich geschah: Ziel, Tool-Trace, Erfolgs-/Fehlerklasse, Parameter-Kürzungsabdeckung (`HS07`) und Anwendungsbelege | **Vollständige unveränderte Aufbewahrung ohne Schwelle** (append-only; die Bereinigung löscht widerrufenen Text) | Hält fest, welche Skills angeboten, angehängt und verwendet wurden (ein verifizierter Nutzen wird nicht erfasst); bewahrt positive wie negative Ergebnisse |
 | **Asset-Schicht (`Skill` & `Improver`)** | Wiederverwendbare Ansätze für künftige Aufgaben (**Skill**) und Meta-Strategien für künftige Verfeinerung (**Improver**) | **Strenge Gate-gestützte Aufnahme** (muss Gegenbeispiel-Prüfungen & unabhängige Evaluation bestehen) | **Skill**: eng begrenzter Text-Skill (Evidenz + Gültigkeitsgrenze + Gegenbeispiel)<br>**Improver**: evolvierbares Strategie-JSON (`evo.strategy.v1`) für Verfeinerung, Filterung und Abnahme von Erfahrungen |
 
-- **Bidirektionale Herkunft & kaskadierender Widerruf**: Jeder abgeleitete Kandidat (`Skill` oder `Improver`) und jede Optimierungshistorien-Beobachtung (`HS04`) ist kryptografisch und relational an seine vorgelagerten Stage-Fakten und Evidenz-IDs gebunden. Wird vorgelagerte Evidenz widerrufen, wird alles, was daraus abgeleitet ist, sofort für die Verwendung gesperrt. Anschließend führt ein Administrator einen Bereinigungsjob aus, der den gespeicherten Text abgeleiteter Datensätze löscht; was der Job nicht erfasst, steht in [docs/known-limits.md](docs/known-limits.md). Nach jedem Widerruf müssen bestehende Releases im selben Namespace erneut evaluiert und freigegeben werden, bevor sie wieder verwendet werden können.
-- **Skill-Datensätze und Obergrenzen (keine automatische Ausmusterung)**: Jeder Skill-Kandidat ist ein gespeicherter Datensatz mit Inhalts-Digest. Meldet der Host eine Anwendung, hält die Runtime fest, welche Skills in diesem Lauf angeboten, angehängt und verwendet wurden. Pro Instanz gelten feste Obergrenzen (zum Beispiel 1.000 Skills, 1.000 Läufe und 10.000 Ereignisse), und jeder Konsolidierungs-Claim erlaubt genau einen Vorschlag und ein Staging-Paket. Ein `Prepare`-Snapshot enthält höchstens einen Skill, nämlich den aus dem aktiven Release des Profils. Skills werden nicht automatisch nach gemessenem Nutzen ausgemustert: Die Runtime berechnet keinen Nutzwert.
+- **Bidirektionale Herkunft & kaskadierender Widerruf**: Jeder abgeleitete Kandidat (`Skill` oder `Improver`) und jede Optimierungshistorien-Beobachtung (`HS04`) ist kryptografisch und relational an seine vorgelagerten Stage-Fakten und Evidenz-IDs gebunden. Wird vorgelagerte Evidenz widerrufen, wird alles, was als daraus abgeleitet erfasst ist, sofort für die Verwendung gesperrt. Anschließend führt ein Administrator einen Bereinigungsjob aus, der den gespeicherten Text abgeleiteter Datensätze löscht; was der Job nicht erfasst, steht in [docs/known-limits.md](docs/known-limits.md). Nach jedem Widerruf können die bestehenden Releases im selben Namespace nicht mehr verwendet werden; stattdessen muss ein geändertes Paket evaluiert und freigegeben werden.
+- **Skill-Datensätze und Obergrenzen (keine automatische Ausmusterung)**: Jeder Skill-Kandidat ist ein gespeicherter Datensatz mit Inhalts-Digest. Meldet der Host eine Anwendung, hält die Runtime fest, welche Skills in diesem Lauf angeboten, angehängt und verwendet wurden. Pro Instanz gelten feste Obergrenzen (zum Beispiel 1.000 Skills, 1.000 Läufe und 10.000 Ereignisse), und jeder Konsolidierungs-Claim erlaubt höchstens einen Vorschlag und ein Staging-Paket. Ein `Prepare`-Snapshot enthält höchstens einen Skill, nämlich den aus dem aktiven Release des Profils. Skills werden nicht automatisch nach gemessenem Nutzen ausgemustert: Die Runtime berechnet keinen Nutzwert.
 
 ### 2. Warum Versions-Evolutionskette & Gegenbeispiele entscheidend sind (Zusammenfassungen ≠ Lernen)
 
 Bei langfristigem Programmieren und komplexer Werkzeugnutzung gehen in reinen Textzusammenfassungen unweigerlich **verworfene Versuche**, **negative Trajektorien** und **Zwischenstände außerhalb von `HEAD`** verloren. RSIAgent erzwingt eine exakte Evolutionslinie:
 
-- **Begrenzte atomare Edits & Zustandskette**: Kandidaten durchlaufen `Proposed → Validated → AcceptancePassed → Approved → Canary → Active` (sowie `Retired / Rejected / Revoked`) und bewahren den genauen Diff, Hypothesen-Annotationen pro Änderung (`HS03`) sowie die Begründung jeder Revision, statt Historie zu überschreiben.
+- **Begrenzte atomare Edits & Zustandskette**: Ein gespeicherter Skill-Vorschlag bleibt `Proposed`. Ein Kandidat, der die formale Evaluation besteht, kann als Release freigegeben werden, das `Approved → Canary → Active` durchläuft und als `Superseded` oder `RolledBack` enden kann. Eine neue Revision überschreibt keine frühere. Erzeugt der Optimierungsschritt der Bibliothek eine Revision, hält er den genau entfernten und eingefügten Text samt Evidenz fest. Ein Eintrag der Optimierungshistorie kann außerdem vom Host gelieferte Probe-Beobachtungen pro Änderung (`HS03`) enthalten.
 - **Gegenbeispiele erster Klasse**: Jeder Skill-Vorschlag muss explizite Gültigkeitsgrenzen und Gegenbeispiele nennen, damit künftige Läufe wissen, *wann* eine Methode anzuwenden ist und *wann nicht*.
 - **Strukturelle vs. effektive Rekursion**: Die Änderung des Verbesserungsmechanismus (**Strukturelle Rekursion**) wird getrennt von dem Nachweis verfolgt, dass der neue `Improver` bei gleichem Budget, auf zurückgehaltenen Generalisierungsaufgaben (Held-out) und ohne Regressionen bei zuvor gelösten Aufgaben tatsächlich nützlichere Folge-Skills erzeugt (**Effektive Rekursion**).
 
@@ -186,7 +186,7 @@ Diese Stufen bewerten, **wer Verbesserungsentscheidungen steuert und wie tief di
 | **L1** | Ausführungsautonomie | Wendet vom Menschen vorgegebene dauerhafte Updates (Skills oder Policy-Patches) innerhalb von Governance-Grenzen an |
 | **L2** | Strategieautonomie | Wählt eigenständig zwischen zulässigen Verbesserungsmethoden (`evo.strategy.v1` Improver) |
 | **L3** | Erfahrungsakquise | Entscheidet anhand von `Feedback`-Fehlerklassen und Lernzustand, was als Nächstes gelernt oder geübt wird |
-| **L4** | Umgebungsanpassung | Passt sich fortlaufend anhand vierstufiger `Application`-Belege (`Attached → Observed → VerifiedBenefit`) an |
+| **L4** | Umgebungsanpassung | Passt sich anhand der `Application`-Belege (angeboten → angehängt → verwendet) an; ein Signal für verifizierten Nutzen ist nicht implementiert |
 | **L5** | Rekursive Meta-Verbesserung | Entwickelt den **Improver selbst** weiter — also wie Erfahrung verfeinert, gefiltert und abgenommen wird — und vererbt dieses Verfahren an Folgegenerationen |
 
 ---
@@ -198,7 +198,7 @@ Diese Stufen bewerten, **wer Verbesserungsentscheidungen steuert und wie tief di
 1. **Eine Laufzeit, Single-Writer-Datenebene, Multi-Host-Isolation**  
    Ein gemeinsamer Single-Writer im Datenverzeichnis (`.max_connections(1)` + `WAL` + `synchronous=FULL` + Lock-Datei) serialisiert Schreibzugriffe, ergänzt durch einen sicheren Nur-Lese-SQLite-Reader zur Inspektion. Zugriffe werden nach `namespace`, `actor` und fünf expliziten Rollen (`Agent` / `Host` / `Evaluator` / `Admin` / `Worker`) isoliert.
 2. **Erfahrung muss realen nachgelagerten Nutzen beweisen**  
-   Die Laufzeit trennt `Returned → Attached → Observed → VerifiedBenefit`-Belege, kombiniert positive und negative Evidenz samt Gegenbeispielen und lehnt Selbstauskünfte von Modellen als Lernbeweis ab.
+   Die Laufzeit hält fest, welche Skills angeboten, angehängt und verwendet wurden, bewahrt positive und negative Evidenz samt Gegenbeispielen und lehnt Selbstauskünfte von Modellen als Lernbeweis ab. Einen verifizierten Nutzen erfasst sie noch nicht.
 3. **Prognosen müssen sich an Held-out-Realität messen (Frühablehnung erlaubt, Frühfreigabe verboten)**  
    Historisches Replay und Offline-Simulation dienen nur der begrenzten Vorauswahl. Ein formaler Nutzen erfordert eine unabhängige Evaluation über feste Schutzanker und rotierende Held-out-Aufgaben unter Mindeststichprobe, Gewinnuntergrenze, Regressionsobergrenze und Gesamtkostenverhältnis.
 4. **Evolution umgeht niemals die Governance**  
@@ -267,6 +267,8 @@ Dieses Repository ist eine **Laufzeit- und Vertragsschicht** — keine Codebasis
 - Produktive Schreibpfade für `repair_template.register` / `direction_hint.register` (`400 management_operation_not_wired`), `HS05` / `HS06` (in Phase 1 ausgeschlossen) oder produktive Freigabe/Canary/`Active` auf Basis nicht-produktiver Evaluation
 - Vollständige Entfernung abgeleiteten Texts nach dem Widerruf einer Quelle (siehe „Revocation cleanup“ in [docs/known-limits.md](docs/known-limits.md))
 - Formale Evaluation oder Aktivierung eines Kandidaten, dessen Parent ein anderes Release ist: Unterstützt werden nur Kandidaten mit `EmptyRoot`-Parent
+- Eine vollständige formale Evaluation allein mit den mitgelieferten Programmen: `rsia` und `formal_local_host` können registrieren, stagen und Tickets ausstellen, die Evaluation aber nicht ausführen (siehe „Who is affected“ in [docs/known-limits.md](docs/known-limits.md))
+- Ein verifizierter Nutzen pro Skill: Anwendungsbelege halten nur „angeboten“, „angehängt“ und „verwendet“ fest
 
 ---
 
