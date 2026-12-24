@@ -33,13 +33,24 @@
   "properties": {
     "repo": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "not": {
+        "pattern": "^[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+      }
     },
     "cluster_id": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1,
+      "not": {
+        "pattern": "^[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+      }
     },
     "arm": {
       "type": "string",
+      "minLength": 1,
+      "not": {
+        "pattern": "^[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+      },
       "x-note": "取登记的臂字面值"
     },
     "run_index": {
@@ -196,6 +207,7 @@
           "truncation_reason": {
             "enum": [
               "truncated_pilot",
+              "truncated_main",
               "truncated_cost_cap",
               "truncated_wall_clock"
             ]
