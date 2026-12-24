@@ -1,0 +1,52 @@
+    Finished `test` profile [unoptimized] target(s) in 0.20s
+     Running tests/activated_release_delivery_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/creg/target/debug/deps/activated_release_delivery_formal-b6289cd6efadba37)
+
+running 1 test
+STEP bootstrap ok
+STATE provider=rsia.registered_external_provider.v3
+STEP register_provider ok
+STEP register_meter ok
+STEP freeze_profile ok
+STEP empty_root ok
+STEP register_control ok
+PROBE staged through operator
+PROBE ticket evaluation-ticket-v4-0d63cde7f7a49e15f868e948e0f607f436fde1a68a30c65ce7a69cc8c12fa592 row=true expect e05-4aad5c1c032e444f33b3f3f6901a31017aa639fa53a4468569dc5189f08b2c70
+STEP compiled record schema_version="rsia.authenticated_bundle.v3"
+STEP ticket ok id=evaluation-ticket-v4-0d63cde7f7a49e15f868e948e0f607f436fde1a68a30c65ce7a69cc8c12fa592
+FIRST principal-action-09b93a26ac1 admin subject=rsia.frozen_compiler_profile.v2 op=freeze_profile peer_pid=20889 authority_pid=20858
+FIRST principal-action-12f6aac4813 worker subject=rsia.release_candidate.v2 op=stage peer_pid=21148 authority_pid=21133
+FIRST principal-action-29c085c8fba admin subject=rsia.formal_profile_selection.v1 op=freeze_profile peer_pid=20889 authority_pid=20858
+FIRST principal-action-5231d0a3ab8 admin subject=rsia.registered_external_provider.v3 op=register_provider peer_pid=20776 authority_pid=20745
+FIRST principal-action-5fb3d5f0d1b admin subject=rsia.registered_formal_host.v2 op=bootstrap peer_pid=20703 authority_pid=20629
+FIRST principal-action-b7e5a16993d admin subject=rsia.registered_resource_instrumentation.v1 op=register_meter peer_pid=20830 authority_pid=20784
+FIRST principal-action-ee7a61cb1f7 admin subject=rsia.empty_root_authorization.v1 op=empty_root peer_pid=21073 authority_pid=20995
+FIRST principal-action-f17eead38a0 admin subject=rsia.formal_parent_selection.v1 op=empty_root peer_pid=21073 authority_pid=20995
+FIRST principal-action-fe76a66b3ba evaluator subject=rsia.typed_artifact_envelope.v1 op=register_control peer_pid=21124 authority_pid=21112
+BASE usable: Ok
+REPEAT register_provider: accepted audit 31 -> 33 objects 29 -> 29
+  AFTER register_provider usable: Ok
+REPEAT register_meter: accepted audit 31 -> 32 objects 29 -> 29
+  AFTER register_meter usable: Ok
+REPEAT freeze_profile: accepted audit 31 -> 34 objects 29 -> 29
+  AFTER freeze_profile usable: Ok
+REPEAT empty_root: accepted audit 31 -> 34 objects 29 -> 29
+  AFTER empty_root usable: Ok
+REPEAT stage: accepted audit 31 -> 31 objects 29 -> 29
+  AFTER stage usable: Ok
+BOOT ticketed db, new authority: Err("{\"reason\":\"forbidden\",\"status\":\"refused\"}") actions_equal=true usable: Ok
+BOOT same authority #1: status=Some(0) out={"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-451270dca5e0ef9196c30217184b18fc07b29fd345bccbf373fa564a4588bb33"}} err=
+BOOT same authority #1: actions=1 audit=5
+BOOT same authority #2: status=Some(0) out={"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-451270dca5e0ef9196c30217184b18fc07b29fd345bccbf373fa564a4588bb33"}} err=
+BOOT same authority #2: actions=1 audit=9
+  host action changed fields=[]
+BOOT same authority served: {"completed":2,"note":"Authentication does not replace formal evaluation, full costs or operator approval.","ordinary_p_eligible":false,"refused":0,"schema_version":"rsia.finite_principal_authority_run.v1"}
+BOOT new authority: Err("{\"reason\":\"forbidden\",\"status\":\"refused\"}") actions_equal=true audit=9
+STATE database directory uid=0 mode=700; host uid=10001 grader uid=0
+STEP execute (the authority's database) -> status=Some(2) stdout= stderr={"reason":"data_directory_insecure","status":"refused"}
+STEP execute reached the provider socket: false
+DIAGNOSIS execute (host-owned copy) -> status=Some(2) stdout= stderr={"reason":"internal","status":"refused"}
+DIAGNOSIS reached the provider socket: true
+test complete_host_chain ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 58.47s
+

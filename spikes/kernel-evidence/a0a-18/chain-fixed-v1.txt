@@ -1,0 +1,94 @@
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/creg/chain/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 1m 13s
+     Running tests/activated_release_delivery_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/creg/target/debug/deps/activated_release_delivery_formal-b6289cd6efadba37)
+
+running 1 test
+STEP bootstrap ok
+STATE provider=rsia.registered_external_provider.v1
+STEP register_provider ok
+STEP register_meter ok
+STEP freeze_profile ok
+STEP empty_root ok
+STEP register_control ok
+PROBE staged through operator
+PROBE ticket evaluation-ticket-v4-7811632c4e1ed8a34af46d0bba46ae8ab37172a9cf2e6eb75ab574f1c6b0a84f row=true expect e05-a18878424abee23f69effd11cd2d8275e17a7534c089c30260082394ad221aa6
+STEP compiled record schema_version="rsia.authenticated_bundle.v3"
+STEP ticket ok id=evaluation-ticket-v4-7811632c4e1ed8a34af46d0bba46ae8ab37172a9cf2e6eb75ab574f1c6b0a84f
+FIRST principal-action-0058bf7de23 admin subject=rsia.formal_parent_selection.v1 op=empty_root peer_pid=14048 authority_pid=14039
+FIRST principal-action-12f6aac4813 worker subject=rsia.release_candidate.v2 op=stage peer_pid=14092 authority_pid=14082
+FIRST principal-action-2780d41b91d admin subject=rsia.frozen_compiler_profile.v2 op=freeze_profile peer_pid=14032 authority_pid=14020
+FIRST principal-action-29c085c8fba admin subject=rsia.formal_profile_selection.v1 op=freeze_profile peer_pid=14032 authority_pid=14020
+FIRST principal-action-5231d0a3ab8 admin subject=rsia.registered_external_provider.v1 op=register_provider peer_pid=13999 authority_pid=13990
+FIRST principal-action-b7e5a16993d admin subject=rsia.registered_resource_instrumentation.v1 op=register_meter peer_pid=14014 authority_pid=14005
+FIRST principal-action-ee7a61cb1f7 admin subject=rsia.empty_root_authorization.v1 op=empty_root peer_pid=14048 authority_pid=14039
+FIRST principal-action-fe76a66b3ba evaluator subject=rsia.typed_artifact_envelope.v1 op=register_control peer_pid=14072 authority_pid=14063
+FIRST principal-action-ffce46ce00b admin subject=rsia.registered_formal_host.v2 op=bootstrap peer_pid=13984 authority_pid=13957
+BASE usable: Ok
+REPEAT register_provider: accepted audit 31 -> 33 objects 29 -> 29
+  AFTER register_provider usable: Ok
+REPEAT register_meter: accepted audit 31 -> 32 objects 29 -> 29
+  AFTER register_meter usable: Ok
+REPEAT freeze_profile: accepted audit 31 -> 34 objects 29 -> 29
+  AFTER freeze_profile usable: Ok
+REPEAT empty_root: accepted audit 31 -> 34 objects 29 -> 29
+  AFTER empty_root usable: Ok
+REPEAT stage: accepted audit 31 -> 31 objects 29 -> 29
+  AFTER stage usable: Ok
+BOOT ticketed db, new authority: Err("{\"reason\":\"forbidden\",\"status\":\"refused\"}") actions_equal=true usable: Ok
+BOOT same authority #1: status=Some(0) out={"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-af2bc23dea05d74c2bfdf38356aac8518d23d49885b598011dd2df40831fbe99"}} err=
+BOOT same authority #1: actions=1 audit=5
+BOOT same authority #2: status=Some(0) out={"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-af2bc23dea05d74c2bfdf38356aac8518d23d49885b598011dd2df40831fbe99"}} err=
+BOOT same authority #2: actions=1 audit=9
+  host action changed fields=[]
+BOOT same authority served: {"completed":2,"note":"Authentication does not replace formal evaluation, full costs or operator approval.","ordinary_p_eligible":false,"refused":0,"schema_version":"rsia.finite_principal_authority_run.v1"}
+BOOT new authority: Err("{\"reason\":\"forbidden\",\"status\":\"refused\"}") actions_equal=true audit=9
+STATE database directory uid=0 mode=700; host uid=10001 grader uid=0
+STEP execute (the authority's database) -> status=Some(2) stdout= stderr={"reason":"data_directory_insecure","status":"refused"}
+STEP execute reached the provider socket: false
+DIAGNOSIS execute (host-owned copy) -> status=Some(2) stdout= stderr={"reason":"conflict","status":"refused"}
+DIAGNOSIS reached the provider socket: false
+IMITATED begin: provider executions and captures, resource-meter records, episode cost
+test complete_host_chain has been running for over 60 seconds
+PROBE executed 21
+PROBE graded
+IMITATED end
+STEP finalize (binary, grader) status=Some(0) stderr=
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"aa61e7f168abc8b1950526f2f82d39b85f5fbeab7b1e0aaea96b4e7aeb5d4b07","bundle_
+STEP approve ok release=release-d2a6ea30def6ebf3e904f0cb13337ca8
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"aa61e7f168abc8b1950526f2f82d39b85f5fbeab7b1e0aaea96b4e7aeb5d4b07","bundle_
+STEP canary ok
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"aa61e7f168abc8b1950526f2f82d39b85f5fbeab7b1e0aaea96b4e7aeb5d4b07","bundle_
+STEP activate ok
+ACTIVE register_provider: prepare before -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+ACTIVE register_provider: frozen run before -> reads
+REPEAT register_provider: accepted audit 124 -> 126 objects 258 -> 258
+ACTIVE register_provider: prepare after -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+ACTIVE register_provider: run frozen before the repeat -> reads
+ACTIVE register_meter: prepare before -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+ACTIVE register_meter: frozen run before -> reads
+REPEAT register_meter: accepted audit 124 -> 125 objects 258 -> 258
+ACTIVE register_meter: prepare after -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+ACTIVE register_meter: run frozen before the repeat -> reads
+ACTIVE freeze_profile: prepare before -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+ACTIVE freeze_profile: frozen run before -> reads
+REPEAT freeze_profile: accepted audit 124 -> 127 objects 258 -> 258
+ACTIVE freeze_profile: prepare after -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+ACTIVE freeze_profile: run frozen before the repeat -> reads
+ACTIVE empty_root: prepare before -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+ACTIVE empty_root: frozen run before -> reads
+REPEAT empty_root: accepted audit 124 -> 127 objects 258 -> 258
+ACTIVE empty_root: prepare after -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+ACTIVE empty_root: run frozen before the repeat -> reads
+STEP [activated] stored record schema_version=rsia.authenticated_bundle.v3
+STEP [activated] prepare -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+STEP [activated] read frozen run ok release_id=Some("release-d2a6ea30def6ebf3e904f0cb13337ca8") bundle_matches=true
+STEP [activated] record_applied_request ok
+STEP closure: record="rsia.authenticated_bundle.v3" issued="rsia.issued_formal_authority.v3"
+STEP closure nodes: binding=15 issued=205 binding_not_in_issued=0
+STEP closure edges: binding=21 issued=442 binding_not_in_issued=0
+STEP prepare different model -> Err Conflict("active release is incompatible")
+STEP prepare different capabilities -> Err Conflict("active release is incompatible")
+test complete_host_chain ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 309.05s
+

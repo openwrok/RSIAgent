@@ -52,5 +52,11 @@ A provider registered as `rsia.registered_external_provider.v3` stores the SHA-2
 | `c-fix.diff` | the trial change |
 | `ruling_c_formal.rs` | the test, on the v1 chain |
 | `c-unfixed.txt`, `c-fixed.txt` | the same commands repeated without and with the trial change |
+| `ruling-unfixed.txt`, `ruling-fixed.txt` | the same test with the final change of plan2:A0A-18 |
+| `chain_repeat_formal.rs` | the chain with every registration and operator command through the real socket, and each command repeated on a fresh copy |
+| `chain-unfixed-v1.txt`, `chain-fixed-v1.txt` | that chain with a v1 provider, up to the active release, without and with the change; both builds contain plan2:A0A-16 |
+| `chain-unfixed-source.txt`, `chain-fixed-source.txt` | the same with a v3 provider, up to the ticket |
+| `mutants.txt` | six mutants and the tests that catch them |
+| `nonroot-*.txt`, `clean-recovery-*-1835008.txt` | library tests as an ordinary user; the stack-sensitive suite at the default stack (passes) and at 1.75 MiB (overflows with and without the change) |
 
 More runs, including recovery attempts on a damaged database, are on the branch `spike/p0-8-cleanup-gaps` under `spikes/p0-8/cleanup-gaps/evidence/`.

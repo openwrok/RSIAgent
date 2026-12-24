@@ -1,0 +1,107 @@
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/creg/chain/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 1m 09s
+     Running tests/activated_release_delivery_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/creg/target/debug/deps/activated_release_delivery_formal-b6289cd6efadba37)
+
+running 1 test
+STEP bootstrap ok
+STATE provider=rsia.registered_external_provider.v1
+STEP register_provider ok
+STEP register_meter ok
+STEP freeze_profile ok
+STEP empty_root ok
+STEP register_control ok
+PROBE staged through operator
+PROBE ticket evaluation-ticket-v4-5fd2a6d20997b445225fa0c3cae1c3addb061fd18d32912e54020c8fe2038c0e row=true expect e05-bcd8c8e4a00c688aa7e3ecde0c7e2589cb14fba5d679a759c2418ab28f13ca40
+STEP compiled record schema_version="rsia.authenticated_bundle.v3"
+STEP ticket ok id=evaluation-ticket-v4-5fd2a6d20997b445225fa0c3cae1c3addb061fd18d32912e54020c8fe2038c0e
+FIRST principal-action-12f6aac4813 worker subject=rsia.release_candidate.v2 op=stage peer_pid=6213 authority_pid=6196
+FIRST principal-action-1a15055f63c admin subject=rsia.registered_formal_host.v2 op=bootstrap peer_pid=5646 authority_pid=5561
+FIRST principal-action-29c085c8fba admin subject=rsia.formal_profile_selection.v1 op=freeze_profile peer_pid=5918 authority_pid=5859
+FIRST principal-action-5231d0a3ab8 admin subject=rsia.registered_external_provider.v1 op=register_provider peer_pid=5678 authority_pid=5652
+FIRST principal-action-7745c12ad0a admin subject=rsia.frozen_compiler_profile.v2 op=freeze_profile peer_pid=5918 authority_pid=5859
+FIRST principal-action-b7e5a16993d admin subject=rsia.registered_resource_instrumentation.v1 op=register_meter peer_pid=5758 authority_pid=5713
+FIRST principal-action-c7987f4ee76 admin subject=rsia.formal_parent_selection.v1 op=empty_root peer_pid=5964 authority_pid=5939
+FIRST principal-action-ee7a61cb1f7 admin subject=rsia.empty_root_authorization.v1 op=empty_root peer_pid=5964 authority_pid=5939
+FIRST principal-action-fe76a66b3ba evaluator subject=rsia.typed_artifact_envelope.v1 op=register_control peer_pid=6126 authority_pid=6047
+BASE usable: Ok
+REPEAT register_provider: accepted audit 31 -> 34 objects 29 -> 29
+  CHANGED action for rsia.registered_external_provider.v1 fields=authority_pid,peer_pid
+  AFTER register_provider usable: Err Conflict("formal_candidate_dependency_binding_changed")
+REPEAT register_meter: accepted audit 31 -> 33 objects 29 -> 29
+  CHANGED action for rsia.registered_resource_instrumentation.v1 fields=authority_pid,peer_pid
+  AFTER register_meter usable: Err Conflict("formal_candidate_dependency_binding_changed")
+REPEAT freeze_profile: accepted audit 31 -> 36 objects 29 -> 29
+  CHANGED action for rsia.formal_profile_selection.v1 fields=authority_pid,peer_pid
+  CHANGED action for rsia.frozen_compiler_profile.v2 fields=authority_pid,peer_pid
+  AFTER freeze_profile usable: Err Conflict("formal_candidate_dependency_binding_changed")
+REPEAT empty_root: accepted audit 31 -> 36 objects 29 -> 29
+  CHANGED action for rsia.formal_parent_selection.v1 fields=authority_pid,peer_pid
+  CHANGED action for rsia.empty_root_authorization.v1 fields=authority_pid,peer_pid
+  AFTER empty_root usable: Err Conflict("formal_candidate_dependency_binding_changed")
+REPEAT stage: accepted audit 31 -> 32 objects 29 -> 29
+  CHANGED action for rsia.release_candidate.v2 fields=authority_pid,peer_pid
+  AFTER stage usable: Err Conflict("formal_candidate_dependency_binding_changed")
+BOOT ticketed db, new authority: Err("{\"reason\":\"forbidden\",\"status\":\"refused\"}") actions_equal=true usable: Ok
+BOOT same authority #1: status=Some(0) out={"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-453c78484774d97d1b89219facaf998f76acbd1c51c40ba81b728a50803de14e"}} err=
+BOOT same authority #1: actions=1 audit=5
+BOOT same authority #2: status=Some(0) out={"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-453c78484774d97d1b89219facaf998f76acbd1c51c40ba81b728a50803de14e"}} err=
+BOOT same authority #2: actions=1 audit=10
+  host action changed fields=[peer_pid]
+BOOT same authority served: {"completed":2,"note":"Authentication does not replace formal evaluation, full costs or operator approval.","ordinary_p_eligible":false,"refused":0,"schema_version":"rsia.finite_principal_authority_run.v1"}
+BOOT new authority: Err("{\"reason\":\"forbidden\",\"status\":\"refused\"}") actions_equal=true audit=10
+STATE database directory uid=0 mode=700; host uid=10001 grader uid=0
+STEP execute (the authority's database) -> status=Some(2) stdout= stderr={"reason":"data_directory_insecure","status":"refused"}
+STEP execute reached the provider socket: false
+DIAGNOSIS execute (host-owned copy) -> status=Some(2) stdout= stderr={"reason":"conflict","status":"refused"}
+DIAGNOSIS reached the provider socket: false
+IMITATED begin: provider executions and captures, resource-meter records, episode cost
+test complete_host_chain has been running for over 60 seconds
+PROBE executed 21
+PROBE graded
+IMITATED end
+STEP finalize (binary, grader) status=Some(0) stderr=
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"18940c5f3b8a5d7f7ff49c02f2a5bf9f3fc1d41fdbc0f32dfb172dd787ac3af4","bundle_
+STEP approve ok release=release-0f3fbf977314577f26494c7f1bdb0d4f
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"18940c5f3b8a5d7f7ff49c02f2a5bf9f3fc1d41fdbc0f32dfb172dd787ac3af4","bundle_
+STEP canary ok
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"18940c5f3b8a5d7f7ff49c02f2a5bf9f3fc1d41fdbc0f32dfb172dd787ac3af4","bundle_
+STEP activate ok
+ACTIVE register_provider: prepare before -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+ACTIVE register_provider: frozen run before -> reads
+REPEAT register_provider: accepted audit 128 -> 131 objects 258 -> 258
+  CHANGED action for rsia.registered_external_provider.v1 fields=authority_pid,peer_pid
+ACTIVE register_provider: prepare after -> Err Conflict("formal_candidate_dependency_binding_changed")
+ACTIVE register_provider: run frozen before the repeat -> Err Conflict("formal_candidate_dependency_binding_changed")
+ACTIVE register_meter: prepare before -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+ACTIVE register_meter: frozen run before -> reads
+REPEAT register_meter: accepted audit 128 -> 130 objects 258 -> 258
+  CHANGED action for rsia.registered_resource_instrumentation.v1 fields=authority_pid,peer_pid
+ACTIVE register_meter: prepare after -> Err Conflict("formal_candidate_dependency_binding_changed")
+ACTIVE register_meter: run frozen before the repeat -> Err Conflict("formal_candidate_dependency_binding_changed")
+ACTIVE freeze_profile: prepare before -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+ACTIVE freeze_profile: frozen run before -> reads
+REPEAT freeze_profile: accepted audit 128 -> 133 objects 258 -> 258
+  CHANGED action for rsia.formal_profile_selection.v1 fields=authority_pid,peer_pid
+  CHANGED action for rsia.frozen_compiler_profile.v2 fields=authority_pid,peer_pid
+ACTIVE freeze_profile: prepare after -> Err Conflict("formal_candidate_dependency_binding_changed")
+ACTIVE freeze_profile: run frozen before the repeat -> Err Conflict("formal_candidate_dependency_binding_changed")
+ACTIVE empty_root: prepare before -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+ACTIVE empty_root: frozen run before -> reads
+REPEAT empty_root: accepted audit 128 -> 133 objects 258 -> 258
+  CHANGED action for rsia.formal_parent_selection.v1 fields=authority_pid,peer_pid
+  CHANGED action for rsia.empty_root_authorization.v1 fields=authority_pid,peer_pid
+ACTIVE empty_root: prepare after -> Err Conflict("formal_candidate_dependency_binding_changed")
+ACTIVE empty_root: run frozen before the repeat -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [activated] stored record schema_version=rsia.authenticated_bundle.v3
+STEP [activated] prepare -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+STEP [activated] read frozen run ok release_id=Some("release-0f3fbf977314577f26494c7f1bdb0d4f") bundle_matches=true
+STEP [activated] record_applied_request ok
+STEP closure: record="rsia.authenticated_bundle.v3" issued="rsia.issued_formal_authority.v3"
+STEP closure nodes: binding=15 issued=205 binding_not_in_issued=0
+STEP closure edges: binding=21 issued=442 binding_not_in_issued=0
+STEP prepare different model -> Err Conflict("active release is incompatible")
+STEP prepare different capabilities -> Err Conflict("active release is incompatible")
+test complete_host_chain ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 305.21s
+

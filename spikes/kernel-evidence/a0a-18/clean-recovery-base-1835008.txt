@@ -1,0 +1,15 @@
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/creg/clean/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 54.76s
+     Running tests/exploration_recovery_counting_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/creg/target/debug/deps/exploration_recovery_counting_v42-be83c57f41e14f65)
+
+running 17 tests
+test a_failed_repair_leaves_its_failed_node_as_it_was_and_counts_as_the_replay_counts_it ... ok
+
+thread 'a_claimed_recover_stays_legal_and_resumes_without_paying_again' (7062) has overflowed its stack
+fatal runtime error: stack overflow, aborting
+error: test failed, to rerun pass `-p evo-engine --test exploration_recovery_counting_v42`
+
+Caused by:
+  process didn't exit successfully: `/tmp/claude-0/s/679736282002/scratchpad/creg/target/debug/deps/exploration_recovery_counting_v42-be83c57f41e14f65` (signal: 6, SIGABRT: process abort signal)
+error: 1 target failed:
+    `-p evo-engine --test exploration_recovery_counting_v42`
