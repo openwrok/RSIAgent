@@ -1765,18 +1765,18 @@ VALUES('scope','call','legacy-a','optimization',{seq},'{self.PLAN_DIGEST}',NULL,
 class TrustedRevocationSourceTests(unittest.TestCase):
     """A0A-15: a control plane upgraded past this script stays a revocation source only.
 
-    Versions 9 and 10 are software stand-ins for the eighth and ninth migration;
-    the real files do not exist yet."""
+    It may carry later migrations after the compiled set, numbered without a gap.
+    Versions from 9 up are software stand-ins; those files do not exist yet."""
 
     CHECKSUMS = "database migration checksums differ from current code"
     FACT_CHANGED = "consumed query/alpha/dispatch/accounting facts changed; make a fresh backup"
-    LATER = (9, 10)
+    LATER = (9, 10, 11)
 
-    def upgraded(self, scenario, name="upgraded"):
+    def upgraded(self, scenario, name="upgraded", later=LATER):
         anchor = scenario.anchor(name)
         con = connect(anchor)
-        for version in self.LATER:
-            con.executescript(f"CREATE TABLE later_{version}(id TEXT PRIMARY KEY) STRICT;")
+        for index, version in enumerate(later):
+            con.executescript(f"CREATE TABLE later_{index}(id TEXT PRIMARY KEY) STRICT;")
             con.execute(
                 "INSERT INTO _sqlx_migrations ( version, description, success, checksum, execution_time ) "
                 "VALUES ( ?, 'later', TRUE, ?, 1 )",
@@ -1843,8 +1843,12 @@ class TrustedRevocationSourceTests(unittest.TestCase):
         scenario = Scenario(self, CURRENT)
         backup = scenario.backup()
         for name, sql in (
+            ("missing-1", "DELETE FROM _sqlx_migrations WHERE version=1"),
+            ("missing-5", "DELETE FROM _sqlx_migrations WHERE version=5"),
             ("missing", "DELETE FROM _sqlx_migrations WHERE version=8"),
+            ("unsuccessful-known", "UPDATE _sqlx_migrations SET success=2 WHERE version=8"),
             ("unsuccessful-later", "UPDATE _sqlx_migrations SET success=0 WHERE version=10"),
+            ("success-two", "UPDATE _sqlx_migrations SET success=2 WHERE version=9"),
         ):
             with self.subTest(name=name):
                 anchor = self.upgraded(scenario, name)
@@ -1852,17 +1856,123 @@ class TrustedRevocationSourceTests(unittest.TestCase):
                 dest, result = scenario.restore(backup, anchor, f"restored-{name}")
                 RestoreTests.assert_isolated(self, scenario, dest, result, self.CHECKSUMS)
 
-    def test_an_extra_migration_at_or_below_the_newest_expected_one_is_refused(self):
+    def test_any_gapless_run_of_later_migrations_is_accepted(self):
         scenario = Scenario(self, CURRENT)
         backup = scenario.backup()
-        gaps = sorted(set(range(1, max(CURRENT))) - set(CURRENT))
-        self.assertEqual(gaps, [3])
-        for index, version in enumerate([0, -1, *gaps, 8.5, "later"]):
-            with self.subTest(version=version):
-                anchor = self.upgraded(scenario, f"extra-{index}")
-                self.change(anchor, "UPDATE _sqlx_migrations SET version=? WHERE version=10", (version,))
+        for index, later in enumerate([(9,), (9, 10), (9, 10, 11), tuple(range(9, 14))]):
+            with self.subTest(later=later):
+                anchor = self.upgraded(scenario, f"run-{index}", later)
+                dest, result = scenario.restore(backup, anchor, f"restored-{index}")
+                RestoreTests.assert_restored(self, dest, result, 0, "none")
+
+    def test_a_prefix_backup_is_upgraded_against_an_upgraded_source(self):
+        scenario = Scenario(self, [1, 2, 4, 5, 6])
+        backup = scenario.backup()
+        dest, result = scenario.restore(backup, self.upgraded(scenario))
+        RestoreTests.assert_restored(self, dest, result, 0, "7,8")
+
+    def test_later_migrations_that_are_not_a_gapless_run_are_refused(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        cases = [(0,), (-1,), (3,), (8.5,), ("later",), (10,), (11,), (9, 11), (9, 10, 12)]
+        for index, later in enumerate(cases):
+            with self.subTest(later=later):
+                anchor = self.upgraded(scenario, f"extra-{index}", later)
                 dest, result = scenario.restore(backup, anchor, f"restored-{index}")
                 RestoreTests.assert_isolated(self, scenario, dest, result, self.CHECKSUMS)
+
+    def test_an_upgraded_source_failing_the_integrity_check_is_refused(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = self.upgraded(scenario)
+        con = connect(anchor)
+        # An index redeclared over another column: its stored entries no longer match the table.
+        con.executescript(
+            "CREATE TABLE later_bad(a,b); CREATE INDEX later_bad_i ON later_bad(a);"
+            "INSERT INTO later_bad VALUES(1,2); PRAGMA writable_schema=ON;"
+            "UPDATE sqlite_master SET sql='CREATE INDEX later_bad_i ON later_bad(b)' WHERE name='later_bad_i';"
+        )
+        con.close()
+        dest, result = scenario.restore(backup, anchor)
+        RestoreTests.assert_isolated(self, scenario, dest, result, "database integrity failed")
+
+    def test_the_job_that_made_the_backup_closes_the_window_once_it_finishes(self):
+        scenario = Scenario(self, CURRENT)
+        ident, _ = ManagementJobVersionProtectionTests.fixture_running_backup_job(self, scenario)
+        backup = scenario.backup()
+        anchor = self.upgraded(scenario)
+        self.change(anchor, "UPDATE objects SET body=json_set(body,'$.state','succeeded') WHERE id=?", (ident,))
+        dest, result = scenario.restore(backup, anchor)
+        RestoreTests.assert_isolated(self, scenario, dest, result, self.FACT_CHANGED)
+
+    def test_a_repeated_ledger_row_is_refused(self):
+        expected = restore.current_migrations()
+        for source in (False, True):
+            con = sqlite3.connect(":memory:")
+            # No primary key: a rewritten ledger can hold the same row twice.
+            con.execute("CREATE TABLE _sqlx_migrations(version,checksum,success)")
+            rows = [(version, bytes.fromhex(checksum), 1) for version, checksum in expected.items()]
+            con.executemany("INSERT INTO _sqlx_migrations VALUES(?,?,?)", rows)
+            restore.verify_db_schema(con, expected, revocation_source=source)
+            con.execute("INSERT INTO _sqlx_migrations VALUES(?,?,?)", rows[0])
+            with self.assertRaisesRegex(restore.IsolationError, self.CHECKSUMS):
+                restore.verify_db_schema(con, expected, revocation_source=source)
+            con.close()
+        newest = max(expected)
+        for later in [(newest + 1, newest + 1), (newest + 1, newest + 1, newest + 2)]:
+            with self.subTest(later=later):
+                con = sqlite3.connect(":memory:")
+                con.execute("CREATE TABLE _sqlx_migrations(version,checksum,success)")
+                rows = [(version, bytes.fromhex(checksum), 1) for version, checksum in expected.items()]
+                rows += [(version, b"later", 1) for version in later]
+                con.executemany("INSERT INTO _sqlx_migrations VALUES(?,?,?)", rows)
+                with self.assertRaisesRegex(restore.IsolationError, self.CHECKSUMS):
+                    restore.verify_db_schema(con, expected, revocation_source=True)
+                con.close()
+
+    def test_a_later_version_that_is_not_an_integer_is_refused(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = self.upgraded(scenario, later=(9,))
+        con = connect(anchor)
+        # Rebuilt without column types, the ledger keeps 9.0 as a REAL.
+        con.executescript(
+            "CREATE TABLE ledger(version,description,installed_on,success,checksum,execution_time);"
+            "INSERT INTO ledger SELECT * FROM _sqlx_migrations; DROP TABLE _sqlx_migrations;"
+            "ALTER TABLE ledger RENAME TO _sqlx_migrations;"
+            "UPDATE _sqlx_migrations SET version=9.0 WHERE version=9;"
+        )
+        self.assertEqual(
+            con.execute("SELECT typeof(version) FROM _sqlx_migrations WHERE version=9").fetchone(), ("real",)
+        )
+        con.close()
+        dest, result = scenario.restore(backup, anchor)
+        RestoreTests.assert_isolated(self, scenario, dest, result, self.CHECKSUMS)
+
+    def test_a_backup_source_failing_the_integrity_check_is_refused(self):
+        scenario = Scenario(self, CURRENT)
+        # An index redeclared over another column, in the copy the manifest hashes.
+        backup = scenario.backup(
+            db_sql="CREATE TABLE later_bad(a,b); CREATE INDEX later_bad_i ON later_bad(a);"
+            "INSERT INTO later_bad VALUES(1,2); PRAGMA writable_schema=ON;"
+            "UPDATE sqlite_master SET sql='CREATE INDEX later_bad_i ON later_bad(b)' WHERE name='later_bad_i';"
+        )
+        dest, result = scenario.restore(backup, self.upgraded(scenario))
+        RestoreTests.assert_isolated(self, scenario, dest, result, "database integrity failed")
+
+    def test_a_changed_root_budget_table_set_is_refused(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        changes = {
+            "column": "ALTER TABLE root_budgets ADD COLUMN later TEXT",
+            "table": "CREATE TABLE root_budget_later(id TEXT PRIMARY KEY)",
+        }
+        for name, sql in changes.items():
+            with self.subTest(name=name):
+                anchor = self.upgraded(scenario, f"budget-{name}")
+                self.change(anchor, sql)
+                dest, result = scenario.restore(backup, anchor, f"restored-{name}")
+                RestoreTests.assert_isolated(self, scenario, dest, result, self.FACT_CHANGED)
 
     def test_one_more_management_job_or_spend_is_refused(self):
         scenario = Scenario(self, CURRENT)

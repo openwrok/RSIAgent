@@ -1842,6 +1842,22 @@ fn publish_backup_directory(source: &Path, destination: &Path) -> Result<()> {
 async fn load_backup_migrations(
     connection: &mut sqlx::SqliteConnection,
 ) -> Result<Vec<BackupMigrationEntry>> {
+    load_migration_ledger(connection, LedgerRole::Strict).await
+}
+
+/// Which migration ledger a database may carry.
+#[derive(Clone, Copy)]
+enum LedgerRole {
+    /// A backup source, or a directory to be mounted: exactly the compiled set.
+    Strict,
+    /// The recovery gate's trusted anchor, which is read and never mounted.
+    TrustedAnchor,
+}
+
+async fn load_migration_ledger(
+    connection: &mut sqlx::SqliteConnection,
+    role: LedgerRole,
+) -> Result<Vec<BackupMigrationEntry>> {
     let rows = sqlx::query(
         "SELECT version,description,checksum,success FROM _sqlx_migrations ORDER BY version",
     )
@@ -1864,7 +1880,23 @@ async fn load_backup_migrations(
         ));
     }
     let compiled = sqlx::migrate!("./migrations");
-    if migrations.len() != compiled.iter().count()
+    let known = compiled.iter().count();
+    let length_allowed = match role {
+        LedgerRole::Strict => migrations.len() == known,
+        // The compiled set, then any number of later migrations whose versions
+        // run without a gap from the newest compiled one. Their names and
+        // checksums are not judged. `scripts/restore_backup.py` has the same rule.
+        LedgerRole::TrustedAnchor => {
+            let newest = compiled.iter().map(|m| m.version).max().unwrap_or(0);
+            migrations.get(known..).is_some_and(|later| {
+                later
+                    .iter()
+                    .zip(newest + 1..)
+                    .all(|(row, expected)| row.version == expected)
+            })
+        }
+    };
+    if !length_allowed
         || migrations
             .iter()
             .zip(compiled.iter())
@@ -1876,6 +1908,20 @@ async fn load_backup_migrations(
         return Err(Error::Conflict(
             "backup migration checksums differ from current code".into(),
         ));
+    }
+    if matches!(role, LedgerRole::TrustedAnchor) {
+        // `success` above reads any non-zero value as success; the restore script
+        // accepts only 1, and so does the anchor.
+        let other: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE success IS NOT 1")
+                .fetch_one(&mut *connection)
+                .await
+                .map_err(internal)?;
+        if other != 0 {
+            return Err(Error::Conflict(
+                "trusted anchor requires successful schema migrations".into(),
+            ));
+        }
     }
     Ok(migrations)
 }
@@ -4996,6 +5042,18 @@ pub struct ControlPlaneFacts {
 /// database is read through a normal read-only connection so a WAL that a writer
 /// left behind is honoured.
 pub async fn read_control_plane_facts(path: &Path) -> Result<ControlPlaneFacts> {
+    read_facts_at(path, LedgerRole::Strict).await
+}
+
+/// [`read_control_plane_facts`] for the trusted anchor of the recovery gate, and
+/// for nothing else: the anchor may be a newer control plane whose ledger goes on
+/// after the compiled set with later migrations numbered without a gap, every row
+/// successful. The facts read are the same.
+pub async fn read_anchor_control_plane_facts(path: &Path) -> Result<ControlPlaneFacts> {
+    read_facts_at(path, LedgerRole::TrustedAnchor).await
+}
+
+async fn read_facts_at(path: &Path, role: LedgerRole) -> Result<ControlPlaneFacts> {
     let options = SqliteConnectOptions::new()
         .filename(path)
         .read_only(true)
@@ -5007,7 +5065,7 @@ pub async fn read_control_plane_facts(path: &Path) -> Result<ControlPlaneFacts> 
         .connect()
         .await
         .map_err(|error| Error::Invalid(format!("cannot open read-only: {error}")))?;
-    let facts = read_facts_from(&mut connection).await;
+    let facts = read_facts_from(&mut connection, role).await;
     let _ = connection.close().await;
     facts
 }
@@ -5034,7 +5092,10 @@ fn is_unopened_wal_database(path: &Path) -> bool {
     header_says_wal && absent("-wal") && absent("-shm")
 }
 
-async fn read_facts_from(connection: &mut sqlx::SqliteConnection) -> Result<ControlPlaneFacts> {
+async fn read_facts_from(
+    connection: &mut sqlx::SqliteConnection,
+    role: LedgerRole,
+) -> Result<ControlPlaneFacts> {
     fn unreadable(context: &'static str) -> impl Fn(sqlx::Error) -> Error {
         move |error| Error::Invalid(format!("{context}: {error}"))
     }
@@ -5058,8 +5119,9 @@ async fn read_facts_from(connection: &mut sqlx::SqliteConnection) -> Result<Cont
             first.chars().take(200).collect::<String>()
         )));
     }
-    // One compiled-set comparison for backups and for the recovery gate.
-    if let Err(error) = load_backup_migrations(&mut tx).await {
+    // One compiled-set comparison for backups and for the recovery gate; only
+    // the gate's trusted anchor may go on past the set (`LedgerRole`).
+    if let Err(error) = load_migration_ledger(&mut tx, role).await {
         return Err(Error::Conflict(format!(
             "migration set is not the compiled-in set ({})",
             match error {

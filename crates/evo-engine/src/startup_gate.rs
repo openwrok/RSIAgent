@@ -39,7 +39,8 @@ use crate::capacity::{
 use crate::executor::IsolationPolicy;
 use evo_core::{Error, hash};
 use evo_storage::lifecycle::{
-    ControlPlaneFacts, WatermarkFact, parse_strict_json, read_control_plane_facts,
+    ControlPlaneFacts, WatermarkFact, parse_strict_json, read_anchor_control_plane_facts,
+    read_control_plane_facts,
 };
 use evo_storage::{LocalPermissionTarget, check_local_permissions};
 use serde::{Deserialize, Serialize};
@@ -311,9 +312,12 @@ impl StartupGate {
             .map_err(|error| {
                 quarantine(format!("data directory database: {}", error_reason(&error)))
             })?;
-        let anchor_facts = read_control_plane_facts(anchor).await.map_err(|error| {
-            quarantine(format!("trusted anchor database: {}", error_reason(&error)))
-        })?;
+        // Only the anchor may carry later migrations: it is read, never mounted.
+        let anchor_facts = read_anchor_control_plane_facts(anchor)
+            .await
+            .map_err(|error| {
+                quarantine(format!("trusted anchor database: {}", error_reason(&error)))
+            })?;
 
         // (d) equality
         compare_facts(&data_facts, &anchor_facts, &receipt).map_err(|reason| {

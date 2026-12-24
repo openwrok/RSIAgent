@@ -4787,3 +4787,6 @@ V110/V113/V116与其余新增场景族仍 planned；related_evidence_refs 仅导
 ### 不可声明项
 
 GPT/Claude 二次验收；完整 V071/V080/V116；E16.6 关闭；任何效果；“CI 环境已判定 out/ 证据”（CI 无 out/，只做结构检查，报告与测试输出如实标注）。本卡不新增验证记录，状态最高 implemented_not_verified。
+
+## 二期：被替代的一期记录（只追加）
+- `E08.ag104_restore_prefix_migration_upgrade_v42`、`E16.5.ag018_startup_recovery_gate` → `A0A-15`。只替代“可信库的迁移集须与当前完全相同”这一点：可信库现在可以在已知迁移之后带连续编号的后续迁移，每行须成功。待恢复的备份、数据目录和 `backup.create` 的规则不变，两条记录的其余结论不变。
