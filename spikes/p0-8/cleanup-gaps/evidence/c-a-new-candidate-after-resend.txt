@@ -1,0 +1,71 @@
+baseline: df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6
+构建：产品 + steps/trial-d1-historical-reader.patch（试验，非修法）+ steps/trace-unsupported-dependency.patch（只打印）+ steps/resend-harness.patch（测试）。需 root、RUST_MIN_STACK=33554432。
+走法：重发 empty_root、暂存、批准、canary、激活、回滚走真实操作口；评分、finalize 走真实子进程；签票、开始执行、记回执、预算结算、封账、prepare、冻结运行读取在测试进程内直接调产品库函数；首批登记及其主体动作记录由测试直接写库；模型执行与捕获、资源计量与成本记录为模拟。
+本文件的坏库：first-real，即建发布之前 empty_root 这一条已先经真实操作口发过一次（其余首批登记仍是直接写库），发布后原样重发使其失效。
+然后从同一 EmptyRoot 用正文不同的新候选重新晋升（probe_second_release，RESEND_BEFORE=1）。
+
+running 1 test
+######## second release, parent = empty-root, mode = 
+OP empty_root -> {"status":"complete","value":"70734dc9323796ce74747f288acccffb9e10690999d4fb3b05f0dfda1fbf8d62"}
+before the new candidate: resend empty_root -> "complete"
+    CHANGED principal-action-78a74477a52d5 operation="empty_root" subject="formal_parent":70734dc9323796ce74747f28
+        field authority_pid: 22349 -> 27397
+        field peer_pid: 22362 -> 27416
+    CHANGED principal-action-bc68402152cf2 operation="empty_root" subject="artifact":fixture-root-87402ab8e42
+        field authority_pid: 22349 -> 27397
+        field peer_pid: 22362 -> 27416
+    prepare[broken] -> Err Conflict("formal_candidate_dependency_binding_changed")
+    pointer profile-pointer-ag09 epoch=1 active=release-873a5e7da7c3; release release-873a5e7da7c3 active;
+candidate sources = ["S1", "S2"]
+closure from source run run:S1
+  nodes: 1 contains release: False
+    ('run', 'rsia.optimization.source.v1', '') n=1 e.g. S1
+closure from source run run:S2
+  nodes: 1 contains release: False
+    ('run', 'rsia.optimization.source.v1', '') n=1 e.g. S2
+PROBE staged through operator
+closure from candidate artifact:ddbca90c6d126e752a3a439596ea2a9884d445d6962d6706b354f183c2067c65
+  nodes: 21 contains release: False
+    ('artifact', 'rsia.release_candidate.v2', '') n=1 e.g. ddbca90c6d126e752a3a439596ea2a9884d445d6
+    ('artifact', 'rsia.persisted_compiler_binding.v2', '') n=1 e.g. compiler-binding-c4a17dd6e5933e87c52bc08
+    ('artifact', 'rsia.authenticated_bundle.v2', '') n=1 e.g. formal-bundle-0424e11c731a68891a9a7dead4
+    ('artifact', 'rsia.observed_principal_action.v1', '') n=8 e.g. principal-action-a1b374c57df25bd93e8ed22
+    ('run', 'rsia.optimization.source.v1', '') n=2 e.g. S1
+    ('artifact', 'rsia.registered_resource_instrumentation.v1', '') n=1 e.g. ag095-meter
+    ('artifact', 'rsia.registered_formal_host.v1', '') n=1 e.g. fixture-host-registration-87402ab8e423f1
+    ('artifact', 'rsia.frozen_compiler_profile.v1', '') n=1 e.g. fixture-profile-87402ab8e423f1cb3c2342cd
+    ('artifact', 'rsia.registered_external_provider.v1', '') n=1 e.g. fixture-provider-87402ab8e423f1cb3c2342c
+    ('artifact', 'rsia.empty_root_authorization.v1', '') n=1 e.g. fixture-root-87402ab8e423f1cb3c2342cdc8a
+    ('artifact', 'rsia.formal_principal_set_observation.v1', '') n=1 e.g. formal-principals-fixture-host-registrat
+    ('artifact', 'rsia.formal_profile_selection.v1', '') n=1 e.g. formal-profile-ag095-profile
+    ('formal_parent', 'rsia.formal_parent_selection.v1', '') n=1 e.g. 70734dc9323796ce74747f288acccffb9e106909
+TICKET ISSUED evaluation-ticket-v4-7f8943765fbc6cbc0266747d80f7593af6db4b564c35099cec2a094746d05b2c
+PROBE ticket evaluation-ticket-v4-7f8943765fbc6cbc0266747d80f7593af6db4b564c35099cec2a094746d05b2c row=true expect e05-38e22418db0daa22645d9c7992e3d10efbcdd79cc13afecafd668073c2cff298
+test probe_second_release has been running for over 60 seconds
+PROBE executed 21
+PROBE graded
+PROBE finalize status=exit status: 0 out={"anchor_evidence_digest":"0093f8822a1435e73761d84f1589955df16d5dff4b0a567c69136d7bf194e216","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","candidate_bundle_digest":"0424e11c731a68891a9a7dead4414400543b0c991894de7a9180e084e2676ab3","cost_evidence_scope": err=
+PROBE finalized
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+approve second -> release-2929d049466b6483328bb0c87988ea57 expected_parent="release-873a5e7da7c3d649fe2c74f4c524c08d"
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+"canary" second -> "complete"
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+"activate" second -> "complete"
+-- after activating the second release
+prepare[new-two] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+prepare-legacy-snapshot[legacy-two] -> Err Conflict("active release is incompatible")
+run-ad2a6559959d94fa3406d303: read frozen run -> Err Conflict("formal_candidate_dependency_binding_changed")
+run-3d2d51ebda35e4d724a902e2: read frozen run -> Ok release_id="release-2929d049466b6483328bb0c87988ea57"
+replay of the run frozen under release 1: record_applied_request[frozen-r1] not reached: prepare Err Conflict("formal_candidate_dependency_binding_changed")
+OP rollback -> refused {"reason":"forbidden","status":"refused"}
+rollback to release 1 -> {"reason":"forbidden","status":"refused"}
+-- after rollback to release 1
+prepare[new-rolled] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+prepare-legacy-snapshot[legacy-rolled] -> Err Conflict("active release is incompatible")
+run-ad2a6559959d94fa3406d303: read frozen run -> Err Conflict("formal_candidate_dependency_binding_changed")
+run-3d2d51ebda35e4d724a902e2: read frozen run -> Ok release_id="release-2929d049466b6483328bb0c87988ea57"
+run-bccfea7f6aab3300d1f4d25c: read frozen run -> Ok release_id="release-2929d049466b6483328bb0c87988ea57"
+replay of the run frozen under release 1: record_applied_request[frozen-r1] not reached: prepare Err Conflict("formal_candidate_dependency_binding_changed")
+test probe_second_release ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 268.19s

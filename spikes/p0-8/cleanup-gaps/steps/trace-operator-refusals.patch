@@ -1,0 +1,371 @@
+diff --git a/crates/evo-engine/src/formal_authority.rs b/crates/evo-engine/src/formal_authority.rs
+index bc99057..e94392f 100644
+--- a/crates/evo-engine/src/formal_authority.rs
++++ b/crates/evo-engine/src/formal_authority.rs
+@@ -97,7 +97,7 @@ fn operator_response(result: &Result<Value>) -> Result<Value> {
+             },
+         })
+         .map_err(|_| Error::Internal),
+-        Err(_) => Ok(serde_json::json!({"status":"refused"})),
++        Err(e) => { eprintln!("TRACE-ONLY operator result {e:?}"); Ok(serde_json::json!({"status":"refused"})) }
+     }
+ }
+ 
+diff --git a/crates/evo-engine/src/release_store.rs b/crates/evo-engine/src/release_store.rs
+index 17f580a..fc07bc1 100644
+--- a/crates/evo-engine/src/release_store.rs
++++ b/crates/evo-engine/src/release_store.rs
+@@ -665,9 +665,9 @@ impl ReleaseStore {
+         store: &Store,
+         request: StageBundleRequest,
+     ) -> Result<ReleaseCandidateRecord> {
+-        let mut session = store.session().await?;
+-        let candidate = Self::stage_bundle_in_session(ctx, &mut session, request).await?;
+-        session.commit().await?;
++        let mut session = store.session().await.inspect_err(|e| eprintln!("TRACE-ONLY stage_bundle release_store.rs:{} {e:?}", line!()))?;
++        let candidate = Self::stage_bundle_in_session(ctx, &mut session, request).await.inspect_err(|e| eprintln!("TRACE-ONLY stage_bundle release_store.rs:{} {e:?}", line!()))?;
++        session.commit().await.inspect_err(|e| eprintln!("TRACE-ONLY stage_bundle release_store.rs:{} {e:?}", line!()))?;
+         Ok(candidate)
+     }
+ 
+@@ -715,34 +715,34 @@ impl ReleaseStore {
+         candidate_id: &str,
+         report_id: &str,
+     ) -> Result<PersistentRelease> {
+-        ctx.require(&[Role::Admin])?;
+-        identifier(candidate_id)?;
+-        identifier(report_id)?;
+-        let mut session = store.session().await?;
+-        let candidate: ReadCandidate = session.need(ctx, "artifact", candidate_id).await?;
++        ctx.require(&[Role::Admin]).inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
++        identifier(candidate_id).inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
++        identifier(report_id).inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
++        let mut session = store.session().await.inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
++        let candidate: ReadCandidate = session.need(ctx, "artifact", candidate_id).await.inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
+         if candidate.proposer_actor == ctx.actor() {
+             return Err(Error::Forbidden);
+         }
+-        validate_read_candidate_sources(&mut session, ctx, &candidate).await?;
++        validate_read_candidate_sources(&mut session, ctx, &candidate).await.inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
+         let read = crate::streaming_evaluator::read_verified_formal_report_in_session(
+             ctx,
+             &mut session,
+             report_id,
+         )
+-        .await?;
++        .await.inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
+         // A historical report first retains all original negative diagnostics.
+         // Healthy legacy material then refuses every new approval before DML.
+-        validate_read_verified_report_identity(&candidate, read.historical_view())?;
+-        validate_read_approval_actor(ctx, &candidate, read.historical_view())?;
++        validate_read_verified_report_identity(&candidate, read.historical_view()).inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
++        validate_read_approval_actor(ctx, &candidate, read.historical_view()).inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
+         if !candidate.is_current() {
+             return Err(Error::Conflict(
+                 "source_legacy: formal report is not Current input".into(),
+             ));
+         }
+-        candidate.current()?;
++        candidate.current().inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
+         let view = read.current_view()?.clone();
+-        validate_derived_report_storage_binding(&mut session, ctx, &view).await?;
+-        let pointer = load_pointer(&mut session, ctx, &candidate.profile_id).await?;
++        validate_derived_report_storage_binding(&mut session, ctx, &view).await.inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
++        let pointer = load_pointer(&mut session, ctx, &candidate.profile_id).await.inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
+         let release_id = format!(
+             "release-{}",
+             &fingerprint(&(candidate_id, report_id, &view.report_digest))?[..32]
+@@ -765,15 +765,15 @@ impl ReleaseStore {
+             expected_pointer_epoch: pointer.epoch,
+             state: PersistentReleaseState::Approved,
+         };
+-        let release = put_release_approval_idempotent(&mut session, ctx, release).await?;
+-        crate::formal_authority::record_parent_approval(&mut session, ctx, &release).await?;
++        let release = put_release_approval_idempotent(&mut session, ctx, release).await.inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
++        crate::formal_authority::record_parent_approval(&mut session, ctx, &release).await.inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
+         if release.state != PersistentReleaseState::Approved {
+-            session.commit().await?;
++            session.commit().await.inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
+             return Ok(release);
+         }
+         session
+             .put_edge(ctx, "release", &release.id, "artifact", &candidate.id)
+-            .await?;
++            .await.inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
+         session
+             .put_edge(
+                 ctx,
+@@ -785,9 +785,9 @@ impl ReleaseStore {
+                     &release.report_id,
+                 )?,
+             )
+-            .await?;
+-        session.audit(ctx, "release.approve", &release.id).await?;
+-        session.commit().await?;
++            .await.inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
++        session.audit(ctx, "release.approve", &release.id).await.inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
++        session.commit().await.inspect_err(|e| eprintln!("TRACE-ONLY approve_verified release_store.rs:{} {e:?}", line!()))?;
+         Ok(release)
+     }
+ 
+@@ -796,17 +796,17 @@ impl ReleaseStore {
+         store: &Store,
+         release_id: &str,
+     ) -> Result<PersistentRelease> {
+-        ctx.require(&[Role::Admin])?;
+-        let mut session = store.session().await?;
+-        let mut release: PersistentRelease = session.need(ctx, "release", release_id).await?;
++        ctx.require(&[Role::Admin]).inspect_err(|e| eprintln!("TRACE-ONLY advance_canary release_store.rs:{} {e:?}", line!()))?;
++        let mut session = store.session().await.inspect_err(|e| eprintln!("TRACE-ONLY advance_canary release_store.rs:{} {e:?}", line!()))?;
++        let mut release: PersistentRelease = session.need(ctx, "release", release_id).await.inspect_err(|e| eprintln!("TRACE-ONLY advance_canary release_store.rs:{} {e:?}", line!()))?;
+         if release.state != PersistentReleaseState::Approved || release.approved_by != ctx.actor() {
+-            return Err(Error::Forbidden);
++            return __trace_ret("advance_canary", line!(), Error::Forbidden);
+         }
+-        revalidate_current_release(&mut session, ctx, &release).await?;
++        revalidate_current_release(&mut session, ctx, &release).await.inspect_err(|e| eprintln!("TRACE-ONLY advance_canary release_store.rs:{} {e:?}", line!()))?;
+         release.state = PersistentReleaseState::Canary;
+-        write_release_state(&mut session, ctx, &release).await?;
+-        session.audit(ctx, "release.canary", release_id).await?;
+-        session.commit().await?;
++        write_release_state(&mut session, ctx, &release).await.inspect_err(|e| eprintln!("TRACE-ONLY advance_canary release_store.rs:{} {e:?}", line!()))?;
++        session.audit(ctx, "release.canary", release_id).await.inspect_err(|e| eprintln!("TRACE-ONLY advance_canary release_store.rs:{} {e:?}", line!()))?;
++        session.commit().await.inspect_err(|e| eprintln!("TRACE-ONLY advance_canary release_store.rs:{} {e:?}", line!()))?;
+         Ok(release)
+     }
+ 
+@@ -2042,18 +2042,18 @@ async fn revalidate_release(
+     ctx: &Context,
+     release: &PersistentRelease,
+ ) -> Result<()> {
+-    require_body_witness(session, ctx, "release", &release.id, release, Role::Admin).await?;
++    require_body_witness(session, ctx, "release", &release.id, release, Role::Admin).await.inspect_err(|e| eprintln!("TRACE-ONLY revalidate_release release_store.rs:{} {e:?}", line!()))?;
+     let candidate: ReleaseCandidateRecord =
+-        session.need(ctx, "artifact", &release.candidate_id).await?;
+-    validate_candidate_sources(session, ctx, &candidate).await?;
+-    validate_persisted_approval_binding(release, &candidate)?;
+-    crate::formal_authority::verify_release_principal(session, ctx, release, &candidate).await?;
++        session.need(ctx, "artifact", &release.candidate_id).await.inspect_err(|e| eprintln!("TRACE-ONLY revalidate_release release_store.rs:{} {e:?}", line!()))?;
++    validate_candidate_sources(session, ctx, &candidate).await.inspect_err(|e| eprintln!("TRACE-ONLY revalidate_release release_store.rs:{} {e:?}", line!()))?;
++    validate_persisted_approval_binding(release, &candidate).inspect_err(|e| eprintln!("TRACE-ONLY revalidate_release release_store.rs:{} {e:?}", line!()))?;
++    crate::formal_authority::verify_release_principal(session, ctx, release, &candidate).await.inspect_err(|e| eprintln!("TRACE-ONLY revalidate_release release_store.rs:{} {e:?}", line!()))?;
+     let view = if ctx.role() == Role::Host {
+         verified_report_view_for_host_in_session(ctx, session, &release.report_id).await?
+     } else {
+         verified_report_view_in_session(ctx, session, &release.report_id).await?
+     };
+-    validate_verified_report_identity(&candidate, &view)?;
++    validate_verified_report_identity(&candidate, &view).inspect_err(|e| eprintln!("TRACE-ONLY revalidate_release release_store.rs:{} {e:?}", line!()))?;
+     validate_stored_release_identity(release, &candidate, &view)
+ }
+ 
+@@ -3061,9 +3061,9 @@ impl ReleaseStore {
+         store: &Store,
+         request: CurrentStageBundleRequest,
+     ) -> Result<CurrentReleaseCandidateRecord> {
+-        let mut session = store.session().await?;
+-        let candidate = Self::stage_current_bundle_in_session(ctx, &mut session, request).await?;
+-        session.commit().await?;
++        let mut session = store.session().await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle release_store.rs:{} {e:?}", line!()))?;
++        let candidate = Self::stage_current_bundle_in_session(ctx, &mut session, request).await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle release_store.rs:{} {e:?}", line!()))?;
++        session.commit().await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle release_store.rs:{} {e:?}", line!()))?;
+         Ok(candidate)
+     }
+     pub async fn stage_current_bundle_in_session(
+@@ -3071,8 +3071,8 @@ impl ReleaseStore {
+         session: &mut Session,
+         request: CurrentStageBundleRequest,
+     ) -> Result<CurrentReleaseCandidateRecord> {
+-        ctx.require(&[Role::Worker, Role::Admin])?;
+-        validate_current_stage_request(ctx, &request)?;
++        ctx.require(&[Role::Worker, Role::Admin]).inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
++        validate_current_stage_request(ctx, &request).inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+         let candidate = CurrentReleaseCandidateRecord {
+             id: request.candidate_id,
+             schema_version: RELEASE_CANDIDATE_SCHEMA_V2.into(),
+@@ -3087,11 +3087,11 @@ impl ReleaseStore {
+         };
+         let existing = session
+             .get::<ReadCandidate>(ctx, "artifact", &candidate.id)
+-            .await?;
++            .await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+         if let Some(existing) = &existing {
+-            existing.validate_content()?;
++            existing.validate_content().inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+             if existing.id != candidate.id {
+-                return Err(Error::Conflict(
++                return __trace_ret("stage_current_bundle_in_session", line!(), Error::Conflict(
+                     "stored candidate physical identity differs".into(),
+                 ));
+             }
+@@ -3099,7 +3099,7 @@ impl ReleaseStore {
+         if let Some(existing) = &existing
+             && (!existing.is_current() || fingerprint(&existing)? != fingerprint(&candidate)?)
+         {
+-            return Err(Error::Conflict(
++            return __trace_ret("stage_current_bundle_in_session", line!(), Error::Conflict(
+                 "candidate id reused with different content".into(),
+             ));
+         }
+@@ -3111,22 +3111,22 @@ impl ReleaseStore {
+             candidate.revoke_watermark,
+             evo_core::evidence::Purpose::Development,
+         )
+-        .await?;
+-        validate_current_candidate_sources(session, ctx, &candidate).await?;
++        .await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
++        validate_current_candidate_sources(session, ctx, &candidate).await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+         crate::formal_authority::preflight_current_candidate_principal(
+             session,
+             ctx,
+             binding.binding(),
+             &candidate,
+         )
+-        .await?;
++        .await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+         crate::compiler::preflight_current_authenticated_bundle(
+             session,
+             ctx,
+             &binding.request_for_search_parent(candidate.bundle.skill.clone()),
+             &candidate.bundle,
+         )
+-        .await?;
++        .await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+         let preflight_binding_id = format!(
+             "compiler-binding-{}",
+             fingerprint(&(&candidate.id, &candidate.bundle_digest))?
+@@ -3143,7 +3143,7 @@ impl ReleaseStore {
+             && crate::formal_authority::content_digest(&old)?
+                 != crate::formal_authority::content_digest(&preflight_binding)?
+         {
+-            return Err(Error::Conflict(
++            return __trace_ret("stage_current_bundle_in_session", line!(), Error::Conflict(
+                 "compiler binding identity collision".into(),
+             ));
+         }
+@@ -3151,7 +3151,7 @@ impl ReleaseStore {
+         if existing.is_none() {
+             session
+                 .admit_capacity(&[(evo_core::capacity::CapacityItem::Skill, 1)])
+-                .await?;
++                .await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+         }
+         crate::compiler::persist_current_authenticated_bundle(
+             session,
+@@ -3159,7 +3159,7 @@ impl ReleaseStore {
+             &binding.request_for_search_parent(candidate.bundle.skill.clone()),
+             &candidate.bundle,
+         )
+-        .await?;
++        .await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+         if let Some(existing) = existing {
+             let existing = existing.current()?.clone();
+             crate::formal_authority::bind_current_candidate_principal_from_binding(
+@@ -3168,16 +3168,16 @@ impl ReleaseStore {
+                 binding.binding(),
+                 &existing,
+             )
+-            .await?;
++            .await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+             return Ok(existing);
+         }
+         session
+             .put(ctx, "artifact", &candidate.id, ctx.actor(), &candidate)
+-            .await?;
++            .await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+         for source in &candidate.sources {
+             session
+                 .put_edge(ctx, "artifact", &candidate.id, &source.kind, &source.id)
+-                .await?;
++                .await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+         }
+         session
+             .put_edge(
+@@ -3187,7 +3187,7 @@ impl ReleaseStore {
+                 "artifact",
+                 &format!("formal-bundle-{}", candidate.bundle_digest),
+             )
+-            .await?;
++            .await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+ 
+         let binding_id = format!(
+             "compiler-binding-{}",
+@@ -3206,33 +3206,33 @@ impl ReleaseStore {
+             if crate::formal_authority::content_digest(&old)?
+                 != crate::formal_authority::content_digest(&binding_record)?
+             {
+-                return Err(Error::Conflict(
++                return __trace_ret("stage_current_bundle_in_session", line!(), Error::Conflict(
+                     "compiler binding identity collision".into(),
+                 ));
+             }
+         } else {
+             session
+                 .put(ctx, "artifact", &binding_id, ctx.actor(), &binding_record)
+-                .await?;
++                .await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+             for node in &binding.binding().closure.nodes {
+                 session
+                     .put_edge(ctx, "artifact", &binding_id, &node.kind, &node.id)
+-                    .await?;
++                    .await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+             }
+         }
+         session
+             .put_edge(ctx, "artifact", &candidate.id, "artifact", &binding_id)
+-            .await?;
++            .await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+         crate::formal_authority::bind_current_candidate_principal_from_binding(
+             session,
+             ctx,
+             binding.binding(),
+             &candidate,
+         )
+-        .await?;
++        .await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+         session
+             .audit(ctx, "release.candidate.stage", &candidate.id)
+-            .await?;
++            .await.inspect_err(|e| eprintln!("TRACE-ONLY stage_current_bundle_in_session release_store.rs:{} {e:?}", line!()))?;
+         Ok(candidate)
+     }
+ }
+@@ -3446,21 +3446,21 @@ async fn revalidate_current_release(
+     ctx: &Context,
+     release: &PersistentRelease,
+ ) -> Result<()> {
+-    require_body_witness(session, ctx, "release", &release.id, release, Role::Admin).await?;
+-    let candidate: ReadCandidate = session.need(ctx, "artifact", &release.candidate_id).await?;
+-    candidate.current()?;
+-    validate_read_candidate_sources(session, ctx, &candidate).await?;
+-    validate_read_persisted_approval_binding(release, &candidate)?;
++    require_body_witness(session, ctx, "release", &release.id, release, Role::Admin).await.inspect_err(|e| eprintln!("TRACE-ONLY revalidate_current_release release_store.rs:{} {e:?}", line!()))?;
++    let candidate: ReadCandidate = session.need(ctx, "artifact", &release.candidate_id).await.inspect_err(|e| eprintln!("TRACE-ONLY revalidate_current_release release_store.rs:{} {e:?}", line!()))?;
++    candidate.current().inspect_err(|e| eprintln!("TRACE-ONLY revalidate_current_release release_store.rs:{} {e:?}", line!()))?;
++    validate_read_candidate_sources(session, ctx, &candidate).await.inspect_err(|e| eprintln!("TRACE-ONLY revalidate_current_release release_store.rs:{} {e:?}", line!()))?;
++    validate_read_persisted_approval_binding(release, &candidate).inspect_err(|e| eprintln!("TRACE-ONLY revalidate_current_release release_store.rs:{} {e:?}", line!()))?;
+     crate::formal_authority::verify_read_release_principal(session, ctx, release, &candidate)
+-        .await?;
++        .await.inspect_err(|e| eprintln!("TRACE-ONLY revalidate_current_release release_store.rs:{} {e:?}", line!()))?;
+     let view = if ctx.role() == Role::Host {
+         verified_report_view_for_host_in_session(ctx, session, &release.report_id).await?
+     } else {
+         verified_report_view_in_session(ctx, session, &release.report_id).await?
+     };
+     // Original identity diagnostics first; then the derived report's own row.
+-    validate_read_verified_report_identity(&candidate, &view)?;
+-    validate_read_stored_release_identity(release, &candidate, &view)?;
++    validate_read_verified_report_identity(&candidate, &view).inspect_err(|e| eprintln!("TRACE-ONLY revalidate_current_release release_store.rs:{} {e:?}", line!()))?;
++    validate_read_stored_release_identity(release, &candidate, &view).inspect_err(|e| eprintln!("TRACE-ONLY revalidate_current_release release_store.rs:{} {e:?}", line!()))?;
+     validate_derived_report_storage_binding(session, ctx, &view).await
+ }
+ 
+@@ -3776,3 +3776,8 @@ mod tool_only_projection_controls {
+         );
+     }
+ }
++
++fn __trace_ret<T>(at: &str, line: u32, e: Error) -> Result<T> {
++    eprintln!("TRACE-ONLY {at} release_store.rs:{line} return {e:?}");
++    Err(e)
++}

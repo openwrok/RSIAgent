@@ -1,0 +1,202 @@
+baseline: df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6
+测试代码：steps/output-stop-harness.patch（cleanup_gaps_outputs.rs：probe_bytes、probe_stopcell、probe_report_reads、probe_refusal）、steps/bundle-harness.patch（cleanup_gaps_formal.rs：probe_first_release/STAGE_B、probe_shared、probe_unrelated_active、probe_old_job、probe_pad）、steps/resend-harness.patch（probe_second.rs）。两个 cleanup_gaps_formal.rs 补丁（bundle-harness 与 resend-harness）不能同时套。
+试验产品补丁（只用于试验，不是修法提案）：steps/trial-d1-historical-reader.patch（全部用例）、steps/control-allow-capture-redact-three-preserve.patch（A 的保留对照，全部清理用例）、steps/trial-clear-bundle.patch、steps/trial-clear-bundle-and-outputs.patch、steps/trial-bundle-source-edges.patch（乙）。
+只打印的补丁（叠在 D1 之后，行号为叠后行号）：steps/trace-operator-refusals.patch、steps/trace-candidate-reads.patch。
+走法：暂存、批准、canary、激活、回滚、重发走真实操作口；评分、finalize 走真实子进程；签票、开始执行、记回执、预算结算、封账、prepare、冻结运行读取、撤权与清理在测试进程内直接调产品库函数（清理没有走管理作业）；首批登记及其主体动作记录由测试直接写库；模型执行与捕获、资源计量与成本记录为模拟。供应商登记 v1。
+注意：多数 probe_* 用例没有断言，只打印；exit=0 不等于通过，下列结论全部取自打印行。需 root、RUST_MIN_STACK=33554432。
+可达范围：随产品发布的 serve 与 formal_local_host 都走不到完整正式评测与激活（见 README 通用限定）；formal_local_host 能走到暂存（包记录在暂存时写下）。执行输出、停止期间回执、激活后的格子只有自写宿主或改数据库归属才到得了。
+
+一、三种清法的可查询残留（撤 S1，清理均 complete、181 个节点）
+  清法            formal-bundle  含候选侧检索词的输出  含基线侧检索词的输出
+  现状（只叠 A 保留对照）   1            22                    20
+  只清包                    0            22                    20
+  包与输出都清              0             0                     0
+  说明：计数按正文检索词分，不按臂分；候选侧 22 条里有 1 条是基线臂在锚点用例上答了同样内容。基线臂是零技能父包，其内容不来自来源。
+  三种下另有 1 条 protected_holdout_v41 命中：那是测试把期望答案设成了检索词，属评测控制数据，不是来源派生。
+  空闲页仍能搜到原文（“包与输出都清”后主库文件仍有候选正文与输出检索词的字节），这一点台账已声明（docs/implementation-ledger.md:3074）。
+
+二、停止期间回执（叠“包与输出都清”；清理 complete）
+  提前停止（锚点用例关键回归）：迟到回执 id 进票据 late_execution_receipt_ids；回执与输出出边 0、入边 0；清理后输出原文仍在。
+  Invalid（调作废接口）：票据正文不加这个 id，只有审计行 LATE_EXECUTION_AFTER_FORMAL_AUDIT；回执与输出同样无边，清理后仍在。
+  甲的两跳（按正文字段从候选到包、从回执到输出，仅对遍历到的节点）走不到这两条。回执正文本身不含输出原文。
+  从票据侧找回的途径（读码，未实现未测）：提前停止类按 late_execution_receipt_ids 取回执、再取 payload.output_artifact_id；Invalid 类票据上没有，只能从审计行主体取回执 id。
+
+三、全库扫描：正文含来源派生内容、又无出边通到来源 run 的类型
+  办法：读 dependencies 表，对每条 objects 记录按出边逐跳算下游；下游不含任何 run 的记录按 (kind, schema_version, record_kind) 分组，再看其正文里的自由文本字段与检索词。扫了清理前的首发布库、两种停止库、第二次发布库。
+  结果：除 formal-bundle、执行输出、停止期间回执与输出外，扫过，没有。其余无通路类型是登记/配置/计量/主体动作/评测控制记录（protected_holdout 的命中见上）。host_application.v1 正文只有各类 id、发布 id、摘要、所给候选 id、能力级别；complete_episode_cost.v1 只有数值、计量器 id、摘要；两者都不含来源文本。“是否来源派生”对无检索词的字段是按字段内容人工判断的。
+
+四、清掉输出之后的读取（同一库，两种构建逐行一致：只叠 A 保留对照 / 再叠“包与输出都清”）
+  撤权前：票据状态与报告视图 Ok；冻结运行读取、新 prepare Ok。重复 approve、对已激活发布 canary/activate 本来就是 Forbidden（状态不符），这三个调用不能说明撤权影响。
+  撤权后清理前：票据状态、报告视图 Forbidden；approve、冻结运行读取、新 prepare 为 Conflict("source revoke watermark changed")。
+  清理后：票据状态、报告视图、approve、冻结运行读取、新 prepare 全部 Err(Internal)。即清理把明确拒绝变成了内部错误，不叠甲也如此；清输出没有带来新的不同。
+  同键重放（另一格，probe_refusal）：撤权后清理前为 Conflict(watermark)；清理后，产品构建（作业 failed）为 Internal，保留对照（作业 complete）为 Conflict("subject was deleted; request cannot be replayed")。
+  Internal 的读取点：revalidate_current_release（release_store.rs，基线行号 :3450）读 active 发布的候选记录，它已是撤销占位。
+  未做：recompute_judgment（写操作）未调。
+
+五、Q2 共享包（A、B 同一包，B 只挂来源 S3，激活前暂存；撤 S3 清理到底）。对照 = 不叠甲。
+  两格一致：A 的 prepare、冻结读取 = Conflict("source revoke watermark changed")（release_store.rs:3452）；重新暂存 A = Conflict("full P/B profile/environment/version/capability binding mismatch")（:3114）；重新暂存 B = Internal（:3090）；canary A = Forbidden（:803，A 已是 active，状态不符）。
+  两格唯一差别是包记录：对照里还在，甲里成为撤销占位。甲没有带来新的失败。
+
+六、Q4 不相干发布（第二次发布库，撤旧发布的来源 S1）
+  只清了旧包，现行包正文还在；现行发布 prepare 与冻结读取为 Conflict("source revoke watermark changed")——来自水位变化（任何撤权都如此），与甲无关。
+  甲对“编译了但未暂存的包”（第 5 问）：读码，未实测——甲按候选记录的 bundle_digest 找包，没有候选记录指向的包不会被清。
+
+七、乙（暂存时给包加到来源 run 的边）
+  (1) A 暂存后、激活前再暂存同包、来源 S3 的 B，再 approve A。不叠乙（只叠 A 保留对照与 D1）：approve、canary、激活、冻结全部通过。叠乙：approve A 被拒，authority 打印 release_store.rs:732（approve_verified 读正式报告）Conflict("formal_candidate_dependency_binding_changed")，对外只见 forbidden。
+  (2) 首发布激活后第二条链的首次 prepare 曾得 Conflict("compiled bundle restored with stale inputs")；换一份检出构建读同一库时没有复现，拒绝行号未打印到，原因未定位。
+  结论：乙已因 (1) 不可取，第 2、4 问不再做乙版。
+
+八、打印节选
+===== bytes base：清理结束与收束后的行
+prepare[after-cleanup] -> Err Internal
+===== bytes jia1：清理结束与收束后的行
+prepare[after-cleanup] -> Err Internal
+===== bytes jia2：清理结束与收束后的行
+prepare[after-cleanup] -> Err Internal
+===== stop invalid
+  before revoke late_receipt: execution_receipt_v2 schema=rsia.typed_artifact_envelope.v1 output_marker_present=False edges_out=[] edges_in=0
+  before revoke late_output: evaluation_execution_output_v1 schema=rsia.typed_artifact_envelope.v1 output_marker_present=True edges_out=[] edges_in=0
+cleanup -> Complete ('complete', 131, None, 0)
+  after cleanup late_receipt: execution_receipt_v2 schema=rsia.typed_artifact_envelope.v1 output_marker_present=False edges_out=[] edges_in=0
+  after cleanup late_output: evaluation_execution_output_v1 schema=rsia.typed_artifact_envelope.v1 output_marker_present=True edges_out=[] edges_in=0
+===== stop draining
+  before revoke late_receipt: execution_receipt_v2 schema=rsia.typed_artifact_envelope.v1 output_marker_present=False edges_out=[] edges_in=0
+  before revoke late_output: evaluation_execution_output_v1 schema=rsia.typed_artifact_envelope.v1 output_marker_present=True edges_out=[] edges_in=0
+cleanup -> Complete ('complete', 133, None, 0)
+  after cleanup late_receipt: execution_receipt_v2 schema=rsia.typed_artifact_envelope.v1 output_marker_present=False edges_out=[] edges_in=0
+  after cleanup late_output: evaluation_execution_output_v1 schema=rsia.typed_artifact_envelope.v1 output_marker_present=True edges_out=[] edges_in=0
+===== report reads preserve
+   ticket status -> Ok(true)
+   verified report view -> Ok("view")
+   approve same candidate+report again -> Err("Forbidden")
+   canary (release already active) -> Err("Forbidden")
+   activate (release already active) -> Err("Forbidden")
+   frozen run read: read frozen run -> Ok release_id="release-c447858ef8aa3ac05d0faf8b1118b6b6"
+   new request: prepare[new-before-revoke] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+   ticket status -> Err("Forbidden")
+   verified report view -> Err("Forbidden")
+   approve same candidate+report again -> Err("Conflict(\"source revoke watermark changed\")")
+   canary (release already active) -> Err("Forbidden")
+   activate (release already active) -> Err("Forbidden")
+   frozen run read: read frozen run -> Err Conflict("source revoke watermark changed")
+   new request: prepare[new-after-revoke-before-cleanup] -> Err Conflict("source revoke watermark changed")
+cleanup terminal: Complete
+execution outputs still containing a marker: 42
+   ticket status -> Err("Internal")
+   verified report view -> Err("Internal")
+   approve same candidate+report again -> Err("Internal")
+   canary (release already active) -> Err("Forbidden")
+   activate (release already active) -> Err("Forbidden")
+   frozen run read: read frozen run -> Err Internal
+   new request: prepare[new-after-cleanup] -> Err Internal
+===== report reads jia
+   ticket status -> Ok(true)
+   verified report view -> Ok("view")
+   approve same candidate+report again -> Err("Forbidden")
+   canary (release already active) -> Err("Forbidden")
+   activate (release already active) -> Err("Forbidden")
+   frozen run read: read frozen run -> Ok release_id="release-c447858ef8aa3ac05d0faf8b1118b6b6"
+   new request: prepare[new-before-revoke] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+   ticket status -> Err("Forbidden")
+   verified report view -> Err("Forbidden")
+   approve same candidate+report again -> Err("Conflict(\"source revoke watermark changed\")")
+   canary (release already active) -> Err("Forbidden")
+   activate (release already active) -> Err("Forbidden")
+   frozen run read: read frozen run -> Err Conflict("source revoke watermark changed")
+   new request: prepare[new-after-revoke-before-cleanup] -> Err Conflict("source revoke watermark changed")
+cleanup terminal: Complete
+execution outputs still containing a marker: 0
+   ticket status -> Err("Internal")
+   verified report view -> Err("Internal")
+   approve same candidate+report again -> Err("Internal")
+   canary (release already active) -> Err("Forbidden")
+   activate (release already active) -> Err("Forbidden")
+   frozen run read: read frozen run -> Err Internal
+   new request: prepare[new-after-cleanup] -> Err Internal
+===== refusal product
+   new request: prepare[new-before-revoke] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+   same key replay (frozen-r1): record_applied_request[frozen-r1] -> Ok release_id=Some("release-711e35d1783d8b0346916ee52d93bfaa") offered=["ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37"]
+   frozen run read: read frozen run -> Ok release_id="release-711e35d1783d8b0346916ee52d93bfaa"
+cleanup state right after revoke: Pending
+   new request: prepare[new-after-revoke-before-cleanup] -> Err Conflict("source revoke watermark changed")
+   same key replay (frozen-r1): record_applied_request[frozen-r1] not reached: prepare Err Conflict("source revoke watermark changed")
+   frozen run read: read frozen run -> Err Conflict("source revoke watermark changed")
+cleanup terminal: Failed
+TRACE-ONLY read failed in revalidate_current_release: Internal
+   new request: prepare[new-after-cleanup] -> Err Internal
+   same key replay (frozen-r1): record_applied_request[frozen-r1] not reached: prepare Err Internal
+   frozen run read: read frozen run -> Err Internal
+===== refusal preserve
+   new request: prepare[new-before-revoke] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+   same key replay (frozen-r1): record_applied_request[frozen-r1] -> Ok release_id=Some("release-711e35d1783d8b0346916ee52d93bfaa") offered=["ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37"]
+   frozen run read: read frozen run -> Ok release_id="release-711e35d1783d8b0346916ee52d93bfaa"
+cleanup state right after revoke: Pending
+   new request: prepare[new-after-revoke-before-cleanup] -> Err Conflict("source revoke watermark changed")
+   same key replay (frozen-r1): record_applied_request[frozen-r1] not reached: prepare Err Conflict("source revoke watermark changed")
+   frozen run read: read frozen run -> Err Conflict("source revoke watermark changed")
+cleanup terminal: Complete
+TRACE-ONLY read failed in revalidate_current_release: Internal
+   new request: prepare[new-after-cleanup] -> Err Internal
+   same key replay (frozen-r1): record_applied_request[frozen-r1] not reached: prepare Err Conflict("subject was deleted; request cannot be replayed")
+   frozen run read: read frozen run -> Err Internal
+===== Q2 ctl
+   prepare[before-b] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+   revoke S3: cleanup Complete
+    formal-bundle-b0bc3b4fc74d77 rsia.authenticated_bundle.v2 candidate-body-present=True
+TRACE-ONLY revalidate_current_release release_store.rs:3452 Conflict("source revoke watermark changed")
+   prepare[after-revoke-s3] -> Err Conflict("source revoke watermark changed")
+TRACE-ONLY revalidate_current_release release_store.rs:3452 Conflict("source revoke watermark changed")
+   read frozen run -> Err Conflict("source revoke watermark changed")
+TRACE-ONLY revalidate_current_release release_store.rs:3452 Conflict("source revoke watermark changed")
+   read frozen run -> Err Conflict("source revoke watermark changed")
+authority stderr: TRACE-ONLY stage_current_bundle_in_session release_store.rs:3114 Conflict("full P/B profile/environment/version/capability binding mismatch")
+authority stderr: TRACE-ONLY stage_current_bundle release_store.rs:3065 Conflict("full P/B profile/environment/version/capability binding mismatch")
+authority stderr: TRACE-ONLY operator result Conflict("full P/B profile/environment/version/capability binding mismatch")
+   stage A again -> {"reason":"forbidden","status":"refused"}
+authority stderr: TRACE-ONLY stage_current_bundle_in_session release_store.rs:3090 Internal
+authority stderr: TRACE-ONLY stage_current_bundle release_store.rs:3065 Internal
+authority stderr: TRACE-ONLY operator result Internal
+   stage B again -> {"reason":"forbidden","status":"refused"}
+authority stderr: TRACE-ONLY advance_canary release_store.rs:803 return Forbidden
+authority stderr: TRACE-ONLY operator result Forbidden
+   canary A again -> Err("{\"reason\":\"forbidden\",\"status\":\"refused\"}")
+===== Q2 jia
+   prepare[before-b] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+   revoke S3: cleanup Complete
+    formal-bundle-b0bc3b4fc74d77 rsia.redacted.v1 candidate-body-present=False
+TRACE-ONLY revalidate_current_release release_store.rs:3452 Conflict("source revoke watermark changed")
+   prepare[after-revoke-s3] -> Err Conflict("source revoke watermark changed")
+TRACE-ONLY revalidate_current_release release_store.rs:3452 Conflict("source revoke watermark changed")
+   read frozen run -> Err Conflict("source revoke watermark changed")
+TRACE-ONLY revalidate_current_release release_store.rs:3452 Conflict("source revoke watermark changed")
+   read frozen run -> Err Conflict("source revoke watermark changed")
+authority stderr: TRACE-ONLY stage_current_bundle_in_session release_store.rs:3114 Conflict("full P/B profile/environment/version/capability binding mismatch")
+authority stderr: TRACE-ONLY stage_current_bundle release_store.rs:3065 Conflict("full P/B profile/environment/version/capability binding mismatch")
+authority stderr: TRACE-ONLY operator result Conflict("full P/B profile/environment/version/capability binding mismatch")
+   stage A again -> {"reason":"forbidden","status":"refused"}
+authority stderr: TRACE-ONLY stage_current_bundle_in_session release_store.rs:3090 Internal
+authority stderr: TRACE-ONLY stage_current_bundle release_store.rs:3065 Internal
+authority stderr: TRACE-ONLY operator result Internal
+   stage B again -> {"reason":"forbidden","status":"refused"}
+authority stderr: TRACE-ONLY advance_canary release_store.rs:803 return Forbidden
+authority stderr: TRACE-ONLY operator result Forbidden
+   canary A again -> Err("{\"reason\":\"forbidden\",\"status\":\"refused\"}")
+===== Q4（甲）
+   prepare[q4-before] -> Ok skills=1 contains_candidate_body=false limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+   revoke S1: cleanup Complete
+    formal-bundle-b0bc3b4fc74d77 rsia.redacted.v1 candidate-body-present=False
+    formal-bundle-0424e11c731a68 rsia.authenticated_bundle.v2 candidate-body-present=True
+   prepare[q4-after] -> Err Conflict("source revoke watermark changed")
+   read frozen run -> Err Conflict("source revoke watermark changed")
+   read frozen run -> Err Conflict("source revoke watermark changed")
+===== 乙(1) 对照 / 乙
+-- ctl
+stage B (same bundle, sources [S3]) before any activation -> "complete"
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b
+release 1 = release-69cb9204f53cb9b847935f88d4a19fd8
+freeze under release 1: record_applied_request[frozen-r1] -> Ok release_id=Some("release-69cb9204f53cb9b847935f88d4a19fd
+-- yi
+stage B (same bundle, sources [S3]) before any activation -> "complete"
+authority stderr: TRACE-ONLY approve_verified release_store.rs:732 Conflict("formal_candidate_dependency_binding_changed
+OP approve -> refused {"reason":"forbidden","status":"refused"}
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

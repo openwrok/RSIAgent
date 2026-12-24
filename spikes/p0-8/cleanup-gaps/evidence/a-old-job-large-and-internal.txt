@@ -1,0 +1,30 @@
+baseline: df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6
+走法：暂存、批准、canary、激活走真实操作口；评分、finalize 走真实子进程；签票、开始执行、记回执、预算结算、封账、prepare 在测试进程内直接调产品库函数；清理走管理作业（source.revoke、cleanup.continue）或 LifecycleCoordinator；首批登记及其主体动作记录由测试直接写库；模型执行与捕获、计量与成本为模拟。
+建库构建：产品 + steps/trial-d1-historical-reader.patch（试验）。测试：steps/bundle-harness.patch（同批归档）。
+
+===== 1. 待处理超过 128 节点的旧作业（probe_pad 预置 300 条已认可类型 rsia.budget_call_ref.v1 记录，各带一条到 S1 的边；产品构建跑到停住）
+padded 300
+cleanup.continue x1 -> kernel state=failed; last page: state="blocked" step="cleanup_continued" error_code="blocked_unknown_scope" result={"cleanup_job_id":"revoke-f807884a7f235f73445d5a39a8ceea9f","cleanup_state":"failed","pending_nodes":265,"processed_nodes":126,"result":"cleanup_continued","source_id":"S1","source_kind":"run","watermark_seq":2}
+kernel (state, processed, last_error, pending) = ('failed', 126, 'blocked_unknown_scope:artifact:rsia.issued_formal_authority.v3:', 265)  job=revoke-f807884a7f235
+
+===== 换对照构建（control-allow-capture-redact-three-preserve）后
+== old job as left by the product build: ('failed', 126, 'blocked_unknown_scope:artifact:rsia.issued_formal_authority.v3:', 265)
+== (a) reopened with this build and a new dispatcher, 5 s, no command: ('failed', 126, 'blocked_unknown_scope:artifact:rsia.issued_formal_authority.v3:', 265)
+   continue#0 -> state="succeeded" step="cleanup_continued" error_code=null result={"cleanup_job_id":"revoke-f807884a7f235f73445d5a39a8ceea9f","cleanup_state":"running","pending_nodes":265,"processed_nodes":126,"result":"cleanup_continued","source_id":"S1","source_kind":"run","watermark_seq":2}
+     kernel = ('running', 126, 'blocked_unknown_scope:artifact:rsia.issued_formal_authority.v3:', 266)
+   continue#1 -> state="succeeded" step="cleanup_continued" error_code=null result={"cleanup_job_id":"revoke-f807884a7f235f73445d5a39a8ceea9f","cleanup_state":"running","pending_nodes":137,"processed_nodes":254,"result":"cleanup_continued","source_id":"S1","source_kind":"run","watermark_seq":2}
+     kernel = ('running', 254, 'blocked_unknown_scope:artifact:rsia.issued_formal_authority.v3:', 138)
+   continue#2 -> state="succeeded" step="cleanup_continued" error_code=null result={"cleanup_job_id":"revoke-f807884a7f235f73445d5a39a8ceea9f","cleanup_state":"running","pending_nodes":53,"processed_nodes":382,"result":"cleanup_continued","source_id":"S1","source_kind":"run","watermark_seq":2}
+     kernel = ('running', 382, 'blocked_unknown_scope:artifact:rsia.issued_formal_authority.v3:', 54)
+   continue#3 -> state="succeeded" step="cleanup_continued" error_code=null result={"cleanup_job_id":"revoke-f807884a7f235f73445d5a39a8ceea9f","cleanup_state":"complete","pending_nodes":0,"processed_nodes":481,"result":"cleanup_continued","source_id":"S1","source_kind":"run","watermark_seq":2}
+     kernel = ('complete', 481, None, 0)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 6.14s
+
+===== 2. 撤权清理后 prepare 返回 Err(Internal) 的出处（临时打印，加在 evo-storage 的 Session::get 解码失败处）
+-- 清理构建：product
+TRACE-ONLY decode failed: kind=artifact id=ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37 type=evo_engine::release_store::ReadCandidate
+prepare[after-cleanup] -> Err Internal
+-- 清理构建：preserve
+TRACE-ONLY decode failed: kind=artifact id=ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37 type=evo_engine::release_store::ReadCandidate
+prepare[after-cleanup] -> Err Internal
+读取点（打印只给出记录与类型，读取点由读码确定，并已在两处各加打印确认，见 b-bundle-and-outputs-cleanup.txt 的 refusal 段）：prepare 在 crates/evo-engine/src/release_store.rs:1133 调 revalidate_current_release，其中 :3450 读 active 发布的候选记录；该记录已是撤销占位（rsia.redacted.v1），解码失败经 evo-storage 的 internal() 变成 Internal。:1134-1135 是同一记录的第二次读，走不到。紧接着的来源撤权判定 validate_read_candidate_sources 在 :3452，排在解码之后。

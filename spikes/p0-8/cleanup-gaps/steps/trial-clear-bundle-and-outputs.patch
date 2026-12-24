@@ -1,0 +1,78 @@
+diff --git a/crates/evo-storage/src/lifecycle.rs b/crates/evo-storage/src/lifecycle.rs
+index b047ca4..d6e54d4 100644
+--- a/crates/evo-storage/src/lifecycle.rs
++++ b/crates/evo-storage/src/lifecycle.rs
+@@ -4462,6 +4462,38 @@ async fn cleanup_node_content(
+         )
+         .await;
+     }
++    // TRIAL ONLY (not a proposed fix): an execution receipt takes its output record with it,
++    // by the body field, not by walking an edge.
++    if record_kind == "execution_receipt_v2"
++        && let Some(output_id) = value["payload"]["output_artifact_id"].as_str()
++    {
++        let storage_id = format!(
++            "e05-{}",
++            fingerprint(&("evaluation_execution_output_v1", output_id))?
++        );
++        let found: Option<(String,)> = sqlx::query_as(
++            "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
++        )
++        .bind(ctx.namespace())
++        .bind(&storage_id)
++        .fetch_optional(&mut **tx)
++        .await
++        .map_err(internal)?;
++        if let Some((output_body,)) = found {
++            let parsed: serde_json::Value = serde_json::from_str(&output_body).map_err(internal)?;
++            if parsed["schema_version"] != "rsia.redacted.v1" {
++                sqlx::query(
++                    "UPDATE objects SET body=?,revision=revision+1 WHERE namespace=? AND kind='artifact' AND id=?",
++                )
++                .bind(redacted_object_body("artifact", &storage_id, &parsed, &output_body).to_string())
++                .bind(ctx.namespace())
++                .bind(&storage_id)
++                .execute(&mut **tx)
++                .await
++                .map_err(internal)?;
++            }
++        }
++    }
+     if preserve {
+         insert_cleanup_event(
+             tx,
+@@ -4475,6 +4507,34 @@ async fn cleanup_node_content(
+         .await?;
+         return Ok(());
+     }
++    // TRIAL ONLY (not a proposed fix): a redacted candidate takes its bundle record with it.
++    if schema == "rsia.release_candidate.v2"
++        && let Some(digest) = value["bundle_digest"].as_str()
++    {
++        let bundle_id = format!("formal-bundle-{digest}");
++        let found: Option<(String,)> = sqlx::query_as(
++            "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
++        )
++        .bind(ctx.namespace())
++        .bind(&bundle_id)
++        .fetch_optional(&mut **tx)
++        .await
++        .map_err(internal)?;
++        if let Some((bundle_body,)) = found {
++            let parsed: serde_json::Value = serde_json::from_str(&bundle_body).map_err(internal)?;
++            if parsed["schema_version"] != "rsia.redacted.v1" {
++                sqlx::query(
++                    "UPDATE objects SET body=?,revision=revision+1 WHERE namespace=? AND kind='artifact' AND id=?",
++                )
++                .bind(redacted_object_body("artifact", &bundle_id, &parsed, &bundle_body).to_string())
++                .bind(ctx.namespace())
++                .bind(&bundle_id)
++                .execute(&mut **tx)
++                .await
++                .map_err(internal)?;
++            }
++        }
++    }
+     let redacted = redacted_object_body(&node.kind, &node.id, &value, &body);
+     let mut details = json!({"original_digest":evo_core::hash(body.as_bytes())});
+     if schema == "rsia.optimization.stage_fact.v2" {
