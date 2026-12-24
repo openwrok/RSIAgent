@@ -13,7 +13,7 @@
     {
       "id": "N5-def-extraction-rules",
       "path": "extraction-rules.json",
-      "sha256": "2549af1f361a261c718e961ec3a5a2c0cd3ef229c6634a84de6912374d4c41dd",
+      "sha256": "71f6f98ec9efc795b859f5ba3d79b80af1a977e763768c35e537bb75b970f11a",
       "anchors": [
         "plan2:AM-11",
         "plan2:D-64",

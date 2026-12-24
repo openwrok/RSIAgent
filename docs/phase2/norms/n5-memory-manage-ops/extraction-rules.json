@@ -14,6 +14,17 @@
     "utf8_truncate",
     "short_write_transaction"
   ],
+  "processing_order_x_note": "只列顶层步骤；候选复查见 candidate_recheck",
+  "candidate_recheck": {
+    "within": "structured_parse",
+    "scan": [
+      "body",
+      "subject",
+      "qualifier"
+    ],
+    "on_hit": "drop_candidate",
+    "gap_reason_form": "output_tripwire:<rule_id>"
+  },
   "gate": {
     "kinds": [
       "tool_result",
@@ -87,6 +98,7 @@
     ]
   },
   "path_without_diff_attachment": "no_candidate",
+  "path_not_in_diff_attachment": "no_candidate",
   "structured_line_classes": [
     "diagnostic",
     "file_line_location",
