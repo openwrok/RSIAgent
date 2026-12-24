@@ -2894,6 +2894,12 @@ impl IndependentEvaluationControl {
         };
         control.current()?;
         holdout.current()?;
+        crate::formal_authority::require_current_provider_sources(
+            &mut session,
+            ctx,
+            &candidate_binding.nodes,
+        )
+        .await?;
         let source_plan_binding = current_source_plan_binding_from_candidate(
             ctx.namespace(),
             &request.ticket_id,
@@ -3175,6 +3181,15 @@ impl IndependentEvaluationControl {
         }
         validate_status_closure(&mut session, ctx, &ticket, None).await?;
         ticket.require_current_new_use()?;
+        // Dispatch spends holdout exposure, as ticket issue does.
+        if let Some(binding) = &ticket.candidate_dependency_binding {
+            crate::formal_authority::require_current_provider_sources(
+                &mut session,
+                ctx,
+                &binding.nodes,
+            )
+            .await?;
+        }
         let view = broker_view(&ticket, &request.target_id, request.side)?;
         live_task_candidate_in_session(ctx, &mut session, &view).await?;
         if request.fence.billing_scope != control.billing_scope
