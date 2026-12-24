@@ -9,19 +9,42 @@
 //! operator socket under separate user ids. Provider executions and captures,
 //! meter records and the episode cost record were written by the generator: no
 //! provider was contacted.
-use evo_core::contract::{CapabilityLevel, HostCapabilities, SystemSnapshotV3};
+use async_trait::async_trait;
+use evo_core::contract::{CapabilityLevel, HostCapabilities, Profile, SystemSnapshotV3};
+use evo_core::evidence::Purpose;
+use evo_core::optimization::{
+    ModelInputPart, ModelInputRole, ModelRequest, ModelRequestContext, ModelStage,
+};
+use evo_core::skill_edit::{EvidenceRef, skill_snapshot_digest};
 use evo_core::{Context, Error, Result, Role, fingerprint, hash};
+use evo_engine::broker::{
+    BrokerConfig, ModelTransport, PersistentModelBroker, TransportCompletion,
+};
+use evo_engine::dispatch::{EvaluationStartRequest, IssueTicketRequestWire, ManagementDispatcher};
 use evo_engine::formal_authority::{
-    FormalOperatorCommand, RegisteredExternalProviderV3, RegisteredExternalTransport,
-    content_digest, prepare_formal_task, read_typed_closure,
+    CompilerInputRequest, EmptyRootAuthorization, FormalOperatorCommand, FrozenCompilerProfileV2,
+    LoadedFrozenCompilerProfile, RegisteredExternalProviderV3, RegisteredExternalTransport,
+    content_digest, prepare_formal_task, read_typed_closure, resolve_current_compiler_inputs,
+};
+use evo_engine::model::{
+    CurrentBoundModelRequest, CurrentCompilerInputUse, ModelExecutionProvenance, ModelPort,
+    ModelResponse, ReadBoundModelRequest,
 };
 use evo_engine::service::{CompleteHostPrepareConfig, HostService};
 use evo_engine::streaming_evaluator::{
     BrokerTaskView, ExecutionSide, IndependentEvaluationControl, IssueTicketRequest,
+    StartExecutionRequest,
+};
+use evo_storage::budget::{
+    BudgetCallFence, BudgetCallRecord, BudgetCallReservation, BudgetCallState, BudgetStage,
+    E05TicketWitness, RootBudgetAuthorization, StagePlanAttribution,
 };
 use evo_storage::{Session, Store};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Notify;
 
 const NS: &str = "n";
 const GRADER: &str = "grader";
@@ -242,22 +265,26 @@ async fn formal_task_and_connection_refuse_another_builds_provider() {
     let store = fixture.open().await;
     let provider = other_build_provider(&store).await;
     let provider_id = provider["id"].as_str().unwrap().to_owned();
-    let mut session = store.session().await.unwrap();
-    let envelope: Value = session
-        .need(
-            &ctx(Role::Evaluator, GRADER),
-            "artifact",
-            &ticket_record_id(),
-        )
-        .await
-        .unwrap();
-    drop(session);
-    let ticket = &envelope["payload"];
+    let envelope = ticket_envelope(&store).await;
     store.close().await;
     let before = fixture.rows();
 
     let store = fixture.open().await;
     let host = ctx(Role::Host, "host");
+    let task = first_task(&envelope["payload"]);
+    let input = "ag095 protected task r0".to_string();
+    assert_other_build(prepare_formal_task(&host, &store, task, MANDATORY.into(), input).await);
+    assert_other_build(
+        RegisteredExternalTransport::connect(&host, &store, &provider_id)
+            .await
+            .map(|_| "connected"),
+    );
+    store.close().await;
+    assert!(fixture.rows() == before, "a refused use wrote state");
+}
+
+/// The candidate side of the ticket's first rotating target.
+fn first_task(ticket: &Value) -> BrokerTaskView {
     let target = ticket["targets"]
         .as_array()
         .unwrap()
@@ -276,7 +303,7 @@ async fn formal_task_and_connection_refuse_another_builds_provider() {
         &ticket["manifest_digest"],
     ))
     .unwrap();
-    let task: BrokerTaskView = serde_json::from_value(json!({
+    serde_json::from_value(json!({
         "ticket_id": ticket["id"],
         "target_id": target["target_id"],
         "input_artifact_id": target["input_artifact_id"],
@@ -286,16 +313,352 @@ async fn formal_task_and_connection_refuse_another_builds_provider() {
         "environment_digest": ticket["environment_digest"],
         "request_digest": request_digest,
     }))
-    .unwrap();
-    let input = "ag095 protected task r0".to_string();
-    assert_other_build(prepare_formal_task(&host, &store, task, MANDATORY.into(), input).await);
-    assert_other_build(
-        RegisteredExternalTransport::connect(&host, &store, &provider_id)
-            .await
-            .map(|_| "connected"),
-    );
+    .unwrap()
+}
+
+async fn ticket_envelope(store: &Store) -> Value {
+    let mut session = store.session().await.unwrap();
+    session
+        .need(
+            &ctx(Role::Evaluator, GRADER),
+            "artifact",
+            &ticket_record_id(),
+        )
+        .await
+        .unwrap()
+}
+
+fn call_id(task: &BrokerTaskView) -> String {
+    format!(
+        "formal-call-{}",
+        &hash(task.request_digest.as_bytes())[..32]
+    )
+}
+
+/// Reserve the budget of one formal call, as the broker does.
+async fn reserve(store: &Store, task: &BrokerTaskView, now: i64) -> BudgetCallRecord {
+    let envelope = ticket_envelope(store).await;
+    let call_id = call_id(task);
+    let mut session = store.session().await.unwrap();
+    let call = session
+        .reserve_budget_call_with_stage_plan_typed(
+            &ctx(Role::Host, "host"),
+            &BudgetCallReservation {
+                billing_scope: "billing-1".into(),
+                call_id: call_id.clone(),
+                dispatch_group_id: saved("ticket_id"),
+                stage: BudgetStage::TaskExecution,
+                actual_input_digest: task.request_digest.clone(),
+                request_artifact: None,
+                max_cost_micros: 100,
+                lease_token: hash(format!("{NS}:{call_id}:{now}").as_bytes()),
+                lease_until: now + 1000,
+                now,
+            },
+            &["S1".into(), "S2".into()],
+            &StagePlanAttribution::E05Ticket(E05TicketWitness {
+                ticket_kind: "evaluation_ticket_v2".into(),
+                ticket_id: saved("ticket_id"),
+                ticket_storage_id: ticket_record_id(),
+                ticket_digest: evo_core::canonical_fingerprint(&envelope).unwrap(),
+            }),
+        )
+        .await
+        .unwrap()
+        .map_err(|refusal| refusal.into_reservation_error())
+        .unwrap();
+    session.commit().await.unwrap();
+    call
+}
+
+fn fence(task: &BrokerTaskView, call: &BudgetCallRecord) -> BudgetCallFence {
+    BudgetCallFence {
+        billing_scope: "billing-1".into(),
+        call_id: call.call_id.clone(),
+        actual_input_digest: task.request_digest.clone(),
+        lease_token: call.lease_token.clone(),
+        lease_epoch: call.lease_epoch,
+        now: 10,
+    }
+}
+
+async fn start(
+    store: &Store,
+    role: Role,
+    task: &BrokerTaskView,
+    call: &BudgetCallRecord,
+) -> Result<bool> {
+    IndependentEvaluationControl::start_execution(
+        &ctx(role, "host"),
+        store,
+        StartExecutionRequest {
+            ticket_id: saved("ticket_id"),
+            target_id: task.target_id.clone(),
+            side: task.side,
+            fence: fence(task, call),
+        },
+    )
+    .await
+    .map(|decision| decision.new_dispatch)
+}
+
+async fn reserved_micros(store: &Store, scope: &str) -> i64 {
+    let mut session = store.session().await.unwrap();
+    session
+        .root_budget_monetary_snapshot(&ctx(Role::Admin, ADMIN), scope)
+        .await
+        .unwrap()
+        .root
+        .reserved_micros
+}
+
+#[tokio::test]
+async fn execution_start_refuses_another_builds_provider_without_writes() {
+    let fixture = Fixture::copy("ticket");
+    let store = fixture.open().await;
+    other_build_provider(&store).await;
+    let task = first_task(&ticket_envelope(&store).await["payload"]);
+    // A reservation left by the build that registered the provider.
+    let call = reserve(&store, &task, 10).await;
     store.close().await;
-    assert!(fixture.rows() == before, "a refused use wrote state");
+    let before = fixture.rows();
+
+    // Both roles that may start an execution reach the provider check.
+    for role in [Role::Host, Role::Worker] {
+        let store = fixture.open().await;
+        let result = start(&store, role, &task, &call).await;
+        store.close().await;
+        assert_other_build(result);
+        assert!(fixture.rows() == before, "a refused start wrote state");
+    }
+}
+
+#[tokio::test]
+async fn a_dispatched_formal_call_is_neither_resent_nor_billed_again() {
+    let fixture = Fixture::copy("ticket");
+    let store = fixture.open().await;
+    other_build_provider(&store).await;
+    let task = first_task(&ticket_envelope(&store).await["payload"]);
+    let call = reserve(&store, &task, 10).await;
+    // The call entered the dispatched state before the build changed.
+    let mut session = store.session().await.unwrap();
+    let dispatched = session
+        .begin_budget_dispatch(&ctx(Role::Host, "host"), &fence(&task, &call))
+        .await
+        .unwrap();
+    assert!(dispatched.new_dispatch);
+    session.commit().await.unwrap();
+    let reserved = reserved_micros(&store, "billing-1").await;
+    assert!(reserved > 0);
+
+    assert_other_build(start(&store, Role::Host, &task, &call).await);
+    let again = reserve(&store, &task, 20).await;
+    assert_eq!(again.call_id, call.call_id);
+    assert_eq!(again.state, BudgetCallState::Dispatched);
+    assert_eq!(again.dispatch_id, dispatched.call.dispatch_id);
+    assert_eq!(reserved_micros(&store, "billing-1").await, reserved);
+    store.close().await;
+}
+
+/// Counts what is sent and never answers.
+struct Silent {
+    sent: Arc<AtomicUsize>,
+    reached: Arc<Notify>,
+}
+
+#[async_trait]
+impl ModelTransport for Silent {
+    fn provenance(&self) -> Option<ModelExecutionProvenance> {
+        Some(ModelExecutionProvenance::Fixture)
+    }
+
+    async fn execute(&self, _: &ModelRequest, _: &str) -> Result<TransportCompletion> {
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        self.reached.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// Optimization on an old profile sends nothing through the registration, so
+/// another build may run it. A call left in flight is still sent only once.
+#[tokio::test]
+async fn a_dispatched_optimization_call_is_neither_resent_nor_billed_again() {
+    let fixture = Fixture::copy("staged");
+    let store = fixture.open().await;
+    other_build_provider(&store).await;
+    store
+        .authorize_root_budget(
+            &ctx(Role::Admin, ADMIN),
+            &RootBudgetAuthorization {
+                root_budget_id: "optimization-root".into(),
+                billing_scope: "optimization".into(),
+                allowed_namespaces: vec![NS.into()],
+                currency: "USD".into(),
+                pricing_version: "pricing-v1".into(),
+                payment_subject: "fixture-only".into(),
+                authorization_receipt_digest: hash(b"optimization-receipt"),
+                per_call_cap_micros: 100,
+                total_limit_micros: 1_000,
+                created_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    let frozen: FrozenCompilerProfileV2 =
+        serde_json::from_value(only(&store, "rsia.frozen_compiler_profile.v2").await).unwrap();
+    let root: EmptyRootAuthorization =
+        serde_json::from_value(only(&store, "rsia.empty_root_authorization.v1").await).unwrap();
+    let host = ctx(Role::Host, "broker");
+    let mut session = store.session().await.unwrap();
+    let watermark = session.watermark(&host).await.unwrap().unwrap().0 as u64;
+    let run: Value = session.need(&host, "run", "S1").await.unwrap();
+    let request = CompilerInputRequest {
+        profile: Profile {
+            id: frozen.profile_id.clone(),
+            evolution_enabled: true,
+            parent_digest: root.digest().unwrap(),
+            baseline_digest: LoadedFrozenCompilerProfile::from(frozen.clone())
+                .baseline_digest()
+                .unwrap(),
+        },
+        search_parent: root.skill.clone(),
+        baseline: frozen.baseline_skill.clone(),
+        search_parent_strategy: root.strategy.clone(),
+        expected_parent_strategy_digest: None,
+        baseline_strategy: frozen.baseline_strategy.clone(),
+        capabilities: frozen.capabilities.clone(),
+        environment_digest: frozen.environment_digest.clone(),
+        purpose: Purpose::Development,
+        revoke_watermark: watermark,
+    };
+    let inputs = Box::pin(resolve_current_compiler_inputs(
+        &mut session,
+        &host,
+        &request,
+    ))
+    .await
+    .unwrap();
+    let used = CurrentCompilerInputUse::new(request, inputs.binding().clone());
+    drop(session);
+    let bound = CurrentBoundModelRequest::new(
+        ModelRequest::build(
+            ModelRequestContext {
+                request_id: "optimization-call".into(),
+                namespace: NS.into(),
+                purpose: Purpose::Development,
+                stage: ModelStage::ReflectFailure,
+                episode_id: "optimization-episode".into(),
+                step: 1,
+                attempt: 1,
+                parent_skill_digest: skill_snapshot_digest(&root.skill).unwrap(),
+                bundle_digest: hash(b"bundle"),
+                source_closure: vec![EvidenceRef {
+                    id: "S1".into(),
+                    digest: run["trace"]["source_digest"].as_str().unwrap().into(),
+                }],
+                model_digest: hash(b"model"),
+                tools_digest: hash(b"tools"),
+                rules_digest: hash(b"rules"),
+                sampling_digest: hash(b"sampling"),
+                revoke_watermark: watermark,
+                max_suggestions: 4,
+            },
+            vec![ModelInputPart {
+                role: ModelInputRole::User,
+                label: "task".into(),
+                content: "x".into(),
+            }],
+        )
+        .unwrap(),
+        used,
+    )
+    .unwrap();
+    let stored = || serde_json::from_value::<ReadBoundModelRequest>(json!(&bound)).unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let reached = Arc::new(Notify::new());
+    let broker = || {
+        PersistentModelBroker::with_clock(
+            store.clone(),
+            Silent {
+                sent: sent.clone(),
+                reached: reached.clone(),
+            },
+            BrokerConfig {
+                billing_scope: "optimization".into(),
+                actor: "broker".into(),
+                currency: "USD".into(),
+                pricing_version: "pricing-v1".into(),
+                max_cost_micros: 20,
+                lease_seconds: 60,
+            },
+            Arc::new(|| 10),
+        )
+        .unwrap()
+    };
+    // The first process goes away while its call is in flight.
+    {
+        let first = broker();
+        tokio::select! {
+            result = first.dispatch_compiler_bound(stored()) => {
+                panic!("the silent transport answered: {:?}", result.map(|_| ()));
+            }
+            () = reached.notified() => {}
+        }
+    }
+    let reserved = reserved_micros(&store, "optimization").await;
+    assert_eq!(reserved, 20);
+    let resumed = broker().dispatch_compiler_bound(stored()).await;
+    // The call in flight is reported as of unknown outcome, not sent again.
+    assert!(
+        matches!(resumed, Ok(ModelResponse::Uncertain { .. })),
+        "{resumed:?}"
+    );
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+    assert_eq!(reserved_micros(&store, "optimization").await, reserved);
+    store.close().await;
+}
+
+/// `evaluation.start` without an existing ticket keeps the refusal's reason.
+#[tokio::test]
+async fn management_evaluation_start_reports_the_refusal_as_a_conflict() {
+    let fixture = Fixture::copy("staged");
+    let store = fixture.open().await;
+    other_build_provider(&store).await;
+    let grader = ctx(Role::Evaluator, GRADER);
+    let dispatcher = ManagementDispatcher::new(store.clone(), vec![grader.clone()]).unwrap();
+    let queued = dispatcher
+        .submit(
+            &grader,
+            "evaluation.start",
+            serde_json::to_value(EvaluationStartRequest {
+                schema_version: "rsia.management.evaluation_start.v1".into(),
+                request_key: "other-build".into(),
+                ticket: IssueTicketRequestWire {
+                    ticket_id: REQUESTED_TICKET.into(),
+                    registration_id: "control-ag095".into(),
+                    holdout_id: "holdout-ag095".into(),
+                    issued_at_unix_seconds: 5,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let id = queued.identity().id.to_owned();
+    let job = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let job = serde_json::to_value(dispatcher.status(&grader, &id).await.unwrap()).unwrap();
+            if !matches!(job["state"].as_str().unwrap(), "queued" | "running") {
+                break job;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(job["state"], "failed", "{job}");
+    assert_eq!(job["error_code"], "conflict", "{job}");
+    store.close().await;
 }
 
 #[tokio::test]

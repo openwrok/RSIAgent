@@ -2959,9 +2959,16 @@ async fn run_evaluation_start(
     )
     .await
     {
-        Err(Error::Conflict(_)) => evaluation_start_existing_status(ctx, store, &request, None)
-            .await
-            .and_then(|existing| existing.map(|status| status.ticket).ok_or(Error::NotFound)),
+        // Without an existing ticket the refusal keeps its own reason.
+        Err(Error::Conflict(reason)) => {
+            evaluation_start_existing_status(ctx, store, &request, None)
+                .await
+                .and_then(|existing| {
+                    existing
+                        .map(|status| status.ticket)
+                        .ok_or(Error::Conflict(reason))
+                })
+        }
         result => result,
     };
     let ticket = match issued {

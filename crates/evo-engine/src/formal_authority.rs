@@ -8082,6 +8082,148 @@ mod repeated_operator_action_tests {
         store.close().await;
         println!("{DONE}");
     }
+
+    /// The registered host, and a source-bound provider whose record another
+    /// build would have written, with the credential that submits it.
+    async fn other_build_submission() -> (Fixture, OperatorCredential, RegisteredExternalProviderV3)
+    {
+        let (f, mut cap) = repeat_command(Role::Admin, "register_provider", 0).await;
+        // The host record, witnessed and registered by its Administrator.
+        let host = serde_json::to_value(&f.host).unwrap();
+        let admin = actor(Role::Admin);
+        let grader = actor(Role::Evaluator);
+        let mut s = f.store.session().await.unwrap();
+        s.put(&admin, "artifact", &f.host.id, admin.actor(), &host)
+            .await
+            .unwrap();
+        write_content_witness(&mut s, &admin, "artifact", &f.host.id, &host)
+            .await
+            .unwrap();
+        let mut action = f.action(Role::Admin, "bootstrap");
+        action.id = principal_action_id("artifact", &f.host.id, Role::Admin).unwrap();
+        action.subject_id = f.host.id.clone();
+        action.subject_content_digest = content_digest(&host).unwrap();
+        s.put(&grader, "artifact", &action.id, grader.actor(), &action)
+            .await
+            .unwrap();
+        write_content_witness(&mut s, &grader, "artifact", &action.id, &action)
+            .await
+            .unwrap();
+        for (from, to) in [
+            (action.id.as_str(), f.set.id.as_str()),
+            (f.host.id.as_str(), action.id.as_str()),
+        ] {
+            s.put_edge(&grader, "artifact", from, "artifact", to)
+                .await
+                .unwrap();
+        }
+        s.commit().await.unwrap();
+
+        let protocol = evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1;
+        let sampling = evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1;
+        let mut provider =
+            RegisteredExternalProviderV3::from_configuration(RegisteredExternalProviderV2 {
+                id: "provider-a".into(),
+                schema_version: PROVIDER_CURRENT_SCHEMA.into(),
+                namespace: "n".into(),
+                host_registration_id: f.host.id.clone(),
+                endpoint: "https://provider.fixture.invalid/v1/chat/completions".into(),
+                provider_model: "fixture-model".into(),
+                model_digest: hash(b"fixture-model"),
+                transport_code_digest: hash(b"fixture-transport"),
+                credential_environment_key: "RSIA_UNUSED_PROVIDER_KEY".into(),
+                credential_principal: f.host.host_principal.clone(),
+                currency: "USD".into(),
+                pricing_version: "pricing-v1".into(),
+                input_micros_per_million_tokens: 1,
+                output_micros_per_million_tokens: 1,
+                max_output_tokens: 16,
+                authorized_by: "admin".into(),
+                service_category: ExternalServiceCategory::Model,
+                protocol_id: protocol,
+                sampling_profile: sampling,
+                sampling_digest: evo_core::model_protocol::sampling_digest_v1(protocol, sampling)
+                    .unwrap(),
+                request_timeout_seconds: 5,
+            })
+            .unwrap();
+        provider.transport_code_digest = hash(b"another build");
+        provider.model_identity_material.transport_code_digest =
+            provider.transport_code_digest.clone();
+        provider.model_digest =
+            evo_core::canonical_fingerprint(&provider.model_identity_material).unwrap();
+        cap.request_digest = provider_v3_command_digest(&provider).unwrap();
+        (f, cap, provider)
+    }
+
+    fn owned_authority(f: &Fixture, cap: &OperatorCredential) -> OwnedPrincipalAuthority {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = f._dir.path().join("lock");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        OwnedPrincipalAuthority {
+            service: PrincipalAuthorityService {
+                host: f.host.clone(),
+                principals: f.set.clone(),
+                grader: actor(Role::Evaluator),
+                observed: cap.authority.clone(),
+            },
+            store: f.store.clone(),
+            _data_lock: crate::data_directory_lock::DataDirectoryLock::acquire(
+                &directory.join("db"),
+            )
+            .unwrap(),
+        }
+    }
+
+    fn refused_as_other_build<T>(result: Result<T>) {
+        assert!(matches!(
+            result.map(|_| ()),
+            Err(Error::Conflict(reason))
+                if reason == "provider was registered by another build; register it again"
+        ));
+    }
+
+    #[tokio::test]
+    async fn registration_refuses_another_builds_record_before_preparing_it() {
+        let (f, cap, provider) = other_build_submission().await;
+        let owner = owned_authority(&f, &cap);
+        let ctx = actor(Role::Admin);
+        let mut s = f.store.session().await.unwrap();
+        let prepared = OPERATOR_CREDENTIAL
+            .scope(cap, owner.prepare_provider_source(&mut s, &ctx, provider))
+            .await;
+        refused_as_other_build(prepared);
+    }
+
+    #[tokio::test]
+    async fn a_held_record_of_another_build_is_not_persisted() {
+        let (f, cap, provider) = other_build_submission().await;
+        let owner = owned_authority(&f, &cap);
+        let ctx = actor(Role::Admin);
+        let before = f.store.verify_audit(&ctx).await.unwrap();
+        let mut s = f.store.session().await.unwrap();
+        let held = ProviderSourceInSession {
+            owner: &owner,
+            session: &mut s,
+            ctx: &ctx,
+            host_digest: fingerprint(&f.host).unwrap(),
+            principals_digest: f.set.binding_digest().unwrap(),
+            command_digest: cap.request_digest.clone(),
+            record: provider.clone(),
+        };
+        refused_as_other_build(OPERATOR_CREDENTIAL.scope(cap, held.persist()).await);
+        // Commit, so that anything written before the refusal would stay.
+        s.commit().await.unwrap();
+        assert_eq!(f.store.verify_audit(&ctx).await.unwrap(), before);
+        let mut s = f.store.session().await.unwrap();
+        assert!(
+            s.get::<Value>(&ctx, "artifact", &provider.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -10657,8 +10799,9 @@ async fn require_provider_v3_registered_source(
     Ok(())
 }
 
-/// Ticket issue spends holdout exposure for the providers in the candidate's
-/// closure, so each source-bound one must belong to the running build.
+/// Ticket issue and execution start spend holdout exposure for the providers in
+/// the candidate's closure, so each source-bound one must belong to the running
+/// build.
 pub(crate) async fn require_current_provider_sources(
     s: &mut Session,
     ctx: &Context,
