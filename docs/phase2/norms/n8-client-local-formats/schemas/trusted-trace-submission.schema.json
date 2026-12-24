@@ -15,7 +15,9 @@
   "x-see": [
     "crates/evo-engine/src/evidence.rs:117-126@df5fc78",
     "crates/evo-engine/src/evidence.rs:404-413@df5fc78",
-    "crates/evo-core/src/optimization.rs:225-236@df5fc78"
+    "crates/evo-core/src/optimization.rs:225-236@df5fc78",
+    "crates/evo-core/src/lib.rs:104@df5fc78",
+    "crates/evo-core/src/optimization.rs:300@df5fc78"
   ],
   "x-note": "capture 产出的取值面；不是路由全集",
   "x-pending-parts": [
@@ -121,8 +123,20 @@
           "type": "string",
           "maxLength": 12000,
           "x-maxBytes": 12000,
-          "pattern": "^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$",
-          "x-note": "body 中头行之后的部分"
+          "pattern": "[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "not": {
+            "pattern": "\\u0000"
+          },
+          "x-note": "body 中头行之后的部分；非空白判断同源码 trim()",
+          "x-cases": {
+            "accept": [
+              "\ufeff"
+            ],
+            "reject": [
+              "\u0085",
+              "a\u0000"
+            ]
+          }
         },
         "seed": {
           "const": 0
