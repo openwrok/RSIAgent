@@ -1,0 +1,34 @@
+   Compiling evo-storage v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/clean19/alt/crates/evo-storage)
+    Finished `test` profile [unoptimized] target(s) in 12.19s
+     Running tests/cleanup_candidate_bundle.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target/debug/deps/cleanup_candidate_bundle-89555cb531b30969)
+
+running 10 tests
+test a_bundle_body_the_strict_parser_refuses_fails_the_job_and_clears_the_candidate ... FAILED
+test a_missing_digest_or_record_is_skipped ... ok
+test an_unknown_bundle_schema_fails_the_job_on_every_round ... ok
+test another_namespace_neither_loses_its_bundle_nor_keeps_ours ... ok
+test a_provider_capture_keeps_the_job_failed_while_the_bundle_is_cleared ... ok
+test a_failed_job_of_an_older_build_clears_the_bundle_when_resumed ... ok
+test retries_do_not_rewrite_a_cleared_bundle ... ok
+test every_candidate_and_bundle_version_is_cleared_by_digest_alone ... ok
+test a_bundle_another_live_candidate_names_is_kept_until_the_last_one ... ok
+test paging_and_retry_reach_bundles_behind_more_than_128_dependents ... ok
+
+failures:
+
+---- a_bundle_body_the_strict_parser_refuses_fails_the_job_and_clears_the_candidate stdout ----
+
+thread 'a_bundle_body_the_strict_parser_refuses_fails_the_job_and_clears_the_candidate' (29570) panicked at crates/evo-storage/tests/cleanup_candidate_bundle.rs:174:18:
+called `Result::unwrap()` on an `Err` value: Invalid("invalid JSON: duplicate JSON key: schema_version at line 1 column 89")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_bundle_body_the_strict_parser_refuses_fails_the_job_and_clears_the_candidate
+
+test result: FAILED. 9 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.58s
+
+error: test failed, to rerun pass `-p evo-storage --test cleanup_candidate_bundle`
+error: 1 target failed:
+    `-p evo-storage --test cleanup_candidate_bundle`
+exit 101

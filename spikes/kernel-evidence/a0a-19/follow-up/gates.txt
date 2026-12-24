@@ -1,0 +1,4 @@
+BUILD_INPUTS_OK
+exit 0
+LEDGER_CHECK_OK
+exit 0

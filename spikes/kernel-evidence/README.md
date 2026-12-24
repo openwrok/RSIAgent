@@ -73,6 +73,7 @@ Commit `9dd14f0`, base `8b65e08`. These are test-suite runs, not a real chain.
 | `changed-trace-export.txt` | the trace export tests in a throwaway clone that hid the local changes from git, so the build named a clean commit it did not have |
 | `pristine-*.txt` | the unchanged code: all of `evo-storage` and ten `evo-engine` targets |
 | `storage-lib-*.txt`, `clippy.txt`, `doctests.txt`, `gates.txt` | library tests as root and as an ordinary user, and the static checks |
+| `follow-up/` | the review follow-up (an unreadable bundle record, a stricter counter-example) with five more mutants |
 
 Not finished: `streaming_verdicts_v42::batch_and_read_recompute_use_same_threshold` (over an hour here). The failed job of an older build is simulated by writing the plain bundle back.
 
