@@ -1,0 +1,220 @@
+diff --git a/crates/evo-engine/src/release_store.rs b/crates/evo-engine/src/release_store.rs
+index a325266..cc21973 100644
+--- a/crates/evo-engine/src/release_store.rs
++++ b/crates/evo-engine/src/release_store.rs
+@@ -2984,6 +2984,215 @@ mod tests {
+         f.store.close().await;
+     }
+ 
++    /// Read-only SQL on the fixture database, one JSON array per row.
++    fn rows(f: &Activation, sql: &str, arg: &str) -> String {
++        let script = "import json, sqlite3, sys\n\
++c = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)\n\
++for row in c.execute(sys.argv[2], (sys.argv[3],)):\n\
++\x20   print(json.dumps(list(row)))\n";
++        let out = std::process::Command::new("python3")
++            .args(["-I", "-c", script])
++            .arg(f._dir.path().join("current-source.sqlite3"))
++            .args([sql, arg])
++            .output()
++            .unwrap();
++        assert!(
++            out.status.success(),
++            "{}",
++            String::from_utf8_lossy(&out.stderr)
++        );
++        String::from_utf8(out.stdout).unwrap()
++    }
++
++    /// Every column of every object row whose id names this bundle digest.
++    fn bundle_rows(f: &Activation, digest: &str) -> String {
++        rows(
++            f,
++            "SELECT namespace,kind,id,owner,body,revision FROM objects \
++             WHERE instr(id,?)>0 ORDER BY namespace,kind,id",
++            digest,
++        )
++    }
++
++    async fn bundle_body(f: &Activation, digest: &str) -> String {
++        let mut session = f.store.session().await.unwrap();
++        session
++            .object_row(&f.admin, "artifact", &format!("formal-bundle-{digest}"))
++            .await
++            .unwrap()
++            .unwrap()
++            .body
++    }
++
++    async fn frozen_read(f: &Activation, run_id: &str) -> String {
++        match ReleaseStore::read_run_snapshot(&f.host, &f.store, run_id).await {
++            Ok(run) => format!("Ok release_id={:?}", run.release_id),
++            Err(error) => format!("Err({error:?}) display={error}"),
++        }
++    }
++
++    async fn unrelated_source_cleanup_with_an_activated_release(shared: bool) {
++        use evo_storage::lifecycle::{CleanupState, LifecycleStore, TypedObjectRef};
++        let f = activation_fixture().await;
++        f.register_surface().await;
++        let bundle = f.compile(&Default::default()).await.unwrap();
++        let candidate = f.stage("candidate-1", &bundle).await.unwrap();
++
++        // A second source that the release does not use, and its candidate.
++        let other_source = stored_source(&f.store, &f.host, "run-2").await;
++        let other_bundle = if shared {
++            bundle.clone()
++        } else {
++            f.compile(&evo_core::contract::SkillPatch {
++                content: evo_core::contract::PatchOp::Set {
++                    value: "unrelated skill body".into(),
++                },
++                ..Default::default()
++            })
++            .await
++            .unwrap()
++        };
++        assert_eq!(shared, other_bundle.digest == bundle.digest);
++        ReleaseStore::stage_current_bundle(
++            &f.worker,
++            &f.store,
++            CurrentStageBundleRequest {
++                candidate_id: "candidate-unrelated".into(),
++                bundle: other_bundle.clone(),
++                environment_digest: f.request.environment_digest.clone(),
++                proposer_actor: f.worker.actor().into(),
++                sources: vec![TypedSourceRef {
++                    kind: "run".into(),
++                    id: "run-2".into(),
++                    content_digest: other_source,
++                }],
++                revoke_watermark: f.request.revoke_watermark,
++            },
++        )
++        .await
++        .unwrap();
++
++        // A run frozen before the activation (this fixture cannot freeze one after it).
++        f.prepare("baseline-run", f.snapshot.clone(), f.capabilities.clone())
++            .await
++            .unwrap();
++        f.activate("release-1", &candidate).await;
++        let prepare_before = format!(
++            "{:?}",
++            f.prepare("run-before", f.snapshot.clone(), f.capabilities.clone())
++                .await
++        );
++        let frozen_before = frozen_read(&f, "baseline-run").await;
++
++        let rows_before = bundle_rows(&f, &bundle.digest);
++        let body_before = bundle_body(&f, &bundle.digest).await;
++        let other_before = bundle_body(&f, &other_bundle.digest).await;
++
++        let mut status = LifecycleStore::begin_revoke(
++            &f.admin,
++            &f.store,
++            TypedObjectRef {
++                kind: "run".into(),
++                id: "run-2".into(),
++            },
++            "unrelated source revoked",
++            100,
++        )
++        .await
++        .unwrap();
++        let mut steps = 0;
++        while !matches!(status.state, CleanupState::Complete | CleanupState::Failed) {
++            steps += 1;
++            assert!(steps < 200, "cleanup did not finish: {status:?}");
++            status =
++                LifecycleStore::cleanup_step(&f.admin, &f.store, &status.job_id, 64, 100 + steps)
++                    .await
++                    .unwrap();
++        }
++
++        let rows_after = bundle_rows(&f, &bundle.digest);
++        let body_after = bundle_body(&f, &bundle.digest).await;
++        let other_after = bundle_body(&f, &other_bundle.digest).await;
++        let events = rows(
++            &f,
++            "SELECT event_kind,node_kind,node_id FROM revoke_cleanup_events \
++             WHERE job_id=? ORDER BY seq",
++            &status.job_id,
++        );
++        let candidate_row = rows(
++            &f,
++            "SELECT json_extract(body,'$.schema_version') FROM objects \
++             WHERE id=?",
++            "candidate-unrelated",
++        );
++        let prepare_after = f
++            .prepare("run-after", f.snapshot.clone(), f.capabilities.clone())
++            .await;
++        let prepare_after_text = match &prepare_after {
++            Ok(()) => "Ok".to_owned(),
++            Err(error) => format!("Err({error:?}) display={error}"),
++        };
++        let frozen_after = frozen_read(&f, "baseline-run").await;
++
++        println!(
++            "shared={shared}\ncleanup state={:?} steps={steps} last_error={:?}",
++            status.state, status.last_error
++        );
++        println!("events:\n{events}unrelated candidate schema: {candidate_row}");
++        println!(
++            "active bundle digest={} body sha before={} after={} rows equal={} rows={}",
++            bundle.digest,
++            evo_core::hash(body_before.as_bytes()),
++            evo_core::hash(body_after.as_bytes()),
++            rows_before == rows_after,
++            rows_before.lines().count()
++        );
++        println!(
++            "unrelated bundle digest={} body sha before={} after={}\nunrelated bundle body after: {}",
++            other_bundle.digest,
++            evo_core::hash(other_before.as_bytes()),
++            evo_core::hash(other_after.as_bytes()),
++            &other_after[..other_after.len().min(300)]
++        );
++        println!(
++            "prepare before revoke: {prepare_before}\nprepare after  revoke: {prepare_after_text}"
++        );
++        println!(
++            "frozen run before revoke: {frozen_before}\nfrozen run after  revoke: {frozen_after}"
++        );
++
++        assert_eq!(prepare_before, "Err(NotFound)");
++        assert_eq!(status.state, CleanupState::Complete, "{status:?}");
++        assert!(
++            candidate_row.contains("rsia.redacted.v1"),
++            "{candidate_row}"
++        );
++        assert_conflict(prepare_after, "source revoke watermark changed");
++        assert_eq!(rows_before, rows_after, "active bundle rows changed");
++        assert_eq!(body_before, body_after, "active bundle body changed");
++        if shared {
++            assert!(
++                events.contains("shared_bundle_preserved"),
++                "no shared_bundle_preserved event: {events}"
++            );
++        } else {
++            assert!(other_before.contains("unrelated skill body"));
++            assert!(other_after.contains("rsia.redacted.v1"), "{other_after}");
++            assert!(!other_after.contains("unrelated skill body"));
++        }
++        f.store.close().await;
++    }
++
++    #[tokio::test]
++    async fn unrelated_source_cleanup_keeps_the_active_bundle_record() {
++        unrelated_source_cleanup_with_an_activated_release(false).await;
++    }
++
++    #[tokio::test]
++    async fn unrelated_source_cleanup_keeps_a_bundle_shared_with_the_active_release() {
++        unrelated_source_cleanup_with_an_activated_release(true).await;
++    }
++
+     #[tokio::test]
+     async fn prepare_refuses_an_activated_release_for_a_different_environment() {
+         let f = activation_fixture().await;

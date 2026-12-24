@@ -99,6 +99,14 @@ aa9fb1d51515db4564af6a85e7fde16c2bbfc860fa768f3797a41cdfd1d6c94f  a0a-19/run-mut
 283828b03736c6617f6a2c719a69f87164379c81cf44ce1896c0388dbac8d0ba  a0a-19/run-mutants.txt
 fd32feeb91b95c1b6ec4bdbe734b99c46d166b5cae9638cbbc09654024ded5db  a0a-19/storage-lib-nonroot.txt
 26ceaceff3ab49fad5074594adb0b537c578c4b184180137f2a2bc921e41117e  a0a-19/storage-lib-root.txt
+d77c878d2a4792a0ab0538a0eeba0edb0a87f633e697664e35c1df1c45bff5e1  a0a-19/with-a0a-16/active-release-inlib.patch
+6b7d211db698cc362b6a97e7b095198357a023714fe7277ed7bbd5c7bc49c43f  a0a-19/with-a0a-16/active-release-real-chain.patch
+d5043038a7de3b269608aa3d139687a9dea120d9cfd49df70d9b331eaf3b43dc  a0a-19/with-a0a-16/chain-probe-mutant.txt
+1156308d3b5fa51826f470888445e8e5a989cf6db7338cba7482b4bb2ee67061  a0a-19/with-a0a-16/chain-probe.txt
+3991486a0a8d4c810d4376b31fd63a1b32273ddd581afbcad4f091e8ef5abb91  a0a-19/with-a0a-16/chain.txt
+449b7e6611362be23046a843b0e3827798efead471804dd68f4c4f7a59548726  a0a-19/with-a0a-16/inlib-final.txt
+8dcb053657f70813c8b54ba711c0c2bf8a8daef3a677386654bea6d53ff9003f  a0a-19/with-a0a-16/inlib-mutant.txt
+2b74d82b4d019016d71ff791fd1661ab7edd00a081800a7e39b8c0f704679c11  a0a-19/with-a0a-16/mutant-no-sharing-check.diff.txt
 c112844ccf61d8cccc51e62ae68f7d384e7f94e8bd2a9bb7a51d06ffc246563a  a0a-19/workspace-changed.txt
 99e844606fc6677164ec99d33865f81aad3352df693e8f77190b702107463c2a  a0a-20/chain_harness.rs
 4a68dc4778ac73948f9a7064772c34464d6d01bf0c2a4d4125fd3ed87cdf2b19  a0a-20/follow-up/main.txt

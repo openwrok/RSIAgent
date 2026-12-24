@@ -1,0 +1,47 @@
+Thu Dec 24 20:41:32 UTC 2026
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/wt/four/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 1m 07s
+     Running tests/activated_release_delivery_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/target-active-release/debug/deps/activated_release_delivery_formal-b6289cd6efadba37)
+
+running 1 test
+STEP bootstrap ok
+STATE provider=rsia.registered_external_provider.v1
+STEP register_provider ok
+STEP register_meter ok
+STEP freeze_profile ok
+STEP empty_root ok
+STEP register_control ok
+PROBE staged through operator
+PROBE ticket evaluation-ticket-v4-0c77d2c93c2f8c71a0ed56327c31a61cafe6e8d7c5e83a18d287471e0a03f021 row=true expect e05-7849c402514ddfc180f306e777926ba60dd8aa2d595de0f2a200ed55bb2d30db
+STEP compiled record schema_version="rsia.authenticated_bundle.v3"
+STEP ticket ok id=evaluation-ticket-v4-0c77d2c93c2f8c71a0ed56327c31a61cafe6e8d7c5e83a18d287471e0a03f021
+STATE database directory uid=0 mode=700; host uid=10001 grader uid=0
+STEP execute (the authority's database) -> status=Some(2) stdout= stderr={"reason":"data_directory_insecure","status":"refused"}
+STEP execute reached the provider socket: false
+DIAGNOSIS execute (host-owned copy) -> status=Some(2) stdout= stderr={"reason":"conflict","status":"refused"}
+DIAGNOSIS reached the provider socket: false
+IMITATED begin: provider executions and captures, resource-meter records, episode cost
+test complete_host_chain has been running for over 60 seconds
+PROBE executed 21
+PROBE graded
+IMITATED end
+STEP finalize (binary, grader) status=Some(0) stderr=
+OP stage -> {"status":"complete","value":{"bundle":{"baseline_digest":"fe77a10ac6de94886b8e0127cb5e391742c872d3c8035d018445e902605f5517","compiler_version":"rsia.bundle_com
+OP stage -> {"status":"complete","value":{"bundle":{"baseline_digest":"fe77a10ac6de94886b8e0127cb5e391742c872d3c8035d018445e902605f5517","compiler_version":"rsia.bundle_com
+STEP staged unrelated candidates U1(own bundle 89fa4493d4dda90b08d1dd31d0a339b1c9ee4c0ae9df772fb58d1fd9d6b7a97a) U2(shared bundle)
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"58dbc6ecbbd76d1f2d9714841743aca731ad1e2f713f9a0e3913571d5073fb60","bundle_
+STEP approve ok release=release-088d43523efeb0881942c68318edd387
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"58dbc6ecbbd76d1f2d9714841743aca731ad1e2f713f9a0e3913571d5073fb60","bundle_
+STEP canary ok
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"58dbc6ecbbd76d1f2d9714841743aca731ad1e2f713f9a0e3913571d5073fb60","bundle_
+STEP activate ok
+STEP [activated] stored record schema_version=rsia.authenticated_bundle.v3
+STEP [activated] prepare -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+STEP [activated] read frozen run ok release_id=Some("release-088d43523efeb0881942c68318edd387") bundle_matches=true
+STEP [activated] record_applied_request ok
+test complete_host_chain ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 282.67s
+
+rc=0
+Thu Dec 24 20:47:22 UTC 2026

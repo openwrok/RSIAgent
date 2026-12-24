@@ -78,6 +78,9 @@ Commit `9dd14f0`, base `8b65e08`. These are test-suite runs, not a real chain.
 | `pristine-*.txt` | the unchanged code: all of `evo-storage` and ten `evo-engine` targets |
 | `storage-lib-*.txt`, `clippy.txt`, `doctests.txt`, `gates.txt` | library tests as root and as an ordinary user, and the static checks |
 | `follow-up/` | the review follow-up (an unreadable bundle record, a stricter counter-example) with five more mutants |
+| `with-a0a-16/` | together with plan2:A0A-16, on a local merge of `2ccf317` with plan2:A0A-18, plan2:A0A-20 and this fix: an unrelated source is revoked and cleaned while a release is active. `inlib-*` is a test in `release_store::tests` (`active-release-inlib.patch`); `chain.txt` and `chain-probe*` are the real chain as root (`active-release-real-chain.patch`, provider runs, captures, meter records and costs imitated) |
+
+In `with-a0a-16/` the bundle record of the active release stays the same, also when the unrelated candidate shares it, and `prepare` answers `source revoke watermark changed`. The `*-mutant.txt` runs leave out the check for shared bundles (`mutant-no-sharing-check.diff.txt`): the shared bundle is then cleared and the comparison fails, while `prepare` answers the same. Not run there: older bundle and candidate formats, a rollback, a second namespace.
 
 Not finished: `streaming_verdicts_v42::batch_and_read_recompute_use_same_threshold` (over an hour here). The failed job of an older build is simulated by writing the plain bundle back.
 
@@ -99,7 +102,7 @@ Commit `4cdaa4b`, base `dbcad43`. The runs used the source before a last `cargo 
 | `new-registration/newreg-nb.txt`, `new-registration/newreg-kv.txt` | the steps after a build change, one by one, on databases with an active release of another build: new host, provider, meter, `profile_id` and `EmptyRoot`, then a new release. The old release and its frozen run are read after every step. Run on a local merge of all fixes, as root; model executions are imitated |
 | `new-registration/variants-nb.txt`, `new-registration/extra-nb.txt`, `new-registration/new_registration.rs` | wrong orders, the old host record, a new host record that still names the old `profile_id`, a held data directory lock, and the test source, which is appended to `chain_harness.rs` |
 
-More runs, including recovery attempts on a damaged database, are on the branch `spike/p0-8-cleanup-gaps` under `spikes/p0-8/cleanup-gaps/evidence/`.
+More runs, including recovery attempts on a damaged database, are on `main` under `spikes/p0-8/cleanup-gaps/evidence/`.
 
 ## combined
 

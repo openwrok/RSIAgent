@@ -1,0 +1,54 @@
+Thu Dec 24 20:47:40 UTC 2026
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/wt/four/crates/evo-engine)
+   Compiling evo-storage v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/wt/four/crates/evo-storage)
+    Finished `test` profile [unoptimized] target(s) in 1m 06s
+     Running tests/activated_release_delivery_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/target-active-release/debug/deps/activated_release_delivery_formal-b6289cd6efadba37)
+
+running 1 test
+OBS positive control prepare -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+OBS frozen run R1 before -> Ok release_id=Some("release-088d43523efeb0881942c68318edd387")
+OBS objects with 'capture' in the id: [42]
+OBS [own bundle] revoke U1: cleanup state=Complete steps=1 last_error=None
+OBS [own bundle] events:
+["logical_block_committed", "run", "U1"]
+["source_content_deleted", "run", "U1"]
+["node_expanded", "run", "U1"]
+["content_redacted", "artifact", "fa90cc6298246cd001f35a849ad5105f6cd9ef76755265256f639a60096fd315"]
+["content_redacted", "artifact", "formal-bundle-89fa4493d4dda90b08d1dd31d0a339b1c9ee4c0ae9df772fb58d1fd9d6b7a97a"]
+["node_expanded", "artifact", "fa90cc6298246cd001f35a849ad5105f6cd9ef76755265256f639a60096fd315"]
+["cleanup_complete", null, null]
+
+OBS [own bundle] unrelated own bundle redacted=true still has its text=false
+OBS [own bundle] active bundle rows equal=true rows=2 redacted=false
+OBS [own bundle] prepare new run id -> Err Conflict("source revoke watermark changed")
+OBS [own bundle] frozen run R1 -> Err(Conflict("source revoke watermark changed")) display=state conflict: source revoke watermark changed
+OBS [shared bundle] revoke U2: cleanup state=Complete steps=1 last_error=None
+OBS [shared bundle] events:
+["logical_block_committed", "run", "U2"]
+["source_content_deleted", "run", "U2"]
+["node_expanded", "run", "U2"]
+["content_redacted", "artifact", "4940ff23fb3a1fcceb3fea12f61bfc46af4fdc0a0f07f0eb0435f1180746c907"]
+["content_redacted", "artifact", "formal-bundle-1ed4426e7f48fbfe6d74b61e855faf67717d5d4f7da806d910e1123d0be6ee4f"]
+["node_expanded", "artifact", "4940ff23fb3a1fcceb3fea12f61bfc46af4fdc0a0f07f0eb0435f1180746c907"]
+["cleanup_complete", null, null]
+
+OBS [shared bundle] unrelated own bundle redacted=true still has its text=false
+OBS [shared bundle] active bundle rows equal=false rows=2 redacted=true
+OBS [shared bundle] prepare new run id -> Err Conflict("source revoke watermark changed")
+OBS [shared bundle] frozen run R1 -> Err(Conflict("source revoke watermark changed")) display=state conflict: source revoke watermark changed
+
+thread 'unrelated_cleanup_on_an_activated_release' (29537) panicked at crates/evo-engine/tests/activated_release_delivery_formal.rs:3995:5:
+["shared bundle: active bundle rows unchanged"]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test unrelated_cleanup_on_an_activated_release ... FAILED
+
+failures:
+
+failures:
+    unrelated_cleanup_on_an_activated_release
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 11.16s
+
+error: test failed, to rerun pass `-p evo-engine --test activated_release_delivery_formal`
+rc=101
+Thu Dec 24 20:48:58 UTC 2026

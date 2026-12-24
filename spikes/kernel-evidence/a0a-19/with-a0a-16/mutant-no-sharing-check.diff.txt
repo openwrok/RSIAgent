@@ -1,0 +1,35 @@
+diff --git a/crates/evo-storage/src/lifecycle.rs b/crates/evo-storage/src/lifecycle.rs
+index 047b4c9..e7b5344 100644
+--- a/crates/evo-storage/src/lifecycle.rs
++++ b/crates/evo-storage/src/lifecycle.rs
+@@ -4615,30 +4615,6 @@ async fn redact_candidate_bundle(
+             .await;
+         }
+     }
+-    let shared: bool = sqlx::query_scalar(
+-        "SELECT EXISTS(SELECT 1 FROM objects
+-         WHERE namespace=? AND kind IN ('artifact','candidate')
+-           AND json_extract(body,'$.schema_version') IN (
+-             'rsia.release_candidate.v1','rsia.release_candidate.v2')
+-           AND json_extract(body,'$.bundle_digest')=?)",
+-    )
+-    .bind(ctx.namespace())
+-    .bind(digest)
+-    .fetch_one(&mut **tx)
+-    .await
+-    .map_err(internal)?;
+-    if shared {
+-        return insert_cleanup_event(
+-            tx,
+-            ctx.namespace(),
+-            job_id,
+-            Some(&bundle),
+-            "shared_bundle_preserved",
+-            now,
+-            json!({}),
+-        )
+-        .await;
+-    }
+     sqlx::query(
+         "UPDATE objects SET body=?,revision=revision+1
+          WHERE namespace=? AND kind='artifact' AND id=?",

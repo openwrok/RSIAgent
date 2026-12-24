@@ -1,0 +1,29 @@
+Thu Dec 24 20:49:23 UTC 2026
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/wt/four/crates/evo-engine)
+   Compiling evo-storage v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/wt/four/crates/evo-storage)
+    Finished `test` profile [unoptimized] target(s) in 1m 02s
+     Running unittests src/lib.rs (/tmp/claude-0/s/679736282002/scratchpad/target-active-release/debug/deps/evo_engine-c32e613ee6b245f1)
+
+running 17 tests
+test release_store::tests::authorized_state_writes_keep_latest_witness_and_reject_old_body_replay ... ok
+test release_store::tests::content_primitives_never_authorize_formal_writes_and_missing_inputs_leave_no_side_effects ... ok
+test release_store::tests::early_report_cannot_promote_even_with_an_improved_verdict_field ... ok
+test release_store::tests::candidate_closure_covers_the_bundle_binding_and_refuses_a_rewritten_node ... ok
+test release_store::tests::frozen_run_read_refuses_a_release_without_a_report ... ok
+test release_store::tests::pointer_cas_is_bounded_and_detects_competition ... ok
+test release_store::tests::activated_releases_pass_the_prepare_source_check_after_activation_and_rollback ... ok
+test release_store::tests::pointer_move_changes_only_the_pointer_digest_and_the_binding_seal ... ok
+test release_store::tests::prepare_refuses_an_activated_release_for_a_different_environment ... ok
+test release_store::tests::candidate_closure_refuses_a_new_outgoing_edge_but_not_an_incoming_one ... ok
+test release_store::tests::repeated_approval_cannot_regress_active_release_state ... ok
+test release_store::tests::sqlite_pointer_cas_has_exactly_one_winner ... ok
+test release_store::tests::prepare_refuses_an_activated_release_whose_source_was_revoked ... ok
+test release_store::tests::moved_pointer_still_refuses_recompiling_staging_and_strict_verification ... ok
+test release_store::tests::source_check_refuses_a_binding_field_edited_without_a_new_seal ... ok
+test release_store::tests::unrelated_source_cleanup_keeps_a_bundle_shared_with_the_active_release ... ok
+test release_store::tests::unrelated_source_cleanup_keeps_the_active_bundle_record ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 253 filtered out; finished in 1.67s
+
+rc=0
+Thu Dec 24 20:50:27 UTC 2026
