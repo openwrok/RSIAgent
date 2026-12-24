@@ -47,7 +47,7 @@
 Give your coding agent (**Antigravity, Claude Code, Cursor, Codex, OpenCode**) this single URL to run the full setup automatically (preflight, pinned `1.98.1` toolchain, `--locked` build from `rsia-v1.0-kernel`, `0700` data directory, stdio MCP or HTTP daemon config, and live verification):
 
 ```text
-https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/SKILL.md
+https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
 ```
 
 - Local repository copy: [skills/install-rsiagent/SKILL.md](skills/install-rsiagent/SKILL.md) (Linux / macOS; includes Mainland China `rsproxy.cn` Rustup + Cargo sparse mirror options and custom `RSIA_REPO_URL` mirror support with exact commit verification).
@@ -55,7 +55,7 @@ https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/S
 ### 2. Manual Quick Install (Linux / macOS)
 
 ```bash
-git clone https://github.com/acosmi/RSIAgent.git && cd RSIAgent
+git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
 git checkout --detach rsia-v1.0-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
@@ -154,7 +154,7 @@ External Task Agents / Multi-Host Clients (Claude Code / Cursor / Codex / Antigr
 
 ## Two-Layer Fact ↔ Asset Pipeline & Version-Evolution Chain
 
-Drawing on long-horizon productivity and software-engineering memory design, RSIAgent avoids storing vague summaries or unpruned skill dumps. Every task trace feeds a **two-layer pipeline with bidirectional provenance** and a **version-evolution chain**:
+Drawing on long-horizon productivity and software-engineering memory design, RSIAgent does not store vague summaries alone. Every task trace feeds a **two-layer pipeline with bidirectional provenance** and a **version-evolution chain**:
 
 ### 1. Verbatim Stage Facts ↔ Thresholded Evolvable Assets
 
@@ -163,8 +163,8 @@ Drawing on long-horizon productivity and software-engineering memory design, RSI
 | **Fact Layer (`StageFact` & Receipts)** | What the run actually did: goal, tool trace, success/failure class, parameter-truncation coverage (`HS07`), and four-stage application receipts | **Zero-threshold verbatim retention** (append-only immutable records) | Tracks `Returned → Attached → Observed → VerifiedBenefit`; preserves both positive and negative outcomes |
 | **Asset Layer (`Skill` & `Improver`)** | Reusable approaches for future tasks (**Skill**) and meta-strategies for future refinement (**Improver**) | **High-threshold gated admission** (must pass counterexample checks & independent evaluation) | **Skill**: narrow text skill (evidence + applicability boundary + counterexample)<br>**Improver**: evolvable strategy JSON (`evo.strategy.v1`) governing how experience is refined, filtered, and accepted |
 
-- **Bidirectional Provenance & Cascading Revocation**: Every derived candidate (`Skill` or `Improver`) and optimization history observation (`HS04`) is cryptographically and relationally bound to its upstream stage facts and evidence IDs. If upstream evidence is tainted or revoked, the runtime cascades revocation and cleanup across derived assets so active state remains auditable and recoverable.
-- **Full-Lifecycle Skill Maintenance (Not “Add Only”)**: Skills are versioned candidates with a full lifecycle. RSIAgent tracks downstream contribution via `Application` receipts, enforces per-claim and instance capacity ceilings, caps active skills per `Prepare` snapshot, and prunes or retires low-utility assets based on measured usefulness rather than age.
+- **Bidirectional Provenance & Cascading Revocation**: Every derived candidate (`Skill` or `Improver`) and optimization history observation (`HS04`) is cryptographically and relationally bound to its upstream stage facts and evidence IDs. When upstream evidence is revoked, everything derived from it is refused for use at once. An administrator then runs a cleanup job that clears the stored text of derived records; [docs/known-limits.md](docs/known-limits.md) lists what it does not cover. After any revocation, existing releases in the same namespace must be evaluated and promoted again before they can be used.
+- **Skill Records and Limits (No Automatic Retirement)**: Each skill candidate is a stored record with a content digest. When the host reports an application, the runtime records which skills were offered, attached, and used in that run. Fixed ceilings apply per instance (for example 1,000 skills, 1,000 runs, and 10,000 events), and each consolidation claim allows one proposal and one staged package. A `Prepare` snapshot carries at most one skill, the one in the profile's active release. Skills are not retired automatically by measured usefulness: the runtime computes no usefulness score.
 
 ### 2. Why a Version-Evolution Chain & Counterexamples Matter (Summaries ≠ Learning)
 
@@ -263,6 +263,8 @@ This repository is a **runtime and contract surface**, not a model-weight traini
 - Live paid-model experiments, measured effective recursion gains, or Gate 0 / `E14` / `E15` empirical outcomes (`effect = not_claimed`; default monetary budget is `0`)
 - Enterprise multi-tenant guarantees (`guarantee_tier = "default_local_single_tenant"`) or Phase-2 dynamic memory features (`0009` / `PrepareV2` / `v2.0-memory`)
 - Wired production writers for `repair_template.register` / `direction_hint.register` (`400 management_operation_not_wired`), `HS05` / `HS06` (excluded in Phase-1), or production approval/canary/`Active` backed by non-production evaluation
+- Complete removal of derived text after a source is revoked (see "Revocation cleanup" in [docs/known-limits.md](docs/known-limits.md))
+- Formal evaluation or activation of a candidate whose parent is another release: only candidates with an `EmptyRoot` parent are supported
 
 ---
 

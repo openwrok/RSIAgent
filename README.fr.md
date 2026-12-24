@@ -47,7 +47,7 @@
 Transmettez cette unique URL à votre agent de code (**Antigravity, Claude Code, Cursor, Codex, OpenCode**) pour exécuter automatiquement l'installation complète (pré-vérifications, chaîne d'outils figée `1.98.1`, compilation `--locked` depuis `rsia-v1.0-kernel`, répertoire de données `0700`, configuration MCP stdio ou démon HTTP local et vérification en direct) :
 
 ```text
-https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/SKILL.md
+https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
 ```
 
 - Copie locale dans le dépôt : [skills/install-rsiagent/SKILL.md](skills/install-rsiagent/SKILL.md) (Linux / macOS ; inclut les options miroir `rsproxy.cn` pour Rustup + Cargo sparse en Chine continentale et la prise en charge d'un miroir `RSIA_REPO_URL` personnalisé avec vérification exacte du commit).
@@ -55,7 +55,7 @@ https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/S
 ### 2. Installation manuelle rapide (Linux / macOS)
 
 ```bash
-git clone https://github.com/acosmi/RSIAgent.git && cd RSIAgent
+git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
 git checkout --detach rsia-v1.0-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
@@ -154,7 +154,7 @@ Agents de tâches externes / Clients multi-hôtes (Claude Code / Cursor / Codex 
 
 ## Pipeline bicouche Faits ↔ Actifs & chaîne d'évolution
 
-S'inspirant de la mémoire d'ingénierie logicielle sur horizon long, RSIAgent refuse les résumés vagues et les accumulations non élaguées. Chaque trace alimente un **pipeline bicouche à provenance bidirectionnelle** et une **chaîne d'évolution versionnée** :
+S'inspirant de la mémoire d'ingénierie logicielle sur horizon long, RSIAgent ne se contente pas de résumés vagues. Chaque trace alimente un **pipeline bicouche à provenance bidirectionnelle** et une **chaîne d'évolution versionnée** :
 
 ### 1. Faits d'étape bruts ↔ Actifs évolutifs à seuil élevé
 
@@ -163,8 +163,8 @@ S'inspirant de la mémoire d'ingénierie logicielle sur horizon long, RSIAgent r
 | **Couche Faits (`StageFact` & reçus)** | Ce que l'exécution a réellement fait : objectif, trace d'outils, classe de succès/échec, couverture de troncature des paramètres (`HS07`) et reçus d'application en 4 étapes | **Conservation brute sans seuil** (enregistrements immuables en ajout seul) | Suit `Returned → Attached → Observed → VerifiedBenefit` ; conserve les résultats positifs comme négatifs |
 | **Couche Actifs (`Skill` & `Improver`)** | Approches réutilisables pour les tâches futures (**Skill**) et méta-stratégies de raffinement futur (**Improver**) | **Admission filtrée à seuil élevé** (contrôles de contre-exemples & évaluation indépendante requis) | **Skill** : compétence textuelle ciblée (preuves + limite d'applicabilité + contre-exemple)<br>**Improver** : JSON de stratégie évolutive (`evo.strategy.v1`) régissant le raffinement, le filtrage et l'acceptation des expériences |
 
-- **Provenance bidirectionnelle & révocation en cascade** : chaque candidat dérivé (`Skill` ou `Improver`) et chaque observation d'historique d'optimisation (`HS04`) est lié cryptographiquement et relationnellement aux faits d'étape et identifiants de preuve en amont. Si une preuve amont est contaminée ou révoquée, le runtime propage la révocation et le nettoyage sur les actifs dérivés pour maintenir un état auditable et récupérable.
-- **Maintenance sur tout le cycle de vie (pas de « Add Only »)** : les compétences sont des candidats versionnés à cycle de vie complet. RSIAgent mesure leur contribution réelle via les reçus `Application`, applique des plafonds de capacité par claim et par instance, limite le nombre de compétences actives par instantané `Prepare` et retire les actifs peu utiles selon leur utilité mesurée plutôt que leur ancienneté.
+- **Provenance bidirectionnelle & révocation en cascade** : chaque candidat dérivé (`Skill` ou `Improver`) et chaque observation d'historique d'optimisation (`HS04`) est lié cryptographiquement et relationnellement aux faits d'étape et identifiants de preuve en amont. Lorsqu'une preuve amont est révoquée, tout ce qui en dérive est aussitôt refusé à l'usage. Un administrateur lance ensuite une tâche de nettoyage qui efface le texte conservé dans les enregistrements dérivés ; [docs/known-limits.md](docs/known-limits.md) indique ce qu'elle ne couvre pas. Après toute révocation, les releases existantes du même namespace doivent être réévaluées et promues à nouveau avant de pouvoir être utilisées.
+- **Enregistrements de compétences et plafonds (pas de retrait automatique)** : chaque compétence candidate est un enregistrement stocké, avec une empreinte de son contenu. Quand l'hôte signale une application, le runtime note quelles compétences ont été proposées, jointes et utilisées lors de cette exécution. Des plafonds fixes s'appliquent par instance (par exemple 1 000 compétences, 1 000 exécutions et 10 000 événements), et chaque claim de consolidation autorise une seule proposition et un seul paquet en attente. Un instantané `Prepare` contient au plus une compétence, celle de la release active du profil. Les compétences ne sont pas retirées automatiquement selon leur utilité mesurée : le runtime ne calcule aucun score d'utilité.
 
 ### 2. Pourquoi une chaîne d'évolution & des contre-exemples sont essentiels (Résumés ≠ Apprentissage)
 
@@ -265,6 +265,8 @@ Ce dépôt constitue un **runtime et une surface contractuelle**, non une base d
 - Expériences en direct sur modèles payants, gains mesurés de récursion effective ou résultats empiriques Gate 0 / `E14` / `E15` (`effect = not_claimed` ; budget monétaire par défaut à `0`)
 - Garanties multi-locataires entreprise (`guarantee_tier = "default_local_single_tenant"`) ou mémoire dynamique Phase-2 (`0009` / `PrepareV2` / `v2.0-memory`)
 - Écrivains de production câblés pour `repair_template.register` / `direction_hint.register` (`400 management_operation_not_wired`), `HS05` / `HS06` (exclus en Phase-1), ou approbation/canari/`Active` en production appuyés sur une évaluation non productive
+- Suppression complète du texte dérivé après la révocation d'une source (voir « Revocation cleanup » dans [docs/known-limits.md](docs/known-limits.md))
+- Évaluation formelle ou activation d'un candidat dont le parent est une autre release : seuls les candidats ayant un parent `EmptyRoot` sont pris en charge
 
 ---
 

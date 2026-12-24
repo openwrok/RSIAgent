@@ -47,7 +47,7 @@
 Übergeben Sie Ihrem Coding-Agenten (**Antigravity, Claude Code, Cursor, Codex, OpenCode**) diese einzige URL, um das gesamte Setup automatisch auszuführen (Vorabprüfung, fest gepinnte Toolchain `1.98.1`, `--locked`-Build von `rsia-v1.0-kernel`, `0700`-Datenverzeichnis, stdio-MCP- oder lokaler HTTP-Daemon-Konfiguration sowie Live-Verifizierung):
 
 ```text
-https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/SKILL.md
+https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
 ```
 
 - Lokale Kopie im Repository: [skills/install-rsiagent/SKILL.md](skills/install-rsiagent/SKILL.md) (Linux / macOS; enthält `rsproxy.cn`-Optionen für Rustup + Cargo-Sparse-Mirrors in Festlandchina sowie benutzerdefinierte `RSIA_REPO_URL`-Spiegel mit exakter Commit-Prüfung).
@@ -55,7 +55,7 @@ https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/S
 ### 2. Manuelle Schnellinstallation (Linux / macOS)
 
 ```bash
-git clone https://github.com/acosmi/RSIAgent.git && cd RSIAgent
+git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
 git checkout --detach rsia-v1.0-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
@@ -154,7 +154,7 @@ Externe Aufgaben-Agenten / Multi-Host-Clients (Claude Code / Cursor / Codex / An
 
 ## Zweischichtige Fakten-Asset-Pipeline & Versionsevolution
 
-Aufbauend auf langfristigen Produktivitäts- und Software-Engineering-Speicherkonzepten vermeidet RSIAgent vage Zusammenfassungen oder unbereinigte Skill-Sammlungen. Jeder Aufgaben-Trace speist eine **zweischichtige Pipeline mit bidirektionaler Herkunftsverfolgung** sowie eine **Versions-Evolutionskette**:
+Aufbauend auf langfristigen Produktivitäts- und Software-Engineering-Speicherkonzepten speichert RSIAgent nicht bloß vage Zusammenfassungen. Jeder Aufgaben-Trace speist eine **zweischichtige Pipeline mit bidirektionaler Herkunftsverfolgung** sowie eine **Versions-Evolutionskette**:
 
 ### 1. Unveränderte Stage-Fakten ↔ Schwellwertgeprüfte evolvierbare Assets
 
@@ -163,8 +163,8 @@ Aufbauend auf langfristigen Produktivitäts- und Software-Engineering-Speicherko
 | **Faktenschicht (`StageFact` & Belege)** | Was im Lauf tatsächlich geschah: Ziel, Tool-Trace, Erfolgs-/Fehlerklasse, Parameter-Kürzungsabdeckung (`HS07`) und vierstufige Anwendungsbelege | **Vollständige unveränderte Aufbewahrung ohne Schwelle** (append-only, unveränderlich) | Verfolgt `Returned → Attached → Observed → VerifiedBenefit`; bewahrt positive wie negative Ergebnisse |
 | **Asset-Schicht (`Skill` & `Improver`)** | Wiederverwendbare Ansätze für künftige Aufgaben (**Skill**) und Meta-Strategien für künftige Verfeinerung (**Improver**) | **Strenge Gate-gestützte Aufnahme** (muss Gegenbeispiel-Prüfungen & unabhängige Evaluation bestehen) | **Skill**: eng begrenzter Text-Skill (Evidenz + Gültigkeitsgrenze + Gegenbeispiel)<br>**Improver**: evolvierbares Strategie-JSON (`evo.strategy.v1`) für Verfeinerung, Filterung und Abnahme von Erfahrungen |
 
-- **Bidirektionale Herkunft & kaskadierender Widerruf**: Jeder abgeleitete Kandidat (`Skill` oder `Improver`) und jede Optimierungshistorien-Beobachtung (`HS04`) ist kryptografisch und relational an seine vorgelagerten Stage-Fakten und Evidenz-IDs gebunden. Wird vorgelagerte Evidenz kompromittiert oder widerrufen, führt die Runtime einen kaskadierenden Widerruf samt Bereinigung über alle abgeleiteten Assets durch.
-- **Vollständige Lebenszyklus-Pflege von Skills (nicht „Add Only“)**: Skills sind versionierte Kandidaten mit vollständigem Lebenszyklus. RSIAgent verfolgt den nachgelagerten Nutzen über `Application`-Belege, erzwingt Kapazitätsgrenzen je Claim und Instanz, deckelt aktive Skills pro `Prepare`-Snapshot und entfernt oder archiviert Assets mit geringem Nutzen anhand gemessener Wirksamkeit statt nach Alter.
+- **Bidirektionale Herkunft & kaskadierender Widerruf**: Jeder abgeleitete Kandidat (`Skill` oder `Improver`) und jede Optimierungshistorien-Beobachtung (`HS04`) ist kryptografisch und relational an seine vorgelagerten Stage-Fakten und Evidenz-IDs gebunden. Wird vorgelagerte Evidenz widerrufen, wird alles, was daraus abgeleitet ist, sofort für die Verwendung gesperrt. Anschließend führt ein Administrator einen Bereinigungsjob aus, der den gespeicherten Text abgeleiteter Datensätze löscht; was der Job nicht erfasst, steht in [docs/known-limits.md](docs/known-limits.md). Nach jedem Widerruf müssen bestehende Releases im selben Namespace erneut evaluiert und freigegeben werden, bevor sie wieder verwendet werden können.
+- **Skill-Datensätze und Obergrenzen (keine automatische Ausmusterung)**: Jeder Skill-Kandidat ist ein gespeicherter Datensatz mit Inhalts-Digest. Meldet der Host eine Anwendung, hält die Runtime fest, welche Skills in diesem Lauf angeboten, angehängt und verwendet wurden. Pro Instanz gelten feste Obergrenzen (zum Beispiel 1.000 Skills, 1.000 Läufe und 10.000 Ereignisse), und jeder Konsolidierungs-Claim erlaubt genau einen Vorschlag und ein Staging-Paket. Ein `Prepare`-Snapshot enthält höchstens einen Skill, nämlich den aus dem aktiven Release des Profils. Skills werden nicht automatisch nach gemessenem Nutzen ausgemustert: Die Runtime berechnet keinen Nutzwert.
 
 ### 2. Warum Versions-Evolutionskette & Gegenbeispiele entscheidend sind (Zusammenfassungen ≠ Lernen)
 
@@ -265,6 +265,8 @@ Dieses Repository ist eine **Laufzeit- und Vertragsschicht** — keine Codebasis
 - Live-Experimente mit kostenpflichtigen Modellen, gemessene effektive Rekursionsgewinne oder empirische Gate-0- / `E14`- / `E15`-Ergebnisse (`effect = not_claimed`; Standard-Geldbudget ist `0`)
 - Enterprise-Multi-Tenant-Garantien (`guarantee_tier = "default_local_single_tenant"`) oder dynamische Phase-2-Speicherfunktionen (`0009` / `PrepareV2` / `v2.0-memory`)
 - Produktive Schreibpfade für `repair_template.register` / `direction_hint.register` (`400 management_operation_not_wired`), `HS05` / `HS06` (in Phase 1 ausgeschlossen) oder produktive Freigabe/Canary/`Active` auf Basis nicht-produktiver Evaluation
+- Vollständige Entfernung abgeleiteten Texts nach dem Widerruf einer Quelle (siehe „Revocation cleanup“ in [docs/known-limits.md](docs/known-limits.md))
+- Formale Evaluation oder Aktivierung eines Kandidaten, dessen Parent ein anderes Release ist: Unterstützt werden nur Kandidaten mit `EmptyRoot`-Parent
 
 ---
 

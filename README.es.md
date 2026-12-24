@@ -47,7 +47,7 @@
 Entrega esta única URL a tu agente de código (**Antigravity, Claude Code, Cursor, Codex, OpenCode**) para ejecutar toda la configuración automáticamente (comprobación previa, toolchain fijada `1.98.1`, compilación `--locked` desde `rsia-v1.0-kernel`, directorio de datos `0700`, configuración stdio MCP o demonio HTTP local y verificación en vivo):
 
 ```text
-https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/SKILL.md
+https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
 ```
 
 - Copia local del repositorio: [skills/install-rsiagent/SKILL.md](skills/install-rsiagent/SKILL.md) (Linux / macOS; incluye opciones de espejo `rsproxy.cn` para Rustup + Cargo sparse en China continental y soporte de espejo personalizado `RSIA_REPO_URL` con verificación exacta de commit).
@@ -55,7 +55,7 @@ https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/S
 ### 2. Instalación rápida manual (Linux / macOS)
 
 ```bash
-git clone https://github.com/acosmi/RSIAgent.git && cd RSIAgent
+git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
 git checkout --detach rsia-v1.0-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
@@ -154,7 +154,7 @@ Agentes de tareas externos / Clientes multi-host (Claude Code / Cursor / Codex /
 
 ## Pipeline bicapa de hechos ↔ activos y cadena de evolución de versiones
 
-Basándose en diseños de memoria de larga duración para productividad e ingeniería de software, RSIAgent evita almacenar resúmenes vagos o acumulaciones sin depurar. Cada traza alimenta un **pipeline bicapa con procedencia bidireccional** y una **cadena de evolución de versiones**:
+Basándose en diseños de memoria de larga duración para productividad e ingeniería de software, RSIAgent no se limita a almacenar resúmenes vagos. Cada traza alimenta un **pipeline bicapa con procedencia bidireccional** y una **cadena de evolución de versiones**:
 
 ### 1. Hechos de etapa literales ↔ Activos evolutivos con umbral estricto
 
@@ -163,8 +163,8 @@ Basándose en diseños de memoria de larga duración para productividad e ingeni
 | **Capa de hechos (`StageFact` y recibos)** | Qué ocurrió realmente en la ejecución: objetivo, traza de herramientas, clase de éxito/fallo, cobertura de truncado de parámetros (`HS07`) y recibos de aplicación en 4 etapas | **Retención literal sin umbral** (registros inmutables de solo adición) | Rastrea `Returned → Attached → Observed → VerifiedBenefit`; preserva resultados tanto positivos como negativos |
 | **Capa de activos (`Skill` e `Improver`)** | Enfoques reutilizables para futuras tareas (**Skill**) y meta-estrategias para futuros refinamientos (**Improver**) | **Admisión condicionada de alto umbral** (debe superar controles de contraejemplos y evaluación independiente) | **Skill**: habilidad textual acotada (evidencia + límite de aplicabilidad + contraejemplo)<br>**Improver**: JSON de estrategia evolutiva (`evo.strategy.v1`) que gobierna cómo se refina, filtra y acepta la experiencia |
 
-- **Procedencia bidireccional y revocación en cascada**: cada candidato derivado (`Skill` o `Improver`) y observación del historial de optimización (`HS04`) se vincula criptográfica y relacionalmente con sus hechos de etapa e IDs de evidencia aguas arriba. Si una evidencia aguas arriba resulta contaminada o revocada, el runtime ejecuta revocación y limpieza en cascada sobre los activos derivados para mantener un estado auditable y recuperable.
-- **Mantenimiento de ciclo de vida completo (no «Add Only»)**: las habilidades son candidatos versionados con ciclo de vida completo. RSIAgent rastrea la contribución real mediante recibos `Application`, aplica límites de capacidad por claim e instancia, acota las habilidades activas por instantánea `Prepare` y retira activos de baja utilidad según utilidad medida en lugar de antigüedad.
+- **Procedencia bidireccional y revocación en cascada**: cada candidato derivado (`Skill` o `Improver`) y observación del historial de optimización (`HS04`) se vincula criptográfica y relacionalmente con sus hechos de etapa e IDs de evidencia aguas arriba. Cuando se revoca una evidencia aguas arriba, se rechaza de inmediato el uso de todo lo derivado de ella. Después, un administrador ejecuta una tarea de limpieza que borra el texto almacenado en los registros derivados; [docs/known-limits.md](docs/known-limits.md) indica lo que esa tarea no cubre. Tras cualquier revocación, los lanzamientos existentes del mismo namespace deben evaluarse y promoverse de nuevo antes de poder usarse.
+- **Registros de habilidades y límites (sin retirada automática)**: cada habilidad candidata es un registro almacenado con un resumen criptográfico de su contenido. Cuando el host informa de una aplicación, el runtime registra qué habilidades se ofrecieron, se adjuntaron y se usaron en esa ejecución. Hay límites fijos por instancia (por ejemplo, 1000 habilidades, 1000 ejecuciones y 10 000 eventos), y cada claim de consolidación admite una sola propuesta y un solo paquete preparado. Una instantánea `Prepare` contiene como máximo una habilidad, la del lanzamiento activo del perfil. Las habilidades no se retiran automáticamente según su utilidad medida: el runtime no calcula ninguna puntuación de utilidad.
 
 ### 2. Por qué importan la cadena de evolución y los contraejemplos (Resúmenes ≠ Aprendizaje)
 
@@ -265,6 +265,8 @@ Este repositorio es un **entorno de ejecución y superficie de contratos**, no u
 - Experimentos en vivo con modelos de pago, ganancias medidas de recursión efectiva o resultados empíricos de Gate 0 / `E14` / `E15` (`effect = not_claimed`; el presupuesto monetario predeterminado es `0`)
 - Garantías empresariales multi-tenant (`guarantee_tier = "default_local_single_tenant"`) o capacidades de memoria dinámica Fase-2 (`0009` / `PrepareV2` / `v2.0-memory`)
 - Escritores de producción conectados para `repair_template.register` / `direction_hint.register` (`400 management_operation_not_wired`), `HS05` / `HS06` (excluidos en Fase 1), o aprobación/canario/`Active` en producción respaldados por evaluaciones no productivas
+- Eliminación completa del texto derivado tras la revocación de una fuente (véase «Revocation cleanup» en [docs/known-limits.md](docs/known-limits.md))
+- Evaluación formal o activación de un candidato cuyo padre es otro lanzamiento: solo se admiten candidatos con un padre `EmptyRoot`
 
 ---
 

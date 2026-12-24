@@ -47,7 +47,7 @@
 把下面这**一个地址**发给你的智能体（**Antigravity、Claude Code、Cursor、Codex、OpenCode** 等），即可自动带你完成：环境预检 → 精确 `1.98.1` 工具链 → 检出 `rsia-v1.0-kernel` 标签 `--locked` 编译安装 → 创建 `0700` 私有数据目录 → 接入 stdio MCP 或本地 HTTP 守护进程 → 握手/探活自检与安全卸载：
 
 ```text
-https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/SKILL.md
+https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
 ```
 
 - 仓库内唯一正本：[skills/install-rsiagent/SKILL.md](skills/install-rsiagent/SKILL.md)（支持 Linux / macOS；内置大陆 `rsproxy.cn` Rustup + Cargo 稀疏镜像选项与 `RSIA_REPO_URL` 自定义镜像拉取 + 精确提交校验）。
@@ -55,7 +55,7 @@ https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/S
 ### 2. 手动快速安装（Linux / macOS）
 
 ```bash
-git clone https://github.com/acosmi/RSIAgent.git && cd RSIAgent
+git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
 git checkout --detach rsia-v1.0-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
@@ -151,7 +151,7 @@ docs/               机器生成验证台账（generated-ledger.md）、实施�
 
 ## 双层「事实—资产」管线与版本演进链
 
-受长程生产力与工程记忆架构启发，RSIAgent 拒绝「只存笼统总结」或「只增不减堆砌技能」，而是将每一次任务交互沉淀为**双向溯源的双层结构**，并配套**版本演进与状态链**：
+受长程生产力与工程记忆架构启发，RSIAgent 拒绝「只存笼统总结」，而是将每一次任务交互沉淀为**双向溯源的双层结构**，并配套**版本演进与状态链**：
 
 ### 1. 阶段事实层 ↔ 可复用进化资产层
 
@@ -160,8 +160,8 @@ docs/               机器生成验证台账（generated-ledger.md）、实施�
 | **事实层（Stage Facts & Receipts）** | 本次任务实际发生了什么：目标、工具轨迹、成功/失败分类、参数截断覆盖计数（`HS07`）、四阶段生效回执 | **零门槛完整留存**（Append-only 不可篡改事实） | 区分 `Returned → Attached → Observed → VerifiedBenefit` 四阶段回执，如实记录成功与失败证据 |
 | **资产层（Evolvable Assets）** | 下次遇到同类任务或同类改进瓶颈时可复用的**技能（Skill）**与**元改进策略（Improver）** | **高门槛受控准入**（须经反例校验与独立对照验收） | **Skill**：窄范围文本技能（证据 + 适用边界 + 反例）<br>**Improver**：可演进策略 JSON（`evo.strategy.v1`，改进「如何提炼、过滤和生成经验」） |
 
-- **双向血缘追溯与级联撤销**：每一份派生候选（`Skill` / `Improver`）及优化历史观察记录（`HS04`）均强绑定上游事实与证据 ID；一旦上游证据被发现污染或撤销，系统沿血缘链自动执行级联撤销与清理修复，确保活跃资产库随时可审计、可回滚。
-- **全生命周期技能治理**：技能不再「只增不减」。运行时持续追踪技能在真实任务中的贡献度（Application 回执），强制按 Claim / 实例 / 节点作用域实施容量准入，按实测效用淘汰或归档低效资产，并严格限制单次 `Prepare` 快照的挂载上限。
+- **双向血缘追溯与级联撤销**：每一份派生候选（`Skill` / `Improver`）及优化历史观察记录（`HS04`）均强绑定上游事实与证据 ID。上游证据一经撤销，由它派生的内容立即拒绝使用；随后由管理员运行清理作业，清除派生记录中保存的正文，未覆盖的范围见 [docs/known-limits.md](docs/known-limits.md)。任何一次撤销之后，同一命名空间内已有的发布都须重新评测并晋升，才能继续使用。
+- **技能记录与容量上限（不自动淘汰）**：每个技能候选都是一条带内容摘要的存储记录。宿主上报应用情况时，运行时记录该次运行中哪些技能被提供、挂载和使用。整个实例有固定上限（例如 1000 个技能、1000 次运行、10000 个事件），每个整合认领（consolidation claim）只允许一个提案和一个暂存包。一个 `Prepare` 快照最多携带一个技能，即该档案当前激活发布中的技能。技能不会按实测效用自动淘汰：运行时不计算任何效用分数。
 
 ### 2. 为什么需要版本演进链与反例保留（拒绝「总结即学习」）
 
@@ -262,6 +262,8 @@ RSIAgent 在默认档（`default_local_single_tenant`）下按严格证据门禁
 - 真实付费模型实验、实测有效递归收益或 Gate 0 / `E14` / `E15` 效果成立（`effect = not_claimed`，默认货币预算为 `0`）
 - 企业多租户保证（当前为 `guarantee_tier = "default_local_single_tenant"`）或二期动态记忆能力（`0009` / `PrepareV2` / `v2.0-memory`）
 - `repair_template.register` / `direction_hint.register` 的生产写入接线（维持 `400 management_operation_not_wired`）、`HS05 / HS06`（一期排除），或由非生产评价支撑的生产批准、灰度与 Active
+- 来源撤销后彻底清除派生正文（见 [docs/known-limits.md](docs/known-limits.md) 中的“Revocation cleanup”）
+- 对父版本是另一个发布的候选进行正式评测或激活：仅支持父版本为 `EmptyRoot` 的候选
 
 ---
 

@@ -47,7 +47,7 @@
 將下面這**一個網址**交給你的智能體（**Antigravity、Claude Code、Cursor、Codex、OpenCode** 等），即可自動完成：環境預檢 → 精確 `1.98.1` 工具鏈 → 檢出 `rsia-v1.0-kernel` 標籤並以 `--locked` 編譯安裝 → 建立 `0700` 私有資料目錄 → 接入 stdio MCP 或本機 HTTP 常駐服務 → 握手／探活自檢與安全解除安裝：
 
 ```text
-https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/SKILL.md
+https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
 ```
 
 - 儲存庫內正本：[skills/install-rsiagent/SKILL.md](skills/install-rsiagent/SKILL.md)（支援 Linux / macOS；內建中國大陸 `rsproxy.cn` Rustup + Cargo 稀疏鏡像選項與 `RSIA_REPO_URL` 自訂鏡像拉取及精確提交雜湊驗證）。
@@ -55,7 +55,7 @@ https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/S
 ### 2. 手動快速安裝（Linux / macOS）
 
 ```bash
-git clone https://github.com/acosmi/RSIAgent.git && cd RSIAgent
+git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
 git checkout --detach rsia-v1.0-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
@@ -151,7 +151,7 @@ docs/               機器生成驗證帳冊（generated-ledger.md）、實施�
 
 ## 雙層「事實—資產」管線與版本演進鏈
 
-借鑑長程生產力與軟體工程記憶架構設計，RSIAgent 拒絕儲存含糊摘要或未經修剪的技能堆積，而是將每一次任務軌跡沉澱為**具雙向血緣追溯的雙層管線**與**版本演進鏈**：
+借鑑長程生產力與軟體工程記憶架構設計，RSIAgent 拒絕只儲存含糊摘要，而是將每一次任務軌跡沉澱為**具雙向血緣追溯的雙層管線**與**版本演進鏈**：
 
 ### 1. 原樣階段事實層 ↔ 高門檻可演進資產層
 
@@ -160,8 +160,8 @@ docs/               機器生成驗證帳冊（generated-ledger.md）、實施�
 | **事實層（`StageFact` & 回執）** | 該次任務實際發生的事：目標、工具軌跡、成功／失敗分類、參數截斷覆蓋計數（`HS07`）、四階段生效回執 | **零門檻原樣留存**（Append-only 不可竄改紀錄） | 追蹤 `Returned → Attached → Observed → VerifiedBenefit` 四階段回執，如實保留正向與負向結果 |
 | **資產層（`Skill` & `Improver`）** | 未來遇見同類任務時可重用的方法（**Skill**），以及未來改進經驗提煉程序的元策略（**Improver**） | **高門檻閘門准入**（須通過反例校驗與獨立對照驗收） | **Skill**：窄範圍文字技能（證據 + 適用邊界 + 反例）<br>**Improver**：可演進策略 JSON（`evo.strategy.v1`，規範如何提煉、過濾與驗收經驗） |
 
-- **雙向血緣追溯與級聯撤銷**：每一份派生候選（`Skill` 或 `Improver`）及最佳化歷史觀察紀錄（`HS04`）皆在密碼學與關聯層級強綁定上游階段事實與證據 ID。一旦上游證據被發現污染或遭撤銷，系統會沿血緣鏈自動執行級聯撤銷與清理修復，確保活躍狀態始終可稽核、可復原。
-- **全生命週期技能維護（非「只增不減」）**：技能是具備完整生命週期的版本化候選。RSIAgent 透過 `Application` 回執持續追蹤下游實際貢獻，強制執行按 Claim 與實例作用域的容量上限，限制單次 `Prepare` 快照掛載的活躍技能數量，並依據實測效用而非存續時間淘汰或歸檔低效資產。
+- **雙向血緣追溯與級聯撤銷**：每一份派生候選（`Skill` 或 `Improver`）及最佳化歷史觀察紀錄（`HS04`）皆在密碼學與關聯層級強綁定上游階段事實與證據 ID。上游證據一經撤銷，由它派生的內容立即拒絕使用；隨後由管理員執行清理作業，清除派生紀錄中儲存的內文，未涵蓋的範圍見 [docs/known-limits.md](docs/known-limits.md)。任何一次撤銷之後，同一命名空間內既有的發布都須重新評估並晉升，才能繼續使用。
+- **技能紀錄與容量上限（不自動淘汰）**：每個技能候選都是一筆帶內容摘要的儲存紀錄。宿主回報套用情況時，執行時期會記錄該次執行中哪些技能被提供、掛載與使用。整個實例有固定上限（例如 1000 個技能、1000 次執行、10000 個事件），每個整合認領（consolidation claim）只允許一個提案和一個暫存套件。一個 `Prepare` 快照最多攜帶一個技能，即該設定檔目前啟用發布中的技能。技能不會依實測效用自動淘汰：執行時期不計算任何效用分數。
 
 ### 2. 為何需要版本演進鏈與反例保留（摘要 ≠ 學習）
 
@@ -262,6 +262,8 @@ RSIAgent 在預設保證層級（`default_local_single_tenant`）下依嚴格證
 - 真實付費模型實驗、實測有效遞迴收益或 Gate 0 / `E14` / `E15` 實證結果（`effect = not_claimed`；預設貨幣預算為 `0`）
 - 企業多租戶保證（`guarantee_tier = "default_local_single_tenant"`）或第二期動態記憶功能（`0009` / `PrepareV2` / `v2.0-memory`）
 - `repair_template.register` / `direction_hint.register` 的生產寫入接線（維持 `400 management_operation_not_wired`）、`HS05` / `HS06`（第一期排除），或由非生產評估支撐的生產核准、灰階與 `Active`
+- 來源撤銷後徹底清除派生內文（見 [docs/known-limits.md](docs/known-limits.md) 中的「Revocation cleanup」）
+- 對父版本是另一個發布的候選進行正式評估或啟用：僅支援父版本為 `EmptyRoot` 的候選
 
 ---
 

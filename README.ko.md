@@ -47,7 +47,7 @@
 사용 중인 코딩 에이전트(**Antigravity, Claude Code, Cursor, Codex, OpenCode**)에 아래 URL 하나만 전달하면 사전 점검, 고정 `1.98.1` 툴체인, `rsia-v1.0-kernel` 기반 `--locked` 빌드, `0700` 데이터 디렉터리 생성, stdio MCP 또는 로컬 HTTP 데몬 구성 및 라이브 검증까지 자동으로 완료합니다:
 
 ```text
-https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/SKILL.md
+https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
 ```
 
 - 저장소 내 원본 파일: [skills/install-rsiagent/SKILL.md](skills/install-rsiagent/SKILL.md) (Linux / macOS 지원; 중국 본토용 `rsproxy.cn` Rustup + Cargo 스파스 미러 옵션 및 정확한 커밋 검증을 포함한 `RSIA_REPO_URL` 사용자 지정 미러 지원).
@@ -55,7 +55,7 @@ https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/S
 ### 2. 수동 빠른 설치 (Linux / macOS)
 
 ```bash
-git clone https://github.com/acosmi/RSIAgent.git && cd RSIAgent
+git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
 git checkout --detach rsia-v1.0-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
@@ -154,7 +154,7 @@ docs/               기계 생성 검증 원장(generated-ledger.md), 구현 원
 
 ## 2계층 팩트 ↔ 에셋 파이프라인과 버전 진화 체인
 
-장기 생산성과 소프트웨어 엔지니어링 메모리 설계에서 착안하여, RSIAgent는 모호한 요약이나 정리되지 않은 스킬 덤프를 저장하지 않습니다. 모든 작업 트레이스는 **양방향 출처 추적을 갖춘 2계층 파이프라인**과 **버전 진화 체인**으로 흘러갑니다:
+장기 생산성과 소프트웨어 엔지니어링 메모리 설계에서 착안하여, RSIAgent는 모호한 요약만 저장하지 않습니다. 모든 작업 트레이스는 **양방향 출처 추적을 갖춘 2계층 파이프라인**과 **버전 진화 체인**으로 흘러갑니다:
 
 ### 1. 원본 스테이지 팩트 ↔ 고임계값 진화 가능 에셋
 
@@ -163,8 +163,8 @@ docs/               기계 생성 검증 원장(generated-ledger.md), 구현 원
 | **팩트 계층 (`StageFact` & 영수증)** | 실행에서 실제로 일어난 일: 목표, 도구 트레이스, 성공/실패 분류, 파라미터 절삭 커버리지(`HS07`), 4단계 적용 영수증 | **무조건 원본 보존** (append-only 불변 레코드) | `Returned → Attached → Observed → VerifiedBenefit`를 추적하며 긍정·부정 결과를 모두 보존 |
 | **에셋 계층 (`Skill` & `Improver`)** | 향후 작업을 위한 재사용 기법(**Skill**) 및 향후 개선 정제를 지배하는 메타 전략(**Improver**) | **고임계값 게이트 등록** (반례 검증 및 독립 평가 통과 필수) | **Skill**: 좁은 범위의 텍스트 스킬(근거 + 적용 경계 + 반례)<br>**Improver**: 경험의 정제·필터링·승인 방식을 규정하는 진화 가능 전략 JSON(`evo.strategy.v1`) |
 
-- **양방향 출처 추적 및 연쇄 철회(Cascading Revocation)**: 모든 파생 후보(`Skill` 또는 `Improver`)와 최적화 이력 관측치(`HS04`)는 상위 스테이지 팩트와 근거 ID에 암호학적·관계적으로 결합됩니다. 상위 근거가 오염되거나 철회되면 런타임이 파생 에셋 전반에 연쇄 철회 및 정리를 수행하여 감사 가능성과 복구 가능성을 유지합니다.
-- **전체 수명주기 스킬 유지보수 (`Add only` 지양)**: 스킬은 전체 수명주기를 가진 버전 관리 후보입니다. RSIAgent는 `Application` 영수증을 통해 하류 기여도를 추적하고, 클레임 및 인스턴스별 용량 상한과 `Prepare` 스냅샷당 활성 스킬 상한을 적용하며, 경과 시간이 아니라 실측 효용을 기준으로 저효용 에셋을 정리·은퇴시킵니다.
+- **양방향 출처 추적 및 연쇄 철회(Cascading Revocation)**: 모든 파생 후보(`Skill` 또는 `Improver`)와 최적화 이력 관측치(`HS04`)는 상위 스테이지 팩트와 근거 ID에 암호학적·관계적으로 결합됩니다. 상위 근거가 철회되면 거기에서 파생된 모든 것은 즉시 사용이 거부됩니다. 이후 관리자가 정리 작업을 실행해 파생 레코드에 저장된 본문을 지웁니다. 이 작업이 처리하지 않는 범위는 [docs/known-limits.md](docs/known-limits.md)에 적혀 있습니다. 철회가 한 번이라도 발생하면 같은 네임스페이스의 기존 릴리스는 다시 평가하고 승격해야만 사용할 수 있습니다.
+- **스킬 기록과 상한 (자동 은퇴 없음)**: 각 스킬 후보는 내용 다이제스트와 함께 저장되는 레코드입니다. 호스트가 적용 결과를 보고하면 런타임은 해당 실행에서 어떤 스킬이 제공, 첨부, 사용되었는지 기록합니다. 인스턴스별로 고정 상한이 있으며(예: 스킬 1,000개, 실행 1,000건, 이벤트 10,000건), 통합 클레임(consolidation claim) 하나당 제안 하나와 스테이징 패키지 하나만 허용됩니다. `Prepare` 스냅샷에는 최대 하나의 스킬, 즉 프로필의 활성 릴리스에 있는 스킬이 담깁니다. 실측 효용에 따라 스킬을 자동으로 은퇴시키지 않습니다. 런타임은 효용 점수를 계산하지 않습니다.
 
 ### 2. 버전 진화 체인과 반례가 중요한 이유 (요약 ≠ 학습)
 
@@ -265,6 +265,8 @@ RSIAgent는 `default_local_single_tenant` 보장 티어 아래에서 엄격한 �
 - 라이브 유료 모델 실험, 실측 실효 재귀 이득 또는 Gate 0 / `E14` / `E15` 실증 결과 (`effect = not_claimed`; 기본 금전 예산 `0`)
 - 엔터프라이즈 멀티테넌트 보장 (`guarantee_tier = "default_local_single_tenant"`) 또는 Phase-2 동적 메모리 기능 (`0009` / `PrepareV2` / `v2.0-memory`)
 - `repair_template.register` / `direction_hint.register`의 프로덕션 쓰기 연결(`400 management_operation_not_wired` 유지), `HS05` / `HS06`(Phase-1 제외), 또는 비프로덕션 평가에 기반한 프로덕션 승인·카나리아·`Active` 전환
+- 소스 철회 후 파생 텍스트의 완전한 삭제([docs/known-limits.md](docs/known-limits.md)의 "Revocation cleanup" 참조)
+- 부모가 다른 릴리스인 후보의 정식 평가 또는 활성화: 부모가 `EmptyRoot`인 후보만 지원
 
 ---
 

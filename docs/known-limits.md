@@ -1,0 +1,101 @@
+# Known limits of the v1.0.1 kernel
+
+This page is for operators. Each item says what happens and what you can do. It describes v1.0.1. The v1.0 tag (`rsia-v1.0-kernel`) has defects that v1.0.1 fixes, and they are not all listed here.
+
+## Who is affected
+
+The **shipped programs** are the `rsia` command (`serve`, `mcp`, `manage`, `review`), `formal_local_host` and `scripts/restore_backup.py`. A **custom host** is a program you build on the library.
+
+The shipped programs cannot complete a formal evaluation from start to finish. Registration, staging and ticket issuance work. Running the evaluation, reports, approval and activation need a custom host.
+
+| Section | Affects |
+|---|---|
+| Capacity and skills | Shipped programs and custom hosts |
+| Revocation cleanup | Mostly custom hosts. Items that also affect the shipped programs say so |
+| Backup, restore and going back a version | Shipped programs and custom hosts |
+| Evaluation and releases | Mostly custom hosts. Items that also affect the shipped programs say so |
+
+## Capacity and skills
+
+- **Fixed ceilings.** One instance holds at most 1,000 runs, 10,000 events, 1,000 skills and 10,000 management job records, counted across all namespaces. At most five `prepare` calls can be in flight. Work over a limit is refused with `capacity_conflict`. The limits cannot be configured. Other record types have their own limits, listed in [capacity.rs](../crates/evo-core/src/capacity.rs).
+- **Nothing expires.** Stored runs, events and skills keep counting. Revoking a source and cleaning it up is what releases their places. Plan for the ceilings; a new instance with a new data directory starts from zero.
+- **No automatic retirement of skills.** The runtime computes no usefulness score and does not retire or prune skills.
+- **No verified benefit from application records.** The runtime stores which skills the host reports as offered, attached and used. It does not record a verified benefit for them.
+
+## Revocation cleanup
+
+Revoking a source takes effect at once: everything derived from it is refused for use, whether or not cleanup has run. Clearing the stored text is a separate job that an administrator runs with `cleanup.continue`. It does not run by itself.
+
+`complete` refers to rows that can be queried. It does not cover free pages or the write-ahead log of the SQLite file, existing backups, or copies that were already exported. If the text must be gone, deal with those yourself.
+
+### The job stops as `failed`
+
+- **After formal evaluations (custom hosts).** The job stops with `blocked_unknown_scope`, because this version does not classify four of the records an evaluation produces. Text derived from the source stays in the database, and later steps of the job may never be reached. Retrying does not help on this version. Treat the database and its backups as still holding the text.
+
+### The job reports `complete`, but derived text remains
+
+- **Execution outputs (custom hosts).** Outputs that are recorded by calling the library directly instead of using the broker, and outputs recorded for a ticket that has already stopped, including after cleanup has completed.
+- **Model calls (custom hosts).** Model requests and responses, if the host reserves the budget call itself and leaves out some of the candidate's sources, or if the revoked source reached the call only through another derived record.
+- **Optimization (custom hosts).** Optimization requests, their responses and compiler-input records, if the host enables the optimization runtime and the registered control does not list every source the step used.
+- **Bundles never staged (custom hosts).** Bundles that were compiled but never staged.
+- **Jobs completed by an earlier build (shipped programs too).** They are not reopened, so text they missed stays.
+- **Shared bundles (shipped programs too).** A bundle still used by another candidate whose sources are not revoked is kept. This is intended, and the job records it.
+
+### After cleanup
+
+- **Error code.** Reading a release or ticket whose candidate was cleared returns an internal error instead of the revocation error. Access is still refused. Check the revocation before you treat this as database damage.
+- **Same content (shipped programs too).** Staging the same content again is refused, even from a different source. Use different content.
+
+### Other revocation limits
+
+- **Service facts (custom hosts).** After a host calls `record_service_facts`, issuing a ticket for a candidate that depends on that source is refused.
+- **Shared id (shipped programs too).** A run and an artifact with the same id share one revocation marker. After one of them is revoked, revoking the other is refused with a conflict. Use ids that are unique across runs and artifacts.
+
+## Backup, restore and going back a version
+
+Read this section before you rely on any backup. `restore_backup.py` accepts a backup only when you also give it a trusted database, meaning your current database, and a revoke delta file. It runs from a source checkout on Linux or macOS.
+
+### Making a backup
+
+- **`backup.create` can fail on a normal service.** It fails with a conflict if any namespace that holds data has never had a revocation. A new service is in that state.
+- **A `backup.create` backup cannot be restored against its own source.** With the source's live database as the trusted database, the restore is refused, because the record of the backup job itself differs. Do not count on such a backup. Stop the service and copy the whole data directory instead.
+- **No tool turns a stopped copy into a restorable backup.** You have to write the backup manifest and the revoke delta file yourself. The formats are defined by [restore_backup.py](../scripts/restore_backup.py), and [smoke_cli.py](../scripts/smoke_cli.py) contains an example.
+
+### Restoring
+
+- **A database with no revocation at all cannot be restored with the script.** It needs at least one namespace with a revocation watermark.
+- **Copying a stopped data directory back is not checked.** The service starts normally, and every revocation, payment and use count made after the copy is silently undone. Do this only if you know nothing of that kind happened since.
+- **Later activity blocks a restore.** If a management job (including a revocation or another backup), a paid call, a budget change, an evaluation or a receipt was recorded after the backup, the restore is refused. So revocations made through the product after a backup cannot be replayed onto it. Make a new stopped copy after such activity.
+- **The trusted database is taken on your word.** The script cannot detect an old copy that you name as current.
+- **Namespaces without a watermark are not compared.** Their protected records are checked neither at restore nor at the first start.
+- **First start.** Start a restored directory with `--trusted-revocations-db` on `serve` or `mcp`. After it has been admitted, later starts must omit the option.
+- **Records without a watermark (custom hosts).** A host that calls the library directly can write records that carry no watermark in a namespace that has never had a revocation. They cannot be used once the namespace has one.
+
+### Going back from a later version
+
+- **An upgraded directory does not open on this version.** v1.0.1 refuses to start on a data directory that a later version has migrated.
+- **Going back works only early.** Restore your pre-upgrade backup into a new directory, with the upgraded database as the trusted database. This is possible only if the later version has made no paid call and run no management job.
+- **The check is incomplete.** The trusted database may carry later migrations, and what they added or changed is not compared. Budget tables are compared by their values in column order, not by column name. Follow the rollback notes of the later version.
+
+## Evaluation and releases
+
+### What can be evaluated
+
+- **Only `EmptyRoot` parents (shipped programs too).** A candidate compiled from an approved release can be staged, but no evaluation ticket is issued for it (`unsupported formal dependency record kind`). Nothing is written and the active release is unaffected. The same applies when a dependency reaches a release through a run snapshot. Compile later candidates from `EmptyRoot`.
+- **Monitoring diagnoses (custom hosts).** A candidate that depends on a tool-only monitoring diagnosis cannot be staged for evaluation.
+- **No end-to-end evaluation with the shipped programs.** See "Who is affected". Provider registrations of the old `v1` schema cannot run evaluations on any host; register a `v3` provider.
+
+### After revocation, activation or rollback
+
+- **Every release must be promoted again after a revocation.** Any revocation stops the existing releases of the whole namespace, also those unrelated to the revoked source.
+- **The same package cannot be reused.** After a revocation, or after any activation or rollback on the same profile, the same package cannot be compiled or staged again. To promote again, change at least one of the skill text, strategy, parent, baseline or profile.
+- **Two approved candidates.** If two candidates of one profile are approved and one is activated, activating the other fails with `cas_lost`, and approving it again does not help. Promote a new candidate.
+- **A release that another release depends on.** If an activated release depends on another release and that one changes state, the dependent release stops being delivered. Such dependencies cannot pass formal evaluation, so this concerns only hosts that build them by other means.
+
+### Registrations and builds
+
+- **A `profile_id` is tied to one registration.** Freezing a `profile_id` to a different registration permanently stops delivery of every release issued under the previous one. Freezing the earlier registration again does not restore it. Use a new `profile_id`.
+- **A host registration is bound to one build of the authority program.** After you change the build, register the host again, and use a new `profile_id` with it so that existing releases keep working.
+- **A provider registration is bound to one version of the engine's authority source.** It can be used for new evaluations only by builds whose `formal_authority.rs` is identical to the one that registered it. Any other build refuses to issue tickets for it; register the provider again. Releases already evaluated with it can still be read and delivered. Another build can also still compile and run optimization calls outside formal evaluation on an old profile; those results cannot get a ticket, so check the build before you spend money.
+- **The v1.0 kernel is stricter.** It refuses to read a release whose provider was registered by a build with a different `formal_authority.rs`.
+- **Damage from repeated commands in earlier builds is not repaired (shipped programs too).** If an earlier build ran the same registration command twice, what depended on the first run stays unusable. Restore a backup taken before the repeat, if the restore accepts it (see "Restoring"), or promote a new, different candidate. After such a promotion the earlier releases stay unreadable and cannot be rollback targets.

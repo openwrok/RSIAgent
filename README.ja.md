@@ -47,7 +47,7 @@
 お使いのコーディングエージェント（**Antigravity、Claude Code、Cursor、Codex、OpenCode**）に次の URL を 1 つ渡すだけで、環境チェック・固定ツールチェーン `1.98.1`・`rsia-v1.0-kernel` からの `--locked` ビルド・`0700` データディレクトリ作成・stdio MCP またはローカル HTTP デーモン設定・疎通検証まで自動で完了します：
 
 ```text
-https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/SKILL.md
+https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
 ```
 
 - リポジトリ内原本：[skills/install-rsiagent/SKILL.md](skills/install-rsiagent/SKILL.md)（Linux / macOS 対応。中国本土向け `rsproxy.cn` Rustup + Cargo スパースミラー設定および厳密なコミット検証付き `RSIA_REPO_URL` カスタムミラー対応）。
@@ -55,7 +55,7 @@ https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/S
 ### 2. 手動クイックインストール（Linux / macOS）
 
 ```bash
-git clone https://github.com/acosmi/RSIAgent.git && cd RSIAgent
+git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
 git checkout --detach rsia-v1.0-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
@@ -154,7 +154,7 @@ docs/               機械生成検証台帳（generated-ledger.md）、実装�
 
 ## 2層ファクト↔アセットパイプラインとバージョン進化チェーン
 
-長時間の生産性・ソフトウェア工学向けメモリ設計を踏まえ、RSIAgent は曖昧な要約や剪定されないスキル蓄積を避け、すべてのタスク実行トレースを**双方向来歴（Provenance）付き 2 層パイプライン**と**バージョン進化チェーン**へ流し込みます：
+長時間の生産性・ソフトウェア工学向けメモリ設計を踏まえ、RSIAgent は曖昧な要約だけを保存するのではなく、すべてのタスク実行トレースを**双方向来歴（Provenance）付き 2 層パイプライン**と**バージョン進化チェーン**へ流し込みます：
 
 ### 1. 生ステージファクト層 ↔ 厳格ゲート付き進化可能アセット層
 
@@ -163,8 +163,8 @@ docs/               機械生成検証台帳（generated-ledger.md）、実装�
 | **ファクト層（`StageFact` & レシート）** | 実行で実際に起きたこと：目標、ツールトレース、成功／失敗分類、引数切り捨て網羅カウント（`HS07`）、4 段階適用レシート | **無条件の生データ保持**（追記専用の不変レコード） | `Returned → Attached → Observed → VerifiedBenefit` を追跡し、成功と失敗の双方を忠実に保持 |
 | **アセット層（`Skill` & `Improver`）** | 将来の類似タスクで再利用する手法（**Skill**）と、今後の改善精製を統御するメタ戦略（**Improver**） | **高閾値ゲート付き登録**（反例検証と独立評価の通過が必須） | **Skill**：狭いスコープのテキストスキル（根拠 + 適用境界 + 反例）<br>**Improver**：経験の精製・選別・受入を規定する進化可能戦略 JSON（`evo.strategy.v1`） |
 
-- **双方向来歴追跡とカスケード失効**：すべての派生候補（`Skill`・`Improver`）および最適化履歴観測（`HS04`）は、上流ステージファクトと証跡 ID に暗号学的かつ関係的に結合されます。上流証跡の汚染や取り消しが判明した場合、ランタイムは派生アセット全体へ連鎖失効とクリーンアップを実行し、監査可能性と回復性を維持します。
-- **フルライフサイクルのスキル保守（`Add only` からの脱却）**：スキルは完全なライフサイクルを持つバージョン管理候補です。RSIAgent は `Application` レシートにより下流貢献度を追跡し、クレーム単位・インスタンス単位の容量上限と `Prepare` スナップショット当たりのアクティブスキル数上限を強制し、経過時間ではなく実測効用に基づいて低効用アセットを整理・退役させます。
+- **双方向来歴追跡とカスケード失効**：すべての派生候補（`Skill`・`Improver`）および最適化履歴観測（`HS04`）は、上流ステージファクトと証跡 ID に暗号学的かつ関係的に結合されます。上流の証跡が取り消されると、そこから派生したものはすべて直ちに使用が拒否されます。その後、管理者がクリーンアップジョブを実行して、派生レコードに保存された本文を消去します。このジョブの対象外となる範囲は [docs/known-limits.md](docs/known-limits.md) に記載しています。取り消しが一度でもあると、同じ名前空間の既存リリースは、改めて評価と昇格を経るまで使用できません。
+- **スキルの記録と上限（自動廃止なし）**：各スキル候補は、内容ダイジェスト付きで保存されるレコードです。ホストが適用を報告すると、ランタイムはその実行でどのスキルが提示・添付・使用されたかを記録します。インスタンスごとに固定の上限があり（例：スキル 1,000 件、実行 1,000 件、イベント 10,000 件）、統合クレーム（consolidation claim）1 件につき提案は 1 件、ステージングパッケージは 1 件までです。`Prepare` スナップショットが持つスキルは最大 1 件で、プロファイルの有効なリリースに含まれるものです。実測した有用性に基づくスキルの自動廃止はありません。ランタイムは有用性スコアを計算しません。
 
 ### 2. なぜバージョン進化チェーンと反例が不可欠か（要約 ≠ 学習）
 
@@ -265,6 +265,8 @@ RSIAgent は `default_local_single_tenant` 保証ティアのもとで厳格な�
 - ライブ有料モデル実験、実測による実効的再帰利得、または Gate 0 / `E14` / `E15` の実証結果（`effect = not_claimed`；デフォルト金銭予算は `0`）
 - エンタープライズ向けマルチテナント保証（`guarantee_tier = "default_local_single_tenant"`）または Phase-2 動的メモリ機能（`0009` / `PrepareV2` / `v2.0-memory`）
 - `repair_template.register` / `direction_hint.register` の本番書き込み配線（`400 management_operation_not_wired` を維持）、`HS05` / `HS06`（Phase-1 除外）、または非本番評価に基づく本番承認・カナリア・`Active` 昇格
+- ソースの取り消し後における派生テキストの完全な削除（[docs/known-limits.md](docs/known-limits.md) の「Revocation cleanup」を参照）
+- 親が別のリリースである候補の正式な評価または有効化（対応するのは親が `EmptyRoot` の候補のみ）
 
 ---
 
