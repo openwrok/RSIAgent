@@ -1,0 +1,22 @@
+diff --git a/crates/evo-engine/src/release_store.rs b/crates/evo-engine/src/release_store.rs
+index 17f580a..ce918d5 100644
+--- a/crates/evo-engine/src/release_store.rs
++++ b/crates/evo-engine/src/release_store.rs
+@@ -1132,7 +1132,7 @@ impl ReleaseStore {
+                 }
+                 revalidate_current_release(&mut session, ctx, &release).await?;
+                 let candidate: ReadCandidate =
+-                    session.need(ctx, "artifact", &release.candidate_id).await?;
++                    session.need(ctx, "artifact", &release.candidate_id).await.inspect_err(|e| eprintln!("TRACE-ONLY second read in prepare failed: {e:?}"))?;
+                 if let Some(complete) = request.system_snapshot.complete() {
+                     validate_versioned_release_snapshot_source(
+                         &mut session,
+@@ -3447,7 +3447,7 @@ async fn revalidate_current_release(
+     release: &PersistentRelease,
+ ) -> Result<()> {
+     require_body_witness(session, ctx, "release", &release.id, release, Role::Admin).await?;
+-    let candidate: ReadCandidate = session.need(ctx, "artifact", &release.candidate_id).await?;
++    let candidate: ReadCandidate = session.need(ctx, "artifact", &release.candidate_id).await.inspect_err(|e| eprintln!("TRACE-ONLY read failed in revalidate_current_release: {e:?}"))?;
+     candidate.current()?;
+     validate_read_candidate_sources(session, ctx, &candidate).await?;
+     validate_read_persisted_approval_binding(release, &candidate)?;
