@@ -2845,6 +2845,84 @@ mod tests {
         f.store.close().await;
     }
 
+    // Reading a frozen run revalidates its release, report included.
+    #[tokio::test]
+    async fn frozen_run_read_refuses_a_release_without_a_report() {
+        let f = activation_fixture().await;
+        f.register_surface().await;
+        let bundle = f.compile(&Default::default()).await.unwrap();
+        let candidate = f.stage("candidate-1", &bundle).await.unwrap();
+        f.prepare("baseline-run", f.snapshot.clone(), f.capabilities.clone())
+            .await
+            .unwrap();
+        f.activate("release-1", &candidate).await;
+
+        // Public prepare cannot freeze a run under this release, so the run it
+        // would have frozen is derived from the baseline run by hand.
+        let mut session = f.store.session().await.unwrap();
+        let baseline = load_run_original_in_session(&mut session, &f.host, "baseline-run")
+            .await
+            .unwrap()
+            .unwrap();
+        let stored: ReadCandidate = session
+            .need(&f.host, "artifact", &candidate.id)
+            .await
+            .unwrap();
+        let surface: HostSurfaceRecordV2 = session
+            .need(&f.host, "artifact", &baseline.host_surface_id)
+            .await
+            .unwrap();
+        let mut run = baseline.current_v3().unwrap().clone();
+        run.run_id = "release-run".into();
+        run.id = run_snapshot_storage_id(&run.run_id, true);
+        run.release_id = Some("release-1".into());
+        run.bundle_digest = Some(candidate.bundle_digest.clone());
+        run.pointer_epoch = 1;
+        run.projection = project_read_run_surface(
+            &surface,
+            &run.host_capabilities,
+            &stored.bundle,
+            &baseline.system_snapshot,
+            run.capability_level,
+        )
+        .unwrap();
+        run.request_material.instructions = run.projection.instructions.clone();
+        run.request_material.tools = run.projection.tools.clone();
+        run.request_digest = complete_applied_request_digest(
+            &run.request_material,
+            &run.environment_digest,
+            &run.host_surface_digest,
+            &run.host_capabilities,
+        )
+        .unwrap();
+        let id = run.id.clone();
+        let record =
+            LoadedRunApplicationSnapshot::from_wire(RunApplicationWire::Complete(run)).unwrap();
+        session
+            .put(&f.host, "artifact", &id, f.host.actor(), &record)
+            .await
+            .unwrap();
+        crate::formal_authority::attest_content(&mut session, &f.host, "artifact", &id, &record)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+
+        let mut session = f.store.session().await.unwrap();
+        let release: PersistentRelease =
+            session.need(&f.host, "release", "release-1").await.unwrap();
+        let expected = revalidate_current_release(&mut session, &f.host, &release)
+            .await
+            .unwrap_err();
+        drop(session);
+        let read = ReleaseStore::read_run_snapshot(&f.host, &f.store, "release-run").await;
+        assert_eq!(
+            read.map(|run| run.run_id.clone())
+                .map_err(|error| format!("{error:?}")),
+            Err(format!("{expected:?}"))
+        );
+        f.store.close().await;
+    }
+
     #[tokio::test]
     async fn moved_pointer_still_refuses_recompiling_staging_and_strict_verification() {
         let f = activation_fixture().await;
