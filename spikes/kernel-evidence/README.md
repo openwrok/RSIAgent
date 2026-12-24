@@ -71,7 +71,7 @@ Commit `9dd14f0`, base `8b65e08`. These are test-suite runs, not a real chain.
 | File | Content |
 |---|---|
 | `new-storage.txt` | the new storage tests |
-| `run-mutants.txt`, `run-mutant-ns.txt`, `mutants/` | thirteen mutants and the tests that catch them; `mutants.py` and `run-mutants.sh` made them |
+| `run-mutants.txt`, `run-mutant-ns.txt`, `mutants/` | twelve mutants and the tests that catch them; `control` is the base code with the new tests; `mutants.py` and `run-mutants.sh` made them |
 | `workspace-changed.txt` | whole workspace as root; stopped at a two-hour limit |
 | `nonroot-changed.txt`, `nonroot-changed-rest.txt` | the rest as an ordinary user, in private mount namespaces; the first was stopped once |
 | `changed-trace-export.txt` | the trace export tests in a throwaway clone that hid the local changes from git, so the build named a clean commit it did not have |
