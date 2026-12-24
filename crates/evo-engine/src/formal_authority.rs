@@ -1768,6 +1768,10 @@ async fn record_operator_action<T: Serialize>(
     // the subject, so rewriting it for an unchanged subject (a repeated
     // command) would change those closures.
     if !control_action && keep_first_action(s, ctx, host, kind, id, body, expected).await? {
+        // No record is written here, so this row is the trace of the call. One
+        // command can reach this more than once: each time leaves a row.
+        let kept = principal_action_id(kind, id, expected)?;
+        s.audit(ctx, "formal.principal.kept", &kept).await?;
         return Ok(());
     }
     let action = PrincipalAction {
@@ -1808,7 +1812,8 @@ async fn record_operator_action<T: Serialize>(
 /// `true`: the stored action already covers these exact subject bytes and still
 /// verifies, so the first record stays. `false`: none is stored, or it covers
 /// other bytes, so this call's action is written. An action that covers these
-/// bytes but no longer verifies is an error: it is never replaced.
+/// bytes but no longer verifies is an error: it is never replaced. So is a
+/// stored action that cannot be read, because the bytes it covers are unknown.
 async fn keep_first_action<T: Serialize>(
     s: &mut Session,
     ctx: &Context,
@@ -1825,7 +1830,11 @@ async fn keep_first_action<T: Serialize>(
     if decode::<PrincipalAction>(stored)?.subject_content_digest != content_digest(body)? {
         return Ok(false);
     }
-    require_principal_action(s, ctx, host, kind, id, body, role).await?;
+    require_principal_action(s, ctx, host, kind, id, body, role)
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(action = %action_id, %error, "kept principal action does not verify");
+        })?;
     Ok(true)
 }
 fn principal_action_id(kind: &str, id: &str, role: Role) -> Result<String> {
@@ -7366,11 +7375,13 @@ mod principal_and_meter_repair_tests {
 }
 
 /// A repeated operator command for an unchanged subject keeps the first
-/// principal action. A real Administrator or Worker command needs a peer UID
-/// that differs from the grader process UID, so these rows are written with the
-/// crate's content writers and the decision is read without a peer. The one
-/// test through `record_operator_action` uses the Evaluator role, whose peer and
-/// process are both this user.
+/// principal action and leaves one audit row. Stored actions here are written
+/// with the crate's content writers. A kept or refused command returns before
+/// the grader process is observed, so Administrator and Worker commands go
+/// through `record_operator_action` with a real socketpair peer registered under
+/// that role and a constructed grader identity. A command that writes an action
+/// observes that process for real; only the Evaluator test, whose peer and
+/// process are both this user, gets that far.
 #[cfg(test)]
 mod repeated_operator_action_tests {
     use super::response_bound_tests::{audit_f02_principals, current_audit_control};
@@ -7474,10 +7485,12 @@ mod repeated_operator_action_tests {
     }
     impl Fixture {
         async fn new() -> Self {
+            // Synthetic UIDs: nothing here claims an observed process.
+            Self::with_set(audit_f02_principals(20_000, Role::Evaluator)).await
+        }
+        async fn with_set(set: RegisteredPrincipalSet) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let store = Store::open(&dir.path().join("db")).await.unwrap();
-            // Synthetic UIDs: nothing here claims an observed process.
-            let set = audit_f02_principals(20_000, Role::Evaluator);
             let host = host_fixture(
                 &set,
                 hash(b"fixture-grader-code"),
@@ -7563,6 +7576,74 @@ mod repeated_operator_action_tests {
             let id = principal_action_id("artifact", SUBJECT, role).unwrap();
             held(&self.store, &id, SUBJECT).await
         }
+        /// Actor, role, operation and entity of the newest audit row. The
+        /// existing Python/SQLite tooling reads it; `Store` has no row reader.
+        fn last_audit(&self) -> [String; 4] {
+            let read = std::process::Command::new("python3")
+                .args([
+                    "-B", "-c",
+                    "import json,sqlite3,sys,urllib.parse; c=sqlite3.connect('file:'+urllib.parse.quote(sys.argv[1],safe='/')+'?mode=ro',uri=True); p=json.loads(c.execute('SELECT payload FROM audit ORDER BY seq DESC LIMIT 1').fetchone()[0]); print(json.dumps([p[k] for k in ('actor','role','operation','entity')])); c.close()",
+                ])
+                .arg(self._dir.path().join("db"))
+                .output()
+                .unwrap();
+            assert!(
+                read.status.success(),
+                "{}",
+                String::from_utf8_lossy(&read.stderr)
+            );
+            serde_json::from_slice(&read.stdout).unwrap()
+        }
+        /// `record_operator_action` for the unchanged subject. Commits even
+        /// after a refusal, so a write before it would stay.
+        async fn command(&self, role: Role, cap: Option<OperatorCredential>) -> Result<()> {
+            let mut s = self.store.session().await.unwrap();
+            let ctx = actor(role);
+            let content = body();
+            let call = record_operator_action(
+                &mut s, &ctx, &self.host, "artifact", SUBJECT, &content, role,
+            );
+            let result = match cap {
+                Some(cap) => OPERATOR_CREDENTIAL.scope(cap, call).await,
+                None => call.await,
+            };
+            s.commit().await.unwrap();
+            result
+        }
+    }
+
+    /// A store whose registered principal for `role` is the real peer of a
+    /// socketpair (or, with `uid_offset`, another UID), holding a valid action,
+    /// and the credential of a second command from that peer. The grader process
+    /// identity is constructed: a kept command never observes it.
+    async fn repeat_command(
+        role: Role,
+        operation: &str,
+        uid_offset: u32,
+    ) -> (Fixture, OperatorCredential) {
+        let (left, _right) = tokio::net::UnixStream::pair().unwrap();
+        let peer = crate::executor::observe_kernel_peer(&left).unwrap();
+        let set = audit_f02_principals(peer.uid() + uid_offset, role);
+        let f = Fixture::with_set(set).await;
+        f.store_action(&f.action(role, operation), &[Role::Evaluator])
+            .await;
+        let cap = OperatorCredential {
+            namespace: "n".into(),
+            actor: actor(role).actor().into(),
+            role,
+            host_digest: fingerprint(&f.host).unwrap(),
+            principals: f.set.clone(),
+            peer,
+            authority: crate::executor::ObservedProcessIdentity {
+                pid: 77,
+                uid: f.set.grader.uid,
+                executable_digest: f.host.grader_code_digest.clone(),
+                workspace: f.host.grader_workspace.clone(),
+            },
+            operation: operation.into(),
+            request_digest: hash(b"second request"),
+        };
+        (f, cap)
     }
 
     type Edges = Vec<(String, String)>;
@@ -7614,6 +7695,106 @@ mod repeated_operator_action_tests {
             assert_eq!(before.subject_edges.len(), 1);
             assert!(f.keep(role, &body()).await.unwrap(), "{operation}");
             assert_eq!(f.held(role).await, before);
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_administrator_and_worker_commands_keep_the_action_and_are_audited() {
+        for (role, operation) in [(Role::Admin, "register_provider"), (Role::Worker, "stage")] {
+            let (f, cap) = repeat_command(role, operation, 0).await;
+            let before = f.held(role).await;
+            f.command(role, Some(cap)).await.unwrap();
+            // One row more, and the record, its edges and its witness as before.
+            assert_eq!(
+                f.held(role).await,
+                Held {
+                    audit_rows: before.audit_rows + 1,
+                    ..before
+                },
+                "{operation}"
+            );
+            let id = principal_action_id("artifact", SUBJECT, role).unwrap();
+            let role_name = serde_json::to_value(role).unwrap();
+            assert_eq!(
+                f.last_audit(),
+                [
+                    actor(role).actor(),
+                    role_name.as_str().unwrap(),
+                    "formal.principal.kept",
+                    &id
+                ]
+            );
+            assert!(f.keep(role, &body()).await.unwrap(), "{operation}");
+        }
+    }
+
+    #[tokio::test]
+    async fn repeat_without_the_registered_credential_is_refused_and_writes_nothing() {
+        type Change = fn(&mut OperatorCredential);
+        let changes: [(&str, Change); 6] = [
+            ("role", |c| c.role = Role::Host),
+            ("actor", |c| c.actor = "someone-else".into()),
+            ("namespace", |c| c.namespace = "m".into()),
+            ("host digest", |c| c.host_digest = hash(b"other host")),
+            ("principal set", |c| c.principals.worker.uid += 100),
+            ("grader uid", |c| c.authority.uid += 100),
+        ];
+        for (role, operation) in [(Role::Admin, "register_provider"), (Role::Worker, "stage")] {
+            let refused = async |part: &str, f: Fixture, cap: Option<OperatorCredential>| {
+                let before = f.held(role).await;
+                let result = f.command(role, cap).await;
+                assert!(
+                    matches!(result, Err(Error::Forbidden)),
+                    "{operation}, {part}: {result:?}"
+                );
+                assert_eq!(f.held(role).await, before, "{operation}, {part}");
+            };
+            let (f, _) = repeat_command(role, operation, 0).await;
+            refused("no credential", f, None).await;
+            for (part, change) in changes {
+                let (f, mut cap) = repeat_command(role, operation, 0).await;
+                change(&mut cap);
+                refused(part, f, Some(cap)).await;
+            }
+            // The registered principal is another UID than the peer's.
+            let (f, cap) = repeat_command(role, operation, 50).await;
+            refused("peer uid", f, Some(cap)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_stored_action_is_refused_and_never_replaced() {
+        type Damage = fn(&mut serde_json::Map<String, Value>);
+        let damages: [(&str, Damage); 2] = [
+            ("unknown field", |a| {
+                a.insert("unknown".into(), 1.into());
+            }),
+            ("missing field", |a| {
+                a.remove("subject_content_digest");
+            }),
+        ];
+        for (part, damage) in damages {
+            let (f, cap) = repeat_command(Role::Admin, "register_provider", 0).await;
+            let id = principal_action_id("artifact", SUBJECT, Role::Admin).unwrap();
+            let mut action =
+                serde_json::to_value(f.action(Role::Admin, "register_provider")).unwrap();
+            damage(action.as_object_mut().unwrap());
+            let grader = actor(Role::Evaluator);
+            let mut s = f.store.session().await.unwrap();
+            s.put(&grader, "artifact", &id, grader.actor(), &action)
+                .await
+                .unwrap();
+            write_content_witness(&mut s, &grader, "artifact", &id, &action)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            let before = f.held(Role::Admin).await;
+            let result = f.command(Role::Admin, Some(cap)).await;
+            assert!(
+                matches!(&result, Err(Error::Conflict(m)) if m.contains("unreadable")),
+                "{part}: {result:?}"
+            );
+            assert_eq!(f.held(Role::Admin).await, before, "{part}");
         }
     }
 
@@ -7825,7 +8006,14 @@ mod repeated_operator_action_tests {
         record("issue_report", "request-2", SUBJECT, &body())
             .await
             .unwrap();
-        assert_eq!(held(&store, &action_id, SUBJECT).await, first);
+        // `record` adds no audit row of its own: this one is the repeat's.
+        assert_eq!(
+            held(&store, &action_id, SUBJECT).await,
+            Held {
+                audit_rows: first.audit_rows + 1,
+                ..first
+            }
+        );
         let mut changed = body();
         changed["content"] = "second".into();
         record("issue_report", "request-3", SUBJECT, &changed)
