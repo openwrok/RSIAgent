@@ -1,0 +1,1088 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.26
+   Compiling quote v1.0.47
+   Compiling libc v0.2.189
+   Compiling syn v3.0.6
+   Compiling version_check v0.9.5
+   Compiling cfg-if v1.0.5
+   Compiling stable_deref_trait v1.2.1
+   Compiling smallvec v1.16.1
+   Compiling serde_core v1.0.229
+   Compiling pin-project-lite v0.2.17
+   Compiling synstructure v0.14.0
+   Compiling generic-array v0.14.7
+   Compiling once_cell v1.21.4
+   Compiling scopeguard v1.2.0
+   Compiling litemap v0.8.3
+   Compiling futures-core v0.3.34
+   Compiling writeable v0.6.4
+   Compiling lock_api v0.4.14
+   Compiling icu_properties_data v2.3.0
+   Compiling shlex v2.0.1
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.3
+   Compiling zerovec-derive v0.11.6
+   Compiling zerofrom v0.1.8
+   Compiling yoke v0.8.3
+   Compiling displaydoc v0.2.7
+   Compiling zerotrie v0.2.5
+   Compiling zerovec v0.11.8
+   Compiling utf8_iter v1.0.4
+   Compiling typenum v1.20.1
+   Compiling tinystr v0.8.4
+   Compiling icu_locale_core v2.3.0
+   Compiling potential_utf v0.1.6
+   Compiling memchr v2.8.3
+   Compiling parking_lot_core v0.9.12
+   Compiling icu_normalizer_data v2.3.0
+   Compiling serde v1.0.229
+   Compiling find-msvc-tools v0.1.12
+   Compiling icu_provider v2.3.1
+   Compiling cc v1.4.6
+   Compiling icu_collections v2.3.0
+   Compiling serde_derive v1.0.229
+   Compiling pkg-config v0.3.34
+   Compiling vcpkg v0.2.15
+   Compiling socket2 v0.6.5
+   Compiling mio v1.2.3
+   Compiling bytes v1.12.1
+   Compiling futures-sink v0.3.34
+   Compiling icu_normalizer v2.3.0
+   Compiling parking_lot v0.12.5
+   Compiling icu_properties v2.3.0
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling crossbeam-utils v0.8.23
+   Compiling thiserror v2.0.20
+   Compiling equivalent v1.0.2
+   Compiling itoa v1.0.18
+   Compiling percent-encoding v2.3.2
+   Compiling form_urlencoded v1.2.3
+   Compiling digest v0.10.7
+   Compiling thiserror-impl v2.0.20
+   Compiling idna_adapter v1.2.2
+   Compiling syn v2.0.119
+   Compiling cpufeatures v0.2.17
+   Compiling futures-task v0.3.34
+   Compiling autocfg v1.5.1
+   Compiling zmij v1.0.23
+   Compiling futures-io v0.3.34
+   Compiling foldhash v0.1.5
+   Compiling slab v0.4.12
+   Compiling allocator-api2 v0.2.21
+   Compiling hashbrown v0.15.5
+   Compiling futures-util v0.3.34
+   Compiling tracing-attributes v0.1.31
+   Compiling num-traits v0.2.19
+   Compiling sha2 v0.10.9
+   Compiling idna v1.1.0
+   Compiling tracing-core v0.1.36
+   Compiling log v0.4.34
+   Compiling hashbrown v0.17.1
+   Compiling parking v2.2.1
+   Compiling crc-catalog v2.5.0
+   Compiling crc v3.4.0
+   Compiling event-listener v5.4.2
+   Compiling indexmap v2.14.2
+   Compiling tracing v0.1.44
+   Compiling crossbeam-queue v0.3.14
+   Compiling url v2.5.9
+   Compiling hashlink v0.10.0
+   Compiling futures-intrusive v0.5.0
+   Compiling either v1.18.0
+   Compiling base64 v0.22.1
+   Compiling tokio v1.53.1
+   Compiling libsqlite3-sys v0.30.1
+   Compiling spin v0.9.9
+   Compiling errno v0.3.14
+   Compiling ryu v1.0.23
+   Compiling zerocopy v0.8.57
+   Compiling serde_urlencoded v0.7.1
+   Compiling signal-hook-registry v1.4.8
+   Compiling flume v0.11.1
+   Compiling tokio-stream v0.1.19
+   Compiling atoi v2.0.0
+   Compiling futures-executor v0.3.34
+   Compiling futures-channel v0.3.34
+   Compiling tokio-macros v2.7.2
+   Compiling ahash v0.8.12
+   Compiling serde_json v1.0.157
+   Compiling getrandom v0.4.3
+   Compiling sqlx-core v0.8.6
+   Compiling ref-cast v1.0.27
+   Compiling sqlx-sqlite v0.8.6
+   Compiling ref-cast-impl v1.0.27
+   Compiling serde_derive_internals v0.30.0
+   Compiling hex v0.4.3
+   Compiling bitflags v2.13.2
+   Compiling dotenvy v0.15.7
+   Compiling rustix v1.1.5
+   Compiling heck v0.5.0
+   Compiling sqlx-macros-core v0.8.6
+   Compiling schemars_derive v1.2.2
+   Compiling hashbrown v0.14.5
+   Compiling dyn-clone v1.0.20
+   Compiling linux-raw-sys v0.12.1
+   Compiling schemars v1.2.2
+   Compiling hashlink v0.9.1
+   Compiling sqlx-macros v0.8.6
+   Compiling uuid v1.26.1
+   Compiling evo-storage v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/clean19/alt/crates/evo-storage)
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling fallible-iterator v0.3.0
+   Compiling sqlx v0.8.6
+   Compiling evo-core v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/clean19/alt/crates/evo-core)
+   Compiling rusqlite v0.32.1
+   Compiling fastrand v2.5.0
+   Compiling tempfile v3.27.0
+    Finished `test` profile [unoptimized] target(s) in 2m 52s
+     Running unittests src/lib.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/evo_storage-ad380cdffaf51e4d)
+
+running 46 tests
+test current_host_raw_tests::schema_digests_match_exact_seven_frozen_migrations_on_disk ... ok
+test lifecycle::current_bound_request_cleanup_source_tests::both_bound_request_versions_require_the_exact_column_body_pair ... ok
+test lifecycle::current_bound_request_cleanup_source_tests::bound_request_cleanup_keeps_ambiguous_and_unreadable_sources_unknown ... ok
+test lifecycle::current_consolidation_proposal_schema_protection_tests::both_known_consolidation_versions_keep_restore_protection ... ok
+test lifecycle::publication_tests::atomic_backup_directory_race_has_exactly_one_winner ... ok
+test lifecycle::publication_tests::atomic_backup_publication_rejects_existing_empty_directory ... ok
+test owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced ... FAILED
+test owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement ... FAILED
+test owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded ... FAILED
+test owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused ... FAILED
+test owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected ... FAILED
+test owned_config_workspace::tests::uid_and_parent_policy_are_fixed ... FAILED
+test lifecycle::backup_lifecycle_tests::backup_preparation_releases_pool_after_snapshot_for_lease_progress ... ok
+test current_host_raw_tests::current_host_raw_decoder_preserves_namespace_kind_id_and_exact_dto ... ok
+test q03_publication_tests::q03_valid_now_and_revocation_share_the_write_transaction ... ok
+test revocation::tests::q03_strict_tombstone_checks_all_identity_fields ... ok
+test revocation::tests::q03_strict_tombstone_rejects_duplicate_decoded_keys ... ok
+test lifecycle::backup_lifecycle_tests::backup_parent_fsync_failure_reports_real_publication_reference ... ok
+test replay::tests::an_envelope_read_names_a_redacted_record_and_leaves_every_other_body_alone ... ok
+test revocation::tests::q03_other_kind_tombstone_keeps_upstream_check ... ok
+test revocation::tests::q03_upstream_walk_counts_intermediate_kinds_and_deduplicates_diamonds ... ok
+test tests::audit_and_backup_survive_restart ... ok
+test tests::blob_directories_staging_and_members_have_explicit_private_modes ... ok
+test tests::caches_detect_conflict_and_redaction ... ok
+test tests::bounded_blob_read_is_role_namespace_digest_and_size_scoped ... ok
+test tests::completed_export_members_are_0400_and_directories_stay_0700 ... ok
+test tests::bounded_blob_write_preserves_legacy_limit_and_accepts_registered_projection_size ... ok
+test tests::dependency_snapshots_isolate_namespace_edges_objects_and_tombstones ... ok
+test tests::dependency_snapshots_preserve_typed_cycles_diamonds_sort_and_fingerprints ... ok
+test tests::cancelled_registered_write_removes_partial_private_temp ... ok
+test tests::dependency_snapshots_refuse_missing_nonblob_and_tombstoned_ids ... ok
+test revocation::tests::q03_unreadable_or_overflowing_closure_fails_closed ... ok
+test tests::effective_uid_owner_rule_private_metadata_cases ... ok
+test tests::fts_chinese_and_injection ... ok
+test tests::namespaces_never_cross ... ok
+test tests::registered_blob_publish_is_fenced_by_prepared_owner_sources_and_watermark ... ok
+test tests::restart_cleans_unpublished_private_blob_staging ... ok
+test tests::revoke_edge_blocks_dependents_and_watermark_is_required ... ok
+test tests::rollback_is_atomic ... ok
+test tests::sealed_world_roundtrip ... ok
+test tests::sqlite_database_and_live_sidecars_are_private_under_loose_umask ... ok
+test tests::sticky_ancestor_rule_private_metadata_cases ... ok
+test tests::store_open_checks_permissions_before_cleanup_and_migrations ... ok
+test tests::dependency_snapshots_vm_lookup_ignores_unrelated_edges ... ok
+test tests::dependency_snapshots_vm_rejection_stops_before_long_chain_tail ... ok
+test tests::dependency_snapshots_accept_exact_limit_and_refuse_one_more ... ok
+
+failures:
+
+---- owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced stdout ----
+RSIA_AG174B_H2_CHILD_RESULT {"case":"partial_seal_read_failure","status":101,"stderr":"\nthread 'owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced' (29675) panicked at crates/evo-storage/src/lib.rs:9398:13:\nassertion `left != right` failed: H2 health requires the admitted non-root UID\n  left: 0\n right: 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n","stdout":"\nrunning 1 test\ntest owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced ... FAILED\n\nfailures:\n\nfailures:\n    owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s\n\n","success":false,"test":"owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced"}
+
+thread 'owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced' (29672) panicked at crates/evo-storage/src/lib.rs:9325:17:
+actual child failed: owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced::partial_seal_read_failure
+
+running 1 test
+test owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced ... FAILED
+
+failures:
+
+failures:
+    owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s
+
+
+
+thread 'owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced' (29675) panicked at crates/evo-storage/src/lib.rs:9398:13:
+assertion `left != right` failed: H2 health requires the admitted non-root UID
+  left: 0
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement stdout ----
+RSIA_AG174B_H2_CHILD_RESULT {"case":"rename_only","status":101,"stderr":"\nthread 'owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement' (29678) panicked at crates/evo-storage/src/lib.rs:9398:13:\nassertion `left != right` failed: H2 health requires the admitted non-root UID\n  left: 0\n right: 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n","stdout":"\nrunning 1 test\ntest owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement ... FAILED\n\nfailures:\n\nfailures:\n    owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s\n\n","success":false,"test":"owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement"}
+
+thread 'owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement' (29676) panicked at crates/evo-storage/src/lib.rs:9325:17:
+actual child failed: owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement::rename_only
+
+running 1 test
+test owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement ... FAILED
+
+failures:
+
+failures:
+    owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s
+
+
+
+thread 'owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement' (29678) panicked at crates/evo-storage/src/lib.rs:9398:13:
+assertion `left != right` failed: H2 health requires the admitted non-root UID
+  left: 0
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+---- owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded stdout ----
+RSIA_AG174B_H2_CHILD_RESULT {"case":"real_fd_buffer_memory_ledger","status":101,"stderr":"\nthread 'owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded' (29681) panicked at crates/evo-storage/src/lib.rs:9398:13:\nassertion `left != right` failed: H2 health requires the admitted non-root UID\n  left: 0\n right: 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n","stdout":"\nrunning 1 test\ntest owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded ... FAILED\n\nfailures:\n\nfailures:\n    owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s\n\n","success":false,"test":"owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded"}
+
+thread 'owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded' (29679) panicked at crates/evo-storage/src/lib.rs:9325:17:
+actual child failed: owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded::real_fd_buffer_memory_ledger
+
+running 1 test
+test owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded ... FAILED
+
+failures:
+
+failures:
+    owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s
+
+
+
+thread 'owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded' (29681) panicked at crates/evo-storage/src/lib.rs:9398:13:
+assertion `left != right` failed: H2 health requires the admitted non-root UID
+  left: 0
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+---- owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused stdout ----
+RSIA_AG174B_H2_CHILD_RESULT {"case":"symlink_before_create","status":101,"stderr":"\nthread 'owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused' (29684) panicked at crates/evo-storage/src/lib.rs:9398:13:\nassertion `left != right` failed: H2 health requires the admitted non-root UID\n  left: 0\n right: 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n","stdout":"\nrunning 1 test\ntest owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused ... FAILED\n\nfailures:\n\nfailures:\n    owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s\n\n","success":false,"test":"owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused"}
+
+thread 'owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused' (29682) panicked at crates/evo-storage/src/lib.rs:9325:17:
+actual child failed: owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused::symlink_before_create
+
+running 1 test
+test owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused ... FAILED
+
+failures:
+
+failures:
+    owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s
+
+
+
+thread 'owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused' (29684) panicked at crates/evo-storage/src/lib.rs:9398:13:
+assertion `left != right` failed: H2 health requires the admitted non-root UID
+  left: 0
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+---- owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected stdout ----
+RSIA_AG174B_H2_CHILD_RESULT {"case":"truncated","status":101,"stderr":"\nthread 'owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected' (29687) panicked at crates/evo-storage/src/lib.rs:9398:13:\nassertion `left != right` failed: H2 health requires the admitted non-root UID\n  left: 0\n right: 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n","stdout":"\nrunning 1 test\ntest owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected ... FAILED\n\nfailures:\n\nfailures:\n    owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s\n\n","success":false,"test":"owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected"}
+
+thread 'owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected' (29685) panicked at crates/evo-storage/src/lib.rs:9325:17:
+actual child failed: owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected::truncated
+
+running 1 test
+test owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected ... FAILED
+
+failures:
+
+failures:
+    owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s
+
+
+
+thread 'owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected' (29687) panicked at crates/evo-storage/src/lib.rs:9398:13:
+assertion `left != right` failed: H2 health requires the admitted non-root UID
+  left: 0
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+---- owned_config_workspace::tests::uid_and_parent_policy_are_fixed stdout ----
+RSIA_AG174B_H2_CHILD_RESULT {"case":"real_uid_and_fixed_parent","status":101,"stderr":"\nthread 'owned_config_workspace::tests::uid_and_parent_policy_are_fixed' (29690) panicked at crates/evo-storage/src/lib.rs:9398:13:\nassertion `left != right` failed: H2 health requires the admitted non-root UID\n  left: 0\n right: 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n","stdout":"\nrunning 1 test\ntest owned_config_workspace::tests::uid_and_parent_policy_are_fixed ... FAILED\n\nfailures:\n\nfailures:\n    owned_config_workspace::tests::uid_and_parent_policy_are_fixed\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s\n\n","success":false,"test":"owned_config_workspace::tests::uid_and_parent_policy_are_fixed"}
+
+thread 'owned_config_workspace::tests::uid_and_parent_policy_are_fixed' (29688) panicked at crates/evo-storage/src/lib.rs:9325:17:
+actual child failed: owned_config_workspace::tests::uid_and_parent_policy_are_fixed::real_uid_and_fixed_parent
+
+running 1 test
+test owned_config_workspace::tests::uid_and_parent_policy_are_fixed ... FAILED
+
+failures:
+
+failures:
+    owned_config_workspace::tests::uid_and_parent_policy_are_fixed
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s
+
+
+
+thread 'owned_config_workspace::tests::uid_and_parent_policy_are_fixed' (29690) panicked at crates/evo-storage/src/lib.rs:9398:13:
+assertion `left != right` failed: H2 health requires the admitted non-root UID
+  left: 0
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+
+failures:
+    owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced
+    owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement
+    owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded
+    owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused
+    owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected
+    owned_config_workspace::tests::uid_and_parent_policy_are_fixed
+
+test result: FAILED. 40 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.70s
+
+error: test failed, to rerun pass `-p evo-storage --lib`
+     Running tests/audit_witness_prefix_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/audit_witness_prefix_v45-0e219f16fb7922ea)
+
+running 8 tests
+test witness_prefix_keeps_the_latest_row_across_sessions ... ok
+test witness_prefix_is_namespace_scoped ... ok
+test witness_prefix_is_invalidated_by_a_rolled_back_append ... ok
+test witness_prefix_rechecks_the_tail_digest ... ok
+test witness_prefix_rechecks_the_tail_payload ... ok
+test witness_prefix_rechecks_the_tail_payload_with_nul ... ok
+test witness_prefix_rechecks_the_tail_payload_storage_class ... ok
+test witness_prefix_rechecks_the_tail_previous_hash ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+     Running tests/backup_authorization_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/backup_authorization_v45-4438a19f7c24c301)
+
+running 6 tests
+
+running 1 test
+test backup_atomic_publish_does_not_replace_existing_destination ... ok
+test backup_members_have_private_modes_under_permissive_umask ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.19s
+
+test backup_members_have_private_modes_under_permissive_umask ... ok
+
+running 1 test
+test backup_destination_policy_rejects_escape_link_and_foreign_parent ... ok
+test backup_requires_admin_before_destination_clock_or_platform_observation ... ok
+test authorized_backup_keeps_v2_manifest_and_full_snapshot ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.13s
+
+test authorized_backup_keeps_v2_manifest_and_full_snapshot ... ok
+test backup_prepublication_failure_removes_only_owned_temporary_directory ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+
+     Running tests/budget.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/budget-a3681ed2491d1624)
+
+running 26 tests
+test ag054_old_fence_remains_outer_error_and_cannot_release_new_lease ... ok
+test ag054_r1_empty_source_recovery_preserves_money_refs_edges_and_revocation_gate ... ok
+test ag054_reservation_validation_branches_keep_exact_legacy_error_text ... ok
+test ag054_call_reuse_preserves_reserved_finalized_and_uncertain_facts ... ok
+test ag054_reserve_typed_validation_authority_and_money_keep_legacy_errors ... ok
+test ag054_source_closure_changed_is_typed_but_unreadable_ref_stays_internal ... ok
+test all_frozen_cost_stages_are_distinct ... ok
+test ag054_typed_access_refusals_preserve_legacy_scope_errors_without_mutation ... ok
+test ag054_begin_causes_are_distinct_and_store_session_legacy_errors_are_exact ... ok
+test competing_dispatches_have_one_winner_and_cancel_never_refunds_dispatched_usage ... ok
+test ag054_reserve_root_group_namespace_revocation_and_capacity_keep_legacy_errors ... ok
+test eleventh_live_lease_is_refused_and_released_or_expired_leases_do_not_count ... ok
+test expired_reserved_lease_can_be_refenced_and_old_worker_is_fenced ... ok
+test late_overrun_is_charged_and_never_clears_an_existing_stop ... ok
+test every_frozen_stage_uses_the_same_root_reserve_dispatch_finalize_path ... ok
+test missing_authorization_is_zero_and_billing_scope_cannot_split_by_namespace ... ok
+test model_request_charge_and_response_artifacts_settle_atomically_and_idempotently ... ok
+test lease_capacity_cannot_be_split_across_namespaces ... ok
+test persistent_group_stop_blocks_old_lease_and_new_call_without_stopping_other_groups ... ok
+test persistent_stop_blocks_dispatch_but_undispatched_money_can_be_released ... ok
+test reservations_are_idempotent_and_all_namespaces_share_concurrency_one ... ok
+test session_can_stop_a_group_before_any_call_in_the_same_transaction ... ok
+test session_release_rolls_back_and_group_stop_fences_old_lease ... ok
+test session_budget_transitions_share_ticket_transaction_and_rollback_cleanly ... ok
+test uncertain_call_survives_restart_and_is_never_automatically_released_or_resent ... ok
+test group_ledger_keyset_scan_returns_all_10001_calls_and_stop_fences_old_lease ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.65s
+
+     Running tests/budget_management_transaction_v43.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/budget_management_transaction_v43-58f26a55d9af49ad)
+
+running 8 tests
+test budget_results_round_trip_and_keep_their_physical_operation_binding ... ok
+test session_authorize_is_one_transaction_and_store_wrapper_keeps_semantics ... ok
+test list_open_paginates_by_call_id_with_a_real_view_anchor ... ok
+test reconcile_refuses_a_dispatched_call_whose_lease_is_still_live ... ok
+test list_open_projects_cross_namespace_calls_without_private_bodies ... ok
+test session_overflow_outcome_preserves_facts_in_one_commit ... ok
+test session_reconcile_without_output_finalizes_the_known_charge_only ... ok
+test session_reconcile_rolls_back_and_store_overflow_keeps_its_committed_facts ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+     Running tests/budget_ref_missing_fail_closed_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/budget_ref_missing_fail_closed_v42-34b418b762f1fdbd)
+
+running 9 tests
+test t1_dispatch_over_a_revoked_source_is_refused_when_the_reference_is_lost ... ok
+test t3_late_response_over_a_revoked_source_is_booked_and_blocked_when_the_ref_is_lost ... ok
+test t2_dispatch_fails_closed_after_the_cleanup_when_the_reference_is_lost ... ok
+test t4_guard_a_bare_call_without_a_request_is_dispatched ... ok
+test t4_guard_a_bare_call_whose_readable_request_names_no_source_is_dispatched ... ok
+test t4_guard_a_lost_reference_over_live_sources_dispatches_and_settles_usable ... ok
+test t4_guard_an_intact_reference_over_live_sources_dispatches_and_settles_usable ... ok
+test t2_dispatch_fails_closed_when_the_reference_is_lost_and_the_request_cannot_be_read ... ok
+test t3_late_response_with_a_lost_ref_and_an_unreadable_request_is_booked_and_blocked ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.69s
+
+     Running tests/budget_revoke_gate.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/budget_revoke_gate-f2a18fb01333917f)
+
+running 13 tests
+test a_cancelled_dispatched_call_after_the_revoke_becomes_uncertain ... ok
+test a_call_reserved_before_the_revoke_is_not_dispatched_after_it ... ok
+test a_tombstone_of_an_artifact_with_the_same_id_does_not_refuse_the_run_source ... ok
+test a_tombstone_that_cannot_be_read_fails_closed ... ok
+test a_revoked_run_source_refuses_the_reservation_and_nothing_is_written ... ok
+test finalize_and_close_after_the_revoke_book_the_real_cost ... ok
+test an_uncertain_call_after_the_revoke_reconciles_to_its_real_cost ... ok
+test an_unreadable_source_closure_blocks_the_dispatch ... ok
+test an_existing_call_is_returned_again_after_the_revoke ... ok
+test model_settlement_after_the_revoke_books_the_real_cost ... ok
+test release_cancel_and_refence_of_a_reservation_still_work_after_the_revoke ... ok
+test the_gates_still_refuse_after_the_cleanup_has_completed ... ok
+test registered_settlement_after_the_revoke_closes_the_call ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.64s
+
+     Running tests/budget_sql_fault_rollback_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/budget_sql_fault_rollback_v42-fd48eb67677e0a11)
+
+running 2 tests
+test single_namespace_event_write_failure_rolls_back_and_same_request_recovers ... ok
+test unordered_distinct_namespaces_event_write_failure_rolls_back_and_same_request_recovers ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+     Running tests/budget_startup_recovery_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/budget_startup_recovery_v42-a457f7e39d4b8041)
+
+running 10 tests
+test b0_a_settled_call_left_open_holds_its_root_until_it_is_replayed ... ok
+test t2_finalized_open_calls_without_a_response_are_listed_and_left_open ... ok
+test t1_settled_open_calls_of_two_namespaces_are_closed_and_their_roots_dispatch ... ok
+test t1b_a_blocked_or_redacted_response_is_closed_like_a_usable_one ... ok
+test t5_only_an_admin_recovers_and_only_the_roots_it_is_a_member_of ... ok
+test t7_a_recovered_call_refuses_a_late_settlement_and_is_reconciled ... ok
+test t3_dispatched_uncertain_and_closed_calls_are_untouched_and_a_second_run_writes_nothing ... ok
+test t6_interrupted_dispatches_become_uncertain_with_their_executions_closed ... ok
+test t8_a_call_reconciled_before_the_restart_has_only_its_execution_closed ... ok
+test t4_more_than_one_page_of_calls_is_recovered_whole ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.65s
+
+     Running tests/capacity_instance_v43.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/capacity_instance_v43-05f75fa44471ca6b)
+
+running 11 tests
+test cycle_projection_and_embedded_failure_identity_are_counted_once ... ok
+test capacity_classification_requires_exact_schema_kind_identity_and_owner ... ok
+test forged_redaction_or_deleted_sources_never_release_quota ... ok
+test instance_counts_merge_namespaces_in_one_session ... ok
+test cleanup_evidence_alone_does_not_excuse_malformed_redacted_body ... ok
+test reset_receipts_per_node_counts_live_redacted_and_envelope_rows ... ok
+test skill_birth_identity_excludes_improver_and_deduplicates_proven_projections ... ok
+test lawful_cleanup_releases_only_content_quota_and_keeps_history ... ok
+test staging_bindings_per_claim_counts_live_and_redacted_bindings_for_claim ... ok
+test unwired_instance_capacity_items_are_counted_and_refused_at_limit ... ok
+test competing_limit_minus_one_creations_have_one_winner ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.65s
+
+     Running tests/cleanup_fixpoint.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/cleanup_fixpoint-fb38d0abb78df677)
+
+running 9 tests
+test a_budget_call_reserved_after_the_budget_scan_is_redacted_before_complete ... ok
+test a_late_dependent_is_cleaned_across_restarts_including_one_queued_before_a_restart ... ok
+test a_dependent_behind_the_page_cursor_or_added_after_expansion_is_cleaned_before_complete ... ok
+test an_unclassified_late_budget_request_fails_the_job_instead_of_completing_it ... ok
+test an_unclassified_late_dependent_fails_the_job_instead_of_completing_it ... ok
+test late_dependents_are_queued_one_page_per_step_and_a_continuing_writer_only_delays_complete ... ok
+test the_recheck_uses_the_frontier_of_its_own_job ... ok
+test a_graph_without_late_writes_takes_the_steps_it_took_before ... ok
+test ten_thousand_fan_in_edges_take_the_steps_they_took_before ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 35.03s
+
+     Running tests/cleanup_management_effect_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/cleanup_management_effect_v45-cbc39e99f3d1fe49)
+
+running 3 tests
+test a_cleanup_page_requires_the_blob_write_session ... ok
+test the_in_session_revocation_commits_or_rolls_back_with_its_caller ... ok
+test every_in_session_page_equals_the_old_step_and_a_dropped_page_leaves_nothing ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+     Running tests/cleanup_unreadable_bound_request_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/cleanup_unreadable_bound_request_v42-7b9a1a86e636be71)
+
+running 9 tests
+test a_bound_request_with_mismatched_fingerprints_is_cleaned_by_its_closure ... ok
+test a_bound_request_with_unknown_fields_is_cleaned_by_its_closure ... ok
+test a_bound_request_missing_its_closure_or_wire_version_is_isolated ... ok
+test an_isolated_bound_request_is_rescanned_by_every_admin_retry_until_repaired ... ok
+test a_bound_request_with_a_mistyped_closure_is_isolated ... ok
+test an_unparsable_bound_request_is_isolated_and_the_namespace_is_still_cleaned ... ok
+test the_closure_recheck_isolates_a_late_unreadable_bound_request ... ok
+test complete_bound_requests_are_read_not_isolated ... ok
+test unreadable_requests_of_the_other_known_schemas_are_isolated_the_same_way ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.38s
+
+     Running tests/control_plane_facts.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/control_plane_facts-811438969b199178)
+
+running 18 tests
+test a_live_store_can_be_read_while_it_is_open ... ok
+test a_wal_left_behind_by_a_writer_is_honoured ... ok
+test a_database_that_is_not_the_compiled_migration_set_is_refused ... ok
+test current_version_table_classifies_legacy_invalid_unknown_and_lineage ... ok
+test a_corrupt_or_foreign_database_is_refused ... ok
+test current_and_legacy_consolidation_bodies_remain_protected_and_cleanable ... ok
+test equal_states_give_equal_facts_and_any_consumption_changes_them ... ok
+test current_host_restore_precision_fault_is_zero_write ... ok
+test facts_cover_watermarks_tombstones_protected_objects_and_root_budget_rows ... ok
+test known_compiler_content_is_redacted_while_binding_metadata_and_facts_survive ... ok
+test practice_v2_and_stage_v2_are_protected_and_cleanable ... ok
+test strict_json_rejects_duplicate_keys_at_any_depth_and_trailing_content ... ok
+test the_exported_selectors_are_the_restore_scripts ... ok
+test reading_never_writes_and_never_creates_a_file ... ok
+test unreadable_object_bodies_are_refused_like_the_restore_script ... ok
+test future_compiler_record_versions_fail_closed_without_rewriting_their_bodies ... ok
+test known_formal_history_is_cleanable_without_resetting_spend ... ok
+test unknown_inner_judgment_version_is_left_in_quarantine ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.02s
+
+     Running tests/controlled_task_workspace_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/controlled_task_workspace_v45-498c3904c4864b9f)
+
+running 4 tests
+test execution_failure_still_requires_explicit_finish ... FAILED
+test public_generated_regular_set_has_creation_identity ... FAILED
+test one_active_workspace_and_closed_public_input ... FAILED
+test finish_releases_for_next_real_workspace ... FAILED
+
+failures:
+
+---- execution_failure_still_requires_explicit_finish stdout ----
+
+thread 'execution_failure_still_requires_explicit_finish' (31235) panicked at crates/evo-storage/tests/controlled_task_workspace_v45.rs:47:83:
+called `Result::unwrap()` on an `Err` value: Unsupported("real/effective UID must match and be nonzero")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- public_generated_regular_set_has_creation_identity stdout ----
+
+thread 'public_generated_regular_set_has_creation_identity' (31238) panicked at crates/evo-storage/tests/controlled_task_workspace_v45.rs:9:33:
+called `Result::unwrap()` on an `Err` value: PoisonError { .. }
+
+---- one_active_workspace_and_closed_public_input stdout ----
+
+thread 'one_active_workspace_and_closed_public_input' (31237) panicked at crates/evo-storage/tests/controlled_task_workspace_v45.rs:63:33:
+called `Result::unwrap()` on an `Err` value: PoisonError { .. }
+
+---- finish_releases_for_next_real_workspace stdout ----
+
+thread 'finish_releases_for_next_real_workspace' (31236) panicked at crates/evo-storage/tests/controlled_task_workspace_v45.rs:32:33:
+called `Result::unwrap()` on an `Err` value: PoisonError { .. }
+
+
+failures:
+    execution_failure_still_requires_explicit_finish
+    finish_releases_for_next_real_workspace
+    one_active_workspace_and_closed_public_input
+    public_generated_regular_set_has_creation_identity
+
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p evo-storage --test controlled_task_workspace_v45`
+     Running tests/dependency_read_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/dependency_read_v42-920ab1c36150e024)
+
+running 4 tests
+test same_session_keeps_snapshot_cross_session_cursor_is_only_position ... ok
+test namespace_source_and_typed_destination_are_exact_and_cursors_bound ... ok
+test invalid_bounds_identifiers_roles_and_cursor_fields_fail_without_writes ... ok
+test ordered_pages_count_lookahead_and_exact_full_final_page_without_writes ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests/e16_budget_binding_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/e16_budget_binding_v42-cef6dc8438454c63)
+
+running 33 tests
+test baseline_artifact_id_on_legacy_run_only_is_not_an_artifact_gate ... ok
+test deleted_legacy_ref_still_blocks_revoked_late_output_and_books_its_cost ... ok
+test e16_mode::all_legacy_reserve_entrances_refuse_new_mode_and_ignore_no_old_sources ... ok
+test e16_mode::first_late_settlement_books_real_cost_and_persists_three_redactions ... ok
+test e16_mode::historical_e16_call_settlement_keeps_v1_source_bindings ... ok
+test e16_mode::higher_priority_forced_and_overrun_reasons_still_redact_all_content ... ok
+test e16_mode::historical_e16_call_settlement_keeps_v2_source_bindings ... ok
+test e16_mode::independent_ref_domain_detects_a_low_level_legacy_request_replacement ... ok
+test e16_mode::invalid_charge_or_evidence_does_not_manufacture_a_settlement ... ok
+test e16_mode::legacy_upstream_api_does_not_parse_a_run_body_read_fault ... ok
+test e16_mode::legacy_upstream_api_keeps_artifact_json_sql_errors_outer ... ok
+test e16_mode::legacy_upstream_api_keeps_run_false_and_artifact_true_for_redacted_bodies ... ok
+test e16_mode::bad_persisted_refs_are_known_unavailable_but_first_charge_is_not_lost ... ok
+test e16_mode::malformed_persisted_new_request_is_known_unavailable_without_losing_real_first_charge ... ok
+test e16_mode::new_mode_upstream_run_json_sql_fault_rolls_back_until_admin_reconciliation ... ok
+test e16_mode::live_repeat_settlement_and_consumer_return_the_actual_stored_response_once ... ok
+test e16_mode::nonprimary_counted_material_blocks_reserve_and_all_shared_begin_returns ... ok
+test e16_mode::registered_execution_cannot_settle_or_close_e16_in_either_development_stage ... ok
+test e16_mode::new_request_rejects_unknown_duplicate_noncanonical_refs_and_nested_hash ... ok
+test e16_mode::repeated_reserve_never_rebuilds_a_missing_ref_or_returns_stale_request ... ok
+test e16_mode::reserved_begin_refusal_preserves_its_reservation_and_dispatch_absence ... ok
+test e16_mode::run_body_redaction_without_tombstone_blocks_finalized_consume_and_repeat_settle ... ok
+test e16_mode::run_body_redaction_without_tombstone_blocks_repeat_reserve_and_begin ... ok
+test e16_mode::same_id_other_kind_tombstone_does_not_revoke_an_artifact ... ok
+test e16_mode::run_body_redaction_without_tombstone_books_late_cost_and_clears_three_bodies ... ok
+test e16_mode::shared_billing_scope_cannot_borrow_same_id_sources_from_another_namespace ... ok
+test e16_mode::bounded_walk_counts_all_kinds_and_refuses_10001_without_truncation ... ok
+test e16_mode::snapshot_cardinality_canonicalization_header_and_role_bounds ... ok
+test e16_mode::snapshots_keep_original_owner_raw_digest_and_allow_payload_extensions ... ok
+test e16_mode::source_sql_fault_is_an_outer_error_and_admin_accounting_remains_reachable ... ok
+test e16_mode::snapshot_has_a_per_call_body_bound_without_changing_raw_get ... ok
+test e16_mode::upstream_cycles_missing_typed_nodes_and_tombstone_shape_fail_closed ... ok
+test e16_mode::nested_input_and_outer_envelope_have_separate_json_byte_bounds ... ok
+
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.25s
+
+     Running tests/e16_budget_cleanup_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/e16_budget_cleanup_v42-a355e1d3f5958b2a)
+
+running 11 tests
+test a_complete_job_stays_complete_but_late_dependency_use_is_blocked_and_charged ... ok
+test frontier_unused_ref_id_with_legacy_schema_keeps_that_explicit_schema ... ok
+test frontier_unused_ref_id_without_a_body_is_not_a_new_mode_call ... ok
+test indirect_upstream_revoke_clears_all_ledger_bodies_before_preserving_the_ref ... ok
+test missing_declared_edge_is_repaired_without_overwriting_the_historical_ref ... ok
+test missing_historical_ref_is_rebuilt_before_the_indirect_source_filter ... ok
+test late_history_repair_after_s_expands_reports_progress_then_propagates_on_restart ... ok
+test same_id_other_namespace_and_other_kind_are_not_cleared_by_this_job ... ok
+test same_new_ref_prefix_with_a_legitimate_e16_source_uses_its_actual_schema ... ok
+test typed_new_ref_with_valid_shape_but_no_real_call_persists_failed ... ok
+test redacted_pending_and_running_calls_with_missing_or_conflicting_ref_persist_failed ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.59s
+
+     Running tests/e16_budget_restore_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/e16_budget_restore_v42-139f67aec286e552)
+
+running 5 tests
+test backup_missing_only_ref_is_isolated_from_equal_ledger_with_original_ref ... ok
+test identical_finalized_and_closed_budget_and_e16_ref_restore_without_replaying_cost ... ok
+test redacted_three_bodies_and_preserved_fee_ref_and_watermark_restore_without_content ... ok
+test restored_unknown_usage_remains_uncertain_until_real_admin_reconciliation_and_close ... ok
+test equal_ledger_with_changed_or_missing_e16_ref_is_not_an_admissible_backup ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+
+     Running tests/failed_cleanup_resume_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/failed_cleanup_resume_v42-1e89ecc87ef73b17)
+
+running 15 tests
+test a_new_unknown_added_during_the_retry_fails_the_current_round ... ok
+test a_redacted_export_with_wrong_namespace_is_rejected_before_directory_io ... ok
+test admin_retries_all_expanded_nodes_once_and_preserves_history_identity_cache_and_isolation ... ok
+test a_budget_request_added_after_the_retry_scan_is_found_by_the_fixpoint ... ok
+test another_namespace_failure_event_does_not_delete_an_absent_same_id_node_directory ... ok
+test ancestor_then_directory_errors_remain_historical_and_do_not_permanently_block_safe_retry ... ok
+test both_scan_cursors_reset_before_old_blockers_and_accounting_never_rewinds ... ok
+test cross_job_redacted_export_failure_is_rechecked_before_complete ... ok
+test raw_json_parser_failure_is_isolated_and_cannot_fake_complete ... ok
+test invalid_export_id_and_wrong_namespace_stay_failed_without_touching_canaries ... ok
+test cross_job_absent_export_failure_is_rechecked_before_complete ... ok
+test retry_fixpoint_catches_edges_before_a_cursor_and_after_a_reexpanded_parent ... ok
+test repairing_only_the_last_error_node_cannot_hide_earlier_unknowns ... ok
+test sql_failure_during_retry_rolls_back_state_frontier_and_retry_event ... ok
+test retry_requires_original_tombstone_and_watermark_before_any_rewind ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.40s
+
+     Running tests/formal_call_revoke_cleanup_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/formal_call_revoke_cleanup_v42-0824c080fe6c1ef4)
+
+running 15 tests
+test a_formal_call_unrelated_to_the_revoked_run_is_left_as_it_is_and_the_cleanup_completes ... ok
+test ag181_natural_formal_ref_failure_repairs_only_on_admin_retry ... ok
+test ag181_registered_ref_precedes_conflicting_and_unreadable_request ... ok
+test b_a_formal_call_over_the_revoked_run_is_redacted_and_its_accounting_kept ... ok
+test c_a_late_formal_call_over_the_revoked_run_is_redacted_by_the_recheck ... ok
+test c_a_late_formal_call_unrelated_to_the_revoked_run_is_left_by_the_recheck ... ok
+test d_a_job_failed_on_a_formal_call_completes_on_its_admin_retry ... ok
+test d_the_first_round_completes_so_no_admin_retry_is_needed ... ok
+test e_a_call_without_a_reference_and_of_an_unknown_schema_still_fails_the_job ... ok
+test e_a_formal_call_without_a_reference_is_still_isolated ... ok
+test e_a_model_request_without_a_reference_is_still_judged_by_its_request ... ok
+test ag181_unsorted_ref_sources_isolated_without_rewriting_history ... ok
+test f_the_dispatch_gate_answers_a_formal_call_as_before ... ok
+test g_a_call_whose_reference_does_not_decode_is_isolated_and_the_rest_cleaned ... ok
+test ag181_bad_ref_namespace_isolated_and_healthy_neighbors_continue ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.30s
+
+     Running tests/formal_parent_kind_migration_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/formal_parent_kind_migration_v42-8a6f56c642acc59b)
+
+running 3 tests
+test fresh_store_accepts_formal_parent_and_preserves_object_constraints ... ok
+test historical_checksum_mismatch_refuses_upgrade_before_rebuilding_objects ... ok
+test historical_sqlx_ledger_upgrades_without_changing_rows_order_or_other_facts ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+     Running tests/formal_root_closure_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/formal_root_closure_v42-66b058806f894cf4)
+
+running 21 tests
+test late_source_closure_refusal_does_not_leave_call_amount_group_or_event ... ok
+test latest_genuine_selection_rejects_old_pointer_and_complete_body_replay ... ok
+test concurrent_sessions_serialize_seal_versus_dispatch_without_forgetting_inflight_usage ... ok
+test fixture_money_never_becomes_ordinary_p_and_incompatible_charge_keeps_its_denomination ... ok
+test concurrent_sessions_serialize_seal_versus_reserve_in_both_orders ... ok
+test only_real_scoped_admin_seals_and_public_artifacts_cannot_mint_evidence ... ok
+test private_content_witness_is_part_of_the_same_session_commit_and_rollback ... ok
+test overflow_keeps_exact_known_charge_and_original_accounting_without_unknown_zero ... ok
+test private_content_witness_namespace_is_structural_and_logical_subject_is_bound ... ok
+test private_content_witness_requires_actual_role_and_ignores_public_artifacts ... ok
+test reservation_candidate_proposal_edges_and_audit_share_one_commit_or_rollback ... ok
+test reserved_uncertain_unknown_and_late_paid_siblings_survive_sealing_and_require_reseal ... ok
+test role_witness_rejects_a_later_unrelated_broken_chain_instead_of_returning_early ... ok
+test root_stop_and_seal_rollback_with_the_caller_session_instead_of_committing_elsewhere ... ok
+test same_session_seal_fences_new_reservation_and_dispatch_in_both_orders ... ok
+test typed_capacity_refusal_rolls_back_tentative_group_even_when_caller_commits ... ok
+test role_witness_rejects_hash_valid_malformed_private_audit_payloads ... ok
+test whole_root_reads_all_namespaces_siblings_and_seventeen_stages_without_claiming_episode_cost ... ok
+test outbound_dependency_edges_are_typed_sorted_scoped_and_never_truncated ... ok
+test role_witness_checks_history_past_ten_thousand_and_chunked_legacy_payloads ... ok
+test whole_root_pagination_does_not_stop_at_first_thousand_calls_groups_or_events ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.24s
+
+     Running tests/import_blob_input_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/import_blob_input_v45-6da4d1219e1b9626)
+
+running 5 tests
+test import_blob_input_is_namespace_scoped ... ok
+test import_blob_input_root_is_server_derived ... ok
+test import_blob_preflight_holds_no_sql_transaction ... ok
+test import_blob_input_rejects_links_swaps_and_digest_mismatch ... ok
+test import_event_capacity_primitive_counts_globally_and_replays_idempotently ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+     Running tests/import_integrity.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/import_integrity-2caac8cee2eea048)
+
+running 4 tests
+test persisted_event_capacity_rejects_unknown_usage_and_keeps_zero_legal_after_restart ... ok
+test shared_import_blob_is_kept_until_last_live_source_is_revoked ... ok
+test second_import_source_revoke_redacts_full_closure_and_deletes_only_its_blob ... ok
+test registered_import_blob_over_one_mib_is_bounded_restart_readable_and_role_scoped ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+
+     Running tests/import_result_version_capacity_v43.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/import_result_version_capacity_v43-99bb4e7bd1d20846)
+
+running 3 tests
+test invalid_versioned_event_count_fails_closed ... ok
+test result_versions_share_one_event_capacity ... ok
+test result_capacity_spans_namespaces ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running tests/late_settlement_revoked.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/late_settlement_revoked-84a5bff953a41ebb)
+
+running 11 tests
+test a_call_without_a_registered_closure_is_blocked_by_the_closure_its_request_names ... ok
+test a_late_response_is_billed_unusable_and_unreadable_once_the_cleanup_has_completed ... ok
+test a_late_response_is_billed_unusable_and_unreadable_before_any_cleanup_step ... ok
+test a_late_response_is_billed_unusable_and_unreadable_while_the_cleanup_is_running ... ok
+test a_tombstone_of_an_artifact_with_the_same_id_does_not_block_the_response ... ok
+test a_settlement_replayed_after_a_revoked_settlement_is_idempotent ... ok
+test a_response_over_a_live_source_stays_usable_and_is_stored_unchanged ... ok
+test an_unreadable_source_closure_fails_the_settlement_and_leaves_the_cost_reconcilable ... ok
+test the_stored_digest_is_that_of_the_redaction_and_the_event_names_the_original ... ok
+test redacting_a_redacted_transport_keeps_the_digest_of_the_original ... ok
+test the_transport_is_redacted_whichever_reason_wins_and_the_books_keep_their_rules ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.87s
+
+     Running tests/lifecycle.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/lifecycle-6d9c6f5b2a2f3222)
+
+running 27 tests
+test cleanup_before_registered_publish_rejects_late_blob_without_orphan ... ok
+test cleanup_recognizes_real_e06_kinds_and_redacts_nested_e05_budget_bodies ... ok
+test cleanup_preserves_typed_spent_facts_redacts_world_and_blocks_unknown_artifacts ... ok
+test cleanup_state_json_is_strict ... ok
+test cleanup_redacts_tool_only_diagnostic_to_minimal_facts ... ok
+test e16_shared_package_blob_is_deleted_only_after_every_source_closure_is_revoked ... ok
+RESTORE_OK events=0 migrations_applied=none
+test e16_import_source_revocation_cleans_full_result_closure_and_only_its_blob ... ok
+ISOLATE delta does not reach trusted latest watermark; not mounting
+test cleanup_redacts_replay_pool_and_report_but_keeps_irreversible_usage ... ok
+test f17_aborted_staged_asset_does_not_keep_shared_import_blob_alive ... ok
+test f17_failed_staged_asset_does_not_keep_shared_import_blob_alive ... ok
+RESTORE_OK events=0 migrations_applied=none
+test f17_quarantined_staged_asset_does_not_keep_shared_import_blob_alive ... ok
+test empty_blob_directories_do_not_create_unlisted_backup_members ... ok
+ISOLATE delta is incomplete or differs from trusted revocation events; not mounting
+test registered_publish_before_cleanup_leaves_prepared_reference_for_safe_deletion ... ok
+test f17_staged_and_prepared_staged_assets_keep_shared_import_blob_alive ... ok
+RESTORE_OK events=1 migrations_applied=none
+test restore_publication_is_atomically_no_overwrite_even_for_empty_destination ... ok
+test restore_rejects_symlink_above_the_package_root ... ok
+ISOLATE delta does not reach trusted latest watermark; not mounting
+ISOLATE unlisted backup file; not mounting
+ISOLATE invalid backup manifest fields; not mounting
+dest exists; refusing overwrite
+ISOLATE linked or non-regular member: c2752ad96ee652e4d37fd3852de632c50f193490d132f27a1794c986e1f112ef; not mounting
+ISOLATE non-finite JSON number: NaN; not mounting
+ISOLATE [Errno 2] No such file or directory: '/tmp/.tmpIvcvgu/broken/blobs/1b16b1df538ba12dc3f97edbb85caa7050d46c148134290feba80f8236c83db9/c2752ad96ee652e4d37fd3852de632c50f193490d132f27a1794c986e1f112ef'; not mounting
+ISOLATE linked or non-regular member: c2752ad96ee652e4d37fd3852de632c50f193490d132f27a1794c986e1f112ef; not mounting
+ISOLATE linked or non-directory member ancestor; not mounting
+ISOLATE data_directory_insecure; not mounting
+ISOLATE invalid delta base seq; not mounting
+test restore_rejects_unknown_nonfinite_and_boolean_integer_manifest_fields ... ok
+ISOLATE noncanonical member path; not mounting
+ISOLATE invalid migration checksum; not mounting
+test backup_manifest_and_restore_reject_incomplete_old_or_overwrite_cases ... ok
+RESTORE_OK events=1 migrations_applied=none
+ISOLATE manifest migration checksums differ from current code; not mounting
+test restore_replays_strict_e16_import_source_revocation_from_current_anchor ... ok
+test restore_rejects_unlisted_links_duplicate_paths_and_checksum_forgery ... ok
+ISOLATE --trusted-revocations-db is required; not mounting
+ISOLATE revocation anchor must be independent of backup; not mounting
+test result_v2_cleanup_preserves_required_history ... ok
+ISOLATE consumed query/alpha/dispatch/accounting facts changed; make a fresh backup; not mounting
+test revoke_blocks_immediately_resumes_after_restart_and_preserves_accounting ... ok
+test seed_install_v2_registered_blobs_recover_and_share_liveness ... ok
+ISOLATE missing or stale trusted revocation anchor; not mounting
+test unknown_content_scope_fails_job_instead_of_claiming_complete ... ok
+test seed_install_v1_v2_cleanup_redacts_same_registered_content ... ok
+ISOLATE database migration checksums differ from current code; not mounting
+test restore_requires_independent_current_anchor_and_never_rewinds_query_consumption ... ok
+test more_than_ten_thousand_edges_are_keyset_paginated_without_truncation ... ok
+
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 37.99s
+
+     Running tests/local_export.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/local_export-5acea850b9032eb9)
+
+running 18 tests
+test f19_cleanup_refuses_export_attempt_whose_id_escapes_the_namespace_root ... ok
+test dependency_set_change_after_preflight_conflicts_without_delivery_fact ... ok
+test f20_local_export_member_paths_are_validated_on_the_raw_string ... ok
+test local_export_checks_management_fence_before_publish ... ok
+test f19_dot_and_separator_export_ids_are_rejected_at_every_entry_point ... ok
+test dependency_blob_preflight_holds_no_database_transaction_and_final_revoke_wins ... ok
+test local_export_job_terminal_and_delivery_facts_commit_together ... ok
+test local_export_old_owner_cannot_abort_new_owner_delivery ... ok
+test local_export_tree_rejects_unsafe_or_duplicate_paths ... ok
+test local_export_job_cas_failure_preserves_published_tree_for_recovery ... ok
+test local_export_recovery_requires_exact_attempt_and_source_snapshot ... ok
+test registered_local_export_publishes_exact_tree_and_detects_change ... ok
+test q03_completed_export_verification_is_kind_exact_and_read_only ... ok
+test registered_local_export_rejects_symlink_target_without_completion ... ok
+test restart_removes_private_export_staging_directories ... ok
+test staged_asset_secondary_blob_preflight_is_db_free_and_revoke_blocks_publish ... ok
+test q03_export_revoke_winner_precedes_first_fs_and_dml ... ok
+test concurrent_registered_producers_same_digest_conflict_then_reconnect_idempotently ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.62s
+
+     Running tests/management_job_protection_v43.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/management_job_protection_v43-b095b2c9d62041f1)
+
+running 2 tests
+test running_and_draining_capacity_preserves_existing_limits ... ok
+test legacy_and_current_jobs_keep_restore_and_cleanup_protection ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests/object_pagination_v43.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/object_pagination_v43-dd0a2361fcc2ea88)
+
+running 2 tests
+test object_pages_preserve_raw_duplicate_keys_and_negative_rowids ... ok
+test object_pages_reach_eof_beyond_the_old_collection_limit_and_keep_the_session ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.15s
+
+     Running tests/occurrence_floor_parent_probe_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/occurrence_floor_parent_probe_v45-8a70ed36bed6f277)
+
+running 2 tests
+test p2_unparsable_installed_on_refuses_with_the_fixed_code ... ok
+test p1_future_installed_on_refuses_open ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests/occurrence_floor_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/occurrence_floor_v45-14380f7f61735cc5)
+
+running 4 tests
+test t4_unregistered_columns_do_not_move_the_floor ... ok
+test t1_installed_on_after_the_clock_refuses_open_and_writes_nothing ... ok
+test t2_only_durations_leases_and_deadlines_after_the_clock_do_not_refuse ... ok
+test t3_invalid_registered_values_refuse_with_the_fixed_code_instead_of_zero ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.66s
+
+     Running tests/practice_closure_cleanup_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/practice_closure_cleanup_v45-70f45108a48df546)
+
+running 1 test
+test practice_request_closure_is_preserved_by_revocation_cleanup ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/readonly_dependency_api_v43.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/readonly_dependency_api_v43-a041308fdee7f6c1)
+
+running 1 test
+test safe_no_checkpoint_config_roundtrip_matches_locked_sqlx ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/replay.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/replay-08403ba6db85cabb)
+
+running 14 tests
+test changed_q0_is_rejected_when_trusted_baseline_source_body_does_not_match ... ok
+test baseline_source_revocation_blocks_pool_and_stored_report_view ... ok
+test draft_seal_is_idempotent_and_reopen_preserves_immutable_world ... ok
+test claimed_legacy_dto_cannot_create_a_new_report_or_grant_current_qualification ... ok
+test old_observation_body_rejects_changed_guidance_and_reduced_source_closure ... ok
+test hundredth_replay_world_is_admitted_and_sealing_it_is_not_a_new_world ... ok
+test pool_registration_derives_content_and_evaluator_is_read_only ... ok
+test replay_store_envelope_must_match_row_namespace_kind_and_id ... ok
+test replay_world_capacity_cannot_be_split_across_namespaces ... ok
+test replay_world_capacity_refuses_a_new_draft_at_the_limit_and_writes_nothing ... ok
+test revoked_baseline_source_blocks_live_world ... ok
+test sealed_legacy_schema_is_not_v2_authority ... ok
+test secondary_source_revoke_blocks_load_and_edges_are_indexed ... ok
+test reports_require_complete_partition_and_are_immutable ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
+
+     Running tests/restore_prefix_upgrade_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/restore_prefix_upgrade_v42-3d902dca06e389af)
+
+running 6 tests
+test a_0005_backup_replays_a_revocation_made_after_the_binary_upgrade ... ok
+test a_backup_on_0001_to_0005_is_upgraded_exactly_like_store_open ... ok
+test a_current_backup_applies_nothing_and_writes_no_migration_record ... ok
+test a_backup_on_0001_to_0007_is_upgraded_exactly_like_store_open ... ok
+test a_backup_on_0001_to_0006_is_upgraded_exactly_like_store_open ... ok
+test every_other_migration_ledger_is_still_isolated ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.78s
+
+     Running tests/revocation_source_collision.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/revocation_source_collision-30e8def464bdff11)
+
+running 8 tests
+test a_tombstone_of_one_id_does_not_touch_the_revocation_of_another_id ... ok
+test a_tombstone_of_an_unrecognised_kind_is_refused_without_echoing_the_kind ... ok
+test a_run_revoked_first_refuses_the_revocation_of_the_artifact_with_its_id ... ok
+test a_tombstone_that_does_not_decode_is_still_internal_and_writes_nothing ... ok
+test a_tombstone_of_the_other_kind_with_no_source_of_the_requested_kind_is_not_found ... ok
+test nothing_to_revoke_is_not_found_as_before ... ok
+test an_artifact_revoked_first_refuses_the_revocation_of_the_run_with_its_id ... ok
+test repeating_a_revocation_of_the_same_kind_answers_the_same_job ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.57s
+
+     Running tests/root_stage_plan_v43.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/root_stage_plan_v43-886976df7de5c66e)
+
+running 25 tests
+test binding_compares_every_root_authorization_field ... ok
+test binding_and_relations_use_the_trusted_clock_not_the_fixture_time ... ok
+test binding_cas_appends_one_winner_and_replays_exactly ... ok
+test binding_digest_recomputes_from_the_full_stored_plan ... ok
+test binding_unique_conflict_maps_to_the_fixed_cas_error_without_partial_write ... ok
+test acceptance_stages_require_an_e05_ticket_not_a_stage_label ... ok
+test binding_switch_preserves_stage_usage_and_refuses_shrink ... ok
+test bound_root_refuses_unattributed_calls_as_unknown ... ok
+test binding_versions_are_readable_and_old_versions_stay_read_only ... ok
+test concurrent_binding_transactions_have_exactly_one_winner ... ok
+test caller_cannot_authorize_a_dispatch_with_a_claimed_control ... ok
+test control_relation_follows_new_content_only_within_the_same_active_version ... ok
+test control_relation_is_immutable_after_a_plan_switch ... ok
+test course_producer_ref_has_no_writer_and_is_not_fabricated ... ok
+test old_call_is_not_reinterpreted_at_dispatch ... ok
+test independent_stores_have_exactly_one_winner_and_no_partial_write ... ok
+test report_counts_refusals_by_stage ... ok
+test stage_usage_spans_namespaces_groups_and_restart ... ok
+test tampered_active_plan_fails_closed_without_fallback ... ok
+test unbound_root_is_not_enforced_and_reports_it ... ok
+test undispatched_release_preserves_existing_accounting_rules ... ok
+test uncertain_keeps_reserved_stage_amount ... ok
+test stage_gate_precedes_group_call_event_and_ref_writes ... ok
+test zero_and_missing_allocations_refuse_by_stage ... ok
+test binding_versions_stop_at_one_hundred_without_blocking_replay ... ok
+
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s
+
+     Running tests/seed_blob_management_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/seed_blob_management_v45-cfb6191301d9223c)
+
+running 4 tests
+test seed_results_are_tied_to_their_own_management_operation ... ok
+test seed_revoke_before_final_publish_preserves_only_actual_facts ... ok
+test seed_blob_input_is_namespace_owner_and_fixed_root_scoped ... ok
+test seed_blob_swap_or_link_cannot_replace_registered_material ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests/trace_export_capacity_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/trace_export_capacity_v45-9d78a106cd7c28cb)
+
+running 3 tests
+test capacity_used_counts_trace_exports_across_namespaces ... ok
+test lawful_revocation_cleanup_frees_one_trace_export_slot ... ok
+test trace_export_capacity_is_enforced_at_the_instance_limit ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 29.18s
+
+     Running tests/trace_export_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/trace_export_v45-8702e6d7f956ff3a)
+
+running 8 tests
+test trace_export_existing_wrong_tree_is_preserved_and_reported ... ok
+test trace_export_completed_missing_tree_is_unavailable_without_resend ... ok
+test trace_export_dependency_blob_swap_or_watermark_change_blocks_publish ... ok
+test trace_export_cleanup_preserves_delivery_fact_and_explains_remote_residual ... ok
+test trace_export_receipt_and_consumption_survive_redaction ... ok
+test trace_export_revoke_after_stage_prevents_success ... ok
+test trace_export_revoke_before_first_write_is_zero_effect ... ok
+test trace_export_stages_private_and_publishes_without_overwrite ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+
+     Running tests/upstream_closure.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/upstream_closure-beebb1a755079352)
+
+running 14 tests
+test a_cycle_ends_the_walk_and_lists_each_node_once ... ok
+test a_closure_over_the_limit_is_a_conflict_and_never_a_truncated_list ... ok
+test a_diamond_lists_the_shared_node_once_and_counts_it_once ... ok
+test a_chain_is_walked_from_its_root_to_what_it_depends_on ... ok
+test every_kind_is_walked_and_counted_but_only_runs_and_artifacts_are_listed ... ok
+test a_node_nothing_is_stored_for_is_still_listed ... ok
+test a_root_with_an_invalid_id_is_invalid_input ... ok
+test a_redacted_artifact_is_marked_and_a_run_never_is ... ok
+test namespaces_do_not_cross ... ok
+test roots_are_deduplicated_and_counted_together ... ok
+test the_tombstone_of_an_id_comes_with_the_run_and_the_artifact_that_share_it ... ok
+test the_walk_reads_what_its_own_session_wrote_and_nothing_uncommitted_survives ... ok
+test more_roots_than_a_statement_can_bind_are_walked ... ok
+test the_walk_stops_at_the_limit_and_looks_each_node_up_by_its_key ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.94s
+
+   Doc-tests evo_storage
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: 2 targets failed:
+    `-p evo-storage --lib`
+    `-p evo-storage --test controlled_task_workspace_v45`
+exit 101

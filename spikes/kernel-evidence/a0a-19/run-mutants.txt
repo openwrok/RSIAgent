@@ -1,0 +1,150 @@
+== control
+test a_bundle_another_live_candidate_names_is_kept_until_the_last_one ... FAILED
+test a_provider_capture_keeps_the_job_failed_while_the_bundle_is_cleared ... FAILED
+test a_failed_job_of_an_older_build_clears_the_bundle_when_resumed ... FAILED
+test another_namespace_neither_loses_its_bundle_nor_keeps_ours ... FAILED
+test an_unknown_bundle_schema_fails_the_job_on_every_round ... FAILED
+test every_candidate_and_bundle_version_is_cleared_by_digest_alone ... FAILED
+test retries_do_not_rewrite_a_cleared_bundle ... FAILED
+test paging_and_retry_reach_bundles_behind_more_than_128_dependents ... FAILED
+test result: FAILED. 1 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.53s
+error: test failed, to rerun pass `-p evo-storage --test cleanup_candidate_bundle`
+test the_closure_exception_admits_only_the_bundle_a_candidate_in_scope_names ... FAILED
+test result: FAILED. 18 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.54s
+error: test failed, to rerun pass `-p evo-storage --test control_plane_facts`
+error: 2 targets failed:
+storage exit 101
+test revocation_cleanup_leaves_no_skill_text_of_a_staged_candidate ... FAILED
+test a_shared_compiled_bundle_survives_until_its_last_candidate_is_cleaned ... FAILED
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 27 filtered out; finished in 8.22s
+error: test failed, to rerun pass `-p evo-engine --test formal_candidate_dependency_binding_v42`
+error: 1 target failed:
+engine exit 101
+== trigger1-removed
+test a_bundle_another_live_candidate_names_is_kept_until_the_last_one ... FAILED
+test a_provider_capture_keeps_the_job_failed_while_the_bundle_is_cleared ... FAILED
+test an_unknown_bundle_schema_fails_the_job_on_every_round ... FAILED
+test another_namespace_neither_loses_its_bundle_nor_keeps_ours ... FAILED
+test every_candidate_and_bundle_version_is_cleared_by_digest_alone ... FAILED
+test retries_do_not_rewrite_a_cleared_bundle ... FAILED
+test paging_and_retry_reach_bundles_behind_more_than_128_dependents ... FAILED
+test result: FAILED. 2 passed; 7 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.84s
+error: test failed, to rerun pass `-p evo-storage --test cleanup_candidate_bundle`
+test the_closure_exception_admits_only_the_bundle_a_candidate_in_scope_names ... FAILED
+test result: FAILED. 18 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.93s
+error: test failed, to rerun pass `-p evo-storage --test control_plane_facts`
+error: 2 targets failed:
+storage exit 101
+test revocation_cleanup_leaves_no_skill_text_of_a_staged_candidate ... FAILED
+test a_shared_compiled_bundle_survives_until_its_last_candidate_is_cleaned ... FAILED
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 27 filtered out; finished in 5.73s
+error: test failed, to rerun pass `-p evo-engine --test formal_candidate_dependency_binding_v42`
+error: 1 target failed:
+engine exit 101
+== trigger2-removed
+test a_failed_job_of_an_older_build_clears_the_bundle_when_resumed ... FAILED
+test an_unknown_bundle_schema_fails_the_job_on_every_round ... FAILED
+test paging_and_retry_reach_bundles_behind_more_than_128_dependents ... FAILED
+test result: FAILED. 6 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.36s
+error: test failed, to rerun pass `-p evo-storage --test cleanup_candidate_bundle`
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.35s
+error: 1 target failed:
+storage exit 101
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 27 filtered out; finished in 12.98s
+engine exit 0
+== shared-removed
+test a_bundle_another_live_candidate_names_is_kept_until_the_last_one ... FAILED
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.23s
+error: test failed, to rerun pass `-p evo-storage --test cleanup_candidate_bundle`
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.26s
+error: 1 target failed:
+storage exit 101
+test a_shared_compiled_bundle_survives_until_its_last_candidate_is_cleaned ... FAILED
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 27 filtered out; finished in 9.21s
+error: test failed, to rerun pass `-p evo-engine --test formal_candidate_dependency_binding_v42`
+error: 1 target failed:
+engine exit 101
+== shared-by-edge-only
+test a_bundle_another_live_candidate_names_is_kept_until_the_last_one ... FAILED
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.22s
+error: test failed, to rerun pass `-p evo-storage --test cleanup_candidate_bundle`
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.70s
+error: 1 target failed:
+storage exit 101
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 27 filtered out; finished in 13.02s
+engine exit 0
+== digest-lookup-removed
+test a_bundle_another_live_candidate_names_is_kept_until_the_last_one ... FAILED
+test a_provider_capture_keeps_the_job_failed_while_the_bundle_is_cleared ... FAILED
+test an_unknown_bundle_schema_fails_the_job_on_every_round ... FAILED
+test a_failed_job_of_an_older_build_clears_the_bundle_when_resumed ... FAILED
+test another_namespace_neither_loses_its_bundle_nor_keeps_ours ... FAILED
+test every_candidate_and_bundle_version_is_cleared_by_digest_alone ... FAILED
+test retries_do_not_rewrite_a_cleared_bundle ... FAILED
+test paging_and_retry_reach_bundles_behind_more_than_128_dependents ... FAILED
+test result: FAILED. 1 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.24s
+error: test failed, to rerun pass `-p evo-storage --test cleanup_candidate_bundle`
+test the_closure_exception_admits_only_the_bundle_a_candidate_in_scope_names ... FAILED
+test result: FAILED. 18 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.88s
+error: test failed, to rerun pass `-p evo-storage --test control_plane_facts`
+error: 2 targets failed:
+storage exit 101
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 27 filtered out; finished in 12.65s
+engine exit 0
+== unknown-schema-skipped
+test an_unknown_bundle_schema_fails_the_job_on_every_round ... FAILED
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.04s
+error: test failed, to rerun pass `-p evo-storage --test cleanup_candidate_bundle`
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.55s
+error: 1 target failed:
+storage exit 101
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 27 filtered out; finished in 9.66s
+engine exit 0
+== namespace-dropped-shared
+test a_bundle_another_live_candidate_names_is_kept_until_the_last_one ... FAILED
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s
+error: test failed, to rerun pass `-p evo-storage --test cleanup_candidate_bundle`
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.36s
+error: 1 target failed:
+storage exit 101
+test a_shared_compiled_bundle_survives_until_its_last_candidate_is_cleaned ... FAILED
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 27 filtered out; finished in 7.09s
+error: test failed, to rerun pass `-p evo-engine --test formal_candidate_dependency_binding_v42`
+error: 1 target failed:
+engine exit 101
+== namespace-dropped-select
+test another_namespace_neither_loses_its_bundle_nor_keeps_ours ... FAILED
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.51s
+error: test failed, to rerun pass `-p evo-storage --test cleanup_candidate_bundle`
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.87s
+error: 1 target failed:
+storage exit 101
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 27 filtered out; finished in 12.34s
+engine exit 0
+== namespace-dropped-update
+test another_namespace_neither_loses_its_bundle_nor_keeps_ours ... FAILED
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.95s
+error: test failed, to rerun pass `-p evo-storage --test cleanup_candidate_bundle`
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 32.11s
+error: 1 target failed:
+storage exit 101
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 27 filtered out; finished in 13.46s
+engine exit 0
+== candidate-kind-not-shared
+test a_bundle_another_live_candidate_names_is_kept_until_the_last_one ... FAILED
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.21s
+error: test failed, to rerun pass `-p evo-storage --test cleanup_candidate_bundle`
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 32.42s
+error: 1 target failed:
+storage exit 101
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 27 filtered out; finished in 10.84s
+engine exit 0
+== capture-classified
+test a_provider_capture_keeps_the_job_failed_while_the_bundle_is_cleared ... FAILED
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.56s
+error: test failed, to rerun pass `-p evo-storage --test cleanup_candidate_bundle`
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.49s
+error: 1 target failed:
+storage exit 101
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 27 filtered out; finished in 17.23s
+engine exit 0

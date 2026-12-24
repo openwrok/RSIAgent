@@ -1,0 +1,54 @@
+    Blocking waiting for file lock on package cache
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/creg/chain/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 1m 08s
+     Running tests/activated_release_delivery_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/creg/target/debug/deps/activated_release_delivery_formal-b6289cd6efadba37)
+
+running 1 test
+STEP bootstrap ok
+STATE provider=rsia.registered_external_provider.v3
+STEP register_provider ok
+STEP register_meter ok
+STEP freeze_profile ok
+STEP empty_root ok
+STEP register_control ok
+PROBE staged through operator
+PROBE ticket evaluation-ticket-v4-0e54f4f6738de9241abe93a36ffa7a35ff18f7e24a3cee2573ec82200d86fc51 row=true expect e05-b54f57657ce727681521b6dc96a0cb9369b8eb90b319d586656644854f9df5ba
+STEP compiled record schema_version="rsia.authenticated_bundle.v3"
+STEP ticket ok id=evaluation-ticket-v4-0e54f4f6738de9241abe93a36ffa7a35ff18f7e24a3cee2573ec82200d86fc51
+FIRST principal-action-12f6aac4813 worker subject=rsia.release_candidate.v2 op=stage peer_pid=3317 authority_pid=3308
+FIRST principal-action-29c085c8fba admin subject=rsia.formal_profile_selection.v1 op=freeze_profile peer_pid=3219 authority_pid=3196
+FIRST principal-action-5231d0a3ab8 admin subject=rsia.registered_external_provider.v3 op=register_provider peer_pid=3149 authority_pid=3119
+FIRST principal-action-8b380daca15 admin subject=rsia.frozen_compiler_profile.v2 op=freeze_profile peer_pid=3219 authority_pid=3196
+FIRST principal-action-9df4b91c808 admin subject=rsia.registered_formal_host.v2 op=bootstrap peer_pid=3093 authority_pid=3068
+FIRST principal-action-a4f0363324e admin subject=rsia.formal_parent_selection.v1 op=empty_root peer_pid=3261 authority_pid=3244
+FIRST principal-action-b7e5a16993d admin subject=rsia.registered_resource_instrumentation.v1 op=register_meter peer_pid=3181 authority_pid=3165
+FIRST principal-action-ee7a61cb1f7 admin subject=rsia.empty_root_authorization.v1 op=empty_root peer_pid=3261 authority_pid=3244
+FIRST principal-action-fe76a66b3ba evaluator subject=rsia.typed_artifact_envelope.v1 op=register_control peer_pid=3297 authority_pid=3288
+BASE usable: Ok
+REPEAT register_provider: accepted audit 31 -> 34 objects 29 -> 29
+  AFTER register_provider usable: Ok
+REPEAT register_meter: accepted audit 31 -> 33 objects 29 -> 29
+  AFTER register_meter usable: Ok
+REPEAT freeze_profile: accepted audit 31 -> 36 objects 29 -> 29
+  AFTER freeze_profile usable: Ok
+REPEAT empty_root: accepted audit 31 -> 36 objects 29 -> 29
+  AFTER empty_root usable: Ok
+REPEAT stage: accepted audit 31 -> 32 objects 29 -> 29
+  AFTER stage usable: Ok
+BOOT ticketed db, new authority: Err("{\"reason\":\"forbidden\",\"status\":\"refused\"}") actions_equal=true usable: Ok
+BOOT same authority #1: status=Some(0) out={"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-2c823c98cc922472ac7e2d540a0a97c7f3d26a902ba914bd6cbdb282c2b9c401"}} err=
+BOOT same authority #1: actions=1 audit=5
+BOOT same authority #2: status=Some(0) out={"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-2c823c98cc922472ac7e2d540a0a97c7f3d26a902ba914bd6cbdb282c2b9c401"}} err=
+BOOT same authority #2: actions=1 audit=10
+  host action changed fields=[]
+BOOT same authority served: {"completed":2,"note":"Authentication does not replace formal evaluation, full costs or operator approval.","ordinary_p_eligible":false,"refused":0,"schema_version":"rsia.finite_principal_authority_run.v1"}
+BOOT new authority: Err("{\"reason\":\"forbidden\",\"status\":\"refused\"}") actions_equal=true audit=10
+STATE database directory uid=0 mode=700; host uid=10001 grader uid=0
+STEP execute (the authority's database) -> status=Some(2) stdout= stderr={"reason":"data_directory_insecure","status":"refused"}
+STEP execute reached the provider socket: false
+DIAGNOSIS execute (host-owned copy) -> status=Some(2) stdout= stderr={"reason":"internal","status":"refused"}
+DIAGNOSIS reached the provider socket: true
+test complete_host_chain ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 55.08s
+

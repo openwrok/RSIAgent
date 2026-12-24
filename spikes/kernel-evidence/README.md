@@ -1,4 +1,4 @@
-# Evidence for the kernel fixes plan2:A0A-16 and plan2:A0A-18
+# Evidence for the kernel fixes plan2:A0A-16, plan2:A0A-18 and plan2:A0A-19
 
 Real-chain runs that need root and two operating-system accounts, so they are not part of the test suite. This branch holds evidence only; no product code.
 
@@ -57,6 +57,23 @@ A provider registered as `rsia.registered_external_provider.v3` stores the SHA-2
 | `chain-unfixed-v1.txt`, `chain-fixed-v1.txt` | that chain with a v1 provider, up to the active release, without and with the change; both builds contain plan2:A0A-16 |
 | `chain-unfixed-source.txt`, `chain-fixed-source.txt` | the same with a v3 provider, up to the ticket |
 | `mutants.txt` | six mutants and the tests that catch them |
+| `chain-final-v1.txt`, `chain-final-source.txt`, `ruling-final.txt`, `mutants-final.txt`, `nonroot-lib-final.txt`, `nonroot-recovery-final.txt` | the same on commit `08d8c80`, where a kept action also leaves one audit row; twelve mutants. In `chain-*` the audit counts are higher than in `chain-fixed-*` for that reason |
 | `nonroot-*.txt`, `clean-recovery-*-1835008.txt` | library tests as an ordinary user; the stack-sensitive suite at the default stack (passes) and at 1.75 MiB (overflows with and without the change) |
+
+## a0a-19: cleanup of the compiled bundle record
+
+Commit `9dd14f0`, base `8b65e08`. These are test-suite runs, not a real chain.
+
+| File | Content |
+|---|---|
+| `new-storage.txt` | the new storage tests |
+| `run-mutants.txt`, `run-mutant-ns.txt`, `mutants/` | thirteen mutants and the tests that catch them; `mutants.py` and `run-mutants.sh` made them |
+| `workspace-changed.txt` | whole workspace as root; stopped at a two-hour limit |
+| `nonroot-changed.txt`, `nonroot-changed-rest.txt` | the rest as an ordinary user, in private mount namespaces; the first was stopped once |
+| `changed-trace-export.txt` | the trace export tests in a throwaway clone that hid the local changes from git, so the build named a clean commit it did not have |
+| `pristine-*.txt` | the unchanged code: all of `evo-storage` and ten `evo-engine` targets |
+| `storage-lib-*.txt`, `clippy.txt`, `doctests.txt`, `gates.txt` | library tests as root and as an ordinary user, and the static checks |
+
+Not finished: `streaming_verdicts_v42::batch_and_read_recompute_use_same_threshold` (over an hour here). The failed job of an older build is simulated by writing the plain bundle back.
 
 More runs, including recovery attempts on a damaged database, are on the branch `spike/p0-8-cleanup-gaps` under `spikes/p0-8/cleanup-gaps/evidence/`.

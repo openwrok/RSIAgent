@@ -1,0 +1,22 @@
+
+running 17 tests
+test a_failed_repair_leaves_its_failed_node_as_it_was_and_counts_as_the_replay_counts_it ... ok
+test a_recover_fact_is_held_to_a_repairable_failure_of_a_supported_kind ... ok
+test a_repair_that_ends_in_a_hard_failure_is_counted_as_the_replay_counts_it ... ok
+test a_repair_whose_target_is_gone_leaves_the_failed_node_as_it_was_and_ends_uncertain ... ok
+test a_repair_that_fails_again_in_a_repairable_way_is_offered_no_second_repair_and_the_world_stops ... ok
+test a_world_that_holds_a_repairable_failure_reads_every_dispatch_fact_or_names_the_one_it_cannot ... ok
+test a_claimed_recover_stays_legal_and_resumes_without_paying_again ... ok
+test a_failure_of_a_kind_that_cannot_be_repaired_is_offered_no_recover_and_stops_the_world ... ok
+test an_episode_is_repaired_once_whichever_of_its_failures_is_repaired ... ok
+test an_episode_that_spans_two_nodes_has_the_same_full_online_and_replay_prefix ... ok
+test bare_storage_rewrite_without_provenance_template_or_reset_receipt_offers_no_recover ... ok
+test an_uncertain_repair_leaves_its_failed_node_as_it_was_and_counts_as_the_replay_counts_it ... ok
+test a_valid_repair_leaves_its_failed_node_as_it_was_and_counts_as_the_replay_counts_it ... ok
+test rewriting_the_stored_counters_of_a_node_neither_gives_a_repair_back_nor_takes_one_away ... ok
+test v106_tampered_episode_provenance_revocation_and_env_drift_block_recover ... ok
+test a_world_without_a_repairable_failure_does_not_depend_on_its_dispatch_facts_being_readable ... ok
+test historical_two_repairs_are_counted_but_replay_rejects_the_second ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 51.19s
+

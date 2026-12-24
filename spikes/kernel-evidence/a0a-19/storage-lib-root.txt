@@ -1,0 +1,214 @@
+
+running 46 tests
+test current_host_raw_tests::schema_digests_match_exact_seven_frozen_migrations_on_disk ... ok
+test lifecycle::current_bound_request_cleanup_source_tests::both_bound_request_versions_require_the_exact_column_body_pair ... ok
+test lifecycle::current_bound_request_cleanup_source_tests::bound_request_cleanup_keeps_ambiguous_and_unreadable_sources_unknown ... ok
+test lifecycle::current_consolidation_proposal_schema_protection_tests::both_known_consolidation_versions_keep_restore_protection ... ok
+test lifecycle::publication_tests::atomic_backup_directory_race_has_exactly_one_winner ... ok
+test lifecycle::publication_tests::atomic_backup_publication_rejects_existing_empty_directory ... ok
+test owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced ... FAILED
+test owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement ... FAILED
+test owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded ... FAILED
+test owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused ... FAILED
+test owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected ... FAILED
+test owned_config_workspace::tests::uid_and_parent_policy_are_fixed ... FAILED
+test q03_publication_tests::q03_valid_now_and_revocation_share_the_write_transaction ... ok
+test lifecycle::backup_lifecycle_tests::backup_preparation_releases_pool_after_snapshot_for_lease_progress ... ok
+test lifecycle::backup_lifecycle_tests::backup_parent_fsync_failure_reports_real_publication_reference ... ok
+test revocation::tests::q03_strict_tombstone_checks_all_identity_fields ... ok
+test revocation::tests::q03_strict_tombstone_rejects_duplicate_decoded_keys ... ok
+test current_host_raw_tests::current_host_raw_decoder_preserves_namespace_kind_id_and_exact_dto ... ok
+test replay::tests::an_envelope_read_names_a_redacted_record_and_leaves_every_other_body_alone ... ok
+test revocation::tests::q03_other_kind_tombstone_keeps_upstream_check ... ok
+test revocation::tests::q03_upstream_walk_counts_intermediate_kinds_and_deduplicates_diamonds ... ok
+test tests::blob_directories_staging_and_members_have_explicit_private_modes ... ok
+test tests::audit_and_backup_survive_restart ... ok
+test tests::bounded_blob_write_preserves_legacy_limit_and_accepts_registered_projection_size ... ok
+test tests::bounded_blob_read_is_role_namespace_digest_and_size_scoped ... ok
+test tests::caches_detect_conflict_and_redaction ... ok
+test tests::completed_export_members_are_0400_and_directories_stay_0700 ... ok
+test tests::dependency_snapshots_isolate_namespace_edges_objects_and_tombstones ... ok
+test tests::dependency_snapshots_preserve_typed_cycles_diamonds_sort_and_fingerprints ... ok
+test tests::dependency_snapshots_refuse_missing_nonblob_and_tombstoned_ids ... ok
+test tests::cancelled_registered_write_removes_partial_private_temp ... ok
+test revocation::tests::q03_unreadable_or_overflowing_closure_fails_closed ... ok
+test tests::effective_uid_owner_rule_private_metadata_cases ... ok
+test tests::fts_chinese_and_injection ... ok
+test tests::namespaces_never_cross ... ok
+test tests::registered_blob_publish_is_fenced_by_prepared_owner_sources_and_watermark ... ok
+test tests::restart_cleans_unpublished_private_blob_staging ... ok
+test tests::revoke_edge_blocks_dependents_and_watermark_is_required ... ok
+test tests::rollback_is_atomic ... ok
+test tests::sealed_world_roundtrip ... ok
+test tests::sqlite_database_and_live_sidecars_are_private_under_loose_umask ... ok
+test tests::sticky_ancestor_rule_private_metadata_cases ... ok
+test tests::store_open_checks_permissions_before_cleanup_and_migrations ... ok
+test tests::dependency_snapshots_vm_lookup_ignores_unrelated_edges ... ok
+test tests::dependency_snapshots_vm_rejection_stops_before_long_chain_tail ... ok
+test tests::dependency_snapshots_accept_exact_limit_and_refuse_one_more ... ok
+
+failures:
+
+---- owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced stdout ----
+RSIA_AG174B_H2_CHILD_RESULT {"case":"partial_seal_read_failure","status":101,"stderr":"\nthread 'owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced' (21612) panicked at crates/evo-storage/src/lib.rs:9398:13:\nassertion `left != right` failed: H2 health requires the admitted non-root UID\n  left: 0\n right: 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n","stdout":"\nrunning 1 test\ntest owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced ... FAILED\n\nfailures:\n\nfailures:\n    owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s\n\n","success":false,"test":"owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced"}
+
+thread 'owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced' (21609) panicked at crates/evo-storage/src/lib.rs:9325:17:
+actual child failed: owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced::partial_seal_read_failure
+
+running 1 test
+test owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced ... FAILED
+
+failures:
+
+failures:
+    owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s
+
+
+
+thread 'owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced' (21612) panicked at crates/evo-storage/src/lib.rs:9398:13:
+assertion `left != right` failed: H2 health requires the admitted non-root UID
+  left: 0
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement stdout ----
+RSIA_AG174B_H2_CHILD_RESULT {"case":"rename_only","status":101,"stderr":"\nthread 'owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement' (21615) panicked at crates/evo-storage/src/lib.rs:9398:13:\nassertion `left != right` failed: H2 health requires the admitted non-root UID\n  left: 0\n right: 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n","stdout":"\nrunning 1 test\ntest owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement ... FAILED\n\nfailures:\n\nfailures:\n    owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s\n\n","success":false,"test":"owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement"}
+
+thread 'owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement' (21613) panicked at crates/evo-storage/src/lib.rs:9325:17:
+actual child failed: owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement::rename_only
+
+running 1 test
+test owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement ... FAILED
+
+failures:
+
+failures:
+    owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s
+
+
+
+thread 'owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement' (21615) panicked at crates/evo-storage/src/lib.rs:9398:13:
+assertion `left != right` failed: H2 health requires the admitted non-root UID
+  left: 0
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+---- owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded stdout ----
+RSIA_AG174B_H2_CHILD_RESULT {"case":"real_fd_buffer_memory_ledger","status":101,"stderr":"\nthread 'owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded' (21618) panicked at crates/evo-storage/src/lib.rs:9398:13:\nassertion `left != right` failed: H2 health requires the admitted non-root UID\n  left: 0\n right: 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n","stdout":"\nrunning 1 test\ntest owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded ... FAILED\n\nfailures:\n\nfailures:\n    owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s\n\n","success":false,"test":"owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded"}
+
+thread 'owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded' (21616) panicked at crates/evo-storage/src/lib.rs:9325:17:
+actual child failed: owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded::real_fd_buffer_memory_ledger
+
+running 1 test
+test owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded ... FAILED
+
+failures:
+
+failures:
+    owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s
+
+
+
+thread 'owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded' (21618) panicked at crates/evo-storage/src/lib.rs:9398:13:
+assertion `left != right` failed: H2 health requires the admitted non-root UID
+  left: 0
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+---- owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused stdout ----
+RSIA_AG174B_H2_CHILD_RESULT {"case":"symlink_before_create","status":101,"stderr":"\nthread 'owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused' (21621) panicked at crates/evo-storage/src/lib.rs:9398:13:\nassertion `left != right` failed: H2 health requires the admitted non-root UID\n  left: 0\n right: 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n","stdout":"\nrunning 1 test\ntest owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused ... FAILED\n\nfailures:\n\nfailures:\n    owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s\n\n","success":false,"test":"owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused"}
+
+thread 'owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused' (21619) panicked at crates/evo-storage/src/lib.rs:9325:17:
+actual child failed: owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused::symlink_before_create
+
+running 1 test
+test owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused ... FAILED
+
+failures:
+
+failures:
+    owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s
+
+
+
+thread 'owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused' (21621) panicked at crates/evo-storage/src/lib.rs:9398:13:
+assertion `left != right` failed: H2 health requires the admitted non-root UID
+  left: 0
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+---- owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected stdout ----
+RSIA_AG174B_H2_CHILD_RESULT {"case":"truncated","status":101,"stderr":"\nthread 'owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected' (21624) panicked at crates/evo-storage/src/lib.rs:9398:13:\nassertion `left != right` failed: H2 health requires the admitted non-root UID\n  left: 0\n right: 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n","stdout":"\nrunning 1 test\ntest owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected ... FAILED\n\nfailures:\n\nfailures:\n    owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s\n\n","success":false,"test":"owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected"}
+
+thread 'owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected' (21622) panicked at crates/evo-storage/src/lib.rs:9325:17:
+actual child failed: owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected::truncated
+
+running 1 test
+test owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected ... FAILED
+
+failures:
+
+failures:
+    owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s
+
+
+
+thread 'owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected' (21624) panicked at crates/evo-storage/src/lib.rs:9398:13:
+assertion `left != right` failed: H2 health requires the admitted non-root UID
+  left: 0
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+---- owned_config_workspace::tests::uid_and_parent_policy_are_fixed stdout ----
+RSIA_AG174B_H2_CHILD_RESULT {"case":"real_uid_and_fixed_parent","status":101,"stderr":"\nthread 'owned_config_workspace::tests::uid_and_parent_policy_are_fixed' (21627) panicked at crates/evo-storage/src/lib.rs:9398:13:\nassertion `left != right` failed: H2 health requires the admitted non-root UID\n  left: 0\n right: 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n","stdout":"\nrunning 1 test\ntest owned_config_workspace::tests::uid_and_parent_policy_are_fixed ... FAILED\n\nfailures:\n\nfailures:\n    owned_config_workspace::tests::uid_and_parent_policy_are_fixed\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s\n\n","success":false,"test":"owned_config_workspace::tests::uid_and_parent_policy_are_fixed"}
+
+thread 'owned_config_workspace::tests::uid_and_parent_policy_are_fixed' (21625) panicked at crates/evo-storage/src/lib.rs:9325:17:
+actual child failed: owned_config_workspace::tests::uid_and_parent_policy_are_fixed::real_uid_and_fixed_parent
+
+running 1 test
+test owned_config_workspace::tests::uid_and_parent_policy_are_fixed ... FAILED
+
+failures:
+
+failures:
+    owned_config_workspace::tests::uid_and_parent_policy_are_fixed
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.00s
+
+
+
+thread 'owned_config_workspace::tests::uid_and_parent_policy_are_fixed' (21627) panicked at crates/evo-storage/src/lib.rs:9398:13:
+assertion `left != right` failed: H2 health requires the admitted non-root UID
+  left: 0
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+
+failures:
+    owned_config_workspace::tests::partial_error_drop_unwind_and_residual_poison_are_fenced
+    owned_config_workspace::tests::preopened_identity_survives_or_rejects_path_replacement
+    owned_config_workspace::tests::resource_preflight_and_each_stage_fd_peak_are_bounded
+    owned_config_workspace::tests::symlink_hardlink_special_objects_are_refused
+    owned_config_workspace::tests::truncation_growth_and_origin_mismatch_are_detected
+    owned_config_workspace::tests::uid_and_parent_policy_are_fixed
+
+test result: FAILED. 40 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.91s
+
+exit 101

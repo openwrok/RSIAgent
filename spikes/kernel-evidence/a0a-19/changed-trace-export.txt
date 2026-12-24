@@ -1,0 +1,42 @@
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/clean19/alt/crates/evo-engine)
+   Compiling evo-storage v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/clean19/alt/crates/evo-storage)
+    Finished `test` profile [unoptimized] target(s) in 1m 16s
+     Running tests/trace_export_management_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/trace_export_management_v45-17c4df5e79d8bae1)
+
+running 7 tests
+test trace_export_admin_role_precedes_payload_and_source_observation ... ok
+test trace_export_prepublication_cancel_keeps_no_download ... ok
+test trace_export_progress_and_effect_use_same_fence ... ok
+test trace_export_restart_after_publish_recovers_exact_receipt ... ok
+test trace_export_same_key_changed_run_scope_conflicts_without_io ... ok
+test trace_export_same_job_replays_one_artifact ... ok
+test trace_export_stale_owner_cannot_complete_or_delete_published_tree ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.99s
+
+     Running tests/trace_export_roundtrip_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/trace_export_roundtrip_v45-edfc5036afe07674)
+
+running 5 tests
+test trace_export_native_pi_claude_and_unknown_boundaries_remain_separate ... ok
+test trace_export_roundtrip_does_not_create_formal_authority ... ok
+test trace_export_real_artifact_roundtrips_to_unverified_import ... ok
+test trace_export_truncated_or_redacted_coverage_is_not_claimed_complete ... ok
+test trace_export_normalized_content_sequence_roles_and_coverage_match ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+
+     Running tests/trace_export_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/trace_export_v45-8e701976ba70a4b5)
+
+running 8 tests
+test trace_export_legacy_opaque_run_never_becomes_native_events ... ok
+test trace_export_loads_actual_authorized_run_and_preserves_event_identity ... ok
+test trace_export_requires_frozen_native_event_shape_and_explicit_roles ... ok
+test trace_export_unknown_license_or_source_grant_is_refused ... ok
+test trace_export_uses_compiled_exporter_identity ... ok
+test trace_export_scans_manifest_paths_and_redaction_report_without_raw_snippets ... ok
+test trace_export_removes_forbidden_content_before_publication ... ok
+test trace_export_global_capacity_and_same_key_at_limit ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.44s
+
+exit 0

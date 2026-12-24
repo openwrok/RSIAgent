@@ -1,0 +1,72 @@
+   Compiling evo-storage v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/clean19/alt/crates/evo-storage)
+    Finished `test` profile [unoptimized] target(s) in 19.30s
+     Running tests/cleanup_candidate_bundle.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/cleanup_candidate_bundle-89555cb531b30969)
+
+running 9 tests
+test a_missing_digest_or_record_is_skipped ... ok
+test an_unknown_bundle_schema_fails_the_job_on_every_round ... ok
+test a_provider_capture_keeps_the_job_failed_while_the_bundle_is_cleared ... ok
+test another_namespace_neither_loses_its_bundle_nor_keeps_ours ... FAILED
+test a_failed_job_of_an_older_build_clears_the_bundle_when_resumed ... ok
+test retries_do_not_rewrite_a_cleared_bundle ... ok
+test every_candidate_and_bundle_version_is_cleared_by_digest_alone ... ok
+test a_bundle_another_live_candidate_names_is_kept_until_the_last_one ... ok
+test paging_and_retry_reach_bundles_behind_more_than_128_dependents ... ok
+
+failures:
+
+---- another_namespace_neither_loses_its_bundle_nor_keeps_ours stdout ----
+
+thread 'another_namespace_neither_loses_its_bundle_nor_keeps_ours' (19884) panicked at crates/evo-storage/tests/cleanup_candidate_bundle.rs:378:5:
+assertion `left == right` failed
+  left: [("{\"id\":\"formal-bundle-d1\",\"metadata\":{},\"original_digest\":\"e367d6d6cfc35ffba3e6864b497f19aa47372375a5bb1ce5b10bb823a0c552ad\",\"original_kind\":\"artifact\",\"original_schema\":\"rsia.authenticated_bundle.v3\",\"schema_version\":\"rsia.redacted.v1\",\"state\":\"source_revoked\"}", 2), ("{\"bundle\":{\"skill\":{\"content\":\"PRIVATE-SKILL-TEXT\"}},\"id\":\"formal-bundle-only-there\",\"schema_version\":\"rsia.authenticated_bundle.v3\"}", 1)]
+ right: [("{\"bundle\":{\"skill\":{\"content\":\"PRIVATE-SKILL-TEXT\"}},\"id\":\"formal-bundle-d1\",\"schema_version\":\"rsia.authenticated_bundle.v3\"}", 1), ("{\"bundle\":{\"skill\":{\"content\":\"PRIVATE-SKILL-TEXT\"}},\"id\":\"formal-bundle-only-there\",\"schema_version\":\"rsia.authenticated_bundle.v3\"}", 1)]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    another_namespace_neither_loses_its_bundle_nor_keeps_ours
+
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.95s
+
+error: test failed, to rerun pass `-p evo-storage --test cleanup_candidate_bundle`
+     Running tests/control_plane_facts.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/control_plane_facts-811438969b199178)
+
+running 19 tests
+test a_live_store_can_be_read_while_it_is_open ... ok
+test a_wal_left_behind_by_a_writer_is_honoured ... ok
+test a_database_that_is_not_the_compiled_migration_set_is_refused ... ok
+test current_version_table_classifies_legacy_invalid_unknown_and_lineage ... ok
+test a_corrupt_or_foreign_database_is_refused ... ok
+test current_and_legacy_consolidation_bodies_remain_protected_and_cleanable ... ok
+test facts_cover_watermarks_tombstones_protected_objects_and_root_budget_rows ... ok
+test equal_states_give_equal_facts_and_any_consumption_changes_them ... ok
+test current_host_restore_precision_fault_is_zero_write ... ok
+test known_compiler_content_is_redacted_while_binding_metadata_and_facts_survive ... ok
+test practice_v2_and_stage_v2_are_protected_and_cleanable ... ok
+test strict_json_rejects_duplicate_keys_at_any_depth_and_trailing_content ... ok
+test reading_never_writes_and_never_creates_a_file ... ok
+test the_exported_selectors_are_the_restore_scripts ... ok
+test future_compiler_record_versions_fail_closed_without_rewriting_their_bodies ... ok
+test unreadable_object_bodies_are_refused_like_the_restore_script ... ok
+test known_formal_history_is_cleanable_without_resetting_spend ... ok
+test unknown_inner_judgment_version_is_left_in_quarantine ... ok
+test the_closure_exception_admits_only_the_bundle_a_candidate_in_scope_names ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 32.11s
+
+error: 1 target failed:
+    `-p evo-storage --test cleanup_candidate_bundle`
+storage exit 101
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/clean19/alt/crates/evo-engine)
+   Compiling evo-storage v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/clean19/alt/crates/evo-storage)
+    Finished `test` profile [unoptimized] target(s) in 1m 45s
+     Running tests/formal_candidate_dependency_binding_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/clean19/target-alt/debug/deps/formal_candidate_dependency_binding_v42-6b55f98e2051d335)
+
+running 2 tests
+test revocation_cleanup_leaves_no_skill_text_of_a_staged_candidate ... ok
+test a_shared_compiled_bundle_survives_until_its_last_candidate_is_cleaned ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 27 filtered out; finished in 13.46s
+
+engine exit 0

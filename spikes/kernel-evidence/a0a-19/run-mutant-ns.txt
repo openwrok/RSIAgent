@@ -1,0 +1,9 @@
+== namespace-dropped-shared
+test another_namespace_neither_loses_its_bundle_nor_keeps_ours ... FAILED
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.76s
+error: test failed, to rerun pass `-p evo-storage --test cleanup_candidate_bundle`
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.43s
+error: 1 target failed:
+storage exit 101
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 27 filtered out; finished in 16.08s
+engine exit 0

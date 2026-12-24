@@ -1,0 +1,58 @@
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/creg/real/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 6.25s
+     Running tests/ruling_c_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/creg/target/debug/deps/ruling_c_formal-d30b23a957041f21)
+
+running 1 test
+PROBE staged through operator
+PROBE ticket evaluation-ticket-v4-dcd49e57224b8d79c6241a3a451e9eecb654d8d93161fcc3f934c38046d26031 row=true expect e05-060014ecbbb33dede0f382359a6828e4a6225e2eb7dbf35089aa0dca5c8c30a6
+test ruling_c_resend has been running for over 60 seconds
+PROBE executed 21
+PROBE graded
+PROBE finalize status=exit status: 0 out={"anchor_evidence_digest":"a3193d2f9c00cfc1381cdc1b6f59f7645d3926def6ef39d180c467eb42ed2212","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","candidate_bundle_digest":"b0bc3b4fc74d770623dc4665b1d9e5261f25b45043855ac62d327e603b59eb94","cost_evidence_scope": err=
+PROBE finalized
+C release/pointer nodes in issued closure: 0
+OP stage -> {"status":"complete","value":{"bundle":{"baseline_digest":"0399213fb33c29d77cf4904658eb4ec027a90bce6bd102c4f47276e7e70d89b2","compiler_version":"rsia.bundle_com
+C stage again after report: accepted=true changed=[] audit 106 -> 107
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+C approve after repeated stage: None
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+C active: prepare[activated] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+C closure nodes changed by approve/canary/activate: []
+OP empty_root -> {"status":"complete","value":"70734dc9323796ce74747f288acccffb9e10690999d4fb3b05f0dfda1fbf8d62"}
+C again empty_root: accepted=true err=None changed=[] audit 128 -> 133
+C after empty_root: prepare[again] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+OP register_provider -> {"status":"complete","value":null}
+C again register_provider: accepted=true err=None changed=[] audit 128 -> 131
+C after register_provider: prepare[again] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+OP register_meter -> {"status":"complete","value":null}
+C again register_meter: accepted=true err=None changed=[] audit 128 -> 130
+C after register_meter: prepare[again] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+OP freeze_profile -> {"status":"complete","value":null}
+C again freeze_profile: accepted=true err=None changed=[] audit 128 -> 133
+C after freeze_profile: prepare[again] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+OP bootstrap -> refused {"reason":"forbidden","status":"refused"}
+C again bootstrap: accepted=false err=Some("{\"reason\":\"forbidden\",\"status\":\"refused\"}") changed=[] audit 128 -> 128
+C after bootstrap: prepare[again] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+C again approve: accepted=true err=None changed=[] audit 128 -> 132
+C after approve: prepare[again] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+OP stage -> refused {"reason":"forbidden","status":"refused"}
+C again stage: accepted=false err=Some("{\"reason\":\"forbidden\",\"status\":\"refused\"}") changed=[] audit 128 -> 128
+C after stage: prepare[again] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+OP freeze_profile -> {"status":"complete","value":null}
+C freeze other registration: accepted=true changed=["rsia.formal_profile_selection.v1<-null", "rsia.observed_principal_action.v1<-\"artifact\""]
+C after other registration: prepare[other] -> Err Conflict("formal_candidate_dependency_binding_changed")
+OP freeze_profile -> {"status":"complete","value":null}
+C freeze original again: accepted=true changed=["rsia.observed_principal_action.v1<-\"artifact\""]
+C after original again: prepare[back] -> Err Conflict("formal_candidate_dependency_binding_changed")
+C action fields: actor,authenticated_request_digest,authority_executable_digest,authority_pid,authority_uid,credential_digest,host_digest,host_registration_id,id,namespace,operation,peer_gid,peer_pid,peer_uid,principal,principal_set_digest,role,schema_version,subject_content_digest,subject_id,subject_kind,uid
+OP empty_root -> refused {"reason":"forbidden","status":"refused"}
+C damaged action, empty_root again: accepted=false err=Some("{\"reason\":\"forbidden\",\"status\":\"refused\"}") audit 128 -> 128
+C authority (same bytes): running, socket=true
+C authority (other build): exited exit status: 2 out= err={"reason":"forbidden","status":"refused"}
+test ruling_c_resend ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 259.69s
+
