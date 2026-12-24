@@ -1,0 +1,125 @@
+baseline: df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6
+构建：产品 + steps/trial-d1-historical-reader.patch（试验，非修法）+ steps/trace-unsupported-dependency.patch（只打印）+ steps/resend-harness.patch（测试）。需 root、RUST_MIN_STACK=33554432。
+走法：重发 empty_root、暂存、批准、canary、激活、回滚走真实操作口；评分、finalize 走真实子进程；签票、开始执行、记回执、预算结算、封账、prepare、冻结运行读取在测试进程内直接调产品库函数；首批登记及其主体动作记录由测试直接写库；模型执行与捕获、资源计量与成本记录为模拟。
+两段：A 段首批主体动作记录全部为测试直接写库；B 段 empty_root 先经真实操作口发过。（probe_recover）
+
+===== A
+running 1 test
+    prepare[before-resend] -> Ok skills=1 contains_candidate_body=false limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+    pointer profile-pointer-ag09 epoch=1 active=release-711e35d1783d; release release-711e35d1783d active;
+OP empty_root -> {"status":"complete","value":"70734dc9323796ce74747f288acccffb9e10690999d4fb3b05f0dfda1fbf8d62"}
+trigger: resend empty_root -> "complete"
+    CHANGED principal-action-78a74477a52d5 operation="empty_root" subject="formal_parent":70734dc9323796ce74747f28
+        field authenticated_request_digest: "5d1391df707a3c3a6dd84a1ab48165a68e65d67bf08990cfe06892f27a58ef6d" -> "8fc91f8fc20b8cda4a287d2235d99ff9bedc30a6e58cb8ff7d3be4e751bb2298"
+        field authority_pid: 29177 -> 18587
+        field peer_gid: null -> 0
+        field peer_pid: null -> 18604
+    CHANGED principal-action-bc68402152cf2 operation="empty_root" subject="artifact":fixture-root-87402ab8e42
+        field authenticated_request_digest: "80e5d8635effbc5eb24c7f41543d4a69e26a22fbc179b61e79b129ff3b70d496" -> "8fc91f8fc20b8cda4a287d2235d99ff9bedc30a6e58cb8ff7d3be4e751bb2298"
+        field authority_pid: 29177 -> 18587
+        field peer_gid: null -> 0
+        field peer_pid: null -> 18604
+    prepare[after-resend] -> Err Conflict("formal_candidate_dependency_binding_changed")
+    pointer profile-pointer-ag09 epoch=1 active=release-711e35d1783d; release release-711e35d1783d active;
+OP empty_root -> {"status":"complete","value":"70734dc9323796ce74747f288acccffb9e10690999d4fb3b05f0dfda1fbf8d62"}
+again: resend empty_root -> "complete"
+    CHANGED principal-action-78a74477a52d5 operation="empty_root" subject="formal_parent":70734dc9323796ce74747f28
+        field authority_pid: 18587 -> 18617
+        field peer_pid: 18604 -> 18626
+    CHANGED principal-action-bc68402152cf2 operation="empty_root" subject="artifact":fixture-root-87402ab8e42
+        field authority_pid: 18587 -> 18617
+        field peer_pid: 18604 -> 18626
+    prepare[after-second-resend] -> Err Conflict("formal_candidate_dependency_binding_changed")
+    pointer profile-pointer-ag09 epoch=1 active=release-711e35d1783d; release release-711e35d1783d active;
+OP empty_root -> {"status":"complete","value":"70734dc9323796ce74747f288acccffb9e10690999d4fb3b05f0dfda1fbf8d62"}
+restarted: resend empty_root -> "complete"
+    CHANGED principal-action-78a74477a52d5 operation="empty_root" subject="formal_parent":70734dc9323796ce74747f28
+        field authority_pid: 18617 -> 18648
+        field peer_pid: 18626 -> 18657
+    CHANGED principal-action-bc68402152cf2 operation="empty_root" subject="artifact":fixture-root-87402ab8e42
+        field authority_pid: 18617 -> 18648
+        field peer_pid: 18626 -> 18657
+    prepare[after-restart] -> Err Conflict("formal_candidate_dependency_binding_changed")
+    pointer profile-pointer-ag09 epoch=1 active=release-711e35d1783d; release release-711e35d1783d active;
+OP rollback -> refused {"reason":"forbidden","status":"refused"}
+    rollback -> Err("{\"reason\":\"forbidden\",\"status\":\"refused\"}")
+    stage same candidate -> {"reason":"forbidden","status":"refused"}
+    prepare[after-restage] -> Err Conflict("formal_candidate_dependency_binding_changed")
+    pointer profile-pointer-ag09 epoch=1 active=release-711e35d1783d; release release-711e35d1783d active;
+OP approve -> refused {"reason":"forbidden","status":"refused"}
+    approve again -> {"reason":"forbidden","status":"refused"}
+    prepare[after-reapprove] -> Err Conflict("formal_candidate_dependency_binding_changed")
+    pointer profile-pointer-ag09 epoch=1 active=release-711e35d1783d; release release-711e35d1783d active;
+    prepare[two-before] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+    pointer profile-pointer-ag09 epoch=2 active=release-654c4c9bf63b; release release-654c4c9bf63b active; release release-711e35d1783d superseded;
+OP empty_root -> {"status":"complete","value":"70734dc9323796ce74747f288acccffb9e10690999d4fb3b05f0dfda1fbf8d62"}
+trigger: resend empty_root -> "complete"
+    CHANGED principal-action-78a74477a52d5 operation="empty_root" subject="formal_parent":70734dc9323796ce74747f28
+        field authenticated_request_digest: "5d1391df707a3c3a6dd84a1ab48165a68e65d67bf08990cfe06892f27a58ef6d" -> "8fc91f8fc20b8cda4a287d2235d99ff9bedc30a6e58cb8ff7d3be4e751bb2298"
+        field authority_pid: 29177 -> 18901
+        field peer_gid: null -> 0
+        field peer_pid: null -> 19005
+    CHANGED principal-action-bc68402152cf2 operation="empty_root" subject="artifact":fixture-root-87402ab8e42
+        field authenticated_request_digest: "80e5d8635effbc5eb24c7f41543d4a69e26a22fbc179b61e79b129ff3b70d496" -> "8fc91f8fc20b8cda4a287d2235d99ff9bedc30a6e58cb8ff7d3be4e751bb2298"
+        field authority_pid: 29177 -> 18901
+        field peer_gid: null -> 0
+        field peer_pid: null -> 19005
+    prepare[two-after-resend] -> Err Conflict("formal_candidate_dependency_binding_changed")
+    pointer profile-pointer-ag09 epoch=2 active=release-654c4c9bf63b; release release-654c4c9bf63b active; release release-711e35d1783d superseded;
+OP rollback -> refused {"reason":"forbidden","status":"refused"}
+    rollback -> {"reason":"forbidden","status":"refused"}
+    prepare[two-after-rollback] -> Err Conflict("formal_candidate_dependency_binding_changed")
+    pointer profile-pointer-ag09 epoch=2 active=release-654c4c9bf63b; release release-654c4c9bf63b active; release release-711e35d1783d superseded;
+test probe_recover ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 37.27s
+
+===== B（建库日志节选）
+REAL_ROOT empty_root over the operator socket, before anything is staged -> Ok(Object {"status": String("complete"), "value": String("70734dc9323796ce74747f288acccffb9e10690999d4fb3b05f0dfda1fbf8d62")})
+release 1 = release-873a5e7da7c3d649fe2c74f4c524c08d
+freeze under release 1: record_applied_request[frozen-r1] -> Ok release_id=Some("release-873a5e7da7c3d649fe2c74f4c524c08d") offered=["ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37"]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 262.65s
+===== B
+running 1 test
+    prepare[before-resend] -> Ok skills=1 contains_candidate_body=false limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+    pointer profile-pointer-ag09 epoch=1 active=release-873a5e7da7c3; release release-873a5e7da7c3 active;
+OP empty_root -> {"status":"complete","value":"70734dc9323796ce74747f288acccffb9e10690999d4fb3b05f0dfda1fbf8d62"}
+trigger: resend empty_root -> "complete"
+    CHANGED principal-action-78a74477a52d5 operation="empty_root" subject="formal_parent":70734dc9323796ce74747f28
+        field authority_pid: 22349 -> 27096
+        field peer_pid: 22362 -> 27112
+    CHANGED principal-action-bc68402152cf2 operation="empty_root" subject="artifact":fixture-root-87402ab8e42
+        field authority_pid: 22349 -> 27096
+        field peer_pid: 22362 -> 27112
+    prepare[after-resend] -> Err Conflict("formal_candidate_dependency_binding_changed")
+    pointer profile-pointer-ag09 epoch=1 active=release-873a5e7da7c3; release release-873a5e7da7c3 active;
+OP empty_root -> {"status":"complete","value":"70734dc9323796ce74747f288acccffb9e10690999d4fb3b05f0dfda1fbf8d62"}
+again: resend empty_root -> "complete"
+    CHANGED principal-action-78a74477a52d5 operation="empty_root" subject="formal_parent":70734dc9323796ce74747f28
+        field authority_pid: 27096 -> 27151
+        field peer_pid: 27112 -> 27166
+    CHANGED principal-action-bc68402152cf2 operation="empty_root" subject="artifact":fixture-root-87402ab8e42
+        field authority_pid: 27096 -> 27151
+        field peer_pid: 27112 -> 27166
+    prepare[after-second-resend] -> Err Conflict("formal_candidate_dependency_binding_changed")
+    pointer profile-pointer-ag09 epoch=1 active=release-873a5e7da7c3; release release-873a5e7da7c3 active;
+OP empty_root -> {"status":"complete","value":"70734dc9323796ce74747f288acccffb9e10690999d4fb3b05f0dfda1fbf8d62"}
+restarted: resend empty_root -> "complete"
+    CHANGED principal-action-78a74477a52d5 operation="empty_root" subject="formal_parent":70734dc9323796ce74747f28
+        field authority_pid: 27151 -> 27223
+        field peer_pid: 27166 -> 27241
+    CHANGED principal-action-bc68402152cf2 operation="empty_root" subject="artifact":fixture-root-87402ab8e42
+        field authority_pid: 27151 -> 27223
+        field peer_pid: 27166 -> 27241
+    prepare[after-restart] -> Err Conflict("formal_candidate_dependency_binding_changed")
+    pointer profile-pointer-ag09 epoch=1 active=release-873a5e7da7c3; release release-873a5e7da7c3 active;
+OP rollback -> refused {"reason":"forbidden","status":"refused"}
+    rollback -> Err("{\"reason\":\"forbidden\",\"status\":\"refused\"}")
+    stage same candidate -> {"reason":"forbidden","status":"refused"}
+    prepare[after-restage] -> Err Conflict("formal_candidate_dependency_binding_changed")
+    pointer profile-pointer-ag09 epoch=1 active=release-873a5e7da7c3; release release-873a5e7da7c3 active;
+OP approve -> refused {"reason":"forbidden","status":"refused"}
+    approve again -> {"reason":"forbidden","status":"refused"}
+    prepare[after-reapprove] -> Err Conflict("formal_candidate_dependency_binding_changed")
+    pointer profile-pointer-ag09 epoch=1 active=release-873a5e7da7c3; release release-873a5e7da7c3 active;
+test probe_recover ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 37.63s
