@@ -2922,3 +2922,168 @@ async fn formal_report_direct_tombstone_refuses_every_read_without_watermark_bum
         "{same_session:?}"
     );
 }
+
+// A0A-19: cleanup of a really staged candidate also clears the compiled bundle
+// record, which holds the same skill text.
+
+const SKILL: &str = "fixture skill";
+
+/// Every `table.column` of the whole database that holds the skill text.
+fn holding_skill(fx: &Fixture) -> String {
+    own_sqlite(
+        fx,
+        r#"
+import sqlite3,sys
+con=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+for (t,) in con.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall():
+    for c in con.execute('PRAGMA table_info("%s")'%t).fetchall():
+        n=con.execute('SELECT COUNT(*) FROM "%s" WHERE instr(CAST("%s" AS TEXT),?)>0'%(t,c[1]),(sys.argv[2],)).fetchone()[0]
+        if n: print(t+'.'+c[1])
+"#,
+        &[SKILL],
+    )
+}
+
+async fn revoke_and_clean(fx: &Fixture, source: &str) {
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let mut status = LifecycleStore::begin_revoke(
+        &admin,
+        &fx.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: source.into(),
+        },
+        "compiled bundle cleanup",
+        3000,
+    )
+    .await
+    .unwrap();
+    for step in 0..200 {
+        if status.state == evo_storage::lifecycle::CleanupState::Complete {
+            break;
+        }
+        status = LifecycleStore::cleanup_step(&admin, &fx.store, &status.job_id, 128, 3001 + step)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        status.state,
+        evo_storage::lifecycle::CleanupState::Complete,
+        "{status:?}"
+    );
+}
+
+/// A second candidate over the same bundle, from another source.
+async fn stage_from(fx: &Fixture, source_id: &str, watermark: i64) -> evo_core::Result<()> {
+    let proposer = Context::new("n", "proposer", Role::Worker).unwrap();
+    ReleaseStore::stage_current_bundle(
+        &proposer,
+        &fx.store,
+        StageBundleRequest {
+            candidate_id: "other-candidate".into(),
+            bundle: release_bundle(),
+            environment_digest: fx.holdout.manifest.environment_digest.clone(),
+            proposer_actor: proposer.actor().into(),
+            sources: vec![TypedSourceRef {
+                kind: "run".into(),
+                id: source_id.into(),
+                content_digest: source(source_id).trace.source_digest,
+            }],
+            revoke_watermark: watermark as u64,
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn compiled_record(fx: &Fixture) -> String {
+    let mut session = fx.store.session().await.unwrap();
+    let row = session
+        .object_row(
+            &fx.evaluator,
+            "artifact",
+            &format!("formal-bundle-{}", release_bundle().digest),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    session.commit().await.unwrap();
+    row.body
+}
+
+async fn assert_skill_cleared(fx: &Fixture) {
+    assert_eq!(holding_skill(fx), "");
+    let body: Value = serde_json::from_str(&compiled_record(fx).await).unwrap();
+    assert_eq!(body["schema_version"], "rsia.redacted.v1");
+    assert_eq!(body["original_schema"], "rsia.authenticated_bundle.v2");
+}
+
+#[tokio::test]
+async fn revocation_cleanup_leaves_no_skill_text_of_a_staged_candidate() {
+    for with_ticket in [false, true] {
+        let fx = prepared(2, true).await;
+        if with_ticket {
+            issue(&fx).await.unwrap();
+        }
+        assert!(holding_skill(&fx).contains("objects.body"));
+        assert!(compiled_record(&fx).await.contains(SKILL));
+        revoke_and_clean(&fx, "S2").await;
+        assert_skill_cleared(&fx).await;
+    }
+}
+
+#[tokio::test]
+async fn a_shared_compiled_bundle_survives_until_its_last_candidate_is_cleaned() {
+    let host = Context::new("n", "host", Role::Host).unwrap();
+    for first in ["S3", "S2"] {
+        let fx = ready(2, true).await;
+        store_trace_authority(&fx.store, &host, &source("S3"))
+            .await
+            .unwrap();
+        let mut session = fx.store.session().await.unwrap();
+        let watermark = session.watermark(&host).await.unwrap().unwrap().0;
+        session.commit().await.unwrap();
+        stage_from(&fx, "S3", watermark).await.unwrap();
+        finalize(&fx).await;
+        assert!(compiled_record(&fx).await.contains(SKILL));
+        let before = compiled_record(&fx).await;
+
+        revoke_and_clean(&fx, first).await;
+        assert_eq!(compiled_record(&fx).await, before, "{first}");
+        // The surviving candidate is refused as it is without this cleanup, not
+        // by an internal error over a cleared record.
+        if first == "S3" {
+            assert_changed_reads(&fx, "source revoke watermark changed").await;
+        } else {
+            let mut session = fx.store.session().await.unwrap();
+            let read = evo_engine::compiler::verify_current_bundle_in_session(
+                &mut session,
+                &fx.evaluator,
+                &release_bundle().digest,
+                &fx.holdout.manifest.environment_digest,
+                watermark as u64,
+            )
+            .await
+            .err();
+            drop(session);
+            let stage = stage_from(&fx, "S3", watermark).await.err();
+            for error in [read, stage] {
+                assert!(
+                    matches!(error, Some(Error::Conflict(ref text)) if text == "full P/B profile/environment/version/capability binding mismatch"),
+                    "{error:?}"
+                );
+            }
+        }
+        assert_eq!(
+            own_sqlite(
+                &fx,
+                "import sqlite3,sys\nprint(sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True).execute(\"SELECT COUNT(*) FROM revoke_cleanup_events WHERE event_kind='shared_bundle_preserved'\").fetchone()[0])",
+                &[],
+            ),
+            "1\n"
+        );
+
+        revoke_and_clean(&fx, if first == "S3" { "S2" } else { "S3" }).await;
+        assert_skill_cleared(&fx).await;
+    }
+}
