@@ -1,0 +1,19 @@
+
+running 1 test
+REV before: prepare Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+REV child compile [control, before any change]
+REV child of the old release: compile inputs ok, v3 providers in its closure ["fixture-provider-7a45bde3d58b76e5bfd1d5e9b25b69bc2497db2b3327b77db1f1c470fafb2733"] (old "fixture-provider-7a45bde3d58b76e5bfd1d5e9b25b69bc2497db2b3327b77db1f1c470fafb2733")
+OP register_provider -> {"status":"complete","value":null}
+REV register second provider -> Ok(String("complete"))
+REV after second provider: prepare Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+OP freeze_profile -> {"status":"complete","value":null}
+REV freeze new version -> Ok(String("complete"))
+REV after freeze: prepare Err Conflict("formal_candidate_dependency_binding_changed")
+REV after freeze: frozen run -> Err(Conflict("formal_candidate_dependency_binding_changed"))
+REV child compile [after]
+REV child of the old release: compile inputs -> Err Conflict("typed content dependency cycle")
+test r_refreeze ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 28.39s
+
+rc=0

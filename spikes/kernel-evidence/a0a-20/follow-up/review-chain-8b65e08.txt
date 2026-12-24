@@ -1,0 +1,46 @@
+
+running 1 test
+STEP bootstrap ok
+STATE provider=rsia.registered_external_provider.v3
+STEP register_provider ok
+STEP register_meter ok
+STEP freeze_profile ok
+STEP empty_root ok
+STEP register_control ok
+PROBE staged through operator
+PROBE ticket evaluation-ticket-v4-c090fe1d7b93388f4e3dfbccfd0dee4ac9b915d8ce784e6cab5e11b1759779df row=true expect e05-673262cca76dd7e9b9e06988895af938fcc3015c8dd7fce695b9853136ea9568
+STEP compiled record schema_version="rsia.authenticated_bundle.v3"
+STEP ticket ok id=evaluation-ticket-v4-c090fe1d7b93388f4e3dfbccfd0dee4ac9b915d8ce784e6cab5e11b1759779df
+STATE database directory uid=0 mode=700; host uid=10001 grader uid=0
+STEP execute (the authority's database) -> status=Some(2) stdout= stderr={"reason":"data_directory_insecure","status":"refused"}
+STEP execute reached the provider socket: false
+DIAGNOSIS execute (host-owned copy) -> status=Some(2) stdout= stderr={"reason":"internal","status":"refused"}
+DIAGNOSIS reached the provider socket: true
+IMITATED begin: provider executions and captures, resource-meter records, episode cost
+test complete_host_chain has been running for over 60 seconds
+PROBE executed 21
+PROBE graded
+IMITATED end
+STEP finalize (binary, grader) status=Some(0) stderr=
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"cbc7ca8336ab5a793ecbb53f0ddc92cd41b1170a83e7f59f8f8245f9a52e9bda","bundle_
+STEP approve ok release=release-f5a0a35c988448d568aa306814eb12b8
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"cbc7ca8336ab5a793ecbb53f0ddc92cd41b1170a83e7f59f8f8245f9a52e9bda","bundle_
+STEP canary ok
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"cbc7ca8336ab5a793ecbb53f0ddc92cd41b1170a83e7f59f8f8245f9a52e9bda","bundle_
+STEP activate ok
+STEP [activated] stored record schema_version=rsia.authenticated_bundle.v3
+STEP [activated] prepare -> Err Conflict("compiled bundle restored with stale inputs")
+
+thread 'complete_host_chain' (21242) panicked at crates/evo-engine/tests/activated_release_delivery_formal.rs:2943:73:
+called `Option::unwrap()` on a `None` value
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test complete_host_chain ... FAILED
+
+failures:
+
+failures:
+    complete_host_chain
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 283.38s
+
+rc=101

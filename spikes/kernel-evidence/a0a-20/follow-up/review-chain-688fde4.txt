@@ -1,0 +1,39 @@
+
+running 1 test
+STEP bootstrap ok
+STATE provider=rsia.registered_external_provider.v3
+STEP register_provider ok
+STEP register_meter ok
+STEP freeze_profile ok
+STEP empty_root ok
+STEP register_control ok
+PROBE staged through operator
+PROBE ticket evaluation-ticket-v4-95584c73a6c0a54924a032de018a9af91a4ab43a2a34042488d755752fa81319 row=true expect e05-4af1d64f1383a5442bcc1aae03bcd5b0519fac8053c161eaf9a2801dc532936a
+STEP compiled record schema_version="rsia.authenticated_bundle.v3"
+STEP ticket ok id=evaluation-ticket-v4-95584c73a6c0a54924a032de018a9af91a4ab43a2a34042488d755752fa81319
+STATE database directory uid=0 mode=700; host uid=10001 grader uid=0
+STEP execute (the authority's database) -> status=Some(2) stdout= stderr={"reason":"data_directory_insecure","status":"refused"}
+STEP execute reached the provider socket: false
+DIAGNOSIS execute (host-owned copy) -> status=Some(2) stdout= stderr={"reason":"internal","status":"refused"}
+DIAGNOSIS reached the provider socket: true
+IMITATED begin: provider executions and captures, resource-meter records, episode cost
+test complete_host_chain has been running for over 60 seconds
+PROBE executed 21
+PROBE graded
+IMITATED end
+STEP finalize (binary, grader) status=Some(0) stderr=
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"e34ea007a0593151eff61f7fde87ff5fa9f7657eef9ac9c49bd2dcf4ff3487e4","bundle_
+STEP approve ok release=release-738eb967926936fdce7b6339e9217000
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"e34ea007a0593151eff61f7fde87ff5fa9f7657eef9ac9c49bd2dcf4ff3487e4","bundle_
+STEP canary ok
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"e34ea007a0593151eff61f7fde87ff5fa9f7657eef9ac9c49bd2dcf4ff3487e4","bundle_
+STEP activate ok
+STEP [activated] stored record schema_version=rsia.authenticated_bundle.v3
+STEP [activated] prepare -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+STEP [activated] read frozen run ok release_id=Some("release-738eb967926936fdce7b6339e9217000") bundle_matches=true
+STEP [activated] record_applied_request ok
+test complete_host_chain ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 268.52s
+
+rc=0
