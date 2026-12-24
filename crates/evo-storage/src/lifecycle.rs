@@ -4548,7 +4548,8 @@ async fn redact_candidate_bundle(
     let Some(body) = body else {
         return Ok(());
     };
-    let value = parse_strict_json(&body)?;
+    // SQLite accepts bodies the strict parser refuses: those are unknown too.
+    let value = parse_strict_json(&body).unwrap_or_default();
     match value["schema_version"].as_str() {
         Some("rsia.redacted.v1") => return Ok(()),
         Some(

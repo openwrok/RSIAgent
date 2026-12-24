@@ -356,6 +356,45 @@ async fn an_unknown_bundle_schema_fails_the_job_on_every_round() {
 }
 
 #[tokio::test]
+async fn a_bundle_body_the_strict_parser_refuses_fails_the_job_and_clears_the_candidate() {
+    let fx = Fixture::new().await;
+    fx.source("n", "S").await;
+    fx.bundle("n", "d1", BUNDLE_V3).await;
+    fx.candidate("artifact", "c1", V2, "d1", "S").await;
+    // A duplicate key: valid for SQLite, so it can be stored.
+    let body = format!(
+        r#"{{"id":"formal-bundle-d1","schema_version":"{BUNDLE_V3}","schema_version":"{BUNDLE_V3}","bundle":{{"skill":{{"content":"{TEXT}"}}}}}}"#
+    );
+    let mut connection =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&fx.path))
+            .await
+            .unwrap();
+    sqlx::query("UPDATE objects SET body=? WHERE namespace='n' AND id='formal-bundle-d1'")
+        .bind(&body)
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    let before = fx.row("n", "formal-bundle-d1").await;
+    assert_eq!(before.0, body);
+    assert!(!fx.holding_text().await.is_empty());
+    let job = fx.begin("S").await.job_id;
+    for _ in 0..2 {
+        let status = fx.drive(&job).await.0;
+        assert_eq!(status.state, CleanupState::Failed, "{status:?}");
+        assert_eq!(
+            status.last_error.as_deref(),
+            Some("blocked_unknown_scope:candidate_bundle_schema")
+        );
+        assert_eq!(fx.value("c1").await["schema_version"], "rsia.redacted.v1");
+        assert_eq!(fx.row("n", "formal-bundle-d1").await, before);
+    }
+    fx.bundle("n", "d1", BUNDLE_V3).await;
+    assert_eq!(fx.drive(&job).await.0.state, CleanupState::Complete);
+    assert_eq!(fx.holding_text().await, Vec::<String>::new());
+}
+
+#[tokio::test]
 async fn another_namespace_neither_loses_its_bundle_nor_keeps_ours() {
     let fx = Fixture::new().await;
     fx.source("n", "S").await;

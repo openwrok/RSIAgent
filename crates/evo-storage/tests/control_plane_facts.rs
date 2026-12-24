@@ -2141,26 +2141,75 @@ async fn the_closure_exception_admits_only_the_bundle_a_candidate_in_scope_names
         .iter()
         .find(|row| row[1][id_at][1] == hex(&bundle))
         .unwrap();
-    // Decoys that only look like the excepted record: another digest, and the
-    // same id in another namespace.
-    for (rowid, at, value) in [
-        ("900001", id_at, format!("formal-bundle-{}", "0".repeat(64))),
-        ("900002", namespace_at, "another-namespace".to_owned()),
+    // Forged rows. `namers` stay unchanged in both images and name a digest
+    // without earning the exception; the last two borrow the real candidate's
+    // identity, which is inside the closure.
+    let [zero, one, two] = ["0", "1", "2"].map(|digit| digit.repeat(64));
+    let forge =
+        |rowid: &str, kind: &str, id: &str, namespace: &str, body: Option<serde_json::Value>| {
+            let mut forged = row.clone();
+            forged[0] = json!(rowid);
+            for (at, value) in [
+                (column("kind"), kind),
+                (id_at, id),
+                (namespace_at, namespace),
+            ] {
+                forged[1][at] = json!(["text", hex(value)]);
+            }
+            if let Some(body) = body {
+                forged[1][body_at] = json!(["text", hex(&body.to_string())]);
+            }
+            forged
+        };
+    let names =
+        |schema: &str, digest: &str| Some(json!({"schema_version":schema,"bundle_digest":digest}));
+    let current = "rsia.release_candidate.v2";
+    let namers = [
+        // Outside the closure.
+        forge(
+            "900101",
+            "artifact",
+            "outside-candidate",
+            namespace,
+            names(current, &zero),
+        ),
+        // Not a release candidate.
+        forge(
+            "900102",
+            "artifact",
+            candidate,
+            namespace,
+            names("rsia.release_candidate.v99", &one),
+        ),
+        // Another namespace.
+        forge(
+            "900103",
+            "artifact",
+            candidate,
+            "another-namespace",
+            names(current, &two),
+        ),
+    ];
+    // Records that only look like the excepted one, each rewritten by cleanup.
+    let named = |digest: &str| format!("formal-bundle-{digest}");
+    for decoy in [
+        forge("900001", "artifact", &named(&zero), namespace, None),
+        forge("900002", "artifact", &named(&one), namespace, None),
+        forge("900003", "artifact", &named(&two), namespace, None),
+        forge("900004", "artifact", &bundle, "another-namespace", None),
+        forge("900005", "candidate", &bundle, namespace, None),
     ] {
-        let mut decoy = row.clone();
-        decoy[0] = json!(rowid);
-        decoy[1][at] = json!(["text", hex(&value)]);
         let mut rewritten = decoy.clone();
         rewritten[1][body_at] = json!(["text", hex("{}")]);
         let (mut forged_before, mut forged_after) = (before.clone(), after.clone());
-        forged_before["tables"][table]["rows"]
-            .as_array_mut()
-            .unwrap()
-            .push(decoy);
-        forged_after["tables"][table]["rows"]
-            .as_array_mut()
-            .unwrap()
-            .push(rewritten);
+        for (image, last) in [
+            (&mut forged_before, &decoy),
+            (&mut forged_after, &rewritten),
+        ] {
+            let rows = image["tables"][table]["rows"].as_array_mut().unwrap();
+            rows.extend(namers.iter().cloned());
+            rows.push(last.clone());
+        }
         let refused = std::panic::catch_unwind(|| {
             ag163_preserves_original_rows(&forged_before, &forged_after)
         })
@@ -2168,7 +2217,8 @@ async fn the_closure_exception_admits_only_the_bundle_a_candidate_in_scope_names
         assert_eq!(
             refused.downcast_ref::<&str>().copied(),
             Some("cleanup rewrote an object outside the actual original source closure"),
-            "{value}"
+            "{}",
+            decoy[0]
         );
     }
     // Every object cleanup left alone, rewritten one at a time.
