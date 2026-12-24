@@ -219,7 +219,7 @@
     {
       "id": "N9-outcome-row-l1l2-schema",
       "path": "schemas/outcome-row-l1l2.schema.json",
-      "sha256": "919a1f5f279b97cb3a440797927faf23f8a79db62f1aaaef07bd978e4332cd85",
+      "sha256": "1cbd3aee780046265d3992c530b66016404dd0be81f94133fab2a1a20224e85a",
       "anchors": [
         "plan2:RV-101",
         "plan2:D-105"
@@ -235,7 +235,7 @@
     {
       "id": "N9-outcome-row-schema",
       "path": "schemas/outcome-row.schema.json",
-      "sha256": "69cedc8d959db2f946c655efbee05618c8b52f8ba05583dd4e98a2db5cba5a68",
+      "sha256": "9b3832d882a086c7a5c5372511a671450c8fb180796495b236cf85eb0648ce1e",
       "anchors": [
         "plan2:D-116",
         "plan2:D-105",
