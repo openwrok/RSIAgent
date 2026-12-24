@@ -13,7 +13,7 @@
     {
       "id": "N5-def-extraction-rules",
       "path": "extraction-rules.json",
-      "sha256": "56feb1baa4f6ac963a7c4e0bc234fb2b217ba1c5d5303c2b96d8a5f8ee5b8231",
+      "sha256": "71f6f98ec9efc795b859f5ba3d79b80af1a977e763768c35e537bb75b970f11a",
       "anchors": [
         "plan2:AM-11",
         "plan2:D-64",
@@ -266,7 +266,7 @@
     {
       "id": "N5-schema-memory-policy-enablement.v1",
       "path": "schemas/memory-policy-enablement.v1.schema.json",
-      "sha256": "2b0533562202a2f6c570bc14652201059fb8e16262be8f60882180facc05d087",
+      "sha256": "a60ce7866d852637204cb859f78ef3e055ad5224f9e78ce586f132689c065cc7",
       "anchors": [
         "plan2:AM-51",
         "plan2:D-93"

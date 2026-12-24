@@ -5,6 +5,26 @@
     "plan2:RV-69",
     "plan2:RV-66"
   ],
+  "processing_order": [
+    "tripwire_detect_raw_bytes",
+    "echo_strip",
+    "tripwire_redact",
+    "tool_substance_gate",
+    "structured_parse",
+    "utf8_truncate",
+    "short_write_transaction"
+  ],
+  "processing_order_x_note": "只列顶层步骤；候选复查见 candidate_recheck",
+  "candidate_recheck": {
+    "within": "structured_parse",
+    "scan": [
+      "body",
+      "subject",
+      "qualifier"
+    ],
+    "on_hit": "drop_candidate",
+    "gap_reason_form": "output_tripwire:<rule_id>"
+  },
   "gate": {
     "kinds": [
       "tool_result",
@@ -58,6 +78,27 @@
       "may_be_fix_side": true
     }
   },
+  "fix_condition": {
+    "same": "normalized_command",
+    "sequence": [
+      "failed",
+      "succeeded"
+    ],
+    "between_any_of": [
+      "edit",
+      "file_change"
+    ]
+  },
+  "fix_qualifier": {
+    "source": "failed_run",
+    "fallback": [
+      "first_diagnostic_line",
+      "last_structured_line",
+      "no_candidate"
+    ]
+  },
+  "path_without_diff_attachment": "no_candidate",
+  "path_not_in_diff_attachment": "no_candidate",
   "structured_line_classes": [
     "diagnostic",
     "file_line_location",

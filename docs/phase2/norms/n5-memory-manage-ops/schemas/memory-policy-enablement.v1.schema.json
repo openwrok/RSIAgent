@@ -43,7 +43,8 @@
     },
     "policy_digest": {},
     "policy": {
-      "x-see": "n2-resolved-bundle/schemas/memory-policy.v1.schema.json"
+      "x-see": "n2-resolved-bundle/schemas/memory-policy.v1.schema.json",
+      "x-note": "完整形状另按所指 schema 校验"
     },
     "report_sha256": {},
     "benefit_evidence": {
@@ -105,6 +106,61 @@
         "properties": {
           "report_sha256": {
             "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "const": "enable"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "then": {
+        "properties": {
+          "policy_digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "policy": {
+            "type": "object",
+            "required": [
+              "schema"
+            ],
+            "properties": {
+              "schema": {
+                "const": "rsia.memory_policy.v1"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "const": "enable"
+          },
+          "benefit_evidence": {
+            "const": "report"
+          }
+        },
+        "required": [
+          "action",
+          "benefit_evidence"
+        ]
+      },
+      "then": {
+        "properties": {
+          "report_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
           }
         }
       }
