@@ -1,0 +1,51 @@
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/ruling/K/d/repo/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 56.38s
+     Running tests/ruling_k_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/ruling/K/d/target/debug/deps/ruling_k_formal-6ffbc58358b0a123)
+
+running 1 test
+PROBE staged through operator
+PROBE ticket evaluation-ticket-v4-dcd49e57224b8d79c6241a3a451e9eecb654d8d93161fcc3f934c38046d26031 row=true expect e05-060014ecbbb33dede0f382359a6828e4a6225e2eb7dbf35089aa0dca5c8c30a6
+test ruling_k_real_authority has been running for over 60 seconds
+PROBE executed 21
+PROBE graded
+PROBE finalize status=exit status: 0 out={"anchor_evidence_digest":"b75bf377088712d84a5ccc9fd27dbd870cfca8fd2ccb698b823190c1673cd895","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","candidate_bundle_digest":"b0bc3b4fc74d770623dc4665b1d9e5261f25b45043855ac62d327e603b59eb94","cost_evidence_scope": err=
+PROBE finalized
+K record schema "rsia.authenticated_bundle.v2" authority schema "rsia.issued_formal_authority.v3"
+K authority keys ["billing_scope", "candidate_bundle_digest", "candidate_id", "closure", "closure_roots", "compiler_binding", "environment_digest", "episode_cost_digest", "grader_captures", "host_registration_id", "id", "issued_by", "principal_set_digest", "provider_captures", "raw_report_digest", "report_id", "report_principal_action_id", "root_seal_digest", "schema_version", "ticket_digest", "watermark"]
+K compiler_binding == bundle record binding: true
+K binding nodes 15 edges 21 authority nodes 205 edges 442; not covered nodes 0 edges 0
+K authority has formal-bundle-b0bc3b4fc74d770623dc4665b1d9e5261f25b45043855ac62d327e603b59eb94: true
+K authority has compiler-binding-ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37: false
+K authority has ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37: true
+K closure live before: true
+K changed artifact "rsia.registered_resource_instrumentation.v1" ag095-meter -> Some(Conflict("stored authority schema is unreadable; quarantine"))
+K changed artifact "rsia.registered_formal_host.v1" fixture-host-registration-87402ab8e423f1cb3c23 -> Some(Conflict("missing authenticated content authorization; quarantine"))
+K changed artifact "rsia.frozen_compiler_profile.v1" fixture-profile-87402ab8e423f1cb3c2342cdc8a795 -> Some(Conflict("stored authority schema is unreadable; quarantine"))
+K changed artifact "rsia.registered_external_provider.v1" fixture-provider-87402ab8e423f1cb3c2342cdc8a79 -> Some(Conflict("stored authority schema is unreadable; quarantine"))
+K changed artifact "rsia.empty_root_authorization.v1" fixture-root-87402ab8e423f1cb3c2342cdc8a795a92 -> Some(Conflict("missing authenticated content authorization; quarantine"))
+K changed artifact "rsia.formal_principal_set_observation.v1" formal-principals-fixture-host-registration-87 -> Some(Conflict("stored authority schema is unreadable; quarantine"))
+K changed artifact "rsia.formal_profile_selection.v1" formal-profile-ag095-profile -> Some(Conflict("stored authority schema is unreadable; quarantine"))
+K changed artifact "rsia.observed_principal_action.v1" principal-action-283d8ce74fd0a2b812a7844a9a7b7 -> Some(Conflict("missing authenticated content authorization; quarantine"))
+K changed artifact "rsia.observed_principal_action.v1" principal-action-29c085c8fbac3b56332851a801196 -> Some(Conflict("stored authority schema is unreadable; quarantine"))
+K changed artifact "rsia.observed_principal_action.v1" principal-action-31caee18228e99e04f595bbdfae30 -> Some(Conflict("missing authenticated content authorization; quarantine"))
+K changed artifact "rsia.observed_principal_action.v1" principal-action-52a9de38244b8314ac704590d94f3 -> Some(Conflict("missing authenticated content authorization; quarantine"))
+K changed artifact "rsia.observed_principal_action.v1" principal-action-78a74477a52d568febb1b93ef40b3 -> Some(Conflict("missing authenticated content authorization; quarantine"))
+K changed artifact "rsia.observed_principal_action.v1" principal-action-b7e5a16993dc3cb2c8d63e1e4f8b0 -> Some(Conflict("missing authenticated content authorization; quarantine"))
+K changed artifact "rsia.observed_principal_action.v1" principal-action-bc68402152cf240a9a26cd7147656 -> Some(Conflict("missing authenticated content authorization; quarantine"))
+K changed formal_parent "rsia.formal_parent_selection.v1" 70734dc9323796ce74747f288acccffb9e10690999d4fb -> Some(Conflict("stored authority schema is unreadable; quarantine"))
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+K with post-check in activate: profile-pointer-ag095-profile epoch=1 active=release-e8abfd538f74b8ff25303304575be181
+K prepare[activated] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+K bundle record edited (pointer digest, seal kept): prepare[tampered] -> Err Conflict("formal_candidate_dependency_binding_changed")
+K bundle record edited (whole binding = live value, valid seal): prepare[tampered] -> Err Conflict("formal_candidate_dependency_binding_changed")
+OP empty_root -> {"status":"complete","value":"70734dc9323796ce74747f288acccffb9e10690999d4fb3b05f0dfda1fbf8d62"}
+K empty_root re-sent after activation: accepted
+K after re-send: prepare[resent] -> Err Conflict("formal_candidate_dependency_binding_changed")
+K re-send changed node "rsia.observed_principal_action.v1" "principal-action-78a74477a52d568febb1b93ef40b3975a2a6f6997ed80a4f02d5a025282c77bd" subject "formal_parent" "70734dc9323796ce74747f288acccffb9e10690999d4fb3b05f0dfda1fbf8d62"
+K re-send changed node "rsia.observed_principal_action.v1" "principal-action-bc68402152cf240a9a26cd714765607066a337dbc3ede093ee812b15725f55c4" subject "artifact" "fixture-root-87402ab8e423f1cb3c2342cdc8a795a9231f0358db5794178057bdcf44f2ef91"
+test ruling_k_real_authority ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 203.91s
+

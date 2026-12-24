@@ -1,0 +1,25 @@
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/d1check/src/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 55.67s
+     Running tests/activated_release_delivery_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/d1check/target/debug/deps/activated_release_delivery_formal-b6289cd6efadba37)
+
+running 1 test
+STEP bootstrap ok
+STATE provider=rsia.registered_external_provider.v1
+STEP register_provider ok
+STEP register_meter ok
+STEP freeze_profile ok
+STEP empty_root ok
+STEP register_control ok
+PROBE staged through operator
+PROBE ticket evaluation-ticket-v4-1d71143c09f492a9d80250fb8fb468f863a20f7e695298f43fe6d924e0b193a5 row=true expect e05-d35b5e7cc3ba9f2c9b1fc3f9f62e50e6cf085b228db5623e6bc8f1c12c178bb6
+STEP compiled record schema_version="rsia.authenticated_bundle.v3"
+STEP ticket ok id=evaluation-ticket-v4-1d71143c09f492a9d80250fb8fb468f863a20f7e695298f43fe6d924e0b193a5
+STATE database directory uid=0 mode=700; host uid=10001 grader uid=0
+STEP execute (the authority's database) -> status=Some(2) stdout= stderr={"reason":"data_directory_insecure","status":"refused"}
+STEP execute reached the provider socket: false
+DIAGNOSIS execute (host-owned copy) -> status=Some(2) stdout= stderr={"reason":"conflict","status":"refused"}
+DIAGNOSIS reached the provider socket: false
+test complete_host_chain_until_first_refusal ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 29.45s
+

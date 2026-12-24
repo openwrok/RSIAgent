@@ -1,0 +1,13 @@
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/d1check/src/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 52.48s
+     Running tests/activated_release_delivery_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/d1check/target/debug/deps/activated_release_delivery_formal-b6289cd6efadba37)
+
+running 1 test
+STEP [snapshot] stored record schema_version=rsia.authenticated_bundle.v3
+STEP [snapshot] prepare -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+STEP [snapshot] read frozen run ok release_id=Some("release-182e65cd75abad5999162493f16ef866") bundle_matches=true
+STEP [snapshot] record_applied_request ok
+test complete_host_snapshot_prepare ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 12.90s
+
