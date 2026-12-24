@@ -1,0 +1,325 @@
+baseline: df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6
+步骤的走法：暂存、批准、canary、激活走真实操作口；评分、finalize 走真实子进程；签票、开始执行、记回执、预算结算、封账、prepare、撤权与清理（LifecycleCoordinator 或管理作业，见各段）在测试进程内直接调产品库函数；首批登记及其主体动作记录由测试直接写库；模型执行与捕获、资源计量与成本记录为模拟。
+建库所用构建：产品 + steps/trial-d1-historical-reader.patch（试验，非修法；仅为让首个发布能 prepare 一次）。清理所用构建见各段：产品，或再叠加
+  steps/control-allow-four-redact.patch（只作对照）
+  steps/control-allow-capture-redact-three-preserve.patch（只作对照）
+测试代码：steps/cleanup-harness.patch。需 root、RUST_MIN_STACK=33554432；PROBE_STATE 指向 probe_first_release 产出的库。撤的是候选自己的来源 S1。
+可达性：本文件涉及的记录在签票之后的执行、评分、签发阶段才写出；自带的 formal_local_host 走不到执行，因此只影响自写宿主代码，或手工改过主库属主的部署。
+删改后留在空闲页与 WAL 里的字节是账本已写明不声明的项（docs/implementation-ledger.md:3074）。
+表中 NODE 行的 BLOCKED 指该节点历史上有过 blocked 事件；record_kind=artifact 表示正文已被换成撤销占位。
+
+===== 产品构建（cargo test --test cleanup_gaps_formal -- probe_bytes --nocapture；撤销前的命中为阳性对照）
+  files:
+    ag095.sqlite3          bytes=1773568   candidate-body=52 source-S1-text=2 source-S1-byte-array=2 raw-provider-response=0 raw-provider-response-escaped=84
+    ag095.sqlite3-shm      bytes=32768     candidate-body=0 source-S1-text=0 source-S1-byte-array=0 raw-provider-response=0 raw-provider-response-escaped=0
+    ag095.sqlite3-wal      bytes=0         candidate-body=0 source-S1-text=0 source-S1-byte-array=0 raw-provider-response=0 raw-provider-response-escaped=0
+  rows (term, table, column, kind, schema, record_kind):
+    source-S1-text idempotency response n=1 e.g. {"request_key": "S1", "operation": "optimization.source"}
+    source-S1-byte-array idempotency response n=1 e.g. {"request_key": "S1", "operation": "optimization.source"}
+    candidate-body idempotency response n=1 e.g. {"request_key": "frozen-r1", "operation": "service.prepare"}
+    candidate-body root_budget_calls request_artifact_body n=21 e.g. {"billing_scope": "billing-1", "call_id": "formal-call-7b0d0f86057169ad88147194f1ea6766", "state": "finalized"}
+    raw-provider-response-escaped root_budget_calls transport_artifact_body n=42 e.g. {"billing_scope": "billing-1", "call_id": "formal-call-7b0d0f86057169ad88147194f1ea6766", "state": "finalized"}
+    source-S1-text objects body run rsia.optimization.source.v1 n=1 e.g. S1
+        direct edges -> [] ; runs reachable through edges: ['S1']
+    source-S1-byte-array objects body run rsia.optimization.source.v1 n=1 e.g. S1
+        direct edges -> [] ; runs reachable through edges: ['S1']
+    candidate-body objects body artifact rsia.authenticated_bundle.v2 n=1 e.g. formal-bundle-b0bc3b4fc74d770623dc4665b1d9e5261f25b45043855ac62d327e603b59eb94
+        direct edges -> ['artifact:ag095-meter', 'artifact:fixture-host-registration-87', 'artifact:fixture-profile-87402ab8e423', 'artifact:fixture-provider-87402ab8e42', 'artifact:fixture-root-87402ab8e423f1c', 'artifact:formal-principals-fixture-ho'] (+9) ; runs reachable through edges: []
+    candidate-body objects body artifact rsia.release_candidate.v2 n=1 e.g. ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37
+        direct edges -> ['artifact:compiler-binding-f7b974b3283', 'artifact:formal-bundle-b0bc3b4fc74d77', 'artifact:principal-action-12f6aac4813', 'run:S1', 'run:S2'] ; runs reachable through edges: ['S1', 'S2']
+    raw-provider-response-escaped objects body artifact rsia.actual_formal_provider_capture.v1 n=42 e.g. formal-capture-b55b8ad00fd461012c08c0381317054c
+        direct edges -> ['artifact:ee0d9386066e152b94902b121e73', 'artifact:fixture-host-registration-87', 'artifact:fixture-provider-87402ab8e42'] ; runs reachable through edges: ['S1', 'S2']
+    candidate-body objects body artifact rsia.typed_artifact_envelope.v1 evaluation_resource_evidence_v1 n=1 e.g. e05-6733c3848c2f8adcc73d22a6b73f612019e42fc8261b3b743973dfb446d57e9a
+        direct edges -> ['artifact:e05-060014ecbbb33dede0f38235'] ; runs reachable through edges: ['S1', 'S2']
+    candidate-body objects body artifact rsia.run_application.v3 n=1 e.g. run-snapshot-v3-run-ad2a6559959d94fa3406d303
+        direct edges -> ['artifact:reference-surface', 'release:release-711e35d1783d8b034691'] ; runs reachable through edges: ['S1', 'S2']
+('failed', 128, 'blocked_unknown_scope:artifact:rsia.actual_formal_provider_capture.v1:', 29)
+  files:
+    ag095.sqlite3          bytes=1773568   candidate-body=52 source-S1-text=2 source-S1-byte-array=2 raw-provider-response=0 raw-provider-response-escaped=84
+    ag095.sqlite3-shm      bytes=32768     candidate-body=0 source-S1-text=0 source-S1-byte-array=0 raw-provider-response=0 raw-provider-response-escaped=0
+    ag095.sqlite3-wal      bytes=444992    candidate-body=8 source-S1-text=1 source-S1-byte-array=2 raw-provider-response=0 raw-provider-response-escaped=0
+  wal_checkpoint(TRUNCATE) -> (0, 0, 0)
+  files:
+    ag095.sqlite3          bytes=1859584   candidate-body=31 source-S1-text=1 source-S1-byte-array=2 raw-provider-response=0 raw-provider-response-escaped=42
+  rows (term, table, column, kind, schema, record_kind):
+    candidate-body idempotency response n=1 e.g. {"request_key": "frozen-r1", "operation": "service.prepare"}
+    candidate-body objects body artifact rsia.authenticated_bundle.v2 n=1 e.g. formal-bundle-b0bc3b4fc74d770623dc4665b1d9e5261f25b45043855ac62d327e603b59eb94
+        direct edges -> ['artifact:ag095-meter', 'artifact:fixture-host-registration-87', 'artifact:fixture-profile-87402ab8e423', 'artifact:fixture-provider-87402ab8e42', 'artifact:fixture-root-87402ab8e423f1c', 'artifact:formal-principals-fixture-ho'] (+9) ; runs reachable through edges: []
+    raw-provider-response-escaped objects body artifact rsia.actual_formal_provider_capture.v1 n=42 e.g. formal-capture-b55b8ad00fd461012c08c0381317054c
+        direct edges -> ['artifact:ee0d9386066e152b94902b121e73', 'artifact:fixture-host-registration-87', 'artifact:fixture-provider-87402ab8e42'] ; runs reachable through edges: ['S1', 'S2']
+    candidate-body objects body artifact rsia.run_application.v3 n=1 e.g. run-snapshot-v3-run-ad2a6559959d94fa3406d303
+        direct edges -> ['artifact:reference-surface', 'release:release-711e35d1783d8b034691'] ; runs reachable through edges: ['S1', 'S2']
+  NODE ('BLOCKED', 'artifact', 'rsia.actual_formal_provider_capture.v1', '') n=42 e.g. formal-capture-034241b8d6781f568e47a2e67
+  NODE ('BLOCKED', 'artifact', 'rsia.issued_formal_authority.v3', '') n=1 e.g. formal-authority-evaluation-ticket-v4-dc
+  NODE ('NOT-EXPANDED', 'artifact', 'rsia.run_application.v3', '') n=1 e.g. run-snapshot-v3-run-ad2a6559959d94fa3406
+  NODE ('NOT-EXPANDED', 'artifact', 'rsia.typed_artifact_envelope.v1', 'execution_receipt_v2') n=7 e.g. e05-e2ef8b0b019375385a0eb32ceb162480a9a7
+  NODE ('NOT-EXPANDED', 'artifact', 'rsia.typed_artifact_envelope.v1', 'independent_grader_receipt_v2') n=20 e.g. e05-81f5af2a617ff7395df9ec420be7e389ba86
+  NODE ('NOT-EXPANDED', 'formal_parent', 'rsia.formal_parent_selection.v1', '') n=1 e.g. b0bc3b4fc74d770623dc4665b1d9e5261f25b450
+  NODE ('no-event', 'artifact', 'rsia.typed_artifact_envelope.v1', 'artifact') n=1 e.g. e05-6733c3848c2f8adcc73d22a6b73f612019e4
+  NODE ('no-event', 'run', '', '') n=1 e.g. S1
+  NODE ('preserved', 'artifact', 'rsia.budget_call_ref.v1', '') n=42 e.g. budget-ref-3dcfc20d1d5c046e2fe8a29757c3b
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_ticket_v2') n=1 e.g. e05-060014ecbbb33dede0f382359a6828e4a622
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'execution_receipt_v2') n=35 e.g. e05-01d86a93b8019438fbb7b8042601740b2d7d
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'formal_evaluation_v2') n=1 e.g. e05-b3477fc91bbe9fb391bab2280e9fc07218b4
+  NODE ('preserved', 'release', 'rsia.persistent_release.v1', '') n=1 e.g. release-711e35d1783d8b0346916ee52d93bfaa
+  NODE ('redacted', 'artifact', 'rsia.release_candidate.v2', 'artifact') n=1 e.g. ee0d9386066e152b94902b121e73a7ec5e324927
+prepare[after-cleanup] -> Err Internal
+test probe_bytes ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.54s
+
+===== 对照：四类记redact（cargo test --test cleanup_gaps_formal -- probe_bytes --nocapture；撤销前的命中为阳性对照）
+  files:
+    ag095.sqlite3          bytes=1773568   candidate-body=52 source-S1-text=2 source-S1-byte-array=2 raw-provider-response=0 raw-provider-response-escaped=84
+    ag095.sqlite3-shm      bytes=32768     candidate-body=0 source-S1-text=0 source-S1-byte-array=0 raw-provider-response=0 raw-provider-response-escaped=0
+    ag095.sqlite3-wal      bytes=0         candidate-body=0 source-S1-text=0 source-S1-byte-array=0 raw-provider-response=0 raw-provider-response-escaped=0
+  rows (term, table, column, kind, schema, record_kind):
+    source-S1-text idempotency response n=1 e.g. {"request_key": "S1", "operation": "optimization.source"}
+    source-S1-byte-array idempotency response n=1 e.g. {"request_key": "S1", "operation": "optimization.source"}
+    candidate-body idempotency response n=1 e.g. {"request_key": "frozen-r1", "operation": "service.prepare"}
+    candidate-body root_budget_calls request_artifact_body n=21 e.g. {"billing_scope": "billing-1", "call_id": "formal-call-7b0d0f86057169ad88147194f1ea6766", "state": "finalized"}
+    raw-provider-response-escaped root_budget_calls transport_artifact_body n=42 e.g. {"billing_scope": "billing-1", "call_id": "formal-call-7b0d0f86057169ad88147194f1ea6766", "state": "finalized"}
+    source-S1-text objects body run rsia.optimization.source.v1 n=1 e.g. S1
+        direct edges -> [] ; runs reachable through edges: ['S1']
+    source-S1-byte-array objects body run rsia.optimization.source.v1 n=1 e.g. S1
+        direct edges -> [] ; runs reachable through edges: ['S1']
+    candidate-body objects body artifact rsia.authenticated_bundle.v2 n=1 e.g. formal-bundle-b0bc3b4fc74d770623dc4665b1d9e5261f25b45043855ac62d327e603b59eb94
+        direct edges -> ['artifact:ag095-meter', 'artifact:fixture-host-registration-87', 'artifact:fixture-profile-87402ab8e423', 'artifact:fixture-provider-87402ab8e42', 'artifact:fixture-root-87402ab8e423f1c', 'artifact:formal-principals-fixture-ho'] (+9) ; runs reachable through edges: []
+    candidate-body objects body artifact rsia.release_candidate.v2 n=1 e.g. ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37
+        direct edges -> ['artifact:compiler-binding-f7b974b3283', 'artifact:formal-bundle-b0bc3b4fc74d77', 'artifact:principal-action-12f6aac4813', 'run:S1', 'run:S2'] ; runs reachable through edges: ['S1', 'S2']
+    raw-provider-response-escaped objects body artifact rsia.actual_formal_provider_capture.v1 n=42 e.g. formal-capture-b55b8ad00fd461012c08c0381317054c
+        direct edges -> ['artifact:ee0d9386066e152b94902b121e73', 'artifact:fixture-host-registration-87', 'artifact:fixture-provider-87402ab8e42'] ; runs reachable through edges: ['S1', 'S2']
+    candidate-body objects body artifact rsia.typed_artifact_envelope.v1 evaluation_resource_evidence_v1 n=1 e.g. e05-6733c3848c2f8adcc73d22a6b73f612019e42fc8261b3b743973dfb446d57e9a
+        direct edges -> ['artifact:e05-060014ecbbb33dede0f38235'] ; runs reachable through edges: ['S1', 'S2']
+    candidate-body objects body artifact rsia.run_application.v3 n=1 e.g. run-snapshot-v3-run-ad2a6559959d94fa3406d303
+        direct edges -> ['artifact:reference-surface', 'release:release-711e35d1783d8b034691'] ; runs reachable through edges: ['S1', 'S2']
+('complete', 181, None, 0)
+  files:
+    ag095.sqlite3          bytes=1773568   candidate-body=52 source-S1-text=2 source-S1-byte-array=2 raw-provider-response=0 raw-provider-response-escaped=84
+    ag095.sqlite3-shm      bytes=32768     candidate-body=0 source-S1-text=0 source-S1-byte-array=0 raw-provider-response=0 raw-provider-response-escaped=0
+    ag095.sqlite3-wal      bytes=721032    candidate-body=11 source-S1-text=1 source-S1-byte-array=3 raw-provider-response=0 raw-provider-response-escaped=11
+  wal_checkpoint(TRUNCATE) -> (0, 0, 0)
+  files:
+    ag095.sqlite3          bytes=1777664   candidate-body=28 source-S1-text=1 source-S1-byte-array=2 raw-provider-response=0 raw-provider-response-escaped=10
+  rows (term, table, column, kind, schema, record_kind):
+    candidate-body objects body artifact rsia.authenticated_bundle.v2 n=1 e.g. formal-bundle-b0bc3b4fc74d770623dc4665b1d9e5261f25b45043855ac62d327e603b59eb94
+        direct edges -> ['artifact:ag095-meter', 'artifact:fixture-host-registration-87', 'artifact:fixture-profile-87402ab8e423', 'artifact:fixture-provider-87402ab8e42', 'artifact:fixture-root-87402ab8e423f1c', 'artifact:formal-principals-fixture-ho'] (+9) ; runs reachable through edges: []
+  NODE ('no-event', 'artifact', 'rsia.typed_artifact_envelope.v1', 'artifact') n=1 e.g. e05-6733c3848c2f8adcc73d22a6b73f612019e4
+  NODE ('no-event', 'run', '', '') n=1 e.g. S1
+  NODE ('preserved', 'artifact', 'rsia.budget_call_ref.v1', '') n=42 e.g. budget-ref-3dcfc20d1d5c046e2fe8a29757c3b
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_ticket_v2') n=1 e.g. e05-060014ecbbb33dede0f382359a6828e4a622
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'execution_receipt_v2') n=42 e.g. e05-01d86a93b8019438fbb7b8042601740b2d7d
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'formal_evaluation_v2') n=1 e.g. e05-b3477fc91bbe9fb391bab2280e9fc07218b4
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'independent_grader_receipt_v2') n=21 e.g. e05-81f5af2a617ff7395df9ec420be7e389ba86
+  NODE ('preserved', 'release', 'rsia.persistent_release.v1', '') n=1 e.g. release-711e35d1783d8b0346916ee52d93bfaa
+  NODE ('redacted', 'artifact', 'rsia.actual_formal_provider_capture.v1', 'artifact') n=42 e.g. formal-capture-034241b8d6781f568e47a2e67
+  NODE ('redacted', 'artifact', 'rsia.independent_grade_capture.v1', 'artifact') n=21 e.g. formal-grade-36d874cb6e48ef06ee2c253e5a1
+  NODE ('redacted', 'artifact', 'rsia.issued_formal_authority.v3', 'artifact') n=1 e.g. formal-authority-evaluation-ticket-v4-dc
+  NODE ('redacted', 'artifact', 'rsia.monitoring.environment.v2', 'artifact') n=1 e.g. monitor-env-diag-46f4339be82f2471b4640fb
+  NODE ('redacted', 'artifact', 'rsia.redacted.v1', 'artifact') n=1 e.g. run-ad2a6559959d94fa3406d303
+  NODE ('redacted', 'artifact', 'rsia.release_candidate.v2', 'artifact') n=1 e.g. ee0d9386066e152b94902b121e73a7ec5e324927
+  NODE ('redacted', 'artifact', 'rsia.run_application.v3', 'artifact') n=1 e.g. run-snapshot-v3-run-ad2a6559959d94fa3406
+  NODE ('redacted', 'formal_parent', 'rsia.formal_parent_selection.v1', 'formal_parent') n=1 e.g. b0bc3b4fc74d770623dc4665b1d9e5261f25b450
+prepare[after-cleanup] -> Err Internal
+test probe_bytes ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.54s
+
+===== 对照：capture记redact，其余三类记preserve（cargo test --test cleanup_gaps_formal -- probe_bytes --nocapture；撤销前的命中为阳性对照）
+  files:
+    ag095.sqlite3          bytes=1773568   candidate-body=52 source-S1-text=2 source-S1-byte-array=2 raw-provider-response=0 raw-provider-response-escaped=84
+    ag095.sqlite3-shm      bytes=32768     candidate-body=0 source-S1-text=0 source-S1-byte-array=0 raw-provider-response=0 raw-provider-response-escaped=0
+    ag095.sqlite3-wal      bytes=0         candidate-body=0 source-S1-text=0 source-S1-byte-array=0 raw-provider-response=0 raw-provider-response-escaped=0
+  rows (term, table, column, kind, schema, record_kind):
+    source-S1-text idempotency response n=1 e.g. {"request_key": "S1", "operation": "optimization.source"}
+    source-S1-byte-array idempotency response n=1 e.g. {"request_key": "S1", "operation": "optimization.source"}
+    candidate-body idempotency response n=1 e.g. {"request_key": "frozen-r1", "operation": "service.prepare"}
+    candidate-body root_budget_calls request_artifact_body n=21 e.g. {"billing_scope": "billing-1", "call_id": "formal-call-7b0d0f86057169ad88147194f1ea6766", "state": "finalized"}
+    raw-provider-response-escaped root_budget_calls transport_artifact_body n=42 e.g. {"billing_scope": "billing-1", "call_id": "formal-call-7b0d0f86057169ad88147194f1ea6766", "state": "finalized"}
+    source-S1-text objects body run rsia.optimization.source.v1 n=1 e.g. S1
+        direct edges -> [] ; runs reachable through edges: ['S1']
+    source-S1-byte-array objects body run rsia.optimization.source.v1 n=1 e.g. S1
+        direct edges -> [] ; runs reachable through edges: ['S1']
+    candidate-body objects body artifact rsia.authenticated_bundle.v2 n=1 e.g. formal-bundle-b0bc3b4fc74d770623dc4665b1d9e5261f25b45043855ac62d327e603b59eb94
+        direct edges -> ['artifact:ag095-meter', 'artifact:fixture-host-registration-87', 'artifact:fixture-profile-87402ab8e423', 'artifact:fixture-provider-87402ab8e42', 'artifact:fixture-root-87402ab8e423f1c', 'artifact:formal-principals-fixture-ho'] (+9) ; runs reachable through edges: []
+    candidate-body objects body artifact rsia.release_candidate.v2 n=1 e.g. ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37
+        direct edges -> ['artifact:compiler-binding-f7b974b3283', 'artifact:formal-bundle-b0bc3b4fc74d77', 'artifact:principal-action-12f6aac4813', 'run:S1', 'run:S2'] ; runs reachable through edges: ['S1', 'S2']
+    raw-provider-response-escaped objects body artifact rsia.actual_formal_provider_capture.v1 n=42 e.g. formal-capture-b55b8ad00fd461012c08c0381317054c
+        direct edges -> ['artifact:ee0d9386066e152b94902b121e73', 'artifact:fixture-host-registration-87', 'artifact:fixture-provider-87402ab8e42'] ; runs reachable through edges: ['S1', 'S2']
+    candidate-body objects body artifact rsia.typed_artifact_envelope.v1 evaluation_resource_evidence_v1 n=1 e.g. e05-6733c3848c2f8adcc73d22a6b73f612019e42fc8261b3b743973dfb446d57e9a
+        direct edges -> ['artifact:e05-060014ecbbb33dede0f38235'] ; runs reachable through edges: ['S1', 'S2']
+    candidate-body objects body artifact rsia.run_application.v3 n=1 e.g. run-snapshot-v3-run-ad2a6559959d94fa3406d303
+        direct edges -> ['artifact:reference-surface', 'release:release-711e35d1783d8b034691'] ; runs reachable through edges: ['S1', 'S2']
+('complete', 181, None, 0)
+  files:
+    ag095.sqlite3          bytes=1773568   candidate-body=52 source-S1-text=2 source-S1-byte-array=2 raw-provider-response=0 raw-provider-response-escaped=84
+    ag095.sqlite3-shm      bytes=32768     candidate-body=0 source-S1-text=0 source-S1-byte-array=0 raw-provider-response=0 raw-provider-response-escaped=0
+    ag095.sqlite3-wal      bytes=671592    candidate-body=9 source-S1-text=1 source-S1-byte-array=3 raw-provider-response=0 raw-provider-response-escaped=9
+  wal_checkpoint(TRUNCATE) -> (0, 0, 0)
+  files:
+    ag095.sqlite3          bytes=1859584   candidate-body=26 source-S1-text=1 source-S1-byte-array=2 raw-provider-response=0 raw-provider-response-escaped=9
+  rows (term, table, column, kind, schema, record_kind):
+    candidate-body objects body artifact rsia.authenticated_bundle.v2 n=1 e.g. formal-bundle-b0bc3b4fc74d770623dc4665b1d9e5261f25b45043855ac62d327e603b59eb94
+        direct edges -> ['artifact:ag095-meter', 'artifact:fixture-host-registration-87', 'artifact:fixture-profile-87402ab8e423', 'artifact:fixture-provider-87402ab8e42', 'artifact:fixture-root-87402ab8e423f1c', 'artifact:formal-principals-fixture-ho'] (+9) ; runs reachable through edges: []
+  NODE ('no-event', 'artifact', 'rsia.typed_artifact_envelope.v1', 'artifact') n=1 e.g. e05-6733c3848c2f8adcc73d22a6b73f612019e4
+  NODE ('no-event', 'run', '', '') n=1 e.g. S1
+  NODE ('preserved', 'artifact', 'rsia.budget_call_ref.v1', '') n=42 e.g. budget-ref-3dcfc20d1d5c046e2fe8a29757c3b
+  NODE ('preserved', 'artifact', 'rsia.independent_grade_capture.v1', '') n=21 e.g. formal-grade-36d874cb6e48ef06ee2c253e5a1
+  NODE ('preserved', 'artifact', 'rsia.issued_formal_authority.v3', '') n=1 e.g. formal-authority-evaluation-ticket-v4-dc
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_ticket_v2') n=1 e.g. e05-060014ecbbb33dede0f382359a6828e4a622
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'execution_receipt_v2') n=42 e.g. e05-01d86a93b8019438fbb7b8042601740b2d7d
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'formal_evaluation_v2') n=1 e.g. e05-b3477fc91bbe9fb391bab2280e9fc07218b4
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'independent_grader_receipt_v2') n=21 e.g. e05-81f5af2a617ff7395df9ec420be7e389ba86
+  NODE ('preserved', 'formal_parent', 'rsia.formal_parent_selection.v1', '') n=1 e.g. b0bc3b4fc74d770623dc4665b1d9e5261f25b450
+  NODE ('preserved', 'release', 'rsia.persistent_release.v1', '') n=1 e.g. release-711e35d1783d8b0346916ee52d93bfaa
+  NODE ('redacted', 'artifact', 'rsia.actual_formal_provider_capture.v1', 'artifact') n=42 e.g. formal-capture-034241b8d6781f568e47a2e67
+  NODE ('redacted', 'artifact', 'rsia.monitoring.environment.v2', 'artifact') n=1 e.g. monitor-env-diag-46f4339be82f2471b4640fb
+  NODE ('redacted', 'artifact', 'rsia.redacted.v1', 'artifact') n=1 e.g. run-ad2a6559959d94fa3406d303
+  NODE ('redacted', 'artifact', 'rsia.release_candidate.v2', 'artifact') n=1 e.g. ee0d9386066e152b94902b121e73a7ec5e324927
+  NODE ('redacted', 'artifact', 'rsia.run_application.v3', 'artifact') n=1 e.g. run-snapshot-v3-run-ad2a6559959d94fa3406
+prepare[after-cleanup] -> Err Internal
+test probe_bytes ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 1.00s
+
+===== 产品构建停住的旧作业（probe_make_failed：management source.revoke + cleanup.continue）
+source.revoke(S1) -> state="succeeded" step="source_revoked" error_code=null result={"cleanup_job_id":"revoke-33d27a1fcdfb7da4f4083f2db0d6d4a5","cleanup_state":"pending","result":"source_revoked","source_id":"S1","source_kind":"run","watermark_seq":2}
+cleanup.continue x1 -> kernel state=failed; last page: state="blocked" step="cleanup_continued" error_code="blocked_unknown_scope" result={"cleanup_job_id":"revoke-33d27a1fcdfb7da4f4083f2db0d6d4a5","cleanup_state":"failed","pending_nodes":29,"processed_nodes":128,"result":"cleanup_continued","source_id":"S1","source_kind":"run","watermark_seq":2}
+kernel (state, processed, last_error, pending) = ('failed', 128, 'blocked_unknown_scope:artifact:rsia.actual_formal_provider_capture.v1:', 29)  job=revoke-33d27a1fcdfb7
+
+===== 旧作业换对照构建 redact，库1（probe_old_job；库2另含第二代发布，来源 S3 未撤）
+   continue#0 -> state="succeeded" step="cleanup_continued" error_code=null result={"cleanup_job_id":"revoke-33d27a1fcdfb7da4f4083f2db0d6d4a5","cleanup_state":"running","pending_nodes":29,"processed_nodes":128,"result":"cleanup_continued","source_id":"S1","source_kind":"run","watermark_seq":2}
+     kernel = ('running', 128, 'blocked_unknown_scope:artifact:rsia.actual_formal_provider_capture.v1:', 30)
+   continue#1 -> state="succeeded" step="cleanup_continued" error_code=null result={"cleanup_job_id":"revoke-33d27a1fcdfb7da4f4083f2db0d6d4a5","cleanup_state":"complete","pending_nodes":0,"processed_nodes":181,"result":"cleanup_continued","source_id":"S1","source_kind":"run","watermark_seq":2}
+     kernel = ('complete', 181, None, 0)
+  files:
+    ag095.sqlite3          bytes=1859584   candidate-body=27 source-S1-text=1 source-S1-byte-array=1 raw-provider-response=0 raw-provider-response-escaped=9
+  rows (term, table, column, kind, schema, record_kind):
+    candidate-body objects body artifact rsia.authenticated_bundle.v2 n=1 e.g. formal-bundle-b0bc3b4fc74d770623dc4665b1d9e5261f25b45043855ac62d327e603b59eb94
+        direct edges -> ['artifact:ag095-meter', 'artifact:fixture-host-registration-87', 'artifact:fixture-profile-87402ab8e423', 'artifact:fixture-provider-87402ab8e42', 'artifact:fixture-root-87402ab8e423f1c', 'artifact:formal-principals-fixture-ho'] (+9) ; runs reachable through edges: []
+  NODE ('BLOCKED', 'artifact', 'rsia.actual_formal_provider_capture.v1', 'artifact') n=42 e.g. formal-capture-034241b8d6781f568e47a2e67
+  NODE ('BLOCKED', 'artifact', 'rsia.issued_formal_authority.v3', 'artifact') n=1 e.g. formal-authority-evaluation-ticket-v4-dc
+  NODE ('no-event', 'artifact', 'rsia.typed_artifact_envelope.v1', 'artifact') n=1 e.g. e05-6733c3848c2f8adcc73d22a6b73f612019e4
+  NODE ('no-event', 'run', '', '') n=1 e.g. S1
+  NODE ('preserved', 'artifact', 'rsia.budget_call_ref.v1', '') n=42 e.g. budget-ref-3dcfc20d1d5c046e2fe8a29757c3b
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_ticket_v2') n=1 e.g. e05-060014ecbbb33dede0f382359a6828e4a622
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'execution_receipt_v2') n=42 e.g. e05-01d86a93b8019438fbb7b8042601740b2d7d
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'formal_evaluation_v2') n=1 e.g. e05-b3477fc91bbe9fb391bab2280e9fc07218b4
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'independent_grader_receipt_v2') n=21 e.g. e05-81f5af2a617ff7395df9ec420be7e389ba86
+  NODE ('preserved', 'release', 'rsia.persistent_release.v1', '') n=1 e.g. release-711e35d1783d8b0346916ee52d93bfaa
+  NODE ('redacted', 'artifact', 'rsia.independent_grade_capture.v1', 'artifact') n=21 e.g. formal-grade-36d874cb6e48ef06ee2c253e5a1
+  NODE ('redacted', 'artifact', 'rsia.monitoring.environment.v2', 'artifact') n=1 e.g. monitor-env-diag-46f4339be82f2471b4640fb
+  NODE ('redacted', 'artifact', 'rsia.redacted.v1', 'artifact') n=1 e.g. run-ad2a6559959d94fa3406d303
+  NODE ('redacted', 'artifact', 'rsia.release_candidate.v2', 'artifact') n=1 e.g. ee0d9386066e152b94902b121e73a7ec5e324927
+  NODE ('redacted', 'artifact', 'rsia.run_application.v3', 'artifact') n=1 e.g. run-snapshot-v3-run-ad2a6559959d94fa3406
+  NODE ('redacted', 'formal_parent', 'rsia.formal_parent_selection.v1', 'formal_parent') n=1 e.g. b0bc3b4fc74d770623dc4665b1d9e5261f25b450
+test probe_old_job ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 5.72s
+
+===== 旧作业换对照构建 redact，库2（probe_old_job；库2另含第二代发布，来源 S3 未撤）
+   continue#0 -> state="succeeded" step="cleanup_continued" error_code=null result={"cleanup_job_id":"revoke-cac8ffae5a2a42b8a4b831cfdb58081b","cleanup_state":"running","pending_nodes":30,"processed_nodes":128,"result":"cleanup_continued","source_id":"S1","source_kind":"run","watermark_seq":2}
+     kernel = ('running', 128, 'blocked_unknown_scope:artifact:rsia.actual_formal_provider_capture.v1:', 31)
+   continue#1 -> state="succeeded" step="cleanup_continued" error_code=null result={"cleanup_job_id":"revoke-cac8ffae5a2a42b8a4b831cfdb58081b","cleanup_state":"complete","pending_nodes":0,"processed_nodes":184,"result":"cleanup_continued","source_id":"S1","source_kind":"run","watermark_seq":2}
+     kernel = ('complete', 184, None, 0)
+  files:
+    ag095.sqlite3          bytes=3362816   candidate-body=79 source-S1-text=2 source-S1-byte-array=3 raw-provider-response=0 raw-provider-response-escaped=93
+  rows (term, table, column, kind, schema, record_kind):
+    candidate-body idempotency response n=1 e.g. {"request_key": "new-two", "operation": "service.prepare"}
+    candidate-body root_budget_calls request_artifact_body n=21 e.g. {"billing_scope": "billing-2", "call_id": "formal-call-8b7a094b4fc7ea623147d3ce3af3aa4c", "state": "finalized"}
+    raw-provider-response-escaped root_budget_calls transport_artifact_body n=42 e.g. {"billing_scope": "billing-2", "call_id": "formal-call-8b7a094b4fc7ea623147d3ce3af3aa4c", "state": "finalized"}
+    candidate-body objects body artifact rsia.authenticated_bundle.v2 n=2 e.g. formal-bundle-b0bc3b4fc74d770623dc4665b1d9e5261f25b45043855ac62d327e603b59eb94
+        direct edges -> ['artifact:ag095-meter', 'artifact:fixture-host-registration-87', 'artifact:fixture-profile-87402ab8e423', 'artifact:fixture-provider-87402ab8e42', 'artifact:fixture-root-87402ab8e423f1c', 'artifact:formal-principals-fixture-ho'] (+9) ; runs reachable through edges: []
+    candidate-body objects body artifact rsia.release_candidate.v2 n=1 e.g. ddbca90c6d126e752a3a439596ea2a9884d445d6962d6706b354f183c2067c65
+        direct edges -> ['artifact:compiler-binding-c4a17dd6e59', 'artifact:formal-bundle-0424e11c731a68', 'artifact:principal-action-a1b374c57df', 'run:S3'] ; runs reachable through edges: ['S3']
+    raw-provider-response-escaped objects body artifact rsia.actual_formal_provider_capture.v1 n=42 e.g. formal-capture-3c887c8e1a2395419db455db5ce46c12
+        direct edges -> ['artifact:ddbca90c6d126e752a3a439596ea', 'artifact:fixture-host-registration-87', 'artifact:fixture-provider-87402ab8e42'] ; runs reachable through edges: ['S3']
+    candidate-body objects body artifact rsia.typed_artifact_envelope.v1 evaluation_resource_evidence_v1 n=1 e.g. e05-40263101d458b0e5b0919dd885b3d38fa36fb802dca7dc8bfdb0676785e09eb3
+        direct edges -> ['artifact:e05-63cfc1448764712517255715'] ; runs reachable through edges: ['S3']
+    candidate-body objects body artifact rsia.run_application.v3 n=1 e.g. run-snapshot-v3-run-3d2d51ebda35e4d724a902e2
+        direct edges -> ['artifact:reference-surface', 'release:release-654c4c9bf63b5727b010'] ; runs reachable through edges: ['S3']
+  NODE ('BLOCKED', 'artifact', 'rsia.actual_formal_provider_capture.v1', 'artifact') n=42 e.g. formal-capture-034241b8d6781f568e47a2e67
+  NODE ('BLOCKED', 'artifact', 'rsia.issued_formal_authority.v3', 'artifact') n=1 e.g. formal-authority-evaluation-ticket-v4-dc
+  NODE ('no-event', 'artifact', 'rsia.typed_artifact_envelope.v1', 'artifact') n=1 e.g. e05-6733c3848c2f8adcc73d22a6b73f612019e4
+  NODE ('no-event', 'run', '', '') n=1 e.g. S1
+  NODE ('preserved', 'artifact', 'rsia.budget_call_ref.v1', '') n=42 e.g. budget-ref-3dcfc20d1d5c046e2fe8a29757c3b
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_ticket_v2') n=1 e.g. e05-060014ecbbb33dede0f382359a6828e4a622
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'execution_receipt_v2') n=42 e.g. e05-01d86a93b8019438fbb7b8042601740b2d7d
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'formal_evaluation_v2') n=1 e.g. e05-b3477fc91bbe9fb391bab2280e9fc07218b4
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'independent_grader_receipt_v2') n=21 e.g. e05-81f5af2a617ff7395df9ec420be7e389ba86
+  NODE ('preserved', 'release', 'rsia.persistent_release.v1', '') n=1 e.g. release-711e35d1783d8b0346916ee52d93bfaa
+  NODE ('redacted', 'artifact', 'rsia.independent_grade_capture.v1', 'artifact') n=21 e.g. formal-grade-36d874cb6e48ef06ee2c253e5a1
+  NODE ('redacted', 'artifact', 'rsia.monitoring.environment.v2', 'artifact') n=2 e.g. monitor-env-diag-46f4339be82f2471b4640fb
+  NODE ('redacted', 'artifact', 'rsia.redacted.v1', 'artifact') n=2 e.g. run-ad2a6559959d94fa3406d303
+  NODE ('redacted', 'artifact', 'rsia.release_candidate.v2', 'artifact') n=1 e.g. ee0d9386066e152b94902b121e73a7ec5e324927
+  NODE ('redacted', 'artifact', 'rsia.run_application.v3', 'artifact') n=2 e.g. run-snapshot-v3-run-ad2a6559959d94fa3406
+  NODE ('redacted', 'formal_parent', 'rsia.formal_parent_selection.v1', 'formal_parent') n=1 e.g. b0bc3b4fc74d770623dc4665b1d9e5261f25b450
+test probe_old_job ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 6.29s
+
+===== 旧作业换对照构建 preserve，库1（probe_old_job；库2另含第二代发布，来源 S3 未撤）
+   continue#0 -> state="succeeded" step="cleanup_continued" error_code=null result={"cleanup_job_id":"revoke-33d27a1fcdfb7da4f4083f2db0d6d4a5","cleanup_state":"running","pending_nodes":29,"processed_nodes":128,"result":"cleanup_continued","source_id":"S1","source_kind":"run","watermark_seq":2}
+     kernel = ('running', 128, 'blocked_unknown_scope:artifact:rsia.actual_formal_provider_capture.v1:', 30)
+   continue#1 -> state="succeeded" step="cleanup_continued" error_code=null result={"cleanup_job_id":"revoke-33d27a1fcdfb7da4f4083f2db0d6d4a5","cleanup_state":"complete","pending_nodes":0,"processed_nodes":181,"result":"cleanup_continued","source_id":"S1","source_kind":"run","watermark_seq":2}
+     kernel = ('complete', 181, None, 0)
+  files:
+    ag095.sqlite3          bytes=1859584   candidate-body=22 source-S1-text=1 source-S1-byte-array=1 raw-provider-response=0 raw-provider-response-escaped=9
+  rows (term, table, column, kind, schema, record_kind):
+    candidate-body objects body artifact rsia.authenticated_bundle.v2 n=1 e.g. formal-bundle-b0bc3b4fc74d770623dc4665b1d9e5261f25b45043855ac62d327e603b59eb94
+        direct edges -> ['artifact:ag095-meter', 'artifact:fixture-host-registration-87', 'artifact:fixture-profile-87402ab8e423', 'artifact:fixture-provider-87402ab8e42', 'artifact:fixture-root-87402ab8e423f1c', 'artifact:formal-principals-fixture-ho'] (+9) ; runs reachable through edges: []
+  NODE ('BLOCKED', 'artifact', 'rsia.actual_formal_provider_capture.v1', 'artifact') n=42 e.g. formal-capture-034241b8d6781f568e47a2e67
+  NODE ('BLOCKED', 'artifact', 'rsia.issued_formal_authority.v3', '') n=1 e.g. formal-authority-evaluation-ticket-v4-dc
+  NODE ('no-event', 'artifact', 'rsia.typed_artifact_envelope.v1', 'artifact') n=1 e.g. e05-6733c3848c2f8adcc73d22a6b73f612019e4
+  NODE ('no-event', 'run', '', '') n=1 e.g. S1
+  NODE ('preserved', 'artifact', 'rsia.budget_call_ref.v1', '') n=42 e.g. budget-ref-3dcfc20d1d5c046e2fe8a29757c3b
+  NODE ('preserved', 'artifact', 'rsia.independent_grade_capture.v1', '') n=21 e.g. formal-grade-36d874cb6e48ef06ee2c253e5a1
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_ticket_v2') n=1 e.g. e05-060014ecbbb33dede0f382359a6828e4a622
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'execution_receipt_v2') n=42 e.g. e05-01d86a93b8019438fbb7b8042601740b2d7d
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'formal_evaluation_v2') n=1 e.g. e05-b3477fc91bbe9fb391bab2280e9fc07218b4
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'independent_grader_receipt_v2') n=21 e.g. e05-81f5af2a617ff7395df9ec420be7e389ba86
+  NODE ('preserved', 'formal_parent', 'rsia.formal_parent_selection.v1', '') n=1 e.g. b0bc3b4fc74d770623dc4665b1d9e5261f25b450
+  NODE ('preserved', 'release', 'rsia.persistent_release.v1', '') n=1 e.g. release-711e35d1783d8b0346916ee52d93bfaa
+  NODE ('redacted', 'artifact', 'rsia.monitoring.environment.v2', 'artifact') n=1 e.g. monitor-env-diag-46f4339be82f2471b4640fb
+  NODE ('redacted', 'artifact', 'rsia.redacted.v1', 'artifact') n=1 e.g. run-ad2a6559959d94fa3406d303
+  NODE ('redacted', 'artifact', 'rsia.release_candidate.v2', 'artifact') n=1 e.g. ee0d9386066e152b94902b121e73a7ec5e324927
+  NODE ('redacted', 'artifact', 'rsia.run_application.v3', 'artifact') n=1 e.g. run-snapshot-v3-run-ad2a6559959d94fa3406
+test probe_old_job ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 5.89s
+
+===== 旧作业换对照构建 preserve，库2（probe_old_job；库2另含第二代发布，来源 S3 未撤）
+   continue#0 -> state="succeeded" step="cleanup_continued" error_code=null result={"cleanup_job_id":"revoke-cac8ffae5a2a42b8a4b831cfdb58081b","cleanup_state":"running","pending_nodes":30,"processed_nodes":128,"result":"cleanup_continued","source_id":"S1","source_kind":"run","watermark_seq":2}
+     kernel = ('running', 128, 'blocked_unknown_scope:artifact:rsia.actual_formal_provider_capture.v1:', 31)
+   continue#1 -> state="succeeded" step="cleanup_continued" error_code=null result={"cleanup_job_id":"revoke-cac8ffae5a2a42b8a4b831cfdb58081b","cleanup_state":"complete","pending_nodes":0,"processed_nodes":184,"result":"cleanup_continued","source_id":"S1","source_kind":"run","watermark_seq":2}
+     kernel = ('complete', 184, None, 0)
+  files:
+    ag095.sqlite3          bytes=3362816   candidate-body=76 source-S1-text=2 source-S1-byte-array=3 raw-provider-response=0 raw-provider-response-escaped=93
+  rows (term, table, column, kind, schema, record_kind):
+    candidate-body idempotency response n=1 e.g. {"request_key": "new-two", "operation": "service.prepare"}
+    candidate-body root_budget_calls request_artifact_body n=21 e.g. {"billing_scope": "billing-2", "call_id": "formal-call-8b7a094b4fc7ea623147d3ce3af3aa4c", "state": "finalized"}
+    raw-provider-response-escaped root_budget_calls transport_artifact_body n=42 e.g. {"billing_scope": "billing-2", "call_id": "formal-call-8b7a094b4fc7ea623147d3ce3af3aa4c", "state": "finalized"}
+    candidate-body objects body artifact rsia.authenticated_bundle.v2 n=2 e.g. formal-bundle-b0bc3b4fc74d770623dc4665b1d9e5261f25b45043855ac62d327e603b59eb94
+        direct edges -> ['artifact:ag095-meter', 'artifact:fixture-host-registration-87', 'artifact:fixture-profile-87402ab8e423', 'artifact:fixture-provider-87402ab8e42', 'artifact:fixture-root-87402ab8e423f1c', 'artifact:formal-principals-fixture-ho'] (+9) ; runs reachable through edges: []
+    candidate-body objects body artifact rsia.release_candidate.v2 n=1 e.g. ddbca90c6d126e752a3a439596ea2a9884d445d6962d6706b354f183c2067c65
+        direct edges -> ['artifact:compiler-binding-c4a17dd6e59', 'artifact:formal-bundle-0424e11c731a68', 'artifact:principal-action-a1b374c57df', 'run:S3'] ; runs reachable through edges: ['S3']
+    raw-provider-response-escaped objects body artifact rsia.actual_formal_provider_capture.v1 n=42 e.g. formal-capture-3c887c8e1a2395419db455db5ce46c12
+        direct edges -> ['artifact:ddbca90c6d126e752a3a439596ea', 'artifact:fixture-host-registration-87', 'artifact:fixture-provider-87402ab8e42'] ; runs reachable through edges: ['S3']
+    candidate-body objects body artifact rsia.typed_artifact_envelope.v1 evaluation_resource_evidence_v1 n=1 e.g. e05-40263101d458b0e5b0919dd885b3d38fa36fb802dca7dc8bfdb0676785e09eb3
+        direct edges -> ['artifact:e05-63cfc1448764712517255715'] ; runs reachable through edges: ['S3']
+    candidate-body objects body artifact rsia.run_application.v3 n=1 e.g. run-snapshot-v3-run-3d2d51ebda35e4d724a902e2
+        direct edges -> ['artifact:reference-surface', 'release:release-654c4c9bf63b5727b010'] ; runs reachable through edges: ['S3']
+  NODE ('BLOCKED', 'artifact', 'rsia.actual_formal_provider_capture.v1', 'artifact') n=42 e.g. formal-capture-034241b8d6781f568e47a2e67
+  NODE ('BLOCKED', 'artifact', 'rsia.issued_formal_authority.v3', '') n=1 e.g. formal-authority-evaluation-ticket-v4-dc
+  NODE ('no-event', 'artifact', 'rsia.typed_artifact_envelope.v1', 'artifact') n=1 e.g. e05-6733c3848c2f8adcc73d22a6b73f612019e4
+  NODE ('no-event', 'run', '', '') n=1 e.g. S1
+  NODE ('preserved', 'artifact', 'rsia.budget_call_ref.v1', '') n=42 e.g. budget-ref-3dcfc20d1d5c046e2fe8a29757c3b
+  NODE ('preserved', 'artifact', 'rsia.independent_grade_capture.v1', '') n=21 e.g. formal-grade-36d874cb6e48ef06ee2c253e5a1
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_ticket_v2') n=1 e.g. e05-060014ecbbb33dede0f382359a6828e4a622
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'execution_receipt_v2') n=42 e.g. e05-01d86a93b8019438fbb7b8042601740b2d7d
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'formal_evaluation_v2') n=1 e.g. e05-b3477fc91bbe9fb391bab2280e9fc07218b4
+  NODE ('preserved', 'artifact', 'rsia.typed_artifact_envelope.v1', 'independent_grader_receipt_v2') n=21 e.g. e05-81f5af2a617ff7395df9ec420be7e389ba86
+  NODE ('preserved', 'formal_parent', 'rsia.formal_parent_selection.v1', '') n=1 e.g. b0bc3b4fc74d770623dc4665b1d9e5261f25b450
+  NODE ('preserved', 'release', 'rsia.persistent_release.v1', '') n=1 e.g. release-711e35d1783d8b0346916ee52d93bfaa
+  NODE ('redacted', 'artifact', 'rsia.monitoring.environment.v2', 'artifact') n=2 e.g. monitor-env-diag-46f4339be82f2471b4640fb
+  NODE ('redacted', 'artifact', 'rsia.redacted.v1', 'artifact') n=2 e.g. run-ad2a6559959d94fa3406d303
+  NODE ('redacted', 'artifact', 'rsia.release_candidate.v2', 'artifact') n=1 e.g. ee0d9386066e152b94902b121e73a7ec5e324927
+  NODE ('redacted', 'artifact', 'rsia.run_application.v3', 'artifact') n=2 e.g. run-snapshot-v3-run-ad2a6559959d94fa3406
+test probe_old_job ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 6.27s
+
+可用的管理操作只有 source.revoke 与 cleanup.continue，没有 cleanup.retry（crates/evo-core/src/management_registry.rs:380,389）。

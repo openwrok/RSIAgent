@@ -1,0 +1,24 @@
+diff --git a/crates/evo-engine/src/release_store.rs b/crates/evo-engine/src/release_store.rs
+index 92196d3..bd76ec4 100644
+--- a/crates/evo-engine/src/release_store.rs
++++ b/crates/evo-engine/src/release_store.rs
+@@ -3188,6 +3188,19 @@ impl ReleaseStore {
+                 &format!("formal-bundle-{}", candidate.bundle_digest),
+             )
+             .await?;
++        // TRIAL ONLY (not a proposed fix): the bundle record copies content derived
++        // from these sources, so give revocation cleanup a path to it.
++        for source in &candidate.sources {
++            session
++                .put_edge(
++                    ctx,
++                    "artifact",
++                    &format!("formal-bundle-{}", candidate.bundle_digest),
++                    &source.kind,
++                    &source.id,
++                )
++                .await?;
++        }
+ 
+         let binding_id = format!(
+             "compiler-binding-{}",

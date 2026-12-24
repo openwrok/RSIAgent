@@ -1,0 +1,284 @@
+baseline: df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6
+build: product + steps/trial-d1-historical-reader.patch (trial, not a fix) + steps/trace-unsupported-dependency.patch (print only) + steps/second-release-harness.patch (tests)
+run as root with RUST_MIN_STACK=33554432. Every second candidate has parent = the same EmptyRoot.
+variables: MODE=direct|service|dep-snapshot|dep-diagnostic, RESEND_ROOT=1, STOP_AFTER_TICKET=1. The source run of each MODE is produced while release 1 is active and was delivered by prepare.
+host records of model executions are produced by the test process standing in for the host; approve/canary/activate go through the real operator socket.
+
+===== first release
+running 1 test
+PROBE staged through operator
+PROBE ticket evaluation-ticket-v4-dcd49e57224b8d79c6241a3a451e9eecb654d8d93161fcc3f934c38046d26031 row=true expect e05-060014ecbbb33dede0f382359a6828e4a6225e2eb7dbf35089aa0dca5c8c30a6
+test probe_first_release has been running for over 60 seconds
+PROBE executed 21
+PROBE graded
+PROBE finalize status=exit status: 0 out={"anchor_evidence_digest":"de39d58ebe3c77277a74f2e0bafc54ed068a1257a54c3077d69607ac02b7fc25","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","candidate_bundle_digest":"b0bc3b4fc74d770623dc4665b1d9e5261f25b45043855ac62d327e603b59eb94","cost_evidence_scope": err=
+PROBE finalized
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+release 1 = release-711e35d1783d8b0346916ee52d93bfaa
+freeze under release 1: record_applied_request[frozen-r1] -> Ok release_id=Some("release-711e35d1783d8b0346916ee52d93bfaa") offered=["ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37"]
+test probe_first_release ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 170.62s
+
+===== direct
+running 1 test
+######## second release, parent = empty-root, mode = direct
+run produced while release 1 is active: record_applied_request[src-run] -> Ok release_id=Some("release-711e35d1783d8b0346916ee52d93bfaa") offered=["ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37"]
+record_trace(S3) -> Ok(())
+candidate sources = ["S3"]
+closure from source run run:S3
+  nodes: 1 contains release: False
+    ('run', 'rsia.optimization.source.v1', '') n=1 e.g. S3
+PROBE staged through operator
+closure from candidate artifact:ddbca90c6d126e752a3a439596ea2a9884d445d6962d6706b354f183c2067c65
+  nodes: 20 contains release: False
+    ('artifact', 'rsia.release_candidate.v2', '') n=1 e.g. ddbca90c6d126e752a3a439596ea2a9884d445d6
+    ('artifact', 'rsia.persisted_compiler_binding.v2', '') n=1 e.g. compiler-binding-c4a17dd6e5933e87c52bc08
+    ('artifact', 'rsia.authenticated_bundle.v2', '') n=1 e.g. formal-bundle-0424e11c731a68891a9a7dead4
+    ('artifact', 'rsia.observed_principal_action.v1', '') n=8 e.g. principal-action-a1b374c57df25bd93e8ed22
+    ('run', 'rsia.optimization.source.v1', '') n=1 e.g. S3
+    ('artifact', 'rsia.registered_resource_instrumentation.v1', '') n=1 e.g. ag095-meter
+    ('artifact', 'rsia.registered_formal_host.v1', '') n=1 e.g. fixture-host-registration-87402ab8e423f1
+    ('artifact', 'rsia.frozen_compiler_profile.v1', '') n=1 e.g. fixture-profile-87402ab8e423f1cb3c2342cd
+    ('artifact', 'rsia.registered_external_provider.v1', '') n=1 e.g. fixture-provider-87402ab8e423f1cb3c2342c
+    ('artifact', 'rsia.empty_root_authorization.v1', '') n=1 e.g. fixture-root-87402ab8e423f1cb3c2342cdc8a
+    ('artifact', 'rsia.formal_principal_set_observation.v1', '') n=1 e.g. formal-principals-fixture-host-registrat
+    ('artifact', 'rsia.formal_profile_selection.v1', '') n=1 e.g. formal-profile-ag095-profile
+    ('formal_parent', 'rsia.formal_parent_selection.v1', '') n=1 e.g. 70734dc9323796ce74747f288acccffb9e106909
+TICKET ISSUED evaluation-ticket-v4-052479ec8b51391b8ee4b97dd18b91023d48caac04b8109165aea4bbe193b63c
+PROBE ticket evaluation-ticket-v4-052479ec8b51391b8ee4b97dd18b91023d48caac04b8109165aea4bbe193b63c row=true expect e05-63cfc14487647125172557151b4bc6a81599bbcccd3fade2306d428ce87d47c7
+test probe_second_release has been running for over 60 seconds
+PROBE executed 21
+PROBE graded
+PROBE finalize status=exit status: 0 out={"anchor_evidence_digest":"c1801a184f933f0647a994d0b532fc71d886cc7b0ddbc6198bb46fd57542824b","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","candidate_bundle_digest":"0424e11c731a68891a9a7dead4414400543b0c991894de7a9180e084e2676ab3","cost_evidence_scope": err=
+PROBE finalized
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+approve second -> release-654c4c9bf63b5727b0109bbb67c4e53c expected_parent="release-711e35d1783d8b0346916ee52d93bfaa"
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+"canary" second -> "complete"
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+"activate" second -> "complete"
+-- after activating the second release
+prepare[new-two] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+prepare-legacy-snapshot[legacy-two] -> Err Conflict("active release is incompatible")
+run-ad2a6559959d94fa3406d303: read frozen run -> Ok release_id="release-711e35d1783d8b0346916ee52d93bfaa"
+run-cd43d6acd7f26af6ee96c975: read frozen run -> Ok release_id="release-711e35d1783d8b0346916ee52d93bfaa"
+run-3d2d51ebda35e4d724a902e2: read frozen run -> Ok release_id="release-654c4c9bf63b5727b0109bbb67c4e53c"
+replay of the run frozen under release 1: record_applied_request[frozen-r1] -> Ok release_id=Some("release-711e35d1783d8b0346916ee52d93bfaa") offered=["ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37"]
+OP rollback -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+rollback to release 1 -> "complete" state="active"
+-- after rollback to release 1
+prepare[new-rolled] -> Ok skills=1 contains_candidate_body=false limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+prepare-legacy-snapshot[legacy-rolled] -> Err Conflict("active release is incompatible")
+run-ad2a6559959d94fa3406d303: read frozen run -> Ok release_id="release-711e35d1783d8b0346916ee52d93bfaa"
+run-cd43d6acd7f26af6ee96c975: read frozen run -> Ok release_id="release-711e35d1783d8b0346916ee52d93bfaa"
+run-3d2d51ebda35e4d724a902e2: read frozen run -> Err Forbidden
+run-bccfea7f6aab3300d1f4d25c: read frozen run -> Ok release_id="release-711e35d1783d8b0346916ee52d93bfaa"
+replay of the run frozen under release 1: record_applied_request[frozen-r1] -> Ok release_id=Some("release-711e35d1783d8b0346916ee52d93bfaa") offered=["ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37"]
+test probe_second_release ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 280.31s
+
+===== service
+running 1 test
+######## second release, parent = empty-root, mode = service
+run produced while release 1 is active: record_applied_request[src-run] -> Ok release_id=Some("release-711e35d1783d8b0346916ee52d93bfaa") offered=["ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37"]
+record_service_facts(run-cd43d6acd7f26af6ee96c975) -> Ok source=service-facts-1138c5f23514511daaa6ca4cdd51c95f
+candidate sources = ["service-facts-1138c5f23514511daaa6ca4cdd51c95f"]
+closure from source run run:service-facts-1138c5f23514511daaa6ca4cdd51c95f
+  nodes: 142 contains release: True
+    ('run', 'rsia.optimization.source.v1', '') n=3 e.g. service-facts-1138c5f23514511daaa6ca4cdd
+    ('artifact', '<no schema>', '') n=1 e.g. run-cd43d6acd7f26af6ee96c975
+    ('artifact', 'rsia.run_application.v3', '') n=1 e.g. run-snapshot-v3-run-cd43d6acd7f26af6ee96
+    ('artifact', 'rsia.host_surface_record.v2', '') n=1 e.g. reference-surface
+    ('release', 'rsia.persistent_release.v1', '') n=1 e.g. release-711e35d1783d8b0346916ee52d93bfaa
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'formal_evaluation_v2') n=1 e.g. e05-b3477fc91bbe9fb391bab2280e9fc07218b4
+    ('artifact', 'rsia.release_candidate.v2', '') n=1 e.g. ee0d9386066e152b94902b121e73a7ec5e324927
+    ('artifact', 'rsia.observed_principal_action.v1', '') n=10 e.g. principal-action-7e07d365dc5253b5fff1c3d
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_ticket_v2') n=1 e.g. e05-060014ecbbb33dede0f382359a6828e4a622
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_resource_evidence_v1') n=1 e.g. e05-6733c3848c2f8adcc73d22a6b73f612019e4
+    ('artifact', 'rsia.persisted_compiler_binding.v2', '') n=1 e.g. compiler-binding-f7b974b32831368f8812a1f
+    ('artifact', 'rsia.authenticated_bundle.v2', '') n=1 e.g. formal-bundle-b0bc3b4fc74d770623dc4665b1
+    ('artifact', 'rsia.formal_principal_set_observation.v1', '') n=1 e.g. formal-principals-fixture-host-registrat
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'execution_receipt_v2') n=42 e.g. e05-01d86a93b8019438fbb7b8042601740b2d7d
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'independent_grader_receipt_v2') n=21 e.g. e05-02d7d8ee7d7e11da628d27b3504792a6aae1
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_ticket_issue_receipt_v1') n=1 e.g. e05-61c22837613dc9180f3d9427a599edbd939c
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'protected_holdout_v41') n=1 e.g. e05-657add55a8caf1c8a59ebcc96f39a1af83b1
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'alpha_claim_reservation_v1') n=2 e.g. e05-9e8243d121743c933d0329262fba6d83d386
+    ('artifact', 'rsia.registered_resource_instrumentation.v1', '') n=1 e.g. ag095-meter
+    ('artifact', 'rsia.registered_formal_host.v1', '') n=1 e.g. fixture-host-registration-87402ab8e423f1
+    ('artifact', 'rsia.frozen_compiler_profile.v1', '') n=1 e.g. fixture-profile-87402ab8e423f1cb3c2342cd
+    ('artifact', 'rsia.registered_external_provider.v1', '') n=1 e.g. fixture-provider-87402ab8e423f1cb3c2342c
+    ('artifact', 'rsia.empty_root_authorization.v1', '') n=1 e.g. fixture-root-87402ab8e423f1cb3c2342cdc8a
+    ('artifact', 'rsia.formal_profile_selection.v1', '') n=1 e.g. formal-profile-ag095-profile
+    ('formal_parent', 'rsia.formal_parent_selection.v1', '') n=1 e.g. 70734dc9323796ce74747f288acccffb9e106909
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_execution_output_v1') n=42 e.g. e05-b1530e0325f499258317a019855ee666fc21
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'registered_evaluation_control_v41') n=1 e.g. e05-9848e1f816df49c08354ecb5a3c03cf31a31
+    ('artifact', 'rsia.observed_control_principal_action.v2', '') n=1 e.g. principal-action-fe76a66b3ba065e6f0d0e51
+PROBE staged through operator
+closure from candidate artifact:ddbca90c6d126e752a3a439596ea2a9884d445d6962d6706b354f183c2067c65
+  nodes: 146 contains release: True
+    ('artifact', 'rsia.release_candidate.v2', '') n=2 e.g. ddbca90c6d126e752a3a439596ea2a9884d445d6
+    ('artifact', 'rsia.persisted_compiler_binding.v2', '') n=2 e.g. compiler-binding-c4a17dd6e5933e87c52bc08
+    ('artifact', 'rsia.authenticated_bundle.v2', '') n=2 e.g. formal-bundle-0424e11c731a68891a9a7dead4
+    ('artifact', 'rsia.observed_principal_action.v1', '') n=11 e.g. principal-action-a1b374c57df25bd93e8ed22
+    ('run', 'rsia.optimization.source.v1', '') n=3 e.g. service-facts-1138c5f23514511daaa6ca4cdd
+    ('artifact', 'rsia.registered_resource_instrumentation.v1', '') n=1 e.g. ag095-meter
+    ('artifact', 'rsia.registered_formal_host.v1', '') n=1 e.g. fixture-host-registration-87402ab8e423f1
+    ('artifact', 'rsia.frozen_compiler_profile.v1', '') n=1 e.g. fixture-profile-87402ab8e423f1cb3c2342cd
+    ('artifact', 'rsia.registered_external_provider.v1', '') n=1 e.g. fixture-provider-87402ab8e423f1cb3c2342c
+    ('artifact', 'rsia.empty_root_authorization.v1', '') n=1 e.g. fixture-root-87402ab8e423f1cb3c2342cdc8a
+    ('artifact', 'rsia.formal_principal_set_observation.v1', '') n=1 e.g. formal-principals-fixture-host-registrat
+    ('artifact', 'rsia.formal_profile_selection.v1', '') n=1 e.g. formal-profile-ag095-profile
+    ('formal_parent', 'rsia.formal_parent_selection.v1', '') n=1 e.g. 70734dc9323796ce74747f288acccffb9e106909
+    ('artifact', '<no schema>', '') n=1 e.g. run-cd43d6acd7f26af6ee96c975
+    ('artifact', 'rsia.run_application.v3', '') n=1 e.g. run-snapshot-v3-run-cd43d6acd7f26af6ee96
+    ('artifact', 'rsia.host_surface_record.v2', '') n=1 e.g. reference-surface
+    ('release', 'rsia.persistent_release.v1', '') n=1 e.g. release-711e35d1783d8b0346916ee52d93bfaa
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'formal_evaluation_v2') n=1 e.g. e05-b3477fc91bbe9fb391bab2280e9fc07218b4
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_ticket_v2') n=1 e.g. e05-060014ecbbb33dede0f382359a6828e4a622
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_resource_evidence_v1') n=1 e.g. e05-6733c3848c2f8adcc73d22a6b73f612019e4
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'execution_receipt_v2') n=42 e.g. e05-01d86a93b8019438fbb7b8042601740b2d7d
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'independent_grader_receipt_v2') n=21 e.g. e05-02d7d8ee7d7e11da628d27b3504792a6aae1
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_ticket_issue_receipt_v1') n=1 e.g. e05-61c22837613dc9180f3d9427a599edbd939c
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'protected_holdout_v41') n=1 e.g. e05-657add55a8caf1c8a59ebcc96f39a1af83b1
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'alpha_claim_reservation_v1') n=2 e.g. e05-9e8243d121743c933d0329262fba6d83d386
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_execution_output_v1') n=42 e.g. e05-b1530e0325f499258317a019855ee666fc21
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'registered_evaluation_control_v41') n=1 e.g. e05-9848e1f816df49c08354ecb5a3c03cf31a31
+    ('artifact', 'rsia.observed_control_principal_action.v2', '') n=1 e.g. principal-action-fe76a66b3ba065e6f0d0e51
+thread 'probe_second_release' (30410) panicked at crates/evo-engine/tests/probe_second.rs:1056:66:
+TICKET REFUSED: Invalid("formal dependency has no schema")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test probe_second_release ... FAILED
+failures:
+failures:
+    probe_second_release
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 24.45s
+error: test failed, to rerun pass `-p evo-engine --test probe_second`
+
+===== dep-snapshot
+running 1 test
+######## second release, parent = empty-root, mode = dep-snapshot
+run produced while release 1 is active: record_applied_request[src-run] -> Ok release_id=Some("release-711e35d1783d8b0346916ee52d93bfaa") offered=["ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37"]
+candidate skill dependency = run snapshot run-snapshot-v3-run-cd43d6acd7f26af6ee96c975
+candidate sources = ["S1", "S2"]
+closure from source run run:S1
+  nodes: 1 contains release: False
+    ('run', 'rsia.optimization.source.v1', '') n=1 e.g. S1
+closure from source run run:S2
+  nodes: 1 contains release: False
+    ('run', 'rsia.optimization.source.v1', '') n=1 e.g. S2
+PROBE staged through operator
+closure from candidate artifact:ddbca90c6d126e752a3a439596ea2a9884d445d6962d6706b354f183c2067c65
+  nodes: 144 contains release: True
+    ('artifact', 'rsia.release_candidate.v2', '') n=2 e.g. ddbca90c6d126e752a3a439596ea2a9884d445d6
+    ('artifact', 'rsia.persisted_compiler_binding.v2', '') n=2 e.g. compiler-binding-e62646fee7eb471cd57e288
+    ('artifact', 'rsia.authenticated_bundle.v2', '') n=2 e.g. formal-bundle-5acec0382062848e6d505a68a3
+    ('artifact', 'rsia.observed_principal_action.v1', '') n=11 e.g. principal-action-a1b374c57df25bd93e8ed22
+    ('run', 'rsia.optimization.source.v1', '') n=2 e.g. S1
+    ('artifact', 'rsia.registered_resource_instrumentation.v1', '') n=1 e.g. ag095-meter
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'execution_receipt_v2') n=42 e.g. e05-01d86a93b8019438fbb7b8042601740b2d7d
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'independent_grader_receipt_v2') n=21 e.g. e05-02d7d8ee7d7e11da628d27b3504792a6aae1
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_ticket_v2') n=1 e.g. e05-060014ecbbb33dede0f382359a6828e4a622
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_execution_output_v1') n=42 e.g. e05-070fa4792c4aaff7b8f5b224a72c6f1056c7
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_ticket_issue_receipt_v1') n=1 e.g. e05-61c22837613dc9180f3d9427a599edbd939c
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'protected_holdout_v41') n=1 e.g. e05-657add55a8caf1c8a59ebcc96f39a1af83b1
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'evaluation_resource_evidence_v1') n=1 e.g. e05-6733c3848c2f8adcc73d22a6b73f612019e4
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'registered_evaluation_control_v41') n=1 e.g. e05-9848e1f816df49c08354ecb5a3c03cf31a31
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'alpha_claim_reservation_v1') n=2 e.g. e05-9e8243d121743c933d0329262fba6d83d386
+    ('artifact', 'rsia.typed_artifact_envelope.v1', 'formal_evaluation_v2') n=1 e.g. e05-b3477fc91bbe9fb391bab2280e9fc07218b4
+    ('artifact', 'rsia.registered_formal_host.v1', '') n=1 e.g. fixture-host-registration-87402ab8e423f1
+    ('artifact', 'rsia.frozen_compiler_profile.v1', '') n=1 e.g. fixture-profile-87402ab8e423f1cb3c2342cd
+    ('artifact', 'rsia.registered_external_provider.v1', '') n=1 e.g. fixture-provider-87402ab8e423f1cb3c2342c
+    ('artifact', 'rsia.empty_root_authorization.v1', '') n=1 e.g. fixture-root-87402ab8e423f1cb3c2342cdc8a
+    ('artifact', 'rsia.formal_principal_set_observation.v1', '') n=1 e.g. formal-principals-fixture-host-registrat
+    ('artifact', 'rsia.formal_profile_selection.v1', '') n=1 e.g. formal-profile-ag095-profile
+    ('artifact', 'rsia.observed_control_principal_action.v2', '') n=1 e.g. principal-action-fe76a66b3ba065e6f0d0e51
+    ('artifact', 'rsia.host_surface_record.v2', '') n=1 e.g. reference-surface
+    ('artifact', 'rsia.run_application.v3', '') n=1 e.g. run-snapshot-v3-run-cd43d6acd7f26af6ee96
+    ('formal_parent', 'rsia.formal_parent_selection.v1', '') n=1 e.g. 70734dc9323796ce74747f288acccffb9e106909
+    ('release', 'rsia.persistent_release.v1', '') n=1 e.g. release-711e35d1783d8b0346916ee52d93bfaa
+TRACE-ONLY unsupported dependency record_kind=formal_evaluation_v2 id=e05-b3477fc91bbe9fb391bab2280e9fc07218b42614d0e470535605c4823436277d
+thread 'probe_second_release' (30605) panicked at crates/evo-engine/tests/probe_second.rs:1056:66:
+TICKET REFUSED: Invalid("unsupported formal dependency record kind")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test probe_second_release ... FAILED
+failures:
+failures:
+    probe_second_release
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 22.33s
+error: test failed, to rerun pass `-p evo-engine --test probe_second`
+
+===== dep-diagnostic
+running 1 test
+######## second release, parent = empty-root, mode = dep-diagnostic
+run produced while release 1 is active: record_applied_request[src-run] -> Ok release_id=Some("release-711e35d1783d8b0346916ee52d93bfaa") offered=["ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37"]
+candidate skill dependency = monitoring diagnostic 'monitor-env-diag-46f4339be82f2471b4640fbde6e85da2'
+candidate sources = ["S1", "S2"]
+closure from source run run:S1
+  nodes: 1 contains release: False
+    ('run', 'rsia.optimization.source.v1', '') n=1 e.g. S1
+closure from source run run:S2
+  nodes: 1 contains release: False
+    ('run', 'rsia.optimization.source.v1', '') n=1 e.g. S2
+thread 'probe_second_release' (30744) panicked at crates/evo-engine/tests/probe_second.rs:1048:29:
+stage_current refused: {"reason":"forbidden","status":"refused"}
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test probe_second_release ... FAILED
+failures:
+failures:
+    probe_second_release
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 20.15s
+error: test failed, to rerun pass `-p evo-engine --test probe_second`
+
+===== resend
+running 1 test
+######## second release, parent = empty-root, mode = 
+candidate sources = ["S1", "S2"]
+closure from source run run:S1
+  nodes: 1 contains release: False
+    ('run', 'rsia.optimization.source.v1', '') n=1 e.g. S1
+closure from source run run:S2
+  nodes: 1 contains release: False
+    ('run', 'rsia.optimization.source.v1', '') n=1 e.g. S2
+PROBE staged through operator
+closure from candidate artifact:ddbca90c6d126e752a3a439596ea2a9884d445d6962d6706b354f183c2067c65
+  nodes: 21 contains release: False
+    ('artifact', 'rsia.release_candidate.v2', '') n=1 e.g. ddbca90c6d126e752a3a439596ea2a9884d445d6
+    ('artifact', 'rsia.persisted_compiler_binding.v2', '') n=1 e.g. compiler-binding-c4a17dd6e5933e87c52bc08
+    ('artifact', 'rsia.authenticated_bundle.v2', '') n=1 e.g. formal-bundle-0424e11c731a68891a9a7dead4
+    ('artifact', 'rsia.observed_principal_action.v1', '') n=8 e.g. principal-action-a1b374c57df25bd93e8ed22
+    ('run', 'rsia.optimization.source.v1', '') n=2 e.g. S1
+    ('artifact', 'rsia.registered_resource_instrumentation.v1', '') n=1 e.g. ag095-meter
+    ('artifact', 'rsia.registered_formal_host.v1', '') n=1 e.g. fixture-host-registration-87402ab8e423f1
+    ('artifact', 'rsia.frozen_compiler_profile.v1', '') n=1 e.g. fixture-profile-87402ab8e423f1cb3c2342cd
+    ('artifact', 'rsia.registered_external_provider.v1', '') n=1 e.g. fixture-provider-87402ab8e423f1cb3c2342c
+    ('artifact', 'rsia.empty_root_authorization.v1', '') n=1 e.g. fixture-root-87402ab8e423f1cb3c2342cdc8a
+    ('artifact', 'rsia.formal_principal_set_observation.v1', '') n=1 e.g. formal-principals-fixture-host-registrat
+    ('artifact', 'rsia.formal_profile_selection.v1', '') n=1 e.g. formal-profile-ag095-profile
+    ('formal_parent', 'rsia.formal_parent_selection.v1', '') n=1 e.g. 70734dc9323796ce74747f288acccffb9e106909
+TICKET ISSUED evaluation-ticket-v4-7f8943765fbc6cbc0266747d80f7593af6db4b564c35099cec2a094746d05b2c
+PROBE ticket evaluation-ticket-v4-7f8943765fbc6cbc0266747d80f7593af6db4b564c35099cec2a094746d05b2c row=true expect e05-38e22418db0daa22645d9c7992e3d10efbcdd79cc13afecafd668073c2cff298
+test probe_second_release has been running for over 60 seconds
+PROBE executed 21
+PROBE graded
+PROBE finalize status=exit status: 0 out={"anchor_evidence_digest":"e60c71697fd2b57a648bd583513cefad4243db024e028aa5fe7cf14e3f3dfd94","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","candidate_bundle_digest":"0424e11c731a68891a9a7dead4414400543b0c991894de7a9180e084e2676ab3","cost_evidence_scope": err=
+PROBE finalized
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+approve second -> release-cbbe2b86e36f140e531d8b86e24e0412 expected_parent="release-711e35d1783d8b0346916ee52d93bfaa"
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+canary second -> "complete"
+before resend : pointer profile-pointer-ag09 epoch=1 active=release-711e35d1783d; release release-711e35d1783d active; release release-cbbe2b86e36f canary;
+OP empty_root -> {"status":"complete","value":"70734dc9323796ce74747f288acccffb9e10690999d4fb3b05f0dfda1fbf8d62"}
+resend empty_root -> Ok(Object {"status": String("complete"), "value": String("70734dc9323796ce74747f288acccffb9e10690999d4fb3b05f0dfda1fbf8d62")})
+after resend  : pointer profile-pointer-ag09 epoch=1 active=release-711e35d1783d; release release-711e35d1783d active; release release-cbbe2b86e36f canary;
+OP activate -> refused {"reason":"forbidden","status":"refused"}
+activate second -> Err("{\"reason\":\"forbidden\",\"status\":\"refused\"}")
+after activate: pointer profile-pointer-ag09 epoch=1 active=release-711e35d1783d; release release-711e35d1783d active; release release-cbbe2b86e36f canary;
+-- after the activate attempt
+prepare[new-resend] -> Err Conflict("formal_candidate_dependency_binding_changed")
+prepare-legacy-snapshot[legacy-resend] -> Err Conflict("active release is incompatible")
+run-ad2a6559959d94fa3406d303: read frozen run -> Err Conflict("formal_candidate_dependency_binding_changed")
+replay of the run frozen under release 1: record_applied_request[frozen-r1] not reached: prepare Err Conflict("formal_candidate_dependency_binding_changed")
+test probe_second_release ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 220.52s
