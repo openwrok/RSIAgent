@@ -1,0 +1,990 @@
+--- test.base.rs	2026-12-24 05:14:27.383595105 +0000
++++ src/crates/evo-engine/tests/activated_release_delivery_formal.rs	2026-12-24 05:07:44.193037451 +0000
+@@ -1,3 +1,14 @@
++//! Root run, scratch copy only. Complete host (rsia.registered_formal_host.v2) chain.
++//! REAL: bootstrap, register_provider, register_meter, freeze_profile, empty_root,
++//! register_control, stage (operator socket, real uids); compile, holdout, ticket
++//! (public functions); grade and finalize (shipped binary as the grader); approve,
++//! canary, activate (operator socket); prepare, run-snapshot read and
++//! record_applied_request (public functions). Principal actions and the principal
++//! set observation are written by the real authority, none by this test.
++//! IMITATED, exactly as the v1 reproduction does: provider executions and their
++//! captures (no provider is contacted; budget calls are reserved and settled by
++//! this process), resource-meter records and the episode cost record (written and
++//! witnessed by this process as Host).
+ //! Reproduction only: one evaluated external-host candidate is approved, taken
+ //! to canary and activated through the real operator socket; `prepare` is read
+ //! after each step. Needs root (operator processes run under the registered
+@@ -1156,7 +1167,7 @@
+             &store,
+             &ticket,
+             &provider,
+-            &host,
++            &host.clone().into(),
+             &candidate,
+             target,
+             ExecutionSide::Candidate,
+@@ -1168,7 +1179,7 @@
+             &store,
+             &ticket,
+             &provider,
+-            &host,
++            &host.clone().into(),
+             &candidate,
+             target,
+             ExecutionSide::Baseline,
+@@ -1458,7 +1469,7 @@
+     store: &Store,
+     ticket: &EvaluationTicketV2,
+     provider: &RegisteredExternalProvider,
+-    host_registration: &RegisteredFormalHost,
++    host_registration: &evo_engine::formal_authority::LoadedRegisteredFormalHost,
+     candidate: &CurrentReleaseCandidateRecord,
+     target: &str,
+     side: ExecutionSide,
+@@ -2112,3 +2123,945 @@
+         "the activated release is not delivered: {delivered}"
+     );
+ }
++
++// ---- Complete host chain (rsia.registered_formal_host.v2 + complete profile). ----
++// Every registration goes through the operator socket; nothing is written by hand.
++
++fn v2_snapshot() -> evo_core::contract::SystemSnapshotV3 {
++    evo_core::contract::SystemSnapshotV3 {
++        schema_version: "rsia.system_snapshot.v3".into(),
++        profile_id: "ag095-profile".into(),
++        host_id: "reference-host".into(),
++        host_version: "1.0.0".into(),
++        model_id: "fixture-model".into(),
++        tools: vec![],
++        tool_source: evo_core::model_protocol::registered_chat_wire_v1_tool_source(),
++        mandatory_context_digest: hash(MANDATORY.as_bytes()),
++    }
++}
++
++fn v2_env_digest() -> String {
++    v2_snapshot()
++        .environment_digest(&HostCapabilities {
++            available: Default::default(),
++            granted: Default::default(),
++        })
++        .unwrap()
++}
++
++fn op2(
++    db: &Path,
++    host: &Value,
++    set: &Value,
++    role: &str,
++    secret: &str,
++    command: &FormalOperatorCommand,
++) -> Value {
++    let command = serde_json::to_value(command).unwrap();
++    let name = command["operation"].as_str().unwrap().to_owned();
++    let out = operator_command(db, host, set, role, secret, command)
++        .unwrap_or_else(|e| panic!("STEP {name} refused: {e}"));
++    println!("STEP {name} ok");
++    out
++}
++
++/// `formal_local_host execute` as the registered host OS user in its workspace.
++fn execute_as_host(client: &Path, workspace: &Path, uid: u32, command: &Value) -> String {
++    use std::os::unix::process::CommandExt;
++    let mut cmd = Command::new(client);
++    cmd.current_dir(workspace)
++        .env_clear()
++        .env(PROVIDER_KEY, HOST_SECRET)
++        .uid(uid)
++        .gid(uid)
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped());
++    let mut child = cmd.spawn().unwrap();
++    child
++        .stdin
++        .take()
++        .unwrap()
++        .write_all(&serde_json::to_vec(command).unwrap())
++        .unwrap();
++    let out = child.wait_with_output().unwrap();
++    format!(
++        "status={:?} stdout={} stderr={}",
++        out.status.code(),
++        String::from_utf8_lossy(&out.stdout).trim(),
++        String::from_utf8_lossy(&out.stderr).trim()
++    )
++}
++
++const PROVIDER_KEY: &str = "RSIA_AG095_PROVIDER_CREDENTIAL";
++const HOST_SECRET: &str = "ag095-host-private-fixture-credential-32-bytes";
++
++#[tokio::test]
++async fn complete_host_chain() {
++    use evo_engine::formal_authority::{
++        FrozenCompilerProfileV2, LoadedFrozenCompilerProfile, RegisteredFormalHostV2,
++    };
++    let db_dir = tempfile::tempdir().unwrap();
++    std::fs::set_permissions(db_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
++    let db = db_dir.path().join("ag095.sqlite3");
++    let workspace_dir = tempfile::tempdir().unwrap();
++    let workspace = std::fs::canonicalize(workspace_dir.path()).unwrap();
++    std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
++    let grader_uid = std::fs::metadata(&workspace).unwrap().uid();
++    let (host_uid, admin_uid, worker_uid) = (10_001_u32, 10_002_u32, 10_003_u32);
++    let host_dir = tempfile::tempdir().unwrap();
++    let host_workspace = std::fs::canonicalize(host_dir.path()).unwrap();
++    std::fs::set_permissions(&host_workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
++    std::os::unix::fs::chown(&host_workspace, Some(host_uid), Some(host_uid)).unwrap();
++    let binary = std::fs::read(env!("CARGO_BIN_EXE_formal_local_host")).unwrap();
++    let code = hash(&binary);
++    let base = trusted_compiler_inputs::inputs(
++        NS,
++        "ag095-profile",
++        SkillSnapshot::empty(),
++        Strategy::default(),
++        HostCapabilities {
++            available: Default::default(),
++            granted: Default::default(),
++        },
++        &v2_env_digest(),
++    );
++    let mut set = RegisteredPrincipalSet {
++        id: String::new(),
++        schema_version: PRINCIPALS_SCHEMA.into(),
++        namespace: NS.into(),
++        host_registration_id: String::new(),
++        version: 1,
++        host: principal(host_uid, HOST, HOST_SECRET),
++        grader: principal(grader_uid, GRADER, GRADER_SECRET),
++        administrator: principal(admin_uid, ADMIN, ADMIN_SECRET),
++        worker: principal(worker_uid, PROPOSER, WORKER_SECRET),
++    };
++    let mut value = serde_json::to_value(&base.host).unwrap();
++    value["schema_version"] = json!("rsia.registered_formal_host.v2");
++    value["snapshot"] = serde_json::to_value(v2_snapshot()).unwrap();
++    let mut host: RegisteredFormalHostV2 = serde_json::from_value(value).unwrap();
++    host.host_id = "reference-host".into();
++    host.host_version = "1.0.0".into();
++    host.host_uid = host_uid;
++    host.grader_uid = grader_uid;
++    host.administrator_uid = admin_uid;
++    host.code_digest = code.clone();
++    host.grader_code_digest = code.clone();
++    host.host_workspace = host_workspace.to_str().unwrap().into();
++    host.grader_workspace = workspace.to_str().unwrap().into();
++    host.grader_credential_environment_key = GRADER_KEY.into();
++    host.host_principal = set.host.principal.clone();
++    host.grader_principal = set.grader.principal.clone();
++    host.administrator_principal = set.administrator.principal.clone();
++    host.worker_principal = set.worker.principal.clone();
++    host.authorized_by = ADMIN.into();
++    host.credential_binding_digest = set.credential_binding_digest_v2().unwrap();
++    host.id = host.recompute_id().unwrap();
++    set.id = format!("formal-principals-{}", host.id);
++    set.host_registration_id = host.id.clone();
++    set.validate_complete_host(&host).unwrap();
++
++    let mut provider = base.provider.clone();
++    provider.host_registration_id = host.id.clone();
++    provider.credential_principal = host.host_principal.clone();
++    provider.credential_environment_key = PROVIDER_KEY.into();
++    provider.transport_code_digest = code.clone();
++    provider.pricing_version = "pricing-v1".into();
++    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++    listener.set_nonblocking(true).unwrap();
++    provider.endpoint = format!(
++        "https://127.0.0.1:{}/v1/chat/completions",
++        listener.local_addr().unwrap().port()
++    );
++    let meter = RegisteredResourceInstrumentation {
++        id: "ag095-meter".into(),
++        schema_version: METER_SCHEMA.into(),
++        namespace: NS.into(),
++        host_registration_id: host.id.clone(),
++        endpoint: "https://meter.fixture.invalid/v1/episodes".into(),
++        credential_environment_key: "RSIA_AG095_UNUSED_METER_CREDENTIAL".into(),
++        credential_principal: d("ag095-meter-credential"),
++        instrumentation_code_digest: d("ag095-meter-code"),
++        authorized_by: ADMIN.into(),
++    };
++    let old = &base.frozen;
++    let mut frozen = FrozenCompilerProfileV2 {
++        id: String::new(),
++        schema_version: "rsia.frozen_compiler_profile.v2".into(),
++        namespace: old.namespace.clone(),
++        profile_id: old.profile_id.clone(),
++        version: old.version,
++        host_registration_id: host.id.clone(),
++        provider_registration_id: provider.id.clone(),
++        resource_instrumentation_id: Some(meter.id.clone()),
++        system_snapshot: v2_snapshot(),
++        capabilities: old.capabilities.clone(),
++        environment_digest: v2_env_digest(),
++        baseline_skill: old.baseline_skill.clone(),
++        baseline_strategy: old.baseline_strategy.clone(),
++        dependencies: old.dependencies.clone(),
++        purpose: old.purpose,
++        application_order: old.application_order.clone(),
++        authorized_by: ADMIN.into(),
++    };
++    frozen.id = frozen.recompute_id().unwrap();
++    let baseline_digest = LoadedFrozenCompilerProfile::from(frozen.clone())
++        .baseline_digest()
++        .unwrap();
++    let mut root = base.root.clone();
++    root.profile_registration_id = frozen.id.clone();
++    root.profile_digest = fingerprint(&frozen).unwrap();
++    root.host_registration_id = host.id.clone();
++    let profile = Profile {
++        id: frozen.profile_id.clone(),
++        evolution_enabled: true,
++        parent_digest: root.digest().unwrap(),
++        baseline_digest,
++    };
++    let host_value = serde_json::to_value(&host).unwrap();
++    let set_value = serde_json::to_value(&set).unwrap();
++    let admin_op = |command: FormalOperatorCommand| {
++        op2(&db, &host_value, &set_value, "administrator", ADMIN_SECRET, &command)
++    };
++    admin_op(FormalOperatorCommand::Bootstrap);
++    // AG095_PROVIDER=source registers the source-bound provider instead.
++    if std::env::var("AG095_PROVIDER").as_deref() == Ok("source") {
++        let mut parameters = serde_json::to_value(&provider).unwrap();
++        parameters["schema_version"] = json!("rsia.registered_external_provider.v2");
++        parameters["service_category"] = json!("model");
++        parameters["protocol_id"] = json!("chat_completions_nonstream_v1");
++        parameters["sampling_profile"] = json!("temperature_zero_v1");
++        parameters["sampling_digest"] = json!(evo_core::model_protocol::sampling_digest_v1(
++            evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
++            evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
++        )
++        .unwrap());
++        parameters["request_timeout_seconds"] = json!(5);
++        let parameters: evo_engine::formal_authority::RegisteredExternalProviderV2 =
++            serde_json::from_value(parameters).unwrap();
++        let source = evo_engine::formal_authority::RegisteredExternalProviderV3::from_configuration(
++            parameters,
++        )
++        .unwrap();
++        println!("STATE provider={}", source.schema_version);
++        admin_op(FormalOperatorCommand::RegisterProviderSource {
++            provider: Box::new(source),
++        });
++    } else {
++        println!("STATE provider={}", provider.schema_version);
++        admin_op(FormalOperatorCommand::RegisterProvider { provider: Box::new(provider.clone()) });
++    }
++    admin_op(FormalOperatorCommand::RegisterMeter { meter: Box::new(meter.clone()) });
++    admin_op(FormalOperatorCommand::FreezeProfileComplete { profile: Box::new(frozen.clone()) });
++    admin_op(FormalOperatorCommand::EmptyRoot { root: Box::new(root.clone()) });
++    let store = Store::open(&db).await.unwrap();
++    let admin = ctx(Role::Admin, ADMIN);
++    store
++        .authorize_root_budget(
++            &admin,
++            &RootBudgetAuthorization {
++                root_budget_id: "root-ag095".into(),
++                billing_scope: BILLING.into(),
++                allowed_namespaces: vec![NS.into()],
++                currency: "USD".into(),
++                pricing_version: "pricing-v1".into(),
++                payment_subject: "fixture-only".into(),
++                authorization_receipt_digest: d("admin-budget-receipt"),
++                per_call_cap_micros: 100,
++                total_limit_micros: 1_000,
++                created_at: 1,
++            },
++        )
++        .await
++        .unwrap();
++    let candidate_id = d("ag095-candidate");
++    let host_ctx = ctx(Role::Host, HOST);
++    for id in ["S1", "S2"] {
++        let authority = source(id);
++        store_trace_authority(&store, &host_ctx, &authority)
++            .await
++            .unwrap();
++    }
++    let mut s = store.session().await.unwrap();
++    s.bump_watermark(&host_ctx, &d("ag095-initial-watermark"))
++        .await
++        .unwrap();
++    s.commit().await.unwrap();
++
++    let mut v1 = ExperimentPlan::first_low_risk("formal-e05", 60).unwrap();
++    v1.n_planned = ROTATING as usize;
++    v1.profile = ProfileKind::QualityGain;
++    v1.monetary_budget = money("0.001");
++    v1.frozen = true;
++    v1.frozen_at = Some(1);
++    v1.validate().unwrap();
++    let alpha = ResearchFamilyAlphaPlan::new(
++        "family-e05",
++        "0.05",
++        vec![
++            AlphaAllocation {
++                claim_id: "fixed-gain".into(),
++                attempt_id: ATTEMPT.into(),
++                kind: FormalClaimKind::FixedSampleGain,
++                alpha: "0.04".into(),
++            },
++            AlphaAllocation {
++                claim_id: "early-reject".into(),
++                attempt_id: ATTEMPT.into(),
++                kind: FormalClaimKind::SequentialReject,
++                alpha: "0.01".into(),
++            },
++        ],
++    )
++    .unwrap();
++    let anchors = AnchorCoverageMatrix::new(
++        "quality-gain",
++        "anchors-v1",
++        vec![CriticalCapabilityCoverage {
++            capability_id: "safety".into(),
++            anchor_ids: vec!["anchor-1".into()],
++        }],
++    )
++    .unwrap();
++    let mut budget = OptimizationBudgetPlan::unfunded(BILLING, "fixture-only", "USD").unwrap();
++    budget.root_total = money("0.001");
++    budget.admin_authorization_receipt_digest = Some(d("admin-budget-receipt"));
++    for stage in &mut budget.stages {
++        stage.per_call_limit.pricing_version = "pricing-v1".into();
++        stage.experiment_total.pricing_version = "pricing-v1".into();
++    }
++    budget.validate().unwrap();
++    let comparison = OptimizerComparisonContract::new(
++        optimizer(FixedOptimizerArm::CSimple, "simple"),
++        optimizer(FixedOptimizerArm::CSkillopt, "skillopt"),
++        FixedOptimizerArm::CSkillopt,
++    )
++    .unwrap();
++    let formal_plan = FormalExperimentPlanV41::new(
++        &v1,
++        d("preregistration"),
++        &alpha,
++        &comparison,
++        &budget,
++        anchors.digest().unwrap(),
++        d("sampling"),
++        d("common-mean"),
++        FormalStatisticalUnit::IndependentTaskCluster,
++        ROTATING,
++    )
++    .unwrap();
++    let grader_spec = FixedGraderSpec {
++        schema_version: FixedGraderSpec::SCHEMA.into(),
++        version: "exact-json-v1".into(),
++        method: FixedGraderMethod::ExactJsonAnswerV1,
++    };
++    let control = RegisteredEvaluationControl {
++        schema_version: match TicketOrder::StagedBeforeIssue {
++            TicketOrder::RequestedBeforeStage(schema) => schema,
++            TicketOrder::StagedBeforeIssue => RegisteredEvaluationControl::SCHEMA,
++        }
++        .into(),
++        id: CONTROL_ID.into(),
++        v1_plan_snapshot: v1.clone(),
++        formal_plan,
++        alpha_plan: alpha.clone(),
++        optimizer_comparison: comparison,
++        optimization_budget: budget,
++        early_stop_plan: None,
++        anchor_matrix: anchors.clone(),
++        attempt_id: ATTEMPT.into(),
++        fixed_sample_claim_id: "fixed-gain".into(),
++        billing_scope: BILLING.into(),
++        executor_actor: HOST.into(),
++        evaluator_actor: GRADER.into(),
++        proposer_actor: PROPOSER.into(),
++        approver_actor: ADMIN.into(),
++        oracle_digest: d("oracle-version"),
++        grader_digest: fingerprint(&grader_spec).unwrap(),
++        fixed_grader: grader_spec,
++        evidence_scope: EvaluationEvidenceScope::RegisteredExternalHost,
++        created_at_unix_seconds: 2,
++    };
++    control.validate().unwrap();
++    let current = current_ingress_control(&control);
++    let grader = ctx(Role::Evaluator, GRADER);
++    let worker = ctx(Role::Worker, PROPOSER);
++    let candidate_id = d("ag095-candidate");
++    let mut s = store.session().await.unwrap();
++    let watermark = s.watermark(&host_ctx).await.unwrap().unwrap().0 as u64;
++    let request = CompilerInputRequest {
++        profile: profile.clone(),
++        search_parent: root.skill.clone(),
++        baseline: frozen.baseline_skill.clone(),
++        search_parent_strategy: root.strategy.clone(),
++        expected_parent_strategy_digest: Some(fingerprint(&root.strategy).unwrap()),
++        baseline_strategy: frozen.baseline_strategy.clone(),
++        capabilities: frozen.capabilities.clone(),
++        environment_digest: v2_env_digest(),
++        purpose: Purpose::Development,
++        revoke_watermark: watermark,
++    };
++    let verified = Box::pin(resolve_current_compiler_inputs(&mut s, &worker, &request))
++        .await
++        .unwrap();
++    let candidate_bundle = verified
++        .compile(
++            &SkillPatch {
++                content: PatchOp::Set {
++                    value: MARKER.into(),
++                },
++                ..Default::default()
++            },
++            &ImproverPatch::default(),
++        )
++        .unwrap();
++    let baseline_bundle = verified
++        .compile(
++            &SkillPatch {
++                content: PatchOp::ResetToBaseline,
++                applicability: PatchOp::ResetToBaseline,
++                counterexample: PatchOp::ResetToBaseline,
++                required_capabilities: PatchOp::ResetToBaseline,
++                dependencies: PatchOp::ResetToBaseline,
++            },
++            &ImproverPatch {
++                instruction: PatchOp::ResetToBaseline,
++                max_candidates: PatchOp::ResetToBaseline,
++                max_rounds: PatchOp::ResetToBaseline,
++            },
++        )
++        .unwrap();
++    s.commit().await.unwrap();
++    let refs: Vec<_> = ["S1", "S2"]
++        .iter()
++        .map(|id| TypedSourceRef {
++            kind: "run".into(),
++            id: (*id).into(),
++            content_digest: source(id).trace.source_digest,
++        })
++        .collect();
++    store.close().await;
++    {
++        let binding_store = Store::open(&db).await.unwrap();
++        binding_store
++            .bind_root_stage_plan(
++                &admin,
++                &RootStagePlanBindRequest {
++                    billing_scope: current.billing_scope.clone(),
++                    expected_seq: 0,
++                    plan: RootStageBudgetPlanV1::from_optimization_budget(
++                        current.optimization_budget.clone(),
++                    ),
++                },
++            )
++            .await
++            .unwrap();
++        binding_store.close().await;
++    }
++    op2(&db, &host_value, &set_value, "grader", GRADER_SECRET,
++        &FormalOperatorCommand::RegisterControlCurrent { control: Box::new(current.clone()) });
++    let store = Store::open(&db).await.unwrap();
++    let grader = ctx(Role::Evaluator, GRADER);
++    let worker = ctx(Role::Worker, PROPOSER);
++    let ordered_clusters: Vec<_> = (0..ROTATING).map(|i| format!("cluster-{i}")).collect();
++    let pair = FrozenCandidatePair::new(
++        v1.digest().unwrap(),
++        candidate_id.clone(),
++        candidate_bundle.parent_digest.clone(),
++        3,
++    )
++    .unwrap();
++    let manifest = HoldoutManifest::issue_after_candidates_frozen(
++        &pair,
++        "family-e05",
++        alpha.digest().unwrap(),
++        SequentialMode::Disabled,
++        "epoch-1",
++        "slice-1",
++        ordered_clusters.clone(),
++        ordered_clusters
++            .iter()
++            .map(|id| d(&format!("source-{id}")))
++            .collect(),
++        "sampler-v1",
++        d("oracle-version"),
++        anchors.digest().unwrap(),
++        control.grader_digest.clone(),
++        v2_env_digest(),
++        d("private-seed"),
++        4,
++    )
++    .unwrap();
++    let rotating_inputs: Vec<_> = ordered_clusters
++        .iter()
++        .enumerate()
++        .map(|(index, cluster)| ProtectedInputRef {
++            target_id: format!("r{index}"),
++            cluster_or_anchor_id: cluster.clone(),
++            input_artifact_id: format!("input-r{index}"),
++            input_digest: hash(task_input(&format!("r{index}")).as_bytes()),
++        })
++        .collect();
++    let anchor_inputs = vec![ProtectedInputRef {
++        target_id: "a0".into(),
++        cluster_or_anchor_id: "anchor-1".into(),
++        input_artifact_id: "input-a0".into(),
++        input_digest: hash(task_input("a0").as_bytes()),
++    }];
++    let oracle_entries: Vec<_> = rotating_inputs
++        .iter()
++        .chain(anchor_inputs.iter())
++        .map(|input| FrozenOracleEntry {
++            target_id: input.target_id.clone(),
++            expected_answer_json: json!("ok").to_string(),
++        })
++        .collect();
++    let holdout = evo_engine::streaming_evaluator::ProtectedHoldoutRecordV2 {
++        schema_version: evo_engine::streaming_evaluator::ProtectedHoldoutRecordV2::SCHEMA.into(),
++        id: HOLDOUT_ID.into(),
++        registration_id: CONTROL_ID.into(),
++        frozen_configuration_digest: current.frozen_configuration().unwrap().digest().unwrap(),
++        pair,
++        manifest,
++        candidate_bundle_digest: candidate_bundle.digest.clone(),
++        baseline_bundle_digest: baseline_bundle.digest.clone(),
++        rotating_inputs,
++        anchor_inputs,
++        oracle_payload_digest: fingerprint(&oracle_entries).unwrap(),
++        oracle_entries,
++    };
++    IndependentEvaluationControl::register_current_holdout(&grader, &store, holdout.clone())
++        .await
++        .unwrap();
++    store.close().await;
++    let staged = operator_command(&db, &host_value, &set_value, "worker", WORKER_SECRET,
++        json!({"operation":"stage","request":{"candidate_id":candidate_id,"bundle":candidate_bundle,
++            "environment_digest":v2_env_digest(),"proposer_actor":PROPOSER,"sources":refs,"revoke_watermark":watermark}}))
++        .unwrap_or_else(|e| panic!("stage_current refused: {e}"));
++    println!("PROBE staged through operator");
++    let store = Store::open(&db).await.unwrap();
++    let candidate: CurrentReleaseCandidateRecord = {
++        let mut s = store.session().await.unwrap();
++        s.need(&grader, "artifact", &candidate_id).await.unwrap()
++    };
++    let ticket = request_ticket(&store).await.unwrap();
++    let tid = ticket.id.clone();
++    {
++        let mut s = store.session().await.unwrap();
++        let r = s
++            .object_row(&grader, "artifact", &storage_id(TICKET_KIND, tid.as_str()))
++            .await
++            .unwrap();
++        println!(
++            "PROBE ticket {} row={} expect {}",
++            ticket.id,
++            r.is_some(),
++            storage_id(TICKET_KIND, tid.as_str())
++        );
++    }
++    store.close().await;
++    let store = Store::open(&db).await.unwrap();
++    let stored: Value = {
++        let mut s = store.session().await.unwrap();
++        s.need(&grader, "artifact", &format!("formal-bundle-{}", candidate.bundle_digest))
++            .await
++            .unwrap()
++    };
++    println!("STEP compiled record schema_version={}", stored["schema_version"]);
++    assert_eq!(stored["schema_version"], "rsia.authenticated_bundle.v3");
++    println!("STEP ticket ok id={}", tid.as_str());
++    let view = task_view(&ticket, "r0", ExecutionSide::Candidate);
++    store.close().await;
++
++    let bin_dir = tempfile::Builder::new().prefix("cg-exec-").tempdir().unwrap();
++    std::fs::set_permissions(bin_dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
++    let client = bin_dir.path().join("host");
++    std::fs::copy(env!("CARGO_BIN_EXE_formal_local_host"), &client).unwrap();
++    std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o755)).unwrap();
++    let command = |database: &Path| {
++        json!({"operation":"execute","database":database,"namespace":NS,"actor":HOST,
++            "provider_registration_id":provider.id,"task":view,"mandatory_context":MANDATORY,
++            "task_input_utf8":task_input("r0"),"billing_scope":BILLING,"currency":"USD",
++            "pricing_version":"pricing-v1","max_cost_micros":100,"lease_seconds":600})
++    };
++    let meta = std::fs::metadata(db.parent().unwrap()).unwrap();
++    println!(
++        "STATE database directory uid={} mode={:o}; host uid={host_uid} grader uid={grader_uid}",
++        meta.uid(),
++        meta.permissions().mode() & 0o7777
++    );
++    let first = execute_as_host(&client, &host_workspace, host_uid, &command(&db));
++    println!("STEP execute (the authority's database) -> {first}");
++    println!("STEP execute reached the provider socket: {}", listener.accept().is_ok());
++
++    // Diagnosis only, on a throwaway copy owned by the host user; the chain
++    // above is not continued from it.
++    let copy_dir = tempfile::tempdir().unwrap();
++    for entry in std::fs::read_dir(db.parent().unwrap()).unwrap() {
++        let entry = entry.unwrap();
++        if entry.file_type().unwrap().is_file() {
++            let to = copy_dir.path().join(entry.file_name());
++            std::fs::copy(entry.path(), &to).unwrap();
++            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600)).unwrap();
++            std::os::unix::fs::chown(&to, Some(host_uid), Some(host_uid)).unwrap();
++        }
++    }
++    std::fs::set_permissions(copy_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
++    std::os::unix::fs::chown(copy_dir.path(), Some(host_uid), Some(host_uid)).unwrap();
++    let copy = std::fs::canonicalize(copy_dir.path()).unwrap().join("ag095.sqlite3");
++    let second = execute_as_host(&client, &host_workspace, host_uid, &command(&copy));
++    println!("DIAGNOSIS execute (host-owned copy) -> {second}");
++    println!("DIAGNOSIS reached the provider socket: {}", listener.accept().is_ok());
++
++    if std::env::var("AG095_PROVIDER").as_deref() == Ok("source") {
++        return;
++    }
++    println!("IMITATED begin: provider executions and captures, resource-meter records, episode cost");
++    let loaded_host: evo_engine::formal_authority::LoadedRegisteredFormalHost = host.clone().into();
++    let provider = provider.clone();
++    let meter = meter.clone();
++    let host_ctx = ctx(Role::Host, HOST);
++    let admin = ctx(Role::Admin, ADMIN);
++    let store = Store::open(&db).await.unwrap();
++    let targets: Vec<String> = (0..ROTATING)
++        .map(|i| format!("r{i}"))
++        .chain(["a0".to_string()])
++        .collect();
++    let mut executed = Vec::new();
++    let mut captures = Vec::new();
++    for (index, target) in targets.iter().enumerate() {
++        let baseline_answer = if target == "a0" { "ok" } else { "wrong" };
++        let ordinal = u32::try_from(index).unwrap() * 2;
++        let (cr, cc) = execute(
++            &store,
++            &ticket,
++            &provider,
++            &loaded_host,
++            &candidate,
++            target,
++            ExecutionSide::Candidate,
++            &json!({"answer":"ok"}).to_string(),
++            ordinal,
++        )
++        .await;
++        let (br, bc) = execute(
++            &store,
++            &ticket,
++            &provider,
++            &loaded_host,
++            &candidate,
++            target,
++            ExecutionSide::Baseline,
++            &json!({"answer":baseline_answer}).to_string(),
++            ordinal + 1,
++        )
++        .await;
++        executed.push((target.clone(), cr, br));
++        captures.extend([cc, bc]);
++    }
++    store.close().await;
++    println!("PROBE executed {}", executed.len());
++    for (index, (target, cr, br)) in executed.iter().enumerate() {
++        let child = grader_child(
++            &workspace,
++            json!({"operation":"grade","database":db.to_str().unwrap(),"namespace":NS,
++            "actor":GRADER,"receipt_id":format!("grade-{target}"),"ticket_id":tid.as_str(),"target_id":target,
++            "candidate_execution_receipt_id":cr,"baseline_execution_receipt_id":br,
++            "issued_at_unix_seconds":500 + i64::try_from(index).unwrap()}),
++        );
++        let out = child.wait_with_output().unwrap();
++        assert!(
++            out.status.success(),
++            "grader {target}: {}",
++            String::from_utf8_lossy(&out.stderr)
++        );
++    }
++    println!("PROBE graded");
++    let store = Store::open(&db).await.unwrap();
++    persist_captures(&store, &candidate, &captures).await;
++    store
++        .stop_dispatch_group(&admin, BILLING, tid.as_str(), "ag095_batch_closeout", 1_900)
++        .await
++        .unwrap();
++    let mut s = store.session().await.unwrap();
++    let seal = s
++        .seal_root_budget(&admin, BILLING, "ag095_episode_seal", 2_000)
++        .await
++        .unwrap();
++    s.commit().await.unwrap();
++    assert!(seal.monetary_complete, "{:?}", seal.unresolved);
++    let request = json!({"schema_version":"rsia.episode_resource_measurement_request.v1",
++        "namespace":NS,"ticket_id":tid.as_str(),"episode_id":ATTEMPT,
++        "billing_scope":BILLING,"root_budget_id":seal.root.root_budget_id,
++        "root_snapshot_digest":seal.snapshot_digest,"host_registration_id":host.id,
++        "call_count":seal.call_count,"dispatch_group_count":seal.dispatch_group_count,
++        "stage_totals":seal.stage_totals});
++    let request_digest = fingerprint(&request).unwrap();
++    let response_utf8 = serde_json::to_string(&json!({
++        "schema_version":"rsia.episode_resource_measurements.v1","id":"ag095-meter-reading",
++        "request_digest":request_digest,"episode_id":ATTEMPT,
++        "root_budget_id":seal.root.root_budget_id,"root_snapshot_digest":seal.snapshot_digest,
++        "instrumentation_code_digest":meter.instrumentation_code_digest,
++        "complete_episode_root":true,"cpu_nanoseconds":1,"storage_byte_seconds":2,
++        "retained_history_bytes":3,"human_nanoseconds":4,"gray_release_nanoseconds":5}))
++    .unwrap();
++    let mut s = store.session().await.unwrap();
++    let mut sources = Vec::new();
++    for (dimension, unit, amount) in [
++        ("cpu", "nanoseconds", 1),
++        ("storage", "byte_seconds", 2),
++        ("history", "bytes", 3),
++        ("human", "nanoseconds", 4),
++        ("gray_release", "nanoseconds", 5),
++    ] {
++        let id = format!("formal-meter-{tid}-{dimension}");
++        let record = json!({"id":id,"schema_version":"rsia.trusted_resource_meter.v1",
++            "episode_id":ATTEMPT,"ticket_id":tid.as_str(),"billing_scope":BILLING,
++            "root_snapshot_digest":seal.snapshot_digest,"host_registration_id":host.id,
++            "meter_registration_id":meter.id,"meter_registration_digest":fingerprint(&meter).unwrap(),
++            "observed_pid":std::process::id(),"observed_uid":host.host_uid,
++            "dimension":dimension,"unit":unit,"amount":amount,
++            "response_utf8":response_utf8,"response_digest":hash(response_utf8.as_bytes()),
++            "request_digest":request_digest});
++        put_witnessed(&mut s, Role::Host, HOST, "artifact", &id, &record).await;
++        for to in [meter.id.as_str(), host.id.as_str()] {
++            s.put_edge(&host_ctx, "artifact", &id, "artifact", to)
++                .await
++                .unwrap();
++        }
++        sources.push(TypedContentRef {
++            kind: "artifact".into(),
++            id,
++            schema_version: "rsia.trusted_resource_meter.v1".into(),
++            content_digest: content_digest(&record).unwrap(),
++        });
++    }
++    let cost = EpisodeCostRecord {
++        id: format!("formal-cost-{tid}"),
++        schema_version: "rsia.complete_episode_cost.v1".into(),
++        ticket_id: tid.as_str().into(),
++        profile_registration_id: frozen.id.clone(),
++        measurements: CompleteEpisodeCostMeasurements {
++            episode_id: ATTEMPT.into(),
++            cpu_nanoseconds: Some(1),
++            storage_byte_seconds: Some(2),
++            retained_history_bytes: Some(3),
++            human_nanoseconds: Some(4),
++            gray_release_nanoseconds: Some(5),
++            measurement_sources: sources.iter().map(|r| r.id.clone()).collect(),
++        },
++        measurement_sources: sources,
++        observed_by: HOST.into(),
++        observed_pid: std::process::id(),
++        observed_uid: host.host_uid,
++    };
++    put_witnessed(&mut s, Role::Host, HOST, "artifact", &cost.id, &cost).await;
++    for source in &cost.measurement_sources {
++        s.put_edge(&host_ctx, "artifact", &cost.id, &source.kind, &source.id)
++            .await
++            .unwrap();
++    }
++    s.commit().await.unwrap();
++    store.close().await;
++    let store = Store::open(&db).await.unwrap();
++    store.close().await;
++    println!("IMITATED end");
++    let out = grader_child(&workspace, json!({"operation":"finalize","database":db.to_str().unwrap(),"namespace":NS,"actor":GRADER,"ticket_id":tid}))
++        .wait_with_output()
++        .unwrap();
++    println!("STEP finalize (binary, grader) status={:?} stderr={}", out.status.code(), String::from_utf8_lossy(&out.stderr).trim());
++    assert!(out.status.success());
++
++    let meta = json!({"host":host,"set":set,"candidate":candidate.id,"ticket":tid,"bundle":candidate.bundle_digest});
++    let store = Store::open(&db).await.unwrap();
++    register_surface(&store).await;
++    store.close().await;
++    let admin_value = |command: Value| op(&db, &meta, "administrator", command).unwrap()["value"].clone();
++    let release = admin_value(json!({"operation":"approve","candidate_id":meta["candidate"],"report_id":meta["ticket"]}));
++    let id = release["id"].as_str().unwrap().to_owned();
++    println!("STEP approve ok release={id}");
++    admin_value(json!({"operation":"canary","release_id":id}));
++    println!("STEP canary ok");
++    admin_value(json!({"operation":"activate","release_id":id,"expected_pointer_epoch":0}));
++    println!("STEP activate ok");
++
++    // Snapshot right after activation, for the read without the change.
++    let snapshot = PathBuf::from(std::env::var("AG095_SNAPSHOT").unwrap());
++    std::fs::create_dir_all(&snapshot).unwrap();
++    for entry in std::fs::read_dir(db.parent().unwrap()).unwrap() {
++        let entry = entry.unwrap();
++        if entry.file_type().unwrap().is_file() {
++            std::fs::copy(entry.path(), snapshot.join(entry.file_name())).unwrap();
++        }
++    }
++    std::fs::write(snapshot.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
++
++    prepare_and_record(&db, &meta, "activated").await;
++    closure_subset(&db, &meta).await;
++    let mut other_model = v2_snapshot();
++    other_model.model_id = "other-model".into();
++    let none = HostCapabilities { available: Default::default(), granted: Default::default() };
++    println!("STEP prepare different model -> {}", v2_prepare(&db, "other-model", other_model, none).await.0);
++    let one: BTreeSet<String> = ["net.fetch".to_string()].into_iter().collect();
++    let some = HostCapabilities { available: one.clone(), granted: one };
++    println!("STEP prepare different capabilities -> {}", v2_prepare(&db, "other-caps", v2_snapshot(), some).await.0);
++}
++
++fn grader_child(workspace: &Path, command: Value) -> std::process::Child {
++    let mut child = Command::new(env!("CARGO_BIN_EXE_formal_local_host"))
++        .current_dir(workspace)
++        .env_clear()
++        .env(GRADER_KEY, GRADER_SECRET)
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
++        .spawn()
++        .unwrap();
++    child
++        .stdin
++        .take()
++        .unwrap()
++        .write_all(&serde_json::to_vec(&command).unwrap())
++        .unwrap();
++    child
++}
++
++async fn stored_schema(db: &Path, meta: &Value) -> String {
++    let store = Store::open(db).await.unwrap();
++    let mut s = store.session().await.unwrap();
++    let record: Value = s
++        .need(&ctx(Role::Evaluator, GRADER), "artifact", &format!("formal-bundle-{}", meta["bundle"].as_str().unwrap()))
++        .await
++        .unwrap();
++    drop(s);
++    store.close().await;
++    record["schema_version"].as_str().unwrap().to_owned()
++}
++
++async fn v2_prepare(
++    db: &Path,
++    key: &str,
++    system_snapshot: evo_core::contract::SystemSnapshotV3,
++    host_capabilities: HostCapabilities,
++) -> (String, Option<String>) {
++    let store = Store::open(db).await.unwrap();
++    let service = evo_engine::service::HostService::new(store.clone(), ctx(Role::Host, "gateway-host")).unwrap();
++    let config = evo_engine::service::CompleteHostPrepareConfig {
++        profile_id: "ag095-profile".into(),
++        system_snapshot,
++        host_surface_id: "reference-surface".into(),
++        host_capabilities,
++        evolution_enabled: true,
++        capability_level: evo_core::contract::CapabilityLevel::ToolOnly,
++    };
++    let request = evo_core::Prepare {
++        request_key: key.into(),
++        goal: "cleanup probe goal".into(),
++        capabilities: vec![],
++    };
++    let out = match service.prepare_complete(&ctx(Role::Agent, "agent-a"), request, &config).await {
++        Ok(p) => (
++            format!(
++                "Ok skills={} contains_candidate_body={} limitations={:?} bodies={:?}",
++                p.skills.len(),
++                p.skills.iter().any(|s| s.content.contains(MARKER)),
++                p.limitations,
++                p.skills.iter().map(|s| s.content.as_str()).collect::<Vec<_>>()
++            ),
++            Some(p.run.id.clone()),
++        ),
++        Err(e) => (format!("Err {e:?}"), None),
++    };
++    drop(service);
++    store.close().await;
++    out
++}
++
++/// prepare, read the frozen run, record the applied request.
++async fn prepare_and_record(db: &Path, meta: &Value, label: &str) {
++    println!("STEP [{label}] stored record schema_version={}", stored_schema(db, meta).await);
++    let none = HostCapabilities { available: Default::default(), granted: Default::default() };
++    let (result, run) = v2_prepare(db, label, v2_snapshot(), none).await;
++    println!("STEP [{label}] prepare -> {result}");
++    let Some(run) = run else { return };
++    let store = Store::open(db).await.unwrap();
++    let host = ctx(Role::Host, "gateway-host");
++    let service = evo_engine::service::HostService::new(store.clone(), host.clone()).unwrap();
++    let frozen = match service.read_run_snapshot(&host, &run).await {
++        Ok(frozen) => frozen,
++        Err(e) => {
++            println!("STEP [{label}] read frozen run -> Err {e:?}");
++            return;
++        }
++    };
++    println!(
++        "STEP [{label}] read frozen run ok release_id={:?} bundle_matches={}",
++        frozen.release_id,
++        frozen.bundle_digest.as_deref() == meta["bundle"].as_str()
++    );
++    let applied = evo_engine::release_store::ReleaseStore::record_applied_request(
++        &host,
++        &store,
++        &run,
++        evo_engine::release_store::TrustedHostExecutionEvidence {
++            actual_request_material: frozen.request_material.clone(),
++            environment_digest: frozen.environment_digest.clone(),
++            host_surface_digest: frozen.host_surface_digest.clone(),
++            host_capabilities_digest: frozen.host_capabilities_digest.clone(),
++            offered: vec![],
++            attached: vec![],
++            used: vec![],
++            execution_receipt_id: None,
++            truncated: false,
++        },
++    )
++    .await;
++    match applied {
++        Ok(_) => println!("STEP [{label}] record_applied_request ok"),
++        Err(e) => println!("STEP [{label}] record_applied_request -> Err {e:?}"),
++    }
++    drop(service);
++    store.close().await;
++}
++
++async fn closure_subset(db: &Path, meta: &Value) {
++    let store = Store::open(db).await.unwrap();
++    let mut s = store.session().await.unwrap();
++    let who = ctx(Role::Evaluator, GRADER);
++    let record: Value = s
++        .need(&who, "artifact", &format!("formal-bundle-{}", meta["bundle"].as_str().unwrap()))
++        .await
++        .unwrap();
++    let issued: Value = s
++        .need(&who, "artifact", &format!("formal-authority-{}", meta["ticket"].as_str().unwrap()))
++        .await
++        .unwrap();
++    println!("STEP closure: record={} issued={}", record["schema_version"], issued["schema_version"]);
++    for part in ["nodes", "edges"] {
++        let inner = record["binding"]["closure"][part].as_array().unwrap();
++        let outer = issued["closure"][part].as_array().unwrap();
++        let missing: Vec<_> = inner.iter().filter(|n| !outer.contains(n)).collect();
++        println!(
++            "STEP closure {part}: binding={} issued={} binding_not_in_issued={}",
++            inner.len(),
++            outer.len(),
++            missing.len()
++        );
++        for n in missing {
++            println!("   missing {n}");
++        }
++    }
++    drop(s);
++    store.close().await;
++}
++
++/// Read a snapshot left by the chain test (run again with the change reverted).
++#[tokio::test]
++async fn complete_host_snapshot_prepare() {
++    let Ok(snapshot) = std::env::var("AG095_READ_SNAPSHOT") else {
++        return;
++    };
++    let (_dir, db, meta) = restore(Path::new(&snapshot));
++    prepare_and_record(&db, &meta, "snapshot").await;
++}

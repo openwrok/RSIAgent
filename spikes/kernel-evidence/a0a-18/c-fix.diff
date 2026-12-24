@@ -1,0 +1,13 @@
+1766a1767,1778
+>     // The action is a closure node of every ticket and report that depends on
+>     // this subject. The first authenticated action for these exact bytes stays;
+>     // one that covers them but no longer verifies is refused, never replaced.
+>     if !control_action
+>         && let Some(stored) = s
+>             .get::<Value>(ctx, "artifact", &principal_action_id(kind, id, expected)?)
+>             .await?
+>         && decode::<PrincipalAction>(stored)?.subject_content_digest == content_digest(body)?
+>     {
+>         require_principal_action(s, ctx, host, kind, id, body, expected).await?;
+>         return Ok(());
+>     }
