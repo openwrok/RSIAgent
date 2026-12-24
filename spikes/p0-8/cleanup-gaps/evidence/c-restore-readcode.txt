@@ -1,0 +1,7 @@
+baseline: df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6
+读码说明，没有运行任何备份或恢复；下面的结论全部未实测。
+问题：产品自带的备份恢复会不会改写或拒收主体动作记录（rsia.observed_principal_action.v1 等）。对象：scripts/restore_backup.py。
+1. 恢复把备份里的数据库文件原样复制到私有目录（main，逐个成员复制并核对大小与 SHA-256），只做三类写入：缺的迁移（apply_missing_migrations，:764 起）；重放撤权增量（replay_delta，:750 起：tombstone :755、水位 :756、清理作业 :759、frontier :761、事件 :762）；旁路回执文件。objects 表里除 tombstone 外不写，所以不改写主体动作记录。
+2. 会拒收的条件（verify_delta，:681 起）：可信库与备份的 protected_facts 不一致（“consumed query/alpha/dispatch/accounting facts changed”）。protected_facts（:616 起）比对 budget/reservation/evaluation/receipt 四种 kind、一组列名的 schema_version（含 rsia.typed_artifact_envelope.v1、rsia.budget_call_ref.v1、管理作业等）和 root_budget* 表；主体动作记录的 schema 不在其中。因此单凭主体动作记录被覆盖，不会使旧备份被拒。
+3. 推论（未实测）：用覆盖之前做的备份恢复，会带回旧的主体动作记录；若备份之后又发生过改变上述受保护事实的动作（例如付费调用、新回执、新作业），恢复被拒。
+4. 已实测的只有文件层面的等价做法：把覆盖前的数据库副本换回后 prepare 为 Ok（见 evidence/c-resend-recovery.txt），这不等于走过备份恢复脚本与启动门。
