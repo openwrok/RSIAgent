@@ -16,8 +16,9 @@ use evo_engine::startup_gate::{
 };
 use evo_storage::Store;
 use evo_storage::lifecycle::{
-    BackupManifest, LifecycleStore, PROTECTED_ACTION_SCHEMA_VERSIONS, PROTECTED_OBJECT_KINDS,
-    PROTECTED_SCHEMA_VERSIONS, ROOT_BUDGET_TABLE_QUERY, RevokeTombstone, TypedObjectRef,
+    BackupManifest, BackupName, LifecycleStore, PROTECTED_ACTION_SCHEMA_VERSIONS,
+    PROTECTED_OBJECT_KINDS, PROTECTED_SCHEMA_VERSIONS, ROOT_BUDGET_TABLE_QUERY, RevokeTombstone,
+    TypedObjectRef, read_anchor_control_plane_facts, read_control_plane_facts,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1724,4 +1725,666 @@ async fn restore_admission_is_created_0600_with_original_receipt_binding() {
         RecoveryPosture::AdmittedPreviously
     );
     no_admission_temp_files(&fixture.restored);
+}
+
+// ---------------------------------------------------------------------------
+// A0A-15: a trusted anchor that carries newer migrations
+// ---------------------------------------------------------------------------
+fn add_migration(database: &Path, version: &str, success: &str) {
+    sql(
+        database,
+        &format!(
+            "INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) \
+             VALUES({version},'synthetic',{success},zeroblob(48),0)"
+        ),
+    );
+}
+
+const MIGRATIONS_DIFFER: &str = "trusted anchor database: migration set is not the compiled-in set";
+
+/// Gives the ledger a second row for version 1: rebuilt without its primary key.
+const REPEATED_ROW: &str = "CREATE TABLE ledger AS SELECT * FROM _sqlx_migrations;\
+     DROP TABLE _sqlx_migrations; ALTER TABLE ledger RENAME TO _sqlx_migrations;\
+     INSERT INTO _sqlx_migrations SELECT * FROM _sqlx_migrations WHERE version=1;";
+
+/// The same, with the second row for the later version 9.
+const REPEATED_LATER_ROW: &str = "CREATE TABLE ledger AS SELECT * FROM _sqlx_migrations;\
+     DROP TABLE _sqlx_migrations; ALTER TABLE ledger RENAME TO _sqlx_migrations;\
+     INSERT INTO _sqlx_migrations SELECT * FROM _sqlx_migrations WHERE version=9;";
+
+/// The ledger rebuilt without column types, with version 9 held as the REAL 9.0.
+const REAL_NINE: &str = "CREATE TABLE ledger(version,description,installed_on,success,checksum,execution_time);\
+     INSERT INTO ledger SELECT * FROM _sqlx_migrations; DROP TABLE _sqlx_migrations;\
+     ALTER TABLE ledger RENAME TO _sqlx_migrations;\
+     UPDATE _sqlx_migrations SET version=9.0 WHERE version=9;";
+
+#[tokio::test]
+async fn a_newer_migration_is_tolerated_in_the_anchor_only() {
+    let fixture = Fixture::new().await;
+    for (name, newest) in [
+        ("nine", 9),
+        ("to-ten", 10),
+        ("to-eleven", 11),
+        ("to-thirteen", 13),
+    ] {
+        let anchor = fixture.independent_anchor(name);
+        for version in 9..=newest {
+            add_migration(&anchor, &version.to_string(), "1");
+        }
+        let decision = fixture.with_anchor(&anchor).evaluate().await.unwrap();
+        assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
+    }
+    // The same ledger is refused in the directory being verified.
+    for version in 9..=13 {
+        add_migration(&fixture.data, &version.to_string(), "1");
+    }
+    expect_quarantine(
+        &fixture.anchored(),
+        &fixture.restored,
+        "data directory database: migration set is not the compiled-in set",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_newer_anchor_is_still_compared() {
+    let fixture = Fixture::new().await;
+    let facts: [(&str, &str, &str); 7] = [
+        (
+            "job",
+            "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','job','later','admin',\
+             '{\"id\":\"later\",\"schema_version\":\"rsia.management_job.v2\"}')",
+            "consumed accounting facts differ",
+        ),
+        (
+            "spend",
+            "UPDATE root_budgets SET spent_micros=spent_micros+1",
+            "root budget tables differ",
+        ),
+        (
+            "tombstone",
+            "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','tombstone','run-1','admin',\
+             '{\"id\":\"run-1\"}')",
+            "revocation tombstones differ",
+        ),
+        (
+            "watermark",
+            "UPDATE revoke_watermark SET seq=seq+1",
+            "trusted anchor advanced since restore",
+        ),
+        (
+            "new-namespace",
+            "INSERT INTO revoke_watermark(namespace,seq,digest) VALUES('ghost',0,\
+             '0000000000000000000000000000000000000000000000000000000000000000')",
+            "trusted anchor advanced since restore (new namespace(s): ghost)",
+        ),
+        // A later migration must leave the root_budget% tables as they are.
+        (
+            "budget-column",
+            "ALTER TABLE root_budgets ADD COLUMN later TEXT",
+            "root budget tables differ",
+        ),
+        (
+            "budget-table",
+            "CREATE TABLE root_budget_later(id TEXT PRIMARY KEY)",
+            "root budget tables differ",
+        ),
+    ];
+    for (name, change, needle) in facts {
+        let anchor = fixture.independent_anchor(name);
+        add_migration(&anchor, "9", "1");
+        sql(&anchor, change);
+        expect_quarantine(&fixture.with_anchor(&anchor), &fixture.restored, needle).await;
+    }
+}
+
+#[tokio::test]
+async fn a_newer_anchor_stays_bounded() {
+    let fixture = Fixture::new().await;
+    // (name, added (version, success) rows, further change)
+    type Ledger<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+    let ledgers: [Ledger; 13] = [
+        ("unsuccessful", &[("9", "0")], ""),
+        ("number-three", &[("3", "1")], ""),
+        ("success-two", &[("9", "2")], ""),
+        ("number-zero", &[("0", "1")], ""),
+        ("number-minus-one", &[("-1", "1")], ""),
+        ("ten-without-nine", &[("10", "1")], ""),
+        ("nine-eleven", &[("9", "1"), ("11", "1")], ""),
+        (
+            "hole-at-eleven",
+            &[("9", "1"), ("10", "1"), ("12", "1")],
+            "",
+        ),
+        ("repeated-row", &[("9", "1")], REPEATED_ROW),
+        ("nine-nine", &[("9", "1")], REPEATED_LATER_ROW),
+        (
+            "nine-nine-ten",
+            &[("9", "1"), ("10", "1")],
+            REPEATED_LATER_ROW,
+        ),
+        (
+            "changed-checksum",
+            &[("9", "1")],
+            "UPDATE _sqlx_migrations SET checksum=zeroblob(48) WHERE version=2",
+        ),
+        (
+            "missing-known",
+            &[("9", "1")],
+            "DELETE FROM _sqlx_migrations WHERE version=5",
+        ),
+    ];
+    for (name, rows, change) in ledgers {
+        let anchor = fixture.independent_anchor(name);
+        for (version, success) in rows {
+            add_migration(&anchor, version, success);
+        }
+        if !change.is_empty() {
+            sql(&anchor, change);
+        }
+        expect_quarantine(
+            &fixture.with_anchor(&anchor),
+            &fixture.restored,
+            MIGRATIONS_DIFFER,
+        )
+        .await;
+    }
+    // An index redeclared over another column fails the integrity check.
+    let anchor = fixture.independent_anchor("integrity");
+    add_migration(&anchor, "9", "1");
+    sql(
+        &anchor,
+        "CREATE TABLE later_bad(a,b); CREATE INDEX later_bad_i ON later_bad(a);\
+         INSERT INTO later_bad VALUES(1,2); PRAGMA writable_schema=ON;\
+         UPDATE sqlite_master SET sql='CREATE INDEX later_bad_i ON later_bad(b)' WHERE name='later_bad_i';",
+    );
+    expect_quarantine(
+        &fixture.with_anchor(&anchor),
+        &fixture.restored,
+        "trusted anchor database: database integrity check failed",
+    )
+    .await;
+}
+
+/// The script and the gate judge the same migration ledgers the same way.
+#[tokio::test]
+async fn the_script_and_the_gate_agree_on_migration_ledgers() {
+    const VERDICTS: &str = "import sys\n\
+        from pathlib import Path\n\
+        sys.path.insert(0, sys.argv[1])\n\
+        import restore_backup as r\n\
+        con = r.readonly(Path(sys.argv[2]))\n\
+        for source in (False, True):\n\
+        \x20   try:\n\
+        \x20       r.verify_db_schema(con, r.current_migrations(), revocation_source=source); print(1)\n\
+        \x20   except r.IsolationError:\n\
+        \x20       print(0)\n";
+    const ROW: &str =
+        "INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES";
+    let row = |version: &str, success: &str| {
+        format!("{ROW}({version},'synthetic',{success},zeroblob(48),0);")
+    };
+    let after_nine = |change: &str| row("9", "1") + change;
+    // (name, SQL, accepted as strict, accepted as anchor)
+    let samples: Vec<(&str, String, bool, bool)> = vec![
+        ("unchanged", String::new(), true, true),
+        ("9", row("9", "1"), false, true),
+        ("9,10", row("9", "1") + &row("10", "1"), false, true),
+        ("10 only", row("10", "1"), false, false),
+        ("11", row("11", "1"), false, false),
+        ("9,11", row("9", "1") + &row("11", "1"), false, false),
+        (
+            "9,10,11",
+            row("9", "1") + &row("10", "1") + &row("11", "1"),
+            false,
+            true,
+        ),
+        (
+            "9..13",
+            (9..=13).map(|v| row(&v.to_string(), "1")).collect(),
+            false,
+            true,
+        ),
+        (
+            "9,10,12",
+            row("9", "1") + &row("10", "1") + &row("12", "1"),
+            false,
+            false,
+        ),
+        ("repeated row", REPEATED_ROW.into(), false, false),
+        ("9, repeated row", after_nine(REPEATED_ROW), false, false),
+        ("9,9", after_nine(REPEATED_LATER_ROW), false, false),
+        (
+            "9,9,10",
+            row("9", "1") + &row("10", "1") + REPEATED_LATER_ROW,
+            false,
+            false,
+        ),
+        ("9 as REAL", after_nine(REAL_NINE), false, false),
+        ("-1", row("-1", "1"), false, false),
+        ("0", row("0", "1"), false, false),
+        ("3", row("3", "1"), false, false),
+        ("8.5", row("8.5", "1"), false, false),
+        ("text version", row("'later'", "1"), false, false),
+        ("9 failed", row("9", "0"), false, false),
+        ("9 success=2", row("9", "2"), false, false),
+        (
+            "checksum of 2",
+            after_nine("UPDATE _sqlx_migrations SET checksum=zeroblob(48) WHERE version=2;"),
+            false,
+            false,
+        ),
+        (
+            "1 missing",
+            after_nine("DELETE FROM _sqlx_migrations WHERE version=1;"),
+            false,
+            false,
+        ),
+        (
+            "5 missing",
+            after_nine("DELETE FROM _sqlx_migrations WHERE version=5;"),
+            false,
+            false,
+        ),
+        (
+            "8 missing, nothing added",
+            "DELETE FROM _sqlx_migrations WHERE version=8;".into(),
+            false,
+            false,
+        ),
+        (
+            "8 missing",
+            after_nine("DELETE FROM _sqlx_migrations WHERE version=8;"),
+            false,
+            false,
+        ),
+    ];
+    let fixture = Fixture::new().await;
+    let scripts = Path::new(RESTORE_SCRIPT).parent().unwrap();
+    for (index, (name, change, strict, anchor)) in samples.into_iter().enumerate() {
+        let database = fixture.independent_anchor(&format!("sample-{index}"));
+        if !change.is_empty() {
+            sql(&database, &change);
+        }
+        let output = Command::new("python3")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .args(["-c", VERDICTS])
+            .arg(scripts)
+            .arg(&database)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        let script = String::from_utf8(output.stdout).unwrap();
+        let rust = [
+            read_control_plane_facts(&database).await.is_ok(),
+            read_anchor_control_plane_facts(&database).await.is_ok(),
+        ];
+        assert_eq!(rust, [strict, anchor], "gate: {name}");
+        assert_eq!(
+            script.split_whitespace().collect::<Vec<_>>(),
+            [strict, anchor].map(|ok| if ok { "1" } else { "0" }),
+            "script: {name}"
+        );
+    }
+    // A difference of the strict comparison that predates the anchor rule and is
+    // left alone: Rust reads any non-zero `success` as success, the script only 1.
+    let database = fixture.independent_anchor("strict-success-two");
+    sql(
+        &database,
+        "UPDATE _sqlx_migrations SET success=2 WHERE version=8",
+    );
+    assert!(read_control_plane_facts(&database).await.is_ok());
+    assert!(read_anchor_control_plane_facts(&database).await.is_err());
+}
+
+/// The relaxed reader, and the relaxed mode of the script, each keep exactly one
+/// non-test caller.
+#[test]
+fn the_relaxed_anchor_reader_has_a_single_caller() {
+    fn visit(directory: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                for line in source.lines() {
+                    let line = line.trim();
+                    if !line.starts_with("//") && line.contains("read_anchor_control_plane_facts") {
+                        let file = path.file_name().unwrap().to_string_lossy();
+                        found.push(format!("{file}: {line}"));
+                    }
+                }
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut found = Vec::new();
+    for group in ["crates", "apps"] {
+        for package in std::fs::read_dir(root.join(group)).unwrap() {
+            let source = package.unwrap().path().join("src");
+            if source.is_dir() {
+                visit(&source, &mut found);
+            }
+        }
+    }
+    let calls: Vec<&String> = found
+        .iter()
+        .filter(|line| line.contains("read_anchor_control_plane_facts(") && !line.contains(" fn "))
+        .collect();
+    assert_eq!(calls.len(), 1, "{found:?}");
+    assert!(calls[0].starts_with("startup_gate.rs: "), "{found:?}");
+    // definition, import and the one call
+    assert_eq!(found.len(), 3, "{found:?}");
+    let script = std::fs::read_to_string(RESTORE_SCRIPT).unwrap();
+    assert_eq!(script.matches("revocation_source=True").count(), 1);
+    assert!(
+        script.contains("verify_db_schema(trusted,current_migrations(),revocation_source=True)")
+    );
+}
+
+#[tokio::test]
+async fn a_backup_source_with_a_newer_migration_is_still_refused() {
+    let fixture = Fixture::new().await;
+    let store = Store::open(&fixture.live).await.unwrap();
+    for version in 9..=13 {
+        add_migration(&fixture.live, &version.to_string(), "1");
+    }
+    let name = BackupName::parse("after").unwrap();
+    let error = store
+        .backup(&ctx("admin", Role::Admin), name)
+        .unwrap()
+        .complete()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("backup migration checksums differ from current code"),
+        "{error}"
+    );
+    store.close().await;
+    assert!(!fixture.root.join("backups/after").exists());
+}
+
+// ---------------------------------------------------------------------------
+// A0A-15: level-0 watermark rows, the direct backup, and missing rows
+// ---------------------------------------------------------------------------
+const LEVEL_ZERO: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn add_level_zero_row(database: &Path, namespace: &str) {
+    sql(
+        database,
+        &format!(
+            "INSERT INTO revoke_watermark(namespace,seq,digest) VALUES('{namespace}',0,'{LEVEL_ZERO}')"
+        ),
+    );
+}
+
+fn run_restore(backup: &Path, dest: &Path, delta: &Path, anchor: &Path) -> (bool, String) {
+    let output = Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg(RESTORE_SCRIPT)
+        .arg("--backup")
+        .arg(backup)
+        .arg("--dest")
+        .arg(dest)
+        .arg("--revoke-delta")
+        .arg(delta)
+        .arg("--trusted-revocations-db")
+        .arg(anchor)
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
+}
+
+async fn revoke_run(store: &Store, id: &str) -> (RevokeTombstone, u64) {
+    let admin = ctx("admin", Role::Admin);
+    let revoked = LifecycleStore::begin_revoke(
+        &admin,
+        store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: id.into(),
+        },
+        "revoked after the backup",
+        9,
+    )
+    .await
+    .unwrap();
+    let mut session = store.session().await.unwrap();
+    let tombstone: RevokeTombstone = session.need(&admin, "tombstone", id).await.unwrap();
+    session.commit().await.unwrap();
+    (tombstone, revoked.watermark_seq as u64)
+}
+
+/// A namespace that was never revoked from gets a level-0 watermark before the
+/// snapshot. The direct `Store::backup` (no management job) then restores against
+/// a newer anchor, blob included, and the first revocation is sequence 1 whether
+/// it happens before the restore (replayed from the delta) or after admission.
+#[tokio::test]
+async fn a_direct_backup_with_level_zero_watermark_restores_against_a_newer_anchor() {
+    for revoked_before_restore in [true, false] {
+        let guard = private_tempdir();
+        let root = guard.path().canonicalize().unwrap();
+        let live = root.join("rsia.sqlite3");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&live)
+            .unwrap();
+        let admin = ctx("admin", Role::Admin);
+        let host = ctx("host", Role::Host);
+        let store = Store::open(&live).await.unwrap();
+        let mut session = store.session().await.unwrap();
+        session
+            .put(
+                &host,
+                "run",
+                "run-1",
+                host.actor(),
+                &json!({"id":"run-1","schema_version":"rsia.optimization.source.v1","body":"run-1"}),
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        let blob = store.put_blob(&host, b"direct backup blob").await.unwrap();
+        let name = || BackupName::parse("backup").unwrap();
+        let refused = store.backup(&admin, name()).unwrap().complete().await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains("namespace lacks revoke watermark"),
+            "{refused}"
+        );
+        store.close().await;
+        add_level_zero_row(&live, "n");
+
+        let store = Store::open(&live).await.unwrap();
+        store
+            .backup(&admin, name())
+            .unwrap()
+            .complete()
+            .await
+            .unwrap();
+        let replayed = if revoked_before_restore {
+            Some(revoke_run(&store, "run-1").await)
+        } else {
+            None
+        };
+        store.close().await;
+        for version in ["9", "10", "11"] {
+            add_migration(&live, version, "1");
+        }
+
+        let backup = root.join("backups/backup");
+        let manifest_bytes = std::fs::read(backup.join("backup-manifest.json")).unwrap();
+        let manifest: BackupManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+        assert_eq!(manifest.watermarks.len(), 1);
+        assert_eq!(manifest.watermarks[0].seq, 0);
+        assert_eq!(manifest.blobs.len(), 1);
+        let mut namespace = json!({
+            "namespace":"n","base_seq":0,"base_digest":LEVEL_ZERO,"events":[],
+            "latest_seq":0,"latest_digest":LEVEL_ZERO,
+        });
+        if let Some((tombstone, seq)) = &replayed {
+            assert_eq!(*seq, 1);
+            namespace["events"] = json!([{
+                "seq":1,"previous_digest":LEVEL_ZERO,"digest":tombstone.watermark_digest,
+                "source_kind":"run","source_id":"run-1",
+                "tombstone_digest":hash(&serde_json::to_vec(tombstone).unwrap()),
+                "reason":"revoked after the backup","created_at":9,
+            }]);
+            namespace["latest_seq"] = json!(1);
+            namespace["latest_digest"] = json!(tombstone.watermark_digest);
+        }
+        let delta = root.join("delta.json");
+        std::fs::write(
+            &delta,
+            serde_json::to_vec(&json!({
+                "schema_version":"rsia.revoke_delta.v1",
+                "base_manifest_sha256":hash(&manifest_bytes),
+                "namespaces":[namespace],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let restored = root.join("restored");
+        let (ok, output) = run_restore(&backup, &restored, &delta, &live);
+        let events = usize::from(revoked_before_restore);
+        assert!(
+            ok && output.contains(&format!("RESTORE_OK events={events} ")),
+            "{output}"
+        );
+        let data = restored.join("rsia.sqlite3");
+        let decision = StartupGate::new(&data, Some(&live))
+            .evaluate()
+            .await
+            .unwrap();
+        assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
+        let reopened = Store::open(&data).await.unwrap();
+        decision.admit().unwrap();
+        assert_eq!(
+            reopened.read_blob(&host, &blob, 1024).await.unwrap(),
+            b"direct backup blob"
+        );
+        if !revoked_before_restore {
+            assert_eq!(revoke_run(&reopened, "run-1").await.1, 1);
+        }
+        reopened.close().await;
+        assert_eq!(
+            StartupGate::new(&data, None)
+                .evaluate()
+                .await
+                .unwrap()
+                .posture(),
+            RecoveryPosture::AdmittedPreviously
+        );
+    }
+}
+
+/// CURRENT LIMITATION, registered and not desired behaviour: a namespace with no
+/// watermark row on either side has its protected objects left out of the
+/// comparison, so a management job that only the anchor holds goes unnoticed.
+/// A change that closes this gap must invert this test.
+#[tokio::test]
+async fn current_limitation_a_job_in_a_namespace_without_any_watermark_row_is_admitted() {
+    let fixture = Fixture::new().await;
+    let anchor = fixture.independent_anchor("rowless");
+    sql(
+        &anchor,
+        "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ghost','job','later','admin',\
+         '{\"id\":\"later\",\"schema_version\":\"rsia.management_job.v2\"}')",
+    );
+    let decision = fixture.with_anchor(&anchor).evaluate().await.unwrap();
+    assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
+}
+
+#[tokio::test]
+async fn a_new_level_zero_namespace_in_the_anchor_passes_the_script_but_not_the_gate() {
+    let fixture = Fixture::new().await;
+    let anchor = fixture.independent_anchor("new-row");
+    add_level_zero_row(&anchor, "ghost");
+    let (ok, output) = run_restore(
+        &fixture.root.join("backups/backup"),
+        &fixture.root.join("restored-again"),
+        &fixture.root.join("delta.json"),
+        &anchor,
+    );
+    assert!(ok && output.contains("RESTORE_OK events=1"), "{output}");
+    expect_quarantine(
+        &fixture.with_anchor(&anchor),
+        &fixture.restored,
+        "trusted anchor advanced since restore (new namespace(s): ghost)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_level_zero_row_only_in_the_backup_copy_is_refused_by_script_and_gate() {
+    let fixture = Fixture::new().await;
+    // A copy of the backup gets the row; the live database does not.
+    let backup = fixture.root.join("backup-with-row");
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(&backup).unwrap();
+    for file in ["rsia.sqlite3", "backup-manifest.json"] {
+        std::fs::copy(
+            fixture.root.join("backups/backup").join(file),
+            backup.join(file),
+        )
+        .unwrap();
+    }
+    add_level_zero_row(&backup.join("rsia.sqlite3"), "ghost");
+    let database = std::fs::read(backup.join("rsia.sqlite3")).unwrap();
+    let manifest_path = backup.join("backup-manifest.json");
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["database"]["sha256"] = json!(hash(&database));
+    manifest["database"]["bytes"] = json!(database.len());
+    manifest["watermarks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"namespace":"ghost","seq":0,"digest":LEVEL_ZERO}));
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let delta_path = fixture.root.join("delta-with-row.json");
+    let mut delta: Value =
+        serde_json::from_slice(&std::fs::read(fixture.root.join("delta.json")).unwrap()).unwrap();
+    delta["base_manifest_sha256"] = json!(hash(&manifest_bytes));
+    delta["namespaces"].as_array_mut().unwrap().push(json!({
+        "namespace":"ghost","base_seq":0,"base_digest":LEVEL_ZERO,"events":[],
+        "latest_seq":0,"latest_digest":LEVEL_ZERO,
+    }));
+    std::fs::write(&delta_path, serde_json::to_vec(&delta).unwrap()).unwrap();
+
+    let dest = fixture.root.join("refused");
+    let (ok, output) = run_restore(&backup, &dest, &delta_path, &fixture.live);
+    assert!(
+        !ok && output.contains("ISOLATE missing or stale trusted revocation anchor"),
+        "{output}"
+    );
+    assert!(!dest.exists());
+
+    // The script never yields such a directory against the live database. To see
+    // the gate, restore against a copy that has the row, then anchor on the live one.
+    let with_row = fixture.independent_anchor("with-row");
+    add_level_zero_row(&with_row, "ghost");
+    let dest = fixture.root.join("restored-with-row");
+    let (ok, output) = run_restore(&backup, &dest, &delta_path, &with_row);
+    assert!(ok, "{output}");
+    let data = dest.join("rsia.sqlite3");
+    expect_quarantine(
+        &StartupGate::new(&data, Some(&fixture.live)),
+        &dest,
+        "data directory has namespace(s) the trusted anchor does not know: ghost",
+    )
+    .await;
 }

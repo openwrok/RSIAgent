@@ -526,17 +526,16 @@ def current_migrations():
 
 def verify_db_schema(con, expected, *, revocation_source=False):
     """Strict by default: exactly `expected`. Only the trusted revocation source, which is
-    read and never restored, may also hold further migrations, each with an integer version above
-    every expected one."""
+    read and never restored, may go on after `expected` with any number of later migrations
+    numbered without a gap from the newest expected one; their checksums are not judged.
+    Every row must be successful. The recovery gate (evo-storage) has the same rule."""
     rows = con.execute("SELECT version,checksum,success FROM _sqlx_migrations ORDER BY version").fetchall()
-    found = {v: bytes(c).hex() for v,c,ok in rows if ok==1}
-    if revocation_source:
-        newest = max(expected)
-        differs = (any(found.get(version)!=checksum for version,checksum in expected.items())
-            or any(type(version) is not int or version<newest for version in set(found)-set(expected)))
-    else:
-        differs = found != expected
-    if differs or len(rows)!=len(found):
+    known = rows[:len(expected)] if revocation_source else rows
+    newer = [version for version,_,_ in rows[len(known):]]
+    if ({v: bytes(c).hex() for v,c,_ in known} != expected or len(known)!=len(expected)
+            or newer != list(range(max(expected)+1, max(expected)+1+len(newer)))
+            or any(type(version) is not int for version in newer)
+            or any(ok!=1 for _,_,ok in rows)):
         raise IsolationError("database migration checksums differ from current code")
     if con.execute("PRAGMA integrity_check").fetchone() != ("ok",):
         raise IsolationError("database integrity failed")
@@ -755,7 +754,7 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
     return replay,{"path_local_only":str(anchor.resolve()),"watermarks":latest_watermarks,
         "control_plane_digest":hashlib.sha256(snapshot_bytes).hexdigest(),
         "verified_at":datetime.now(timezone.utc).isoformat(),
-        "scope":"Operator designates this SQLite path as the current trusted control plane. Verification covers backup namespaces, all anchored revocations and non-rewound consumed facts at this observed snapshot. It cannot authenticate a stale copy falsely designated as current; administrator switching remains separate."}
+        "scope":"Operator designates this SQLite path as the current trusted control plane. Verification covers backup namespaces, all anchored revocations and non-rewound consumed facts at this observed snapshot. The source may carry later migrations than this program knows; what they added or changed is not compared. It cannot authenticate a stale copy falsely designated as current; administrator switching remains separate."}
 
 def replay_delta(database,events):
     with sqlite3.connect(database) as con:
