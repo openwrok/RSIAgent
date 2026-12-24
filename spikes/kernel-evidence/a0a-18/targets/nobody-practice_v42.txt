@@ -1,0 +1,40 @@
+
+running 33 tests
+test a_revocation_that_reaches_the_registration_preserves_it ... ok
+test a_forged_report_is_never_recorded_as_an_attempt ... ok
+test a_refused_request_does_not_spend_the_registration ... ok
+test a_set_is_never_stored_next_to_a_binding_of_another_set ... ok
+test a_source_revoked_during_the_run_leaves_no_set_behind ... ok
+test a_watermark_moved_during_the_run_leaves_no_set_behind ... ok
+test ag129_practice_propagates_registered_clock_refusal_without_terminal_writes ... ok
+test a_set_never_counts_as_independent_samples_and_a_forged_body_is_refused ... ok
+test an_exhausted_budget_or_an_error_stops_the_set_with_what_finished ... ok
+test an_uncertain_second_attempt_stops_the_set_and_is_never_resent ... ok
+test evidence_a_runner_produced_under_another_control_is_not_this_sets_evidence ... ok
+test a_registration_authorizes_one_set_and_a_second_set_id_is_a_conflict ... ok
+test k1_carrying_an_authorization_is_refused_before_any_call ... ok
+test a_worker_may_run_a_registered_set_and_a_new_set_never_reuses_an_old_attempt ... ok
+test k1_runs_exactly_once_is_no_contrast_and_needs_no_registration ... ok
+test an_attempt_whose_receipts_already_exist_is_a_cache_hit_and_not_a_new_practice ... ok
+test identical_attempts_from_a_fixture_runner_are_no_contrast_and_k_is_never_raised ... ok
+test practice_request_closures_depend_on_the_control_sources ... ok
+test many_parallel_set_ids_on_one_registration_let_exactly_one_succeed ... ok
+test practice_v1_v2_legacy_and_redaction_keep_registration_spent ... ok
+test practice_sets_write_no_stage_fact_and_add_no_e12_or_e13_cycle ... ok
+test practice_v2_resume_uses_verified_receipts_without_second_execution ... ok
+test practice_v2_unknown_started_attempt_stays_draining_without_resend ... ok
+test registered_k3_with_the_deterministic_runner_keeps_every_attempt_and_no_contrast ... ok
+test k3_with_a_better_second_attempt_names_the_contrast_and_keeps_every_attempt ... ok
+test set_and_registration_storage_ids_and_attempt_requests_are_stable ... ok
+test the_contrast_names_the_first_task_whose_attempts_differ ... ok
+test revoking_a_source_redacts_the_set_and_keeps_the_registration ... ok
+test two_concurrent_sets_on_one_registration_let_exactly_one_run ... ok
+test unregistered_misregistered_and_oversized_k3_plans_are_refused_before_any_call ... ok
+test the_same_set_id_and_request_returns_the_stored_set_and_a_different_request_conflicts ... ok
+test practice_v2_full_capacity_allows_same_set_terminal_close has been running for over 60 seconds
+test practice_v2_prepared_admission_precedes_claim_runner_and_budget has been running for over 60 seconds
+test practice_v2_full_capacity_allows_same_set_terminal_close ... ok
+test practice_v2_prepared_admission_precedes_claim_runner_and_budget ... ok
+
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 395.70s
+

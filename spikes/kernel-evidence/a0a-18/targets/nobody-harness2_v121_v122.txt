@@ -1,0 +1,11 @@
+
+running 6 tests
+test v122b_c_g_hs02_cluster_disjointness_sibling_diversity_and_531_compilation ... ok
+test v122a_hs01_probe_compose_enable_disable_default_off_and_zero_index_coupling ... ok
+test v121a_identity_only_rejected_as_skill_content_evidence_while_projection_consumed_passes ... ok
+test v122e_f_g_hs08_four_stage_budget_merge_exclusivity_and_complete_denominator ... ok
+test v121b_c_d_projection_tamper_fixtures_sensitivity_and_active_isolation ... ok
+test v122d_g_hs03_hs04_observation_isolation_history_budget_and_revocation_closure ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.31s
+

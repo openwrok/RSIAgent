@@ -1,0 +1,20 @@
+
+running 15 tests
+test a_claimed_dispatch_without_ports_is_not_found_and_a_claim_that_did_not_move_resumes ... ok
+test a_claim_whose_inputs_changed_before_it_resumed_ends_in_a_terminal_uncertain_node ... ok
+test a_recover_fact_is_held_to_its_node_like_a_deepen ... ok
+test a_request_with_prefilled_scheduling_state_does_not_converge_on_the_registered_world ... ok
+test a_recover_target_that_is_gone_ends_in_a_terminal_uncertain_node ... ok
+test a_root_dispatch_rewritten_into_a_deepen_with_its_counters_is_refused_everywhere ... ok
+test a_settlement_never_overwrites_a_node_and_leaves_the_claim_resumable ... ok
+test a_deepen_settled_after_the_world_moved_is_spent_like_any_other ... ok
+test a_world_with_prefilled_scheduling_state_is_refused_at_registration ... ok
+test a_world_that_cannot_name_its_nodes_is_refused_before_anything_is_paid_for ... ok
+test another_request_never_settles_a_claim_it_did_not_make ... ok
+test registration_refuses_a_world_id_past_120_bytes_and_accepts_120 ... ok
+test a_world_rewritten_while_the_step_was_paid_for_ends_in_a_terminal_uncertain_node ... ok
+test the_lagging_one_of_two_resumers_of_a_request_returns_the_terminal_state_of_the_winner ... ok
+test a_deepen_fact_is_held_to_the_node_it_produced ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 28.48s
+

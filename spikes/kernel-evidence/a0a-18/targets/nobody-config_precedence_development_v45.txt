@@ -1,0 +1,15 @@
+
+running 10 tests
+test active_zero_truncated_and_missing_projection_evidence_are_invalid ... ok
+test both_explicit_full_bundles_are_required_and_loaded_from_frozen_request ... ok
+test config_projection_control_requires_complete_development_registration_and_separated_roles ... ok
+test changed_projection_policy_changes_fd_resolver_behavior ... ok
+test development_replay_and_recovery_leave_active_and_production_projection_unchanged ... ok
+test legacy_clamp_contracts_and_receipt_wire_keep_identity_only_semantics ... ok
+test different_loaded_content_can_keep_behavior_and_quality_equal ... ok
+test equal_content_reaches_equal_real_projection_inputs_across_execution_identities ... ok
+test forged_output_or_projection_does_not_verify_even_with_recomputed_outer_digests ... ok
+test source_revocation_redacts_real_projection_execution_and_cannot_upgrade_legacy_on_recovery ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 56.56s
+

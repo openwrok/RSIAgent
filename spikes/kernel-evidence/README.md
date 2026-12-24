@@ -59,6 +59,10 @@ A provider registered as `rsia.registered_external_provider.v3` stores the SHA-2
 | `mutants.txt` | six mutants and the tests that catch them |
 | `chain-final-v1.txt`, `chain-final-source.txt`, `ruling-final.txt`, `mutants-final.txt`, `nonroot-lib-final.txt`, `nonroot-recovery-final.txt` | the same on commit `08d8c80`, where a kept action also leaves one audit row; twelve mutants. In `chain-*` the audit counts are higher than in `chain-fixed-*` for that reason |
 | `nonroot-*.txt`, `clean-recovery-*-1835008.txt` | library tests as an ordinary user; the stack-sensitive suite at the default stack (passes) and at 1.75 MiB (overflows with and without the change) |
+| `targets/full-*`, `targets/verdicts-*` | the library and all 132 integration targets of `evo-engine` on `08d8c80` as root: 47 cases fail. The first file ends early, because `streaming_verdicts_v42` was moved to its own run |
+| `targets/base-fail-5c24eb8.txt` | the same 47 cases fail on the parent commit |
+| `targets/nobody-*.txt` | the twelve integration targets among them as an ordinary user on `08d8c80`: all pass. For the library see `nonroot-lib-final.txt` |
+| `targets/stack-1835008-*.txt` | the recovery target with a 1.75 MiB stack overflows on both commits |
 
 ## a0a-19: cleanup of the compiled bundle record
 

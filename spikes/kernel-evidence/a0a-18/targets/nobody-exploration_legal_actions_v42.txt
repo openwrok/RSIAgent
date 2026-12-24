@@ -1,0 +1,25 @@
+
+running 11 tests
+test a_trusted_root_below_the_baseline_can_be_deepened_without_bricking_the_world ... ok
+test a_claimed_deepen_stays_legal_and_resumes_without_paying_again has been running for over 60 seconds
+test a_deepen_that_was_dispatched_is_not_offered_again_so_the_world_stops has been running for over 60 seconds
+test a_regressing_parent_does_not_brick_its_children has been running for over 60 seconds
+test a_regressing_parent_does_not_brick_its_children ... ok
+test a_valid_node_is_deepened_only_when_its_evidence_is_trusted has been running for over 60 seconds
+test a_deepen_that_was_dispatched_is_not_offered_again_so_the_world_stops ... ok
+test a_claimed_deepen_stays_legal_and_resumes_without_paying_again ... ok
+test a_valid_node_is_deepened_only_when_its_evidence_is_trusted ... ok
+test a_valid_row_without_trusted_evidence_leaves_the_other_root_offered has been running for over 60 seconds
+test a_valid_row_without_trusted_evidence_leaves_the_other_root_offered ... ok
+test the_legal_action_conditions_of_recover_are_unchanged ... ok
+test a_world_runs_many_rounds_to_stop_without_a_dispatch_conflict has been running for over 60 seconds
+test a_world_whose_rounds_are_forced_by_fairness_runs_to_the_node_cap_and_stops has been running for over 60 seconds
+test each_node_of_a_chain_is_offered_one_successor_up_to_the_depth_cap has been running for over 60 seconds
+test a_world_runs_many_rounds_to_stop_without_a_dispatch_conflict ... ok
+test the_legal_actions_of_a_world_without_old_nodes_are_what_they_were has been running for over 60 seconds
+test a_world_whose_rounds_are_forced_by_fairness_runs_to_the_node_cap_and_stops ... ok
+test each_node_of_a_chain_is_offered_one_successor_up_to_the_depth_cap ... ok
+test the_legal_actions_of_a_world_without_old_nodes_are_what_they_were ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 477.06s
+

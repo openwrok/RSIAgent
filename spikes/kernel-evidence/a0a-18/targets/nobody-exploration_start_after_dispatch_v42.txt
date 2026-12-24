@@ -1,0 +1,30 @@
+
+running 25 tests
+test a_claimed_dispatch_fact_is_bound_to_the_worlds_cost_but_spends_nothing ... ok
+test a_claimed_dispatch_resumed_to_completion_keeps_status_and_registration ... ok
+test a_crash_re_run_after_a_dispatch_reports_the_first_decision ... ok
+test a_different_counter_declaration_is_a_conflict_and_only_the_registered_one_is_accepted ... ok
+test a_dispatch_that_spent_a_recovery_dispatch_is_added_back ... ok
+test a_job_declaring_other_counters_for_a_world_that_dispatched_fails_with_a_conflict ... ok
+test a_deepen_fact_is_bound_to_the_successor_cost_of_the_world ... ok
+test a_recorded_cost_lowered_with_the_counter_raised_to_match_is_refused_everywhere ... ok
+test a_world_dispatched_through_the_coordinator_can_still_be_reported_by_a_job ... ok
+test a_world_whose_facts_do_not_account_for_its_counters_is_not_the_registered_one ... ok
+test another_request_key_for_a_world_that_dispatched_reports_the_first_decision ... ok
+test an_uncertain_dispatch_spent_its_cost_and_a_claimed_one_has_spent_nothing ... ok
+test every_immutable_field_is_still_compared_before_and_after_a_dispatch ... ok
+test status_and_re_registration_hold_while_a_dispatch_is_claimed_and_not_completed ... ok
+test re_registering_a_world_after_dispatches_is_already_registered_and_writes_nothing ... ok
+test status_of_a_started_world_refuses_a_stored_world_that_changed_its_policy_caps_or_context ... ok
+test status_of_a_started_world_refuses_a_stored_world_whose_source_closure_was_replaced ... ok
+test status_of_a_started_world_refuses_facts_that_do_not_account_for_its_counters ... ok
+test status_of_a_started_world_refuses_rewritten_counters_and_registration_facts ... ok
+test status_of_a_world_that_never_started_still_compares_the_stored_worlds_decision ... ok
+test status_of_a_started_world_still_fails_closed_on_a_revoked_source ... ok
+test the_registration_fingerprint_ignores_what_run_next_moves_and_nothing_else ... ok
+test status_of_a_started_world_still_refuses_a_stored_result_that_does_not_match ... ok
+test status_of_a_started_world_whose_record_was_redacted_is_a_named_conflict ... ok
+test status_of_an_exploration_start_job_holds_after_the_world_dispatched ... ok
+
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 44.29s
+

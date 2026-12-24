@@ -1,0 +1,21 @@
+
+running 16 tests
+test a_fixture_report_is_a_labelled_terminal_failure_that_drives_no_successor ... ok
+test a_claim_without_receipts_is_refused_and_the_consumed_dispatch_never_blocks_the_world ... ok
+test a_final_candidate_needs_a_valid_node_and_trusted_evidence ... ok
+test an_outcome_without_a_candidate_carries_no_verdict ... ok
+test legacy_runner_contract_cannot_register_a_new_control ... ok
+test identity_only_candidate_is_refused_as_skill_content ... ok
+test legacy_v1_control_stays_readable_and_grants_no_skill_content ... ok
+test a_recovered_step_carries_the_same_evidence_label_as_an_uninterrupted_one ... ok
+test records_without_an_evidence_label_read_as_not_observed_and_are_no_final_candidate ... ok
+test replayed_identity_candidate_stays_refused_without_new_spend ... ok
+test a_report_whose_scores_differ_from_its_receipts_is_rejected_whatever_it_claims ... ok
+test revoking_a_source_still_redacts_labelled_nodes_and_dispatch_facts ... ok
+test the_registered_runner_executes_both_sides_alike_so_it_never_yields_a_candidate ... ok
+test legacy_trusted_nodes_stay_readable_but_cannot_drive_current_selection ... ok
+test projection_consumed_node_is_current_content_and_can_deepen_and_finalize ... ok
+test the_node_quality_is_the_mean_of_the_scores_the_gate_recomputed ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 75.56s
+

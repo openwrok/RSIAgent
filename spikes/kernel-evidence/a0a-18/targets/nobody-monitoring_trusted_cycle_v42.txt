@@ -1,0 +1,22 @@
+
+running 17 tests
+test a_fact_that_declares_itself_non_fixture_but_fails_the_e03_gate_is_refused_and_a_fixture_keeps_its_path ... ok
+test a_consolidation_refuses_a_runner_bound_to_another_root_and_the_right_one_runs_it ... ok
+test a_real_registered_runner_closes_two_trusted_cycles_and_the_second_triggers_a_no_contrast_claim ... ok
+test a_superseded_claim_that_never_ran_is_expired_and_its_run_is_refused ... ok
+test a_claim_that_cannot_be_read_after_a_cycle_closes_leaves_the_cycle_and_reports_unavailable ... ok
+test a_redacted_claim_still_keeps_its_consolidations_development_run_out_of_the_cycles ... ok
+test a_revocation_between_two_closes_rejects_the_second_cycle_and_keeps_the_first ... ok
+test after_a_real_revocation_cleanup_the_consolidations_development_run_is_still_no_cycle ... ok
+test legacy_proposal_labels_stay_non_authoritative_and_fixture_staging_keeps_its_scope ... ok
+test identity_contrast_cycles_cannot_start_a_consolidation ... ok
+test closing_four_cycles_without_the_trigger_still_terminates_generation_one ... ok
+test concurrent_closes_of_one_generation_produce_exactly_one_claim ... ok
+test the_registered_runner_binds_to_the_root_of_its_control ... ok
+test revoking_a_source_cleans_trusted_cycles_to_complete ... ok
+test the_development_run_of_a_consolidation_cannot_be_closed_as_a_new_cycle ... ok
+test the_trigger_claims_one_generation_per_two_cycles ... ok
+test real_projection_cycles_keep_current_content_proposals_stageable ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 34.12s
+

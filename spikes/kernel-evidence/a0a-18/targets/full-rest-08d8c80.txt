@@ -1,0 +1,136 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on build directory
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/creg/clean/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 37.49s
+     Running tests/submit_upstream_gate_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/creg/target/debug/deps/submit_upstream_gate_v42-5bc55f4c450d7ed9)
+
+running 8 tests
+test a_recorded_request_key_returns_its_job_before_the_gate_runs ... ok
+test a_revoked_source_of_another_namespace_does_not_refuse ... ok
+test a_replay_run_over_a_pool_whose_source_run_is_revoked_is_refused_at_submit ... ok
+test continuous_submissions_over_two_overlapping_cleanups_accept_none_and_cost_no_extra_steps ... ok
+test an_experiment_register_over_an_input_derived_from_a_revoked_run_is_refused_at_submit ... ok
+test every_upstream_run_and_artifact_is_judged_by_its_own_kind_and_body ... ok
+test a_curriculum_step_over_a_learner_state_derived_from_a_revoked_run_is_refused_at_submit ... ok
+test a_closure_over_the_bound_is_refused_not_truncated ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.26s
+
+     Running tests/system_snapshot_tools_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/creg/target/debug/deps/system_snapshot_tools_v45-7bce33306f5c560a)
+
+running 11 tests
+test complete_authenticated_loaded_original_fingerprint_keeps_nested_source ... ok
+test complete_authenticated_baseline_and_parent_reload_keep_full_originals ... ok
+test complete_tool_contract_versions_have_unique_three_state_classification ... ok
+test complete_formal_host_profile_and_final_command_are_bound ... ok
+test actual_historical_run2_env1_constants_remain_readable_cleanable_and_linked ... ok
+test complete_prepare_checks_initial_two_caches_and_live_sources ... ok
+test environment_v3_derives_full_original_from_the_same_run ... ok
+test environment_v3_cycle_drift_and_claim_require_complete_live_sources ... ok
+test run_v3_reload_application_and_idempotency_bind_full_request ... ok
+test complete_tool_original_redaction_drops_content_and_preserves_metadata ... ok
+test environment_v3_context_change_cannot_reuse_identity ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+
+     Running tests/tool_only_routing_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/creg/target/debug/deps/tool_only_routing_v45-6c777b0187ba3c95)
+
+running 6 tests
+test forged_zero_skill_offering_never_creates_diagnostic ... ok
+test public_prepare_rejects_attached_without_skill_content_before_writes ... ok
+test public_prepare_rejects_tool_only_supported_before_writes ... ok
+test normal_tool_only_prepare_and_cached_replay_keep_original_conflicts ... ok
+test zero_skill_application_never_creates_environment_diagnostic ... ok
+test registration_excludes_rsia_protocol_fields_and_keeps_history_readable ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+     Running tests/trace_export_management_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/creg/target/debug/deps/trace_export_management_v45-17c4df5e79d8bae1)
+
+running 7 tests
+test trace_export_prepublication_cancel_keeps_no_download ... ok
+test trace_export_restart_after_publish_recovers_exact_receipt ... ok
+test trace_export_admin_role_precedes_payload_and_source_observation ... ok
+test trace_export_progress_and_effect_use_same_fence ... ok
+test trace_export_same_job_replays_one_artifact ... ok
+test trace_export_same_key_changed_run_scope_conflicts_without_io ... ok
+test trace_export_stale_owner_cannot_complete_or_delete_published_tree ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.48s
+
+     Running tests/trace_export_roundtrip_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/creg/target/debug/deps/trace_export_roundtrip_v45-edfc5036afe07674)
+
+running 5 tests
+test trace_export_native_pi_claude_and_unknown_boundaries_remain_separate ... ok
+test trace_export_real_artifact_roundtrips_to_unverified_import ... ok
+test trace_export_normalized_content_sequence_roles_and_coverage_match ... ok
+test trace_export_truncated_or_redacted_coverage_is_not_claimed_complete ... ok
+test trace_export_roundtrip_does_not_create_formal_authority ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s
+
+     Running tests/trace_export_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/creg/target/debug/deps/trace_export_v45-8e701976ba70a4b5)
+
+running 8 tests
+test trace_export_legacy_opaque_run_never_becomes_native_events ... ok
+test trace_export_loads_actual_authorized_run_and_preserves_event_identity ... ok
+test trace_export_requires_frozen_native_event_shape_and_explicit_roles ... ok
+test trace_export_unknown_license_or_source_grant_is_refused ... ok
+test trace_export_uses_compiled_exporter_identity ... ok
+test trace_export_scans_manifest_paths_and_redaction_report_without_raw_snippets ... ok
+test trace_export_removes_forbidden_content_before_publication ... ok
+test trace_export_global_capacity_and_same_key_at_limit ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.58s
+
+     Running tests/write_side_revocation_gate_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/creg/target/debug/deps/write_side_revocation_gate_v42-49e40a41eb236992)
+
+running 24 tests
+test a_source_revoked_in_another_namespace_refuses_nothing_here ... ok
+test a_grant_over_a_run_above_which_an_import_source_or_a_run_was_revoked_is_refused ... ok
+test a_grant_over_a_revoked_run_is_refused_in_every_state_of_the_cleanup ... ok
+test after_a_real_revocation_the_existing_package_and_install_are_closed_by_the_watermark ... ok
+test a_staged_package_or_an_install_over_a_source_derived_from_a_revoked_run_is_refused ... ok
+test existing_staged_packages_installs_and_exports_are_closed_over_a_revoked_closure ... ok
+test known_boundary_a_manifest_dependency_with_another_kind_tombstone_still_fails_late ... ok
+test an_e16_source_that_is_a_run_is_judged_by_its_own_kind ... ok
+test known_boundary_a_tombstone_of_the_other_kind_still_stops_a_new_stage_or_install_late ... ok
+test manifest_and_request_closures_at_the_joint_bound_can_stage ... ok
+test manifest_dependencies_are_artifacts_in_the_request_namespace ... ok
+test manifest_dependencies_are_judged_before_the_first_package_write ... ok
+test manifest_dependencies_keep_request_source_errors_before_the_union_gate ... ok
+test manifest_dependencies_refuse_mixed_live_and_revoked_refs_in_either_order ... ok
+test manifest_dependencies_refuse_real_revocation_and_repeated_requests_without_revival ... ok
+test missing_manifest_dependencies_still_quarantine_without_a_fabricated_source_ref ... ok
+test q03_install_all_blobs_share_one_revocation_boundary ... ok
+test q03_installed_seed_new_comparison_stages_without_republishing_baseline ... ok
+test every_entry_point_judges_a_source_by_one_rule ... ok
+test the_repeated_request_of_a_package_is_judged_over_its_manifest_dependency ... ok
+test q03_stage_revoke_winner_precedes_prepared_and_first_fs ... ok
+test the_submit_gate_answers_with_the_same_messages_as_before_it_was_shared ... ok
+test a_closure_over_the_bound_is_refused_by_every_entry_point_not_truncated ... ok
+test manifest_and_request_closures_over_the_joint_bound_refuse_before_any_write has been running for over 60 seconds
+test manifest_and_request_closures_over_the_joint_bound_refuse_before_any_write ... ok
+
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 62.81s
+
+     Running tests/zip_reader_v45.rs (/tmp/claude-0/s/679736282002/scratchpad/creg/target/debug/deps/zip_reader_v45-71117b04356b3970)
+
+running 14 tests
+test duplicates ... ok
+test integrity ... ok
+test manifest ... ok
+test names ... ok
+test package_metadata ... ok
+test repository ... ok
+test fixture_validity ... ok
+test structure ... ok
+test text ... ok
+test types ... ok
+test unsupported ... ok
+test limits_deflate ... ok
+test stage ... ok
+test happy ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.38s
+
