@@ -25,8 +25,25 @@ Base `54d4d1e`. "Change" is the single call in `validate_versioned_release_snaps
 | `v3-full-test.diff` | complete host and profile, applied on top of the test in `repro.patch` |
 | `v3-full-with-change.txt` | complete chain to prepare with the change (record `rsia.authenticated_bundle.v3`) |
 | `v3-full-without-change.txt`, `v3-snapshot-with-change.txt` | the same saved database read without and with the change |
+| `v3-second-test.diff` | second release, rollback, build comparison and resealed bindings, applied on top of `v3-full-test.diff` |
+| `v3-second-with-change.txt` | v3 chain: second release activated, rollback to the first; prepare and frozen runs after each step |
+| `v3-second-without-change.txt`, `v3-second-control-with-change.txt` | the databases saved after each of these steps, read without and with the change |
+| `v3-c-reseal.txt` | nine edited and resealed bindings, each refused, with the unedited control delivered |
+| `v3-b-mutant-*.txt` | three mutants: revalidation removed from the frozen-run read (caught), ticket-binding comparison removed (caught), issued-closure check removed (**not caught** by the two suites run) |
 | `v2-legacy-provider.txt`, `v2-source-provider.txt` | how far the shipped `execute` command gets |
 | `k-real.txt` | closure coverage and tampering checks on the v1 chain. **Not the product code of the fix:** this build also had an extra check in `activate`, since dropped. Its test source is not kept here |
+
+## provider-source: the same database read by another build
+
+A provider registered as `rsia.registered_external_provider.v3` stores the SHA-256 of `formal_authority.rs`. Reading a release recomputes it with the running build.
+
+| File | Content |
+|---|---|
+| `v3-a-source-chain.txt` | v3 chain evaluated with such a provider, up to activation |
+| `v3-a-same.txt` | read by the same build: delivered |
+| `v3-a-formal-authority-comment.txt` | read by a build with one comment line added to `formal_authority.rs`: refused with `provider source material does not recompute`; a release evaluated with a v1 provider is still delivered |
+| `v3-a-hosts-storage-comment.txt` | read by a build with one comment line added to `hosts.rs` and `evo-storage/src/lib.rs`: delivered |
+| `v3-a-v1-freeze.txt` | the run frozen on the v1-provider database before the comparison |
 
 ## a0a-18: repeated registration commands
 

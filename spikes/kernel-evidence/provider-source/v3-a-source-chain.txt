@@ -1,0 +1,40 @@
+    Finished `test` profile [unoptimized] target(s) in 0.15s
+     Running tests/activated_release_delivery_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/d1check/target/debug/deps/activated_release_delivery_formal-b6289cd6efadba37)
+
+running 1 test
+STEP bootstrap ok
+STATE provider=rsia.registered_external_provider.v3
+STEP register_provider ok
+STEP register_meter ok
+STEP freeze_profile ok
+STEP empty_root ok
+STEP register_control ok
+PROBE staged through operator
+PROBE ticket evaluation-ticket-v4-09b4d230b636f1b0d8384d7784c9d65b1cf16b0ba6b4a72e76eaaa360e591dc1 row=true expect e05-9c59b515755d6b229f0a00eb90f73ca1bc506d1b63a88d3cf5e15f101aeea152
+STEP compiled record schema_version="rsia.authenticated_bundle.v3"
+STEP ticket ok id=evaluation-ticket-v4-09b4d230b636f1b0d8384d7784c9d65b1cf16b0ba6b4a72e76eaaa360e591dc1
+STATE database directory uid=0 mode=700; host uid=10001 grader uid=0
+STEP execute (the authority's database) -> status=Some(2) stdout= stderr={"reason":"data_directory_insecure","status":"refused"}
+STEP execute reached the provider socket: false
+DIAGNOSIS execute (host-owned copy) -> status=Some(2) stdout= stderr={"reason":"internal","status":"refused"}
+DIAGNOSIS reached the provider socket: true
+IMITATED begin: provider executions and captures, resource-meter records, episode cost
+test complete_host_chain has been running for over 60 seconds
+PROBE executed 21
+PROBE graded
+IMITATED end
+STEP finalize (binary, grader) status=Some(0) stderr=
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"2ca1bf5ee18b421ace13480b071dc1de8bb85d94f6878971162af328e1593bd7","bundle_
+STEP approve ok release=release-a7e84341ddd9cd93e19a5c832b04a16d
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"2ca1bf5ee18b421ace13480b071dc1de8bb85d94f6878971162af328e1593bd7","bundle_
+STEP canary ok
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"2ca1bf5ee18b421ace13480b071dc1de8bb85d94f6878971162af328e1593bd7","bundle_
+STEP activate ok
+STEP [activated] stored record schema_version=rsia.authenticated_bundle.v3
+STEP [activated] prepare -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+STEP [activated] read frozen run ok release_id=Some("release-a7e84341ddd9cd93e19a5c832b04a16d") bundle_matches=true
+STEP [activated] record_applied_request ok
+test complete_host_chain ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 270.14s
+

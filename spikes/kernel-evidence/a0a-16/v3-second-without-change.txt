@@ -1,0 +1,16 @@
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/d1check/src/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 1m 06s
+     Running tests/activated_release_delivery_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/d1check/target/debug/deps/activated_release_delivery_formal-b6289cd6efadba37)
+
+running 1 test
+STEP [v3-second-after-r2] public prepare -> Err Conflict("compiled bundle restored with stale inputs")
+STEP [v3-second-after-r2] read frozen run R1 applied -> Err Conflict("compiled bundle restored with stale inputs")
+STEP [v3-second-after-r2] read frozen run R1 unapplied -> Err Conflict("compiled bundle restored with stale inputs")
+STEP [v3-second-after-rollback] public prepare -> Err Conflict("compiled bundle restored with stale inputs")
+STEP [v3-second-after-rollback] read frozen run R1 applied -> Err Conflict("compiled bundle restored with stale inputs")
+STEP [v3-second-after-rollback] read frozen run R1 unapplied -> Err Conflict("compiled bundle restored with stale inputs")
+STEP [v3-second-after-rollback] read frozen run R2 -> Err Forbidden
+test complete_host_second_control ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 18.86s
+

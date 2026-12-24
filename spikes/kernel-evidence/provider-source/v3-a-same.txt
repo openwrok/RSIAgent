@@ -1,0 +1,27 @@
+BUILD same
+ crates/evo-engine/src/release_store.rs | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+DB source provider
+    Finished `test` profile [unoptimized] target(s) in 0.15s
+     Running tests/activated_release_delivery_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/d1check/target/debug/deps/activated_release_delivery_formal-b6289cd6efadba37)
+
+running 1 test
+STEP [A] stored record schema_version=rsia.authenticated_bundle.v3
+STEP [A] public prepare -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+STEP [A] read frozen run R1 ok release_id=Some("release-a7e84341ddd9cd93e19a5c832b04a16d")
+test a_read ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 16.12s
+
+DB v1 provider
+    Finished `test` profile [unoptimized] target(s) in 0.15s
+     Running tests/activated_release_delivery_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/d1check/target/debug/deps/activated_release_delivery_formal-b6289cd6efadba37)
+
+running 1 test
+STEP [A] stored record schema_version=rsia.authenticated_bundle.v3
+STEP [A] public prepare -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+STEP [A] read frozen run R1 ok release_id=Some("release-182e65cd75abad5999162493f16ef866")
+test a_read ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 11.44s
+

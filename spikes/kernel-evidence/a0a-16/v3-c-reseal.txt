@@ -1,0 +1,21 @@
+   Compiling evo-core v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/d1check/src/crates/evo-core)
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/d1check/src/crates/evo-engine)
+   Compiling evo-storage v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/d1check/src/crates/evo-storage)
+    Finished `test` profile [unoptimized] target(s) in 1m 21s
+     Running tests/activated_release_delivery_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/d1check/target/debug/deps/activated_release_delivery_formal-b6289cd6efadba37)
+
+running 1 test
+STEP [C] resealed none -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+STEP [C] resealed live_profile_pointer_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed capabilities_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed environment_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed profile_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed parent_strategy_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed baseline_skill_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed watermark -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed application_order -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed closure_node -> Err Conflict("formal_candidate_dependency_binding_changed")
+test c_resealed_binding ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 11.44s
+

@@ -1,0 +1,16 @@
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/d1check/src/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 1m 09s
+     Running tests/activated_release_delivery_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/d1check/target/debug/deps/activated_release_delivery_formal-b6289cd6efadba37)
+
+running 1 test
+STEP [v3-second-after-r2] public prepare -> Ok skills=1 contains_candidate_body=false limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["NEWMARK9C2E second candidate skill body"]
+STEP [v3-second-after-r2] read frozen run R1 applied ok release_id=Some("release-64c3908be97131795c97c6cde0b7cc60")
+STEP [v3-second-after-r2] read frozen run R1 unapplied ok release_id=Some("release-64c3908be97131795c97c6cde0b7cc60")
+STEP [v3-second-after-rollback] public prepare -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+STEP [v3-second-after-rollback] read frozen run R1 applied ok release_id=Some("release-64c3908be97131795c97c6cde0b7cc60")
+STEP [v3-second-after-rollback] read frozen run R1 unapplied ok release_id=Some("release-64c3908be97131795c97c6cde0b7cc60")
+STEP [v3-second-after-rollback] read frozen run R2 -> Err Forbidden
+test complete_host_second_control ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 28.02s
+

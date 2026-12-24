@@ -1,0 +1,93 @@
+   Compiling evo-storage v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/d1/mut/crates/evo-storage)
+   Compiling evo-core v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/d1/mut/crates/evo-core)
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/d1/mut/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 1m 26s
+     Running tests/formal_candidate_dependency_binding_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/d1/mut-target/debug/deps/formal_candidate_dependency_binding_v42-6b55f98e2051d335)
+
+running 27 tests
+test bounded_outgoing_api_orders_typed_ids_isolates_namespace_and_refuses_limit_plus_one ... ok
+test complete_direct_source_edges_cannot_be_missing_at_issue ... ok
+test canonical_extra_source_edges_are_included_and_revoked_even_when_not_direct_refs ... ok
+test cycles_and_diamonds_deduplicate_complete_typed_closure ... ok
+test candidate_content_change_refuses_start_and_finalize_atomically ... ok
+test direct_second_source_tombstone_blocks_all_reads_with_original_watermark ... ok
+test complete_stored_slice_pins_latency_and_rejects_missing_or_conflicting_binding ... ok
+test finalize_refusal_leaves_actual_billing_exposure_and_all_facts_unchanged ... ok
+test full_candidate_pin_precedes_source_traversal_when_source_list_is_stripped ... ok
+test full_source_authority_is_pinned_separately_from_its_body_digest ... FAILED
+test issue_refuses_revoked_source_before_alpha_exposure_ticket_receipt_or_audit_writes ... ok
+test issue_after_the_candidate_is_staged_binds_it_for_every_control_schema ... ok
+test issue_without_a_candidate_record_is_refused_for_every_control_schema_before_any_write ... ok
+test legacy_absence_preserves_exact_parent_bytes_fingerprints_and_never_upgrades_later ... ok
+test known_typed_schema_with_incomplete_identity_is_not_a_dependency_proof ... ok
+test missing_unknown_kind_unknown_schema_and_redacted_nodes_fail_closed_atomically ... ok
+test optional_binding_only_absence_is_legacy_null_unknown_version_and_incomplete_shapes_reject ... ok
+test persisted_legacy_ticket_is_read_unbound_and_served_as_stored ... ok
+test present_invalid_candidate_never_silently_falls_back_to_legacy ... ok
+test real_lifecycle_begin_revoke_preserves_billing_and_exposure_while_blocking_derivation ... ok
+test bound_software_positive_pins_full_candidate_sources_and_real_fact_slice has been running for over 60 seconds
+test formal_report_direct_tombstone_refuses_every_read_without_watermark_bump has been running for over 60 seconds
+test required_edges_use_physical_keys_and_extra_inconsistent_fact_edges_refuse ... ok
+test revocation_preserves_dispatched_unknown_usage_and_late_receipt_settlement ... ok
+test rotating_anchor_category_tamper_refuses_active_bound_ticket_before_dispatch ... ok
+test bound_software_positive_pins_full_candidate_sources_and_real_fact_slice ... ok
+test overall_typed_node_bound_accepts_exact_ten_thousand_and_refuses_one_more has been running for over 60 seconds
+test start_refusal_is_atomic_for_reserved_budget_slot_dispatch_and_exposure ... ok
+test formal_report_direct_tombstone_refuses_every_read_without_watermark_bump ... ok
+test overall_typed_node_bound_accepts_exact_ten_thousand_and_refuses_one_more ... ok
+
+failures:
+
+---- full_source_authority_is_pinned_separately_from_its_body_digest stdout ----
+
+thread 'full_source_authority_is_pinned_separately_from_its_body_digest' (10991) panicked at crates/evo-engine/tests/formal_candidate_dependency_binding_v42.rs:1097:9:
+Conflict("formal_stored_dependency_binding_changed")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    full_source_authority_is_pinned_separately_from_its_body_digest
+
+test result: FAILED. 26 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 200.25s
+
+error: test failed, to rerun pass `-p evo-engine --test formal_candidate_dependency_binding_v42`
+     Running tests/formal_external_host_authority_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/d1/mut-target/debug/deps/formal_external_host_authority_v42-a648292734772dcb)
+
+running 18 tests
+test acyclic_typed_closure_keeps_its_exact_bytes ... ok
+test ag122_single_receipt_faults_cannot_mint_ga18_edges ... ok
+test ag122_unit_matcher_preserves_roles_lifecycle_and_opaque_refusals ... ok
+test ag122_cross_component_dag_edges_and_root_order_keep_the_complete_graph ... ok
+test ag122_role_actor_and_complete_batch_domain_is_unchanged ... ok
+test bound_ticket_complete_batch_issues_authority_through_attachment_cycles ... ok
+test bound_ticket_cycles_of_other_edges_are_still_refused ... ok
+test ag122_real_early_stop_and_late_audit_keep_original_fact_membership ... ok
+test audit_f02_real_evaluator_ingress_records_request_peer_and_service_separately ... ok
+test ctrl_probe_ag122_output_to_other_receipt ... ok
+test ctrl_probe_ag122_output_to_ticket ... ok
+test legacy_bound_history_rechecks_all_pins_and_never_grants_current_use ... FAILED
+test bound_ticket_report_edge_set_stays_exact_with_the_issued_principal_action ... ok
+test changed_stored_receipt_or_capture_digest_refuses_authority_issuance ... ok
+test owned_authority_refused_connection_drains_after_caller_cancellation ... ok
+test ticket_requested_before_the_candidate_is_staged_is_refused_without_writes ... ok
+test registered_external_host_complete_batch_issues_authority_and_release_view_recognizes_it ... ok
+test bound_ticket_issued_report_is_read_by_status_views_and_approval ... ok
+
+failures:
+
+---- legacy_bound_history_rechecks_all_pins_and_never_grants_current_use stdout ----
+
+thread 'legacy_bound_history_rechecks_all_pins_and_never_grants_current_use' (14765) panicked at crates/evo-engine/tests/formal_external_host_authority_v42.rs:3021:9:
+binding profile_id
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    legacy_bound_history_rechecks_all_pins_and_never_grants_current_use
+
+test result: FAILED. 17 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 42.53s
+
+error: test failed, to rerun pass `-p evo-engine --test formal_external_host_authority_v42`
+error: 2 targets failed:
+    `-p evo-engine --test formal_candidate_dependency_binding_v42`
+    `-p evo-engine --test formal_external_host_authority_v42`
