@@ -1764,6 +1764,12 @@ async fn record_operator_action<T: Serialize>(
         return Err(Error::Forbidden);
     }
     let control_action = expected == Role::Evaluator && operation == "register_control";
+    // The action is a closure node of every ticket and report that depends on
+    // the subject, so rewriting it for an unchanged subject (a repeated
+    // command) would change those closures.
+    if !control_action && keep_first_action(s, ctx, host, kind, id, body, expected).await? {
+        return Ok(());
+    }
     let action = PrincipalAction {
         id: if control_action {
             control_principal_action_id(kind, id)?
@@ -1798,6 +1804,29 @@ async fn record_operator_action<T: Serialize>(
         authority_executable_digest: authority.executable_digest,
     };
     persist_principal_action(s, ctx, host, &set, action).await
+}
+/// `true`: the stored action already covers these exact subject bytes and still
+/// verifies, so the first record stays. `false`: none is stored, or it covers
+/// other bytes, so this call's action is written. An action that covers these
+/// bytes but no longer verifies is an error: it is never replaced.
+async fn keep_first_action<T: Serialize>(
+    s: &mut Session,
+    ctx: &Context,
+    host: &LoadedRegisteredFormalHost,
+    kind: &str,
+    id: &str,
+    body: &T,
+    role: Role,
+) -> Result<bool> {
+    let action_id = principal_action_id(kind, id, role)?;
+    let Some(stored) = s.get::<Value>(ctx, "artifact", &action_id).await? else {
+        return Ok(false);
+    };
+    if decode::<PrincipalAction>(stored)?.subject_content_digest != content_digest(body)? {
+        return Ok(false);
+    }
+    require_principal_action(s, ctx, host, kind, id, body, role).await?;
+    Ok(true)
 }
 fn principal_action_id(kind: &str, id: &str, role: Role) -> Result<String> {
     Ok(format!(
@@ -6248,7 +6277,7 @@ mod response_bound_tests {
         control
     }
 
-    fn audit_f02_principals(uid: u32, actual_role: Role) -> RegisteredPrincipalSet {
+    pub(super) fn audit_f02_principals(uid: u32, actual_role: Role) -> RegisteredPrincipalSet {
         let principal = |uid, actor: &str, credential: &str| RegisteredPrincipal {
             uid,
             actor: actor.into(),
@@ -6288,7 +6317,9 @@ mod response_bound_tests {
         set
     }
 
-    fn current_audit_control(m: f64) -> crate::streaming_evaluator::RegisteredEvaluationControlV3 {
+    pub(super) fn current_audit_control(
+        m: f64,
+    ) -> crate::streaming_evaluator::RegisteredEvaluationControlV3 {
         let old = audit_f02_control();
         crate::streaming_evaluator::RegisteredEvaluationControlV3 {
             schema_version: crate::streaming_evaluator::RegisteredEvaluationControlV3::SCHEMA
@@ -7331,6 +7362,535 @@ mod principal_and_meter_repair_tests {
                 ));
             }
         }
+    }
+}
+
+/// A repeated operator command for an unchanged subject keeps the first
+/// principal action. A real Administrator or Worker command needs a peer UID
+/// that differs from the grader process UID, so these rows are written with the
+/// crate's content writers and the decision is read without a peer. The one
+/// test through `record_operator_action` uses the Evaluator role, whose peer and
+/// process are both this user.
+#[cfg(test)]
+mod repeated_operator_action_tests {
+    use super::response_bound_tests::{audit_f02_principals, current_audit_control};
+    use super::*;
+
+    const SUBJECT: &str = "subject-a";
+
+    fn body() -> Value {
+        serde_json::json!({"schema_version":"rsia.fixture.v1","id":SUBJECT,"content":"first"})
+    }
+    fn actor(role: Role) -> Context {
+        let name = match role {
+            Role::Admin => "admin",
+            Role::Worker => "worker",
+            Role::Evaluator => "grader",
+            _ => unreachable!(),
+        };
+        Context::new("n", name, role).unwrap()
+    }
+    fn host_fixture(
+        set: &RegisteredPrincipalSet,
+        grader_code_digest: String,
+        grader_workspace: String,
+        grader_key: &str,
+    ) -> LoadedRegisteredFormalHost {
+        let snapshot = SystemSnapshot {
+            schema_version: "rsia.system_snapshot.v1".into(),
+            profile_id: "repeat-profile".into(),
+            host_id: "repeat-host".into(),
+            host_version: "v1".into(),
+            model_id: "fixture-model".into(),
+            tools: vec![],
+            mandatory_context_digest: hash(b"fixture-context"),
+        };
+        RegisteredFormalHost {
+            id: set.host_registration_id.clone(),
+            schema_version: HOST_SCHEMA.into(),
+            namespace: "n".into(),
+            host_id: snapshot.host_id.clone(),
+            host_version: snapshot.host_version.clone(),
+            code_digest: hash(b"fixture-host-code"),
+            grader_code_digest,
+            host_uid: set.host.uid,
+            grader_uid: set.grader.uid,
+            administrator_uid: set.administrator.uid,
+            host_workspace: "/unavailable/synthetic-host".into(),
+            grader_workspace_digest: hash(grader_workspace.as_bytes()),
+            grader_workspace,
+            grader_credential_environment_key: grader_key.into(),
+            host_principal: set.host.principal.clone(),
+            grader_principal: set.grader.principal.clone(),
+            administrator_principal: set.administrator.principal.clone(),
+            worker_principal: set.worker.principal.clone(),
+            credential_binding_digest: set.binding_digest().unwrap(),
+            isolated_workspace_digest: hash(b"synthetic-host-workspace"),
+            snapshot,
+            capabilities: HostCapabilities {
+                available: Default::default(),
+                granted: Default::default(),
+            },
+            host_surface_digest: hash(b"fixture-surface"),
+            adapter_digest: hash(b"fixture-adapter"),
+            authorized_by: "admin".into(),
+        }
+        .into()
+    }
+    async fn write_principal_set(
+        store: &Store,
+        host: &LoadedRegisteredFormalHost,
+        set: &RegisteredPrincipalSet,
+    ) {
+        let observation = PrincipalSetObservation {
+            id: set.id.clone(),
+            schema_version: "rsia.formal_principal_set_observation.v1".into(),
+            namespace: "n".into(),
+            host_digest: fingerprint(host).unwrap(),
+            principals: set.clone(),
+            grader_pid: 7,
+            grader_uid: host.grader_uid,
+            grader_executable_digest: host.grader_code_digest.clone(),
+            grader_workspace: host.grader_workspace.clone(),
+        };
+        let mut s = store.session().await.unwrap();
+        let admin = actor(Role::Admin);
+        s.put(&admin, "artifact", &set.id, admin.actor(), &observation)
+            .await
+            .unwrap();
+        for ctx in [admin, actor(Role::Evaluator)] {
+            write_content_witness(&mut s, &ctx, "artifact", &set.id, &observation)
+                .await
+                .unwrap();
+        }
+        s.commit().await.unwrap();
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        store: Store,
+        host: LoadedRegisteredFormalHost,
+        set: RegisteredPrincipalSet,
+    }
+    impl Fixture {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&dir.path().join("db")).await.unwrap();
+            // Synthetic UIDs: nothing here claims an observed process.
+            let set = audit_f02_principals(20_000, Role::Evaluator);
+            let host = host_fixture(
+                &set,
+                hash(b"fixture-grader-code"),
+                "/unavailable/synthetic-grader".into(),
+                "RSIA_UNUSED_REPEAT_KEY",
+            );
+            write_principal_set(&store, &host, &set).await;
+            Self {
+                _dir: dir,
+                store,
+                host,
+                set,
+            }
+        }
+        /// The record an earlier authenticated command would have left.
+        fn action(&self, role: Role, operation: &str) -> PrincipalAction {
+            let p = self.set.principal(role).unwrap();
+            PrincipalAction {
+                id: principal_action_id("artifact", SUBJECT, role).unwrap(),
+                schema_version: PRINCIPAL_ACTION_SCHEMA.into(),
+                namespace: "n".into(),
+                host_registration_id: self.host.id.clone(),
+                host_digest: fingerprint(&self.host).unwrap(),
+                principal_set_digest: self.set.binding_digest().unwrap(),
+                role,
+                actor: p.actor.clone(),
+                uid: p.uid,
+                principal: p.principal.clone(),
+                credential_digest: p.credential_digest.clone(),
+                subject_kind: "artifact".into(),
+                subject_id: SUBJECT.into(),
+                subject_content_digest: content_digest(&body()).unwrap(),
+                operation: operation.into(),
+                authenticated_request_digest: hash(b"first request"),
+                peer_uid: p.uid,
+                peer_gid: Some(11),
+                peer_pid: Some(12),
+                authority_pid: 13,
+                authority_uid: self.set.grader.uid,
+                authority_executable_digest: self.host.grader_code_digest.clone(),
+            }
+        }
+        /// Stores the action row and its edges; `witnesses` names the roles
+        /// that attest exactly these bytes.
+        async fn store_action(&self, action: &PrincipalAction, witnesses: &[Role]) {
+            let grader = actor(Role::Evaluator);
+            let mut s = self.store.session().await.unwrap();
+            s.put(&grader, "artifact", &action.id, grader.actor(), action)
+                .await
+                .unwrap();
+            for role in witnesses {
+                write_content_witness(&mut s, &actor(*role), "artifact", &action.id, action)
+                    .await
+                    .unwrap();
+            }
+            for (src, dst) in [
+                (action.id.as_str(), self.set.id.as_str()),
+                (SUBJECT, action.id.as_str()),
+            ] {
+                s.put_edge(&grader, "artifact", src, "artifact", dst)
+                    .await
+                    .unwrap();
+            }
+            s.commit().await.unwrap();
+        }
+        /// Commits even after a refusal, so a write by the decision would stay.
+        async fn keep(&self, role: Role, content: &Value) -> Result<bool> {
+            let mut s = self.store.session().await.unwrap();
+            let decision = keep_first_action(
+                &mut s,
+                &actor(role),
+                &self.host,
+                "artifact",
+                SUBJECT,
+                content,
+                role,
+            )
+            .await;
+            s.commit().await.unwrap();
+            decision
+        }
+        async fn held(&self, role: Role) -> Held {
+            let id = principal_action_id("artifact", SUBJECT, role).unwrap();
+            held(&self.store, &id, SUBJECT).await
+        }
+    }
+
+    type Edges = Vec<(String, String)>;
+    /// Action body and owner, number of audit rows (witnesses are audit rows),
+    /// and the outgoing edges of the action and of its subject.
+    #[derive(Debug, PartialEq)]
+    struct Held {
+        action: Option<(String, String)>,
+        audit_rows: usize,
+        action_edges: Edges,
+        subject_edges: Edges,
+    }
+    async fn held(store: &Store, action_id: &str, subject: &str) -> Held {
+        let grader = actor(Role::Evaluator);
+        let audit_rows = store.verify_audit(&grader).await.unwrap();
+        let mut s = store.session().await.unwrap();
+        Held {
+            action: s
+                .object_row(&grader, "artifact", action_id)
+                .await
+                .unwrap()
+                .map(|row| (row.body, row.owner)),
+            audit_rows,
+            action_edges: s
+                .dependency_edges(&grader, "artifact", action_id)
+                .await
+                .unwrap(),
+            subject_edges: s
+                .dependency_edges(&grader, "artifact", subject)
+                .await
+                .unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_action_for_the_same_bytes_is_kept_without_writes() {
+        // Administrator commands, and the Worker's stage of a candidate.
+        for (role, operation) in [
+            (Role::Admin, "register_provider"),
+            (Role::Admin, "empty_root"),
+            (Role::Worker, "stage"),
+        ] {
+            let f = Fixture::new().await;
+            f.store_action(&f.action(role, operation), &[Role::Evaluator])
+                .await;
+            let before = f.held(role).await;
+            assert!(before.action.is_some() && before.audit_rows > 0);
+            assert_eq!(before.action_edges.len(), 1);
+            assert_eq!(before.subject_edges.len(), 1);
+            assert!(f.keep(role, &body()).await.unwrap(), "{operation}");
+            assert_eq!(f.held(role).await, before);
+        }
+    }
+
+    #[tokio::test]
+    async fn process_and_request_identity_of_the_first_call_do_not_make_it_stale() {
+        for (role, operation) in [(Role::Admin, "register_meter"), (Role::Worker, "stage")] {
+            let f = Fixture::new().await;
+            let mut action = f.action(role, operation);
+            action.peer_pid = None;
+            action.peer_gid = Some(4_000);
+            action.authority_pid = 4_001;
+            action.authenticated_request_digest = hash(b"some other request");
+            f.store_action(&action, &[Role::Evaluator]).await;
+            let before = f.held(role).await;
+            assert!(f.keep(role, &body()).await.unwrap());
+            assert_eq!(f.held(role).await, before);
+        }
+    }
+
+    #[tokio::test]
+    async fn damaged_action_for_the_same_bytes_is_refused_and_never_replaced() {
+        type Damage = fn(&mut PrincipalAction);
+        let damages: [(&str, Damage); 13] = [
+            ("host digest", |a| a.host_digest = hash(b"other host")),
+            ("host id", |a| a.host_registration_id = "other-host".into()),
+            ("principal set digest", |a| {
+                a.principal_set_digest = hash(b"other set");
+            }),
+            ("actor", |a| a.actor = "someone-else".into()),
+            ("uid", |a| a.uid += 100),
+            ("peer uid", |a| a.peer_uid += 100),
+            ("principal", |a| a.principal = hash(b"other principal")),
+            ("credential", |a| {
+                a.credential_digest = hash(b"other credential");
+            }),
+            ("authority executable", |a| {
+                a.authority_executable_digest = hash(b"other build");
+            }),
+            ("authority uid", |a| a.authority_uid += 100),
+            ("authority pid", |a| a.authority_pid = 0),
+            ("operation", |a| a.operation = "issue_report".into()),
+            ("schema", |a| {
+                a.schema_version = CONTROL_PRINCIPAL_ACTION_SCHEMA.into();
+            }),
+        ];
+        for (role, operation) in [(Role::Admin, "approve"), (Role::Worker, "stage")] {
+            let f = Fixture::new().await;
+            let good = f.action(role, operation);
+            f.store_action(&good, &[Role::Evaluator]).await;
+            for (part, damage) in damages {
+                // The latest grader witness decides, so restore it with the row.
+                f.store_action(&good, &[Role::Evaluator]).await;
+                assert!(f.keep(role, &body()).await.unwrap(), "control: {part}");
+                let mut damaged = good.clone();
+                damage(&mut damaged);
+                // Witnessed by the grader, so only the compared part refuses.
+                f.store_action(&damaged, &[Role::Evaluator]).await;
+                let before = f.held(role).await;
+                let refused = f.keep(role, &body()).await;
+                if part == "operation" {
+                    assert!(matches!(refused, Err(Error::Forbidden)), "{part}");
+                } else {
+                    assert!(
+                        matches!(&refused, Err(Error::Conflict(m))
+                            if m.contains("binding is missing or stale")),
+                        "{part}: {refused:?}"
+                    );
+                }
+                assert_eq!(f.held(role).await, before, "{part}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn action_without_a_current_evaluator_witness_is_refused_and_never_replaced() {
+        let unwitnessed = |result: Result<bool>| {
+            assert!(
+                matches!(&result, Err(Error::Conflict(m))
+                    if m.contains("missing authenticated content authorization")),
+                "{result:?}"
+            );
+        };
+        // Never witnessed, and witnessed only by the wrong role.
+        for witnesses in [&[][..], &[Role::Admin][..]] {
+            let f = Fixture::new().await;
+            let action = f.action(Role::Admin, "freeze_profile");
+            f.store_action(&action, witnesses).await;
+            let before = f.held(Role::Admin).await;
+            unwitnessed(f.keep(Role::Admin, &body()).await);
+            assert_eq!(f.held(Role::Admin).await, before);
+            f.store_action(&action, &[Role::Evaluator]).await;
+            assert!(f.keep(Role::Admin, &body()).await.unwrap());
+        }
+        // Changed after it was witnessed, in a field no comparison reads.
+        let f = Fixture::new().await;
+        let mut action = f.action(Role::Admin, "freeze_profile");
+        f.store_action(&action, &[Role::Evaluator]).await;
+        assert!(f.keep(Role::Admin, &body()).await.unwrap());
+        action.peer_pid = Some(99);
+        f.store_action(&action, &[]).await;
+        let before = f.held(Role::Admin).await;
+        unwitnessed(f.keep(Role::Admin, &body()).await);
+        assert_eq!(f.held(Role::Admin).await, before);
+    }
+
+    #[tokio::test]
+    async fn changed_subject_bytes_or_no_stored_action_mean_write() {
+        for (role, operation) in [(Role::Admin, "activate"), (Role::Worker, "stage")] {
+            let f = Fixture::new().await;
+            assert!(!f.keep(role, &body()).await.unwrap(), "no stored action");
+            f.store_action(&f.action(role, operation), &[Role::Evaluator])
+                .await;
+            assert!(f.keep(role, &body()).await.unwrap(), "control");
+            let mut changed = body();
+            changed["content"] = "second".into();
+            let before = f.held(role).await;
+            assert!(!f.keep(role, &changed).await.unwrap(), "other bytes");
+            assert_eq!(f.held(role).await, before);
+        }
+    }
+
+    #[tokio::test]
+    async fn record_operator_action_keeps_the_first_record_and_control_registration_does_not_use_it()
+     {
+        const CHILD: &str = "RSIA_REPEAT_ACTION_CHILD";
+        const KEY: &str = "RSIA_REPEAT_ACTION_CREDENTIAL";
+        const SECRET: &str = "grader-private-fixture-credential-32-bytes";
+        const DONE: &str = "REPEAT-ACTION-COMPLETE";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","formal_authority::repeated_operator_action_tests::record_operator_action_keeps_the_first_record_and_control_registration_does_not_use_it","--nocapture"])
+                .current_dir(directory.path()).env(CHILD, "1").env(KEY, SECRET).output().unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let (left, _right) = tokio::net::UnixStream::pair().unwrap();
+        let peer = crate::executor::observe_kernel_peer(&left).unwrap();
+        let set = audit_f02_principals(peer.uid(), Role::Evaluator);
+        let cwd = std::env::current_dir().unwrap();
+        let host = host_fixture(
+            &set,
+            hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap()),
+            cwd.to_string_lossy().into_owned(),
+            KEY,
+        );
+        let store = Store::open(&cwd.join("repeat.sqlite3")).await.unwrap();
+        write_principal_set(&store, &host, &set).await;
+        let grader = actor(Role::Evaluator);
+        let observed = process_principal(&grader, &host, &set, Role::Evaluator).unwrap();
+        // One command through the real writer; a refusal drops the whole
+        // transaction, including the row written before it.
+        let record = async |operation: &str, request: &str, id: &str, content: &Value| {
+            let cap = OperatorCredential {
+                namespace: "n".into(),
+                actor: grader.actor().into(),
+                role: Role::Evaluator,
+                host_digest: fingerprint(&host).unwrap(),
+                principals: set.clone(),
+                peer: peer.clone(),
+                authority: observed.clone(),
+                operation: operation.into(),
+                request_digest: hash(request.as_bytes()),
+            };
+            let mut s = store.session().await.unwrap();
+            let earlier = serde_json::json!({"id":request});
+            s.put(&grader, "artifact", request, grader.actor(), &earlier)
+                .await
+                .unwrap();
+            let result = OPERATOR_CREDENTIAL
+                .scope(
+                    cap,
+                    record_operator_action(
+                        &mut s,
+                        &grader,
+                        &host,
+                        "artifact",
+                        id,
+                        content,
+                        Role::Evaluator,
+                    ),
+                )
+                .await;
+            if result.is_ok() {
+                s.commit().await.unwrap();
+            }
+            result
+        };
+        let stored = async |action_id: &str| -> PrincipalAction {
+            let mut s = store.session().await.unwrap();
+            s.need(&grader, "artifact", action_id).await.unwrap()
+        };
+
+        // The only non-control Evaluator operation the verifier accepts.
+        let action_id = principal_action_id("artifact", SUBJECT, Role::Evaluator).unwrap();
+        record("issue_report", "request-1", SUBJECT, &body())
+            .await
+            .unwrap();
+        let first = held(&store, &action_id, SUBJECT).await;
+        record("issue_report", "request-2", SUBJECT, &body())
+            .await
+            .unwrap();
+        assert_eq!(held(&store, &action_id, SUBJECT).await, first);
+        let mut changed = body();
+        changed["content"] = "second".into();
+        record("issue_report", "request-3", SUBJECT, &changed)
+            .await
+            .unwrap();
+        let written = stored(&action_id).await;
+        assert_eq!(written.authenticated_request_digest, hash(b"request-3"));
+        assert_eq!(
+            written.subject_content_digest,
+            content_digest(&changed).unwrap()
+        );
+
+        let mut damaged = written;
+        damaged.peer_uid += 100;
+        let mut s = store.session().await.unwrap();
+        s.put(&grader, "artifact", &action_id, grader.actor(), &damaged)
+            .await
+            .unwrap();
+        write_content_witness(&mut s, &grader, "artifact", &action_id, &damaged)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        let before = held(&store, &action_id, SUBJECT).await;
+        assert!(matches!(
+            record("issue_report", "request-4", SUBJECT, &changed).await,
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(held(&store, &action_id, SUBJECT).await, before);
+        let mut s = store.session().await.unwrap();
+        assert!(
+            s.get::<Value>(&grader, "artifact", "request-4")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(s);
+
+        // Control registration: an older build left a verifiable record under
+        // the legacy identity for these exact bytes. Keeping it would leave the
+        // control without its own record.
+        let control = serde_json::to_value(current_audit_control(0.125)).unwrap();
+        let control_subject = "control-subject";
+        let legacy_id = principal_action_id("artifact", control_subject, Role::Evaluator).unwrap();
+        record("issue_report", "request-5", control_subject, &control)
+            .await
+            .unwrap();
+        let legacy = held(&store, &legacy_id, control_subject).await;
+        let control_id = control_principal_action_id("artifact", control_subject).unwrap();
+        for request in ["request-6", "request-7"] {
+            record("register_control", request, control_subject, &control)
+                .await
+                .unwrap();
+            let action = stored(&control_id).await;
+            assert_eq!(action.schema_version, CONTROL_PRINCIPAL_ACTION_SCHEMA);
+            assert_eq!(
+                action.authenticated_request_digest,
+                hash(request.as_bytes())
+            );
+        }
+        assert_eq!(
+            held(&store, &legacy_id, control_subject).await.action,
+            legacy.action
+        );
+        store.close().await;
+        println!("{DONE}");
     }
 }
 
