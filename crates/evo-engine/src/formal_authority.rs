@@ -3017,7 +3017,7 @@ impl FrozenProviderRegistration {
             p.validate_public_fields()?;
         }
         if let ProviderRegistrationWire::SourceBound(p) = self.record.as_ref() {
-            p.derive_and_check_source(ctx)?;
+            p.check_recorded_source(ctx)?;
         }
         Ok(())
     }
@@ -4716,6 +4716,8 @@ pub async fn prepare_formal_task(
         Role::Admin,
     )
     .await?;
+    // A prepared task is dispatched through this registration.
+    provider.require_profile_source(&mut s, ctx).await?;
     let projection = crate::compiler::projection_for_loaded_snapshot(
         &bundle,
         &verified.profile.system_snapshot,
@@ -9688,12 +9690,16 @@ impl RegisteredExternalProviderV3 {
             request_timeout_seconds: self.request_timeout_seconds,
         }
     }
-    // Normal content derivation, not an authority constructor. Both writer and
-    // CURRENT-use reader call it. Historical version classification stays I2.
-    fn derive_and_check_source(&self, ctx: &Context) -> Result<Self> {
+    // Normal content derivation, not an authority constructor. Readers of what
+    // already happened call `check_recorded_source`; whatever is about to send
+    // through this registration, or to spend exposure for it, calls
+    // `require_current_source`.
+    /// The record is consistent with the transport digest it carries.
+    fn check_recorded_source(&self, ctx: &Context) -> Result<Self> {
         if self.schema_version != PROVIDER_SOURCE_SCHEMA {
             return Err(Error::Forbidden);
         }
+        digest(&self.transport_code_digest)?;
         let p = self.parameters_v2();
         p.validate_public_fields()?;
         p.common_view().validate(ctx)?;
@@ -9717,7 +9723,7 @@ impl RegisteredExternalProviderV3 {
                 p.protocol_id,
                 p.sampling_profile,
             )?,
-            transport_code_digest: hash(include_bytes!("formal_authority.rs")),
+            transport_code_digest: self.transport_code_digest.clone(),
         };
         let mut actual = self.clone();
         actual.transport_code_digest = material.transport_code_digest.clone();
@@ -9730,6 +9736,16 @@ impl RegisteredExternalProviderV3 {
             ));
         }
         Ok(actual)
+    }
+    /// A recorded source that this build's transport code also produced.
+    fn require_current_source(&self, ctx: &Context) -> Result<Self> {
+        let record = self.check_recorded_source(ctx)?;
+        if record.transport_code_digest != hash(include_bytes!("formal_authority.rs")) {
+            return Err(Error::Conflict(
+                "provider was registered by another build; register it again".into(),
+            ));
+        }
+        Ok(record)
     }
 }
 fn provider_v3_command_digest(p: &RegisteredExternalProviderV3) -> Result<String> {
@@ -9806,7 +9822,7 @@ impl OwnedPrincipalAuthority {
         ctx: &'s Context,
         submitted: RegisteredExternalProviderV3,
     ) -> Result<ProviderSourceInSession<'s>> {
-        let record = submitted.derive_and_check_source(ctx)?;
+        let record = submitted.require_current_source(ctx)?;
         let command_digest = provider_v3_command_digest(&record)?;
         let (host, principals_digest) = self
             .check_provider_source_scope(s, ctx, &record, &command_digest)
@@ -9827,7 +9843,7 @@ impl ProviderSourceInSession<'_> {
     // The consumed credential retains the same owned service and Session.
     // It creates no Clock, paid reservation or operator approval authority.
     async fn persist(self) -> Result<RegisteredExternalProviderV3> {
-        let record = self.record.derive_and_check_source(self.ctx)?;
+        let record = self.record.require_current_source(self.ctx)?;
         let (host, principals_digest) = self
             .owner
             .check_provider_source_scope(self.session, self.ctx, &record, &self.command_digest)
@@ -9849,7 +9865,7 @@ impl ProviderSourceInSession<'_> {
             .await?;
         let stored: RegisteredExternalProviderV3 =
             attested_read(self.session, self.ctx, "artifact", &record.id, Role::Admin).await?;
-        stored.derive_and_check_source(self.ctx)?;
+        stored.require_current_source(self.ctx)?;
         if content_digest(&stored)? != content_digest(&record)? {
             return Err(Error::Conflict(
                 "provider source changed in registration".into(),
@@ -9858,7 +9874,8 @@ impl ProviderSourceInSession<'_> {
         Ok(stored)
     }
 }
-// NEW strict CURRENT-use V3 registered-body verifier; never an execution token.
+// V3 registered-body verifier for every reader; never an execution token. The
+// running build is compared where the registration is used, not here.
 async fn require_provider_v3_registered_source(
     s: &mut Session,
     ctx: &Context,
@@ -9869,7 +9886,7 @@ async fn require_provider_v3_registered_source(
     if p.id != id {
         return Err(Error::Forbidden);
     }
-    p.derive_and_check_source(ctx)?;
+    p.check_recorded_source(ctx)?;
     let host = registered_subject_host(s, ctx, "artifact", body)
         .await?
         .ok_or(Error::Forbidden)?;
@@ -9888,6 +9905,23 @@ async fn require_provider_v3_registered_source(
         return Err(Error::Conflict(
             "provider source not from exact authenticated request".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Ticket issue spends holdout exposure for the providers in the candidate's
+/// closure, so each source-bound one must belong to the running build.
+pub(crate) async fn require_current_provider_sources(
+    s: &mut Session,
+    ctx: &Context,
+    nodes: &[crate::streaming_evaluator::FormalDependencyNode],
+) -> Result<()> {
+    for node in nodes {
+        if node.kind == "artifact" && node.schema_version == PROVIDER_SOURCE_SCHEMA {
+            let provider: RegisteredExternalProviderV3 =
+                attested_read(s, ctx, "artifact", &node.id, Role::Admin).await?;
+            provider.require_current_source(ctx)?;
+        }
     }
     Ok(())
 }
@@ -10158,10 +10192,10 @@ impl FrozenProviderRegistration {
         let ProviderRegistrationWire::SourceBound(source) = self.record.as_ref() else {
             return Ok(self.sampling_authority());
         };
-        source.derive_and_check_source(ctx)?;
+        source.require_current_source(ctx)?;
         let stored: RegisteredExternalProviderV3 =
             attested_read(s, ctx, "artifact", &source.id, Role::Admin).await?;
-        stored.derive_and_check_source(ctx)?;
+        stored.require_current_source(ctx)?;
         if content_digest(&stored)? != content_digest(source)? {
             return Err(Error::Conflict("registered provider source changed".into()));
         }
@@ -10573,56 +10607,125 @@ pub(crate) mod current_source_test_support {
     async fn provider_v3_public_material_rederives_source_bytes_without_authority() {
         let (_directory, store, worker, f, _request) = diagnostic_fixture().await;
         let current = provider_content(&f);
-        let derived = current.derive_and_check_source(&worker).unwrap();
-        assert_eq!(
-            serde_json::to_vec(&derived).unwrap(),
-            serde_json::to_vec(&current).unwrap()
-        );
+        for derived in [
+            current.check_recorded_source(&worker),
+            current.require_current_source(&worker),
+        ] {
+            assert_eq!(
+                serde_json::to_vec(&derived.unwrap()).unwrap(),
+                serde_json::to_vec(&current).unwrap()
+            );
+        }
         assert_eq!(
             current.model_digest,
             evo_core::canonical_fingerprint(&current.model_identity_material).unwrap()
         );
-        for field in [
-            "endpoint",
-            "provider_model",
-            "pricing_version",
-            "model_digest",
-            "transport_code_digest",
-            "sampling_digest",
-        ] {
+        // Neither check accepts any field edited on its own.
+        let both = |changed: &RegisteredExternalProviderV3| {
+            [
+                changed.check_recorded_source(&worker),
+                changed.require_current_source(&worker),
+            ]
+        };
+        let edit = |path: &[&str], value: serde_json::Value| {
             let mut wire = serde_json::to_value(&current).unwrap();
-            wire[field] = if field == "endpoint" {
-                serde_json::json!("https://other.fixture.invalid/v1/chat/completions")
-            } else if field.ends_with("digest") {
-                serde_json::json!(hash(b"another content"))
-            } else {
-                serde_json::json!("another-value")
-            };
-            let changed: RegisteredExternalProviderV3 = serde_json::from_value(wire).unwrap();
-            let refusal = changed.derive_and_check_source(&worker);
-            if field == "sampling_digest" {
-                assert!(matches!(refusal, Err(Error::Forbidden)), "{field}");
-            } else {
+            let mut at = &mut wire;
+            for key in path {
+                at = &mut at[*key];
+            }
+            assert_ne!(*at, value, "{path:?}");
+            *at = value;
+            serde_json::from_value::<RegisteredExternalProviderV3>(wire).unwrap()
+        };
+        let mut edits = vec![];
+        for prefix in [None, Some("model_identity_material")] {
+            for (field, value) in [
+                (
+                    "endpoint",
+                    serde_json::json!("https://other.fixture.invalid/v1/chat/completions"),
+                ),
+                ("provider_model", serde_json::json!("another-value")),
+                ("pricing_version", serde_json::json!("another-value")),
+                ("currency", serde_json::json!("EUR")),
+                ("input_micros_per_million_tokens", serde_json::json!(2)),
+                ("output_micros_per_million_tokens", serde_json::json!(2)),
+                ("max_output_tokens", serde_json::json!(257)),
+                ("request_timeout_seconds", serde_json::json!(31)),
+                (
+                    "transport_code_digest",
+                    serde_json::json!(hash(b"another content")),
+                ),
+                (
+                    "sampling_digest",
+                    serde_json::json!(hash(b"another content")),
+                ),
+            ] {
+                edits.push(prefix.into_iter().chain([field]).collect::<Vec<_>>());
+                let changed = edit(edits.last().unwrap(), value);
+                for refusal in both(&changed) {
+                    // A top-level sampling digest is refused by the public
+                    // field guard, before anything is recomputed.
+                    if edits.last().unwrap() == &["sampling_digest"] {
+                        assert!(matches!(refusal, Err(Error::Forbidden)), "{refusal:?}");
+                    } else {
+                        assert!(
+                            matches!(&refusal, Err(Error::Conflict(reason))
+                            if reason == "provider source material does not recompute"),
+                            "{:?}: {refusal:?}",
+                            edits.last().unwrap()
+                        );
+                    }
+                }
+            }
+        }
+        for refusal in both(&edit(
+            &["model_digest"],
+            serde_json::json!(hash(b"another content")),
+        )) {
+            assert!(matches!(refusal, Err(Error::Conflict(reason))
+                if reason == "provider source material does not recompute"));
+        }
+        // A record that another build would have written: consistent with the
+        // digest it carries, so it is history, but not a current source.
+        let with_digest = |digest: &str| {
+            let mut other = current.clone();
+            other.transport_code_digest = digest.into();
+            other.model_identity_material.transport_code_digest = digest.into();
+            other.model_digest =
+                evo_core::canonical_fingerprint(&other.model_identity_material).unwrap();
+            other
+        };
+        let other = with_digest(&hash(b"another build"));
+        assert_eq!(
+            serde_json::to_vec(&other.check_recorded_source(&worker).unwrap()).unwrap(),
+            serde_json::to_vec(&other).unwrap()
+        );
+        assert!(matches!(
+            other.require_current_source(&worker),
+            Err(Error::Conflict(reason))
+                if reason == "provider was registered by another build; register it again"
+        ));
+        for digest in [
+            hash(b"another build").to_uppercase(),
+            hash(b"another build")[..63].to_string(),
+            format!("{}g", &hash(b"another build")[..63]),
+            "another-build".into(),
+        ] {
+            for refusal in both(&with_digest(&digest)) {
                 assert!(
-                    matches!(refusal, Err(Error::Conflict(reason))
-                    if reason == "provider source material does not recompute"),
-                    "{field}"
+                    matches!(&refusal, Err(Error::Invalid(reason))
+                    if reason == "expected lowercase SHA256"),
+                    "{digest}: {refusal:?}"
                 );
             }
         }
-        let mut material_changed = current.clone();
-        material_changed.model_identity_material.max_output_tokens += 1;
-        assert!(
-            matches!(material_changed.derive_and_check_source(&worker), Err(Error::Conflict(reason))
-            if reason == "provider source material does not recompute")
-        );
         // Changing the original configuration rederives a different complete
         // identity, but still supplies content only, never dispatch authority.
         let mut parameters = current.parameters_v2();
         parameters.max_output_tokens += 1;
         let another = RegisteredExternalProviderV3::from_configuration(parameters).unwrap();
         assert_ne!(another.model_digest, current.model_digest);
-        another.derive_and_check_source(&worker).unwrap();
+        another.require_current_source(&worker).unwrap();
         store.close().await;
     }
 }

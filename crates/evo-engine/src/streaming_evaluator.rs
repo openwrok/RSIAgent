@@ -2894,6 +2894,12 @@ impl IndependentEvaluationControl {
         };
         control.current()?;
         holdout.current()?;
+        crate::formal_authority::require_current_provider_sources(
+            &mut session,
+            ctx,
+            &candidate_binding.nodes,
+        )
+        .await?;
         let source_plan_binding = current_source_plan_binding_from_candidate(
             ctx.namespace(),
             &request.ticket_id,
