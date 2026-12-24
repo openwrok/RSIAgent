@@ -1,0 +1,76 @@
+baseline: df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6
+build: product + steps/trial-d1-historical-reader.patch (trial, not a fix) + steps/trace-unsupported-dependency.patch (print only) + steps/second-release-harness.patch (tests)
+run as root with RUST_MIN_STACK=33554432; first release built by probe_first_release, then probe_second_release with SECOND_PARENT=empty-root | release1
+note: the candidate sources of the second candidate here (S1, S2) were recorded BEFORE release 1 existed
+
+===== second release, parent = the same EmptyRoot
+running 1 test
+######## second release, parent = empty-root
+PROBE staged through operator
+PROBE ticket evaluation-ticket-v4-7f8943765fbc6cbc0266747d80f7593af6db4b564c35099cec2a094746d05b2c row=true expect e05-38e22418db0daa22645d9c7992e3d10efbcdd79cc13afecafd668073c2cff298
+test probe_second_release has been running for over 60 seconds
+PROBE executed 21
+PROBE graded
+PROBE finalize status=exit status: 0 out={"anchor_evidence_digest":"a3573f35b00676bd6abb0c9e0f5afb43b843876833b2b9d40b4b3eab5e87fbd3","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","candidate_bundle_digest":"0424e11c731a68891a9a7dead4414400543b0c991894de7a9180e084e2676ab3","cost_evidence_scope": err=
+PROBE finalized
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+approve second -> release-c7cfc599ae563e35220964b0c72c0478 expected_parent="release-fe6721f2a54ab0f11f8f5973d13e8d94"
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+"canary" second -> "complete"
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+"activate" second -> "complete"
+-- after activating the second release
+prepare[new-two] -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+prepare-legacy-snapshot[legacy-two] -> Err Conflict("active release is incompatible")
+run-ad2a6559959d94fa3406d303: read frozen run -> Ok release_id="release-fe6721f2a54ab0f11f8f5973d13e8d94"
+run-3d2d51ebda35e4d724a902e2: read frozen run -> Ok release_id="release-c7cfc599ae563e35220964b0c72c0478"
+replay of the run frozen under release 1: record_applied_request[frozen-r1] -> Ok release_id=Some("release-fe6721f2a54ab0f11f8f5973d13e8d94") offered=["ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37"]
+OP rollback -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"5a233794faf8c7a66f3b445ca2d8b3db5d3b81533af34970669ed80f49aa052d","bundle_
+rollback to release 1 -> "complete" state="active"
+-- after rollback to release 1
+prepare[new-rolled] -> Ok skills=1 contains_candidate_body=false limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"]
+prepare-legacy-snapshot[legacy-rolled] -> Err Conflict("active release is incompatible")
+run-ad2a6559959d94fa3406d303: read frozen run -> Ok release_id="release-fe6721f2a54ab0f11f8f5973d13e8d94"
+run-3d2d51ebda35e4d724a902e2: read frozen run -> Err Forbidden
+run-bccfea7f6aab3300d1f4d25c: read frozen run -> Ok release_id="release-fe6721f2a54ab0f11f8f5973d13e8d94"
+replay of the run frozen under release 1: record_applied_request[frozen-r1] -> Ok release_id=Some("release-fe6721f2a54ab0f11f8f5973d13e8d94") offered=["ee0d9386066e152b94902b121e73a7ec5e324927197c6e0bde384a701cbead37"]
+test probe_second_release ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 262.23s
+
+===== second release, parent = release 1
+running 1 test
+######## second release, parent = release1
+PROBE staged through operator
+TRACE-ONLY unsupported dependency record_kind=formal_evaluation_v2 id=e05-b3477fc91bbe9fb391bab2280e9fc07218b42614d0e470535605c4823436277d
+thread 'probe_second_release' (25805) panicked at crates/evo-engine/tests/probe_second.rs:1052:47:
+called `Result::unwrap()` on an `Err` value: Invalid("unsupported formal dependency record kind")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test probe_second_release ... FAILED
+failures:
+failures:
+    probe_second_release
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 15.48s
+error: test failed, to rerun pass `-p evo-engine --test probe_second`
+
+===== the states left above, re-read by the unpatched product build
+running 1 test
+-- state first
+prepare[new-product] -> Err Conflict("compiled bundle restored with stale inputs")
+prepare-legacy-snapshot[legacy-product] -> Err Conflict("active release is incompatible")
+run-ad2a6559959d94fa3406d303: read frozen run -> Err Conflict("compiled bundle restored with stale inputs")
+replay of the run frozen under release 1: record_applied_request[frozen-r1] not reached: prepare Err Conflict("compiled bundle restored with stale inputs")
+-- state empty-root-rolled-back
+prepare[new-product] -> Err Conflict("compiled bundle restored with stale inputs")
+prepare-legacy-snapshot[legacy-product] -> Err Conflict("active release is incompatible")
+run-ad2a6559959d94fa3406d303: read frozen run -> Err Conflict("compiled bundle restored with stale inputs")
+run-3d2d51ebda35e4d724a902e2: read frozen run -> Err Forbidden
+run-bccfea7f6aab3300d1f4d25c: read frozen run -> Err Conflict("compiled bundle restored with stale inputs")
+replay of the run frozen under release 1: record_applied_request[frozen-r1] not reached: prepare Err Conflict("compiled bundle restored with stale inputs")
+-- state empty-root-second-active
+prepare[new-product] -> Err Conflict("compiled bundle restored with stale inputs")
+prepare-legacy-snapshot[legacy-product] -> Err Conflict("active release is incompatible")
+run-ad2a6559959d94fa3406d303: read frozen run -> Err Conflict("compiled bundle restored with stale inputs")
+run-3d2d51ebda35e4d724a902e2: read frozen run -> Err Conflict("compiled bundle restored with stale inputs")
+replay of the run frozen under release 1: record_applied_request[frozen-r1] not reached: prepare Err Conflict("compiled bundle restored with stale inputs")
+test probe_measure ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 21.38s

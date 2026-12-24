@@ -1,0 +1,13 @@
+diff --git a/crates/evo-engine/src/streaming_evaluator.rs b/crates/evo-engine/src/streaming_evaluator.rs
+index 1053dfe..f22b74f 100644
+--- a/crates/evo-engine/src/streaming_evaluator.rs
++++ b/crates/evo-engine/src/streaming_evaluator.rs
+@@ -6469,6 +6469,8 @@ async fn dependency_node_identity(
+     let envelope: TypedArtifactEnvelope<Value> = serde_json::from_value(value)
+         .map_err(|_| Error::Invalid("invalid formal typed dependency".into()))?;
+     let record_kind = envelope.record_kind.as_str();
++    // TRIAL print only: names the record the dependency reader refuses.
++    if dependency_record_schema(record_kind).is_none() { eprintln!("TRACE-ONLY unsupported dependency record_kind={record_kind} id={id}"); }
+     let expected_schema = dependency_record_schema(record_kind)
+         .ok_or_else(|| Error::Invalid("unsupported formal dependency record kind".into()))?;
+     let payload = &envelope.payload;

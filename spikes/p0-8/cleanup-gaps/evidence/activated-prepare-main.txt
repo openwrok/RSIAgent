@@ -1,4 +1,4 @@
-$ git apply spikes/p0-8/cleanup-gaps/steps/activated-prepare.patch   # on main b5b7c81, separate clean checkout
+$ git apply spikes/p0-8/cleanup-gaps/steps/activated-prepare.patch   # on b5b7c8159de0832a2dc33a306299ce842b2a78d4, separate clean checkout
 $ RUST_MIN_STACK=33554432 cargo test --locked -p evo-engine --test activated_release_delivery_formal -- --nocapture   # as root
 running 1 test
 PROBE staged through operator

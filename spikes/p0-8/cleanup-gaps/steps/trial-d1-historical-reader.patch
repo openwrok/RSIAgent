@@ -1,0 +1,20 @@
+diff --git a/crates/evo-engine/src/release_store.rs b/crates/evo-engine/src/release_store.rs
+index 92196d3..17f580a 100644
+--- a/crates/evo-engine/src/release_store.rs
++++ b/crates/evo-engine/src/release_store.rs
+@@ -3581,12 +3581,14 @@ async fn validate_versioned_release_snapshot_source(
+     capabilities: &HostCapabilities,
+ ) -> Result<()> {
+     let current = candidate.current()?;
+-    let original = crate::compiler::verify_current_bundle_in_session(
++    // TRIAL of the ruled change (not the product fix): historical reader for the released bundle.
++    let original = crate::compiler::read_current_parent_bundle_in_session(
+         session,
+         ctx,
+         &current.bundle.digest,
+         &current.environment_digest,
+         current.revoke_watermark,
++        &mut std::collections::BTreeSet::new(),
+     )
+     .await?;
+     // Preserve the original software content verifier/meaning. This never
