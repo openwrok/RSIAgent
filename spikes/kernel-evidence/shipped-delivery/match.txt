@@ -1,0 +1,39 @@
+
+running 1 test
+REV == http: rsia sends environment_digest ea75218c6b7abacc41787bd54fd0d03ab80d031bcb1fbd604f2906c4ddca309a
+REV validate_content -> Err(Conflict("registered adapter native tool source differs"))
+REV [bootstrap, host v2 with rsia's exact snapshot] -> no authority: authority setup failed exit status: 2: {"reason":"conflict","status":"refused"}
+
+REV nearest host v2: environment_digest d2815e16b2893949fef45655f8db5996f7fc5e4be61193d3032bdeeeff58fac6
+REV [bootstrap, nearest host v2] -> ok {"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-b4a34f5cdd216486e037f45b6c5e424a29f236a08d123aa6e4c2d41157f0ca78
+REV [provider] -> ok {"status":"complete","value":null}
+REV [meter] -> ok {"status":"complete","value":null}
+REV [freeze profile v2 with rsia's snapshot] -> refused {"reason":"forbidden","status":"refused"}
+REV [freeze profile v2 with the host's snapshot but rsia's digest] -> refused {"reason":"forbidden","status":"refused"}
+REV [freeze profile v2, all from the host] -> ok {"status":"complete","value":null}
+REV [bootstrap, host v1] -> ok {"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v1-default"}}
+REV [provider] -> ok {"status":"complete","value":null}
+REV [meter] -> ok {"status":"complete","value":null}
+REV [freeze profile v1 with rsia's digest] -> ok {"status":"complete","value":null}
+REV [empty_root] -> ok {"status":"complete","value":"1d04c7566611a95cb383aa112f4140dfbc7419112396dd2157d9810a47b542b4"}
+REV == mcp: rsia sends environment_digest 778ea0206d47b60c639b2c680f75e633df4ca82a47efa76fec0f4183e466eb0e
+REV validate_content -> Err(Conflict("registered adapter native tool source differs"))
+REV [bootstrap, host v2 with rsia's exact snapshot] -> no authority: authority setup failed exit status: 2: {"reason":"conflict","status":"refused"}
+
+REV nearest host v2: environment_digest 15db437fd85bbc7e974a97c2970bb0fb0ed1d5e7761aa5b9e49176a873c9e780
+REV [bootstrap, nearest host v2] -> ok {"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-d9a5e8749a671f8a1abccd9a54e9a66e92fca5961f987f0c9fa4a1236191ea7d
+REV [provider] -> ok {"status":"complete","value":null}
+REV [meter] -> ok {"status":"complete","value":null}
+REV [freeze profile v2 with rsia's snapshot] -> refused {"reason":"forbidden","status":"refused"}
+REV [freeze profile v2 with the host's snapshot but rsia's digest] -> refused {"reason":"forbidden","status":"refused"}
+REV [freeze profile v2, all from the host] -> ok {"status":"complete","value":null}
+REV [bootstrap, host v1] -> ok {"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v1-default"}}
+REV [provider] -> ok {"status":"complete","value":null}
+REV [meter] -> ok {"status":"complete","value":null}
+test r_match has been running for over 60 seconds
+REV [freeze profile v1 with rsia's digest] -> ok {"status":"complete","value":null}
+REV [empty_root] -> ok {"status":"complete","value":"59ef83c900c704590d2b0feaf6cc2725e29016f2dcacfe6c6d8a7931ddd52933"}
+test r_match ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 68.08s
+

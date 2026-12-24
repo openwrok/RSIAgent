@@ -1,0 +1,9 @@
+-- current
+REV text, rsia's own http configuration: Err(Conflict("active release is incompatible"))
+REV text, rsia's own mcp configuration: Err(Conflict("active release is incompatible"))
+-- legacy-http
+REV text, rsia's own http configuration: Ok(["NEWMARK9C2E second candidate skill body"])
+REV text, rsia's own mcp configuration: Err(Conflict("active release is incompatible"))
+-- legacy-mcp
+REV text, rsia's own http configuration: Err(Conflict("active release is incompatible"))
+REV text, rsia's own mcp configuration: Ok(["NEWMARK9C2E second candidate skill body"])

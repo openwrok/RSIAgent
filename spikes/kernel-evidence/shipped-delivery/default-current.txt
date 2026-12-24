@@ -1,0 +1,33 @@
+
+running 1 test
+REV records current, profile environment_digest fbcf01ad227fdc6920565792b9b59579dd4464b056eef31401e158d64ffeb9ab
+REV [bootstrap] -> ok {"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-2a67f63cb57c27000e2ae27f4e415351091a61680cd30623af780579be87a55e
+REV [register_provider] -> ok {"status":"complete","value":null}
+REV [register_meter] -> ok {"status":"complete","value":null}
+REV [freeze_profile] -> ok {"status":"complete","value":null}
+REV [empty_root] -> ok {"status":"complete","value":"720e6eecd8ff04c7a16a607732177862c819e8a0a98f11afd01850ed682f94f9"}
+STEP register_control ok
+REV [register_control] -> ok (operator, grader)
+REV [stage] -> ok (operator, worker)
+PROBE ticket evaluation-ticket-v4-948703cee7bd4f4d5f4ad9ea60c96fc39a7414a39f6d723368d078bcfd32e02c row=true expect e05-cea66ba8d6e70c6a587c4d0dd6e8b5a4a6eae0972c08ef3f515f29bdd34dc887
+STEP [second] compiled record schema_version="rsia.authenticated_bundle.v3"
+REV [ticket] -> ok evaluation-ticket-v4-948703cee7bd4f4d5f4ad9ea60c96fc39a7414a39f6d723368d078bcfd32e02c
+IMITATED [second] begin: provider executions and captures, resource-meter records, episode cost
+test r_default has been running for over 60 seconds
+PROBE [second] executed 21
+PROBE [second] graded
+IMITATED [second] end
+STEP [second] finalize (binary, grader) status=Some(0) stderr=
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"968feb78268662870458960e841ee0294e669edcb28c7eccab01f8333c2a6a3a","bundle_
+REV [approve] -> ok release=release-7816dcff637aeb9a05d2cfeb8898e53a
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"968feb78268662870458960e841ee0294e669edcb28c7eccab01f8333c2a6a3a","bundle_
+REV [canary] -> ok
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"968feb78268662870458960e841ee0294e669edcb28c7eccab01f8333c2a6a3a","bundle_
+REV [activate] -> ok expected_pointer_epoch=0
+REV control, custom host under "default": prepare Ok release=Ok(Some("release-7816dcff637aeb9a05d2cfeb8898e53a")) bodies=["NEWMARK9C2E second candidate skill body"]
+REV saved
+test r_default ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 277.23s
+
+rc=0

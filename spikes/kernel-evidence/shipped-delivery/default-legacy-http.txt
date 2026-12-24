@@ -1,0 +1,33 @@
+
+running 1 test
+REV records legacy-http, profile environment_digest ea75218c6b7abacc41787bd54fd0d03ab80d031bcb1fbd604f2906c4ddca309a
+REV [bootstrap] -> ok {"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v1-default"}}
+REV [register_provider] -> ok {"status":"complete","value":null}
+REV [register_meter] -> ok {"status":"complete","value":null}
+REV [freeze_profile] -> ok {"status":"complete","value":null}
+REV [empty_root] -> ok {"status":"complete","value":"1d04c7566611a95cb383aa112f4140dfbc7419112396dd2157d9810a47b542b4"}
+STEP register_control ok
+REV [register_control] -> ok (operator, grader)
+REV [stage] -> ok (operator, worker)
+PROBE ticket evaluation-ticket-v4-783f9d37f720a3e131a50cddf1942b780cd4c79bfac47d43fa9a6fdd482d5bcb row=true expect e05-d39b8eefea64ac516cdc1745f9ba4e579b0de62c91cb040f759daa1eb7bfec65
+STEP [second] compiled record schema_version="rsia.authenticated_bundle.v2"
+REV [ticket] -> ok evaluation-ticket-v4-783f9d37f720a3e131a50cddf1942b780cd4c79bfac47d43fa9a6fdd482d5bcb
+IMITATED [second] begin: provider executions and captures, resource-meter records, episode cost
+test r_default has been running for over 60 seconds
+PROBE [second] executed 21
+PROBE [second] graded
+IMITATED [second] end
+STEP [second] finalize (binary, grader) status=Some(0) stderr=
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"413b829219b2ec3eab628e74133b783b1f33026feb78373ce5436652c80deed3","bundle_
+REV [approve] -> ok release=release-132aff59c5a3db8b5f0bf83b5a251027
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"413b829219b2ec3eab628e74133b783b1f33026feb78373ce5436652c80deed3","bundle_
+REV [canary] -> ok
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"413b829219b2ec3eab628e74133b783b1f33026feb78373ce5436652c80deed3","bundle_
+REV [activate] -> ok expected_pointer_epoch=0
+REV control, custom host under "default": prepare Err Conflict("active release is incompatible")
+REV saved
+test r_default ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 252.17s
+
+rc=0

@@ -111,3 +111,17 @@ The whole suite on one local merge of `w7/a0a-tag-corrections`, `w7/a0a-15-trust
 | `combined/storage-lib-rerun.txt` | the failed test again, passed: `symlink_hardlink_special_objects_are_refused` needs the temporary directory on the same mount as its target |
 | `combined/streaming-verdicts.txt` | `streaming_verdicts_v42`, 20 passed at opt-level 0 |
 | `combined/clippy.txt`, `combined/python.txt` | clippy as in CI; 580 Python tests, 50 skipped because they need a binary. They passed separately with one |
+
+## shipped-delivery
+
+What the shipped `rsia serve` and `rsia mcp` answer when a formally approved release is active under the `profile_id` `default`. Run with the real binary on a local merge of all fixes (commit `910beba`, not pushed), as root, with imitated model executions. The tokens in the clients are made up for the test.
+
+| File | Content |
+|---|---|
+| `shipped-delivery/rsia-empty.txt`, `shipped-delivery/rsia-nodefault.txt` | no release under `default`: an empty skill list |
+| `shipped-delivery/default-current.txt`, `shipped-delivery/rsia-current.txt` | a release registered in the current formats: both programs answer `conflict`, a custom host delivers it |
+| `shipped-delivery/default-legacy-*.txt`, `shipped-delivery/rsia-legacy-*.txt` | releases registered in the older `v1` formats |
+| `shipped-delivery/match.txt`, `shipped-delivery/text.txt`, `shipped-delivery/rsia-sends.json` | which checks rule out a matching registration in the current formats, and what `rsia` sends |
+| `shipped-delivery/namespace-exit.txt` | another `--namespace` on the same data directory works; the old one keeps answering `conflict`; refused calls store no run |
+| `shipped-delivery/rsia-snapshot.txt` | reading an existing frozen run over HTTP |
+| `shipped-delivery/shipped_rsia.rs`, `gen2.py`, `ask_rsia.py`, `ask_snapshot.py`, `run_default.sh` | test source and clients |
