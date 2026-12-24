@@ -1,0 +1,78 @@
+....................................................................................................................................................................................................................................................................usage: python3 -m unittest [-h] --repo-root REPO_ROOT [--manifest MANIFEST]
+                           [--project-license-metadata-only]
+                           [--workspace-packages-only]
+                           [--source-of-truth SOURCE_OF_TRUTH]
+                           [--verify-git-ancestry COMMIT]
+                           [--known-missing KNOWN_MISSING]
+                           [--evidence-root EVIDENCE_ROOT | --structure-only]
+python3 -m unittest: error: metadata-only accepts only --repo-root
+usage: python3 -m unittest [-h] --repo-root REPO_ROOT [--manifest MANIFEST]
+                           [--project-license-metadata-only]
+                           [--workspace-packages-only]
+                           [--source-of-truth SOURCE_OF_TRUTH]
+                           [--verify-git-ancestry COMMIT]
+                           [--known-missing KNOWN_MISSING]
+                           [--evidence-root EVIDENCE_ROOT | --structure-only]
+python3 -m unittest: error: metadata-only accepts only --repo-root
+........[real] exit=0 structure=True plan=False input=False errors=[]
+............................usage: python3 -m unittest [-h] --repo-root REPO_ROOT [--manifest MANIFEST]
+                           [--project-license-metadata-only]
+                           [--workspace-packages-only]
+                           [--source-of-truth SOURCE_OF_TRUTH]
+                           [--verify-git-ancestry COMMIT]
+                           [--known-missing KNOWN_MISSING]
+                           [--evidence-root EVIDENCE_ROOT | --structure-only]
+python3 -m unittest: error: workspace-packages-only accepts only --repo-root
+usage: python3 -m unittest [-h] --repo-root REPO_ROOT [--manifest MANIFEST]
+                           [--project-license-metadata-only]
+                           [--workspace-packages-only]
+                           [--source-of-truth SOURCE_OF_TRUTH]
+                           [--verify-git-ancestry COMMIT]
+                           [--known-missing KNOWN_MISSING]
+                           [--evidence-root EVIDENCE_ROOT | --structure-only]
+python3 -m unittest: error: metadata-only accepts only --repo-root
+usage: python3 -m unittest [-h] --repo-root REPO_ROOT [--manifest MANIFEST]
+                           [--project-license-metadata-only]
+                           [--workspace-packages-only]
+                           [--source-of-truth SOURCE_OF_TRUTH]
+                           [--verify-git-ancestry COMMIT]
+                           [--known-missing KNOWN_MISSING]
+                           [--evidence-root EVIDENCE_ROOT | --structure-only]
+python3 -m unittest: error: workspace-packages-only accepts only --repo-root
+usage: python3 -m unittest [-h] --repo-root REPO_ROOT [--manifest MANIFEST]
+                           [--project-license-metadata-only]
+                           [--workspace-packages-only]
+                           [--source-of-truth SOURCE_OF_TRUTH]
+                           [--verify-git-ancestry COMMIT]
+                           [--known-missing KNOWN_MISSING]
+                           [--evidence-root EVIDENCE_ROOT | --structure-only]
+python3 -m unittest: error: metadata-only accepts only --repo-root
+usage: python3 -m unittest [-h] --repo-root REPO_ROOT [--manifest MANIFEST]
+                           [--project-license-metadata-only]
+                           [--workspace-packages-only]
+                           [--source-of-truth SOURCE_OF_TRUTH]
+                           [--verify-git-ancestry COMMIT]
+                           [--known-missing KNOWN_MISSING]
+                           [--evidence-root EVIDENCE_ROOT | --structure-only]
+python3 -m unittest: error: workspace-packages-only accepts only --repo-root
+usage: python3 -m unittest [-h] --repo-root REPO_ROOT [--manifest MANIFEST]
+                           [--project-license-metadata-only]
+                           [--workspace-packages-only]
+                           [--source-of-truth SOURCE_OF_TRUTH]
+                           [--verify-git-ancestry COMMIT]
+                           [--known-missing KNOWN_MISSING]
+                           [--evidence-root EVIDENCE_ROOT | --structure-only]
+python3 -m unittest: error: metadata-only accepts only --repo-root
+........................................DRIFT: drift detected in docs/generated-ledger.md
+.....ssssssssssssssssssssssssssssssssssssssssssssssssss.............................................................................................................................................................................................
+----------------------------------------------------------------------
+Ran 580 tests in 322.039s
+
+OK (skipped=50)
+LEDGER_GENERATED reports/generated-ledger.json docs/generated-ledger.md
+LEDGER_CHECK_OK
+LEDGER_GENERATED reports/generated-ledger.json docs/generated-ledger.md
+LEDGER_CHECK_OK
+LEDGER_CHECK_OK
+AG157_PY_SQLITE_V1 {"source_id": "2024-01-30 16:01:20 e876e51a0ed5c5b3126f52e532044363a014bc594cfefa87ffb5b82257ccalt1", "umask_after_restore": 0, "version": "3.45.1"}
+exit 0

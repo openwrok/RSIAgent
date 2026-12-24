@@ -100,3 +100,14 @@ Commit `4cdaa4b`, base `dbcad43`. The runs used the source before a last `cargo 
 | `new-registration/variants-nb.txt`, `new-registration/extra-nb.txt`, `new-registration/new_registration.rs` | wrong orders, the old host record, a new host record that still names the old `profile_id`, a held data directory lock, and the test source, which is appended to `chain_harness.rs` |
 
 More runs, including recovery attempts on a damaged database, are on the branch `spike/p0-8-cleanup-gaps` under `spikes/p0-8/cleanup-gaps/evidence/`.
+
+## combined
+
+The whole suite on one local merge of `w7/a0a-tag-corrections`, `w7/a0a-15-trusted-anchor` (`c7ec75e`), `w7/kernel-active-release-prepare` (`dbcad43`), `w7/kernel-repeat-registration` (`08d8c80`), `w7/kernel-provider-source-history` (`b200ab2`), `w7/kernel-cleanup-bundle` (`94a3b84`) and `w7/readme-limits` (`08d2d2a`) on main `ba29e98`; tree `c00b8b6bd882d55b73f192faedc1b958e465e8e5`. Ordinary user, default stack, no debug info.
+
+| File | Content |
+|---|---|
+| `combined/tests-all.txt` | `cargo test --workspace --locked --no-fail-fast` in four groups: 240 test binaries, 3054 tests passed, one failed. A few tests start their own test process, so the file holds more result lines than binaries |
+| `combined/storage-lib-rerun.txt` | the failed test again, passed: `symlink_hardlink_special_objects_are_refused` needs the temporary directory on the same mount as its target |
+| `combined/streaming-verdicts.txt` | `streaming_verdicts_v42`, 20 passed at opt-level 0 |
+| `combined/clippy.txt`, `combined/python.txt` | clippy as in CI; 580 Python tests, 50 skipped because they need a binary. They passed separately with one |
