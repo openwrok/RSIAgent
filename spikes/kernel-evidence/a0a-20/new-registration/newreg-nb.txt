@@ -1,0 +1,48 @@
+
+running 1 test
+REV   old release [before]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+REV old host "formal-host-v2-bbbf5b590c5287242d1cf69d9135f72db9e1d5511ff23dd82d3aa08857aba93d" new host formal-host-v2-02f38c2769ecfb9cb4ff5d9fbbb1467f93a62b660444846d60880b34c4e5e504
+REV [bootstrap] -> ok {"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-02f38c2769ecfb9cb4ff5d9fbbb1467f93a62b660444846d60880b34c4e5e504
+REV   old release [after bootstrap]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+REV [register_provider] -> ok {"status":"complete","value":null}
+test r_new_registration has been running for over 60 seconds
+REV   old release [after register_provider]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+REV [register_meter] -> ok {"status":"complete","value":null}
+REV   old release [after register_meter]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+REV [freeze_profile] -> ok {"status":"complete","value":null}
+REV   old release [after freeze_profile]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+REV compile inputs before the new EmptyRoot -> Err(NotFound)
+REV [empty_root] -> ok {"status":"complete","value":"056306034b8a17bd0d958df7f296b87cc7b8bfac6bbe8971e80192c452d57e13"}
+REV   old release [after empty_root]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+REV compile inputs after the new EmptyRoot -> Ok("ok")
+REV new profile_id before its release: prepare Ok release=Ok(None) bodies=[]
+STEP register_control ok
+REV [register_control] -> ok (operator, grader)
+REV   old release [after register_control]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+REV [stage] -> ok (operator, worker)
+REV   old release [after stage]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+PROBE ticket evaluation-ticket-v4-88b1ecc2837556ab9a9ec599a77f377a2b8567ccf9e29992456481ed57120b48 row=true expect e05-0bf47e2713d83459c34a9293616159cea7b2de18382ccc6ac5f38284214c676a
+STEP [second] compiled record schema_version="rsia.authenticated_bundle.v3"
+REV [ticket] -> ok evaluation-ticket-v4-88b1ecc2837556ab9a9ec599a77f377a2b8567ccf9e29992456481ed57120b48
+REV   old release [after ticket]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+IMITATED [second] begin: provider executions and captures, resource-meter records, episode cost
+PROBE [second] executed 21
+PROBE [second] graded
+IMITATED [second] end
+STEP [second] finalize (binary, grader) status=Some(0) stderr=
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"7c45abb929b73f0c263a3f893beb4dead37d50d4cc5f5d42fdf5687f64610dd5","bundle_
+REV [approve] -> ok release=release-a3025a71b0f4710f20776432f1752d09
+REV   old release [after approve]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"7c45abb929b73f0c263a3f893beb4dead37d50d4cc5f5d42fdf5687f64610dd5","bundle_
+REV [canary] -> ok
+REV   old release [after canary]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"7c45abb929b73f0c263a3f893beb4dead37d50d4cc5f5d42fdf5687f64610dd5","bundle_
+REV [activate] -> ok expected_pointer_epoch=0
+REV   old release [after activate of the new release]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+REV new profile_id: prepare Ok release=Ok(Some("release-a3025a71b0f4710f20776432f1752d09")) bodies=["NEWMARK9C2E second candidate skill body"]
+REV   old release [at the end]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+test r_new_registration ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 535.34s
+
+rc=0

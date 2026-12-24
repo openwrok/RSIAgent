@@ -1,0 +1,41 @@
+
+running 1 test
+REV == V1: the new program with the old host record
+REV [old host record, bootstrap] -> no authority: authority setup failed exit status: 2: {"reason":"forbidden","status":"refused"}
+
+REV   old release [V1]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+REV == V2: wrong orders, new profile_id
+REV [provider before bootstrap] -> refused {"reason":"forbidden","status":"refused"}
+REV [bootstrap] -> ok {"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-02f38c2769ecfb9cb4ff5d9fbbb1467f93a62b660444846d60880b34c4e5e504
+REV [bootstrap again, authority restarted] -> refused {"reason":"forbidden","status":"refused"}
+REV [meter before provider] -> ok {"status":"complete","value":null}
+REV [freeze before provider] -> refused {"reason":"forbidden","status":"refused"}
+REV [empty_root before freeze] -> refused {"reason":"forbidden","status":"refused"}
+REV [provider] -> ok {"status":"complete","value":null}
+REV [freeze with the old meter] -> refused {"reason":"forbidden","status":"refused"}
+test r_new_registration_variants has been running for over 60 seconds
+REV   old release [V2 before the freeze]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+REV [freeze] -> ok {"status":"complete","value":null}
+REV [empty_root] -> ok {"status":"complete","value":"056306034b8a17bd0d958df7f296b87cc7b8bfac6bbe8971e80192c452d57e13"}
+REV compile inputs -> Ok("ok")
+REV   old release [V2 at the end]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+REV == V3: the new authority on the old release
+REV old pointer {"active_bundle_digest":"cc5f5cd4718a2f6b675a0794d88411cc6317d151b34b98439319e8534197c278","active_release_id":"release-c0d63765f3ebb22c4bf377d4bc5240e9","epoch":1,"id":"profile-pointer-ag095-profile","profile_id":"ag095-profile","schema_version":"rsia.profile_pointer.v1"}
+REV [activate the old release] -> refused {"reason":"forbidden","status":"refused"}
+REV [rollback to the old release] -> refused {"reason":"forbidden","status":"refused"}
+REV   old release [V3]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+REV == V4: a new host record that still carries the old profile_id
+REV [bootstrap] -> ok {"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-8df117291f364233712415c863a622c7263947f713cb5b6fcafbef26f86f6554
+REV [provider] -> ok {"status":"complete","value":null}
+REV [meter] -> ok {"status":"complete","value":null}
+REV [freeze the new profile_id] -> refused {"reason":"forbidden","status":"refused"}
+REV   old release [V4 before the old profile_id is frozen again]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+REV [provider (same)] -> ok {"status":"complete","value":null}
+REV [meter (same)] -> ok {"status":"complete","value":null}
+REV [freeze the old profile_id] -> ok {"status":"complete","value":null}
+REV   old release [V4 after the old profile_id is frozen again]: prepare Err Conflict("actual proposer/approver credential binding is missing or stale"); frozen runs ["Err Conflict(\"actual proposer/approver credential binding is missing or stale\")"]; ticket status Err(Conflict("formal_candidate_dependency_binding_changed"))
+test r_new_registration_variants ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 155.49s
+
+rc=0

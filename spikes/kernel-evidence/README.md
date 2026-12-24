@@ -96,5 +96,7 @@ Commit `4cdaa4b`, base `dbcad43`. The runs used the source before a last `cargo 
 | `chain_harness.rs` | the test that generated the databases; it needs root |
 | `follow-up/main.txt`, `follow-up/mut.txt`, `follow-up/user.txt` and the three test logs | commit `688fde4`: the review follow-up on top of plan2:A0A-18, as root and as an ordinary user, with five more mutants |
 | `follow-up/review-*`, `follow-up/review_refreeze_and_repeat.rs` | the reviewer's runs on `4cdaa4b` merged with plan2:A0A-18, plus probes: the whole chain, nine resealed bindings, repeated registrations, a newer version of the same profile (`review-refreeze-*`, on `8b65e08` and on `688fde4`), and the saved databases read again |
+| `new-registration/newreg-nb.txt`, `new-registration/newreg-kv.txt` | the steps after a build change, one by one, on databases with an active release of another build: new host, provider, meter, `profile_id` and `EmptyRoot`, then a new release. The old release and its frozen run are read after every step. Run on a local merge of all fixes, as root; model executions are imitated |
+| `new-registration/variants-nb.txt`, `new-registration/extra-nb.txt`, `new-registration/new_registration.rs` | wrong orders, the old host record, a new host record that still names the old `profile_id`, a held data directory lock, and the test source, which is appended to `chain_harness.rs` |
 
 More runs, including recovery attempts on a damaged database, are on the branch `spike/p0-8-cleanup-gaps` under `spikes/p0-8/cleanup-gaps/evidence/`.

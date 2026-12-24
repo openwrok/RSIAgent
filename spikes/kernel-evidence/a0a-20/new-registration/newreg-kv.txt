@@ -1,0 +1,48 @@
+
+running 1 test
+REV   old release [before]: prepare Ok release=Ok(Some("release-91f259cb45233d40fd6355f51241c795")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs []; ticket status Ok(CompleteBatch)
+REV old host "formal-host-v2-d2b29eb1fc0e714d6bad5b8a125f2c54b850876d711d950583ab1d5c68ba005f" new host formal-host-v2-db3d172d16fff79fe6b7ee8caf9e100710cccbca07087b60b17fd0c52ba2cb61
+REV [bootstrap] -> ok {"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-db3d172d16fff79fe6b7ee8caf9e100710cccbca07087b60b17fd0c52ba2cb61
+REV   old release [after bootstrap]: prepare Ok release=Ok(Some("release-91f259cb45233d40fd6355f51241c795")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs []; ticket status Ok(CompleteBatch)
+REV [register_provider] -> ok {"status":"complete","value":null}
+REV   old release [after register_provider]: prepare Ok release=Ok(Some("release-91f259cb45233d40fd6355f51241c795")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs []; ticket status Ok(CompleteBatch)
+test r_new_registration has been running for over 60 seconds
+REV [register_meter] -> ok {"status":"complete","value":null}
+REV   old release [after register_meter]: prepare Ok release=Ok(Some("release-91f259cb45233d40fd6355f51241c795")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs []; ticket status Ok(CompleteBatch)
+REV [freeze_profile] -> ok {"status":"complete","value":null}
+REV   old release [after freeze_profile]: prepare Ok release=Ok(Some("release-91f259cb45233d40fd6355f51241c795")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs []; ticket status Ok(CompleteBatch)
+REV compile inputs before the new EmptyRoot -> Err(NotFound)
+REV [empty_root] -> ok {"status":"complete","value":"e75e2c0cb32424ee57613294381bed7c1f7c19e873eed9f793af369c01d11b74"}
+REV   old release [after empty_root]: prepare Ok release=Ok(Some("release-91f259cb45233d40fd6355f51241c795")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs []; ticket status Ok(CompleteBatch)
+REV compile inputs after the new EmptyRoot -> Ok("ok")
+REV new profile_id before its release: prepare Ok release=Ok(None) bodies=[]
+STEP register_control ok
+REV [register_control] -> ok (operator, grader)
+REV   old release [after register_control]: prepare Ok release=Ok(Some("release-91f259cb45233d40fd6355f51241c795")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs []; ticket status Ok(CompleteBatch)
+REV [stage] -> ok (operator, worker)
+REV   old release [after stage]: prepare Ok release=Ok(Some("release-91f259cb45233d40fd6355f51241c795")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs []; ticket status Ok(CompleteBatch)
+PROBE ticket evaluation-ticket-v4-f53331218c605d7f96d7912dce9747a988bdb3f8f21175a747ff96d9479d55ae row=true expect e05-9b0168a7ce8d2ff99652a390e323c143fa8c1da7aa93acf46a71c23814d35fa7
+STEP [second] compiled record schema_version="rsia.authenticated_bundle.v3"
+REV [ticket] -> ok evaluation-ticket-v4-f53331218c605d7f96d7912dce9747a988bdb3f8f21175a747ff96d9479d55ae
+REV   old release [after ticket]: prepare Ok release=Ok(Some("release-91f259cb45233d40fd6355f51241c795")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs []; ticket status Ok(CompleteBatch)
+IMITATED [second] begin: provider executions and captures, resource-meter records, episode cost
+PROBE [second] executed 21
+PROBE [second] graded
+IMITATED [second] end
+STEP [second] finalize (binary, grader) status=Some(0) stderr=
+OP approve -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"10c0cfbe3760bc96c8a3e38bd48678a11215560a8040e85f206ea1461890dea8","bundle_
+REV [approve] -> ok release=release-f829f33b5a02bc0995ef429ed1466d07
+REV   old release [after approve]: prepare Ok release=Ok(Some("release-91f259cb45233d40fd6355f51241c795")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs []; ticket status Ok(CompleteBatch)
+OP canary -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"10c0cfbe3760bc96c8a3e38bd48678a11215560a8040e85f206ea1461890dea8","bundle_
+REV [canary] -> ok
+REV   old release [after canary]: prepare Ok release=Ok(Some("release-91f259cb45233d40fd6355f51241c795")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs []; ticket status Ok(CompleteBatch)
+OP activate -> {"status":"complete","value":{"approved_by":"fixture-admin","baseline_bundle_digest":"10c0cfbe3760bc96c8a3e38bd48678a11215560a8040e85f206ea1461890dea8","bundle_
+REV [activate] -> ok expected_pointer_epoch=0
+REV   old release [after activate of the new release]: prepare Ok release=Ok(Some("release-91f259cb45233d40fd6355f51241c795")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs []; ticket status Ok(CompleteBatch)
+REV new profile_id: prepare Ok release=Ok(Some("release-f829f33b5a02bc0995ef429ed1466d07")) bodies=["NEWMARK9C2E second candidate skill body"]
+REV   old release [at the end]: prepare Ok release=Ok(Some("release-91f259cb45233d40fd6355f51241c795")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs []; ticket status Ok(CompleteBatch)
+test r_new_registration ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 494.87s
+
+rc=0

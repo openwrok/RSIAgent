@@ -1,0 +1,17 @@
+
+running 1 test
+REV [bootstrap while the service holds the data directory] -> no authority: authority setup failed exit status: 2: {"reason":"conflict","status":"refused"}
+
+REV [bootstrap] -> ok {"status":"complete","value":{"principal_version":1,"registered_host":"formal-host-v2-02f38c2769ecfb9cb4ff5d9fbbb1467f93a62b660444846d60880b34c4e5e504
+REV [provider] -> ok {"status":"complete","value":null}
+REV [meter] -> ok {"status":"complete","value":null}
+REV [freeze] -> ok {"status":"complete","value":null}
+REV [empty_root] -> ok {"status":"complete","value":"056306034b8a17bd0d958df7f296b87cc7b8bfac6bbe8971e80192c452d57e13"}
+REV compile under the new profile_id with the old release as parent -> Err(Conflict("approved P lineage mismatch"))
+REV old profile_id, host_version changed: prepare Err Conflict("host surface does not match system snapshot")
+REV old profile_id, model_id changed: prepare Err Conflict("active release is incompatible")
+REV   old release [extra, unchanged environment]: prepare Ok release=Ok(Some("release-c0d63765f3ebb22c4bf377d4bc5240e9")) bodies=["QZMARK7F3A candidate skill body"]; frozen runs ["ok release=Some(\"release-c0d63765f3ebb22c4bf377d4bc5240e9\") own_bundle=true"]; ticket status Ok(CompleteBatch)
+test r_new_registration_extra ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 41.56s
+
