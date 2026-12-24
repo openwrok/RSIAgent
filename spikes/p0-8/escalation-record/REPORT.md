@@ -228,11 +228,11 @@ v3 那一行的原始输出在集成侧分支 `w7/kernel-evidence`，提交 `6b2
 
 表中 `a0a-16/`、`a0a-18/` 指集成侧分支 `w7/kernel-evidence` 提交 `6b227c0f4b9a86b155555f99c92e69f4f733459f` 的 `spikes/kernel-evidence/` 下同名目录；试改是单独的补丁，不是合入的修复。
 
-内核标签之前要修的各项，修复都在集成侧分支上，截至 `main` 的 `ba29e984b574f962fcc9191ae3ab8f6f774ba3db` **均未合入**，分支头如下，本记录没有复验：
+内核标签之前要修的各项，修复在集成侧分支上。截至 `main` 的 `4922f69781ebfe46d203789ab0d0f20ea88ea542`，只有 plan2:A0A-15 的恢复脚本部分已合入，**其余均未合入**。分支头如下，本记录没有复验：
 
 | 条目 | 分支 | 分支头 |
 |---|---|---|
-| plan2:A0A-15 可信库可带后续迁移 | `w7/a0a-15-trusted-anchor` | `c7ec75e3ff12b1e1980e919af09a76d3e261e854` |
+| plan2:A0A-15 可信库可带后续迁移（`restore_backup.py` 的放宽已随 `951ee9cbb3c0f6d2ac6f1af3eb37718809aede56` 合入；启动门禁、存储层与“连续无缺口”规则仍在分支上） | `w7/a0a-15-trusted-anchor` | `c7ec75e3ff12b1e1980e919af09a76d3e261e854` |
 | plan2:A0A-16（D1） | `w7/kernel-active-release-prepare` | `dbcad43cae7d4975006d6e586f3db4ee1c55b064` |
 | plan2:A0A-18（C） | `w7/kernel-repeat-registration` | `08d8c80ec6a919b3c9e3d93bc77c54dbba94a1dd` |
 | plan2:A0A-19（B 的编译包记录） | `w7/kernel-cleanup-bundle` | `94a3b848bb19c00fb6b80023ac971f0126b79741` |
@@ -272,7 +272,7 @@ E 开发侧、G、H 与上一段这一条待复核。“装配 PR”指装配优
 
 **已知限制**
 
-一期内核限制以集成侧的 `docs/known-limits.md` 为准（分支 `w7/readme-limits`，分支头 `1b1d40251478e9262ff86dbb13a85050453f482b`，截至 `main` 的 `ba29e98` 尚未合入）；下面只列本记录用到的。
+一期内核限制以集成侧的 `docs/known-limits.md` 为准（分支 `w7/readme-limits`，分支头 `1b1d40251478e9262ff86dbb13a85050453f482b`，截至 `main` 的 `4922f69` 尚未合入）；下面只列本记录用到的。
 - 一期：任一撤权后现任发布须重新晋升；同内容候选不可重新暂存；无水位行的命名空间里受保护对象不参与恢复比较；宽容读取写下的记录在补行后失效（结果是拒绝）。
 - 经济实验拒绝水位 0（`evo-core/src/replay_economics.rs:403`），从未撤权的命名空间不能登记经济实验；裁定随经济实验合同推到三期改。
 - 一期：可信库比较不看预算表列名与空表新增列（见第 5 节首行）。
