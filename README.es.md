@@ -94,11 +94,11 @@ La CLI (`apps/rsia`) separa estrictamente las superficies de herramientas de age
 ### 4. Bucle host objetivo de 7 pasos
 
 1. **Iniciar el runtime** — ejecutar RSIAgent por stdio MCP (`rsia mcp`) o HTTP local (`rsia serve`) y verificar disponibilidad mediante handshake MCP o `/healthz` y `/v1/health`.  
-2. **Prepare** — enviar objetivo de tarea + capacidades del host → recibir una instantánea de habilidades activas fijada por versión. En esta versión, `rsia serve` y `rsia mcp` incluidos no entregan las publicaciones registradas en los formatos actuales, por lo que su instantánea no contiene habilidades.  
+2. **Prepare** — enviar objetivo de tarea + capacidades del host → recibir una instantánea de habilidades activas fijada por versión. En esta versión, `rsia serve` y `rsia mcp` incluidos no entregan los lanzamientos registrados en los formatos actuales, por lo que su instantánea no contiene habilidades.  
 3. **Ejecutar la tarea** — ejecutar la tarea dentro de tu agente host sin bloqueo del flujo evolutivo.  
 4. **Feedback** — informar el resultado y la clase de fallo (razonamiento, conocimiento del dominio, uso de herramientas, etc.).  
 5. **Proposal** — los fallos aprendibles generan candidatos acotados con evidencia, límites de aplicabilidad y contraejemplos.  
-6. **Evaluate & Release** — aceptación independiente por `Evaluator` → `Approved` → `Canary` → `Active`. En esta versión, ejecutar la evaluación y entregar la publicación requieren un host propio.  
+6. **Evaluate & Release** — aceptación independiente por `Evaluator` → `Approved` → `Canary` → `Active`. En esta versión, ejecutar la evaluación y entregar el lanzamiento requieren un host propio.  
 7. **Recibos de aplicación** — el host informa qué habilidades se ofrecieron, se adjuntaron y se usaron en cada ejecución, y el runtime lo almacena. No se registra ningún beneficio verificado.
 
 ### 5. Estructura del repositorio
@@ -268,7 +268,7 @@ Este repositorio es un **entorno de ejecución y superficie de contratos**, no u
 - Eliminación completa del texto derivado tras la revocación de una fuente (véase «Revocation cleanup» en [docs/known-limits.md](docs/known-limits.md))
 - Evaluación formal o activación de un candidato cuyo padre es otro lanzamiento: solo se admiten candidatos con un padre `EmptyRoot`
 - Una evaluación formal completa solo con los programas incluidos: `rsia` y `formal_local_host` pueden registrar, preparar y emitir tickets, pero no ejecutar la evaluación (véase «Who is affected» en [docs/known-limits.md](docs/known-limits.md))
-- La entrega de una publicación evaluada formalmente mediante `rsia serve` o `rsia mcp` incluidos: una publicación registrada en los formatos actuales necesita un host propio (véase «Delivering a release» en [docs/known-limits.md](docs/known-limits.md))
+- La entrega de un lanzamiento evaluado formalmente mediante `rsia serve` o `rsia mcp` incluidos: un lanzamiento registrado en los formatos actuales necesita un host propio (véase «Delivering a release» en [docs/known-limits.md](docs/known-limits.md))
 - Un beneficio verificado por habilidad: los recibos de aplicación solo registran ofrecida, adjuntada y usada
 
 ---
