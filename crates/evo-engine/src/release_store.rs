@@ -2525,6 +2525,712 @@ mod tests {
         assert!(validate_verified_report_identity(&candidate, &view).is_err());
     }
 
+    // Activated releases against the source check that prepare runs.
+    //
+    // No fixture can issue a Current formal report, so these cannot go through
+    // `approve_verified`/`activate`, and public prepare cannot get past the
+    // report gate of `revalidate_current_release`. Candidates are compiled and
+    // staged by the production writers; release rows are written by the private
+    // content writer and the pointer is moved by the production CAS.
+    struct Activation {
+        _dir: tempfile::TempDir,
+        store: Store,
+        worker: Context,
+        host: Context,
+        admin: Context,
+        request: crate::formal_authority::CompilerInputRequest,
+        capabilities: HostCapabilities,
+        snapshot: SystemSnapshotV3,
+        sources: Vec<TypedSourceRef>,
+    }
+
+    /// Store one trusted source and return its content digest.
+    async fn stored_source(store: &Store, host: &Context, id: &str) -> String {
+        let body = format!("trusted trace of {id}");
+        let source = crate::evidence::StoredTraceAuthority {
+            schema_version: "rsia.optimization.source.v1".into(),
+            record: crate::evidence::StoredRunRecord {
+                id: id.into(),
+                body: body.as_bytes().to_vec(),
+                parent_family: format!("family-{id}"),
+                task_origin: evo_core::evidence::TaskOrigin::TrustedRun,
+                execution_attestation: evo_core::evidence::ExecutionAttestation::TrustedHost,
+                purpose: evo_core::evidence::Purpose::Development,
+            },
+            trace: evo_core::optimization::OptimizationTrace {
+                run_id: id.into(),
+                parent_family: format!("family-{id}"),
+                source_digest: evo_core::hash(body.as_bytes()),
+                purpose: evo_core::evidence::Purpose::Development,
+                outcome: evo_core::optimization::TraceOutcome::Success,
+                diagnosis: None,
+                excerpt: body.clone(),
+                seed: 1,
+            },
+            excerpt_start: 0,
+            excerpt_end: body.len(),
+        };
+        crate::evidence::store_trace_authority(store, host, &source)
+            .await
+            .unwrap();
+        source.trace.source_digest
+    }
+
+    async fn activation_fixture() -> Activation {
+        let capabilities = HostCapabilities {
+            available: BTreeSet::new(),
+            granted: BTreeSet::new(),
+        };
+        let snapshot = SystemSnapshotV3 {
+            schema_version: evo_core::contract::SYSTEM_SNAPSHOT_SCHEMA_V3.into(),
+            profile_id: "profile".into(),
+            host_id: "reference-host".into(),
+            host_version: "1.0.0".into(),
+            model_id: "fixture-model".into(),
+            tools: vec![],
+            mandatory_context_digest: evo_core::hash(b"mandatory context"),
+            tool_source: evo_core::model_protocol::registered_chat_wire_v1_tool_source(),
+        };
+        let environment = snapshot.environment_digest(&capabilities).unwrap();
+        let (dir, store, worker, _, mut request) =
+            crate::formal_authority::current_source_test_support::diagnostic_fixture_in(
+                &environment,
+            )
+            .await;
+        let host = Context::new(worker.namespace(), "host", Role::Host).unwrap();
+        let admin = Context::new(worker.namespace(), "fixture-admin", Role::Admin).unwrap();
+        let source = stored_source(&store, &host, "run-1").await;
+        let mut session = store.session().await.unwrap();
+        request.revoke_watermark = session
+            .bump_watermark(&host, &evo_core::hash(b"initial watermark"))
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        session.commit().await.unwrap();
+        Activation {
+            _dir: dir,
+            store,
+            worker,
+            host,
+            admin,
+            request,
+            capabilities,
+            snapshot,
+            sources: vec![TypedSourceRef {
+                kind: "run".into(),
+                id: "run-1".into(),
+                content_digest: source,
+            }],
+        }
+    }
+
+    impl Activation {
+        async fn compile(
+            &self,
+            patch: &evo_core::contract::SkillPatch,
+        ) -> Result<evo_core::contract::ResolvedBundleV3> {
+            let mut session = self.store.session().await?;
+            let bundle = crate::compiler::compile_current_in_session(
+                &mut session,
+                &self.worker,
+                &self.request,
+                patch,
+                &evo_core::contract::ImproverPatch::default(),
+            )
+            .await?;
+            session.commit().await?;
+            Ok(bundle)
+        }
+
+        async fn stage(
+            &self,
+            id: &str,
+            bundle: &evo_core::contract::ResolvedBundleV3,
+        ) -> Result<CurrentReleaseCandidateRecord> {
+            ReleaseStore::stage_current_bundle(
+                &self.worker,
+                &self.store,
+                CurrentStageBundleRequest {
+                    candidate_id: id.into(),
+                    bundle: bundle.clone(),
+                    environment_digest: self.request.environment_digest.clone(),
+                    proposer_actor: self.worker.actor().into(),
+                    sources: self.sources.clone(),
+                    revoke_watermark: self.request.revoke_watermark,
+                },
+            )
+            .await
+        }
+
+        /// Write a release row and point the profile at it.
+        async fn activate(&self, release_id: &str, candidate: &CurrentReleaseCandidateRecord) {
+            let mut session = self.store.session().await.unwrap();
+            let pointer = load_pointer(&mut session, &self.admin, "profile")
+                .await
+                .unwrap();
+            let release = PersistentRelease {
+                id: release_id.into(),
+                schema_version: PERSISTENT_RELEASE_SCHEMA.into(),
+                candidate_id: candidate.id.clone(),
+                bundle_digest: candidate.bundle_digest.clone(),
+                environment_digest: candidate.environment_digest.clone(),
+                profile_id: "profile".into(),
+                parent_digest: candidate.parent_digest.clone(),
+                baseline_bundle_digest: "d".repeat(64),
+                report_id: "report-never-issued".into(),
+                report_digest: "e".repeat(64),
+                proposer_actor: candidate.proposer_actor.clone(),
+                evaluator_actor: "evaluator".into(),
+                approved_by: self.admin.actor().into(),
+                expected_parent_release_id: pointer.active_release_id.clone(),
+                expected_pointer_epoch: pointer.epoch,
+                state: PersistentReleaseState::Active,
+            };
+            write_release_content(&mut session, &self.admin, &release)
+                .await
+                .unwrap();
+            cas_pointer_in_session(
+                &mut session,
+                &self.admin,
+                "profile",
+                pointer.epoch,
+                pointer.active_release_id.as_deref(),
+                release.id,
+                release.bundle_digest,
+            )
+            .await
+            .unwrap();
+            session.commit().await.unwrap();
+        }
+
+        async fn source_check(&self, candidate: &CurrentReleaseCandidateRecord) -> Result<()> {
+            let mut session = self.store.session().await?;
+            let stored: ReadCandidate = session.need(&self.host, "artifact", &candidate.id).await?;
+            validate_versioned_release_snapshot_source(
+                &mut session,
+                &self.host,
+                &stored,
+                &self.snapshot,
+                &self.capabilities,
+            )
+            .await
+        }
+
+        async fn strict_check(&self, candidate: &CurrentReleaseCandidateRecord) -> Result<()> {
+            let mut session = self.store.session().await?;
+            crate::compiler::verify_current_bundle_in_session(
+                &mut session,
+                &self.worker,
+                &candidate.bundle_digest,
+                &candidate.environment_digest,
+                candidate.revoke_watermark,
+            )
+            .await
+            .map(|_| ())
+        }
+
+        async fn register_surface(&self) {
+            let source = ReviewedHostSourceEnvelopeV1 {
+                schema_version: "rsia.host_source_envelope.v1".into(),
+                source_kind: "reviewed_fixture".into(),
+                source_schema: "rsia.host_reviewed_declarations.v1".into(),
+                extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+                original_utf8: r#"{"schema_version":"rsia.host_reviewed_declarations.v1","host":"reference-host","host_version":"1.0.0","declarations":[{"name":"model","value_type":"string","enum_values":[],"default":{"kind":"none"}}]}"#.into(),
+            };
+            let registration = HostSurfaceRegistrationV2 {
+                adapter_version: "adapter-v1".into(),
+                classifications: vec![evo_core::contract::HostSurfaceClassificationV2 {
+                    name: "model".into(),
+                    coverage: evo_core::contract::SurfaceCoverage::RuntimeOwned,
+                    mapped_field: None,
+                    consumer: None,
+                    reason: "model identity stays host-owned".into(),
+                    renamed_from: None,
+                    test_ref: None,
+                    capability: None,
+                }],
+                retired: vec![],
+            };
+            ReleaseStore::register_host_surface_from_source(
+                &self.admin,
+                &self.store,
+                "surface",
+                source,
+                registration,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        async fn prepare(
+            &self,
+            run_id: &str,
+            snapshot: SystemSnapshotV3,
+            capabilities: HostCapabilities,
+        ) -> Result<()> {
+            ReleaseStore::prepare_complete_run(
+                &self.host,
+                &self.store,
+                CompletePrepareRunRequest {
+                    run_id: run_id.into(),
+                    profile_id: "profile".into(),
+                    system_snapshot: snapshot,
+                    host_surface_id: "surface".into(),
+                    host_capabilities: capabilities,
+                    task_input_digest: evo_core::hash(b"task"),
+                    evolution_enabled: true,
+                    capability_level: CapabilityLevel::ToolOnly,
+                },
+            )
+            .await
+            .map(|_| ())
+        }
+    }
+
+    fn assert_conflict<T: std::fmt::Debug>(result: Result<T>, expected: &str) {
+        assert!(
+            matches!(&result, Err(Error::Conflict(message)) if message == expected),
+            "expected {expected:?}: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn activated_releases_pass_the_prepare_source_check_after_activation_and_rollback() {
+        let f = activation_fixture().await;
+        let first_bundle = f.compile(&Default::default()).await.unwrap();
+        let first = f.stage("candidate-1", &first_bundle).await.unwrap();
+        f.source_check(&first).await.unwrap();
+
+        f.activate("release-1", &first).await;
+        f.source_check(&first).await.unwrap();
+        // The pointer did move: the strict check no longer accepts this record.
+        assert_conflict(
+            f.strict_check(&first).await,
+            "compiled bundle restored with stale inputs",
+        );
+
+        // A second release on the same EmptyRoot parent, built after the first.
+        let second_bundle = f
+            .compile(&evo_core::contract::SkillPatch {
+                content: evo_core::contract::PatchOp::Set {
+                    value: "second release".into(),
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(second_bundle.parent_digest, first_bundle.parent_digest);
+        let second = f.stage("candidate-2", &second_bundle).await.unwrap();
+        f.activate("release-2", &second).await;
+        // The new release is usable, and the first stays readable for its runs.
+        f.source_check(&second).await.unwrap();
+        f.source_check(&first).await.unwrap();
+
+        let mut session = f.store.session().await.unwrap();
+        cas_pointer_in_session(
+            &mut session,
+            &f.admin,
+            "profile",
+            2,
+            Some("release-2"),
+            "release-1".into(),
+            first.bundle_digest.clone(),
+        )
+        .await
+        .unwrap();
+        session.commit().await.unwrap();
+        f.source_check(&first).await.unwrap();
+        f.store.close().await;
+    }
+
+    // Reading a frozen run revalidates its release, report included.
+    #[tokio::test]
+    async fn frozen_run_read_refuses_a_release_without_a_report() {
+        let f = activation_fixture().await;
+        f.register_surface().await;
+        let bundle = f.compile(&Default::default()).await.unwrap();
+        let candidate = f.stage("candidate-1", &bundle).await.unwrap();
+        f.prepare("baseline-run", f.snapshot.clone(), f.capabilities.clone())
+            .await
+            .unwrap();
+        f.activate("release-1", &candidate).await;
+
+        // Public prepare cannot freeze a run under this release, so the run it
+        // would have frozen is derived from the baseline run by hand.
+        let mut session = f.store.session().await.unwrap();
+        let baseline = load_run_original_in_session(&mut session, &f.host, "baseline-run")
+            .await
+            .unwrap()
+            .unwrap();
+        let stored: ReadCandidate = session
+            .need(&f.host, "artifact", &candidate.id)
+            .await
+            .unwrap();
+        let surface: HostSurfaceRecordV2 = session
+            .need(&f.host, "artifact", &baseline.host_surface_id)
+            .await
+            .unwrap();
+        let mut run = baseline.current_v3().unwrap().clone();
+        run.run_id = "release-run".into();
+        run.id = run_snapshot_storage_id(&run.run_id, true);
+        run.release_id = Some("release-1".into());
+        run.bundle_digest = Some(candidate.bundle_digest.clone());
+        run.pointer_epoch = 1;
+        run.projection = project_read_run_surface(
+            &surface,
+            &run.host_capabilities,
+            &stored.bundle,
+            &baseline.system_snapshot,
+            run.capability_level,
+        )
+        .unwrap();
+        run.request_material.instructions = run.projection.instructions.clone();
+        run.request_material.tools = run.projection.tools.clone();
+        run.request_digest = complete_applied_request_digest(
+            &run.request_material,
+            &run.environment_digest,
+            &run.host_surface_digest,
+            &run.host_capabilities,
+        )
+        .unwrap();
+        let id = run.id.clone();
+        let record =
+            LoadedRunApplicationSnapshot::from_wire(RunApplicationWire::Complete(run)).unwrap();
+        session
+            .put(&f.host, "artifact", &id, f.host.actor(), &record)
+            .await
+            .unwrap();
+        crate::formal_authority::attest_content(&mut session, &f.host, "artifact", &id, &record)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+
+        let mut session = f.store.session().await.unwrap();
+        let release: PersistentRelease =
+            session.need(&f.host, "release", "release-1").await.unwrap();
+        let expected = revalidate_current_release(&mut session, &f.host, &release)
+            .await
+            .unwrap_err();
+        drop(session);
+        let read = ReleaseStore::read_run_snapshot(&f.host, &f.store, "release-run").await;
+        assert_eq!(
+            read.map(|run| run.run_id.clone())
+                .map_err(|error| format!("{error:?}")),
+            Err(format!("{expected:?}"))
+        );
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn moved_pointer_still_refuses_recompiling_staging_and_strict_verification() {
+        let f = activation_fixture().await;
+        let bundle = f.compile(&Default::default()).await.unwrap();
+        let candidate = f.stage("candidate-1", &bundle).await.unwrap();
+        // Positive controls: all three accept while the pointer has not moved.
+        f.compile(&Default::default()).await.unwrap();
+        f.stage("candidate-before", &bundle).await.unwrap();
+        f.strict_check(&candidate).await.unwrap();
+
+        f.activate("release-1", &candidate).await;
+        assert_conflict(
+            f.compile(&Default::default()).await,
+            "compiled bundle identity reused",
+        );
+        assert_conflict(
+            f.stage("candidate-after", &bundle).await,
+            "compiled bundle identity reused",
+        );
+        // Candidate hand-off and the development runner use this strict check.
+        assert_conflict(
+            f.strict_check(&candidate).await,
+            "compiled bundle restored with stale inputs",
+        );
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn prepare_refuses_an_activated_release_whose_source_was_revoked() {
+        let f = activation_fixture().await;
+        f.register_surface().await;
+        let bundle = f.compile(&Default::default()).await.unwrap();
+        let candidate = f.stage("candidate-1", &bundle).await.unwrap();
+        f.activate("release-1", &candidate).await;
+        // Control: with live sources, prepare gets as far as the report, which
+        // this fixture does not have.
+        let before = f
+            .prepare("run-before", f.snapshot.clone(), f.capabilities.clone())
+            .await;
+        assert!(matches!(before, Err(Error::NotFound)), "{before:?}");
+
+        evo_storage::lifecycle::LifecycleStore::begin_revoke(
+            &f.admin,
+            &f.store,
+            evo_storage::lifecycle::TypedObjectRef {
+                kind: "run".into(),
+                id: "run-1".into(),
+            },
+            "source revoked after activation",
+            100,
+        )
+        .await
+        .unwrap();
+        assert_conflict(
+            f.prepare("run-after", f.snapshot.clone(), f.capabilities.clone())
+                .await,
+            "source revoke watermark changed",
+        );
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn prepare_refuses_an_activated_release_for_a_different_environment() {
+        let f = activation_fixture().await;
+        f.register_surface().await;
+        let bundle = f.compile(&Default::default()).await.unwrap();
+        let candidate = f.stage("candidate-1", &bundle).await.unwrap();
+        f.activate("release-1", &candidate).await;
+
+        let mut other_model = f.snapshot.clone();
+        other_model.model_id = "other-model".into();
+        let mut other_tool_source = f.snapshot.clone();
+        other_tool_source.tool_source = evo_core::contract::ToolSourceV1 {
+            schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+            domain: "mcp_protocol".into(),
+            producer_id: "rmcp.ToolRouter.list_all".into(),
+            producer_version: "rmcp-3.3.0".into(),
+            definitions: serde_json::from_str(include_str!(
+                "../tests/fixtures/ag168-actual-mcp-descriptors.json"
+            ))
+            .unwrap(),
+        };
+        other_tool_source.tools = other_tool_source.tool_source.names().unwrap();
+        let mut other_capabilities = f.capabilities.clone();
+        other_capabilities.available.insert("fs_read".into());
+        for (run_id, snapshot, capabilities) in [
+            ("run-model", other_model, f.capabilities.clone()),
+            ("run-tool-source", other_tool_source, f.capabilities.clone()),
+            ("run-capabilities", f.snapshot.clone(), other_capabilities),
+        ] {
+            assert_conflict(
+                f.prepare(run_id, snapshot, capabilities).await,
+                "active release is incompatible",
+            );
+        }
+        f.store.close().await;
+    }
+
+    // The closure read below starts at the staged candidate, the root the
+    // report issuer reads. No issued authority exists in these tests.
+    async fn candidate_closure(
+        f: &Activation,
+        candidate: &CurrentReleaseCandidateRecord,
+    ) -> (
+        Vec<(String, String)>,
+        crate::formal_authority::TypedContentClosure,
+    ) {
+        let roots = vec![("artifact".to_string(), candidate.id.clone())];
+        let mut session = f.store.session().await.unwrap();
+        let closure = crate::formal_authority::read_typed_closure(&mut session, &f.worker, &roots)
+            .await
+            .unwrap();
+        (roots, closure)
+    }
+
+    fn change_first_digest(value: &mut serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(text)
+                if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                let first = if text.starts_with('0') { "1" } else { "0" };
+                text.replace_range(..1, first);
+                true
+            }
+            serde_json::Value::Array(items) => items.iter_mut().any(change_first_digest),
+            serde_json::Value::Object(map) => map.values_mut().any(change_first_digest),
+            _ => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn source_check_refuses_a_binding_field_edited_without_a_new_seal() {
+        let f = activation_fixture().await;
+        let bundle = f.compile(&Default::default()).await.unwrap();
+        let candidate = f.stage("candidate-1", &bundle).await.unwrap();
+        f.activate("release-1", &candidate).await;
+        f.source_check(&candidate).await.unwrap();
+
+        let record_id = format!("formal-bundle-{}", candidate.bundle_digest);
+        let mut session = f.store.session().await.unwrap();
+        let mut record: serde_json::Value = session
+            .need(&f.worker, "artifact", &record_id)
+            .await
+            .unwrap();
+        record["binding"]["live_profile_pointer_digest"] = "a".repeat(64).into();
+        session
+            .put(&f.worker, "artifact", &record_id, f.worker.actor(), &record)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        assert_conflict(
+            f.source_check(&candidate).await,
+            "authenticated original P/B/input seal differs",
+        );
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn candidate_closure_covers_the_bundle_binding_and_refuses_a_rewritten_node() {
+        let f = activation_fixture().await;
+        let bundle = f.compile(&Default::default()).await.unwrap();
+        let candidate = f.stage("candidate-1", &bundle).await.unwrap();
+        let (roots, recorded) = candidate_closure(&f, &candidate).await;
+        let record_id = format!("formal-bundle-{}", candidate.bundle_digest);
+        let mut session = f.store.session().await.unwrap();
+        let record: serde_json::Value = session
+            .need(&f.worker, "artifact", &record_id)
+            .await
+            .unwrap();
+        drop(session);
+        let all = serde_json::to_value(&recorded).unwrap();
+        for part in ["nodes", "edges"] {
+            let bound = record["binding"]["closure"][part].as_array().unwrap();
+            assert!(!bound.is_empty());
+            for item in bound {
+                assert!(all[part].as_array().unwrap().contains(item), "{item}");
+            }
+        }
+        assert!(recorded.nodes.iter().any(|node| node.id == record_id));
+
+        for node in &recorded.nodes {
+            let mut session = f.store.session().await.unwrap();
+            let mut body: serde_json::Value =
+                session.need(&f.worker, &node.kind, &node.id).await.unwrap();
+            assert!(change_first_digest(&mut body), "{}", node.id);
+            let owner = session
+                .object_row(&f.worker, &node.kind, &node.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .owner;
+            let rewritten = session
+                .put(&f.admin, &node.kind, &node.id, &owner, &body)
+                .await;
+            if node.kind == "formal_parent" {
+                // The store itself refuses to overwrite a parent selection.
+                assert!(rewritten.is_err(), "{}", node.id);
+                continue;
+            }
+            rewritten.unwrap();
+            crate::formal_authority::write_content_witness(
+                &mut session,
+                &f.admin,
+                &node.kind,
+                &node.id,
+                &body,
+            )
+            .await
+            .unwrap();
+            let verified = crate::formal_authority::verify_typed_closure(
+                &mut session,
+                &f.host,
+                &roots,
+                &recorded,
+            )
+            .await;
+            assert!(verified.is_err(), "{} {}", node.kind, node.id);
+        }
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn candidate_closure_refuses_a_new_outgoing_edge_but_not_an_incoming_one() {
+        let f = activation_fixture().await;
+        let bundle = f.compile(&Default::default()).await.unwrap();
+        let candidate = f.stage("candidate-1", &bundle).await.unwrap();
+        let (roots, recorded) = candidate_closure(&f, &candidate).await;
+        // A readable record outside the closure, so that only the comparison
+        // with the recorded closure can refuse the edge to it.
+        stored_source(&f.store, &f.host, "run-outside").await;
+        let extra = serde_json::json!({"schema_version": "rsia.profile_pointer.v1"});
+
+        for node in &recorded.nodes {
+            // Sessions are dropped uncommitted, so each case starts clean.
+            let mut session = f.store.session().await.unwrap();
+            session
+                .put(&f.admin, "artifact", "extra", f.admin.actor(), &extra)
+                .await
+                .unwrap();
+            session
+                .put_edge(&f.admin, "artifact", "extra", &node.kind, &node.id)
+                .await
+                .unwrap();
+            crate::formal_authority::verify_typed_closure(&mut session, &f.host, &roots, &recorded)
+                .await
+                .unwrap();
+            session
+                .put_edge(&f.admin, &node.kind, &node.id, "run", "run-outside")
+                .await
+                .unwrap();
+            crate::formal_authority::read_typed_closure(&mut session, &f.host, &roots)
+                .await
+                .unwrap();
+            let verified = crate::formal_authority::verify_typed_closure(
+                &mut session,
+                &f.host,
+                &roots,
+                &recorded,
+            )
+            .await;
+            assert!(verified.is_err(), "{} {}", node.kind, node.id);
+        }
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn pointer_move_changes_only_the_pointer_digest_and_the_binding_seal() {
+        let f = activation_fixture().await;
+        let bundle = f.compile(&Default::default()).await.unwrap();
+        let candidate = f.stage("candidate-1", &bundle).await.unwrap();
+        let (roots, recorded) = candidate_closure(&f, &candidate).await;
+        f.activate("release-1", &candidate).await;
+
+        let mut session = f.store.session().await.unwrap();
+        let record: serde_json::Value = session
+            .need(
+                &f.worker,
+                "artifact",
+                &format!("formal-bundle-{}", candidate.bundle_digest),
+            )
+            .await
+            .unwrap();
+        let live = crate::formal_authority::resolve_current_bundle_in_session(
+            &mut session,
+            &f.worker,
+            &bundle,
+            &candidate.environment_digest,
+            candidate.revoke_watermark,
+            evo_core::evidence::Purpose::Development,
+        )
+        .await
+        .unwrap();
+        let live = serde_json::to_value(live.binding()).unwrap();
+        let changed: Vec<_> = live
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, value)| record["binding"][key.as_str()] != **value)
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(changed, ["binding_digest", "live_profile_pointer_digest"]);
+        crate::formal_authority::verify_typed_closure(&mut session, &f.host, &roots, &recorded)
+            .await
+            .unwrap();
+        drop(session);
+        f.store.close().await;
+    }
+
     #[tokio::test]
     async fn repeated_approval_cannot_regress_active_release_state() {
         let dir = tempfile::tempdir().unwrap();
@@ -3581,12 +4287,16 @@ async fn validate_versioned_release_snapshot_source(
     capabilities: &HostCapabilities,
 ) -> Result<()> {
     let current = candidate.current()?;
-    let original = crate::compiler::verify_current_bundle_in_session(
+    // The profile pointer recorded in an activated release is history (activation
+    // itself moves it). Whether the release is valid now is decided by
+    // `revalidate_current_release`, which every caller must run first.
+    let original = crate::compiler::read_current_parent_bundle_in_session(
         session,
         ctx,
         &current.bundle.digest,
         &current.environment_digest,
         current.revoke_watermark,
+        &mut BTreeSet::new(),
     )
     .await?;
     // Preserve the original software content verifier/meaning. This never

@@ -10327,6 +10327,19 @@ pub(crate) mod current_source_test_support {
         FixtureInputs,
         CompilerInputRequest,
     ) {
+        diagnostic_fixture_in(&hash(b"source environment")).await
+    }
+
+    /// The same fixture, frozen for a caller-chosen environment digest.
+    pub(crate) async fn diagnostic_fixture_in(
+        environment: &str,
+    ) -> (
+        tempfile::TempDir,
+        Store,
+        Context,
+        FixtureInputs,
+        CompilerInputRequest,
+    ) {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(&directory.path().join("current-source.sqlite3"))
             .await
@@ -10340,7 +10353,7 @@ pub(crate) mod current_source_test_support {
                 available: BTreeSet::new(),
                 granted: BTreeSet::new(),
             },
-            &hash(b"source environment"),
+            environment,
         );
         let admin = Context::new("current-source", "fixture-admin", Role::Admin).unwrap();
         FormalRegistry::register_host(&admin, &store, f.host.clone())
