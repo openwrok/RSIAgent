@@ -1,0 +1,38 @@
+clippy rc=0
+fmt rc=0
+build-inputs rc=0
+ledger rc=0
+wt config_precedence_development_v45 rc=101 test result: FAILED. 1 passed; 9 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.55s
+wt config_precedence_host_v45 rc=101 test result: FAILED. 0 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+wt exploration_legal_actions_v42 rc=101 test result: FAILED. 2 passed; 9 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.64s
+wt exploration_postpaid_v42 rc=101 test result: FAILED. 13 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.87s
+wt exploration_recovery_counting_v42 rc=101 test result: FAILED. 14 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.26s
+wt exploration_start_after_dispatch_v42 rc=101 test result: FAILED. 24 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.48s
+wt exploration_trust_v42 rc=101 test result: FAILED. 10 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.28s
+wt harness2_v121_v122 rc=101 test result: FAILED. 3 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.17s
+wt import_dependency_integrity_v42 rc=101 test result: FAILED. 23 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.05s
+wt lib rc=101 test result: FAILED. 255 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.56s
+wt meta_inheritance_v42 rc=101 test result: FAILED. 14 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.89s
+wt monitoring_trusted_cycle_v42 rc=101 test result: FAILED. 16 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.99s
+wt practice_v42 rc=101 test result: FAILED. 32 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 308.71s
+wt trace_export_management_v45 rc=101 test result: FAILED. 0 passed; 7 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+wt trace_export_roundtrip_v45 rc=101 test result: FAILED. 1 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+wt trace_export_v45 rc=101 test result: FAILED. 4 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.14s
+wt provider_source_history_v42 rc=0 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.67s
+config_precedence_development_v45 SAME 9
+config_precedence_host_v45 SAME 8
+exploration_legal_actions_v42 SAME 9
+exploration_postpaid_v42 SAME 2
+exploration_recovery_counting_v42 SAME 3
+exploration_start_after_dispatch_v42 SAME 1
+exploration_trust_v42 SAME 6
+harness2_v121_v122 SAME 3
+import_dependency_integrity_v42 SAME 1
+lib SAME 2
+meta_inheritance_v42 SAME 1
+monitoring_trusted_cycle_v42 SAME 1
+practice_v42 SAME 1
+trace_export_management_v45 SAME 7
+trace_export_roundtrip_v45 SAME 4
+trace_export_v45 SAME 4
+FINAL-DONE

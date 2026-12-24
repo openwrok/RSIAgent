@@ -1,4 +1,4 @@
-# Evidence for the kernel fixes plan2:A0A-16, plan2:A0A-18 and plan2:A0A-19
+# Evidence for the kernel fixes plan2:A0A-16, plan2:A0A-18, plan2:A0A-19 and plan2:A0A-20
 
 Real-chain runs that need root and two operating-system accounts, so they are not part of the test suite. This branch holds evidence only; no product code.
 
@@ -80,5 +80,19 @@ Commit `9dd14f0`, base `8b65e08`. These are test-suite runs, not a real chain.
 | `follow-up/` | the review follow-up (an unreadable bundle record, a stricter counter-example) with five more mutants |
 
 Not finished: `streaming_verdicts_v42::batch_and_read_recompute_use_same_threshold` (over an hour here). The failed job of an older build is simulated by writing the plain bundle back.
+
+## a0a-20: providers registered by another build
+
+Commit `4cdaa4b`, base `dbcad43`. The runs used the source before a last `cargo fmt` (layout only). In the logs, `v10` is the build of `rsia-v1.0-kernel`, `a20` the fixed build, and `patched-fa` the fixed build with one comment line added to `formal_authority.rs`. Databases: `kv` written by `v10`, `nb` by `a20`, `pb` by `patched-fa`; the suffix `v1` means a v1 provider.
+
+| File | Content |
+|---|---|
+| `run-kv.txt`, `run-kv.sh` | the chains, and every database read, ticketed and prepared by the other builds |
+| `run-last.txt`, `run-last.sh` | the nine resealed bindings, all refused, and the mutant that registers for another build |
+| `reregister.txt` | the registration of another build sent through the real operator socket: refused, no writes |
+| `run-mutants.txt`, `mutants.py`, `run-mutants.sh` | the mutants against the tests in the repository; five single ones and the three registration ones together survive there |
+| `new-tests.txt`, `streaming-verdicts.txt` | the new tests, and the slow suite at opt-level 2 |
+| `run-final.txt`, `run-final.sh` | static checks, and the targets that fail as root compared with the base commit |
+| `chain_harness.rs` | the test that generated the databases; it needs root |
 
 More runs, including recovery attempts on a damaged database, are on the branch `spike/p0-8-cleanup-gaps` under `spikes/p0-8/cleanup-gaps/evidence/`.

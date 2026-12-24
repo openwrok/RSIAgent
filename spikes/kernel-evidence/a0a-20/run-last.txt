@@ -1,0 +1,29 @@
+== reseal nb-activated rc=0
+STEP [C] resealed none -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+STEP [C] resealed live_profile_pointer_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed capabilities_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed environment_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed profile_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed parent_strategy_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed baseline_skill_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed watermark -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed application_order -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed closure_node -> Err Conflict("formal_candidate_dependency_binding_changed")
+== reseal pb-activated rc=0
+STEP [C] resealed none -> Ok skills=1 contains_candidate_body=true limitations=["model_transport_disabled", "tool_only_cannot_claim_attached_or_used"] bodies=["QZMARK7F3A candidate skill body"]
+STEP [C] resealed live_profile_pointer_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed capabilities_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed environment_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed profile_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed parent_strategy_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed baseline_skill_digest -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed watermark -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed application_order -> Err Conflict("formal_candidate_dependency_binding_changed")
+STEP [C] resealed closure_node -> Err Conflict("formal_candidate_dependency_binding_changed")
+chain ms rc=0
+mutant reregister rc=0
+STEP [reregister] ag095-provider-other-build -> Ok(String("complete"))
+STEP [reregister] ag095-provider-other-build tables unchanged=false
+STEP [reregister] ag095-provider-this-build -> Ok(String("complete"))
+STEP [reregister] ag095-provider-this-build tables unchanged=false
+LAST-DONE

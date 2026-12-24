@@ -1,0 +1,13 @@
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/wt/prov/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 1.47s
+     Running tests/provider_source_history_v42.rs (/tmp/claude-0/s/679736282002/scratchpad/d20/target-wt/debug/deps/provider_source_history_v42-09b6afbc3357b72f)
+
+running 5 tests
+test formal_task_and_connection_refuse_another_builds_provider ... ok
+test ticket_issue_refuses_another_builds_provider_without_writes ... ok
+test a_consistently_rewritten_provider_is_refused_at_every_level_of_repair ... ok
+test an_edge_added_to_an_issued_dependency_stops_delivery ... ok
+test another_builds_provider_stays_readable_and_its_release_delivers ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.67s
+

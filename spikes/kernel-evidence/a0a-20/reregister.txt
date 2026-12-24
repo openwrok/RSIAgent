@@ -1,0 +1,13 @@
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/d20/new/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 1m 00s
+     Running tests/activated_release_delivery_formal.rs (/tmp/claude-0/s/679736282002/scratchpad/d20/target/debug/deps/activated_release_delivery_formal-b6289cd6efadba37)
+
+running 1 test
+STEP [reregister] ag095-provider-other-build -> Err("{\"reason\":\"forbidden\",\"status\":\"refused\"}")
+STEP [reregister] ag095-provider-other-build tables unchanged=true
+STEP [reregister] ag095-provider-this-build -> Ok(String("complete"))
+STEP [reregister] ag095-provider-this-build tables unchanged=false
+test a_reregister ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 4.09s
+

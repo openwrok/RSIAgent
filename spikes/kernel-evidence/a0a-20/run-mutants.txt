@@ -1,0 +1,62 @@
+== closure rc=101
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 254 filtered out; finished in 0.46s
+test an_edge_added_to_an_issued_dependency_stops_delivery ... FAILED
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.47s
+error: test failed, to rerun pass `-p evo-engine --test provider_source_history_v42`
+error: 1 target failed:
+== ticket rc=101
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 254 filtered out; finished in 0.37s
+test ticket_issue_refuses_another_builds_provider_without_writes ... FAILED
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.93s
+error: test failed, to rerun pass `-p evo-engine --test provider_source_history_v42`
+error: 1 target failed:
+== prepare rc=101
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 254 filtered out; finished in 0.39s
+test formal_task_and_connection_refuse_another_builds_provider ... FAILED
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.72s
+error: test failed, to rerun pass `-p evo-engine --test provider_source_history_v42`
+error: 1 target failed:
+== s1 rc=0
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 254 filtered out; finished in 0.33s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.02s
+== s2 rc=0
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 254 filtered out; finished in 0.41s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.06s
+== s3 rc=0
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 254 filtered out; finished in 0.37s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.12s
+== s1+s2+s3 rc=0
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 254 filtered out; finished in 0.46s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.08s
+== s4 rc=0
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 254 filtered out; finished in 0.64s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.83s
+== s5 rc=0
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 254 filtered out; finished in 0.75s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.00s
+== s4+s5 rc=101
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 254 filtered out; finished in 0.62s
+test formal_task_and_connection_refuse_another_builds_provider ... FAILED
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.32s
+error: test failed, to rerun pass `-p evo-engine --test provider_source_history_v42`
+error: 1 target failed:
+== s6 rc=101
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 254 filtered out; finished in 0.95s
+test ticket_issue_refuses_another_builds_provider_without_writes ... FAILED
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.53s
+error: test failed, to rerun pass `-p evo-engine --test provider_source_history_v42`
+error: 1 target failed:
+== h1 rc=101
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 254 filtered out; finished in 0.62s
+test another_builds_provider_stays_readable_and_its_release_delivers ... FAILED
+test a_consistently_rewritten_provider_is_refused_at_every_level_of_repair ... FAILED
+test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.51s
+error: test failed, to rerun pass `-p evo-engine --test provider_source_history_v42`
+error: 1 target failed:
+== h2 rc=101
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 254 filtered out; finished in 0.56s
+test another_builds_provider_stays_readable_and_its_release_delivers ... FAILED
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.37s
+error: test failed, to rerun pass `-p evo-engine --test provider_source_history_v42`
+error: 1 target failed:
+MUT-DONE
