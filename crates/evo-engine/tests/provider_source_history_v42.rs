@@ -433,6 +433,8 @@ async fn execution_start_refuses_another_builds_provider_without_writes() {
     }
 }
 
+/// Only the budget call is marked as dispatched here. The ticket slot is not
+/// bound and there is no transport; the connect test covers the refused send.
 #[tokio::test]
 async fn a_dispatched_formal_call_is_neither_resent_nor_billed_again() {
     let fixture = Fixture::copy("ticket");
