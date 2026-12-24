@@ -168,7 +168,7 @@
     {
       "id": "n8-trusted-trace-submission-schema",
       "path": "schemas/trusted-trace-submission.schema.json",
-      "sha256": "2403caa88288659ffedc9e7b5eca05e46348b63431b28fc3cb6493740dcd0b30",
+      "sha256": "d9013eab8f3d443d965fc21510c718caababe7139e50f0e9900b4f613bae4382",
       "anchors": [
         "plan2:D-97",
         "plan2:D-115",
