@@ -4351,7 +4351,17 @@ async fn cleanup_node_content(
         _ => false,
     };
     let redact = match (node.kind.as_str(), schema, record_kind) {
-        (_, "rsia.redacted.v1", _) => return Ok(()),
+        (_, "rsia.redacted.v1", _) => {
+            // A candidate cleared by an earlier build can still have its bundle.
+            if matches!(
+                value["original_schema"].as_str(),
+                Some("rsia.release_candidate.v1" | "rsia.release_candidate.v2")
+            ) {
+                let digest = value["metadata"]["bundle_digest"].as_str();
+                Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
+            }
+            return Ok(());
+        }
         // Only complete native Host authorities qualify, bound to this closure node.
         ("run", "rsia.optimization.source.v1", _) => valid_native_trace_authority(node, &value),
         ("artifact", "rsia.optimization.stage_fact.v1" | "rsia.optimization.stage_fact.v2", _) => {
@@ -4544,6 +4554,109 @@ async fn cleanup_node_content(
         "content_redacted",
         now,
         details,
+    )
+    .await?;
+    if matches!(
+        schema,
+        "rsia.release_candidate.v1" | "rsia.release_candidate.v2"
+    ) {
+        let digest = value["bundle_digest"].as_str();
+        Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
+    }
+    Ok(())
+}
+
+/// Clears the compiled bundle record of a cleared candidate: it holds the same
+/// skill text. One hop, never queued, and found by digest because old candidates
+/// have no edge to it. A bundle that a live candidate still names is kept.
+async fn redact_candidate_bundle(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &Context,
+    job_id: &str,
+    digest: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    let Some(digest) = digest else {
+        return Ok(());
+    };
+    let bundle = TypedObjectRef {
+        kind: "artifact".into(),
+        id: format!("formal-bundle-{digest}"),
+    };
+    let body: Option<String> = sqlx::query_scalar(
+        "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+    )
+    .bind(ctx.namespace())
+    .bind(&bundle.id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?;
+    let Some(body) = body else {
+        return Ok(());
+    };
+    // SQLite accepts bodies the strict parser refuses: those are unknown too.
+    let value = parse_strict_json(&body).unwrap_or_default();
+    match value["schema_version"].as_str() {
+        Some("rsia.redacted.v1") => return Ok(()),
+        Some(
+            "rsia.authenticated_bundle.v1"
+            | "rsia.authenticated_bundle.v2"
+            | "rsia.authenticated_bundle.v3",
+        ) => {}
+        _ => {
+            return mark_unknown_scope(
+                tx,
+                ctx,
+                job_id,
+                &bundle,
+                "blocked_unknown_scope:candidate_bundle_schema",
+                now,
+            )
+            .await;
+        }
+    }
+    let shared: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM objects
+         WHERE namespace=? AND kind IN ('artifact','candidate')
+           AND json_extract(body,'$.schema_version') IN (
+             'rsia.release_candidate.v1','rsia.release_candidate.v2')
+           AND json_extract(body,'$.bundle_digest')=?)",
+    )
+    .bind(ctx.namespace())
+    .bind(digest)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal)?;
+    if shared {
+        return insert_cleanup_event(
+            tx,
+            ctx.namespace(),
+            job_id,
+            Some(&bundle),
+            "shared_bundle_preserved",
+            now,
+            json!({}),
+        )
+        .await;
+    }
+    sqlx::query(
+        "UPDATE objects SET body=?,revision=revision+1
+         WHERE namespace=? AND kind='artifact' AND id=?",
+    )
+    .bind(redacted_object_body(&bundle.kind, &bundle.id, &value, &body).to_string())
+    .bind(ctx.namespace())
+    .bind(&bundle.id)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal)?;
+    insert_cleanup_event(
+        tx,
+        ctx.namespace(),
+        job_id,
+        Some(&bundle),
+        "content_redacted",
+        now,
+        json!({"original_digest":evo_core::hash(body.as_bytes())}),
     )
     .await
 }

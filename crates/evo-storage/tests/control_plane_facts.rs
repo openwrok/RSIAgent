@@ -1234,6 +1234,33 @@ fn ag163_preserves_original_rows(
         }
         serde_json::Value::Object(expected)
     }
+    // The one object outside the source closure that cleanup may rewrite: the
+    // compiled bundle record named by a release candidate inside it (A0A-19).
+    fn closure_candidate_bundle(
+        objects: &serde_json::Value,
+        namespace: &str,
+        scope: &std::collections::BTreeSet<(String, String)>,
+        kind: &str,
+        id: &str,
+    ) -> bool {
+        kind == "artifact"
+            && objects["rows"].as_array().unwrap().iter().any(|row| {
+                let body: serde_json::Value =
+                    serde_json::from_str(&text(column(objects, row, "body"))).unwrap();
+                text(column(objects, row, "namespace")) == namespace
+                    && scope.contains(&(
+                        text(column(objects, row, "kind")),
+                        text(column(objects, row, "id")),
+                    ))
+                    && matches!(
+                        body["schema_version"].as_str(),
+                        Some("rsia.release_candidate.v1" | "rsia.release_candidate.v2")
+                    )
+                    && body["bundle_digest"]
+                        .as_str()
+                        .is_some_and(|digest| id == format!("formal-bundle-{digest}"))
+            })
+    }
     assert!(
         before["schema"] == after["schema"],
         "cleanup changed original full schema"
@@ -1344,7 +1371,9 @@ fn ag163_preserves_original_rows(
                     continue;
                 }
                 assert!(
-                    row_namespace == namespace && scope.contains(&(kind.clone(), id.clone())),
+                    row_namespace == namespace
+                        && (scope.contains(&(kind.clone(), id.clone()))
+                            || closure_candidate_bundle(old, &namespace, &scope, &kind, &id)),
                     "cleanup rewrote an object outside the actual original source closure"
                 );
                 for (index, key) in old["columns"].as_array().unwrap().iter().enumerate() {
@@ -2010,6 +2039,209 @@ async fn known_formal_history_is_cleanable_without_resetting_spend() {
         }
     }
     ag163_non_ticket_raw_controls().await;
+}
+
+// The exception above, on a real old database whose candidate has no edge to its
+// bundle: the bundle is cleared, and every other rewrite outside the closure of
+// an object is still refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_closure_exception_admits_only_the_bundle_a_candidate_in_scope_names() {
+    let fx = ag163_history("ag163-old-complete-v2").await;
+    let namespace = fx.original["namespace"].as_str().unwrap();
+    let admin = Context::new(namespace, "admin", Role::Admin).unwrap();
+    let ticket = ag163_sid(
+        "evaluation_ticket_v2",
+        fx.original["ticket_id"].as_str().unwrap(),
+    );
+    let ticket: serde_json::Value =
+        serde_json::from_str(&ag163_body(&fx.store, &admin, "artifact", &ticket).await).unwrap();
+    let candidate = ticket["payload"]["candidate_dependency_binding"]["candidate_id"]
+        .as_str()
+        .unwrap();
+    let candidate_body: serde_json::Value =
+        serde_json::from_str(&ag163_body(&fx.store, &admin, "artifact", candidate).await).unwrap();
+    let bundle = format!(
+        "formal-bundle-{}",
+        candidate_body["bundle_digest"].as_str().unwrap()
+    );
+    let skill = candidate_body["bundle"]["skill"]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!skill.is_empty());
+    let original_bundle = ag163_body(&fx.store, &admin, "artifact", &bundle).await;
+    assert!(original_bundle.contains(&skill));
+    let mut session = fx.store.session().await.unwrap();
+    assert!(
+        !session
+            .dependents(&admin, "artifact", &bundle)
+            .await
+            .unwrap()
+            .contains(&("artifact".into(), candidate.into())),
+        "this history must reach its bundle by digest only"
+    );
+    session.commit().await.unwrap();
+    let mut status = LifecycleStore::begin_revoke(
+        &admin,
+        &fx.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "S2".into(),
+        },
+        "bundle exception counter-example",
+        evo_core::now().unwrap(),
+    )
+    .await
+    .unwrap();
+    let before = ag163_image(&fx.path);
+    for _ in 0..100 {
+        if status.state == evo_storage::lifecycle::CleanupState::Complete {
+            break;
+        }
+        status = LifecycleStore::cleanup_step(
+            &admin,
+            &fx.store,
+            &status.job_id,
+            16,
+            evo_core::now().unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(status.state, evo_storage::lifecycle::CleanupState::Complete);
+    let cleared = ag163_body(&fx.store, &admin, "artifact", &bundle).await;
+    assert!(cleared.contains("rsia.redacted.v1") && !cleared.contains(&skill));
+    let after = ag163_image(&fx.path);
+    ag163_preserves_original_rows(&before, &after);
+
+    let hex = |value: &str| {
+        value
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let table = before["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|table| table["name"] == "objects")
+        .unwrap();
+    let column = |name: &str| {
+        before["tables"][table]["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|value| value == name)
+            .unwrap()
+    };
+    let (body_at, id_at, namespace_at) = (column("body"), column("id"), column("namespace"));
+    let rows = before["tables"][table]["rows"].as_array().unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row[1][id_at][1] == hex(&bundle))
+        .unwrap();
+    // Forged rows. `namers` stay unchanged in both images and name a digest
+    // without earning the exception; the last two borrow the real candidate's
+    // identity, which is inside the closure.
+    let [zero, one, two] = ["0", "1", "2"].map(|digit| digit.repeat(64));
+    let forge =
+        |rowid: &str, kind: &str, id: &str, namespace: &str, body: Option<serde_json::Value>| {
+            let mut forged = row.clone();
+            forged[0] = json!(rowid);
+            for (at, value) in [
+                (column("kind"), kind),
+                (id_at, id),
+                (namespace_at, namespace),
+            ] {
+                forged[1][at] = json!(["text", hex(value)]);
+            }
+            if let Some(body) = body {
+                forged[1][body_at] = json!(["text", hex(&body.to_string())]);
+            }
+            forged
+        };
+    let names =
+        |schema: &str, digest: &str| Some(json!({"schema_version":schema,"bundle_digest":digest}));
+    let current = "rsia.release_candidate.v2";
+    let namers = [
+        // Outside the closure.
+        forge(
+            "900101",
+            "artifact",
+            "outside-candidate",
+            namespace,
+            names(current, &zero),
+        ),
+        // Not a release candidate.
+        forge(
+            "900102",
+            "artifact",
+            candidate,
+            namespace,
+            names("rsia.release_candidate.v99", &one),
+        ),
+        // Another namespace.
+        forge(
+            "900103",
+            "artifact",
+            candidate,
+            "another-namespace",
+            names(current, &two),
+        ),
+    ];
+    // Records that only look like the excepted one, each rewritten by cleanup.
+    let named = |digest: &str| format!("formal-bundle-{digest}");
+    for decoy in [
+        forge("900001", "artifact", &named(&zero), namespace, None),
+        forge("900002", "artifact", &named(&one), namespace, None),
+        forge("900003", "artifact", &named(&two), namespace, None),
+        forge("900004", "artifact", &bundle, "another-namespace", None),
+        forge("900005", "candidate", &bundle, namespace, None),
+    ] {
+        let mut rewritten = decoy.clone();
+        rewritten[1][body_at] = json!(["text", hex("{}")]);
+        let (mut forged_before, mut forged_after) = (before.clone(), after.clone());
+        for (image, last) in [
+            (&mut forged_before, &decoy),
+            (&mut forged_after, &rewritten),
+        ] {
+            let rows = image["tables"][table]["rows"].as_array_mut().unwrap();
+            rows.extend(namers.iter().cloned());
+            rows.push(last.clone());
+        }
+        let refused = std::panic::catch_unwind(|| {
+            ag163_preserves_original_rows(&forged_before, &forged_after)
+        })
+        .unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<&str>().copied(),
+            Some("cleanup rewrote an object outside the actual original source closure"),
+            "{}",
+            decoy[0]
+        );
+    }
+    // Every object cleanup left alone, rewritten one at a time.
+    let mut outside = 0;
+    for (index, row) in after["tables"][table]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        if !rows.contains(row) {
+            continue;
+        }
+        let mut forged = after.clone();
+        forged["tables"][table]["rows"][index][1][body_at] = json!(["text", hex("{}")]);
+        let refused = std::panic::catch_unwind(|| ag163_preserves_original_rows(&before, &forged))
+            .unwrap_err();
+        outside += usize::from(
+            refused.downcast_ref::<&str>().copied()
+                == Some("cleanup rewrote an object outside the actual original source closure"),
+        );
+    }
+    assert!(outside > 0, "no unrelated original object was exercised");
 }
 
 #[cfg(unix)]
