@@ -47,7 +47,7 @@
 將下面這**一個網址**交給你的智能體（**Antigravity、Claude Code、Cursor、Codex、OpenCode** 等），即可自動完成：環境預檢 → 精確 `1.98.1` 工具鏈 → 檢出 `rsia-v1.0-kernel` 標籤並以 `--locked` 編譯安裝 → 建立 `0700` 私有資料目錄 → 接入 stdio MCP 或本機 HTTP 常駐服務 → 握手／探活自檢與安全解除安裝：
 
 ```text
-https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/SKILL.md
+https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
 ```
 
 - 儲存庫內正本：[skills/install-rsiagent/SKILL.md](skills/install-rsiagent/SKILL.md)（支援 Linux / macOS；內建中國大陸 `rsproxy.cn` Rustup + Cargo 稀疏鏡像選項與 `RSIA_REPO_URL` 自訂鏡像拉取及精確提交雜湊驗證）。
@@ -55,7 +55,7 @@ https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/S
 ### 2. 手動快速安裝（Linux / macOS）
 
 ```bash
-git clone https://github.com/acosmi/RSIAgent.git && cd RSIAgent
+git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
 git checkout --detach rsia-v1.0-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
@@ -91,15 +91,15 @@ CLI 入口（`apps/rsia`）將智能體工具面與管理審閱面嚴格分離�
 - `rsia manage <operation>` — 提交或查詢經身分驗證的管理與演進作業（`--url` 預設 `http://127.0.0.1:7788`；僅從環境變數讀取 `RSIA_MANAGEMENT_TOKEN`，支援 `--request-file` 與 `--job-id`）。
 - `rsia review --kind <typed_candidate|stage_fact|formal_report> --id <id> [--detail metadata|exact]` — 透過唯讀 `Role::Admin` 安全通道審閱已存候選、階段事實與正式報告（從環境變數讀取 `RSIA_MANAGEMENT_TOKEN`，須對應 `RSIA_ADMIN_TOKEN`）。
 
-### 4. 標準宿主閉環（7 步受控演進）
+### 4. 目標宿主閉環（7 步受控演進）
 
 1. **啟動執行時期**：以 stdio MCP（`rsia mcp`）或本機 HTTP（`rsia serve`）掛載 RSIAgent，並透過 MCP 握手或 `/healthz` 與 `/v1/health` 確認就緒狀態。  
-2. **Prepare（快照裝配）**：提交任務目標與宿主能力，取得目前版本鎖定的活躍技能快照。  
+2. **Prepare（快照裝配）**：提交任務目標與宿主能力，取得目前版本鎖定的活躍技能快照。本版本隨附的 `rsia serve` 與 `rsia mcp` 不送達以現行格式登記的發布，因此其快照不含技能。  
 3. **執行業務任務**：宿主智能體於自身環境中完成編碼、分析或工具呼叫，不受進化路徑阻塞。  
 4. **Feedback（回饋歸類）**：回報執行結果與失敗類別（推理、領域知識、工具呼叫等）。  
 5. **Proposal（候選提煉）**：從可學習失敗中產出攜帶證據、適用邊界與反例的有界候選資產。  
-6. **Evaluation & Release（驗收與發布）**：獨立 `Evaluator` 驗收通過 → 審批（`Approved`）→ 灰階（`Canary`）→ 啟用（`Active`）。  
-7. **Application（生效回執）**：後續任務回傳 `Returned → Attached → Observed → VerifiedBenefit` 閉環證據。
+6. **Evaluation & Release（驗收與發布）**：獨立 `Evaluator` 驗收通過 → 審批（`Approved`）→ 灰階（`Canary`）→ 啟用（`Active`）。本版本中，執行評估與送達發布都需要自行編寫的宿主。  
+7. **Application（生效回執）**：宿主回報每次執行中哪些技能被提供、掛載與使用，執行時期予以儲存；不記錄已驗證的效益。
 
 ### 5. 儲存庫結構
 
@@ -121,7 +121,7 @@ docs/               機器生成驗證帳冊（generated-ledger.md）、實施�
 
 ## 核心架構：雙環認知與受控進化
 
-傳統 Agent 的「自我改進」往往停留在臨時反思提示詞拼接，或只增不減的技能堆疊（`Add only`）——不僅拉高線上延遲，還會因雜訊或相互衝突的經驗混入而引發檢索漂移（Library Drift）。RSIAgent 借鑑認知科學的**雙系統（System 1 快執行 + System 2 慢演進）**架構，將執行時期劃分為兩條延遲與權限截然不同的閉環：
+傳統 Agent 的「自我改進」往往停留在臨時反思提示詞拼接，或把越來越大的技能庫整個注入情境——不僅拉高線上延遲，還會因帶入雜訊或相互衝突的指令而引發檢索漂移（Library Drift）。RSIAgent 借鑑認知科學的**雙系統（System 1 快執行 + System 2 慢演進）**架構，將執行時期劃分為兩條延遲與權限截然不同的閉環：
 
 ```text
 外部智能體 / 多宿主用戶端 (Claude Code / Cursor / Codex / Antigravity / Custom Agents)
@@ -131,7 +131,7 @@ docs/               機器生成驗證帳冊（generated-ledger.md）、實施�
 │ RSIAgent Runtime (Rust) — 單一執行時期 · 單寫者 SQLite 資料平面       │
 │                                                                      │
 │  [System 1 · 線上快路徑]  Prepare 快照裝配 ──► 任務執行 ──► Feedback │
-│                           與 Application 四階段回執（零進化阻塞）     │
+│                           與 Application 回執（零進化阻塞）           │
 │                                    │                                 │
 │                                    ▼ 不可信證據入庫（單寫者事實層）   │
 │  [System 2 · 離線慢演進]  可學習失敗歸因 ──► 回放 / 可選 Probe-Compose│
@@ -151,23 +151,23 @@ docs/               機器生成驗證帳冊（generated-ledger.md）、實施�
 
 ## 雙層「事實—資產」管線與版本演進鏈
 
-借鑑長程生產力與軟體工程記憶架構設計，RSIAgent 拒絕儲存含糊摘要或未經修剪的技能堆積，而是將每一次任務軌跡沉澱為**具雙向血緣追溯的雙層管線**與**版本演進鏈**：
+借鑑長程生產力與軟體工程記憶架構設計，RSIAgent 拒絕只儲存含糊摘要，而是將每一次任務軌跡沉澱為**具雙向血緣追溯的雙層管線**與**版本演進鏈**：
 
 ### 1. 原樣階段事實層 ↔ 高門檻可演進資產層
 
 | 層級 | 記錄內容 | 准入策略 | 核心結構與治理契約 |
 | --- | --- | --- | --- |
-| **事實層（`StageFact` & 回執）** | 該次任務實際發生的事：目標、工具軌跡、成功／失敗分類、參數截斷覆蓋計數（`HS07`）、四階段生效回執 | **零門檻原樣留存**（Append-only 不可竄改紀錄） | 追蹤 `Returned → Attached → Observed → VerifiedBenefit` 四階段回執，如實保留正向與負向結果 |
+| **事實層（`StageFact` & 回執）** | 該次任務實際發生的事：目標、工具軌跡、成功／失敗分類、參數截斷覆蓋計數（`HS07`）、生效回執 | **零門檻原樣留存**（只追加寫入；撤銷後的清理作業會清除相應內文） | 記錄哪些技能被提供、掛載與使用（不記錄已驗證的效益），如實保留正向與負向結果 |
 | **資產層（`Skill` & `Improver`）** | 未來遇見同類任務時可重用的方法（**Skill**），以及未來改進經驗提煉程序的元策略（**Improver**） | **高門檻閘門准入**（須通過反例校驗與獨立對照驗收） | **Skill**：窄範圍文字技能（證據 + 適用邊界 + 反例）<br>**Improver**：可演進策略 JSON（`evo.strategy.v1`，規範如何提煉、過濾與驗收經驗） |
 
-- **雙向血緣追溯與級聯撤銷**：每一份派生候選（`Skill` 或 `Improver`）及最佳化歷史觀察紀錄（`HS04`）皆在密碼學與關聯層級強綁定上游階段事實與證據 ID。一旦上游證據被發現污染或遭撤銷，系統會沿血緣鏈自動執行級聯撤銷與清理修復，確保活躍狀態始終可稽核、可復原。
-- **全生命週期技能維護（非「只增不減」）**：技能是具備完整生命週期的版本化候選。RSIAgent 透過 `Application` 回執持續追蹤下游實際貢獻，強制執行按 Claim 與實例作用域的容量上限，限制單次 `Prepare` 快照掛載的活躍技能數量，並依據實測效用而非存續時間淘汰或歸檔低效資產。
+- **雙向血緣追溯與級聯撤銷**：每一份派生候選（`Skill` 或 `Improver`）及最佳化歷史觀察紀錄（`HS04`）皆在密碼學與關聯層級強綁定上游階段事實與證據 ID。上游證據一經撤銷，紀錄為由它派生的內容立即拒絕使用；隨後由管理員執行清理作業，清除派生紀錄中儲存的內文，未涵蓋的範圍見 [docs/known-limits.md](docs/known-limits.md)。任何一次撤銷之後，同一命名空間內既有的發布都不能再使用；須改動技能套件，重新評估並晉升。
+- **技能紀錄與容量上限（不自動淘汰）**：每個技能候選都是一筆帶內容摘要的儲存紀錄。宿主回報套用情況時，執行時期會記錄該次執行中哪些技能被提供、掛載與使用。整個實例有固定上限（例如 1000 個技能、1000 次執行、10000 個事件），每個整合認領（consolidation claim）只允許一個提案和一個暫存套件。一個 `Prepare` 快照最多攜帶一個技能，即該設定檔目前啟用發布中的技能。技能不會依實測效用自動淘汰：執行時期不計算任何效用分數。
 
 ### 2. 為何需要版本演進鏈與反例保留（摘要 ≠ 學習）
 
 在長程程式開發與複雜工具呼叫場景中，單純文字摘要必然遺失**曾嘗試卻被回退的失敗方案**、**負向軌跡**，以及**已不在目前 `HEAD` 上的中間修訂細節**。RSIAgent 強制保留精確演進脈絡：
 
-- **有界原子編輯與狀態演進鏈**：候選資產沿 `Proposed → Validated → AcceptancePassed → Approved → Canary → Active`（及 `Retired / Rejected / Revoked`）演進，完整保留每次修訂的精確差分、逐編輯觀察假設標註（`HS03`）與變更理由，絕不原地覆寫歷史。
+- **有界原子編輯與狀態演進鏈**：儲存的技能提案維持 `Proposed` 狀態。通過正式評估的候選經核准後成為發布，依 `Approved → Canary → Active` 推進，最終可能變為 `Superseded` 或 `RolledBack`。新的修訂不會覆寫舊的修訂。修訂由程式庫的最佳化步驟產生時，執行時期會記錄被刪除與插入的確切文字及其證據。最佳化歷史項目還可以附上由宿主提供的逐編輯探測觀察（`HS03`）。
 - **反例（Counterexample）一等公民**：每份技能提案皆須明列適用邊界與反例，使後續執行同時掌握「何時適用」與「何時不可套用」。
 - **結構性遞迴 ≠ 有效性遞迴**：修改了改進機制（Structural Recursion）並不代表變得更強；唯有當新 `Improver` 在同等預算下、於固定保護錨點與獨立留出泛化任務（Held-out Tasks）上產出實測效用更高的後繼技能且對既往已解任務零退化時，才認定達成有效性遞迴（Effective Recursion）。
 
@@ -183,7 +183,7 @@ docs/               機器生成驗證帳冊（generated-ledger.md）、實施�
 | **L1** | 執行自主 | 在受控治理邊界內套用人類指定的持久更新（技能或策略修補） |
 | **L2** | 策略自主 | 在允許的改進方法空間中自主選擇改進手段（`evo.strategy.v1` Improver） |
 | **L3** | 經驗獲取自主 | 依據 `Feedback` 失敗分類與學習者目前狀態，自主決定下一步要學習或演練的內容 |
-| **L4** | 環境適應自主 | 依據四階段 `Application` 回執（`Attached → Observed → VerifiedBenefit`）持續自適應調整 |
+| **L4** | 環境適應自主 | 依據 `Application` 回執（提供 → 掛載 → 使用）調整；尚未實作「已驗證效益」訊號 |
 | **L5** | 遞迴元改進 | 演進 **Improver 本身**——升級「如何提煉、過濾與驗收經驗」的程序，並由後續世代實際繼承 |
 
 ---
@@ -195,7 +195,7 @@ docs/               機器生成驗證帳冊（generated-ledger.md）、實施�
 1. **單一執行時期、單寫者資料平面、多宿主隔離重用**  
    共享資料目錄以單寫者（`.max_connections(1)` + `WAL` + `synchronous=FULL` + 鎖檔）序列化持久寫入，並搭配安全唯讀 SQLite 讀取通道供審閱查核；依命名空間（`namespace`）、執行者（`actor`）與五種明確角色（`Agent` / `Host` / `Evaluator` / `Admin` / `Worker`）實施權限隔離。
 2. **經驗必須證明真實下游效用**  
-   執行時期嚴格區分 `Returned → Attached → Observed → VerifiedBenefit` 回執，結合正負向證據與保留反例，拒絕將模型自評當作學習成立的證據。
+   執行時期記錄哪些技能被提供、掛載與使用，保留正反兩面的證據與反例，拒絕將模型自評當作學習成立的證據。目前尚不記錄已驗證的效益。
 3. **預測必須接受留出現實檢驗（允許提前拒絕，禁止提前批准）**  
    歷史回放與離線模擬僅用於有界候選初篩；正式收益須經獨立評估，在固定保護錨點與輪換留出任務上通過最小樣本數、收益下限、回歸上限與全成本比約束。
 4. **進化絕不繞過治理邊界**  
@@ -262,6 +262,11 @@ RSIAgent 在預設保證層級（`default_local_single_tenant`）下依嚴格證
 - 真實付費模型實驗、實測有效遞迴收益或 Gate 0 / `E14` / `E15` 實證結果（`effect = not_claimed`；預設貨幣預算為 `0`）
 - 企業多租戶保證（`guarantee_tier = "default_local_single_tenant"`）或第二期動態記憶功能（`0009` / `PrepareV2` / `v2.0-memory`）
 - `repair_template.register` / `direction_hint.register` 的生產寫入接線（維持 `400 management_operation_not_wired`）、`HS05` / `HS06`（第一期排除），或由非生產評估支撐的生產核准、灰階與 `Active`
+- 來源撤銷後徹底清除派生內文（見 [docs/known-limits.md](docs/known-limits.md) 中的「Revocation cleanup」）
+- 對父版本是另一個發布的候選進行正式評估或啟用：僅支援父版本為 `EmptyRoot` 的候選
+- 僅用隨附程式完成一次完整的正式評估：`rsia` 與 `formal_local_host` 可以註冊、暫存並簽發評估票據，但無法執行評估（見 [docs/known-limits.md](docs/known-limits.md) 的「Who is affected」一節）
+- 經隨附的 `rsia serve` 或 `rsia mcp` 送達經過正式評估的發布：以現行格式登記的發布需要自行編寫的宿主（見 [docs/known-limits.md](docs/known-limits.md) 的「Delivering a release」一節）
+- 每個技能的已驗證效益：生效回執只記錄提供、掛載與使用
 
 ---
 

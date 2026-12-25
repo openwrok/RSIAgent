@@ -47,7 +47,7 @@
 사용 중인 코딩 에이전트(**Antigravity, Claude Code, Cursor, Codex, OpenCode**)에 아래 URL 하나만 전달하면 사전 점검, 고정 `1.98.1` 툴체인, `rsia-v1.0-kernel` 기반 `--locked` 빌드, `0700` 데이터 디렉터리 생성, stdio MCP 또는 로컬 HTTP 데몬 구성 및 라이브 검증까지 자동으로 완료합니다:
 
 ```text
-https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/SKILL.md
+https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
 ```
 
 - 저장소 내 원본 파일: [skills/install-rsiagent/SKILL.md](skills/install-rsiagent/SKILL.md) (Linux / macOS 지원; 중국 본토용 `rsproxy.cn` Rustup + Cargo 스파스 미러 옵션 및 정확한 커밋 검증을 포함한 `RSIA_REPO_URL` 사용자 지정 미러 지원).
@@ -55,7 +55,7 @@ https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/S
 ### 2. 수동 빠른 설치 (Linux / macOS)
 
 ```bash
-git clone https://github.com/acosmi/RSIAgent.git && cd RSIAgent
+git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
 git checkout --detach rsia-v1.0-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
@@ -91,15 +91,15 @@ CLI(`apps/rsia`)는 에이전트 도구 표면과 인증된 관리·검토 작�
 - `rsia manage <operation>` — 인증된 관리 및 진화 작업을 제출하거나 조회합니다(`--url` 기본값 `http://127.0.0.1:7788`; 환경 변수 `RSIA_MANAGEMENT_TOKEN`을 읽으며 `--request-file`과 `--job-id` 지원).
 - `rsia review --kind <typed_candidate|stage_fact|formal_report> --id <id> [--detail metadata|exact]` — 인증된 읽기 전용 `Role::Admin` 검토 경로를 통해 저장된 후보, 스테이지 팩트, 공식 보고서를 조회합니다(`RSIA_ADMIN_TOKEN`과 일치하는 `RSIA_MANAGEMENT_TOKEN` 사용).
 
-### 4. 표준 7단계 호스트 루프
+### 4. 목표 7단계 호스트 루프
 
 1. **런타임 시작** — stdio MCP(`rsia mcp`) 또는 로컬 HTTP(`rsia serve`)로 RSIAgent를 실행하고 MCP 핸드셰이크 또는 `/healthz` & `/v1/health`로 준비 상태를 확인합니다.  
-2. **Prepare (스냅샷 조립)** — 작업 목표와 호스트 기능을 전달하여 버전이 고정된 활성 스킬 스냅샷을 수신합니다.  
+2. **Prepare (스냅샷 조립)** — 작업 목표와 호스트 기능을 전달하여 버전이 고정된 활성 스킬 스냅샷을 수신합니다. 이 버전에서 기본 제공 `rsia serve`와 `rsia mcp`는 현행 형식으로 등록된 릴리스를 전달하지 않으므로, 그 스냅샷에는 스킬이 없습니다.  
 3. **작업 실행** — 진화 경로의 차단 없이 호스트 에이전트 내부에서 실제 작업을 수행합니다.  
 4. **Feedback (피드백 보고)** — 실행 결과와 실패 유형(추론, 도메인 지식, 도구 사용 등)을 보고합니다.  
 5. **Proposal (후보 제안)** — 학습 가능한 실패로부터 근거, 적용 범위, 반례를 포함한 경계 지어진 후보를 생성합니다.  
-6. **Evaluate & Release (평가 및 배포)** — 독립 `Evaluator` 승인 → `Approved` → `Canary` → `Active`.  
-7. **Application (적용 영수증)** — 후속 실행에서 `Returned → Attached → Observed → VerifiedBenefit` 영수증을 기록합니다.
+6. **Evaluate & Release (평가 및 배포)** — 독립 `Evaluator` 승인 → `Approved` → `Canary` → `Active`. 이 버전에서 평가 실행과 릴리스 전달에는 직접 작성한 호스트가 필요합니다.  
+7. **Application (적용 영수증)** — 각 실행에서 어떤 스킬이 제공, 첨부, 사용되었는지를 호스트가 보고하면 런타임이 이를 저장합니다. 검증된 효과는 기록하지 않습니다.
 
 ### 5. 저장소 구조
 
@@ -121,7 +121,7 @@ docs/               기계 생성 검증 원장(generated-ledger.md), 구현 원
 
 ## 핵심 아키텍처: 듀얼 루프 인지와 제어된 진화
 
-기존의 "에이전트 자기개선"은 대부분 즉흥적인 성찰 프롬프트나 계속 쌓이기만 하는(`Add only`) 스킬 라이브러리에 머물러 지연 시간을 키우고 노이즈·상충 지침이 섞이는 라이브러리 드리프트(Library Drift)를 유발합니다. RSIAgent는 이중 과정 인지 아키텍처(**System 1 고속 실행 + System 2 저속 진화**)에서 영감을 받아, 런타임 실행과 재귀적 진화를 서로 다른 지연 및 권한 경계를 가진 두 개의 루프로 분리합니다:
+기존의 "에이전트 자기개선"은 대부분 즉흥적인 성찰 프롬프트나 갈수록 커지는 스킬 라이브러리를 통째로 주입하는 방식에 머물러 지연 시간을 키우고 노이즈·상충 지침이 더해지는 라이브러리 드리프트(Library Drift)를 유발합니다. RSIAgent는 이중 과정 인지 아키텍처(**System 1 고속 실행 + System 2 저속 진화**)에서 영감을 받아, 런타임 실행과 재귀적 진화를 서로 다른 지연 및 권한 경계를 가진 두 개의 루프로 분리합니다:
 
 ```text
 외부 작업 에이전트 / 멀티 호스트 클라이언트 (Claude Code / Cursor / Codex / Antigravity / Custom Agents)
@@ -131,7 +131,7 @@ docs/               기계 생성 검증 원장(generated-ledger.md), 구현 원
 │ RSIAgent Runtime (Rust) — 단일 런타임 · 단일 라이터 SQLite 플레인     │
 │                                                                      │
 │  [System 1 · 온라인 빠른 경로]  Prepare 스냅샷 ──► 작업 실행          │
-│                                 ──► Feedback 및 4단계 적용 영수증     │
+│                                 ──► Feedback 및 적용 영수증           │
 │                                     (진화 경로 차단 없음)             │
 │                                           │                          │
 │                                           ▼ 비신뢰 근거 저장소        │
@@ -154,23 +154,23 @@ docs/               기계 생성 검증 원장(generated-ledger.md), 구현 원
 
 ## 2계층 팩트 ↔ 에셋 파이프라인과 버전 진화 체인
 
-장기 생산성과 소프트웨어 엔지니어링 메모리 설계에서 착안하여, RSIAgent는 모호한 요약이나 정리되지 않은 스킬 덤프를 저장하지 않습니다. 모든 작업 트레이스는 **양방향 출처 추적을 갖춘 2계층 파이프라인**과 **버전 진화 체인**으로 흘러갑니다:
+장기 생산성과 소프트웨어 엔지니어링 메모리 설계에서 착안하여, RSIAgent는 모호한 요약만 저장하지 않습니다. 모든 작업 트레이스는 **양방향 출처 추적을 갖춘 2계층 파이프라인**과 **버전 진화 체인**으로 흘러갑니다:
 
 ### 1. 원본 스테이지 팩트 ↔ 고임계값 진화 가능 에셋
 
 | 계층 | 기록 내용 | 등록 정책 | 구조 및 거버넌스 계약 |
 | --- | --- | --- | --- |
-| **팩트 계층 (`StageFact` & 영수증)** | 실행에서 실제로 일어난 일: 목표, 도구 트레이스, 성공/실패 분류, 파라미터 절삭 커버리지(`HS07`), 4단계 적용 영수증 | **무조건 원본 보존** (append-only 불변 레코드) | `Returned → Attached → Observed → VerifiedBenefit`를 추적하며 긍정·부정 결과를 모두 보존 |
+| **팩트 계층 (`StageFact` & 영수증)** | 실행에서 실제로 일어난 일: 목표, 도구 트레이스, 성공/실패 분류, 파라미터 절삭 커버리지(`HS07`), 적용 영수증 | **무조건 원본 보존** (append-only; 철회된 본문은 정리 작업이 삭제) | 어떤 스킬이 제공, 첨부, 사용되었는지 기록하며(검증된 효과는 기록하지 않음) 긍정·부정 결과를 모두 보존 |
 | **에셋 계층 (`Skill` & `Improver`)** | 향후 작업을 위한 재사용 기법(**Skill**) 및 향후 개선 정제를 지배하는 메타 전략(**Improver**) | **고임계값 게이트 등록** (반례 검증 및 독립 평가 통과 필수) | **Skill**: 좁은 범위의 텍스트 스킬(근거 + 적용 경계 + 반례)<br>**Improver**: 경험의 정제·필터링·승인 방식을 규정하는 진화 가능 전략 JSON(`evo.strategy.v1`) |
 
-- **양방향 출처 추적 및 연쇄 철회(Cascading Revocation)**: 모든 파생 후보(`Skill` 또는 `Improver`)와 최적화 이력 관측치(`HS04`)는 상위 스테이지 팩트와 근거 ID에 암호학적·관계적으로 결합됩니다. 상위 근거가 오염되거나 철회되면 런타임이 파생 에셋 전반에 연쇄 철회 및 정리를 수행하여 감사 가능성과 복구 가능성을 유지합니다.
-- **전체 수명주기 스킬 유지보수 (`Add only` 지양)**: 스킬은 전체 수명주기를 가진 버전 관리 후보입니다. RSIAgent는 `Application` 영수증을 통해 하류 기여도를 추적하고, 클레임 및 인스턴스별 용량 상한과 `Prepare` 스냅샷당 활성 스킬 상한을 적용하며, 경과 시간이 아니라 실측 효용을 기준으로 저효용 에셋을 정리·은퇴시킵니다.
+- **양방향 출처 추적 및 연쇄 철회(Cascading Revocation)**: 모든 파생 후보(`Skill` 또는 `Improver`)와 최적화 이력 관측치(`HS04`)는 상위 스테이지 팩트와 근거 ID에 암호학적·관계적으로 결합됩니다. 상위 근거가 철회되면 거기에서 파생된 것으로 기록된 모든 것은 즉시 사용이 거부됩니다. 이후 관리자가 정리 작업을 실행해 파생 레코드에 저장된 본문을 지웁니다. 이 작업이 처리하지 않는 범위는 [docs/known-limits.md](docs/known-limits.md)에 적혀 있습니다. 철회가 한 번이라도 발생하면 같은 네임스페이스의 기존 릴리스는 더 이상 사용할 수 없으며, 대신 내용을 바꾼 패키지를 평가하고 승격해야 합니다.
+- **스킬 기록과 상한 (자동 폐기 없음)**: 각 스킬 후보는 내용 다이제스트와 함께 저장되는 레코드입니다. 호스트가 적용 결과를 보고하면 런타임은 해당 실행에서 어떤 스킬이 제공, 첨부, 사용되었는지 기록합니다. 인스턴스별로 고정 상한이 있으며(예: 스킬 1,000개, 실행 1,000건, 이벤트 10,000건), 통합 클레임(consolidation claim) 하나당 제안 하나와 스테이징 패키지 하나만 허용됩니다. `Prepare` 스냅샷에는 최대 하나의 스킬, 즉 프로필의 활성 릴리스에 있는 스킬이 담깁니다. 실측 효용에 따라 스킬을 자동으로 폐기하지 않습니다. 런타임은 효용 점수를 계산하지 않습니다.
 
 ### 2. 버전 진화 체인과 반례가 중요한 이유 (요약 ≠ 학습)
 
 장기 코딩과 복잡한 도구 사용에서 단순 텍스트 요약은 **되돌려진 시도**, **부정적 궤적**, 그리고 **현재 `HEAD`에 더 이상 남아 있지 않은 중간 수정 이력**을 필연적으로 누락합니다. RSIAgent는 정확한 진화 계보를 강제합니다:
 
-- **경계 지어진 원자적 편집과 상태 진화 체인**: 후보는 `Proposed → Validated → AcceptancePassed → Approved → Canary → Active`(및 `Retired / Rejected / Revoked`) 단계를 거치며, 이력을 덮어쓰지 않고 각 개정의 정확한 diff, 편집별 가설 주석(`HS03`), 근거를 보존합니다.
+- **경계 지어진 원자적 편집과 상태 진화 체인**: 저장된 스킬 제안은 `Proposed` 상태로 남습니다. 정식 평가를 통과한 후보는 승인을 거쳐 릴리스가 될 수 있으며, 릴리스는 `Approved → Canary → Active` 단계를 거쳐 `Superseded` 또는 `RolledBack`으로 끝날 수 있습니다. 새 개정은 이전 개정을 덮어쓰지 않습니다. 라이브러리의 최적화 단계가 개정을 만들 때에는 삭제하고 삽입한 정확한 텍스트를 근거와 함께 기록합니다. 최적화 이력 항목에는 호스트가 제공한 편집별 프로브 관측(`HS03`)을 담을 수도 있습니다.
 - **일급 시민 반례(Counterexample)**: 모든 스킬 제안은 적용 경계와 반례를 명시해야 하며, 향후 실행이 *언제 적용할지*뿐 아니라 *언제 적용하지 말아야 할지*도 알 수 있게 합니다.
 - **구조적 재귀 vs. 실효적 재귀**: 개선 메커니즘 자체를 변경한 것(Structural Recursion)과, 새로운 `Improver`가 동일 예산·홀드아웃 일반화 과제·기존 해결 과제 비회귀 검증하에서 실제로 더 높은 효용의 후속 스킬을 생성함을 입증하는 것(Effective Recursion)은 별도로 추적됩니다.
 
@@ -186,7 +186,7 @@ docs/               기계 생성 검증 원장(generated-ledger.md), 구현 원
 | **L1** | 실행 자율성 | 거버넌스 범위 내에서 인간이 지정한 영구 업데이트(스킬 또는 정책 패치) 적용 |
 | **L2** | 전략 자율성 | 허용된 개선 방법(`evo.strategy.v1` Improver) 중에서 자율 선택 |
 | **L3** | 경험 획득 자율성 | `Feedback` 실패 분류와 학습자 상태를 바탕으로 다음에 학습·연습할 대상을 결정 |
-| **L4** | 환경 적응 자율성 | 4단계 `Application` 영수증(`Attached → Observed → VerifiedBenefit`)에 따라 지속 적응 |
+| **L4** | 환경 적응 자율성 | `Application` 영수증(제공 → 첨부 → 사용)에 따라 적응하며, 검증된 효과 신호는 구현되어 있지 않음 |
 | **L5** | 재귀적 메타 개선 | **Improver 자체**(경험을 정제·필터링·승인하는 절차)를 진화시키고 후속 세대가 이를 계승 |
 
 ---
@@ -198,7 +198,7 @@ docs/               기계 생성 검증 원장(generated-ledger.md), 구현 원
 1. **단일 런타임, 단일 라이터 데이터 플레인, 멀티 호스트 격리**  
    공유 데이터 디렉터리의 단일 라이터(`.max_connections(1)` + `WAL` + `synchronous=FULL` + 락 파일)가 영속 쓰기를 직렬화하며, 안전한 읽기 전용 SQLite 리더가 조회를 담당합니다. 접근은 `namespace`, `actor` 및 5가지 명시적 역할(`Agent` / `Host` / `Evaluator` / `Admin` / `Worker`)로 격리됩니다.
 2. **경험은 실제 하류 효용을 입증해야 함**  
-   런타임은 `Returned → Attached → Observed → VerifiedBenefit` 영수증을 구분하고, 긍정·부정 근거와 보존된 반례를 종합하며, 모델의 자기보고를 학습 증거로 인정하지 않습니다.
+   런타임은 어떤 스킬이 제공, 첨부, 사용되었는지 기록하고, 긍정·부정 근거를 반례와 함께 보존하며, 모델의 자기보고를 학습 증거로 인정하지 않습니다. 검증된 효과는 아직 기록하지 않습니다.
 3. **예측은 홀드아웃 현실의 검증을 받아야 함 (조기 기각 허용, 조기 승인 금지)**  
    과거 리플레이와 오프라인 시뮬레이션은 제한된 1차 후보 스크리닝에만 사용합니다. 공식 효용은 고정 보호 앵커와 순환 홀드아웃 과제에 대한 독립 평가(최소 표본 수, 최소 이득 하한, 회귀 상한, 전체 비용 비율 제약)를 통과해야 합니다.
 4. **진화는 결코 거버넌스를 우회하지 않음**  
@@ -265,6 +265,11 @@ RSIAgent는 `default_local_single_tenant` 보장 티어 아래에서 엄격한 �
 - 라이브 유료 모델 실험, 실측 실효 재귀 이득 또는 Gate 0 / `E14` / `E15` 실증 결과 (`effect = not_claimed`; 기본 금전 예산 `0`)
 - 엔터프라이즈 멀티테넌트 보장 (`guarantee_tier = "default_local_single_tenant"`) 또는 Phase-2 동적 메모리 기능 (`0009` / `PrepareV2` / `v2.0-memory`)
 - `repair_template.register` / `direction_hint.register`의 프로덕션 쓰기 연결(`400 management_operation_not_wired` 유지), `HS05` / `HS06`(Phase-1 제외), 또는 비프로덕션 평가에 기반한 프로덕션 승인·카나리아·`Active` 전환
+- 소스 철회 후 파생 텍스트의 완전한 삭제([docs/known-limits.md](docs/known-limits.md)의 "Revocation cleanup" 참조)
+- 부모가 다른 릴리스인 후보의 정식 평가 또는 활성화: 부모가 `EmptyRoot`인 후보만 지원
+- 기본 제공 프로그램만으로 정식 평가를 끝까지 수행하는 것: `rsia`와 `formal_local_host`는 등록, 스테이징, 티켓 발급은 할 수 있지만 평가는 실행할 수 없습니다([docs/known-limits.md](docs/known-limits.md)의 "Who is affected" 참조)
+- 정식 평가를 거친 릴리스를 기본 제공 `rsia serve`나 `rsia mcp`로 전달하는 것: 현행 형식으로 등록된 릴리스에는 직접 작성한 호스트가 필요합니다([docs/known-limits.md](docs/known-limits.md)의 "Delivering a release" 참조)
+- 스킬별 검증된 효과: 적용 영수증은 제공, 첨부, 사용만 기록합니다
 
 ---
 

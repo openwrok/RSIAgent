@@ -47,7 +47,7 @@
 Give your coding agent (**Antigravity, Claude Code, Cursor, Codex, OpenCode**) this single URL to run the full setup automatically (preflight, pinned `1.98.1` toolchain, `--locked` build from `rsia-v1.0-kernel`, `0700` data directory, stdio MCP or HTTP daemon config, and live verification):
 
 ```text
-https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/SKILL.md
+https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
 ```
 
 - Local repository copy: [skills/install-rsiagent/SKILL.md](skills/install-rsiagent/SKILL.md) (Linux / macOS; includes Mainland China `rsproxy.cn` Rustup + Cargo sparse mirror options and custom `RSIA_REPO_URL` mirror support with exact commit verification).
@@ -55,7 +55,7 @@ https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/S
 ### 2. Manual Quick Install (Linux / macOS)
 
 ```bash
-git clone https://github.com/acosmi/RSIAgent.git && cd RSIAgent
+git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
 git checkout --detach rsia-v1.0-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
@@ -94,12 +94,12 @@ The CLI (`apps/rsia`) strictly separates agent tool surfaces from authenticated 
 ### 4. Target 7-Step Host Loop
 
 1. **Start Runtime** — run RSIAgent over stdio MCP (`rsia mcp`) or local HTTP (`rsia serve`), and verify readiness via the MCP handshake or `/healthz` & `/v1/health`.  
-2. **Prepare** — submit task goal + host capabilities → receive a version-locked active skill snapshot.  
+2. **Prepare** — submit task goal + host capabilities → receive a version-locked active skill snapshot. In this version the shipped `rsia serve` and `rsia mcp` do not deliver releases registered in the current formats, so their snapshot contains no skills.  
 3. **Execute Task** — run the task inside your host agent without evolution-path blocking.  
 4. **Feedback** — report outcome and failure class (reasoning, domain knowledge, tool-use, etc.).  
 5. **Proposal** — learnable failures produce bounded candidates with evidence, applicability bounds, and counterexamples.  
-6. **Evaluate & Release** — independent `Evaluator` acceptance → `Approved` → `Canary` → `Active`.  
-7. **Application Receipts** — subsequent runs record `Returned → Attached → Observed → VerifiedBenefit`.
+6. **Evaluate & Release** — independent `Evaluator` acceptance → `Approved` → `Canary` → `Active`. Running the evaluation and delivering the release need a custom host in this version.  
+7. **Application Receipts** — the host reports which skills each run was offered, attached, and used, and the runtime stores it. No verified benefit is recorded.
 
 ### 5. Repository Layout
 
@@ -121,7 +121,7 @@ docs/               Machine-generated ledger (generated-ledger.md), implementati
 
 ## Core Architecture: Dual-Loop Cognition & Controlled Evolution
 
-Today, “agent improvement” usually means ad-hoc reflection prompts or a skill library that only grows (`Add only`) — inflating latency while injecting noisy or conflicting instructions (library drift). Inspired by dual-process cognitive architectures (**System 1 fast execution + System 2 slow evolution**), RSIAgent splits runtime execution and recursive evolution into two loops with distinct latency and authority boundaries:
+Today, “agent improvement” usually means ad-hoc reflection prompts or an ever-larger skill library injected wholesale — inflating latency while adding noisy or conflicting instructions (library drift). Inspired by dual-process cognitive architectures (**System 1 fast execution + System 2 slow evolution**), RSIAgent splits runtime execution and recursive evolution into two loops with distinct latency and authority boundaries:
 
 ```text
 External Task Agents / Multi-Host Clients (Claude Code / Cursor / Codex / Antigravity / Custom Agents)
@@ -131,7 +131,7 @@ External Task Agents / Multi-Host Clients (Claude Code / Cursor / Codex / Antigr
 │ RSIAgent Runtime (Rust) — One Runtime · Single-Writer SQLite Plane   │
 │                                                                      │
 │  [System 1 · Online Fast Loop]  Prepare Snapshot ──► Task Execution  │
-│                                 ──► Feedback & 4-Stage Application   │
+│                                 ──► Feedback & Application           │
 │                                     Receipts (zero evolution block)  │
 │                                           │                          │
 │                                           ▼ Untrusted evidence store │
@@ -154,23 +154,23 @@ External Task Agents / Multi-Host Clients (Claude Code / Cursor / Codex / Antigr
 
 ## Two-Layer Fact ↔ Asset Pipeline & Version-Evolution Chain
 
-Drawing on long-horizon productivity and software-engineering memory design, RSIAgent avoids storing vague summaries or unpruned skill dumps. Every task trace feeds a **two-layer pipeline with bidirectional provenance** and a **version-evolution chain**:
+Drawing on long-horizon productivity and software-engineering memory design, RSIAgent does not store vague summaries alone. Every task trace feeds a **two-layer pipeline with bidirectional provenance** and a **version-evolution chain**:
 
 ### 1. Verbatim Stage Facts ↔ Thresholded Evolvable Assets
 
 | Layer | What It Records | Admission Policy | Structure & Governance Contract |
 | --- | --- | --- | --- |
-| **Fact Layer (`StageFact` & Receipts)** | What the run actually did: goal, tool trace, success/failure class, parameter-truncation coverage (`HS07`), and four-stage application receipts | **Zero-threshold verbatim retention** (append-only immutable records) | Tracks `Returned → Attached → Observed → VerifiedBenefit`; preserves both positive and negative outcomes |
+| **Fact Layer (`StageFact` & Receipts)** | What the run actually did: goal, tool trace, success/failure class, parameter-truncation coverage (`HS07`), and application receipts | **Zero-threshold verbatim retention** (append-only; cleanup clears revoked text) | Records which skills were offered, attached, and used (a verified benefit is not recorded); preserves both positive and negative outcomes |
 | **Asset Layer (`Skill` & `Improver`)** | Reusable approaches for future tasks (**Skill**) and meta-strategies for future refinement (**Improver**) | **High-threshold gated admission** (must pass counterexample checks & independent evaluation) | **Skill**: narrow text skill (evidence + applicability boundary + counterexample)<br>**Improver**: evolvable strategy JSON (`evo.strategy.v1`) governing how experience is refined, filtered, and accepted |
 
-- **Bidirectional Provenance & Cascading Revocation**: Every derived candidate (`Skill` or `Improver`) and optimization history observation (`HS04`) is cryptographically and relationally bound to its upstream stage facts and evidence IDs. If upstream evidence is tainted or revoked, the runtime cascades revocation and cleanup across derived assets so active state remains auditable and recoverable.
-- **Full-Lifecycle Skill Maintenance (Not “Add Only”)**: Skills are versioned candidates with a full lifecycle. RSIAgent tracks downstream contribution via `Application` receipts, enforces per-claim and instance capacity ceilings, caps active skills per `Prepare` snapshot, and prunes or retires low-utility assets based on measured usefulness rather than age.
+- **Bidirectional Provenance & Cascading Revocation**: Every derived candidate (`Skill` or `Improver`) and optimization history observation (`HS04`) is cryptographically and relationally bound to its upstream stage facts and evidence IDs. When upstream evidence is revoked, everything recorded as derived from it is refused for use at once. An administrator then runs a cleanup job that clears the stored text of derived records; [docs/known-limits.md](docs/known-limits.md) lists what it does not cover. After any revocation, the existing releases in the same namespace can no longer be used; a changed package must be evaluated and promoted instead.
+- **Skill Records and Limits (No Automatic Retirement)**: Each skill candidate is a stored record with a content digest. When the host reports an application, the runtime records which skills were offered, attached, and used in that run. Fixed ceilings apply per instance (for example 1,000 skills, 1,000 runs, and 10,000 events), and each consolidation claim allows one proposal and one staged package. A `Prepare` snapshot carries at most one skill, the one in the profile's active release. Skills are not retired automatically by measured usefulness: the runtime computes no usefulness score.
 
 ### 2. Why a Version-Evolution Chain & Counterexamples Matter (Summaries ≠ Learning)
 
 In long-horizon coding and complex tool use, plain text summaries inevitably drop **reverted attempts**, **negative trajectories**, and **intermediate revisions no longer present at `HEAD`**. RSIAgent enforces exact evolutionary lineage:
 
-- **Bounded Atomic Edits & State Evolution Chain**: Candidates progress through `Proposed → Validated → AcceptancePassed → Approved → Canary → Active` (plus `Retired / Rejected / Revoked`), preserving the exact diff, per-edit hypothesis annotations (`HS03`), and rationale of each revision rather than overwriting history in place.
+- **Bounded Atomic Edits & State Evolution Chain**: A stored skill proposal stays `Proposed`. A candidate that passes formal evaluation can be approved into a release that moves through `Approved → Canary → Active` and can end as `Superseded` or `RolledBack`. A new revision does not overwrite an earlier one. When the library's optimization step makes a revision, it records the exact text removed and inserted, together with its evidence. An optimization history entry can also carry per-edit probe observations (`HS03`) supplied by the host.
 - **First-Class Counterexamples**: Every skill proposal must state explicit applicability boundaries and counterexamples so future runs know both *when to apply* and *when not to apply* a method.
 - **Structural vs. Effective Recursion**: Modifying the improvement mechanism (**Structural Recursion**) is tracked separately from proving that the new `Improver` produces higher-utility successor skills under equal budget, held-out generalization tasks, and non-regression checks on previously solved work (**Effective Recursion**).
 
@@ -186,7 +186,7 @@ These levels score **who controls improvement decisions and evolutionary depth**
 | **L1** | Execution autonomy | Apply human-prescribed lasting updates (skills or policy patches) within governed bounds |
 | **L2** | Strategy autonomy | Choose among allowed improvement methods (`evo.strategy.v1` Improver) |
 | **L3** | Experience acquisition | Decide what to learn or practice next from `Feedback` failure classes and learner state |
-| **L4** | Environment adaptation | Continuously adjust from four-stage `Application` receipts (`Attached → Observed → VerifiedBenefit`) |
+| **L4** | Environment adaptation | Adjust from `Application` receipts (offered → attached → used); a verified-benefit signal is not implemented |
 | **L5** | Recursive meta-improvement | Evolve the **Improver itself** — how experience is refined, filtered, and accepted — and inherit that procedure in subsequent generations |
 
 ---
@@ -198,7 +198,7 @@ These levels score **who controls improvement decisions and evolutionary depth**
 1. **One Runtime, Single-Writer Data Plane, Multi-Host Isolation**  
    A shared data-directory single writer (`.max_connections(1)` + `WAL` + `synchronous=FULL` + lock file) serializes persistent mutations, paired with a safe read-only SQLite reader for inspection. Access is isolated by `namespace`, `actor`, and five explicit roles (`Agent` / `Host` / `Evaluator` / `Admin` / `Worker`).
 2. **Experience Must Prove Real Downstream Utility**  
-   The runtime separates `Returned → Attached → Observed → VerifiedBenefit` receipts, combines positive and negative evidence with preserved counterexamples, and rejects model self-reports as proof of learning.
+   The runtime records which skills were offered, attached, and used, keeps positive and negative evidence with counterexamples, and rejects model self-reports as proof of learning. It does not yet record a verified benefit.
 3. **Predictions Must Face Held-Out Reality (Early Reject Allowed, Early Approve Forbidden)**  
    Historical replay and offline simulation serve bounded candidate screening only. Formal benefit requires independent evaluation across fixed protection anchors and rotated held-out tasks under min-sample, gain-floor, regression-cap, and full cost-ratio constraints.
 4. **Evolution Never Bypasses Governance**  
@@ -263,6 +263,11 @@ This repository is a **runtime and contract surface**, not a model-weight traini
 - Live paid-model experiments, measured effective recursion gains, or Gate 0 / `E14` / `E15` empirical outcomes (`effect = not_claimed`; default monetary budget is `0`)
 - Enterprise multi-tenant guarantees (`guarantee_tier = "default_local_single_tenant"`) or Phase-2 dynamic memory features (`0009` / `PrepareV2` / `v2.0-memory`)
 - Wired production writers for `repair_template.register` / `direction_hint.register` (`400 management_operation_not_wired`), `HS05` / `HS06` (excluded in Phase-1), or production approval/canary/`Active` backed by non-production evaluation
+- Complete removal of derived text after a source is revoked (see "Revocation cleanup" in [docs/known-limits.md](docs/known-limits.md))
+- Formal evaluation or activation of a candidate whose parent is another release: only candidates with an `EmptyRoot` parent are supported
+- A complete formal evaluation with the shipped programs alone: `rsia` and `formal_local_host` can register, stage, and issue tickets, but cannot run the evaluation (see "Who is affected" in [docs/known-limits.md](docs/known-limits.md))
+- Delivery of a formally evaluated release through the shipped `rsia serve` or `rsia mcp`: a release registered in the current formats needs a custom host (see "Delivering a release" in [docs/known-limits.md](docs/known-limits.md))
+- A verified benefit per skill: application receipts record offered, attached, and used only
 
 ---
 

@@ -47,7 +47,7 @@
 Entrega esta única URL a tu agente de código (**Antigravity, Claude Code, Cursor, Codex, OpenCode**) para ejecutar toda la configuración automáticamente (comprobación previa, toolchain fijada `1.98.1`, compilación `--locked` desde `rsia-v1.0-kernel`, directorio de datos `0700`, configuración stdio MCP o demonio HTTP local y verificación en vivo):
 
 ```text
-https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/SKILL.md
+https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
 ```
 
 - Copia local del repositorio: [skills/install-rsiagent/SKILL.md](skills/install-rsiagent/SKILL.md) (Linux / macOS; incluye opciones de espejo `rsproxy.cn` para Rustup + Cargo sparse en China continental y soporte de espejo personalizado `RSIA_REPO_URL` con verificación exacta de commit).
@@ -55,7 +55,7 @@ https://raw.githubusercontent.com/acosmi/RSIAgent/main/skills/install-rsiagent/S
 ### 2. Instalación rápida manual (Linux / macOS)
 
 ```bash
-git clone https://github.com/acosmi/RSIAgent.git && cd RSIAgent
+git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
 git checkout --detach rsia-v1.0-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
@@ -94,12 +94,12 @@ La CLI (`apps/rsia`) separa estrictamente las superficies de herramientas de age
 ### 4. Bucle host objetivo de 7 pasos
 
 1. **Iniciar el runtime** — ejecutar RSIAgent por stdio MCP (`rsia mcp`) o HTTP local (`rsia serve`) y verificar disponibilidad mediante handshake MCP o `/healthz` y `/v1/health`.  
-2. **Prepare** — enviar objetivo de tarea + capacidades del host → recibir una instantánea de habilidades activas fijada por versión.  
+2. **Prepare** — enviar objetivo de tarea + capacidades del host → recibir una instantánea de habilidades activas fijada por versión. En esta versión, `rsia serve` y `rsia mcp` incluidos no entregan los lanzamientos registrados en los formatos actuales, por lo que su instantánea no contiene habilidades.  
 3. **Ejecutar la tarea** — ejecutar la tarea dentro de tu agente host sin bloqueo del flujo evolutivo.  
 4. **Feedback** — informar el resultado y la clase de fallo (razonamiento, conocimiento del dominio, uso de herramientas, etc.).  
 5. **Proposal** — los fallos aprendibles generan candidatos acotados con evidencia, límites de aplicabilidad y contraejemplos.  
-6. **Evaluate & Release** — aceptación independiente por `Evaluator` → `Approved` → `Canary` → `Active`.  
-7. **Recibos de aplicación** — las ejecuciones posteriores registran `Returned → Attached → Observed → VerifiedBenefit`.
+6. **Evaluate & Release** — aceptación independiente por `Evaluator` → `Approved` → `Canary` → `Active`. En esta versión, ejecutar la evaluación y entregar el lanzamiento requieren un host propio.  
+7. **Recibos de aplicación** — el host informa qué habilidades se ofrecieron, se adjuntaron y se usaron en cada ejecución, y el runtime lo almacena. No se registra ningún beneficio verificado.
 
 ### 5. Estructura del repositorio
 
@@ -121,7 +121,7 @@ docs/               Registro generado por máquina (generated-ledger.md), regist
 
 ## Arquitectura central: cognición de doble bucle y evolución controlada
 
-Hoy en día, la «mejora de agentes» suele limitarse a prompts de reflexión improvisados o a bibliotecas de habilidades que solo crecen (`Add only`), disparando la latencia e inyectando instrucciones ruidosas o contradictorias (deriva de biblioteca). Inspirado en arquitecturas cognitivas de doble proceso (**Sistema 1 ejecución rápida + Sistema 2 evolución lenta**), RSIAgent divide la ejecución y la evolución recursiva en dos bucles con límites de latencia y autoridad diferenciados:
+Hoy en día, la «mejora de agentes» suele limitarse a prompts de reflexión improvisados o a una biblioteca de habilidades cada vez mayor que se inyecta entera, disparando la latencia y añadiendo instrucciones ruidosas o contradictorias (deriva de biblioteca). Inspirado en arquitecturas cognitivas de doble proceso (**Sistema 1 ejecución rápida + Sistema 2 evolución lenta**), RSIAgent divide la ejecución y la evolución recursiva en dos bucles con límites de latencia y autoridad diferenciados:
 
 ```text
 Agentes de tareas externos / Clientes multi-host (Claude Code / Cursor / Codex / Antigravity / Custom Agents)
@@ -131,7 +131,7 @@ Agentes de tareas externos / Clientes multi-host (Claude Code / Cursor / Codex /
 │ RSIAgent Runtime (Rust) — Un runtime · Plano SQLite escritor único   │
 │                                                                      │
 │  [Sistema 1 · Bucle rápido en línea]  Prepare ──► Ejecución          │
-│                                       ──► Feedback y 4 recibos       │
+│                                       ──► Feedback y recibos         │
 │                                           (cero bloqueo evolutivo)   │
 │                                              │                       │
 │                                              ▼ Evidencia no fiable   │
@@ -154,23 +154,23 @@ Agentes de tareas externos / Clientes multi-host (Claude Code / Cursor / Codex /
 
 ## Pipeline bicapa de hechos ↔ activos y cadena de evolución de versiones
 
-Basándose en diseños de memoria de larga duración para productividad e ingeniería de software, RSIAgent evita almacenar resúmenes vagos o acumulaciones sin depurar. Cada traza alimenta un **pipeline bicapa con procedencia bidireccional** y una **cadena de evolución de versiones**:
+Basándose en diseños de memoria de larga duración para productividad e ingeniería de software, RSIAgent no se limita a almacenar resúmenes vagos. Cada traza alimenta un **pipeline bicapa con procedencia bidireccional** y una **cadena de evolución de versiones**:
 
 ### 1. Hechos de etapa literales ↔ Activos evolutivos con umbral estricto
 
 | Capa | Qué registra | Política de admisión | Contrato estructural y de gobernanza |
 | --- | --- | --- | --- |
-| **Capa de hechos (`StageFact` y recibos)** | Qué ocurrió realmente en la ejecución: objetivo, traza de herramientas, clase de éxito/fallo, cobertura de truncado de parámetros (`HS07`) y recibos de aplicación en 4 etapas | **Retención literal sin umbral** (registros inmutables de solo adición) | Rastrea `Returned → Attached → Observed → VerifiedBenefit`; preserva resultados tanto positivos como negativos |
+| **Capa de hechos (`StageFact` y recibos)** | Qué ocurrió realmente en la ejecución: objetivo, traza de herramientas, clase de éxito/fallo, cobertura de truncado de parámetros (`HS07`) y recibos de aplicación | **Retención literal sin umbral** (solo adición; la limpieza borra el texto revocado) | Registra qué habilidades se ofrecieron, adjuntaron y usaron (no se registra un beneficio verificado); preserva resultados tanto positivos como negativos |
 | **Capa de activos (`Skill` e `Improver`)** | Enfoques reutilizables para futuras tareas (**Skill**) y meta-estrategias para futuros refinamientos (**Improver**) | **Admisión condicionada de alto umbral** (debe superar controles de contraejemplos y evaluación independiente) | **Skill**: habilidad textual acotada (evidencia + límite de aplicabilidad + contraejemplo)<br>**Improver**: JSON de estrategia evolutiva (`evo.strategy.v1`) que gobierna cómo se refina, filtra y acepta la experiencia |
 
-- **Procedencia bidireccional y revocación en cascada**: cada candidato derivado (`Skill` o `Improver`) y observación del historial de optimización (`HS04`) se vincula criptográfica y relacionalmente con sus hechos de etapa e IDs de evidencia aguas arriba. Si una evidencia aguas arriba resulta contaminada o revocada, el runtime ejecuta revocación y limpieza en cascada sobre los activos derivados para mantener un estado auditable y recuperable.
-- **Mantenimiento de ciclo de vida completo (no «Add Only»)**: las habilidades son candidatos versionados con ciclo de vida completo. RSIAgent rastrea la contribución real mediante recibos `Application`, aplica límites de capacidad por claim e instancia, acota las habilidades activas por instantánea `Prepare` y retira activos de baja utilidad según utilidad medida en lugar de antigüedad.
+- **Procedencia bidireccional y revocación en cascada**: cada candidato derivado (`Skill` o `Improver`) y observación del historial de optimización (`HS04`) se vincula criptográfica y relacionalmente con sus hechos de etapa e IDs de evidencia aguas arriba. Cuando se revoca una evidencia aguas arriba, se rechaza de inmediato el uso de todo lo registrado como derivado de ella. Después, un administrador ejecuta una tarea de limpieza que borra el texto almacenado en los registros derivados; [docs/known-limits.md](docs/known-limits.md) indica lo que esa tarea no cubre. Tras cualquier revocación, los lanzamientos existentes del mismo namespace ya no pueden usarse; en su lugar hay que evaluar y promover un paquete modificado.
+- **Registros de habilidades y límites (sin retirada automática)**: cada habilidad candidata es un registro almacenado con un resumen criptográfico de su contenido. Cuando el host informa de una aplicación, el runtime registra qué habilidades se ofrecieron, se adjuntaron y se usaron en esa ejecución. Hay límites fijos por instancia (por ejemplo, 1000 habilidades, 1000 ejecuciones y 10 000 eventos), y cada claim de consolidación admite una sola propuesta y un solo paquete preparado. Una instantánea `Prepare` contiene como máximo una habilidad, la del lanzamiento activo del perfil. Las habilidades no se retiran automáticamente según su utilidad medida: el runtime no calcula ninguna puntuación de utilidad.
 
 ### 2. Por qué importan la cadena de evolución y los contraejemplos (Resúmenes ≠ Aprendizaje)
 
 En programación de largo horizonte y uso complejo de herramientas, los resúmenes textuales pierden inevitablemente **intentos revertidos**, **trayectorias negativas** y **revisiones intermedias ya ausentes en `HEAD`**. RSIAgent impone un linaje evolutivo exacto:
 
-- **Ediciones atómicas acotadas y cadena de estados**: los candidatos avanzan por `Proposed → Validated → AcceptancePassed → Approved → Canary → Active` (además de `Retired / Rejected / Revoked`), preservando el diff exacto, anotaciones de hipótesis por edición (`HS03`) y la justificación de cada revisión sin sobrescribir la historia.
+- **Ediciones atómicas acotadas y cadena de estados**: una propuesta de habilidad almacenada permanece en `Proposed`. Un candidato que supera la evaluación formal puede aprobarse como lanzamiento, que avanza por `Approved → Canary → Active` y puede terminar como `Superseded` o `RolledBack`. Una revisión nueva no sobrescribe una anterior. Cuando el paso de optimización de la biblioteca genera una revisión, registra el texto exacto eliminado e insertado junto con su evidencia. Una entrada del historial de optimización puede además llevar observaciones de sondeo por edición (`HS03`) aportadas por el host.
 - **Contraejemplos de primera clase**: toda propuesta de habilidad debe indicar límites explícitos de aplicabilidad y contraejemplos para que las ejecuciones futuras sepan *cuándo aplicar* y *cuándo no aplicar* un método.
 - **Recursión estructural frente a recursión efectiva**: modificar el mecanismo de mejora (**Recursión estructural**) se rastrea por separado de demostrar que el nuevo `Improver` produce habilidades sucesoras de mayor utilidad con el mismo presupuesto, en tareas de generalización reservadas (held-out) y sin regresiones en trabajos ya resueltos (**Recursión efectiva**).
 
@@ -186,7 +186,7 @@ Estos niveles miden **quién controla las decisiones de mejora y la profundidad 
 | **L1** | Autonomía de ejecución | Aplica actualizaciones duraderas prescritas por humanos (habilidades o parches de política) dentro de límites gobernados |
 | **L2** | Autonomía estratégica | Elige entre métodos de mejora permitidos (`evo.strategy.v1` Improver) |
 | **L3** | Adquisición de experiencia | Decide qué aprender o practicar a continuación según clases de fallo de `Feedback` y estado del aprendiz |
-| **L4** | Adaptación al entorno | Se ajusta de forma continua a partir de recibos `Application` de cuatro etapas (`Attached → Observed → VerifiedBenefit`) |
+| **L4** | Adaptación al entorno | Se ajusta a partir de los recibos `Application` (ofrecida → adjuntada → usada); no hay implementada una señal de beneficio verificado |
 | **L5** | Meta-mejora recursiva | Hace evolucionar al **propio Improver** — cómo se refina, filtra y acepta la experiencia — y hereda ese procedimiento en generaciones posteriores |
 
 ---
@@ -198,7 +198,7 @@ Estos niveles miden **quién controla las decisiones de mejora y la profundidad 
 1. **Un runtime, plano de datos de escritor único, aislamiento multi-host**  
    Un escritor único en directorio compartido (`.max_connections(1)` + `WAL` + `synchronous=FULL` + archivo de bloqueo) serializa las mutaciones persistentes, acompañado de un lector SQLite seguro de solo lectura para inspección. El acceso se aísla por `namespace`, `actor` y cinco roles explícitos (`Agent` / `Host` / `Evaluator` / `Admin` / `Worker`).
 2. **La experiencia debe demostrar utilidad real aguas abajo**  
-   El runtime distingue los recibos `Returned → Attached → Observed → VerifiedBenefit`, combina evidencia positiva y negativa con contraejemplos preservados y rechaza los autoinformes del modelo como prueba de aprendizaje.
+   El runtime registra qué habilidades se ofrecieron, adjuntaron y usaron, conserva evidencia positiva y negativa con contraejemplos y rechaza los autoinformes del modelo como prueba de aprendizaje. Todavía no registra un beneficio verificado.
 3. **Las predicciones deben afrontar la realidad reservada (rechazo temprano permitido, aprobación temprana prohibida)**  
    El replay histórico y la simulación fuera de línea sirven solo para cribado acotado de candidatos. El beneficio formal requiere evaluación independiente sobre anclas de protección fijas y tareas held-out rotativas bajo restricciones de muestra mínima, piso de ganancia, tope de regresión y relación de coste completo.
 4. **La evolución nunca elude la gobernanza**  
@@ -265,6 +265,11 @@ Este repositorio es un **entorno de ejecución y superficie de contratos**, no u
 - Experimentos en vivo con modelos de pago, ganancias medidas de recursión efectiva o resultados empíricos de Gate 0 / `E14` / `E15` (`effect = not_claimed`; el presupuesto monetario predeterminado es `0`)
 - Garantías empresariales multi-tenant (`guarantee_tier = "default_local_single_tenant"`) o capacidades de memoria dinámica Fase-2 (`0009` / `PrepareV2` / `v2.0-memory`)
 - Escritores de producción conectados para `repair_template.register` / `direction_hint.register` (`400 management_operation_not_wired`), `HS05` / `HS06` (excluidos en Fase 1), o aprobación/canario/`Active` en producción respaldados por evaluaciones no productivas
+- Eliminación completa del texto derivado tras la revocación de una fuente (véase «Revocation cleanup» en [docs/known-limits.md](docs/known-limits.md))
+- Evaluación formal o activación de un candidato cuyo padre es otro lanzamiento: solo se admiten candidatos con un padre `EmptyRoot`
+- Una evaluación formal completa solo con los programas incluidos: `rsia` y `formal_local_host` pueden registrar, preparar y emitir tickets, pero no ejecutar la evaluación (véase «Who is affected» en [docs/known-limits.md](docs/known-limits.md))
+- La entrega de un lanzamiento evaluado formalmente mediante `rsia serve` o `rsia mcp` incluidos: un lanzamiento registrado en los formatos actuales necesita un host propio (véase «Delivering a release» en [docs/known-limits.md](docs/known-limits.md))
+- Un beneficio verificado por habilidad: los recibos de aplicación solo registran ofrecida, adjuntada y usada
 
 ---
 
