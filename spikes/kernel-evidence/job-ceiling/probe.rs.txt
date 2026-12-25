@@ -1,0 +1,280 @@
+// Throwaway test of plan2:A0A-05b, not committed to the product. It was appended to
+// crates/evo-engine/tests/capacity_producers_v43.rs at 91fd4a9 (main).
+// Its fixtures for curriculum.step are copied from tests/dispatch_management.rs.
+// ---- throwaway, not committed (plan2:A0A-05b) ----
+mod job_ceiling_probe {
+use super::*;
+use evo_engine::dispatch::{ManagementDispatcher, ManagementJobState};
+use evo_engine::lifecycle::LifecycleCoordinator;
+
+fn d(v: &str) -> String { digest(v) }
+
+async fn used(store: &Store) -> u64 {
+    let mut s = store.session().await.unwrap();
+    let n = s.capacity_used(CapacityItem::ManagementJobRecord).await.unwrap();
+    s.commit().await.unwrap();
+    n
+}
+
+async fn settle(dispatcher: &ManagementDispatcher, ctx: &Context, id: &str) -> ManagementJobState {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let v = dispatcher.status(ctx, id).await.unwrap();
+            let st = v.identity().state;
+            if !matches!(st, ManagementJobState::Queued | ManagementJobState::Running) { break st; }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap()
+}
+
+#[tokio::test]
+async fn job_ceiling_stops_revoke_cleanup_and_backup() {
+    let (_dir, store) = database().await;
+    let admin = context("a", "admin", Role::Admin);
+    let other = context("b", "admin", Role::Admin);
+    let mut s = store.session().await.unwrap();
+    for id in ["r1", "r2", "r3"] {
+        s.put(&admin, "run", id, "admin", &json!({"id": id})).await.unwrap();
+    }
+    s.put(&other, "run", "rb", "admin", &json!({"id": "rb"})).await.unwrap();
+    s.commit().await.unwrap();
+    let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone(), other.clone()]).unwrap();
+    let revoke = |key: &str, src: &str| json!({"schema_version":"rsia.management.source_revoke.v1","request_key":key,"source_kind":"run","source_id":src});
+    let clean = |key: &str, job: &str| json!({"schema_version":"rsia.management.cleanup_continue.v1","request_key":key,"cleanup_job_id":job,"edge_page_limit":128});
+    let backup = |key: &str| json!({"schema_version":"rsia.management.backup_create.v1","request_key":key,"relative_name":"after-full"});
+
+    let rev1 = dispatcher.submit(&admin, "source.revoke", revoke("rev-1", "r1")).await.unwrap();
+    println!("OBS rev-1 -> {:?}", settle(&dispatcher, &admin, rev1.identity().id).await);
+    let mut s = store.session().await.unwrap();
+    let rows = s.object_rows_page(&admin, "job", None).await.unwrap();
+    let template = rows.iter().find(|r| r.id == rev1.identity().id).unwrap().body.clone();
+    s.commit().await.unwrap();
+    let done = dispatcher.status(&admin, rev1.identity().id).await.unwrap();
+    let cleanup_job = serde_json::to_value(&done).unwrap().to_string();
+    let start = cleanup_job.find("cleanup_job_id\":\"").unwrap() + "cleanup_job_id\":\"".len();
+    let cleanup_job = cleanup_job[start..].split('"').next().unwrap().to_owned();
+    let c1 = dispatcher.submit(&admin, "cleanup.continue", clean("clean-1", &cleanup_job)).await.unwrap();
+    println!("OBS clean-1 -> {:?}", settle(&dispatcher, &admin, c1.identity().id).await);
+    println!("OBS used after two real jobs: {}", used(&store).await);
+
+    // Fill to 9,998 with closed rows.
+    let base: Value = serde_json::from_str(&template).unwrap();
+    let have = used(&store).await;
+    let mut s = store.session().await.unwrap();
+    for i in have..9998 {
+        let mut row = base.clone();
+        let id = format!("filler-{i}");
+        row["id"] = json!(id);
+        row["request_key"] = json!(format!("filler-key-{i}"));
+        row["state"] = json!("cancelled");
+        row["cancel_requested"] = json!(true);
+        s.put(&admin, "job", &id, "admin", &row).await.unwrap();
+    }
+    s.commit().await.unwrap();
+    println!("OBS used before the last two places: {}", used(&store).await);
+
+    let rev2 = dispatcher.submit(&admin, "source.revoke", revoke("rev-2", "r2")).await.unwrap();
+    println!("OBS rev-2 (9,999th job) accepted -> {:?}, used {}", settle(&dispatcher, &admin, rev2.identity().id).await, used(&store).await);
+
+    let meta = |key: &str| json!({"schema_version":"rsia.management.meta_start.v1","request_key":key});
+    let last = dispatcher.submit(&admin, "meta.start", meta("last")).await.unwrap();
+    println!("OBS 10,000th job accepted, state on submit {:?}, used {}", last.identity().state, used(&store).await);
+    let cancelled = dispatcher.cancel(&admin, last.identity().id).await.unwrap();
+    println!("OBS cancel of the unfinished 10,000th job -> {:?}", cancelled.identity().state);
+    println!("OBS that job settles as {:?}", settle(&dispatcher, &admin, last.identity().id).await);
+
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let before = image(_dir.path());
+    for (ctx, op, payload) in [
+        (&admin, "source.revoke", revoke("rev-3", "r3")),
+        (&admin, "cleanup.continue", clean("clean-2", &cleanup_job)),
+        (&admin, "backup.create", backup("backup-1")),
+        (&other, "source.revoke", revoke("rev-b", "rb")),
+    ] {
+        let error = dispatcher.submit(ctx, op, payload).await.unwrap_err();
+        println!("OBS refused {} {op}: {error:?} | {error}", ctx.namespace());
+        capacity(error, CapacityItem::ManagementJobRecord, 10000, 1);
+    }
+    let after = image(_dir.path());
+    for (k, v) in after["tables"].as_object().unwrap() {
+        if before["tables"][k] != *v { println!("OBS table differs: {k}"); }
+    }
+    assert_eq!(after, before);
+    println!("OBS refused calls changed nothing");
+
+    for (op, payload, id) in [
+        ("source.revoke", revoke("rev-1", "r1"), rev1.identity().id.to_owned()),
+        ("cleanup.continue", clean("clean-1", &cleanup_job), c1.identity().id.to_owned()),
+    ] {
+        let again = dispatcher.submit(&admin, op, payload).await.unwrap();
+        assert_eq!(again.identity().id, id);
+        println!("OBS resend of an earlier {op} request_key -> same job, {:?}", again.identity().state);
+        println!("OBS read job {op} -> {:?}", dispatcher.status(&admin, &id).await.unwrap().identity().state);
+        println!("OBS cancel finished job {op} -> {:?}", dispatcher.cancel(&admin, &id).await.unwrap().identity().state);
+    }
+    println!("OBS used at the end of the management calls: {}", used(&store).await);
+
+    // The library route of a custom host, which makes no job record.
+    let status = LifecycleCoordinator::revoke_source(&admin, &store, "r3", "library revoke", 1_000).await;
+    println!("OBS library revoke_source at the ceiling -> {status:?}");
+    let status = status.unwrap();
+    let job = serde_json::to_value(&status).unwrap();
+    let job_id = job["job_id"].as_str().or(job["id"].as_str()).unwrap_or_default().to_owned();
+    println!("OBS library continue_cleanup -> {:?}", LifecycleCoordinator::continue_cleanup(&admin, &store, &job_id, 128, 1_001).await);
+    println!("OBS used after library calls: {}", used(&store).await);
+}
+const CURRICULUM_PROFILE_ID: &str = "pure_function_test_proposal.v1";
+const CURRICULUM_STATE_ID: &str = "learner-state";
+const CURRICULUM_ENVELOPE_SCHEMA: &str = "rsia.curriculum_artifact_envelope.v1";
+const PROBE_JOB_KIND: &str = "coverage_probe_job_v1";
+const PROBE_RECEIPT_KIND: &str = "probe_schedule_receipt_v1";
+
+fn curriculum_profile() -> evo_core::curriculum::CurriculumControlProfileV1 {
+    let registered = evo_engine::curriculum_profiles::RegisteredPureFunctionProfileV1::clamp_i64();
+    registered.validate().unwrap();
+    evo_core::curriculum::CurriculumControlProfileV1::offline_default(
+        CURRICULUM_PROFILE_ID,
+        d("task-space"),
+        registered.oracle_digest,
+        registered.runner_digest,
+    )
+    .unwrap()
+}
+
+fn curriculum_source(
+    id: &str,
+    source_kind: evo_engine::curriculum::CurriculumSourceKindV1,
+    subject_digest: String,
+    body: serde_json::Value,
+) -> evo_engine::curriculum::CurriculumSourceArtifactV1 {
+    evo_engine::curriculum::CurriculumSourceArtifactV1 {
+        schema_version: evo_engine::curriculum::CurriculumSourceArtifactV1::SCHEMA.into(),
+        id: id.into(),
+        source_kind,
+        data_use: evo_core::evaluation::DataUse::Development,
+        subject_digest,
+        body_digest: evo_core::fingerprint(&body).unwrap(),
+        body,
+        dependency_ids: vec![],
+    }
+}
+
+fn learner_state() -> evo_core::curriculum::LearnerStateV2 {
+    let registered = evo_engine::curriculum_profiles::RegisteredPureFunctionProfileV1::clamp_i64();
+    evo_core::curriculum::LearnerStateV2 {
+        schema_version: evo_core::curriculum::LearnerStateV2::SCHEMA.into(),
+        id: CURRICULUM_STATE_ID.into(),
+        profile_id: CURRICULUM_PROFILE_ID.into(),
+        skill_snapshot_digest: d("skill"),
+        improver_snapshot_digest: d("improver"),
+        environment_digest: d("environment"),
+        grader_digest: d("grader"),
+        model_tools_digest: d("model-tools"),
+        runner_digest: registered.runner_digest,
+        rules_digest: d("rules"),
+        source_watermark: 1,
+        source_artifact_ids: vec![
+            registered.oracle_source_id,
+            registered.runner_source_id,
+            registered.target_source_id,
+            "task-space-source".into(),
+        ],
+        development_fact_ids: vec![],
+        completed_cycles: vec![],
+        failure_clusters: vec![],
+        coverage_buckets: vec![],
+        applied_assets: vec![],
+        active_probe_job_id: None,
+        last_trigger_window_digest: None,
+        cooldown_remaining_cycles: 0,
+    }
+}
+
+async fn setup_curriculum(admin: &Context, store: &Store) {
+    use evo_engine::curriculum::CurriculumSourceKindV1;
+    let coordinator = evo_engine::curriculum::PersistentCurriculumCoordinator::new(
+        store.clone(),
+        admin.clone(),
+        admin.actor(),
+    )
+    .unwrap();
+    coordinator
+        .register_source(curriculum_source(
+            "task-space-source",
+            CurriculumSourceKindV1::TaskSpace,
+            d("task-space"),
+            json!({"buckets":["clamp-boundary"]}),
+        ))
+        .await
+        .unwrap();
+    for (id, body) in evo_engine::curriculum_profiles::registered_profile_source_bodies() {
+        let kind = if id.contains("target") || id.contains("source") {
+            CurriculumSourceKindV1::TargetSpec
+        } else if id.contains("oracle") {
+            CurriculumSourceKindV1::OracleSpec
+        } else {
+            CurriculumSourceKindV1::RunnerSpec
+        };
+        coordinator
+            .register_source(curriculum_source(
+                &id,
+                kind,
+                evo_core::fingerprint(&body).unwrap(),
+                body,
+            ))
+            .await
+            .unwrap();
+    }
+    let mut session = store.session().await.unwrap();
+    session
+        .bump_watermark(admin, "curriculum-initial-watermark")
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    coordinator
+        .register_profile_and_state(curriculum_profile(), learner_state())
+        .await
+        .unwrap();
+}
+
+fn curriculum_step_request(request_key: &str) -> serde_json::Value {
+    json!({
+        "schema_version": "rsia.management.curriculum_step.v1",
+        "request_key": request_key,
+        "profile_id": CURRICULUM_PROFILE_ID,
+        "state_id": CURRICULUM_STATE_ID,
+        "root_budget_limit_micros": 1_000_000u64,
+    })
+}
+
+
+#[tokio::test]
+async fn probe_job_of_a_finished_curriculum_step_cannot_change() {
+    let (_dir, store) = database().await;
+    let admin = context("n", "admin", Role::Admin);
+    setup_curriculum(&admin, &store).await;
+    let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
+    let coordinator = evo_engine::curriculum::PersistentCurriculumCoordinator::new(store.clone(), admin.clone(), "admin").unwrap();
+    for key in ["step-1", "step-2"] {
+        let job = dispatcher.submit(&admin, "curriculum.step", curriculum_step_request(key)).await.unwrap();
+        let id = job.identity().id.to_owned();
+        let state = settle(&dispatcher, &admin, &id).await;
+        let value = serde_json::to_value(dispatcher.status(&admin, &id).await.unwrap()).unwrap().to_string();
+        let start = value.find("\"probe_job_id\":\"").unwrap() + "\"probe_job_id\":\"".len();
+        let probe = value[start..].split('"').next().unwrap().to_owned();
+        let view = evo_engine::curriculum::verified_probe_job_view(&admin, &store, &probe).await.unwrap();
+        println!("OBS curriculum.step {key}: job {state:?}, probe terminal {:?}", view.terminal);
+        for outcome in [evo_core::curriculum::ProposalAttemptOutcome::Malformed, evo_core::curriculum::ProposalAttemptOutcome::InvalidOracle] {
+            let r = coordinator.record_probe_attempt(evo_engine::curriculum::ProposalAttemptReceiptV1 {
+                schema_version: "rsia.curriculum_proposal_attempt.v1".into(),
+                id: format!("attempt-{key}-{outcome:?}"),
+                job_id: probe.clone(),
+                outcome,
+                source_artifact_ids: vec![evo_engine::curriculum_profiles::RegisteredPureFunctionProfileV1::clamp_i64().runner_source_id],
+            }).await;
+            println!("OBS record_probe_attempt {outcome:?} -> {:?}", r.map(|j| j.terminal));
+        }
+        println!("OBS read the job again -> {:?}", dispatcher.status(&admin, &id).await.map(|j| j.identity().state));
+    }
+}
+}

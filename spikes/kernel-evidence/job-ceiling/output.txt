@@ -1,0 +1,39 @@
+# main 91fd4a9 plus probe.rs.txt; root; rustc 1.98.1; debug info off
+# cargo test --locked --offline -p evo-engine --test capacity_producers_v43 job_ceiling_probe -- --nocapture --test-threads=1
+running 2 tests
+test job_ceiling_probe::job_ceiling_stops_revoke_cleanup_and_backup ... OBS rev-1 -> Succeeded
+OBS clean-1 -> Succeeded
+OBS used after two real jobs: 2
+OBS used before the last two places: 9998
+OBS rev-2 (9,999th job) accepted -> Succeeded, used 9999
+OBS 10,000th job accepted, state on submit Queued, used 10000
+OBS cancel of the unfinished 10,000th job -> Draining
+OBS that job settles as Draining
+OBS refused a source.revoke: Capacity(CapacityConflict { item: ManagementJobRecord, used: 10000, limit: 10000, delta: 1 }) | capacity_conflict item=management_job_records used=10000 limit=10000 delta=1
+OBS refused a cleanup.continue: Capacity(CapacityConflict { item: ManagementJobRecord, used: 10000, limit: 10000, delta: 1 }) | capacity_conflict item=management_job_records used=10000 limit=10000 delta=1
+OBS refused a backup.create: Capacity(CapacityConflict { item: ManagementJobRecord, used: 10000, limit: 10000, delta: 1 }) | capacity_conflict item=management_job_records used=10000 limit=10000 delta=1
+OBS refused b source.revoke: Capacity(CapacityConflict { item: ManagementJobRecord, used: 10000, limit: 10000, delta: 1 }) | capacity_conflict item=management_job_records used=10000 limit=10000 delta=1
+OBS refused calls changed nothing
+OBS resend of an earlier source.revoke request_key -> same job, Succeeded
+OBS read job source.revoke -> Succeeded
+OBS cancel finished job source.revoke -> Succeeded
+OBS resend of an earlier cleanup.continue request_key -> same job, Succeeded
+OBS read job cleanup.continue -> Succeeded
+OBS cancel finished job cleanup.continue -> Succeeded
+OBS used at the end of the management calls: 10000
+OBS library revoke_source at the ceiling -> Ok(CleanupStatus { job_id: "revoke-a00343f8b065a69952722a5ece25a893", source: TypedObjectRef { kind: "run", id: "r3" }, watermark_seq: 3, watermark_digest: "eee39a7a55ca0ce86769ee18055182323f4e63b0b5d029f5cf37199ac097b634", state: Pending, processed_nodes: 0, pending_nodes: 3, last_error: None })
+OBS library continue_cleanup -> Ok(CleanupStatus { job_id: "revoke-a00343f8b065a69952722a5ece25a893", source: TypedObjectRef { kind: "run", id: "r3" }, watermark_seq: 3, watermark_digest: "eee39a7a55ca0ce86769ee18055182323f4e63b0b5d029f5cf37199ac097b634", state: Complete, processed_nodes: 3, pending_nodes: 0, last_error: None })
+OBS used after library calls: 10000
+ok
+test job_ceiling_probe::probe_job_of_a_finished_curriculum_step_cannot_change ... OBS curriculum.step step-1: job Succeeded, probe terminal Some(BudgetExhausted)
+OBS record_probe_attempt Malformed -> Err(Conflict("probe job is not the active state job"))
+OBS record_probe_attempt InvalidOracle -> Err(Conflict("probe job is not the active state job"))
+OBS read the job again -> Ok(Succeeded)
+OBS curriculum.step step-2: job Succeeded, probe terminal Some(Cooldown)
+OBS record_probe_attempt Malformed -> Err(Conflict("probe job is not the active state job"))
+OBS record_probe_attempt InvalidOracle -> Err(Conflict("probe job is not the active state job"))
+OBS read the job again -> Ok(Succeeded)
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 11.80s
+
