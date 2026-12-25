@@ -3851,3 +3851,234 @@ async fn same_actor_different_roles_fail_closed_on_idempotency_collision() {
         Err(Error::Forbidden)
     ));
 }
+
+// ---------------------------------------------------------------------------
+// A status read of a job that moves while it is read
+// ---------------------------------------------------------------------------
+
+/// Runs `read` so that `step` commits between its first and its second session. The
+/// store hands out its one connection in the order it was asked for: `read` asks
+/// first, `step` second, and the next session `read` opens waits behind `step`.
+async fn read_across_a_move<T: Send + 'static>(
+    store: &Store,
+    read: impl std::future::Future<Output = T> + Send + 'static,
+    step: impl std::future::Future<Output = ()> + Send + 'static,
+) -> T {
+    let held = store.session().await.unwrap();
+    let read = tokio::spawn(read);
+    tokio::task::yield_now().await;
+    let step = tokio::spawn(step);
+    tokio::task::yield_now().await;
+    assert!(!read.is_finished() && !step.is_finished());
+    held.commit().await.unwrap();
+    let answer = read.await.unwrap();
+    step.await.unwrap();
+    answer
+}
+
+async fn put_rows(store: Store, admin: Context, rows: Vec<(&'static str, String, Value)>) {
+    let mut session = store.session().await.unwrap();
+    for (kind, id, body) in &rows {
+        session
+            .put(&admin, kind, id, admin.actor(), body)
+            .await
+            .unwrap();
+    }
+    session.commit().await.unwrap();
+}
+
+/// A real succeeded `replay.run`: its stored body, the body it had while a worker
+/// still held it, and the request that was submitted.
+async fn succeeded_replay(
+    store: &Store,
+    admin: &Context,
+) -> (ManagementDispatcher, ManagementJobV2, Value, Value, Value) {
+    let pool = setup_sealed_pool(admin, store).await;
+    let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
+    let request = json!({
+        "schema_version": "rsia.management.replay_run.v1",
+        "request_key": "replay-moves-while-read",
+        "pool_digest": pool.pool_digest,
+        "partition": "select",
+        "policy": ElasticPolicyV1::default(),
+        "profile": sample_profile(pool.pool_digest.clone()),
+        "caps": ExplorationCapsV1::online(),
+    });
+    let queued = dispatcher
+        .submit(admin, "replay.run", request.clone())
+        .await
+        .map(current_management_job)
+        .unwrap();
+    let done = wait_terminal(&dispatcher, admin, &queued.id).await;
+    assert_eq!(done.state, ManagementJobState::Succeeded);
+    let finished = serde_json::to_value(&done).unwrap();
+    let mut running = done.clone();
+    running.state = ManagementJobState::Running;
+    running.step = "claimed".into();
+    running.result = None;
+    running.lease_token = Some("lease".into());
+    running.lease_until = now().unwrap() + 60;
+    (
+        dispatcher,
+        done,
+        finished,
+        serde_json::to_value(&running).unwrap(),
+        request,
+    )
+}
+
+#[tokio::test]
+async fn a_replay_status_answers_from_the_job_it_moved_to_while_it_was_read() {
+    let (_dir, store) = store().await;
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let (dispatcher, done, finished, running, _) = succeeded_replay(&store, &admin).await;
+    put_rows(
+        store.clone(),
+        admin.clone(),
+        vec![("job", done.id.clone(), running)],
+    )
+    .await;
+    let view = read_across_a_move(
+        &store,
+        {
+            let (dispatcher, admin, id) = (dispatcher.clone(), admin.clone(), done.id.clone());
+            async move { dispatcher.status_view(&admin, &id).await }
+        },
+        put_rows(
+            store.clone(),
+            admin.clone(),
+            vec![("job", done.id.clone(), finished)],
+        ),
+    )
+    .await
+    .expect("a job that moved is not a refusal");
+    // Job and result come from one state: the finished job and its own report.
+    let view = serde_json::to_value(view).unwrap();
+    assert_eq!(view["state"], "succeeded");
+    let Some(ManagementResultV2::Original(ManagementResult::ReplayStored { report_id, .. })) =
+        &done.result
+    else {
+        panic!("replay.run must store a report");
+    };
+    assert!(
+        view["replay_read_view"]
+            .to_string()
+            .contains(report_id.as_str())
+    );
+    assert_eq!(
+        view["result"],
+        serde_json::to_value(&done).unwrap()["result"]
+    );
+}
+
+#[tokio::test]
+async fn a_replay_status_still_refuses_what_the_job_it_moved_to_may_not_show() {
+    let (_dir, store) = store().await;
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let (dispatcher, done, finished, running, _) = succeeded_replay(&store, &admin).await;
+    let mut without_result = finished.clone();
+    without_result.as_object_mut().unwrap().remove("result");
+    let cases = [
+        (
+            vec![
+                ("job", done.id.clone(), finished),
+                (
+                    "artifact",
+                    done.private_input_ref.clone(),
+                    json!({"schema_version": "rsia.redacted.v1"}),
+                ),
+            ],
+            "was redacted because its source was revoked",
+        ),
+        (
+            vec![("job", done.id.clone(), without_result)],
+            "replay job succeeded without valid ReplayStored result",
+        ),
+    ];
+    let mut session = store.session().await.unwrap();
+    let input: Value = session
+        .need(&admin, "artifact", &done.private_input_ref)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    for (step, reason) in cases {
+        put_rows(
+            store.clone(),
+            admin.clone(),
+            vec![
+                ("job", done.id.clone(), running.clone()),
+                ("artifact", done.private_input_ref.clone(), input.clone()),
+            ],
+        )
+        .await;
+        let refused = read_across_a_move(
+            &store,
+            {
+                let (dispatcher, admin, id) = (dispatcher.clone(), admin.clone(), done.id.clone());
+                async move { dispatcher.status_view(&admin, &id).await.map(|_| ()) }
+            },
+            put_rows(store.clone(), admin.clone(), step),
+        )
+        .await;
+        match refused {
+            Err(Error::Conflict(message)) => assert!(message.contains(reason), "{message}"),
+            other => panic!("expected the refusal `{reason}`, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_submission_answers_with_the_job_it_moved_to_while_it_was_read() {
+    let (_dir, store) = store().await;
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let (dispatcher, done, finished, running, request) = succeeded_replay(&store, &admin).await;
+    put_rows(
+        store.clone(),
+        admin.clone(),
+        vec![("job", done.id.clone(), running)],
+    )
+    .await;
+    // A repeated submission looks the job up in one session before it reads its
+    // status, so the queue is built in two stages: `gate` takes the connection
+    // between the lookup and the first status read, and the move is queued behind
+    // that first read while `gate` still holds it.
+    let held = store.session().await.unwrap();
+    let repeat = tokio::spawn({
+        let (dispatcher, admin) = (dispatcher.clone(), admin.clone());
+        async move {
+            dispatcher
+                .submit_status_view(&admin, "replay.run", request)
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    let gate = tokio::spawn({
+        let store = store.clone();
+        async move { store.session().await.unwrap() }
+    });
+    tokio::task::yield_now().await;
+    assert!(!repeat.is_finished() && !gate.is_finished());
+    held.commit().await.unwrap();
+    let gate = gate.await.unwrap();
+    tokio::task::yield_now().await;
+    let step = tokio::spawn(put_rows(
+        store.clone(),
+        admin.clone(),
+        vec![("job", done.id.clone(), finished)],
+    ));
+    tokio::task::yield_now().await;
+    assert!(!repeat.is_finished() && !step.is_finished());
+    gate.commit().await.unwrap();
+    let view = repeat
+        .await
+        .unwrap()
+        .expect("the same request again is not a conflict");
+    step.await.unwrap();
+    let view = serde_json::to_value(view).unwrap();
+    assert_eq!(view["id"], json!(done.id));
+    assert_eq!(view["state"], "succeeded");
+    assert_eq!(
+        view["result"],
+        serde_json::to_value(&done).unwrap()["result"]
+    );
+}

@@ -2587,3 +2587,103 @@ async fn lease_expiry_reconcile_then_restart_finishes_a_panicked_job() {
     assert_eq!((root.reserved_micros, root.spent_micros), (0, 10));
     assert_eq!(fx.gate.calls.load(Ordering::SeqCst), 1);
 }
+
+/// Runs `status_view` so that `rows` commit between its first and its second
+/// session: the store hands out its one connection in the order it was asked for.
+async fn status_across_a_move(
+    fx: &PaidFixture,
+    id: &str,
+    rows: Vec<(&'static str, String, Value)>,
+) -> Result<Value> {
+    let held = fx.store.session().await.unwrap();
+    let read = tokio::spawn({
+        let (d, admin, id) = (fx.dispatcher.clone(), fx.admin.clone(), id.to_owned());
+        async move { d.status_view(&admin, &id).await }
+    });
+    tokio::task::yield_now().await;
+    let step = tokio::spawn({
+        let (store, admin) = (fx.store.clone(), fx.admin.clone());
+        async move {
+            let mut s = store.session().await.unwrap();
+            for (kind, id, body) in &rows {
+                s.put(&admin, kind, id, admin.actor(), body).await.unwrap();
+            }
+            s.commit().await.unwrap();
+        }
+    });
+    tokio::task::yield_now().await;
+    assert!(!read.is_finished() && !step.is_finished());
+    held.commit().await.unwrap();
+    let view = read.await.unwrap();
+    step.await.unwrap();
+    view.map(|view| serde_json::to_value(view).unwrap())
+}
+
+#[tokio::test]
+async fn an_optimization_status_answers_from_the_job_it_moved_to_while_it_was_read() {
+    let fx = paid_fixture(0).await;
+    let accepted = fx
+        .dispatcher
+        .submit(&fx.admin, "optimization.step", fx.request.clone())
+        .await
+        .unwrap();
+    let id = accepted.identity().id.to_owned();
+    let done = paid_state(&fx, &id, ManagementJobState::Blocked).await;
+    let finished = serde_json::to_value(&done).unwrap();
+    let settled =
+        serde_json::to_value(fx.dispatcher.status_view(&fx.admin, &id).await.unwrap()).unwrap();
+    let queued: Value = {
+        let mut queued = finished.clone();
+        let accepted = serde_json::to_value(&accepted).unwrap();
+        for (key, value) in accepted.as_object().unwrap() {
+            queued[key] = value.clone();
+        }
+        for key in ["result", "optimization", "pending_terminal_state"] {
+            if accepted.get(key).is_none() {
+                queued.as_object_mut().unwrap().remove(key);
+            }
+        }
+        queued
+    };
+    let put = |rows: Vec<(&'static str, String, Value)>| {
+        let (store, admin) = (fx.store.clone(), fx.admin.clone());
+        async move {
+            let mut s = store.session().await.unwrap();
+            for (kind, id, body) in &rows {
+                s.put(&admin, kind, id, admin.actor(), body).await.unwrap();
+            }
+            s.commit().await.unwrap();
+        }
+    };
+    // Queued when first read, finished when the accounting is read: the answer is the
+    // finished job with its own effects and calls, nothing of the queued one.
+    put(vec![("job", id.clone(), queued.clone())]).await;
+    let view = status_across_a_move(&fx, &id, vec![("job", id.clone(), finished.clone())])
+        .await
+        .expect("a job that moved is not a refusal");
+    assert_eq!(view, settled);
+    assert_eq!(view["state"], "blocked");
+    assert_eq!(view["fee_knowledge"]["state"], "trusted_calls");
+    // A job that moved to `succeeded` while the cleanup redacted its private input is
+    // refused, as it is when it is first read in that state.
+    let mut succeeded = finished;
+    succeeded["state"] = json!("succeeded");
+    put(vec![("job", id.clone(), queued)]).await;
+    let refused = status_across_a_move(
+        &fx,
+        &id,
+        vec![
+            ("job", id.clone(), succeeded),
+            (
+                "artifact",
+                done.private_input_ref.clone(),
+                json!({"schema_version": "rsia.redacted.v1"}),
+            ),
+        ],
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(Error::Conflict(reason)) if reason.contains("was redacted because its source was revoked")),
+        "{refused:?}"
+    );
+}
