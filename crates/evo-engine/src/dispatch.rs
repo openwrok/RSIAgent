@@ -1776,6 +1776,29 @@ async fn load_job_record_in_session(
     Ok(record)
 }
 
+/// The job a status projection is built from, read in the session that reads the
+/// rest of the projection. The worker may have moved the job since `status` read it
+/// (a claim, a lease renewal, a checkpoint, the finish). That is not a refusal: the
+/// caller answers from this record alone and drops the earlier one, so what
+/// `status` checked on the earlier one is checked again on this one: identity, owner
+/// and private-input redaction here, a replay report and result kind by the caller.
+async fn load_job_for_projection(
+    ctx: &Context,
+    session: &mut Session,
+    job_id: &str,
+) -> Result<VersionedManagementJob> {
+    let current = load_job_record_in_session(ctx, session, job_id).await?;
+    let identity = current.identity();
+    if identity.state == ManagementJobState::Succeeded
+        && let Some(body) =
+            private_input_body_in_session(ctx, session, identity.private_input_ref).await?
+        && is_redacted(&body)
+    {
+        return Err(redacted_input_error(identity.private_input_ref));
+    }
+    Ok(current)
+}
+
 async fn load_job_record(
     ctx: &Context,
     store: &Store,
@@ -8725,23 +8748,7 @@ impl ManagementDispatcher {
             });
         }
         let mut session = self.store.session().await?;
-        let current = load_job_record_in_session(ctx, &mut session, job_id).await?;
-        if fingerprint(&current)? != fingerprint(&job)? {
-            return Err(Error::Conflict(
-                "replay job changed during read projection".into(),
-            ));
-        }
-        if current.identity().state == ManagementJobState::Succeeded
-            && let Some(row) = session
-                .object_row(ctx, "artifact", current.identity().private_input_ref)
-                .await?
-        {
-            let body = evo_storage::lifecycle::parse_strict_json(&row.body)
-                .map_err(|_| Error::Invalid("management_private_input_invalid_json".into()))?;
-            if is_redacted(&body) {
-                return Err(redacted_input_error(current.identity().private_input_ref));
-            }
-        }
+        let current = load_job_for_projection(ctx, &mut session, job_id).await?;
         let replay_read_view = match current.original_result() {
             Some(ManagementResult::ReplayStored {
                 report_id,
@@ -8776,6 +8783,11 @@ impl ManagementDispatcher {
                     ));
                 }
                 Some(read)
+            }
+            _ if current.identity().state == ManagementJobState::Succeeded => {
+                return Err(Error::Conflict(
+                    "replay job succeeded without valid ReplayStored result".into(),
+                ));
             }
             _ => None,
         };
@@ -9357,23 +9369,18 @@ impl ManagementDispatcher {
     /// Shared projection of actual store-backed lifecycle reads. Never renews,
     /// claims, audits, cancels calls or performs reconciliation as a side effect.
     pub async fn status_view(&self, ctx: &Context, job_id: &str) -> Result<ManagementJobStatusV1> {
-        let read = self.status_with_replay_read_view(ctx, job_id).await?;
-        let record = &read.job;
-        let job = record.identity();
-        let optimization = if job.operation == "optimization.step" {
+        let mut read = self.status_with_replay_read_view(ctx, job_id).await?;
+        let optimization = if read.job.identity().operation == "optimization.step" {
             let mut session = self.store.session().await?;
-            let current = load_job_record_in_session(ctx, &mut session, job_id).await?;
-            if fingerprint(&current)? != fingerprint(record)? {
-                return Err(Error::Conflict(
-                    "management job changed during status projection".into(),
-                ));
-            }
-            let facts = optimization_accounting_or_unknown(ctx, &mut session, &current).await?;
+            read.job = load_job_for_projection(ctx, &mut session, job_id).await?;
+            let facts = optimization_accounting_or_unknown(ctx, &mut session, &read.job).await?;
             session.commit().await?;
             Some(facts)
         } else {
             None
         };
+        let record = &read.job;
+        let job = record.identity();
         let progress = if let Some(facts) = &optimization {
             match facts {
                 Some(facts) => optimization_accounting_progress(facts, record)?,
