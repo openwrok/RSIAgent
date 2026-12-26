@@ -4,7 +4,7 @@
   "source": {
     "spec_sha256": [
       "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "2beccfd16be96095521d9164591784e84176d670e0c9676cee9aef35ca275d02"
+      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -12,7 +12,7 @@
     {
       "id": "N5-def-extraction-rules",
       "path": "extraction-rules.json",
-      "sha256": "9cfd0c7ab8f26478717487974d132681311d246b0c6704254c1027ae17105d0f",
+      "sha256": "b0ef10b1709677add8220e31c586d81ac99c660456f47e55ba962551c31e1d7e",
       "anchors": [
         "plan2:AM-11",
         "plan2:D-64",
@@ -27,7 +27,7 @@
     {
       "id": "N5-def-operations",
       "path": "operations.json",
-      "sha256": "90075e0453b1dc35158ea639d57efe8177d0549c233add195092adb94ee96bb5",
+      "sha256": "8a7c5964cb87e3fcc328d222804a8b728491a0d61c9cb9bb43b316b4b303a06d",
       "anchors": [
         "plan2:AM-16",
         "plan2:D-107"
@@ -40,12 +40,8 @@
         "memory.records.archive",
         "memory.records.correct",
         "memory.taint.trace",
-        "dev.channel.enable",
-        "dev.channel.disable",
-        "findings.ack",
         "restore.scrub",
-        "health.read",
-        "formal.authority.status"
+        "health.read"
       ]
     },
     {
@@ -100,16 +96,13 @@
     {
       "id": "N5-schema-development-improver-patch-register.response",
       "path": "schemas/development-improver-patch-register.response.schema.json",
-      "sha256": "32265fda633ab70a57b3a3c5aecf753aa33d99ee4679c4b16d2d06699b70da29",
+      "sha256": "6157751fbfd213df1b2fa2db8f746693543a0d6cc8e468e6b27351b40419fb5e",
       "anchors": [
         "plan2:D-107"
       ],
       "target_path": "conformance-vectors/phase2/memory/schemas/development-improver-patch-register.response.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "pending_parts": [
-        "replayed"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N5-schema-improver-patch",
@@ -335,17 +328,14 @@
     {
       "id": "N5-schema-optimization-source-selection-grant.response",
       "path": "schemas/optimization-source-selection-grant.response.schema.json",
-      "sha256": "ae5ec73f82c8672b8727f3990fd8de1bb79735913ff976f3c1112516217340dc",
+      "sha256": "d05eaa73092efa2582484fd6b345c5f0be4f040f26db5bac84aa089e447facc7",
       "anchors": [
         "plan2:D-107",
         "plan2:RV-37"
       ],
       "target_path": "conformance-vectors/phase2/memory/schemas/optimization-source-selection-grant.response.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "pending_parts": [
-        "replayed"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N5-schema-service-run-archive.v1",
@@ -419,7 +409,7 @@
     {
       "id": "N5-vector-extraction",
       "path": "vectors/extraction.json",
-      "sha256": "64fadad211d1e64dd95386a230a6bac713de42e76da6799b2074959fc228e0f7",
+      "sha256": "4d9dfb0273018c5c7cd7a88eb49972bda088e7b9d6170d0275839bc0267250ef",
       "anchors": [
         "plan2:AM-11",
         "plan2:RV-69",
@@ -494,11 +484,6 @@
     }
   ],
   "pending": [
-    {
-      "id": "N5-P01",
-      "reason": "开发通道两个操作归开发通道包定义",
-      "blocked_by": "plan2:D-112"
-    },
     {
       "id": "N5-P02",
       "reason": "结构行与归一化正则及其端到端抽取向量",
@@ -646,8 +631,8 @@
         "必带",
         "可省略"
       ],
-      "handled_as": "模板登记两键必带；另两响应首次未写",
-      "resolution": "not_frozen"
+      "handled_as": "三个冷启动登记响应 replayed 均必带，无其他键",
+      "resolution": "determined"
     },
     {
       "id": "N5-Q06",
@@ -863,8 +848,8 @@
         "按事件先后",
         "按其他次序"
       ],
-      "handled_as": "未定，向量避开",
-      "resolution": "not_frozen"
+      "handled_as": "事件序号升序，同号按信号摘要",
+      "resolution": "determined"
     }
   ]
 }

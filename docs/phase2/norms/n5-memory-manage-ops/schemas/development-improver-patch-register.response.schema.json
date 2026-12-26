@@ -6,7 +6,8 @@
   ],
   "type": "object",
   "required": [
-    "improver_patch_ref"
+    "improver_patch_ref",
+    "replayed"
   ],
   "properties": {
     "improver_patch_ref": {
@@ -15,9 +16,8 @@
       "maxLength": 73
     },
     "replayed": {
-      "type": "boolean",
-      "x-note": "首次是否必带见 N5-Q05"
+      "type": "boolean"
     }
   },
-  "x-note": "记录与响应的未知键：条文未写"
+  "additionalProperties": false
 }

@@ -653,6 +653,102 @@
           "narrative_summary": "command: make -> exit 0"
         }
       ]
+    },
+    {
+      "name": "two_fix_same_command_by_success_order",
+      "executions": [
+        {
+          "at": 1,
+          "command": "make",
+          "outcome": "error",
+          "exit_code": 1,
+          "diagnostic_lines": [
+            "error: a"
+          ]
+        },
+        {
+          "at": 3,
+          "command": "make",
+          "outcome": "ok",
+          "exit_code": 0,
+          "diagnostic_lines": []
+        },
+        {
+          "at": 4,
+          "command": "make",
+          "outcome": "error",
+          "exit_code": 1,
+          "diagnostic_lines": [
+            "error: b"
+          ]
+        },
+        {
+          "at": 6,
+          "command": "make",
+          "outcome": "ok",
+          "exit_code": 0,
+          "diagnostic_lines": []
+        }
+      ],
+      "edits": [
+        {
+          "at": 2,
+          "path": "x.c"
+        },
+        {
+          "at": 5,
+          "path": "y.c"
+        }
+      ],
+      "has_diff_attachment": false,
+      "candidates": [
+        {
+          "family": "fix",
+          "subject": "make",
+          "qualifier": "error: a",
+          "narrative_summary": "fix: make | was: error: a | changed: x.c"
+        },
+        {
+          "family": "fix",
+          "subject": "make",
+          "qualifier": "error: b",
+          "narrative_summary": "fix: make | was: error: b | changed: y.c"
+        },
+        {
+          "family": "command",
+          "subject": "make",
+          "qualifier": null,
+          "failed": false,
+          "narrative_summary": "command: make -> exit 0"
+        }
+      ]
+    },
+    {
+      "name": "one_event_two_paths_by_signal",
+      "executions": [],
+      "edits": [
+        {
+          "at": 1,
+          "path": "a.py"
+        },
+        {
+          "at": 1,
+          "path": "b.py"
+        }
+      ],
+      "has_diff_attachment": true,
+      "candidates": [
+        {
+          "family": "path",
+          "subject": "b.py",
+          "qualifier": null
+        },
+        {
+          "family": "path",
+          "subject": "a.py",
+          "qualifier": null
+        }
+      ]
     }
   ],
   "cap": [

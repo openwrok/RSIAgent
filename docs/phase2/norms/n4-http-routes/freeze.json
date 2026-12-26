@@ -1,11 +1,10 @@
 {
   "task": "N4",
-  "ruling_note": "ruled 表示条文未写明，按授权裁决定稿，尚未并入规范",
   "scope_note": "标记为 extra 的文件与条目仅为草稿，未纳入冻结",
   "source": {
     "spec_sha256": [
       "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "2beccfd16be96095521d9164591784e84176d670e0c9676cee9aef35ca275d02"
+      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -29,11 +28,6 @@
       "scope": "mixed",
       "pending_parts": [
         "routes[POST /v1/host/memory/snapshot/renew]"
-      ],
-      "rulings": [
-        "E03",
-        "E05",
-        "E35"
       ]
     },
     {
@@ -84,9 +78,6 @@
       "scope": "dependency",
       "needed_by": [
         "plan2:D-97"
-      ],
-      "rulings": [
-        "E35"
       ]
     },
     {
@@ -101,10 +92,7 @@
       ],
       "target_path": "conformance-vectors/phase2/http/schemas/ingest-trace.request.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E06"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N4-schema-ingest-trace.response",
@@ -118,10 +106,7 @@
       ],
       "target_path": "conformance-vectors/phase2/http/schemas/ingest-trace.response.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E23"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N4-schema-memory-promote-scope.request",
@@ -134,10 +119,7 @@
       ],
       "target_path": "conformance-vectors/phase2/http/schemas/memory-promote-scope.request.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E01"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N4-schema-memory-promote-scope.response",
@@ -161,10 +143,7 @@
       ],
       "target_path": "conformance-vectors/phase2/http/schemas/memory-promotion.request.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E01"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N4-schema-memory-promotion.response",
@@ -189,10 +168,7 @@
       "target_path": "conformance-vectors/phase2/http/schemas/memory-snapshot-renew.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "N4-schema-memory-snapshot.request",
@@ -204,10 +180,7 @@
       ],
       "target_path": "conformance-vectors/phase2/http/schemas/memory-snapshot.request.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E01"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N4-schema-memory-snapshot.response",
@@ -237,10 +210,7 @@
       ],
       "target_path": "conformance-vectors/phase2/http/schemas/prepare-v2.request.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E28"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N4-schema-prepare-v2.response",
@@ -336,11 +306,6 @@
       "blocked_by": "other norm task"
     },
     {
-      "id": "N4-P3",
-      "reason": "dev channel request structures",
-      "blocked_by": "other norm task"
-    },
-    {
       "id": "N4-P5",
       "reason": "idempotency payload_hash and snapshot request_digest vectors",
       "blocked_by": "N4-Q09"
@@ -372,8 +337,7 @@
         "另行登记"
       ],
       "handled_as": "按路径段下划线拼接，已列入",
-      "resolution": "ruled",
-      "ruling": "E05"
+      "resolution": "determined"
     },
     {
       "id": "N4-Q03",
@@ -399,8 +363,7 @@
         "必填"
       ],
       "handled_as": "可省略，缺省空数组",
-      "resolution": "ruled",
-      "ruling": "E28"
+      "resolution": "determined"
     },
     {
       "id": "N4-Q05",
@@ -414,8 +377,7 @@
         "发送方从严、服务端忽略"
       ],
       "handled_as": "十键必带；不适用位置不拒收",
-      "resolution": "ruled",
-      "ruling": "E06"
+      "resolution": "determined"
     },
     {
       "id": "N4-Q06",
@@ -520,8 +482,7 @@
         "忽略"
       ],
       "handled_as": "请求对象封闭，未知键拒收",
-      "resolution": "ruled",
-      "ruling": "E01"
+      "resolution": "determined"
     },
     {
       "id": "N4-Q14",

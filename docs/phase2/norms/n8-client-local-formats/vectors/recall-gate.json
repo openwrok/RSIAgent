@@ -117,6 +117,19 @@
         "consecutive_failures": 0
       },
       "sends_prepare": true
+    },
+    {
+      "name": "env_mismatch_after_failure",
+      "events": [
+        "failure",
+        "http_409_delivery_environment_mismatch"
+      ],
+      "after": {
+        "n": 1,
+        "attempts": 1,
+        "consecutive_failures": 1
+      },
+      "sends_prepare": true
     }
   ],
   "counter_cases": [

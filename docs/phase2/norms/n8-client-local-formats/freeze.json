@@ -1,10 +1,9 @@
 {
   "task": "n8-client-local-formats",
-  "ruling_note": "ruled 表示条文未写明，按授权裁决定稿，尚未并入规范",
   "source": {
     "spec_sha256": [
       "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "2beccfd16be96095521d9164591784e84176d670e0c9676cee9aef35ca275d02"
+      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -12,7 +11,7 @@
     {
       "id": "n8-cli",
       "path": "cli.json",
-      "sha256": "d1b7a35f74fdc2319272e2dd05b21c421909211bff69859ae0483dcbe43bc152",
+      "sha256": "ea64c27856d46c8f8f6d11df4c9b14fb3f96b667c7c0a408e56b86302d073916",
       "anchors": [
         "plan2:AM-22",
         "plan2:AM-24",
@@ -54,11 +53,6 @@
       "pending_parts": [
         "rsia serve (identity loading)",
         "rsia recall 与轨迹提交脱敏的规则文件尚不存在"
-      ],
-      "rulings": [
-        "E08",
-        "E34",
-        "E36"
       ]
     },
     {
@@ -186,10 +180,7 @@
         "record.body 事件行的序列化",
         "record.body 脱敏的规则文件尚不存在"
       ],
-      "scope": "indexed",
-      "rulings": [
-        "E35"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "n8-capture-batching",
@@ -282,7 +273,7 @@
     {
       "id": "n8-mcp-config-generic",
       "path": "vectors/mcp-config-generic.json",
-      "sha256": "6b5f80b95933f83ec0170b69d1399971776da5bcef6201a0adc843235b7cb13b",
+      "sha256": "ad86720fd8350236098460795b2dbb1db3c279e558b6e702c3bb5e294bdf9f00",
       "anchors": [
         "plan2:D-115",
         "plan2:RV-72",
@@ -291,10 +282,7 @@
       ],
       "target_path": "conformance-vectors/client-local-formats/vectors/mcp-config-generic.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E08"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "n8-path-normalization",
@@ -329,7 +317,7 @@
     {
       "id": "n8-recall-gate",
       "path": "vectors/recall-gate.json",
-      "sha256": "6b4ae9d24b78846f761ad585c09b6fb99eda1a84091900f925a674421c666bda",
+      "sha256": "bcf7b2e0d436c968b8e9eace0544d0a2d498462cd81d29c6f361a969958a2dc3",
       "anchors": [
         "plan2:RV-81",
         "plan2:RV-86",
@@ -385,9 +373,6 @@
         "plan2:RV-78",
         "plan2:RV-76",
         "plan2:RV-80"
-      ],
-      "rulings": [
-        "E32"
       ]
     },
     {
@@ -447,11 +432,7 @@
         "record.body 事件行的序列化",
         "record.body 脱敏的规则文件尚不存在"
       ],
-      "scope": "indexed",
-      "rulings": [
-        "E06",
-        "E35"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "n8-mcp-config-generic-hooks-schema",
@@ -463,10 +444,7 @@
       "target_path": "conformance-vectors/client-local-formats/vectors/mcp-config-generic-hooks.schema.json",
       "status": "candidate",
       "sha256": "89231cf38fde17f8e06d2b676aa3c405037ebfe951190299b037c21691aaed92",
-      "scope": "indexed",
-      "rulings": [
-        "E08"
-      ]
+      "scope": "indexed"
     }
   ],
   "pending": [
@@ -856,8 +834,7 @@
         "不限"
       ],
       "handled_as": "同 recall，只许回环，违者退出码 1",
-      "resolution": "ruled",
-      "ruling": "E36"
+      "resolution": "determined"
     },
     {
       "id": "n8-Q27",
@@ -911,8 +888,7 @@
         "不可公开，改用自造值"
       ],
       "handled_as": "不收原值，改用自造标识第 1 例",
-      "resolution": "ruled",
-      "ruling": "E32"
+      "resolution": "determined"
     },
     {
       "id": "n8-Q30",
@@ -956,8 +932,7 @@
         "运行器自行拼装"
       ],
       "handled_as": "单行 JSON 字符串数组，末尾一个换行",
-      "resolution": "ruled",
-      "ruling": "E08"
+      "resolution": "determined"
     },
     {
       "id": "n8-Q33",
@@ -1011,8 +986,8 @@
         "原样写入",
         "不写入"
       ],
-      "handled_as": "钩子两命令按条文追加；桥命令不定",
-      "resolution": "not_frozen"
+      "handled_as": "给了就原样追加，次序同钩子命令",
+      "resolution": "determined"
     },
     {
       "id": "n8-Q37",
@@ -1039,8 +1014,8 @@
         "同 409 conflict，不计",
         "按失败计"
       ],
-      "handled_as": "不定",
-      "resolution": "not_frozen"
+      "handled_as": "两个 409 码都不计失败、不计 attempts",
+      "resolution": "determined"
     },
     {
       "id": "n8-Q39",

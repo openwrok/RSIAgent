@@ -619,6 +619,11 @@
         },
         {
           "code": "source_revoked",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "source_revoked",
           "landing": "job",
           "job_field": "error_code",
           "job_state": "failed"
@@ -926,28 +931,28 @@
   "listed_only": [
     {
       "name": "dev.channel.enable",
-      "status": "pending",
+      "status": "defined_elsewhere",
       "reason": "defined_in_other_package",
       "x_see": "n10a-dev-channel/operations.json",
       "scope": "indexed"
     },
     {
       "name": "dev.channel.disable",
-      "status": "pending",
+      "status": "defined_elsewhere",
       "reason": "defined_in_other_package",
       "x_see": "n10a-dev-channel/operations.json",
       "scope": "indexed"
     },
     {
       "name": "meta.start",
-      "status": "pending",
+      "status": "defined_elsewhere",
       "reason": "defined_in_other_package",
       "x_see": "n10b-meta-trial/operations.json",
       "scope": "indexed"
     },
     {
       "name": "exploration.step",
-      "status": "pending",
+      "status": "defined_elsewhere",
       "reason": "defined_in_other_package",
       "x_see": "n10b-meta-trial/operations.json",
       "scope": "indexed"

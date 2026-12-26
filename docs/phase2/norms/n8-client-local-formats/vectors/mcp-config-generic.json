@@ -50,6 +50,54 @@
         "--scope",
         "proj:00000000000000000000000000000000"
       ]
+    },
+    {
+      "name": "with_bank_id",
+      "inputs": {
+        "endpoint": "http://127.0.0.1:7788",
+        "token_file": "/tmp/fake dir/fake agent token.txt",
+        "scope": [],
+        "bank_id": "bank_vec"
+      },
+      "stdout": "[\"rsia\",\"mcp-bridge\",\"--tool\",\"generic\",\"--endpoint\",\"http://127.0.0.1:7788\",\"--token-file\",\"/tmp/fake dir/fake agent token.txt\",\"--bank-id\",\"bank_vec\"]\n",
+      "argv": [
+        "rsia",
+        "mcp-bridge",
+        "--tool",
+        "generic",
+        "--endpoint",
+        "http://127.0.0.1:7788",
+        "--token-file",
+        "/tmp/fake dir/fake agent token.txt",
+        "--bank-id",
+        "bank_vec"
+      ]
+    },
+    {
+      "name": "with_bank_id_and_scope",
+      "inputs": {
+        "endpoint": "http://127.0.0.1:7788",
+        "token_file": "/tmp/fake dir/fake agent token.txt",
+        "scope": [
+          "proj:00000000000000000000000000000000"
+        ],
+        "bank_id": "bank_vec"
+      },
+      "stdout": "[\"rsia\",\"mcp-bridge\",\"--tool\",\"generic\",\"--endpoint\",\"http://127.0.0.1:7788\",\"--token-file\",\"/tmp/fake dir/fake agent token.txt\",\"--bank-id\",\"bank_vec\",\"--scope\",\"proj:00000000000000000000000000000000\"]\n",
+      "argv": [
+        "rsia",
+        "mcp-bridge",
+        "--tool",
+        "generic",
+        "--endpoint",
+        "http://127.0.0.1:7788",
+        "--token-file",
+        "/tmp/fake dir/fake agent token.txt",
+        "--bank-id",
+        "bank_vec",
+        "--scope",
+        "proj:00000000000000000000000000000000"
+      ]
     }
   ],
   "reject_cases": [

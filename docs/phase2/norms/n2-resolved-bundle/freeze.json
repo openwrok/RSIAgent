@@ -3,7 +3,7 @@
   "source": {
     "spec_sha256": [
       "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "2beccfd16be96095521d9164591784e84176d670e0c9676cee9aef35ca275d02"
+      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -57,15 +57,12 @@
       "scope": "dependency",
       "needed_by": [
         "plan2:AM-48"
-      ],
-      "rulings": [
-        "E07"
       ]
     },
     {
       "id": "release-candidate.v3",
       "path": "schemas/release-candidate.v3.schema.json",
-      "sha256": "e12163bbd7442130a71af3ab5f5bcf6467e6bce5d7b38b62e770b4b60ce05f85",
+      "sha256": "9e7c07f1c3ae414550d9b24c892651fca59e22ad2d95f09f05472b2f0cf0993b",
       "anchors": [
         "plan2:D-81",
         "plan2:RV-45",
@@ -91,10 +88,7 @@
       ],
       "target_path": "conformance-vectors/resolved-bundle/schema/resolved-bundle.v4.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E07"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "g1-v3-replay",
@@ -136,10 +130,7 @@
       ],
       "target_path": "conformance-vectors/resolved-bundle/g3-v4-with-policy.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E07"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "g4-v4-missing-ninth-origin",
@@ -193,10 +184,7 @@
       ],
       "target_path": "conformance-vectors/resolved-bundle/g7-ninth-inherit.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E07"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "g7-ninth-reset-to-baseline",
@@ -210,10 +198,7 @@
       ],
       "target_path": "conformance-vectors/resolved-bundle/g7-ninth-reset-to-baseline.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E07"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "g7-ninth-set-null",
@@ -227,10 +212,7 @@
       ],
       "target_path": "conformance-vectors/resolved-bundle/g7-ninth-set-null.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E07"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "g7-ninth-set-policy",
@@ -244,10 +226,7 @@
       ],
       "target_path": "conformance-vectors/resolved-bundle/g7-ninth-set-policy.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E07"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "x1-v3-parent-v4-child",
@@ -320,7 +299,7 @@
     {
       "id": "dev-authenticated-bundle.v1",
       "path": "schemas/dev-authenticated-bundle.v1.schema.json",
-      "sha256": "91fe2a077f349594a91cf043fe19e157c58ab7caae8ce934bcb9864afb7847eb",
+      "sha256": "063d7bfed60a35235e5a8c58518a692154793626052fc38ed9aa60e48020d38d",
       "anchors": [
         "plan2:D-122",
         "plan2:D-81"
@@ -332,9 +311,7 @@
         "plan2:D-122"
       ],
       "pending_parts": [
-        "input",
-        "original_parent",
-        "binding"
+        "binding 在开发态的各键取值"
       ]
     },
     {
@@ -354,7 +331,7 @@
     {
       "id": "x6-candidate-id",
       "path": "vectors/x6-candidate-id.json",
-      "sha256": "10f6868fef492119fa4e194189f099db66919bc6d208620922c97ec4439857f4",
+      "sha256": "3b6a2e1701d63d1ec24495562b56fad977721db787c25cf25627414e7ba1aba4",
       "anchors": [
         "plan2:D-122"
       ],
@@ -404,10 +381,10 @@
       ]
     },
     {
-      "id": "dev-credential-nested-types",
-      "reason": "开发态凭证内层的编译输入、父包与绑定类型没有字段定义",
+      "id": "dev-credential-binding-vector",
+      "reason": "开发态下绑定各键的取值与固定向量未定",
       "blocked_by": [
-        "开发态类型定义"
+        "实现开发态编译路径的 PR"
       ]
     }
   ],
@@ -423,9 +400,8 @@
         "按策略示例的声明次序",
         "按键名排序"
       ],
-      "resolution": "ruled",
-      "handled_as": "按 schema、bm25plus、max_delivered、max_context_bytes 次序入原像",
-      "ruling": "E07"
+      "resolution": "determined",
+      "handled_as": "按 schema、bm25plus、max_delivered、max_context_bytes 次序入原像"
     },
     {
       "id": "OQ-2",
@@ -508,23 +484,22 @@
         "比照正式类型改换开发态记录",
         "另行定义"
       ],
-      "resolution": "not_frozen",
-      "handled_as": "三处只约束为对象，不编字段"
+      "resolution": "determined",
+      "handled_as": "input 与 binding 用 v4 同一定义，original_parent 分 dev_root、dev_candidate 两支"
     },
     {
       "id": "OQ-8",
       "anchors": [
         "plan2:D-122"
       ],
-      "question": "直接暂存被拒的两种情形（无步骤写入的步骤形 id；步骤 id 而内容不同）对外返回什么",
+      "question": "直接暂存沿用步骤所给 id 但内容不同时返回什么错误码",
       "readings": [
-        "带错误码",
-        "不带错误码"
+        "拒绝且不带码",
+        "400 invalid_input"
       ],
-      "resolution": "not_frozen",
-      "handled_as": "只写被拒与零写入；后一种不出用例"
+      "resolution": "determined",
+      "handled_as": "拒绝、零写入，应答只有 status=refused"
     }
   ],
-  "scope_note": "冻结范围口径见 plan2:D-103；逐条看 scope",
-  "ruling_note": "ruled 表示条文未写明，按授权裁决定稿，尚未并入规范"
+  "scope_note": "冻结范围口径见 plan2:D-103；逐条看 scope"
 }

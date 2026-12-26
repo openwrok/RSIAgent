@@ -86,6 +86,22 @@
       ],
       "answer_file_utf8": "a\n",
       "score": 0
+    },
+    {
+      "name": "vtab_before_not_stripped",
+      "outputs": [
+        "ANSWER:\u000ba"
+      ],
+      "answer_file_utf8": "a\n",
+      "score": 0
+    },
+    {
+      "name": "vtab_after_not_stripped",
+      "outputs": [
+        "ANSWER: a\u000b"
+      ],
+      "answer_file_utf8": "a\n",
+      "score": 0
     }
   ],
   "answer_file_cases": [
