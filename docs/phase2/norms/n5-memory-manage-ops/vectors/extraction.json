@@ -2,7 +2,8 @@
   "x-anchors": [
     "plan2:AM-11",
     "plan2:RV-69",
-    "plan2:D-64"
+    "plan2:D-64",
+    "plan2:D-121"
   ],
   "x-note": "诊断行由输入给定；见 N5-Q10、Q11",
   "gate": [
@@ -451,6 +452,207 @@
       ],
       "has_diff_attachment": false,
       "candidates": []
+    },
+    {
+      "name": "edit_before_last_failure_no_fix",
+      "executions": [
+        {
+          "at": 1,
+          "command": "make",
+          "outcome": "error",
+          "exit_code": 1,
+          "diagnostic_lines": [
+            "error: a"
+          ]
+        },
+        {
+          "at": 3,
+          "command": "make",
+          "outcome": "error",
+          "exit_code": 1,
+          "diagnostic_lines": [
+            "error: b"
+          ]
+        },
+        {
+          "at": 4,
+          "command": "make",
+          "outcome": "ok",
+          "exit_code": 0,
+          "diagnostic_lines": []
+        }
+      ],
+      "edits": [
+        {
+          "at": 2,
+          "path": "a.c"
+        }
+      ],
+      "has_diff_attachment": false,
+      "candidates": [
+        {
+          "family": "command",
+          "subject": "make",
+          "qualifier": null,
+          "failed": false,
+          "narrative_summary": "command: make -> exit 0"
+        }
+      ]
+    },
+    {
+      "name": "earlier_failure_ignored",
+      "executions": [
+        {
+          "at": 1,
+          "command": "make",
+          "outcome": "error",
+          "exit_code": 1,
+          "diagnostic_lines": [
+            "error: a"
+          ]
+        },
+        {
+          "at": 3,
+          "command": "make",
+          "outcome": "error",
+          "exit_code": 1,
+          "diagnostic_lines": [
+            "error: b"
+          ]
+        },
+        {
+          "at": 5,
+          "command": "make",
+          "outcome": "ok",
+          "exit_code": 0,
+          "diagnostic_lines": []
+        }
+      ],
+      "edits": [
+        {
+          "at": 2,
+          "path": "a.c"
+        },
+        {
+          "at": 4,
+          "path": "b.c"
+        }
+      ],
+      "has_diff_attachment": false,
+      "candidates": [
+        {
+          "family": "fix",
+          "subject": "make",
+          "qualifier": "error: b",
+          "narrative_summary": "fix: make | was: error: b | changed: b.c"
+        },
+        {
+          "family": "command",
+          "subject": "make",
+          "qualifier": null,
+          "failed": false,
+          "narrative_summary": "command: make -> exit 0"
+        }
+      ]
+    },
+    {
+      "name": "edit_outside_pair_no_fix",
+      "executions": [
+        {
+          "at": 2,
+          "command": "make",
+          "outcome": "ok",
+          "exit_code": 0,
+          "diagnostic_lines": []
+        },
+        {
+          "at": 4,
+          "command": "make",
+          "outcome": "error",
+          "exit_code": 1,
+          "diagnostic_lines": [
+            "error: a"
+          ]
+        }
+      ],
+      "edits": [
+        {
+          "at": 3,
+          "path": "a.c"
+        }
+      ],
+      "has_diff_attachment": false,
+      "candidates": [
+        {
+          "family": "command",
+          "subject": "make",
+          "qualifier": null,
+          "failed": true
+        }
+      ]
+    },
+    {
+      "name": "same_signal_keeps_last",
+      "executions": [
+        {
+          "at": 1,
+          "command": "make",
+          "outcome": "error",
+          "exit_code": 1,
+          "diagnostic_lines": [
+            "error: a"
+          ]
+        },
+        {
+          "at": 3,
+          "command": "make",
+          "outcome": "ok",
+          "exit_code": 0,
+          "diagnostic_lines": []
+        },
+        {
+          "at": 4,
+          "command": "make",
+          "outcome": "error",
+          "exit_code": 1,
+          "diagnostic_lines": [
+            "error: a"
+          ]
+        },
+        {
+          "at": 6,
+          "command": "make",
+          "outcome": "ok",
+          "exit_code": 0,
+          "diagnostic_lines": []
+        }
+      ],
+      "edits": [
+        {
+          "at": 2,
+          "path": "x.c"
+        },
+        {
+          "at": 5,
+          "path": "y.c"
+        }
+      ],
+      "has_diff_attachment": false,
+      "candidates": [
+        {
+          "family": "fix",
+          "subject": "make",
+          "qualifier": "error: a",
+          "narrative_summary": "fix: make | was: error: a | changed: y.c"
+        },
+        {
+          "family": "command",
+          "subject": "make",
+          "qualifier": null,
+          "failed": false,
+          "narrative_summary": "command: make -> exit 0"
+        }
+      ]
     }
   ],
   "cap": [
@@ -505,7 +707,67 @@
       "gap_reasons": [
         "candidates_truncated:4"
       ]
+    },
+    {
+      "name": "recheck_drops_before_cap",
+      "count_by_class": {
+        "fix": 0,
+        "command_failed": 0,
+        "command_succeeded": 0,
+        "path": 20
+      },
+      "recheck_hits_by_class": {
+        "path": 3
+      },
+      "kept_by_class": {
+        "fix": 0,
+        "command_failed": 0,
+        "command_succeeded": 0,
+        "path": 16
+      },
+      "gap_reasons": [
+        "candidates_truncated:1"
+      ]
+    },
+    {
+      "name": "recheck_leaves_under_cap",
+      "count_by_class": {
+        "fix": 0,
+        "command_failed": 0,
+        "command_succeeded": 0,
+        "path": 18
+      },
+      "recheck_hits_by_class": {
+        "path": 2
+      },
+      "kept_by_class": {
+        "fix": 0,
+        "command_failed": 0,
+        "command_succeeded": 0,
+        "path": 16
+      },
+      "gap_reasons": []
+    },
+    {
+      "name": "dedup_before_cap",
+      "count_by_class": {
+        "fix": 0,
+        "command_failed": 0,
+        "command_succeeded": 0,
+        "path": 18
+      },
+      "duplicates_by_class": {
+        "path": 2
+      },
+      "kept_by_class": {
+        "fix": 0,
+        "command_failed": 0,
+        "command_succeeded": 0,
+        "path": 16
+      },
+      "gap_reasons": []
     }
   ],
-  "x-note_shorthand": "省略的键视同 null，仅为向量简写"
+  "x-note_shorthand": "省略的键视同 null，仅为向量简写",
+  "x-note_cap": "gap_reasons 只列截断项"
 }

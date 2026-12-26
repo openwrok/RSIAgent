@@ -3,6 +3,7 @@
   "title": "development-edit-template-register.request",
   "x-anchors": [
     "plan2:D-107",
+    "plan2:D-123",
     "plan2:RV-26"
   ],
   "type": "object",
@@ -14,10 +15,17 @@
   "properties": {
     "request_key": {
       "type": "string",
-      "x-note": "长度与字符集见 N5-Q02"
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "not": {
+        "pattern": "[\\r\\n]"
+      }
     },
     "template": {
       "$ref": "urn:rsia:n5:skill-edit-batch"
     }
-  }
+  },
+  "x-note": "template 与 bind 二选一；本份为 template 形式",
+  "x-see": "n10a-dev-channel/schemas/development-edit-template-register.bind.request.schema.json"
 }

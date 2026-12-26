@@ -25,6 +25,6 @@
       "type": "string"
     }
   },
-  "x-note": "未知键处置见 N5-Q01",
+  "x-note": "记录与响应的未知键：条文未写",
   "x-file": "governance/memory-tripwire.toml"
 }

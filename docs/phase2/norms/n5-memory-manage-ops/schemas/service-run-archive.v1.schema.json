@@ -43,42 +43,42 @@
         "string",
         "null"
       ],
-      "x-note": "缺省时省略；显式 null 见 N5-Q01b"
+      "x-note": "缺省时省略；显式 null 条文未写"
     },
     "ingress": {
       "type": [
         "string",
         "null"
       ],
-      "x-note": "缺省时省略；显式 null 见 N5-Q01b"
+      "x-note": "缺省时省略；显式 null 条文未写"
     },
     "host_registration": {
       "type": [
         "string",
         "null"
       ],
-      "x-note": "缺省时省略；显式 null 见 N5-Q01b"
+      "x-note": "缺省时省略；显式 null 条文未写"
     },
     "session_id": {
       "type": [
         "string",
         "null"
       ],
-      "x-note": "缺省时省略；显式 null 见 N5-Q01b"
+      "x-note": "缺省时省略；显式 null 条文未写"
     },
     "host_model": {
       "type": [
         "string",
         "null"
       ],
-      "x-note": "缺省时省略；显式 null 见 N5-Q01b"
+      "x-note": "缺省时省略；显式 null 条文未写"
     },
     "eval_arm_sha256": {
       "type": [
         "string",
         "null"
       ],
-      "x-note": "缺省时省略；显式 null 见 N5-Q01b"
+      "x-note": "缺省时省略；显式 null 条文未写"
     }
   },
   "x-see": "n4-http-routes/schemas/prepare-v2.response.schema.json",
