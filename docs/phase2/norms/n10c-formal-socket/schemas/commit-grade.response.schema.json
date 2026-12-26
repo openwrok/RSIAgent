@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "commit-grade.response.schema.json",
+  "title": "commit-grade.response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "grader_receipt_id",
+    "grade_capture_id",
+    "ticket_lifecycle"
+  ],
+  "properties": {
+    "grader_receipt_id": {
+      "type": "string",
+      "maxLength": 46,
+      "pattern": "^formal-grader-[0-9a-f]{32}(?![\\s\\S])"
+    },
+    "grade_capture_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 45,
+          "pattern": "^formal-grade-[0-9a-f]{32}(?![\\s\\S])"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ticket_lifecycle": {
+      "enum": [
+        "reserved",
+        "running",
+        "ready_for_final",
+        "stop_requested",
+        "draining",
+        "early_stopped",
+        "complete_batch",
+        "invalid"
+      ]
+    }
+  }
+}

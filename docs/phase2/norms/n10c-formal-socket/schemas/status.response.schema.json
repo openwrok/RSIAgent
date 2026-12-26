@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "status.response.schema.json",
+  "title": "status.response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "serving_principal_uid",
+    "uid_bindings",
+    "ticket",
+    "pointer"
+  ],
+  "properties": {
+    "serving_principal_uid": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "uid_bindings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "engine",
+        "host",
+        "grader",
+        "administrator"
+      ],
+      "properties": {
+        "engine": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "host": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "grader": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "administrator": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      }
+    },
+    "ticket": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "lifecycle",
+            "targets_planned",
+            "sides_executed",
+            "targets_graded",
+            "root_sealed",
+            "cost_recorded",
+            "report_id"
+          ],
+          "properties": {
+            "lifecycle": {
+              "enum": [
+                "reserved",
+                "running",
+                "ready_for_final",
+                "stop_requested",
+                "draining",
+                "early_stopped",
+                "complete_batch",
+                "invalid"
+              ]
+            },
+            "targets_planned": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sides_executed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "targets_graded": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "root_sealed": {
+              "type": "boolean"
+            },
+            "cost_recorded": {
+              "type": "boolean"
+            },
+            "report_id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 128,
+                  "x-maxBytes": 128,
+                  "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "pointer": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "profile_id",
+            "pointer_epoch",
+            "active_release_id"
+          ],
+          "properties": {
+            "profile_id": {
+              "type": "string",
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+            },
+            "pointer_epoch": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            },
+            "active_release_id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 128,
+                  "x-maxBytes": 128,
+                  "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}

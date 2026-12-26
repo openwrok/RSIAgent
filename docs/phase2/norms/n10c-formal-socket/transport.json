@@ -1,0 +1,34 @@
+{
+  "schema": "rsia.norms.formal_socket_transport.v1",
+  "max_request_frame_bytes": {
+    "commit_execution": 5242880,
+    "record_cost": 2097152,
+    "other": 1048576
+  },
+  "pre_parse_limit_by_peer": {
+    "host": 5242880,
+    "other": 1048576
+  },
+  "max_response_frame_bytes": 1048576,
+  "connections_per_window": {
+    "minimum": 1,
+    "maximum": 64
+  },
+  "commands_per_connection": 1,
+  "accept_idle_timeout_seconds": 300,
+  "frame_read_timeout_seconds": 30,
+  "lease_seconds": {
+    "minimum": 3600,
+    "maximum": 86400,
+    "min_remaining_before_dispatch": 600
+  },
+  "pre_auth_failure": "close_without_frame",
+  "pre_auth_frame_exception": "formal_peer_role_mismatch",
+  "not_socket_parameters": {
+    "host_to_model_provider": {
+      "connect_retry_max_before_any_byte": 5,
+      "same_dispatch_id": true,
+      "x-note": "Host 连模型供应端的重试，不是本套接字的参数"
+    }
+  }
+}

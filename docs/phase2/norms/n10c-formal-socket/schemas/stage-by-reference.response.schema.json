@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "stage-by-reference.response.schema.json",
+  "title": "stage-by-reference.response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "candidate_id",
+    "candidate_record_digest",
+    "principal_action_id"
+  ],
+  "properties": {
+    "candidate_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "candidate_record_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "principal_action_id": {
+      "type": "string",
+      "maxLength": 81,
+      "pattern": "^principal-action-[0-9a-f]{64}(?![\\s\\S])"
+    }
+  }
+}

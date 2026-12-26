@@ -1,0 +1,192 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "capture-cost.response.schema.json",
+  "title": "capture-cost.response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "request",
+    "request_digest",
+    "meter"
+  ],
+  "properties": {
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "namespace",
+        "ticket_id",
+        "episode_id",
+        "billing_scope",
+        "root_budget_id",
+        "root_snapshot_digest",
+        "host_registration_id",
+        "call_count",
+        "dispatch_group_count",
+        "stage_totals"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.episode_resource_measurement_request.v1"
+        },
+        "namespace": {
+          "type": "string",
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+        },
+        "ticket_id": {
+          "type": "string",
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+        },
+        "episode_id": {
+          "type": "string",
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+        },
+        "billing_scope": {
+          "type": "string",
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+        },
+        "root_budget_id": {
+          "type": "string",
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+        },
+        "root_snapshot_digest": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "host_registration_id": {
+          "type": "string",
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+        },
+        "call_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "dispatch_group_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "stage_totals": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "stage",
+              "call_count",
+              "known_actual_micros",
+              "finalized_actual_micros",
+              "held_reservation_micros",
+              "unknown_actual_call_count"
+            ],
+            "properties": {
+              "stage": {
+                "enum": [
+                  "reflection",
+                  "merge",
+                  "ranking",
+                  "development_execution",
+                  "development_scoring",
+                  "practice",
+                  "consolidation",
+                  "guidance",
+                  "task_execution",
+                  "candidate_generation",
+                  "formal_evaluation",
+                  "curriculum",
+                  "meta_evaluation",
+                  "history_collection",
+                  "storage_cpu",
+                  "gray_operations",
+                  "human_review"
+                ]
+              },
+              "call_count": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 18446744073709551615
+              },
+              "known_actual_micros": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])"
+              },
+              "finalized_actual_micros": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])"
+              },
+              "held_reservation_micros": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)(?![\\s\\S])"
+              },
+              "unknown_actual_call_count": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 18446744073709551615
+              }
+            }
+          }
+        }
+      },
+      "x-source": "crates/evo-engine/src/formal_authority.rs:5192@df5fc78"
+    },
+    "request_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "meter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "endpoint",
+        "credential_environment_key",
+        "credential_principal",
+        "instrumentation_code_digest"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+        },
+        "endpoint": {
+          "type": "string",
+          "pattern": "^https://[^@]*(?![\\s\\S])"
+        },
+        "credential_environment_key": {
+          "type": "string",
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+        },
+        "credential_principal": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "instrumentation_code_digest": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  }
+}

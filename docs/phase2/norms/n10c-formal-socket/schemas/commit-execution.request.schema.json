@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "commit-execution.request.schema.json",
+  "title": "commit-execution.request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "operation",
+    "ticket_id",
+    "target_id",
+    "side",
+    "dispatch_id",
+    "latency_micros",
+    "client_code_digest",
+    "client_workspace",
+    "outcome"
+  ],
+  "properties": {
+    "operation": {
+      "const": "commit_execution"
+    },
+    "ticket_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "target_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "side": {
+      "enum": [
+        "candidate",
+        "baseline"
+      ]
+    },
+    "dispatch_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "latency_micros": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "client_code_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "client_workspace": {
+      "type": "string"
+    },
+    "outcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "response_utf8"
+          ],
+          "properties": {
+            "kind": {
+              "const": "response"
+            },
+            "response_utf8": {
+              "type": "string",
+              "maxLength": 2097152,
+              "x-maxBytes": 2097152
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "failed"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

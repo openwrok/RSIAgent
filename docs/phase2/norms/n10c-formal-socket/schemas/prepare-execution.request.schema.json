@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "prepare-execution.request.schema.json",
+  "title": "prepare-execution.request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "operation",
+    "ticket_id",
+    "target_id",
+    "side",
+    "mandatory_context",
+    "task_input_utf8",
+    "max_cost_micros",
+    "lease_seconds",
+    "client_code_digest",
+    "client_workspace"
+  ],
+  "properties": {
+    "operation": {
+      "const": "prepare_execution"
+    },
+    "ticket_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "target_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "side": {
+      "enum": [
+        "candidate",
+        "baseline"
+      ]
+    },
+    "mandatory_context": {
+      "type": "string",
+      "x-source": "crates/evo-engine/src/model.rs:610@df5fc78"
+    },
+    "task_input_utf8": {
+      "type": "string",
+      "pattern": "[^\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+      "not": {
+        "pattern": "\\u0000"
+      },
+      "maxLength": 131072,
+      "x-maxBytes": 131072
+    },
+    "max_cost_micros": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "lease_seconds": {
+      "type": "integer",
+      "minimum": 3600,
+      "maximum": 86400
+    },
+    "client_code_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "client_workspace": {
+      "type": "string"
+    }
+  }
+}

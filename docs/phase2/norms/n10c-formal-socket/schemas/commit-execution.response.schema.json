@@ -1,0 +1,172 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "commit-execution.response.schema.json",
+  "title": "commit-execution.response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "receipt_id",
+    "capture_id",
+    "call_state",
+    "response_usable",
+    "block_reason"
+  ],
+  "properties": {
+    "receipt_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 49,
+          "pattern": "^formal-execution-[0-9a-f]{32}(?![\\s\\S])"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "capture_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 47,
+          "pattern": "^formal-capture-[0-9a-f]{32}(?![\\s\\S])"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "call_state": {
+      "enum": [
+        "finalized",
+        "uncertain"
+      ]
+    },
+    "response_usable": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "block_reason": {
+      "anyOf": [
+        {
+          "enum": [
+            "lease_expired",
+            "root_stopped",
+            "dispatch_group_stopped",
+            "source_revoked",
+            "budget_sources_unverifiable",
+            "e16_source_unavailable",
+            "cost_overrun",
+            "formal_capture_exceeds_ledger_bound",
+            "charge_pricing_identity_mismatch",
+            "cost_accounting_overflow"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "receipt_id": {
+          "type": "string",
+          "maxLength": 49,
+          "pattern": "^formal-execution-[0-9a-f]{32}(?![\\s\\S])"
+        },
+        "capture_id": {
+          "type": "string",
+          "maxLength": 47,
+          "pattern": "^formal-capture-[0-9a-f]{32}(?![\\s\\S])"
+        },
+        "call_state": {
+          "const": "finalized"
+        },
+        "response_usable": {
+          "const": true
+        },
+        "block_reason": {
+          "type": "null"
+        }
+      }
+    },
+    {
+      "properties": {
+        "receipt_id": {
+          "type": "null"
+        },
+        "capture_id": {
+          "type": "null"
+        },
+        "call_state": {
+          "const": "finalized"
+        },
+        "response_usable": {
+          "const": false
+        },
+        "block_reason": {
+          "enum": [
+            "lease_expired",
+            "root_stopped",
+            "dispatch_group_stopped",
+            "source_revoked",
+            "budget_sources_unverifiable",
+            "e16_source_unavailable",
+            "cost_overrun",
+            "formal_capture_exceeds_ledger_bound"
+          ]
+        }
+      }
+    },
+    {
+      "properties": {
+        "receipt_id": {
+          "type": "null"
+        },
+        "capture_id": {
+          "type": "null"
+        },
+        "call_state": {
+          "const": "uncertain"
+        },
+        "response_usable": {
+          "const": false
+        },
+        "block_reason": {
+          "enum": [
+            "charge_pricing_identity_mismatch",
+            "cost_accounting_overflow",
+            "formal_capture_exceeds_ledger_bound"
+          ]
+        }
+      }
+    },
+    {
+      "properties": {
+        "receipt_id": {
+          "type": "null"
+        },
+        "capture_id": {
+          "type": "null"
+        },
+        "call_state": {
+          "const": "uncertain"
+        },
+        "response_usable": {
+          "type": "null"
+        },
+        "block_reason": {
+          "type": "null"
+        }
+      }
+    }
+  ]
+}

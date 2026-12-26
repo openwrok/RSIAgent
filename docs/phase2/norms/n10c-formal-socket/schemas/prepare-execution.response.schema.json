@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "prepare-execution.response.schema.json",
+  "title": "prepare-execution.response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "call_id",
+    "dispatch_id",
+    "new_dispatch",
+    "projection",
+    "model_digest",
+    "provider_registration"
+  ],
+  "properties": {
+    "call_id": {
+      "type": "string",
+      "maxLength": 44,
+      "pattern": "^formal-call-[0-9a-f]{32}(?![\\s\\S])"
+    },
+    "dispatch_id": {
+      "type": "string"
+    },
+    "new_dispatch": {
+      "type": "boolean"
+    },
+    "projection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bundle_digest",
+        "instructions",
+        "tools"
+      ],
+      "properties": {
+        "bundle_digest": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "instructions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "x-source": "crates/evo-core/src/contract.rs:654@df5fc78"
+    },
+    "model_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "provider_registration": {
+      "$ref": "registered-external-provider.v3.schema.json"
+    }
+  }
+}

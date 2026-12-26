@@ -1,0 +1,200 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "formal-principal-set-observation.v2.schema.json",
+  "title": "formal-principal-set-observation.v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "schema_version",
+    "namespace",
+    "host_digest",
+    "principals",
+    "serving_pid",
+    "serving_uid",
+    "serving_executable_digest",
+    "serving_workspace"
+  ],
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "rsia.formal_principal_set_observation.v2"
+    },
+    "namespace": {
+      "type": "string"
+    },
+    "host_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "principals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "schema_version",
+        "namespace",
+        "host_registration_id",
+        "version",
+        "host",
+        "grader",
+        "administrator",
+        "worker"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "schema_version": {
+          "const": "rsia.registered_formal_principals.v1"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "host_registration_id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "host": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "uid",
+            "actor",
+            "principal",
+            "credential_digest"
+          ],
+          "properties": {
+            "uid": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "actor": {
+              "type": "string"
+            },
+            "principal": {
+              "type": "string"
+            },
+            "credential_digest": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        "grader": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "uid",
+            "actor",
+            "principal",
+            "credential_digest"
+          ],
+          "properties": {
+            "uid": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "actor": {
+              "type": "string"
+            },
+            "principal": {
+              "type": "string"
+            },
+            "credential_digest": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        "administrator": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "uid",
+            "actor",
+            "principal",
+            "credential_digest"
+          ],
+          "properties": {
+            "uid": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "actor": {
+              "type": "string"
+            },
+            "principal": {
+              "type": "string"
+            },
+            "credential_digest": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        "worker": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "uid",
+            "actor",
+            "principal",
+            "credential_digest"
+          ],
+          "properties": {
+            "uid": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "actor": {
+              "type": "string"
+            },
+            "principal": {
+              "type": "string"
+            },
+            "credential_digest": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        }
+      },
+      "x-source": "crates/evo-engine/src/formal_authority.rs:1369@df5fc78"
+    },
+    "serving_pid": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "serving_uid": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "serving_executable_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "serving_workspace": {
+      "type": "string"
+    }
+  },
+  "x-capacity": "external_services"
+}

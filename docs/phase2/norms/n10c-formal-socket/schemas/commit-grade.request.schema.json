@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "commit-grade.request.schema.json",
+  "title": "commit-grade.request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "operation",
+    "ticket_id",
+    "target_id",
+    "candidate_execution_receipt_id",
+    "baseline_execution_receipt_id",
+    "client_code_digest",
+    "client_workspace"
+  ],
+  "properties": {
+    "operation": {
+      "const": "commit_grade"
+    },
+    "ticket_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "target_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "candidate_execution_receipt_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "baseline_execution_receipt_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "client_code_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "client_workspace": {
+      "type": "string"
+    }
+  }
+}

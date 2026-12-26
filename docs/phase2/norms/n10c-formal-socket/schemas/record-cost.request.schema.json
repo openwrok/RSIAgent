@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "record-cost.request.schema.json",
+  "title": "record-cost.request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "operation",
+    "ticket_id",
+    "profile_registration_id",
+    "meter_response_utf8",
+    "client_code_digest",
+    "client_workspace"
+  ],
+  "properties": {
+    "operation": {
+      "const": "record_cost"
+    },
+    "ticket_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "profile_registration_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "meter_response_utf8": {
+      "type": "string",
+      "maxLength": 524288,
+      "x-maxBytes": 524288
+    },
+    "client_code_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "client_workspace": {
+      "type": "string"
+    }
+  }
+}

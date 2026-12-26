@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "seal-budget.response.schema.json",
+  "title": "seal-budget.response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "sealed_at",
+    "snapshot_digest",
+    "monetary_complete",
+    "call_count"
+  ],
+  "properties": {
+    "sealed_at": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807
+    },
+    "snapshot_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "monetary_complete": {
+      "type": "boolean"
+    },
+    "call_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    }
+  },
+  "x-source": "crates/evo-storage/src/budget.rs:1076@df5fc78"
+}

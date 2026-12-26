@@ -1,0 +1,822 @@
+{
+  "task": "N10-formal-socket",
+  "source": {
+    "spec_sha256": [
+      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
+      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
+    ],
+    "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
+  },
+  "items": [
+    {
+      "id": "N10C-schema-capture-cost.request",
+      "path": "schemas/capture-cost.request.schema.json",
+      "sha256": "12b92a484a33d56db7d5aedf179c2cc799543bbb6b09c87b763be544dfada615",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-23",
+        "plan2:RV-27"
+      ],
+      "target_path": "conformance-vectors/formal-socket/capture-cost.request.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-capture-cost.response",
+      "path": "schemas/capture-cost.response.schema.json",
+      "sha256": "11360d8881e0288a49f5d4d287c9508ca906b8b5f6c7fb178b5b689a78e30a3d",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-23",
+        "plan2:RV-27"
+      ],
+      "target_path": "conformance-vectors/formal-socket/capture-cost.response.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-commit-execution.request",
+      "path": "schemas/commit-execution.request.schema.json",
+      "sha256": "8286d935a93214ac630829c36f8b42432c72309ca8438ad3e39bcbdabc6a2d4a",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-27"
+      ],
+      "target_path": "conformance-vectors/formal-socket/commit-execution.request.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-commit-execution.response",
+      "path": "schemas/commit-execution.response.schema.json",
+      "sha256": "4ca8e167059bac72943c987eb211243426ea069f06e87548df65001e74ed04ad",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-27"
+      ],
+      "target_path": "conformance-vectors/formal-socket/commit-execution.response.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-commit-grade.request",
+      "path": "schemas/commit-grade.request.schema.json",
+      "sha256": "9e665aef578b4131af0168ea1a63c2d4028c36da609377b0563427afffd41b3f",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-24"
+      ],
+      "target_path": "conformance-vectors/formal-socket/commit-grade.request.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-commit-grade.response",
+      "path": "schemas/commit-grade.response.schema.json",
+      "sha256": "15b72b272c141a5063dfd8338892bb0e83b51b84c6f23b040710caff8ec25d1d",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-24"
+      ],
+      "target_path": "conformance-vectors/formal-socket/commit-grade.response.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-complete-envelope",
+      "path": "schemas/complete-envelope.schema.json",
+      "sha256": "4ce9d9e8d5c97ce491a22d65f96157f19cd8001c6a38ca829d9c0d7134aa2546",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43"
+      ],
+      "target_path": "conformance-vectors/formal-socket/complete-envelope.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-finalize.request",
+      "path": "schemas/finalize.request.schema.json",
+      "sha256": "7604ee0021549ebd3450ee36f85dbacd00733b9bd14c7349f4dd332a0dc88e57",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:AM-52"
+      ],
+      "target_path": "conformance-vectors/formal-socket/finalize.request.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-finalize.response",
+      "path": "schemas/finalize.response.schema.json",
+      "sha256": "2975122809a9900b613095cb43b6abecafee8c8dd98f953812cae053ed831c2a",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:AM-52"
+      ],
+      "target_path": "conformance-vectors/formal-socket/finalize.response.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-formal-principal-set-observation.v2",
+      "path": "schemas/formal-principal-set-observation.v2.schema.json",
+      "sha256": "db713d1d5cf1735af4f90841dfd03276a957e5ba4ce2b16fecfaba86b770ee7a",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:D-68"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-formal-registration-version.v1",
+      "path": "schemas/formal-registration-version.v1.schema.json",
+      "sha256": "3d89cba69fb21b0f1683be4fb9b4b183e636c3a75d610ee0d71e53a7e6ccee11",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:D-124",
+        "plan2:UV-38",
+        "plan2:UV-39"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-instance-kind.v1",
+      "path": "schemas/instance-kind.v1.schema.json",
+      "sha256": "584d82ab7db96d72c1517bbde553c7d4bfeb3bc410792d1dc6340214214a92d9",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:D-36"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-operator-envelope",
+      "path": "schemas/operator-envelope.schema.json",
+      "sha256": "8281537f510aca6fb8086a0528cd7bcfb964b59b525d971bfd1d4be2718a6f1d",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43"
+      ],
+      "target_path": "conformance-vectors/formal-socket/operator-envelope.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-prepare-execution.request",
+      "path": "schemas/prepare-execution.request.schema.json",
+      "sha256": "33aef3b00059231d78f98581e72df102cd06fceb479ce390082277c8c06ec567",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-27",
+        "plan2:UV-33"
+      ],
+      "target_path": "conformance-vectors/formal-socket/prepare-execution.request.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-prepare-execution.response",
+      "path": "schemas/prepare-execution.response.schema.json",
+      "sha256": "65ee12f97a6f9851d3f2bd37be9a37ee1e8e13c0b7404e2bfcc43fe9c5928c9e",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-27",
+        "plan2:UV-33"
+      ],
+      "target_path": "conformance-vectors/formal-socket/prepare-execution.response.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-prepare-grade.request",
+      "path": "schemas/prepare-grade.request.schema.json",
+      "sha256": "1430631e987af436a14ad3bfda8ca7c45dd3d78a3969829a485942ec0823bbec",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-24"
+      ],
+      "target_path": "conformance-vectors/formal-socket/prepare-grade.request.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-prepare-grade.response",
+      "path": "schemas/prepare-grade.response.schema.json",
+      "sha256": "3c2e1af9eae7159615e965d785e427ad7e8635077aa2d77f03afd22b564dcced",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-24"
+      ],
+      "target_path": "conformance-vectors/formal-socket/prepare-grade.response.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-record-cost.request",
+      "path": "schemas/record-cost.request.schema.json",
+      "sha256": "73b8ddc13d8b7436f0f60a9fa31d4ca179c2f8203e1b48c85ae7c250576f6d65",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-23"
+      ],
+      "target_path": "conformance-vectors/formal-socket/record-cost.request.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-record-cost.response",
+      "path": "schemas/record-cost.response.schema.json",
+      "sha256": "c0d4c33906fb46b9cdc119e5486947e9bcd7c478d109e0f44594a2012f2700e6",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-23"
+      ],
+      "target_path": "conformance-vectors/formal-socket/record-cost.response.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-refusal.bare",
+      "path": "schemas/refusal.bare.schema.json",
+      "sha256": "138589ec05bef9bdc1246f87a7848154e17207d532125322e1910b27673c0842",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-30"
+      ],
+      "target_path": "conformance-vectors/formal-socket/refusal.bare.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-refusal.client",
+      "path": "schemas/refusal.client.schema.json",
+      "sha256": "2815bdc4a52188bcca4c35a98860396329adce458cc52e6b44d0753c71d577d5",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-30"
+      ],
+      "target_path": "conformance-vectors/formal-socket/refusal.client.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-refusal.wire",
+      "path": "schemas/refusal.wire.schema.json",
+      "sha256": "46ca96c0399287b4ab6b5abbc205f20b789b344f2d446f45c4fc9a684f021fb9",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-30"
+      ],
+      "target_path": "conformance-vectors/formal-socket/refusal.wire.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-registered-external-provider.v3",
+      "path": "schemas/registered-external-provider.v3.schema.json",
+      "sha256": "f7809725ad768ea1a8d96cb6fcc525c9e6490380fc9d3fef316d94e11ee6032d",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:D-113"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-registered-formal-host.v3",
+      "path": "schemas/registered-formal-host.v3.schema.json",
+      "sha256": "40bd425e2f477c0ff01101a7395fc878339afd57fcdbce3405d97d60be1127c1",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:D-68",
+        "plan2:D-81"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-seal-budget.request",
+      "path": "schemas/seal-budget.request.schema.json",
+      "sha256": "98a288da44b7daf6aebf99da3c8a0024d5bae94884d16ef041acc8ad310684a9",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-23"
+      ],
+      "target_path": "conformance-vectors/formal-socket/seal-budget.request.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-seal-budget.response",
+      "path": "schemas/seal-budget.response.schema.json",
+      "sha256": "42945966721cd269ee827537660a98a6e23b9e54c790e0b578729a6d6f358096",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-23"
+      ],
+      "target_path": "conformance-vectors/formal-socket/seal-budget.response.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-serving-principal",
+      "path": "schemas/serving-principal.schema.json",
+      "sha256": "28f492dacebee6d53df4dfe2f9b4f71ddc5aea41fe73adfe4555cc8aabcc01a2",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:D-68",
+        "plan2:RV-29"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-stage-by-reference.request",
+      "path": "schemas/stage-by-reference.request.schema.json",
+      "sha256": "5e54100cc4c26e2f28c9591cfd7498fa7ced948283eeba45120bf6f5957da29c",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-32",
+        "plan2:D-88"
+      ],
+      "target_path": "conformance-vectors/formal-socket/stage-by-reference.request.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-stage-by-reference.response",
+      "path": "schemas/stage-by-reference.response.schema.json",
+      "sha256": "b8a9c16730ec3357d0646e71f6245582ec31ff5041f3d18ddfc62ca86687c0cf",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-32",
+        "plan2:D-88"
+      ],
+      "target_path": "conformance-vectors/formal-socket/stage-by-reference.response.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-status.request",
+      "path": "schemas/status.request.schema.json",
+      "sha256": "d95a5590db6d5736c1cdc52d3fb13b7128072eb06411fa30891f07f5b53bffb8",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43"
+      ],
+      "target_path": "conformance-vectors/formal-socket/status.request.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-status.response",
+      "path": "schemas/status.response.schema.json",
+      "sha256": "e30160be18fdcff533bee5f7a6a764f05013d1d4f65836c3a86a82b4fb18d7b0",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43"
+      ],
+      "target_path": "conformance-vectors/formal-socket/status.response.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-def-commands",
+      "path": "commands.json",
+      "sha256": "9ba898efd1aff6bc6cb0830d277abb24fe8f46063191e67786b86670666cf07f",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-30",
+        "plan2:RV-33"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-def-transport",
+      "path": "transport.json",
+      "sha256": "ddfec3373620f1859a596aedb12ab9b40ce68f66fa6e726303f079d43a6cab9a",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:RV-28"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-vec-derived-ids",
+      "path": "vectors/derived-ids.json",
+      "sha256": "22e2e612625724cc2570e153cbbff7c73c5e786cbbe827714e87fac6971afa1d",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43",
+        "plan2:UV-33"
+      ],
+      "target_path": "conformance-vectors/formal-socket/derived-ids.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-vec-fixed-digests",
+      "path": "vectors/fixed-digests.json",
+      "sha256": "6a5070704fe976f7edb737756c10dca8da48d62105388b9e398d82e6f8124cef",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43"
+      ],
+      "target_path": "conformance-vectors/formal-socket/fixed-digests.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-vec-cases",
+      "path": "vectors/cases.json",
+      "sha256": "2592ac4cfdf3a8aed6d397e3d441b8cacab565530d94a6f459954961c6e7482a",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43"
+      ],
+      "target_path": "conformance-vectors/formal-socket/cases.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-schema-approve.response",
+      "path": "schemas/approve.response.schema.json",
+      "sha256": "4da15906e37e66c636aa7dff8cbd3f29f21f1bf8a7db2cecdae70efe48ce6dc0",
+      "anchors": [
+        "plan2:AM-27",
+        "plan2:UV-42"
+      ],
+      "target_path": "conformance-vectors/formal-socket/approve.response.json",
+      "status": "candidate"
+    },
+    {
+      "id": "N10C-vectors-approve.response",
+      "path": "vectors/approve-response.json",
+      "sha256": "7499a5aede6ec1bb056f8ce2d3eb8521c5fdc7ee757e18b06b433c5da5074e60",
+      "anchors": [
+        "plan2:AM-27",
+        "plan2:UV-42"
+      ],
+      "target_path": "conformance-vectors/formal-socket/approve-response.vectors.json",
+      "status": "candidate"
+    }
+  ],
+  "pending": [],
+  "open_questions": [
+    {
+      "id": "n10c-q01",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "Status 命令的 operation 字面值",
+      "readings": [
+        "status",
+        "formal.authority.status"
+      ],
+      "resolution": "determined",
+      "handled_as": "操作名固定为 status"
+    },
+    {
+      "id": "n10c-q02",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "Status 两个可空请求字段能否省略",
+      "readings": [
+        "可省略",
+        "必须带键，值为 null"
+      ],
+      "resolution": "determined",
+      "handled_as": "可空字段也必带，无值写空"
+    },
+    {
+      "id": "n10c-q03",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "请求字段是否逐个必带；响应是否允许多余键",
+      "readings": [
+        "非空字段必带、响应封闭",
+        "另有可省字段、响应开放"
+      ],
+      "resolution": "determined",
+      "handled_as": "请求逐项必带，请求与响应都封闭"
+    },
+    {
+      "id": "n10c-q04",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "client_workspace 与 mandatory_context 的类型和上限",
+      "readings": [
+        "沿用现行字符串、无上限",
+        "另设字节上限"
+      ],
+      "resolution": "determined",
+      "handled_as": "三者均为字符串；仅任务输入限长且禁全空白"
+    },
+    {
+      "id": "n10c-q05",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "PrepareExecution 返回的供应商登记形状",
+      "readings": [
+        "现行对应版本的完整记录",
+        "公开字段子集"
+      ],
+      "resolution": "determined",
+      "handled_as": "返回供应商登记完整原记录，不含密钥"
+    },
+    {
+      "id": "n10c-q06",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "CommitExecution 失败分支与正常成功时各响应字段的取值",
+      "readings": [
+        "账目异常行两个原因",
+        "该行再加捕获超限"
+      ],
+      "resolution": "determined",
+      "handled_as": "四支互斥结构，账目不符按成功形返回"
+    },
+    {
+      "id": "n10c-q07",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "call_state 可出现哪些取值",
+      "readings": [
+        "现行全部调用状态",
+        "只有 finalized 与 uncertain"
+      ],
+      "resolution": "determined",
+      "handled_as": "只取已结算与不确定两值"
+    },
+    {
+      "id": "n10c-q08",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "response_usable 与 block_reason 的取值集合",
+      "readings": [
+        "沿用现行全部阻断原因",
+        "只列本节点名的原因"
+      ],
+      "resolution": "determined",
+      "handled_as": "按四支各自限定布尔值与原因枚举"
+    },
+    {
+      "id": "n10c-q09",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "PrepareGrade 两个输出摘要的字段名",
+      "readings": [
+        "candidate_output_digest 与 baseline_output_digest",
+        "一个嵌套对象"
+      ],
+      "resolution": "determined",
+      "handled_as": "两侧输出摘要分开命名，只读返回"
+    },
+    {
+      "id": "n10c-q10",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "评分回执重放返回项、grade_capture_id 格式、票据作废时返回什么",
+      "readings": [
+        "沿用现行无码拒绝",
+        "新增错误码"
+      ],
+      "resolution": "determined",
+      "handled_as": "重放回原结果；作废回状态冲突；无捕获留空"
+    },
+    {
+      "id": "n10c-q11",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "SealBudget 的 reason 类型与长度",
+      "readings": [
+        "非空短文本并设上限",
+        "任意字符串"
+      ],
+      "resolution": "determined",
+      "handled_as": "限字节长度，禁全空白与空字符"
+    },
+    {
+      "id": "n10c-q12",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "计量登记公开字段与计量请求内各字段的类型",
+      "readings": [
+        "沿用现行结构类型",
+        "另行收紧"
+      ],
+      "resolution": "determined",
+      "handled_as": "字段名照列出项，类型沿用现行结构"
+    },
+    {
+      "id": "n10c-q13",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "五个计量来源 id 的次序与维度后缀",
+      "readings": [
+        "沿用现行后缀与固定次序",
+        "次序任意"
+      ],
+      "resolution": "determined",
+      "handled_as": "五项固定次序，逐位按后缀匹配"
+    },
+    {
+      "id": "n10c-q14",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "环境签名中执行器登记各键的来源",
+      "readings": [
+        "由套接字命令定义提供",
+        "另立执行器登记记录"
+      ],
+      "resolution": "determined",
+      "handled_as": "取所引宿主登记；缺项记未知；本包不建签名结构"
+    },
+    {
+      "id": "n10c-q15",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "Status 票据进度各字段的类型",
+      "readings": [
+        "计数与布尔",
+        "另一组取值"
+      ],
+      "resolution": "determined",
+      "handled_as": "三个非负整数加两个布尔，无分数内容"
+    },
+    {
+      "id": "n10c-q16",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "拒绝在套接字上的帧结构",
+      "readings": [
+        "沿用带 error 对象的封闭类型",
+        "与客户端呈现形相同"
+      ],
+      "resolution": "determined",
+      "handled_as": "拒绝帧带错误对象，另有无码拒绝一支"
+    },
+    {
+      "id": "n10c-q17",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "V3 宿主登记整条记录的格式名、其余字段与多余键处理",
+      "readings": [
+        "在 V2 上只加一个键",
+        "另有其他改动"
+      ],
+      "resolution": "determined",
+      "handled_as": "旧版字段在前加承载身份，拒多余键"
+    },
+    {
+      "id": "n10c-q18",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "新版主体集观测记录是否保留旧版其余字段，主体集是否含承载进程",
+      "readings": [
+        "保留其余五个字段",
+        "只有四个观测字段"
+      ],
+      "resolution": "determined",
+      "handled_as": "九字段封闭记录，主体集不含承载进程"
+    },
+    {
+      "id": "n10c-q19",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "实例类型记录是否允许多余键，owner 的实际名字",
+      "readings": [
+        "封闭三键",
+        "开放"
+      ],
+      "resolution": "determined",
+      "handled_as": "三字段封闭记录，归管理员内置身份"
+    },
+    {
+      "id": "n10c-q20",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "按引用暂存响应中两个值的定义",
+      "readings": [
+        "沿用现行记录摘要与动作 id",
+        "另行定义"
+      ],
+      "resolution": "determined",
+      "handled_as": "两值按库内记录与现行算式计算"
+    },
+    {
+      "id": "n10c-q21",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "同键异载荷的比较范围，评分重放与该拒绝码的关系",
+      "readings": [
+        "评分重放一律返回原结果",
+        "回执 id 不同即拒绝"
+      ],
+      "resolution": "determined",
+      "handled_as": "各命令比各自载荷；评分只比两个回执编号"
+    },
+    {
+      "id": "n10c-q22",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "不在拒绝码表内的失败怎样呈现给客户端",
+      "readings": [
+        "沿用无码拒绝",
+        "补充错误码"
+      ],
+      "resolution": "determined",
+      "handled_as": "认证前断开（角色不符除外），其后回无码拒绝"
+    },
+    {
+      "id": "n10c-q23",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "formal_state_conflict 是否总带 state",
+      "readings": [
+        "总带",
+        "可省"
+      ],
+      "resolution": "determined",
+      "handled_as": "状态冲突恒带状态值，取值封闭"
+    },
+    {
+      "id": "n10c-q24",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "主体集观测 v2 记录用哪个容量项",
+      "readings": [
+        "随外部服务",
+        "单设常量"
+      ],
+      "handled_as": "随外部服务，capacity 填 external_services",
+      "resolution": "determined"
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "prepare-grade.response.schema.json",
+  "title": "prepare-grade.response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "candidate_execution_receipt_id",
+    "baseline_execution_receipt_id",
+    "candidate_output_digest",
+    "baseline_output_digest",
+    "grader_digest"
+  ],
+  "properties": {
+    "candidate_execution_receipt_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "baseline_execution_receipt_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "candidate_output_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "baseline_output_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "grader_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}
