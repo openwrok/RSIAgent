@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dev-compiler-profile.v1",
+  "x-anchors": [
+    "plan2:D-112",
+    "plan2:RV-22"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "namespace",
+    "profile_id",
+    "version",
+    "system_snapshot",
+    "capabilities",
+    "environment_digest",
+    "baseline_skill",
+    "baseline_strategy",
+    "purpose",
+    "application_order",
+    "authorized_by"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.dev_compiler_profile.v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^dev-compiler-profile-[A-Za-z0-9_.:-]+-v1(?![\\s\\S])"
+    },
+    "namespace": {
+      "type": "string"
+    },
+    "profile_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "not": {
+        "pattern": "[^A-Za-z0-9_.:-]"
+      }
+    },
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "system_snapshot": {
+      "type": "object",
+      "x-source": "crates/evo-core/src/contract.rs:407@df5fc78"
+    },
+    "capabilities": {
+      "type": "object",
+      "x-source": "crates/evo-core/src/contract.rs:264@df5fc78"
+    },
+    "environment_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
+    },
+    "baseline_skill": {
+      "type": "object",
+      "x-source": "crates/evo-core/src/contract.rs:193@df5fc78"
+    },
+    "baseline_strategy": {
+      "type": "object",
+      "x-source": "crates/evo-core/src/lib.rs:436@df5fc78"
+    },
+    "purpose": {
+      "const": "development"
+    },
+    "application_order": {
+      "const": [
+        "mandatory_context",
+        "skill",
+        "task"
+      ]
+    },
+    "authorized_by": {
+      "const": "service-admin"
+    }
+  },
+  "x-record": {
+    "kind": "artifact",
+    "dependency_edges": []
+  }
+}

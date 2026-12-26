@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dev-bootstrap.v1",
+  "x-anchors": [
+    "plan2:D-97",
+    "plan2:D-112",
+    "plan2:D-123"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "namespace",
+    "profile_id",
+    "dev_root_id",
+    "environment_digest",
+    "zero_skill_bundle_digest",
+    "actors"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.dev_bootstrap.v1"
+    },
+    "namespace": {
+      "type": "string"
+    },
+    "profile_id": {
+      "const": "default"
+    },
+    "dev_root_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "not": {
+        "pattern": "[^A-Za-z0-9_.:-]"
+      }
+    },
+    "environment_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
+    },
+    "zero_skill_bundle_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
+    },
+    "actors": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "proposer",
+        "executor",
+        "grader"
+      ],
+      "properties": {
+        "proposer": {
+          "const": "rsia-engine-worker"
+        },
+        "executor": {
+          "const": "rsia-dev-executor"
+        },
+        "grader": {
+          "const": "rsia-dev-grader"
+        }
+      }
+    }
+  }
+}

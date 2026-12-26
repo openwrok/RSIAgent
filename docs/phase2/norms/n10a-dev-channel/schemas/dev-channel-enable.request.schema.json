@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dev-channel-enable.request",
+  "x-anchors": [
+    "plan2:AM-53",
+    "plan2:D-94",
+    "plan2:D-112"
+  ],
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_key",
+        "subject",
+        "pointer"
+      ],
+      "properties": {
+        "request_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "not": {
+            "pattern": "[^A-Za-z0-9_.:-]"
+          }
+        },
+        "subject": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "candidate_id",
+            "expected_bundle_digest",
+            "expected_edit_manifest_digest"
+          ],
+          "properties": {
+            "kind": {
+              "const": "skill_candidate"
+            },
+            "candidate_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "not": {
+                "pattern": "[^A-Za-z0-9_.:-]"
+              }
+            },
+            "expected_bundle_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+              "maxLength": 64
+            },
+            "expected_edit_manifest_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+              "maxLength": 64
+            }
+          }
+        },
+        "pointer": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}:[a-z0-9-]{1,32}:(http|mcp_bridge)(?![\\s\\S])",
+          "maxLength": 172
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_key",
+        "subject"
+      ],
+      "properties": {
+        "request_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "not": {
+            "pattern": "[^A-Za-z0-9_.:-]"
+          }
+        },
+        "subject": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "meta_trial_id",
+            "expected_improver_digest"
+          ],
+          "properties": {
+            "kind": {
+              "const": "improver"
+            },
+            "meta_trial_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "not": {
+                "pattern": "[^A-Za-z0-9_.:-]"
+              }
+            },
+            "expected_improver_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+              "maxLength": 64
+            }
+          }
+        }
+      }
+    }
+  ]
+}

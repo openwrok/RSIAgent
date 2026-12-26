@@ -1,0 +1,312 @@
+{
+  "schema": "rsia.norms.evolve_cli.v1",
+  "x-anchors": [
+    "plan2:AM-56",
+    "plan2:D-99",
+    "plan2:D-112",
+    "plan2:D-122",
+    "plan2:D-123"
+  ],
+  "commands": {
+    "setup": {
+      "options": [
+        {
+          "name": "--endpoint",
+          "required": true
+        },
+        {
+          "name": "--admin-token-file",
+          "required": true
+        },
+        {
+          "name": "--namespace",
+          "default": "default"
+        },
+        {
+          "name": "--control-file",
+          "required": true
+        },
+        {
+          "name": "--edit-template-file"
+        },
+        {
+          "name": "--profile-id"
+        },
+        {
+          "name": "--skill-id"
+        },
+        {
+          "name": "--skill-version",
+          "default": "v1"
+        },
+        {
+          "name": "--improver-patch-file",
+          "required": true
+        }
+      ],
+      "exactly_one": [
+        [
+          "--edit-template-file",
+          [
+            "--profile-id",
+            "--skill-id"
+          ]
+        ]
+      ],
+      "steps": [
+        "development.control.register",
+        "development.edit_template.register",
+        "development.improver_patch.register"
+      ],
+      "poll_until": "succeeded",
+      "stdout_schema": "schemas/evolve-setup-result.v1.schema.json",
+      "stdout": "解析成功后任何退出码都输出一行"
+    },
+    "cycle": {
+      "options": [
+        {
+          "name": "--endpoint",
+          "required": true
+        },
+        {
+          "name": "--admin-token-file",
+          "required": true
+        },
+        {
+          "name": "--namespace",
+          "default": "default"
+        },
+        {
+          "name": "--cycle-key",
+          "required": true,
+          "type": "identifier"
+        },
+        {
+          "name": "--profile-id",
+          "required": true
+        },
+        {
+          "name": "--parent",
+          "format": "<kind>:<id>"
+        },
+        {
+          "name": "--control-file",
+          "required": true
+        },
+        {
+          "name": "--skill-id"
+        },
+        {
+          "name": "--skill-version",
+          "default": "v1"
+        },
+        {
+          "name": "--edit-template-ref"
+        },
+        {
+          "name": "--improver-patch-ref",
+          "required": true
+        },
+        {
+          "name": "--source-run",
+          "required": true,
+          "repeatable": true,
+          "min": 1,
+          "max": 16
+        },
+        {
+          "name": "--max-spend-micros"
+        }
+      ],
+      "exactly_one": [
+        [
+          "--skill-id",
+          "--edit-template-ref"
+        ]
+      ],
+      "parent_split": "first ':'",
+      "parent_kinds": {
+        "empty_root": "id",
+        "approved_release": "release_id",
+        "dev_candidate": "candidate_id"
+      },
+      "parent_invalid_exit": 2,
+      "mapping": {
+        "--profile-id": "optimization.step.profile_id",
+        "--parent": "optimization.step.parent",
+        "--control-file": "development_control_id=control.id",
+        "--skill-id": "bind.skill_id",
+        "--skill-version": "bind.skill_version",
+        "--edit-template-ref": "edit_template_ref",
+        "--improver-patch-ref": "improver_patch_ref",
+        "--source-run": "selection.run_ids"
+      },
+      "selection_fixed": {
+        "roots": [],
+        "purpose": "development",
+        "allow_model_excerpts": true
+      },
+      "resume": {
+        "reads": [
+          "GET /v2/health caller.actor",
+          "GET /v1/manage/jobs/{job_id}"
+        ],
+        "on_200": "poll_only",
+        "stderr_tag": "cycle_resumed",
+        "on_404": "normal_path"
+      },
+      "preconditions": [
+        {
+          "id": "build_identity",
+          "compare": [
+            "version",
+            "git_sha",
+            "schema_digests"
+          ],
+          "source": "GET /v2/health"
+        },
+        {
+          "id": "development_control",
+          "check": "按控制文件 request_key 算作业 id 并查询",
+          "missing": "404 或非 succeeded：打印 rsia evolve setup",
+          "replay": "同一文件重放登记（零写入）；409 conflict 停止"
+        },
+        {
+          "id": "routing_binding_and_budget",
+          "read": "view.budget.summary（控制文件的 billing_scope）",
+          "order": [
+            "routing_binding 为 null：打印 rsia manage service.routing.bind 并停止",
+            "预算项缺失：停止；提示 rsia manage budget.root.authorize，pricing_version 取自 routing_binding",
+            "root_budget_id 或 pricing_version 不符即停，换一个计费域另做授权",
+            "按预留上限核对余额"
+          ]
+        },
+        {
+          "id": "spend_gate",
+          "check": "打印预留上限；--max-spend-micros 小于它时停止"
+        }
+      ],
+      "steps": [
+        "optimization.source_selection.grant",
+        "development.edit_template.register",
+        "optimization.step",
+        "job.status"
+      ],
+      "poll": {
+        "interval_ms": 2000,
+        "total_ms": 1800000
+      },
+      "stdout_schema": "schemas/evolve-cycle-result.v1.schema.json",
+      "stdout": "解析成功后任何退出码都输出一行",
+      "precondition_exit": 4,
+      "source_run_normalize": "升序、去重之后计数",
+      "bind_parent": "与 --parent 相同；省略则请求也不带",
+      "final_report": {
+        "print": [
+          "parent",
+          "candidate_id",
+          "bundle_digest",
+          "edit_manifest_digest",
+          "development",
+          "next_command"
+        ],
+        "next_command": {
+          "development": {
+            "command": "rsia manage dev.channel.enable --request-file -",
+            "body": {
+              "request_key": "<操作者填>",
+              "subject": {
+                "kind": "skill_candidate",
+                "candidate_id": "<已填>",
+                "expected_bundle_digest": "<已填>",
+                "expected_edit_manifest_digest": "<已填>"
+              },
+              "pointer": "<操作者填 default:<host_class>:<ingress>>"
+            }
+          },
+          "formal": "正式平面的终端命令",
+          "no_candidate": null
+        }
+      },
+      "stdout_keys": [
+        "schema",
+        "cycle_key",
+        "job_id",
+        "state",
+        "outcome",
+        "error_code",
+        "candidate",
+        "development",
+        "parent",
+        "reservation_upper_micros"
+      ]
+    }
+  },
+  "parse_failure": {
+    "stdout_line": false,
+    "exit": 2
+  },
+  "error_code_field": "只抄服务端的码，本地原因写标准错误",
+  "exit_codes": {
+    "0": [
+      "candidate",
+      "keep_incumbent_not_improved",
+      "keep_incumbent_retention_broken",
+      "no_eligible_reflection_batch",
+      "no_edit_suggestions",
+      "edit_produced_no_change"
+    ],
+    "1": [
+      "server_rejected",
+      "job_failed",
+      "job_cancelled",
+      "job_blocked_not_keep_incumbent"
+    ],
+    "2": [
+      "bad_args_or_input_file_no_request"
+    ],
+    "3": [
+      "serve_unreachable_before_job_known"
+    ],
+    "4": [
+      "precondition_or_spend_gate",
+      "source_grant_rejected",
+      "build_mismatch",
+      "optimization_backend_unconfigured"
+    ],
+    "5": [
+      "poll_timeout"
+    ]
+  },
+  "derivations": {
+    "job_id": "management-job- + hex(sha256(ns,0x00,actor,0x00,operation,0x00,request_key))[0:24]",
+    "cycle_request_key": {
+      "prefix": "evc-",
+      "preimage_schema": "rsia.evolve_request_key.v1",
+      "keys": [
+        "cycle_key",
+        "step"
+      ],
+      "hex_chars": 32
+    },
+    "setup_request_key": {
+      "prefix": "evs-",
+      "preimage_schema": "rsia.evolve_setup_request_key.v1",
+      "keys": [
+        "operation",
+        "payload_sha256"
+      ],
+      "hex_chars": 32
+    }
+  },
+  "reservation_upper": {
+    "function": "optimization_step_reservation_upper",
+    "formula": "2*u(reflection)+r*u(ranking)+2*n*e",
+    "u": "min(stage_cap_micros(s), per_call_cap_micros)",
+    "e": {
+      "config_precedence.v1": 1,
+      "model_projection.v1": "u(development_execution)"
+    },
+    "arithmetic": "checked i64"
+  }
+}

@@ -1,0 +1,718 @@
+{
+  "schema": "rsia.norms.operations.v1",
+  "operations": [
+    {
+      "name": "dev.channel.enable",
+      "plane": "Dispatch",
+      "principals": [
+        "Admin"
+      ],
+      "execution": "SyncCommand",
+      "paid_policy": "Never",
+      "request_schema": "schemas/dev-channel-enable.request.schema.json",
+      "response_schema": "schemas/dev-channel.response.schema.json",
+      "anchors": [
+        "plan2:AM-53",
+        "plan2:D-94",
+        "plan2:D-112"
+      ],
+      "transaction": "single_write",
+      "capacity_limits": {
+        "enable_records": 1000
+      },
+      "order": [
+        "role_and_strict_parse",
+        "replay",
+        "host_class_registered",
+        "instance",
+        "object_exists_and_base",
+        "subject_state",
+        "digests",
+        "revocation",
+        "skill_length",
+        "capacity",
+        "write_parent_record_enablement_audit"
+      ],
+      "errors": [
+        {
+          "code": "forbidden",
+          "landing": "http",
+          "http_status": 403
+        },
+        {
+          "code": "invalid_input",
+          "landing": "http",
+          "http_status": 400,
+          "when": [
+            "unknown_key"
+          ]
+        },
+        {
+          "code": "invalid_input",
+          "landing": "http",
+          "http_status": 400,
+          "when": [
+            "bad_pointer",
+            "unregistered_host_class",
+            "bad_ingress"
+          ],
+          "details_field": "pointer"
+        },
+        {
+          "code": "dev_channel_forbidden_formal_instance",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "not_found",
+          "landing": "http",
+          "http_status": 404
+        },
+        {
+          "code": "invalid_input",
+          "landing": "http",
+          "http_status": 400,
+          "when": [
+            "pointer_base_differs_from_profile"
+          ]
+        },
+        {
+          "code": "dev_channel_subject_not_pending",
+          "landing": "http",
+          "http_status": 409,
+          "details_field": "producer_job_state"
+        },
+        {
+          "code": "improver_not_registered",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "meta_depth_reached",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "dev_channel_digest_mismatch",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "source_revoked",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "dev_channel_skill_too_long",
+          "landing": "http",
+          "http_status": 409,
+          "limit_utf16": 9500
+        },
+        {
+          "code": "dev_channel_capacity_exceeded",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "conflict",
+          "landing": "http",
+          "http_status": 409,
+          "when": [
+            "same_key_different_request",
+            "parent_record_differs"
+          ]
+        }
+      ],
+      "status": "candidate",
+      "x-note": "重放只对已过角色检查与严格解析的调用判定；宿主类是否登记在重放之后判，重放时不再判"
+    },
+    {
+      "name": "dev.channel.disable",
+      "plane": "Dispatch",
+      "principals": [
+        "Admin"
+      ],
+      "execution": "SyncCommand",
+      "paid_policy": "Never",
+      "request_schema": "schemas/dev-channel-disable.request.schema.json",
+      "response_schema": "schemas/dev-channel.response.schema.json",
+      "anchors": [
+        "plan2:AM-53",
+        "plan2:D-94"
+      ],
+      "transaction": "single_write",
+      "order": [
+        "role_and_strict_parse",
+        "replay",
+        "effective_is_enable",
+        "write_record_audit"
+      ],
+      "errors": [
+        {
+          "code": "forbidden",
+          "landing": "http",
+          "http_status": 403
+        },
+        {
+          "code": "invalid_input",
+          "landing": "http",
+          "http_status": 400
+        },
+        {
+          "code": "dev_channel_not_enabled",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "conflict",
+          "landing": "http",
+          "http_status": 409,
+          "when": [
+            "same_key_different_request"
+          ]
+        }
+      ],
+      "status": "candidate",
+      "x-note": "不判实例条件：任何实例上都可停用"
+    },
+    {
+      "name": "development.control.register",
+      "plane": "Dispatch",
+      "principals": [
+        "Admin"
+      ],
+      "execution": "AsyncJob",
+      "request_schema": "schemas/development-control-register.request.schema.json",
+      "anchors": [
+        "plan2:D-123",
+        "plan2:D-58"
+      ],
+      "see": "n6-control-plane/operations.json",
+      "source": "crates/evo-core/src/management_registry.rs:266-274@df5fc78",
+      "errors": [
+        {
+          "code": "forbidden",
+          "landing": "http",
+          "http_status": 403
+        },
+        {
+          "code": "invalid_input",
+          "landing": "http",
+          "http_status": 400,
+          "when": [
+            "schema_version",
+            "evaluator",
+            "task_count",
+            "duplicate_task",
+            "both_or_no_task_param",
+            "prompt_or_path_present",
+            "actor_names",
+            "actors_not_distinct",
+            "task_pool_before_scoring_contract_merged",
+            "selector_anchor_form",
+            "selector_unknown_task",
+            "selector_not_development",
+            "acceptance_epoch_cluster",
+            "task_pool_mismatch"
+          ],
+          "details_field": [
+            "task_selectors",
+            "task_pool",
+            "<actor 字段名>"
+          ]
+        },
+        {
+          "code": "conflict",
+          "landing": "http",
+          "http_status": 409,
+          "when": [
+            "same_key_different_request"
+          ]
+        }
+      ],
+      "status": "candidate",
+      "actor_rule": {
+        "zero_formal_host_registrations": {
+          "proposer_actor": "rsia-engine-worker",
+          "executor_actor": "rsia-dev-executor",
+          "grader_actor": "rsia-dev-grader"
+        },
+        "with_formal_host_registration": {
+          "proposer_actor": "principals.worker.actor",
+          "executor_actor": "rsia-engine-dev-executor",
+          "grader_actor": "rsia-engine-dev-grader"
+        },
+        "x-note": "按全实例正式宿主登记数判，不看启动开关"
+      },
+      "record_capacity": {
+        "record": "rsia.model_projection_control.v1",
+        "capacity": "management_job_records"
+      }
+    },
+    {
+      "name": "development.edit_template.register",
+      "plane": "Dispatch",
+      "principals": [
+        "Admin"
+      ],
+      "execution": "SyncCommand",
+      "variant": "bind",
+      "request_schema": "schemas/development-edit-template-register.bind.request.schema.json",
+      "response_schema": "schemas/development-edit-template-register.bind.response.schema.json",
+      "anchors": [
+        "plan2:D-107",
+        "plan2:D-123"
+      ],
+      "see": "n5-memory-manage-ops/operations.json",
+      "errors": [
+        {
+          "code": "forbidden",
+          "landing": "http",
+          "http_status": 403
+        },
+        {
+          "code": "invalid_input",
+          "landing": "http",
+          "http_status": 400,
+          "when": [
+            "both_or_neither_template_and_bind"
+          ]
+        },
+        {
+          "code": "already_exists",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "conflict",
+          "landing": "http",
+          "http_status": 409,
+          "when": [
+            "same_key_different_request"
+          ]
+        },
+        {
+          "code": "dev_channel_forbidden_formal_instance",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "step_inputs_mismatch",
+          "landing": "http",
+          "http_status": 409,
+          "details_field": "parent",
+          "details_reason": [
+            "kind_not_allowed",
+            "not_found",
+            "profile_mismatch"
+          ]
+        },
+        {
+          "code": "zero_skill_bundle_missing",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "dev_parent_revoked",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "parent_ambiguous",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "parent_release_unusable",
+          "landing": "http",
+          "http_status": 409,
+          "details_keys": [
+            "release_id",
+            "reason"
+          ],
+          "details_reason": [
+            "release_parent_unsupported",
+            "source_revoked",
+            "profile_changed",
+            "repromotion_required"
+          ]
+        }
+      ],
+      "status": "candidate"
+    },
+    {
+      "name": "optimization.step",
+      "plane": "Dispatch",
+      "principals": [
+        "Admin"
+      ],
+      "execution": "AsyncJob",
+      "request_schema": "schemas/optimization-step.v2.request.schema.json",
+      "response_schema": "schemas/optimization-step.result.schema.json",
+      "private_input_schema": "schemas/management-private-input.v2.schema.json",
+      "anchors": [
+        "plan2:D-122",
+        "plan2:D-123",
+        "plan2:RV-26"
+      ],
+      "order": [
+        "replay",
+        "explicit_or_default_parent",
+        "dev_parent_revoked",
+        "general_revocation_gate",
+        "…",
+        "edit_template_check",
+        "in_use_content",
+        "lineage_limit",
+        "accept"
+      ],
+      "errors": [
+        {
+          "code": "forbidden",
+          "landing": "http",
+          "http_status": 403
+        },
+        {
+          "code": "invalid_input",
+          "landing": "http",
+          "http_status": 400,
+          "when": [
+            "unknown_key",
+            "v1_new_submit"
+          ]
+        },
+        {
+          "code": "invalid_input",
+          "landing": "http",
+          "http_status": 400,
+          "when": [
+            "too_many_sources"
+          ],
+          "details_keys": [
+            "limit_name",
+            "limit",
+            "actual"
+          ],
+          "limit_name": [
+            "step_sources",
+            "reflection_batch_traces"
+          ],
+          "limits": {
+            "step_sources": 16,
+            "reflection_batch_traces": 8
+          }
+        },
+        {
+          "code": "dev_channel_forbidden_formal_instance",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "dev_channel_not_enabled",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "dev_parent_revoked",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "zero_skill_bundle_missing",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "parent_ambiguous",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "parent_release_unusable",
+          "landing": "http",
+          "http_status": 409,
+          "details_keys": [
+            "release_id",
+            "reason"
+          ],
+          "details_reason": [
+            "release_parent_unsupported",
+            "source_revoked",
+            "profile_changed",
+            "repromotion_required"
+          ]
+        },
+        {
+          "code": "step_inputs_mismatch",
+          "landing": "http",
+          "http_status": 409,
+          "details_field": "parent",
+          "details_reason": [
+            "kind_not_allowed",
+            "not_found",
+            "profile_mismatch"
+          ]
+        },
+        {
+          "code": "step_inputs_mismatch",
+          "landing": "http",
+          "http_status": 409,
+          "details_field": [
+            "control_sources",
+            "control_stage_plan",
+            "development_tasks",
+            "edit_template.<name>"
+          ]
+        },
+        {
+          "code": "lineage_limit_exceeded",
+          "landing": "http",
+          "http_status": 409,
+          "details_keys": [
+            "limit_name",
+            "limit",
+            "actual"
+          ],
+          "limit_name": [
+            "lineage_depth",
+            "lineage_sources"
+          ],
+          "limits": {
+            "lineage_depth": 16,
+            "lineage_sources": 256
+          }
+        },
+        {
+          "code": "trace_content_in_use",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "development_control_code_changed",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "source_revoked",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "source_revoked",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "failed"
+        },
+        {
+          "code": "revoke_watermark_changed",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "failed"
+        },
+        {
+          "code": "development_control_code_changed",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "failed"
+        },
+        {
+          "code": "step_inputs_mismatch",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "failed",
+          "details_field": [
+            "development_tasks"
+          ]
+        },
+        {
+          "code": "routing_service_retired",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "failed"
+        },
+        {
+          "code": "routing_service_code_changed",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "failed"
+        },
+        {
+          "code": "foreign_ledger_call",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "ledger_call_missing",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "optimization_backend_unconfigured",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked",
+          "model_calls": 0,
+          "when": [
+            "no_active_binding",
+            "reflection_none",
+            "no_evaluator_identity",
+            "development_control_missing",
+            "evaluator_needs_model_and_development_execution_none",
+            "engine_uid_0_with_config_projection_runner",
+            "pre_upgrade_unstarted_v1_job"
+          ]
+        },
+        {
+          "code": "development_runner_identity_only",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "suggestion_shape_invalid",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked",
+          "outcome": "rejected"
+        },
+        {
+          "code": "suggestion_pool_unranked",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked",
+          "outcome": "rejected",
+          "new_triggers": "none",
+          "kept_for": "history_records"
+        },
+        {
+          "code": "model_usage_unknown",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "model_dispatch_unrecorded",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "model_dispatch_concurrent",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "model_transport_outcome_unknown",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "model_rejected_unauthorized",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "model_rejected_budget_unavailable",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "model_rejected_invalid_request",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "model_rejected_provider_rejected",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "model_rejected_cancelled_before_dispatch",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "model_rejected_cancelled_after_dispatch",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "keep_incumbent_not_improved",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "keep_incumbent_retention_broken",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "edit_compile_failed",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "step_error_invalid",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "step_error_forbidden",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "step_error_not_found",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "step_error_budget",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "step_error_conflict",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "step_error_cancelled",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "step_error_internal",
+          "landing": "job",
+          "job_field": "error_code"
+        },
+        {
+          "code": "conflict",
+          "landing": "http",
+          "http_status": 409,
+          "when": [
+            "same_key_different_request",
+            "in_use_content_or_ancestor_record_unreadable"
+          ]
+        },
+        {
+          "code": "conflict",
+          "landing": "job",
+          "when": [
+            "step_control_missing_or_damaged"
+          ]
+        }
+      ],
+      "status": "candidate",
+      "order_partial": true,
+      "terminal_listing": {
+        "content_mismatched_ledger_row": {
+          "listed_in": "both_terminal_lists",
+          "times_each": 1,
+          "extra_field": "mismatch",
+          "extra_field_type": "array_of_field_names"
+        }
+      }
+    }
+  ]
+}

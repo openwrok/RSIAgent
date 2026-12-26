@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "development-step-control.v1",
+  "x-anchors": [
+    "plan2:D-123",
+    "plan2:D-58"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "namespace",
+    "base_control_id",
+    "base_control_digest",
+    "owner",
+    "source_ids",
+    "in_use_source_ids"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.development_step_control.v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^devstepctl-[0-9a-f]{32}(?![\\s\\S])",
+      "maxLength": 43
+    },
+    "namespace": {
+      "type": "string"
+    },
+    "base_control_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "not": {
+        "pattern": "[^A-Za-z0-9_.:-]"
+      }
+    },
+    "base_control_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64,
+      "x-source": "crates/evo-engine/src/development.rs:706-709@df5fc78"
+    },
+    "owner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "job",
+            "world"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "not": {
+            "pattern": "[^A-Za-z0-9_.:-]"
+          }
+        }
+      }
+    },
+    "source_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "maxItems": 256,
+      "uniqueItems": true,
+      "x-note": "升序；顺序由实现核对。恰为四部分之并：所选 run；闭包内来源；两者的在用内容来源；父包来源集"
+    },
+    "in_use_source_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 256,
+      "uniqueItems": true,
+      "x-note": "受理阶段得出、取自在用内容的分项；升序，为 source_ids 子集，可为空数组"
+    }
+  },
+  "x-record": {
+    "envelope": "development_control_v1",
+    "revocation_cleanup": "保留，不改写"
+  },
+  "x-constraints": [
+    "in_use_source_ids_subset_of_source_ids",
+    "source_ids_ascending",
+    "in_use_source_ids_ascending"
+  ]
+}
