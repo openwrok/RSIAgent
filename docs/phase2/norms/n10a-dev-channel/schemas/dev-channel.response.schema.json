@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dev-channel.response",
+  "x-anchors": [
+    "plan2:AM-53"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "seq",
+    "replayed"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^dce-[0-9a-f]{32}(?![\\s\\S])",
+      "maxLength": 36
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "replayed": {
+      "type": "boolean"
+    }
+  }
+}

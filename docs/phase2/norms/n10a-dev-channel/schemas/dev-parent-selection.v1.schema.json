@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dev-parent-selection.v1",
+  "x-anchors": [
+    "plan2:D-112",
+    "plan2:D-123",
+    "plan2:RV-22",
+    "plan2:RV-25"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "namespace",
+    "authority",
+    "profile_id",
+    "bundle_digest",
+    "environment_digest",
+    "revoke_watermark",
+    "source_ids"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.dev_parent_selection.v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^dev-parent-[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "namespace": {
+      "type": "string"
+    },
+    "authority": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "dev_root_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "dev_root"
+            },
+            "dev_root_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "not": {
+                "pattern": "[^A-Za-z0-9_.:-]"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "candidate_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "dev_candidate"
+            },
+            "candidate_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "not": {
+                "pattern": "[^A-Za-z0-9_.:-]"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "profile_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "not": {
+        "pattern": "[^A-Za-z0-9_.:-]"
+      }
+    },
+    "bundle_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
+    },
+    "environment_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
+    },
+    "revoke_watermark": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "source_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true,
+      "x-note": "升序；顺序由实现核对"
+    }
+  },
+  "x-constraints": [
+    "id 等于 dev-parent- 加 authority 所带编号"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "authority": {
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "const": "dev_root"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source_ids": {
+            "maxItems": 0
+          }
+        }
+      }
+    }
+  ]
+}

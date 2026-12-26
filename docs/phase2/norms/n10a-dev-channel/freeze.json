@@ -1,0 +1,543 @@
+{
+  "task": "N10a",
+  "scope_note": "开发通道与编排命令",
+  "source": {
+    "spec_sha256": [
+      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
+      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
+    ],
+    "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
+  },
+  "items": [
+    {
+      "id": "N10A-def-evolve",
+      "path": "cli/evolve.json",
+      "sha256": "bd8446f45058c2afa1be0933229985ed7b00bb2ec7d40718f3e346dc18a25767",
+      "anchors": [
+        "plan2:AM-56",
+        "plan2:D-99",
+        "plan2:D-112",
+        "plan2:D-122",
+        "plan2:D-123"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-operations",
+      "path": "operations.json",
+      "sha256": "154de18115aa039a12b09cd4034871d9f9458ab0ba3d72f976bc1fe49546c281",
+      "anchors": [
+        "plan2:AM-53",
+        "plan2:D-107",
+        "plan2:D-112",
+        "plan2:D-122",
+        "plan2:D-123",
+        "plan2:D-58",
+        "plan2:D-94",
+        "plan2:RV-26"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-dev-bootstrap.v1",
+      "path": "schemas/dev-bootstrap.v1.schema.json",
+      "sha256": "a477f26016c57f832f4eaaa7c81568104203161088c57f52095a0f3ea3c4e598",
+      "anchors": [
+        "plan2:D-97",
+        "plan2:D-112",
+        "plan2:D-123"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-dev-channel-disable.request",
+      "path": "schemas/dev-channel-disable.request.schema.json",
+      "sha256": "f6ab02ea186c82458727c059e365d79d68e955814e59415b84dad81c842e654c",
+      "anchors": [
+        "plan2:AM-53",
+        "plan2:D-94"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-dev-channel-enable.request",
+      "path": "schemas/dev-channel-enable.request.schema.json",
+      "sha256": "0c87fabc6050dedc401cf5751272dd27d73b0bca32169c24440ddfc31a2fb100",
+      "anchors": [
+        "plan2:AM-53",
+        "plan2:D-94",
+        "plan2:D-112"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-dev-channel-enablement.v1",
+      "path": "schemas/dev-channel-enablement.v1.schema.json",
+      "sha256": "02e8273c5554165d812b19efec751acd1a518d71594ce18799cf1e9bc6033f93",
+      "anchors": [
+        "plan2:AM-53",
+        "plan2:D-94",
+        "plan2:D-112"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-dev-channel.response",
+      "path": "schemas/dev-channel.response.schema.json",
+      "sha256": "f3c784d256bde5f66acef037929ff0293c4f7c95097b67395a7c2c10e1c2710f",
+      "anchors": [
+        "plan2:AM-53"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-dev-compiler-profile.v1",
+      "path": "schemas/dev-compiler-profile.v1.schema.json",
+      "sha256": "2515195187a43c5a4fd4cf260247554a0c717faad8aa1454552cebf7e0b251fe",
+      "anchors": [
+        "plan2:D-112",
+        "plan2:RV-22"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-dev-empty-root.v1",
+      "path": "schemas/dev-empty-root.v1.schema.json",
+      "sha256": "2344b5c672e55986f3581efab3bd90255dd0a8dba33209694bbfdc8640fb0891",
+      "anchors": [
+        "plan2:D-112",
+        "plan2:RV-22"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-dev-parent-selection.v1",
+      "path": "schemas/dev-parent-selection.v1.schema.json",
+      "sha256": "0b34de7ceff0a82ff99f92c735889132771c32adde66598a2071c926e4cb915f",
+      "anchors": [
+        "plan2:D-112",
+        "plan2:D-123",
+        "plan2:RV-22",
+        "plan2:RV-25"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-dev-profile-selection.v1",
+      "path": "schemas/dev-profile-selection.v1.schema.json",
+      "sha256": "c9f0acab115cb4bc3b02516a14716a934c4290ba57315c8fc4f0f4347b2ffe71",
+      "anchors": [
+        "plan2:D-112",
+        "plan2:RV-22"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-development-control-register.request",
+      "path": "schemas/development-control-register.request.schema.json",
+      "sha256": "0b82baaf7bf06fba87c041c0c4322efd89208ccb96e4cf45e6fa25966c31f82b",
+      "anchors": [
+        "plan2:D-123",
+        "plan2:D-58",
+        "plan2:D-97"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-development-edit-template-register.bind.request",
+      "path": "schemas/development-edit-template-register.bind.request.schema.json",
+      "sha256": "04813186fdce8576ceb6c0126f2110786f4777d40e191336feb8ca76f5ed92b1",
+      "anchors": [
+        "plan2:D-107",
+        "plan2:D-123",
+        "plan2:RV-26"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-development-edit-template-register.bind.response",
+      "path": "schemas/development-edit-template-register.bind.response.schema.json",
+      "sha256": "90b11d29ef92fd751235dc6ac98a0e731754f8a51447fca7e2675001dd13a9b9",
+      "anchors": [
+        "plan2:D-107",
+        "plan2:D-123"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-development-step-control.v1",
+      "path": "schemas/development-step-control.v1.schema.json",
+      "sha256": "f6664d11f7b63301c9b3a88e8cc0a43b8ce596b0e51607acceb8ca632d8db38b",
+      "anchors": [
+        "plan2:D-123",
+        "plan2:D-58"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-evolve-cycle-result.v1",
+      "path": "schemas/evolve-cycle-result.v1.schema.json",
+      "sha256": "26eef6fc5d207e469e715be1f815c57e24215cbf445ab1bc2d271aede1722d36",
+      "anchors": [
+        "plan2:AM-56",
+        "plan2:D-123",
+        "plan2:D-99"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-evolve-setup-result.v1",
+      "path": "schemas/evolve-setup-result.v1.schema.json",
+      "sha256": "162b6fb4afb9215c97baab5874b53f05d7f4b00ba51a25b9cd14879ae89ba0de",
+      "anchors": [
+        "plan2:AM-56",
+        "plan2:D-99"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-management-private-input.v2",
+      "path": "schemas/management-private-input.v2.schema.json",
+      "sha256": "dc4c1812f7e8263f38cb9e454b73e3053fa9605c94215bdaa669d843b78bdd15",
+      "anchors": [
+        "plan2:D-122",
+        "plan2:D-123",
+        "plan2:RV-25"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-optimization-step.result",
+      "path": "schemas/optimization-step.result.schema.json",
+      "sha256": "58a89ad9e475f9e2d537d6c13b076f48f1cb1384d95ea9ef10f5d4feb5ebd7d8",
+      "anchors": [
+        "plan2:AM-56",
+        "plan2:D-123",
+        "plan2:D-99"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-optimization-step.v2.request",
+      "path": "schemas/optimization-step.v2.request.schema.json",
+      "sha256": "a055e58939b3e6abe89ad1b68592ce878655351f99f8b32651a4ce5fc2cc4ef5",
+      "anchors": [
+        "plan2:D-122",
+        "plan2:RV-26"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-vec-derivations",
+      "path": "vectors/derivations.json",
+      "sha256": "68bce915103cd4bda2e68d614368b96846ca704af8126070f4d959d98bc60700",
+      "anchors": [
+        "plan2:AM-53",
+        "plan2:AM-56",
+        "plan2:D-123"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-vec-schema-cases",
+      "path": "vectors/schema-cases.json",
+      "sha256": "e15c7e13bb247812c9179f0e64dffb3212cc3688fcd982aaca42cbe4c0ecfc74",
+      "anchors": [
+        "plan2:AM-53",
+        "plan2:AM-56",
+        "plan2:D-123"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    }
+  ],
+  "pending": [
+    {
+      "id": "N10A-P01",
+      "reason": "编译派生向量（optimization.step）",
+      "blocked_by": "实现 PR（optimization.step 接入派生）；目录 conformance-vectors/compiler-derivation/"
+    },
+    {
+      "id": "N10A-P02",
+      "reason": "编译派生向量（探索两种动作）",
+      "blocked_by": "实现 PR（exploration.step）；同上目录"
+    },
+    {
+      "id": "N10A-P03",
+      "reason": "开发自举环境摘要向量",
+      "blocked_by": "实现 PR（开发自举）"
+    },
+    {
+      "id": "N10A-P04",
+      "reason": "题目池方式的实际受理",
+      "blocked_by": "评分合同已写；实现合入前返回 400"
+    },
+    {
+      "id": "N10A-P05",
+      "reason": "预留上限的向量",
+      "blocked_by": "本仓不记金额"
+    },
+    {
+      "id": "N10A-P07",
+      "reason": "控制登记作业结果结构",
+      "blocked_by": "输出格式未给"
+    }
+  ],
+  "open_questions": [
+    {
+      "id": "N10A-Q01",
+      "anchors": [
+        "plan2:D-122"
+      ],
+      "question": "私有输入新版用什么键名与嵌套方式",
+      "readings": [
+        "沿旧版键名并平铺新增键",
+        "另立派生结果子对象"
+      ],
+      "handled_as": "七个键的封闭对象，执行时用冻结的派生值",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q02",
+      "anchors": [
+        "plan2:D-123"
+      ],
+      "question": "探索决策为停止时哪些键在场",
+      "readings": [
+        "步骤控制编号仍必带",
+        "停止时可缺"
+      ],
+      "handled_as": "各键都带，停止与改进器世界按表写空",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q03",
+      "anchors": [
+        "plan2:D-123"
+      ],
+      "question": "父记录依赖与操作名的对应怎样区分",
+      "readings": [
+        "按操作名区分",
+        "按载荷内容区分"
+      ],
+      "handled_as": "不设依赖键，由操作名和派生内容推出",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q04",
+      "anchors": [
+        "plan2:D-123"
+      ],
+      "question": "题目选择符的元素形状与序列化",
+      "readings": [
+        "字符串",
+        "结构化对象"
+      ],
+      "handled_as": "两种封闭对象；目录名写成常量",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q05",
+      "anchors": [
+        "plan2:D-123"
+      ],
+      "question": "题目池各标识的类型与判重键",
+      "readings": [
+        "按整项判重",
+        "按两标识组合判重"
+      ],
+      "handled_as": "标识按通用规则且禁点号两值，整项判重",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q06",
+      "anchors": [
+        "plan2:D-123"
+      ],
+      "question": "控制登记请求对未知键怎样处置",
+      "readings": [
+        "拒绝",
+        "忽略"
+      ],
+      "handled_as": "请求及嵌套对象封闭，多键即拒且不写入",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q07",
+      "anchors": [
+        "plan2:D-123"
+      ],
+      "question": "基础控制摘要用什么算法与格式",
+      "readings": [
+        "结构序列化摘要",
+        "规范化序列化摘要"
+      ],
+      "handled_as": "沿用控制登记时算出的小写十六进制摘要",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q08",
+      "anchors": [
+        "plan2:AM-53"
+      ],
+      "question": "启用记录序号从几起",
+      "readings": [
+        "从一起",
+        "从零起"
+      ],
+      "handled_as": "按主体种类与指针递增，首条记一",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q09",
+      "anchors": [
+        "plan2:AM-53"
+      ],
+      "question": "指针首段可含冒号时怎样切分",
+      "readings": [
+        "自右切两段",
+        "首段禁含冒号"
+      ],
+      "handled_as": "指针从右侧切两次，基名允许含冒号",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q10",
+      "anchors": [
+        "plan2:AM-53"
+      ],
+      "question": "改进器启用编号原像里指针怎样取",
+      "readings": [
+        "写空值",
+        "省略该键"
+      ],
+      "handled_as": "改进器的编号原像里指针取空值",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q11",
+      "anchors": [
+        "plan2:AM-53"
+      ],
+      "question": "恢复脚本写入记录的审批在场值取什么",
+      "readings": [
+        "取未强制",
+        "取当时健康检查值"
+      ],
+      "handled_as": "恢复脚本追加停用记录，审批在场记未强制",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q12",
+      "anchors": [
+        "plan2:D-107"
+      ],
+      "question": "绑定形式响应对未知键与可选性怎样处置",
+      "readings": [
+        "严格",
+        "容许扩展"
+      ],
+      "handled_as": "响应封闭；仅绑定形式另带必填的范围对象",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q13",
+      "anchors": [
+        "plan2:AM-53"
+      ],
+      "question": "开发态父记录编号与授权种类的对应在哪层核对",
+      "readings": [
+        "结构层核对前缀",
+        "运行时核对"
+      ],
+      "handled_as": "结构只核前缀，编号与授权对象一致由运行时核",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q14",
+      "anchors": [
+        "plan2:AM-56"
+      ],
+      "question": "编排结果行各键取值与未建作业时是否输出",
+      "readings": [
+        "任何退出都输出一行",
+        "仅得知作业后输出"
+      ],
+      "handled_as": "命令行解析成功即输出一行，缺值写空",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q15",
+      "anchors": [
+        "plan2:D-99"
+      ],
+      "question": "作业结果为候选时候选对象是否必在场",
+      "readings": [
+        "必在场",
+        "可缺"
+      ],
+      "handled_as": "仅候选结果带候选对象，条件结构约束",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q16",
+      "anchors": [
+        "plan2:AM-53"
+      ],
+      "question": "停用理由全空白是否拒绝",
+      "readings": [
+        "按长度即可",
+        "空白视为空"
+      ],
+      "handled_as": "全空白或含空字符的理由按非法输入拒绝",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q17",
+      "anchors": [
+        "plan2:D-121"
+      ],
+      "question": "模型评测基础控制记录用哪个容量项",
+      "readings": [
+        "随管理作业",
+        "单设常量"
+      ],
+      "handled_as": "填 management_job_records",
+      "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q18",
+      "anchors": [
+        "plan2:D-122"
+      ],
+      "question": "optimization.step 提交时遇已撤来源落在哪里",
+      "readings": [
+        "提交时拒绝",
+        "只有作业落点"
+      ],
+      "handled_as": "提交返回 409 source_revoked；作业落点照旧",
+      "resolution": "determined"
+    }
+  ]
+}

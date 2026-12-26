@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dev-profile-selection.v1",
+  "x-anchors": [
+    "plan2:D-112",
+    "plan2:RV-22"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "namespace",
+    "profile_id",
+    "registration_id",
+    "registration_digest",
+    "dev_root_id",
+    "dev_root_digest"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.dev_profile_selection.v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^dev-profile-[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "namespace": {
+      "type": "string"
+    },
+    "profile_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "not": {
+        "pattern": "[^A-Za-z0-9_.:-]"
+      }
+    },
+    "registration_id": {
+      "type": "string",
+      "pattern": "^dev-compiler-profile-[A-Za-z0-9_.:-]+-v1(?![\\s\\S])"
+    },
+    "registration_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
+    },
+    "dev_root_id": {
+      "type": "string",
+      "pattern": "^dev-empty-root-[A-Za-z0-9_.:-]+-v1(?![\\s\\S])"
+    },
+    "dev_root_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
+    }
+  },
+  "x-record": {
+    "kind": "artifact",
+    "dependency_edges": []
+  }
+}

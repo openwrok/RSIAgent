@@ -1,0 +1,635 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "management-private-input.v2",
+  "x-anchors": [
+    "plan2:D-122",
+    "plan2:D-123",
+    "plan2:RV-25"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "schema_version",
+    "operation",
+    "payload_digest",
+    "payload",
+    "step_control_id",
+    "derived"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^management-input-[0-9a-f]{24}(?![\\s\\S])",
+      "maxLength": 41
+    },
+    "schema_version": {
+      "const": "rsia.management_private_input.v2"
+    },
+    "operation": {
+      "enum": [
+        "optimization.step",
+        "exploration.step"
+      ]
+    },
+    "payload_digest": {
+      "$ref": "#/$defs/digest"
+    },
+    "payload": {
+      "type": "object",
+      "required": [
+        "operation",
+        "schema_version",
+        "request_key"
+      ]
+    },
+    "step_control_id": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/step_control_id"
+        }
+      ]
+    },
+    "derived": {
+      "type": "object"
+    }
+  },
+  "oneOf": [
+    {
+      "title": "optimization.step",
+      "properties": {
+        "operation": {
+          "const": "optimization.step"
+        },
+        "payload": {
+          "properties": {
+            "operation": {
+              "const": "optimization_step"
+            },
+            "schema_version": {
+              "const": "rsia.management.optimization_step.v2"
+            }
+          }
+        },
+        "step_control_id": {
+          "$ref": "#/$defs/step_control_id"
+        },
+        "derived": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "parent",
+            "compiler"
+          ],
+          "properties": {
+            "parent": {
+              "$ref": "#/$defs/parent_ref"
+            },
+            "compiler": {
+              "$ref": "#/$defs/compiler"
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "exploration.step, skill world, dispatch",
+      "properties": {
+        "operation": {
+          "const": "exploration.step"
+        },
+        "payload": {
+          "required": [
+            "inputs"
+          ],
+          "properties": {
+            "operation": {
+              "const": "exploration_step"
+            },
+            "schema_version": {
+              "const": "rsia.management.exploration_step.v1"
+            },
+            "inputs": {
+              "type": "object"
+            }
+          }
+        },
+        "step_control_id": {
+          "$ref": "#/$defs/step_control_id"
+        },
+        "derived": {
+          "$ref": "#/$defs/exploration_keys",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/action"
+            },
+            "stop_reason": {
+              "type": "null"
+            },
+            "parent_authority_id": {
+              "$ref": "#/$defs/identifier"
+            },
+            "search_parent_candidate_id": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^cand_[0-9a-f]{32}(?![\\s\\S])",
+                  "maxLength": 37
+                }
+              ]
+            },
+            "compiler": {
+              "$ref": "#/$defs/compiler"
+            },
+            "edit_template": {
+              "$ref": "#/$defs/skill_edit_batch"
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "action": {
+                    "properties": {
+                      "kind": {
+                        "properties": {
+                          "action": {
+                            "const": "widen"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "search_parent_candidate_id": {
+                    "type": "null"
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "action": {
+                    "properties": {
+                      "kind": {
+                        "properties": {
+                          "action": {
+                            "const": "deepen"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "search_parent_candidate_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "exploration.step, improver world, dispatch",
+      "properties": {
+        "operation": {
+          "const": "exploration.step"
+        },
+        "payload": {
+          "required": [
+            "inputs"
+          ],
+          "properties": {
+            "operation": {
+              "const": "exploration_step"
+            },
+            "schema_version": {
+              "const": "rsia.management.exploration_step.v1"
+            },
+            "inputs": {
+              "type": "null"
+            }
+          }
+        },
+        "step_control_id": {
+          "type": "null"
+        },
+        "derived": {
+          "$ref": "#/$defs/exploration_keys",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/action"
+            },
+            "stop_reason": {
+              "type": "null"
+            },
+            "parent_authority_id": {
+              "type": "null"
+            },
+            "search_parent_candidate_id": {
+              "type": "null"
+            },
+            "compiler": {
+              "type": "null"
+            },
+            "edit_template": {
+              "type": "null"
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "exploration.step, any world, stop",
+      "properties": {
+        "operation": {
+          "const": "exploration.step"
+        },
+        "payload": {
+          "required": [
+            "inputs"
+          ],
+          "properties": {
+            "operation": {
+              "const": "exploration_step"
+            },
+            "schema_version": {
+              "const": "rsia.management.exploration_step.v1"
+            },
+            "inputs": {
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          }
+        },
+        "step_control_id": {
+          "type": "null"
+        },
+        "derived": {
+          "$ref": "#/$defs/exploration_keys",
+          "properties": {
+            "action": {
+              "type": "null"
+            },
+            "stop_reason": {
+              "type": "string",
+              "minLength": 1
+            },
+            "parent_authority_id": {
+              "type": "null"
+            },
+            "search_parent_candidate_id": {
+              "type": "null"
+            },
+            "compiler": {
+              "type": "null"
+            },
+            "edit_template": {
+              "type": "null"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
+    },
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "not": {
+        "pattern": "[^A-Za-z0-9_.:-]"
+      }
+    },
+    "step_control_id": {
+      "type": "string",
+      "pattern": "^devstepctl-[0-9a-f]{32}(?![\\s\\S])",
+      "maxLength": 43
+    },
+    "parent_ref": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "empty_root"
+            },
+            "id": {
+              "$ref": "#/$defs/identifier"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "release_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "approved_release"
+            },
+            "release_id": {
+              "$ref": "#/$defs/identifier"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "candidate_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "dev_candidate"
+            },
+            "candidate_id": {
+              "$ref": "#/$defs/identifier"
+            }
+          }
+        }
+      ]
+    },
+    "exploration_keys": {
+      "type": "object",
+      "required": [
+        "action",
+        "stop_reason",
+        "parent_authority_id",
+        "search_parent_candidate_id",
+        "compiler",
+        "edit_template"
+      ],
+      "propertyNames": {
+        "enum": [
+          "action",
+          "stop_reason",
+          "parent_authority_id",
+          "search_parent_candidate_id",
+          "compiler",
+          "edit_template"
+        ]
+      }
+    },
+    "action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action_id",
+        "action_seq",
+        "branch_seq",
+        "target_depth",
+        "kind",
+        "estimated_cost_upper_micros"
+      ],
+      "x-source": "crates/evo-core/src/strategy.rs:664-690@df5fc78",
+      "properties": {
+        "action_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "branch_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "target_depth": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "estimated_cost_upper_micros": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "kind": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "root_slot"
+              ],
+              "properties": {
+                "action": {
+                  "const": "widen"
+                },
+                "root_slot": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "parent_node_seq"
+              ],
+              "properties": {
+                "action": {
+                  "const": "deepen"
+                },
+                "parent_node_seq": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "failed_node_seq",
+                "episode_id"
+              ],
+              "properties": {
+                "action": {
+                  "const": "recover"
+                },
+                "failed_node_seq": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "episode_id": {
+                  "$ref": "#/$defs/identifier"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "compiler": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "search_parent",
+        "baseline",
+        "search_parent_strategy",
+        "expected_parent_strategy_digest",
+        "baseline_strategy",
+        "capabilities",
+        "environment_digest",
+        "purpose",
+        "revoke_watermark"
+      ],
+      "x-source": "crates/evo-engine/src/formal_authority.rs:3764-3779@df5fc78",
+      "properties": {
+        "profile": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "evolution_enabled",
+            "parent_digest",
+            "baseline_digest"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/identifier"
+            },
+            "evolution_enabled": {
+              "const": true
+            },
+            "parent_digest": {
+              "$ref": "#/$defs/digest"
+            },
+            "baseline_digest": {
+              "$ref": "#/$defs/digest"
+            }
+          }
+        },
+        "search_parent": {
+          "type": "object"
+        },
+        "baseline": {
+          "type": "object"
+        },
+        "search_parent_strategy": {
+          "type": "object"
+        },
+        "expected_parent_strategy_digest": {
+          "type": "null"
+        },
+        "baseline_strategy": {
+          "type": "object"
+        },
+        "capabilities": {
+          "type": "object"
+        },
+        "environment_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "purpose": {
+          "const": "development"
+        },
+        "revoke_watermark": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "skill_edit_batch": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "compiler_version",
+        "namespace",
+        "profile_id",
+        "skill_id",
+        "skill_version",
+        "input_digest",
+        "approved_parent_digest",
+        "safe_baseline_digest",
+        "evidence",
+        "edits"
+      ],
+      "propertyNames": {
+        "enum": [
+          "schema_version",
+          "compiler_version",
+          "namespace",
+          "profile_id",
+          "skill_id",
+          "skill_version",
+          "input_digest",
+          "approved_parent_digest",
+          "safe_baseline_digest",
+          "evidence",
+          "edits"
+        ]
+      }
+    }
+  },
+  "x-record": {
+    "format": "rsia.management_private_input.v2",
+    "cleanup": "redact",
+    "v1": "继续读取",
+    "dependency_edges": {
+      "target_kind": "artifact",
+      "optimization.step": [
+        "三个请求引用",
+        "基础控制",
+        "本步控制",
+        "档案选择",
+        "derived.parent 所指记录"
+      ],
+      "exploration.step.skill": [
+        "三个请求引用",
+        "基础控制"
+      ],
+      "exploration.step.skill_not_stop": [
+        "本步控制",
+        "档案选择",
+        "父授权记录",
+        "非空的搜索父候选"
+      ],
+      "exploration.step.improver": [],
+      "forbidden": [
+        "世界记录"
+      ]
+    }
+  },
+  "x-note": "二期实际只出现 widen 与 deepen；recover 分支保留给以后，二期受理或认领时算出它按损坏处理"
+}

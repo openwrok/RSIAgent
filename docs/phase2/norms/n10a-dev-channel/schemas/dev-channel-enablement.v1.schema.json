@@ -1,0 +1,237 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dev-channel-enablement.v1",
+  "x-anchors": [
+    "plan2:AM-53",
+    "plan2:D-94",
+    "plan2:D-112"
+  ],
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "id",
+        "seq",
+        "action",
+        "subject",
+        "pointer",
+        "actor",
+        "approval_presence",
+        "created_at_ms",
+        "request_sha256"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.dev_channel_enablement.v1"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^dce-[0-9a-f]{32}(?![\\s\\S])",
+          "maxLength": 36
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "action": {
+          "enum": [
+            "enable",
+            "disable"
+          ]
+        },
+        "subject": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "digests"
+          ],
+          "properties": {
+            "kind": {
+              "const": "skill_candidate"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "not": {
+                "pattern": "[^A-Za-z0-9_.:-]"
+              }
+            },
+            "digests": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "bundle_digest",
+                "edit_manifest_digest"
+              ],
+              "properties": {
+                "bundle_digest": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+                  "maxLength": 64
+                },
+                "edit_manifest_digest": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+                  "maxLength": 64
+                }
+              }
+            }
+          }
+        },
+        "pointer": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}:[a-z0-9-]{1,32}:(http|mcp_bridge)(?![\\s\\S])",
+          "maxLength": 172
+        },
+        "actor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "approval_presence": {
+          "enum": [
+            "enforced",
+            "unenforced"
+          ]
+        },
+        "created_at_ms": {
+          "type": "integer"
+        },
+        "request_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "id",
+        "seq",
+        "action",
+        "subject",
+        "pointer",
+        "actor",
+        "approval_presence",
+        "created_at_ms",
+        "request_sha256"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.dev_channel_enablement.v1"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^dce-[0-9a-f]{32}(?![\\s\\S])",
+          "maxLength": 36
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "action": {
+          "enum": [
+            "enable",
+            "disable"
+          ]
+        },
+        "subject": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "digests"
+          ],
+          "properties": {
+            "kind": {
+              "const": "improver"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "not": {
+                "pattern": "[^A-Za-z0-9_.:-]"
+              }
+            },
+            "digests": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "improver_digest"
+              ],
+              "properties": {
+                "improver_digest": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+                  "maxLength": 64
+                }
+              }
+            }
+          }
+        },
+        "pointer": {
+          "type": "null"
+        },
+        "actor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "approval_presence": {
+          "enum": [
+            "enforced",
+            "unenforced"
+          ]
+        },
+        "created_at_ms": {
+          "type": "integer"
+        },
+        "request_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
+        }
+      }
+    }
+  ],
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "actor"
+        ],
+        "properties": {
+          "actor": {
+            "const": "rsia-restore-scrub"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "action": {
+            "const": "disable"
+          },
+          "approval_presence": {
+            "const": "unenforced"
+          }
+        }
+      }
+    }
+  ],
+  "x-record": {
+    "kind": "artifact",
+    "append_only": true,
+    "enable_max": 1000,
+    "effective": "max seq per (subject.kind, pointer)"
+  }
+}

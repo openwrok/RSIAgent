@@ -1,0 +1,333 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "development-control-register.request",
+  "x-anchors": [
+    "plan2:D-123",
+    "plan2:D-58",
+    "plan2:D-97"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "request_key",
+    "control"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.management.development_control_register.v1"
+    },
+    "request_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "not": {
+        "pattern": "[^A-Za-z0-9_.:-]"
+      }
+    },
+    "control": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "evaluator",
+        "id",
+        "billing_scope",
+        "root_budget_id",
+        "executor_actor",
+        "grader_actor",
+        "proposer_actor",
+        "manifest_id",
+        "environment_digest",
+        "rules_digest",
+        "tools_digest"
+      ],
+      "properties": {
+        "evaluator": {
+          "enum": [
+            "config_precedence.v1",
+            "model_projection.v1"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "not": {
+            "pattern": "[^A-Za-z0-9_.:-]"
+          }
+        },
+        "billing_scope": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "not": {
+            "pattern": "[^A-Za-z0-9_.:-]"
+          }
+        },
+        "root_budget_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "not": {
+            "pattern": "[^A-Za-z0-9_.:-]"
+          }
+        },
+        "executor_actor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "not": {
+            "pattern": "[^A-Za-z0-9_.:-]"
+          }
+        },
+        "grader_actor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "not": {
+            "pattern": "[^A-Za-z0-9_.:-]"
+          }
+        },
+        "proposer_actor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "not": {
+            "pattern": "[^A-Za-z0-9_.:-]"
+          }
+        },
+        "manifest_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "not": {
+            "pattern": "[^A-Za-z0-9_.:-]"
+          }
+        },
+        "environment_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
+        },
+        "rules_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
+        },
+        "tools_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
+        },
+        "task_selectors": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "template",
+                  "layer_count",
+                  "key_type",
+                  "placement",
+                  "seed"
+                ],
+                "properties": {
+                  "template": {
+                    "enum": [
+                      "F",
+                      "N",
+                      "X"
+                    ]
+                  },
+                  "layer_count": {
+                    "type": "integer",
+                    "enum": [
+                      2,
+                      3
+                    ]
+                  },
+                  "key_type": {
+                    "enum": [
+                      "B",
+                      "I",
+                      "S",
+                      "N0",
+                      "H"
+                    ]
+                  },
+                  "placement": {
+                    "enum": [
+                      "E",
+                      "M",
+                      "Z"
+                    ]
+                  },
+                  "seed": {
+                    "type": "integer",
+                    "enum": [
+                      0,
+                      1
+                    ]
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "generator",
+                  "cluster_id"
+                ],
+                "properties": {
+                  "generator": {
+                    "const": "config_precedence_a4_generator.v1"
+                  },
+                  "cluster_id": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+                    "maxLength": 64
+                  }
+                }
+              }
+            ]
+          },
+          "x-source": "crates/evo-core/src/evaluation/config_precedence_generator.rs:223-281@df5fc78",
+          "x-note": "只收开发用途簇，由运行时核对"
+        },
+        "task_pool": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "pool_id",
+            "pool_sha256",
+            "tasks"
+          ],
+          "properties": {
+            "pool_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "not": {
+                "anyOf": [
+                  {
+                    "pattern": "[^A-Za-z0-9_.:-]"
+                  },
+                  {
+                    "enum": [
+                      ".",
+                      ".."
+                    ]
+                  }
+                ]
+              }
+            },
+            "pool_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+              "maxLength": 64
+            },
+            "tasks": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 64,
+              "uniqueItems": true,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "cluster_id",
+                  "subtask_id"
+                ],
+                "properties": {
+                  "cluster_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "x-maxBytes": 128,
+                    "not": {
+                      "anyOf": [
+                        {
+                          "pattern": "[^A-Za-z0-9_.:-]"
+                        },
+                        {
+                          "enum": [
+                            ".",
+                            ".."
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "subtask_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "x-maxBytes": 128,
+                    "not": {
+                      "anyOf": [
+                        {
+                          "pattern": "[^A-Za-z0-9_.:-]"
+                        },
+                        {
+                          "enum": [
+                            ".",
+                            ".."
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "x-note": "评分合同已定；实现合入之前返回 400 invalid_input"
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "task_selectors"
+          ]
+        },
+        {
+          "required": [
+            "task_pool"
+          ]
+        }
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "task_pool"
+            ]
+          },
+          "then": {
+            "properties": {
+              "evaluator": {
+                "const": "model_projection.v1"
+              }
+            }
+          }
+        }
+      ],
+      "x-note": "三个执行身份互异由运行时核对"
+    }
+  },
+  "x-note": "actor 的取值随实例状态而定（见 operations.json 的 actor_rule），由运行时核对"
+}

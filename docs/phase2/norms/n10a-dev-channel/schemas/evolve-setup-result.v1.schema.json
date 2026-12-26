@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "evolve-setup-result.v1",
+  "x-anchors": [
+    "plan2:AM-56",
+    "plan2:D-99"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "development_control_id",
+    "edit_template_ref",
+    "improver_patch_ref",
+    "error_code"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.evolve_setup_result.v1"
+    },
+    "development_control_id": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "not": {
+            "pattern": "[^A-Za-z0-9_.:-]"
+          }
+        }
+      ]
+    },
+    "edit_template_ref": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "pattern": "^edtpl-[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 70
+        }
+      ]
+    },
+    "improver_patch_ref": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "pattern": "^imppatch-[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 73
+        }
+      ]
+    },
+    "error_code": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "edit_template_ref"
+        ],
+        "properties": {
+          "edit_template_ref": {
+            "not": {
+              "type": "null"
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "development_control_id": {
+            "not": {
+              "type": "null"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "improver_patch_ref"
+        ],
+        "properties": {
+          "improver_patch_ref": {
+            "not": {
+              "type": "null"
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "edit_template_ref": {
+            "not": {
+              "type": "null"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "allOf": [
+          {
+            "required": [
+              "development_control_id"
+            ],
+            "properties": {
+              "development_control_id": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "required": [
+              "edit_template_ref"
+            ],
+            "properties": {
+              "edit_template_ref": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "required": [
+              "improver_patch_ref"
+            ],
+            "properties": {
+              "improver_patch_ref": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "error_code": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dev-empty-root.v1",
+  "x-anchors": [
+    "plan2:D-112",
+    "plan2:RV-22"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "namespace",
+    "profile_id",
+    "registration_id",
+    "registration_digest",
+    "skill",
+    "strategy",
+    "authorized_by"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.dev_empty_root.v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^dev-empty-root-[A-Za-z0-9_.:-]+-v1(?![\\s\\S])"
+    },
+    "namespace": {
+      "type": "string"
+    },
+    "profile_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "not": {
+        "pattern": "[^A-Za-z0-9_.:-]"
+      }
+    },
+    "registration_id": {
+      "type": "string",
+      "pattern": "^dev-compiler-profile-[A-Za-z0-9_.:-]+-v1(?![\\s\\S])"
+    },
+    "registration_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
+    },
+    "skill": {
+      "type": "object",
+      "x-source": "crates/evo-core/src/contract.rs:193@df5fc78"
+    },
+    "strategy": {
+      "type": "object",
+      "x-source": "crates/evo-core/src/lib.rs:436@df5fc78"
+    },
+    "authorized_by": {
+      "const": "service-admin"
+    }
+  },
+  "x-record": {
+    "kind": "artifact",
+    "dependency_edges": [
+      "档案登记"
+    ]
+  }
+}

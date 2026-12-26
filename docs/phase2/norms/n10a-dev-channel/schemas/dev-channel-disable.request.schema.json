@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dev-channel-disable.request",
+  "x-anchors": [
+    "plan2:AM-53",
+    "plan2:D-94"
+  ],
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_key",
+        "subject_kind",
+        "pointer",
+        "reason"
+      ],
+      "properties": {
+        "request_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "not": {
+            "pattern": "[^A-Za-z0-9_.:-]"
+          }
+        },
+        "subject_kind": {
+          "const": "skill_candidate"
+        },
+        "pointer": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}:[a-z0-9-]{1,32}:(http|mcp_bridge)(?![\\s\\S])",
+          "maxLength": 172
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "x-maxBytes": 512,
+          "pattern": "[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "not": {
+            "pattern": "\\u0000"
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_key",
+        "subject_kind",
+        "reason"
+      ],
+      "properties": {
+        "request_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "not": {
+            "pattern": "[^A-Za-z0-9_.:-]"
+          }
+        },
+        "subject_kind": {
+          "const": "improver"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "x-maxBytes": 512,
+          "pattern": "[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "not": {
+            "pattern": "\\u0000"
+          }
+        }
+      }
+    }
+  ]
+}

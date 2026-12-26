@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "development-edit-template-register.bind.response",
+  "x-anchors": [
+    "plan2:D-107",
+    "plan2:D-123"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "edit_template_ref",
+    "replayed",
+    "scope"
+  ],
+  "properties": {
+    "edit_template_ref": {
+      "type": "string",
+      "pattern": "^edtpl-[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 70
+    },
+    "replayed": {
+      "type": "boolean"
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "input_digest",
+        "approved_parent_digest",
+        "safe_baseline_digest",
+        "parent"
+      ],
+      "properties": {
+        "input_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
+        },
+        "approved_parent_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
+        },
+        "safe_baseline_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
+        },
+        "parent": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "empty_root"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "x-maxBytes": 128,
+                  "not": {
+                    "pattern": "[^A-Za-z0-9_.:-]"
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "release_id"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "approved_release"
+                },
+                "release_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "x-maxBytes": 128,
+                  "not": {
+                    "pattern": "[^A-Za-z0-9_.:-]"
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "candidate_id"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "dev_candidate"
+                },
+                "candidate_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "x-maxBytes": 128,
+                  "not": {
+                    "pattern": "[^A-Za-z0-9_.:-]"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

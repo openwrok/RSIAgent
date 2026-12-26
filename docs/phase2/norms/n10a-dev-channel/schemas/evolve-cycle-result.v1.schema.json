@@ -1,0 +1,401 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "evolve-cycle-result.v1",
+  "x-anchors": [
+    "plan2:AM-56",
+    "plan2:D-123",
+    "plan2:D-99"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "cycle_key",
+    "job_id",
+    "state",
+    "outcome",
+    "error_code",
+    "candidate",
+    "development",
+    "parent",
+    "reservation_upper_micros"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.evolve_cycle_result.v1"
+    },
+    "cycle_key": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "not": {
+            "pattern": "[^A-Za-z0-9_.:-]"
+          }
+        }
+      ]
+    },
+    "job_id": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "pattern": "^management-job-[0-9a-f]{24}(?![\\s\\S])",
+          "maxLength": 39
+        }
+      ]
+    },
+    "state": {
+      "enum": [
+        "queued",
+        "running",
+        "draining",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "blocked",
+        null
+      ]
+    },
+    "outcome": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "error_code": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "candidate": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "candidate_id",
+            "bundle_digest",
+            "edit_manifest_digest",
+            "channel"
+          ],
+          "properties": {
+            "candidate_id": {
+              "type": "string",
+              "pattern": "^cand_[0-9a-f]{32}(?![\\s\\S])",
+              "maxLength": 37
+            },
+            "bundle_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+              "maxLength": 64
+            },
+            "edit_manifest_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+              "maxLength": 64
+            },
+            "channel": {
+              "enum": [
+                "development",
+                "formal"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "development": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "parent_total_micros",
+            "candidate_total_micros",
+            "task_count"
+          ],
+          "properties": {
+            "parent_total_micros": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "candidate_total_micros": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "task_count": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 64
+            }
+          }
+        }
+      ]
+    },
+    "parent": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "empty_root"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "x-maxBytes": 128,
+                  "not": {
+                    "pattern": "[^A-Za-z0-9_.:-]"
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "release_id"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "approved_release"
+                },
+                "release_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "x-maxBytes": 128,
+                  "not": {
+                    "pattern": "[^A-Za-z0-9_.:-]"
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "candidate_id"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "dev_candidate"
+                },
+                "candidate_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "x-maxBytes": 128,
+                  "not": {
+                    "pattern": "[^A-Za-z0-9_.:-]"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "reservation_upper_micros": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "job_id"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "null"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "state": {
+            "type": "null"
+          },
+          "outcome": {
+            "type": "null"
+          },
+          "candidate": {
+            "type": "null"
+          },
+          "development": {
+            "type": "null"
+          },
+          "parent": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {
+            "enum": [
+              "candidate"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "candidate": {
+            "not": {
+              "type": "null"
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "candidate": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {
+            "enum": [
+              "candidate",
+              "keep_incumbent_not_improved",
+              "keep_incumbent_retention_broken"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "development": {
+            "not": {
+              "type": "null"
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "development": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "const": "succeeded"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error_code": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "null"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "parent": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "string"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "parent": {
+            "not": {
+              "type": "null"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,327 @@
+{
+  "schema": "rsia.norms.n10a.derivations.v1",
+  "x-anchors": [
+    "plan2:AM-53",
+    "plan2:AM-56",
+    "plan2:D-123"
+  ],
+  "groups": [
+    {
+      "id": "enablement_id",
+      "algorithm": "dce- + hex(sha256(JCS(input)))[0:32]",
+      "cases": [
+        {
+          "name": "skill_enable",
+          "input": {
+            "schema": "rsia.dev_channel_enablement_id.v1",
+            "subject_kind": "skill_candidate",
+            "pointer": "default:claude-code:http",
+            "request_key": "vec-enable"
+          },
+          "canonical_utf8": "{\"pointer\":\"default:claude-code:http\",\"request_key\":\"vec-enable\",\"schema\":\"rsia.dev_channel_enablement_id.v1\",\"subject_kind\":\"skill_candidate\"}",
+          "expected": "dce-7b254402c25c63f085664543ac2340de"
+        },
+        {
+          "name": "skill_disable",
+          "input": {
+            "schema": "rsia.dev_channel_enablement_id.v1",
+            "subject_kind": "skill_candidate",
+            "pointer": "default:claude-code:http",
+            "request_key": "vec-disable"
+          },
+          "canonical_utf8": "{\"pointer\":\"default:claude-code:http\",\"request_key\":\"vec-disable\",\"schema\":\"rsia.dev_channel_enablement_id.v1\",\"subject_kind\":\"skill_candidate\"}",
+          "expected": "dce-afc1a2ef375d0e81cfd24252280b2542"
+        },
+        {
+          "name": "improver_enable",
+          "input": {
+            "schema": "rsia.dev_channel_enablement_id.v1",
+            "subject_kind": "improver",
+            "pointer": null,
+            "request_key": "vec-improver"
+          },
+          "canonical_utf8": "{\"pointer\":null,\"request_key\":\"vec-improver\",\"schema\":\"rsia.dev_channel_enablement_id.v1\",\"subject_kind\":\"improver\"}",
+          "expected": "dce-85f9966f571f0d7eb1d467bb7df9a93e"
+        }
+      ]
+    },
+    {
+      "id": "request_sha256",
+      "algorithm": "hex(sha256(JCS(input)))",
+      "cases": [
+        {
+          "name": "skill_enable",
+          "input": {
+            "request_key": "vec-enable",
+            "subject": {
+              "kind": "skill_candidate",
+              "candidate_id": "cand_00000000000000000000000000000000",
+              "expected_bundle_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "expected_edit_manifest_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            "pointer": "default:claude-code:http"
+          },
+          "canonical_utf8": "{\"pointer\":\"default:claude-code:http\",\"request_key\":\"vec-enable\",\"subject\":{\"candidate_id\":\"cand_00000000000000000000000000000000\",\"expected_bundle_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"expected_edit_manifest_digest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"kind\":\"skill_candidate\"}}",
+          "expected": "9c3e7f3d0d8547f0aeebe2700bd0bac10780cef2a666bd9099cdc459060c8888"
+        },
+        {
+          "name": "skill_disable",
+          "input": {
+            "request_key": "vec-disable",
+            "subject_kind": "skill_candidate",
+            "pointer": "default:claude-code:http",
+            "reason": "vec"
+          },
+          "canonical_utf8": "{\"pointer\":\"default:claude-code:http\",\"reason\":\"vec\",\"request_key\":\"vec-disable\",\"subject_kind\":\"skill_candidate\"}",
+          "expected": "a6c9e9a120f9ad75a4239705416ab8f9a986a1209742717a8844ad3c2d2cfa99"
+        },
+        {
+          "name": "improver_enable",
+          "input": {
+            "request_key": "vec-improver",
+            "subject": {
+              "kind": "improver",
+              "meta_trial_id": "trial-vec",
+              "expected_improver_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          },
+          "canonical_utf8": "{\"request_key\":\"vec-improver\",\"subject\":{\"expected_improver_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"kind\":\"improver\",\"meta_trial_id\":\"trial-vec\"}}",
+          "expected": "b5b4099e0163f56daaaab6f9fbc2747fa0e1d582e8c0ecfcf5620634b3ef1545"
+        },
+        {
+          "name": "restore_scrub_skill",
+          "input": {
+            "request_key": "restore-scrub:dce-00000000000000000000000000000000",
+            "subject_kind": "skill_candidate",
+            "pointer": "default:claude-code:http",
+            "reason": "restore-scrub"
+          },
+          "canonical_utf8": "{\"pointer\":\"default:claude-code:http\",\"reason\":\"restore-scrub\",\"request_key\":\"restore-scrub:dce-00000000000000000000000000000000\",\"subject_kind\":\"skill_candidate\"}",
+          "expected": "04380ab06f849f2cd1d1f0a64d86d877ee4b8b5526fa02c38a6f87b5253a5806"
+        },
+        {
+          "name": "restore_scrub_improver",
+          "input": {
+            "request_key": "restore-scrub:dce-00000000000000000000000000000000",
+            "subject_kind": "improver",
+            "reason": "restore-scrub"
+          },
+          "canonical_utf8": "{\"reason\":\"restore-scrub\",\"request_key\":\"restore-scrub:dce-00000000000000000000000000000000\",\"subject_kind\":\"improver\"}",
+          "expected": "1391089ca55290a3852ce46fcb6d826ee6206184216cfd55b2323da772181a08"
+        }
+      ]
+    },
+    {
+      "id": "step_control_id",
+      "algorithm": "devstepctl- + hex(sha256(JCS(input)))[0:32]",
+      "cases": [
+        {
+          "name": "default-job-vec",
+          "input": {
+            "schema": "rsia.development_step_control_id.v1",
+            "namespace": "default",
+            "base_control_id": "control-vec",
+            "owner_kind": "job",
+            "owner_id": "job-vec"
+          },
+          "canonical_utf8": "{\"base_control_id\":\"control-vec\",\"namespace\":\"default\",\"owner_id\":\"job-vec\",\"owner_kind\":\"job\",\"schema\":\"rsia.development_step_control_id.v1\"}",
+          "expected": "devstepctl-47c8c018af626cb229d5855319d18c0f"
+        },
+        {
+          "name": "default-world-vec",
+          "input": {
+            "schema": "rsia.development_step_control_id.v1",
+            "namespace": "default",
+            "base_control_id": "control-vec",
+            "owner_kind": "world",
+            "owner_id": "world-vec"
+          },
+          "canonical_utf8": "{\"base_control_id\":\"control-vec\",\"namespace\":\"default\",\"owner_id\":\"world-vec\",\"owner_kind\":\"world\",\"schema\":\"rsia.development_step_control_id.v1\"}",
+          "expected": "devstepctl-e02b6d013939b80e591282da78ca1ae6"
+        },
+        {
+          "name": "default-world-vec-2",
+          "input": {
+            "schema": "rsia.development_step_control_id.v1",
+            "namespace": "default",
+            "base_control_id": "control-vec",
+            "owner_kind": "world",
+            "owner_id": "world-vec-2"
+          },
+          "canonical_utf8": "{\"base_control_id\":\"control-vec\",\"namespace\":\"default\",\"owner_id\":\"world-vec-2\",\"owner_kind\":\"world\",\"schema\":\"rsia.development_step_control_id.v1\"}",
+          "expected": "devstepctl-4d2590d781ca026291f62968038482ce"
+        },
+        {
+          "name": "other-job-vec",
+          "input": {
+            "schema": "rsia.development_step_control_id.v1",
+            "namespace": "other",
+            "base_control_id": "control-vec",
+            "owner_kind": "job",
+            "owner_id": "job-vec"
+          },
+          "canonical_utf8": "{\"base_control_id\":\"control-vec\",\"namespace\":\"other\",\"owner_id\":\"job-vec\",\"owner_kind\":\"job\",\"schema\":\"rsia.development_step_control_id.v1\"}",
+          "expected": "devstepctl-0006b81fafb579f7b097217aa322747b"
+        }
+      ]
+    },
+    {
+      "id": "cycle_request_key",
+      "algorithm": "evc- + hex(sha256(JCS(input)))[0:32]",
+      "cases": [
+        {
+          "name": "cycle-vec:optimization.source_selection.grant",
+          "input": {
+            "schema": "rsia.evolve_request_key.v1",
+            "cycle_key": "cycle-vec",
+            "step": "optimization.source_selection.grant"
+          },
+          "canonical_utf8": "{\"cycle_key\":\"cycle-vec\",\"schema\":\"rsia.evolve_request_key.v1\",\"step\":\"optimization.source_selection.grant\"}",
+          "expected": "evc-9dd5944ae50b62b19bd09b451738c65c"
+        },
+        {
+          "name": "cycle-vec:development.edit_template.register",
+          "input": {
+            "schema": "rsia.evolve_request_key.v1",
+            "cycle_key": "cycle-vec",
+            "step": "development.edit_template.register"
+          },
+          "canonical_utf8": "{\"cycle_key\":\"cycle-vec\",\"schema\":\"rsia.evolve_request_key.v1\",\"step\":\"development.edit_template.register\"}",
+          "expected": "evc-cd81b8b87eb53132c7d9a64d5223fbff"
+        },
+        {
+          "name": "cycle-vec:optimization.step",
+          "input": {
+            "schema": "rsia.evolve_request_key.v1",
+            "cycle_key": "cycle-vec",
+            "step": "optimization.step"
+          },
+          "canonical_utf8": "{\"cycle_key\":\"cycle-vec\",\"schema\":\"rsia.evolve_request_key.v1\",\"step\":\"optimization.step\"}",
+          "expected": "evc-4f9c9843b9065ec6dd4171775009eaf8"
+        },
+        {
+          "name": "cycle-vec-2:optimization.source_selection.grant",
+          "input": {
+            "schema": "rsia.evolve_request_key.v1",
+            "cycle_key": "cycle-vec-2",
+            "step": "optimization.source_selection.grant"
+          },
+          "canonical_utf8": "{\"cycle_key\":\"cycle-vec-2\",\"schema\":\"rsia.evolve_request_key.v1\",\"step\":\"optimization.source_selection.grant\"}",
+          "expected": "evc-fce42446442d16e7f9e7d8670f141c3d"
+        },
+        {
+          "name": "cycle-vec-2:development.edit_template.register",
+          "input": {
+            "schema": "rsia.evolve_request_key.v1",
+            "cycle_key": "cycle-vec-2",
+            "step": "development.edit_template.register"
+          },
+          "canonical_utf8": "{\"cycle_key\":\"cycle-vec-2\",\"schema\":\"rsia.evolve_request_key.v1\",\"step\":\"development.edit_template.register\"}",
+          "expected": "evc-8d2825cad8e4a7240fad958f703116df"
+        },
+        {
+          "name": "cycle-vec-2:optimization.step",
+          "input": {
+            "schema": "rsia.evolve_request_key.v1",
+            "cycle_key": "cycle-vec-2",
+            "step": "optimization.step"
+          },
+          "canonical_utf8": "{\"cycle_key\":\"cycle-vec-2\",\"schema\":\"rsia.evolve_request_key.v1\",\"step\":\"optimization.step\"}",
+          "expected": "evc-7bb4159f1572f4e496cad33522585d7a"
+        }
+      ]
+    },
+    {
+      "id": "setup_payload_sha256",
+      "algorithm": "hex(sha256(JCS(input)))",
+      "cases": [
+        {
+          "name": "payload",
+          "input": {
+            "vec": 1
+          },
+          "canonical_utf8": "{\"vec\":1}",
+          "expected": "f99881688ebe145561f3fdab4dc6f6cdae1079f4498f15663a23d8090ccd538d"
+        }
+      ]
+    },
+    {
+      "id": "setup_request_key",
+      "algorithm": "evs- + hex(sha256(JCS(input)))[0:32]",
+      "cases": [
+        {
+          "name": "development.edit_template.register",
+          "input": {
+            "schema": "rsia.evolve_setup_request_key.v1",
+            "operation": "development.edit_template.register",
+            "payload_sha256": "f99881688ebe145561f3fdab4dc6f6cdae1079f4498f15663a23d8090ccd538d"
+          },
+          "canonical_utf8": "{\"operation\":\"development.edit_template.register\",\"payload_sha256\":\"f99881688ebe145561f3fdab4dc6f6cdae1079f4498f15663a23d8090ccd538d\",\"schema\":\"rsia.evolve_setup_request_key.v1\"}",
+          "expected": "evs-537545350290d98a59d4c3876436d62c"
+        },
+        {
+          "name": "development.improver_patch.register",
+          "input": {
+            "schema": "rsia.evolve_setup_request_key.v1",
+            "operation": "development.improver_patch.register",
+            "payload_sha256": "f99881688ebe145561f3fdab4dc6f6cdae1079f4498f15663a23d8090ccd538d"
+          },
+          "canonical_utf8": "{\"operation\":\"development.improver_patch.register\",\"payload_sha256\":\"f99881688ebe145561f3fdab4dc6f6cdae1079f4498f15663a23d8090ccd538d\",\"schema\":\"rsia.evolve_setup_request_key.v1\"}",
+          "expected": "evs-cff3970731d3de15a676968d33125c4f"
+        }
+      ]
+    },
+    {
+      "id": "management_job_id",
+      "algorithm": "management-job- + hex(sha256(parts joined by 0x00))[0:24]",
+      "cases": [
+        {
+          "name": "vec-1",
+          "input": [
+            "default",
+            "service-admin",
+            "optimization.step",
+            "vec-1"
+          ],
+          "canonical_hex": "64656661756c7400736572766963652d61646d696e006f7074696d697a6174696f6e2e73746570007665632d31",
+          "expected": "management-job-9af33ec88bf9dba69899e193"
+        },
+        {
+          "name": "cycle-vec",
+          "input": [
+            "default",
+            "service-admin",
+            "optimization.step",
+            "evc-4f9c9843b9065ec6dd4171775009eaf8"
+          ],
+          "canonical_hex": "64656661756c7400736572766963652d61646d696e006f7074696d697a6174696f6e2e73746570006576632d3466396339383433623930363565633664643431373137373530303965616638",
+          "expected": "management-job-e031fde45bc12ed3119ce7d3"
+        },
+        {
+          "name": "cycle-vec-2",
+          "input": [
+            "default",
+            "service-admin",
+            "optimization.step",
+            "evc-7bb4159f1572f4e496cad33522585d7a"
+          ],
+          "canonical_hex": "64656661756c7400736572766963652d61646d696e006f7074696d697a6174696f6e2e73746570006576632d3762623431353966313537326634653439366361643333353232353835643761",
+          "expected": "management-job-ef17e4bbc7e013317298a939"
+        }
+      ],
+      "x_source": "crates/evo-engine/src/dispatch.rs:8354-8366@df5fc78"
+    },
+    {
+      "id": "bootstrap_mandatory_context_digest",
+      "algorithm": "hex(sha256(utf8(input)))",
+      "cases": [
+        {
+          "name": "dev_bootstrap",
+          "input": "reference-host-mandatory-context-v1",
+          "canonical_utf8": "reference-host-mandatory-context-v1",
+          "expected": "229da777d2b54bc1ab72bf0026af83bc25493f80239fd127d2a2fc4962e60aa5"
+        }
+      ]
+    }
+  ]
+}
