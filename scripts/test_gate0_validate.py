@@ -981,6 +981,40 @@ class Gate0ValidatorTests(unittest.TestCase):
             doc_r12["sampler_commitment"]["dev_pool_sha256"] = gv.pool_digest(cids)
             self._assert_single_class_hit("R-12", doc_r12)
 
+    def test_r14_accepts_any_authorization_file_of_this_registration(self) -> None:
+        reg = self.template["registration_id"]
+        folder = self.repo / "eval" / "gate0" / reg
+        first = json.loads((folder / f"budget-auth-gate0-{reg}.json").read_bytes())
+
+        def commit(name: str, **changes) -> str:
+            raw = (json.dumps(dict(first, **changes), indent=2) + "\n").encode("utf-8")
+            (folder / name).write_bytes(raw)
+            _git(self.repo, ["add", "."])
+            _git(self.repo, ["commit", "-q", "-m", name])
+            return hashlib.sha256(raw).hexdigest()
+
+        def check(digest: str) -> dict:
+            doc = copy.deepcopy(self.template)
+            doc["budget_authorization_sha256"] = digest
+            return self._validate(doc)
+
+        for seq in (2, 10):
+            digest = commit(f"budget-auth-gate0-{reg}-s{seq}.json", authorization_seq=seq)
+            self.assertTrue(check(digest)["valid"], check(digest))
+        retry = commit(f"budget-auth-gate0-{reg}-s3.json", budget_line="B-12", attempt=2)
+        self.assertTrue(check(retry)["valid"], check(retry))
+
+        refused = {
+            "seq_one_suffix": commit(f"budget-auth-gate0-{reg}-s1.json", authorization_seq=1, note="a"),
+            "leading_zero": commit(f"budget-auth-gate0-{reg}-s02.json", authorization_seq=2, note="b"),
+            "other_name": commit(f"budget-auth-gate0-{reg}-old.json", note="c"),
+            "other_registration": commit(f"budget-auth-gate0-{reg}-s4.json", registration_id="g0-other"),
+            "other_line": commit(f"budget-auth-gate0-{reg}-s5.json", budget_line="B-07"),
+        }
+        for name, digest in refused.items():
+            with self.subTest(case=name):
+                self.assertEqual(check(digest)["rejected_classes"], ["R-14"])
+
     def test_r13_r14_r15_r16_r17_edge_cases(self) -> None:
         # R-13: input_tokens and output_tokens exceeding caps
         for key, bad_val in (("input_tokens", 400_001), ("output_tokens", 80_001)):
