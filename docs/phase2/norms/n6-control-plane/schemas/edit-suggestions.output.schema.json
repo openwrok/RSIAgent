@@ -19,14 +19,19 @@
     "properties": {
       "id": {
         "type": "string",
-        "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-        "x-maxBytes": 128
+        "pattern": "^[A-Za-z0-9_.:-]{1,128}(?![\\s\\S])",
+        "x-maxBytes": 128,
+        "maxLength": 128
       },
       "hypothesis": {
         "type": "string",
         "maxLength": 4096,
         "x-maxBytes": 4096,
-        "pattern": "\\S"
+        "pattern": "[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+        "not": {
+          "pattern": "\\u0000"
+        },
+        "x-note": "非空白按 White_Space 判，同源码 trim()"
       },
       "batch_ids": {
         "type": "array",
@@ -59,9 +64,6 @@
         "additionalProperties": false,
         "required": [
           "field",
-          "start",
-          "end",
-          "expected_text_digest",
           "operation"
         ],
         "properties": {
@@ -72,37 +74,6 @@
               "counterexample"
             ]
           },
-          "start": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "end": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "expected_text_digest": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$"
-          },
-          "exact_anchor": {
-            "anyOf": [
-              {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "text"
-                ],
-                "properties": {
-                  "text": {
-                    "type": "string"
-                  }
-                }
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "operation": {
             "oneOf": [
               {
@@ -110,20 +81,26 @@
                 "additionalProperties": false,
                 "required": [
                   "op",
+                  "find",
                   "text"
                 ],
                 "properties": {
                   "op": {
-                    "enum": [
-                      "insert",
-                      "replace"
-                    ]
+                    "const": "replace"
+                  },
+                  "find": {
+                    "type": "string",
+                    "minLength": 1,
+                    "not": {
+                      "pattern": "\\u0000"
+                    }
                   },
                   "text": {
                     "type": "string",
                     "minLength": 1,
-                    "pattern": "^[^\\u0000]+$",
-                    "x-note": "单字段字节上限仅收现行校验值"
+                    "not": {
+                      "pattern": "\\u0000"
+                    }
                   }
                 }
               },
@@ -131,11 +108,102 @@
                 "type": "object",
                 "additionalProperties": false,
                 "required": [
-                  "op"
+                  "op",
+                  "find"
                 ],
                 "properties": {
                   "op": {
                     "const": "delete"
+                  },
+                  "find": {
+                    "type": "string",
+                    "minLength": 1,
+                    "not": {
+                      "pattern": "\\u0000"
+                    }
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "op",
+                  "at",
+                  "text"
+                ],
+                "properties": {
+                  "op": {
+                    "const": "insert"
+                  },
+                  "at": {
+                    "enum": [
+                      "start",
+                      "end"
+                    ]
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "not": {
+                      "pattern": "\\u0000"
+                    }
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "op",
+                  "find",
+                  "text"
+                ],
+                "properties": {
+                  "op": {
+                    "const": "insert_before"
+                  },
+                  "find": {
+                    "type": "string",
+                    "minLength": 1,
+                    "not": {
+                      "pattern": "\\u0000"
+                    }
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "not": {
+                      "pattern": "\\u0000"
+                    }
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "op",
+                  "find",
+                  "text"
+                ],
+                "properties": {
+                  "op": {
+                    "const": "insert_after"
+                  },
+                  "find": {
+                    "type": "string",
+                    "minLength": 1,
+                    "not": {
+                      "pattern": "\\u0000"
+                    }
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "not": {
+                      "pattern": "\\u0000"
+                    }
                   }
                 }
               }
@@ -156,23 +224,38 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "x-maxBytes": 128
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}(?![\\s\\S])",
+          "x-maxBytes": 128,
+          "maxLength": 128
         },
         "digest": {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
         }
       }
     }
   },
   "x-source": [
     "crates/evo-core/src/optimization.rs:390-400,565-626@df5fc78",
-    "crates/evo-core/src/skill_edit.rs:28-105@df5fc78"
+    "crates/evo-core/src/lib.rs:104-121@df5fc78",
+    "crates/evo-core/src/skill_edit.rs:606-616@df5fc78"
   ],
-  "x-per-batch-maxItems": "floor(8 / batch_count)",
+  "x-per-batch-maxItems": "min(config, floor(P/batches))",
   "x-max-final-edits": 4,
   "x-errors": {
-    "parse_failure": "suggestion_shape_invalid"
-  }
+    "parse_or_single_item_failure": "suggestion_shape_invalid",
+    "conflict_or_byte_limit": "edit_compile_failed"
+  },
+  "x-anchors": [
+    "plan2:D-97",
+    "plan2:RV-36",
+    "plan2:D-120"
+  ],
+  "x-P": {
+    "ranking_allowed": 8,
+    "otherwise": 4
+  },
+  "x-find": "父技能该字段原文恰好出现一次，不归一化",
+  "x-max-changed-bytes": 4096
 }

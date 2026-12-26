@@ -22,7 +22,7 @@
     },
     "smoke_billing_scope": {
       "type": "string",
-      "pattern": "^smoke:[a-z0-9-]{1,64}:[0-9a-f]{16}$",
+      "pattern": "^smoke:[a-z0-9-]{1,64}:[0-9a-f]{16}(?![\\s\\S])",
       "maxLength": 87
     },
     "old_total": {

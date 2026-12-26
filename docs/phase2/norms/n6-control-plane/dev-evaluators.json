@@ -5,7 +5,8 @@
     "plan2:D-58",
     "plan2:RV-38",
     "plan2:RV-39",
-    "plan2:H2-14"
+    "plan2:H2-14",
+    "plan2:D-123"
   ],
   "consumption_modes": [
     "identity_only",
@@ -40,7 +41,8 @@
         "control_id",
         "task_id",
         "bundle_digest"
-      ]
+      ],
+      "record_content": "task_ids_and_digests_only"
     }
   ],
   "otherwise": {
@@ -52,5 +54,10 @@
     "scope_file": "crates/evo-engine/src/config_precedence_target.rs",
     "on_change": "bump_contract_version_to_config_precedence.v2"
   },
-  "accept_candidate_rule_unchanged": true
+  "accept_candidate_rule_unchanged": true,
+  "registration_defined_in": "n10a-dev-channel/schemas/development-control-register.request.schema.json",
+  "evaluator_ids": [
+    "config_precedence.v1",
+    "model_projection.v1"
+  ]
 }

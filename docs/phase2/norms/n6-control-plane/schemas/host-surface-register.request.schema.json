@@ -10,7 +10,7 @@
     "source",
     "registration"
   ],
-  "x-note": "顶层封闭见 n6-q6a；认证内部见 n6-q9a～q9c",
+  "x-note": "请求对象封闭；认证内部见 n6-q9a～q9c",
   "properties": {
     "schema": {
       "const": "rsia.host_surface_register.v1"

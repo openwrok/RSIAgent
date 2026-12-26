@@ -3,8 +3,8 @@
   "task": "n6-control-plane",
   "source": {
     "spec_sha256": [
-      "30adae9a948263c5f86773cd4a5b0e35ce96819486636477e7fba85294f65e6c",
-      "5685d41409912ce4bffbeefe109072b21808b88336653c847ca9c6eb1a831431"
+      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
+      "2beccfd16be96095521d9164591784e84176d670e0c9676cee9aef35ca275d02"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -12,12 +12,13 @@
     {
       "id": "n6-model-routing-policy.v1",
       "path": "schemas/model-routing-policy.v1.schema.json",
-      "sha256": "53cd4d68753db3ac4ed2640ba6ec9eb0deb617546eddada67b38c0f52489460e",
+      "sha256": "805f6145c68125484745a63634e5921941e3bdd621f3b9976c76084d3d50ccc7",
       "anchors": [
         "plan2:AM-29",
         "plan2:AM-49",
         "plan2:RV-136",
-        "plan2:RV-140"
+        "plan2:RV-140",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/control-plane/schemas/model-routing-policy.v1.schema.json",
       "status": "candidate",
@@ -26,41 +27,29 @@
         "plan2:RV-136",
         "plan2:RV-139",
         "plan2:RV-140"
-      ],
-      "pending_parts": [
-        "properties.schema",
-        "properties.namespace",
-        "x-maxBytes",
-        "x-errors.missing_stage",
-        "x-errors.not_routable",
-        "x-errors.unknown_key"
-      ],
-      "rulings": [
-        "E11"
       ]
     },
     {
       "id": "n6-service-routing-bind.request",
       "path": "schemas/service-routing-bind.request.schema.json",
-      "sha256": "56eafb5ad5d65f743e9c97ad8f588d17018b3aaeb556084514edfd65eb58b362",
+      "sha256": "987e1d5df795e17ec7dc06b1d2852df4ba987aa5e8c8a1dad995fe1bff852b26",
       "anchors": [
         "plan2:AM-29",
-        "plan2:AM-38"
+        "plan2:AM-38",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/control-plane/schemas/service-routing-bind.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "n6-service-routing-bind.response",
       "path": "schemas/service-routing-bind.response.schema.json",
-      "sha256": "83c2bd7e4a31c4295f6a0d4e3043ed5d569afdb0c9695143b63982f99c5ddf37",
+      "sha256": "5a8609ecabcf0e530644b5f62fdcc0b6a11b17460265a4e38d49ae4f731835be",
       "anchors": [
-        "plan2:AM-38"
+        "plan2:AM-38",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/control-plane/schemas/service-routing-bind.response.schema.json",
       "status": "pending",
@@ -70,18 +59,16 @@
     {
       "id": "n6-budget-root-amend.request",
       "path": "schemas/budget-root-amend.request.schema.json",
-      "sha256": "f19d434a048fe0de898b645d7f0b0abada3f38ca60fdd3b7244d9a4136c608ad",
+      "sha256": "2a729b658980365b70908340c8922714bc06e7ef9c058d202f9df939a278b41a",
       "anchors": [
         "plan2:AM-28",
-        "plan2:AM-37"
+        "plan2:AM-37",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/control-plane/schemas/budget-root-amend.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "n6-budget-root-amend.response",
@@ -99,39 +86,34 @@
     {
       "id": "n6-service-register.request",
       "path": "schemas/service-register.request.schema.json",
-      "sha256": "0fb64d65557f5117d93add3f3aee7662b3957f1e392daa0220d8d49bab7e64ef",
+      "sha256": "c852c25e0773f41553056b1d99dc625b929bef9bd045fc1eb1835e179ef9c3de",
       "anchors": [
         "plan2:AM-38",
         "plan2:D-70",
         "plan2:RV-134",
-        "plan2:RV-135"
+        "plan2:RV-135",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/control-plane/schemas/service-register.request.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E01",
-        "E12"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "n6-model-service-registration.v1",
       "path": "schemas/model-service-registration.v1.schema.json",
-      "sha256": "8e84007e1b94795fc93f0f4260a3d866cef96aac8239ffc33ef9e09bc95f869a",
+      "sha256": "3e6d57e04105e3f3355dc01c70b9b02fe0bd9ea42e9a019db074910e0e3afebd",
       "anchors": [
-        "plan2:RV-134"
+        "plan2:RV-134",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/control-plane/schemas/model-service-registration.v1.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E12"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "n6-service-register.limit-amend-details",
       "path": "schemas/service-register.limit-amend-details.schema.json",
-      "sha256": "5865d471381b03ab62597cc5e844dfa52ba33aa79fa3181b07eed1d3bc8f3502",
+      "sha256": "5d8b4632ddd00cb7b00b50f5a2fa1097970103dfa039185ba681f557ef5d0242",
       "anchors": [
         "plan2:RV-132"
       ],
@@ -142,24 +124,21 @@
     {
       "id": "n6-host-surface-register.request",
       "path": "schemas/host-surface-register.request.schema.json",
-      "sha256": "640d9ac4d6d75930e058a3b0de8e66ab2aacb0d82e769013077d59182d8c8f0f",
+      "sha256": "915fc1dc5b8c5034c079e7e3dd9d471ccb59579f1ca94c3171e8984d5d8f379e",
       "anchors": [
         "plan2:D-57",
-        "plan2:AM-41"
+        "plan2:AM-41",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/control-plane/schemas/host-surface-register.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01",
-        "E13"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "n6-host-certification.v1",
       "path": "schemas/host-certification.v1.schema.json",
-      "sha256": "d732286c431b948fb2480292dd1c26768058910a6838cafeb5a83789e982b085",
+      "sha256": "097f920c04e1db9ea732cc746b0c8f0ebc4eac44128d467776ca7e3047832e4d",
       "anchors": [
         "plan2:D-57",
         "plan2:AM-41"
@@ -172,50 +151,54 @@
     {
       "id": "n6-environment-signature.v1",
       "path": "schemas/environment-signature.v1.schema.json",
-      "sha256": "6b6343adc917f30fda408a85594cc98fae37acafb45d0a1763a69d4096eb27fb",
+      "sha256": "56af3ea60ddc60b4da4da5afdd1991530b62cdf07de21a2fc722445e0953fce3",
       "anchors": [
         "plan2:AM-52",
         "plan2:D-87",
         "plan2:RV-137",
         "plan2:RV-138",
         "plan2:RV-139",
-        "plan2:RV-143"
+        "plan2:RV-143",
+        "plan2:UV-42"
       ],
       "target_path": "conformance-vectors/control-plane/schemas/environment-signature.v1.schema.json",
-      "status": "pending",
-      "pending_parts": [
-        "harness.name",
-        "harness.version",
-        "harness.launch_args_sha256",
-        "effort",
-        "execution_profile_sha256"
-      ],
-      "scope": "indexed",
-      "blocked_by": "plan2:D-113",
-      "rulings": [
-        "E20"
-      ]
+      "status": "candidate",
+      "scope": "indexed"
     },
     {
       "id": "n6-edit-suggestions.output",
       "path": "schemas/edit-suggestions.output.schema.json",
-      "sha256": "4a5f68967b121955a465f10955a077a795ff7b406222ee2fc058235befbf05a8",
+      "sha256": "c0c41870512d86bdc253756d3a06752b8a4f4bcb89b86f44d9a3f2ba1c2da04c",
       "anchors": [
         "plan2:D-97",
-        "plan2:RV-36"
+        "plan2:RV-36",
+        "plan2:D-120"
       ],
       "target_path": "conformance-vectors/control-plane/schemas/edit-suggestions.output.schema.json",
       "status": "candidate",
       "scope": "indexed"
     },
     {
+      "id": "n6-ranking.output",
+      "path": "schemas/ranking.output.schema.json",
+      "sha256": "0a3527d4d58a7242304528c03e264c4b0c7642a250bff6c9449becb63d8de52c",
+      "anchors": [
+        "plan2:D-120",
+        "plan2:RV-36"
+      ],
+      "target_path": "conformance-vectors/control-plane/schemas/ranking.output.schema.json",
+      "status": "candidate",
+      "scope": "indexed"
+    },
+    {
       "id": "n6-stages",
       "path": "stages.json",
-      "sha256": "941886d3207a23393b178fc5225c570a62e2fb0664910dd6f3ef2efcfc0c13ec",
+      "sha256": "471665391126cb62094391f3465df357b4decf4a2850feac2d0a734c8496a915",
       "anchors": [
         "plan2:AM-29",
         "plan2:RV-136",
-        "plan2:RV-140"
+        "plan2:RV-140",
+        "plan2:D-112"
       ],
       "target_path": "conformance-vectors/control-plane/stages.json",
       "status": "candidate",
@@ -224,13 +207,15 @@
     {
       "id": "n6-operations",
       "path": "operations.json",
-      "sha256": "6a7704474639555c4f9a2ffa283088e5e26cc8813c4508c78e0ed67fab742a5c",
+      "sha256": "8ff8d4f455e90592df5f8b965822c6830bda7b84d5969129d6fe9b98b77d0bfd",
       "anchors": [
         "plan2:AM-28",
         "plan2:AM-29",
         "plan2:AM-38",
         "plan2:D-57",
-        "plan2:D-97"
+        "plan2:D-97",
+        "plan2:D-121",
+        "plan2:UV-42"
       ],
       "target_path": "conformance-vectors/control-plane/operations.json",
       "status": "candidate",
@@ -238,21 +223,13 @@
       "pending_parts": [
         "operations.service.routing.bind",
         "operations.budget.root.amend",
-        "operations.host_surface.register",
-        "operations.optimization.step.errors.optimization_backend_unconfigured",
-        "operations.optimization.step.errors.suggestion_pool_unranked"
-      ],
-      "rulings": [
-        "E01",
-        "E02",
-        "E11",
-        "E14"
+        "operations.host_surface.register"
       ]
     },
     {
       "id": "n6-dev-evaluators",
       "path": "dev-evaluators.json",
-      "sha256": "ab5a9e59aae1b56aa95b5708bc3e5ca78c06c75a8b0e68fcc04384b4976fc8cf",
+      "sha256": "af5cb7c0f9be8004b149ef47f4f30649dbec28d023050250632492de4055797d",
       "anchors": [
         "plan2:D-97",
         "plan2:D-58",
@@ -292,29 +269,26 @@
     {
       "id": "n6-environment-signature-components-vectors",
       "path": "vectors/environment-signature-components.json",
-      "sha256": "8536f32a5a883dedafaee52de42a6988ee071c7b2bce9f3eaf7ff4109792cfc4",
+      "sha256": "5ad58f581d254aabbb4081d54589ae1153ab6f8035e3bb6c9076aabbfb9dfc25",
       "anchors": [
         "plan2:D-87",
         "plan2:RV-138"
       ],
       "target_path": "conformance-vectors/control-plane/vectors/environment-signature-components.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E20"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "n6-environment-signature-vectors",
       "path": "vectors/environment-signature.json",
-      "sha256": "60a3530483ee7487195834b8f57db143b18d738ef2a0dbf34ca5d2b8581e40a2",
+      "sha256": "02080c2c450961dc132f8f16757f2ff4cde4e0d4028355bb8d2cab45db7317e4",
       "anchors": [
-        "plan2:RV-137"
+        "plan2:RV-137",
+        "plan2:UV-42"
       ],
       "target_path": "conformance-vectors/control-plane/vectors/environment-signature.json",
-      "status": "pending",
-      "scope": "indexed",
-      "blocked_by": "plan2:D-113"
+      "status": "candidate",
+      "scope": "indexed"
     },
     {
       "id": "n6-routing-price-set-vectors",
@@ -328,38 +302,55 @@
       "status": "pending",
       "scope": "extra",
       "blocked_by": "plan2:D-103"
+    },
+    {
+      "id": "n6-delivery-surface.v1",
+      "path": "schemas/delivery-surface.v1.schema.json",
+      "sha256": "9ca584fdd833da2491aa43d8fb41dd865cc1ee2e2d72e293ebf93def5342ef8e",
+      "anchors": [
+        "plan2:UV-42"
+      ],
+      "target_path": "conformance-vectors/control-plane/schemas/delivery-surface.v1.schema.json",
+      "status": "candidate",
+      "scope": "dependency",
+      "needed_by": [
+        "plan2:UV-42"
+      ]
+    },
+    {
+      "id": "n6-delivery-surface-selection.v1",
+      "path": "schemas/delivery-surface-selection.v1.schema.json",
+      "sha256": "39eb980729061aab5c3030ab67fff9ffa7832c9dd475f9886280c16b0e23549b",
+      "anchors": [
+        "plan2:UV-42"
+      ],
+      "target_path": "conformance-vectors/control-plane/schemas/delivery-surface-selection.v1.schema.json",
+      "status": "candidate",
+      "scope": "dependency",
+      "needed_by": [
+        "plan2:UV-42"
+      ]
+    },
+    {
+      "id": "n6-delivery-surface-vectors",
+      "path": "vectors/delivery-surface.json",
+      "sha256": "508b086d5a34ce575d229f057f2fbea9143464c11e044a5faa565555f13a9d9d",
+      "anchors": [
+        "plan2:UV-42"
+      ],
+      "target_path": "conformance-vectors/control-plane/vectors/delivery-surface.json",
+      "status": "candidate",
+      "scope": "dependency",
+      "needed_by": [
+        "plan2:UV-42"
+      ]
     }
   ],
   "pending": [
     {
-      "id": "environment-signature-activation",
-      "reason": "记录随套接字命令表重写稿生效，结构同列 pending",
-      "blocked_by": "plan2:D-113"
-    },
-    {
-      "id": "rsia-evolve",
-      "reason": "编排命令退回重写",
-      "blocked_by": "plan2:D-112"
-    },
-    {
-      "id": "dev-only-parent",
-      "reason": "依赖开发通道请求结构",
-      "blocked_by": "plan2:D-112"
-    },
-    {
       "id": "output-contract-text",
       "reason": "固定文字未给出",
       "blocked_by": "implementation constant"
-    },
-    {
-      "id": "zero-skill-parent-changes",
-      "reason": "三处改法须先经探路确认",
-      "blocked_by": "plan2:P0-8, plan2:UV-29"
-    },
-    {
-      "id": "smoke-cost-cap-value",
-      "reason": "阈值能否入仓待裁",
-      "blocked_by": "ruling pending"
     }
   ],
   "open_questions": [
@@ -388,10 +379,9 @@
         "提交时 4xx",
         "作业 error_code"
       ],
-      "handled_as": "提交时返回 409 不建作业；作业内重核失败带同名码",
-      "resolution": "ruled",
-      "scope": "extra",
-      "ruling": "E02"
+      "handled_as": "提交时 409 不建作业；作业内重核失败同名码",
+      "resolution": "determined",
+      "scope": "extra"
     },
     {
       "id": "n6-q3",
@@ -432,9 +422,8 @@
         "三键必带",
         "仅 stages 必带"
       ],
-      "handled_as": "四个顶层键必带，缺键 invalid_routing_policy",
-      "resolution": "ruled",
-      "ruling": "E11"
+      "handled_as": "四个顶层键必带，缺键拒收",
+      "resolution": "determined"
     },
     {
       "id": "n6-q5b",
@@ -447,8 +436,8 @@
         "各有码",
         "未限定"
       ],
-      "handled_as": "待定，不指定码",
-      "resolution": "not_frozen",
+      "handled_as": "须等于调用者；越界超长同码零写入",
+      "resolution": "determined",
       "scope": "extra"
     },
     {
@@ -463,9 +452,8 @@
         "拒绝",
         "忽略"
       ],
-      "handled_as": "请求封闭，未知键与非法 null 返 invalid_input",
-      "resolution": "ruled",
-      "ruling": "E01"
+      "handled_as": "请求封闭，未知键与非法 null 拒收",
+      "resolution": "determined"
     },
     {
       "id": "n6-q6b",
@@ -521,9 +509,8 @@
         "全部必带",
         "可省略"
       ],
-      "handled_as": "除父授权键外十三键必带，回环凭据变量写 null",
-      "resolution": "ruled",
-      "ruling": "E12"
+      "handled_as": "除父授权键外均必带，两个可空键显式写出",
+      "resolution": "determined"
     },
     {
       "id": "n6-q8c",
@@ -537,10 +524,7 @@
         "宽松"
       ],
       "handled_as": "退役形已封闭；重复次序与路径不约束",
-      "resolution": "not_frozen",
-      "rulings": [
-        "E01"
-      ]
+      "resolution": "not_frozen"
     },
     {
       "id": "n6-q9a",
@@ -596,9 +580,8 @@
         "字符串"
       ],
       "handled_as": "恰含五个字符串键的封闭对象",
-      "resolution": "ruled",
-      "scope": "extra",
-      "ruling": "E13"
+      "resolution": "determined",
+      "scope": "extra"
     },
     {
       "id": "n6-q11",
@@ -666,9 +649,8 @@
         "照常执行",
         "阻塞"
       ],
-      "handled_as": "不在预留前阻塞，阻塞情形五种",
-      "resolution": "ruled",
-      "ruling": "E14"
+      "handled_as": "缺 ranking 不阻塞预留",
+      "resolution": "determined"
     },
     {
       "id": "n6-q15",
@@ -708,9 +690,21 @@
         "接口数值上限",
         "预算数字"
       ],
-      "handled_as": "暂不写入",
-      "resolution": "escalated"
+      "handled_as": "只写条款引用，不写数值",
+      "resolution": "determined"
+    },
+    {
+      "id": "n6-q18",
+      "anchors": [
+        "plan2:D-122"
+      ],
+      "question": "optimization.step 提交时遇已撤来源是否另有提交落点",
+      "readings": [
+        "提交时拒绝",
+        "只有作业落点"
+      ],
+      "handled_as": "未定，只记作业落点",
+      "resolution": "not_frozen"
     }
-  ],
-  "ruling_note": "ruled 表示条文未写明，按授权裁决定稿，尚未并入规范"
+  ]
 }

@@ -8,7 +8,7 @@
     "billing_scope",
     "reason"
   ],
-  "x-note": "封闭见 n6-q6a；未定细节见 n6-q7",
+  "x-note": "请求对象封闭；细节见 n6-q7",
   "x-errors": {
     "mixed_forms": "invalid_budget_amend_payload",
     "unknown_key": "invalid_input",
@@ -56,5 +56,9 @@
       }
     ]
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "x-check-order": [
+    "keys_and_nulls:invalid_input",
+    "mixed_forms:invalid_budget_amend_payload"
+  ]
 }

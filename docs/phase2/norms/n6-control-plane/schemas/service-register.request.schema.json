@@ -3,7 +3,7 @@
   "$id": "service-register.request.schema.json",
   "title": "service.register 请求",
   "type": "object",
-  "x-note": "必带与封闭按授权裁决，见 n6-q8b",
+  "x-note": "必带与封闭见 n6-q8b",
   "x-errors": {
     "field_rule": "invalid_input"
   },
@@ -21,12 +21,14 @@
     "properties": {
       "request_key": {
         "type": "string",
-        "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-        "x-maxBytes": 128
+        "pattern": "^[A-Za-z0-9_.:-]{1,128}(?![\\s\\S])",
+        "x-maxBytes": 128,
+        "maxLength": 128
       },
       "service_id": {
         "type": "string",
-        "pattern": "^[a-z0-9-]{1,64}$"
+        "pattern": "^[a-z0-9-]{1,64}(?![\\s\\S])",
+        "maxLength": 64
       },
       "retire": {
         "const": true
@@ -54,12 +56,14 @@
     "properties": {
       "request_key": {
         "type": "string",
-        "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-        "x-maxBytes": 128
+        "pattern": "^[A-Za-z0-9_.:-]{1,128}(?![\\s\\S])",
+        "x-maxBytes": 128,
+        "maxLength": 128
       },
       "service_id": {
         "type": "string",
-        "pattern": "^[a-z0-9-]{1,64}$"
+        "pattern": "^[a-z0-9-]{1,64}(?![\\s\\S])",
+        "maxLength": 64
       },
       "protocol": {
         "const": "chat_completions_nonstream_v1"
@@ -70,10 +74,10 @@
         "x-maxBytes": 512,
         "anyOf": [
           {
-            "pattern": "^https://[^/?#@]+(/[^?#]*)?$"
+            "pattern": "^https://[^/?#@]+(/[^?#]*)?(?![\\s\\S])"
           },
           {
-            "pattern": "^http://(127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}(/[^?#]*)?$"
+            "pattern": "^http://(127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}(/[^?#]*)?(?![\\s\\S])"
           }
         ]
       },
@@ -96,7 +100,8 @@
           "string",
           "null"
         ],
-        "pattern": "^[A-Z][A-Z0-9_]{0,63}$"
+        "pattern": "^[A-Z][A-Z0-9_]{0,63}(?![\\s\\S])",
+        "maxLength": 64
       },
       "credential_principal": {
         "type": "string",
@@ -154,7 +159,8 @@
           "string",
           "null"
         ],
-        "pattern": "^[a-z0-9_-]{1,32}$"
+        "pattern": "^[a-z0-9_-]{1,32}(?![\\s\\S])",
+        "maxLength": 32
       },
       "parent_billing_scope": {
         "type": "string"

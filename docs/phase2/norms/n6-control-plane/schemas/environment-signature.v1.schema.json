@@ -22,16 +22,11 @@
     "memory_policy_sha256",
     "delivery",
     "execution_profile_sha256",
-    "grader_isolation"
+    "grader_isolation",
+    "evaluation_environment_digest",
+    "delivery_environment_digest"
   ],
-  "x-note": "生效待重写稿；细节见 n6-q6b、n6-q11",
-  "x-pending-parts": [
-    "harness.name",
-    "harness.version",
-    "harness.launch_args_sha256",
-    "effort",
-    "execution_profile_sha256"
-  ],
+  "x-note": "细节见 n6-q6b、n6-q11",
   "anyOf": [
     {
       "properties": {
@@ -72,7 +67,8 @@
     },
     "id": {
       "type": "string",
-      "pattern": "^envsig-[0-9a-f]{32}$"
+      "pattern": "^envsig-[0-9a-f]{32}(?![\\s\\S])",
+      "maxLength": 39
     },
     "created_at_ms": {
       "type": "integer"
@@ -94,7 +90,9 @@
         },
         "digest": {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64,
+          "x-note": "取该报告的 report_digest"
         }
       }
     },
@@ -109,7 +107,8 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "x-note": "取送达面记录的 host_id"
     },
     "ingress": {
       "anyOf": [
@@ -122,7 +121,8 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "x-note": "http_protocol 得 http，mcp 得 mcp_bridge"
     },
     "host_surface_id": {
       "anyOf": [
@@ -141,7 +141,8 @@
       "anyOf": [
         {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
         },
         {
           "const": "unknown"
@@ -192,7 +193,8 @@
               "anyOf": [
                 {
                   "type": "string",
-                  "pattern": "^[0-9a-f]{64}$"
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+                  "maxLength": 64
                 },
                 {
                   "const": "unknown"
@@ -206,7 +208,8 @@
               "anyOf": [
                 {
                   "type": "string",
-                  "pattern": "^[0-9a-f]{64}$"
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+                  "maxLength": 64
                 },
                 {
                   "const": "unknown"
@@ -251,7 +254,8 @@
       "anyOf": [
         {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
         },
         {
           "const": "unknown"
@@ -265,7 +269,8 @@
       "anyOf": [
         {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
         },
         {
           "const": "unknown"
@@ -279,7 +284,8 @@
       "anyOf": [
         {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
         },
         {
           "const": "unknown"
@@ -293,7 +299,8 @@
       "anyOf": [
         {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
         },
         {
           "const": "unknown"
@@ -307,7 +314,8 @@
       "anyOf": [
         {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
         },
         {
           "const": "unknown"
@@ -354,7 +362,8 @@
       "anyOf": [
         {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
         },
         {
           "const": "unknown"
@@ -369,6 +378,41 @@
         "distinct_uid",
         null
       ]
+    },
+    "evaluation_environment_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
+        },
+        {
+          "const": "unknown"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "delivery_environment_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+          "maxLength": 64
+        },
+        {
+          "const": "unknown"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
-  }
+  },
+  "x-anchors": [
+    "plan2:AM-52",
+    "plan2:D-87",
+    "plan2:UV-42"
+  ]
 }
