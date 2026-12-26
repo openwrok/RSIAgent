@@ -64,6 +64,7 @@
             "e16_source_unavailable",
             "cost_overrun",
             "formal_capture_exceeds_ledger_bound",
+            "reconciled_without_response",
             "charge_pricing_identity_mismatch",
             "cost_accounting_overflow"
           ]
@@ -121,7 +122,8 @@
             "budget_sources_unverifiable",
             "e16_source_unavailable",
             "cost_overrun",
-            "formal_capture_exceeds_ledger_bound"
+            "formal_capture_exceeds_ledger_bound",
+            "reconciled_without_response"
           ]
         }
       }

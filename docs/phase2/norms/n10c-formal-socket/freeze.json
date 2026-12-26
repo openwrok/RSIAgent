@@ -2,8 +2,8 @@
   "task": "N10-formal-socket",
   "source": {
     "spec_sha256": [
-      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
+      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
+      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -52,7 +52,7 @@
     {
       "id": "N10C-schema-commit-execution.response",
       "path": "schemas/commit-execution.response.schema.json",
-      "sha256": "4ca8e167059bac72943c987eb211243426ea069f06e87548df65001e74ed04ad",
+      "sha256": "ef9d97ccdc60c9c1fb55f8919ef567afb75554fe14ee04ab4f93ad51139f53f7",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -275,7 +275,7 @@
     {
       "id": "N10C-schema-refusal.client",
       "path": "schemas/refusal.client.schema.json",
-      "sha256": "2815bdc4a52188bcca4c35a98860396329adce458cc52e6b44d0753c71d577d5",
+      "sha256": "711c139ee2e8470899327faa5d65e36352433c1682fafcbe99f157ca2f2a4bc2",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -288,7 +288,7 @@
     {
       "id": "N10C-schema-refusal.wire",
       "path": "schemas/refusal.wire.schema.json",
-      "sha256": "e63c19797d73ffd938480c3bf3a013ceb1f90cfe0e5d4f73a85e88ddebd8646f",
+      "sha256": "fbb320b41807a6c4d0025006201707c78243dfd1a70343c14d06cb0d0d183745",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -382,7 +382,7 @@
     {
       "id": "N10C-schema-stage-by-reference.response",
       "path": "schemas/stage-by-reference.response.schema.json",
-      "sha256": "b8a9c16730ec3357d0646e71f6245582ec31ff5041f3d18ddfc62ca86687c0cf",
+      "sha256": "85ef77c571bfe1e3751c12325c6cfdd917f623e1e51292af869ea7e899bc692f",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -420,7 +420,7 @@
     {
       "id": "N10C-def-commands",
       "path": "commands.json",
-      "sha256": "9ba898efd1aff6bc6cb0830d277abb24fe8f46063191e67786b86670666cf07f",
+      "sha256": "81b4537c64d86ba7c42afe4a5cd9a3faeea0fd32dce536934b2047b4135eb160",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -472,7 +472,7 @@
     {
       "id": "N10C-vec-cases",
       "path": "vectors/cases.json",
-      "sha256": "2592ac4cfdf3a8aed6d397e3d441b8cacab565530d94a6f459954961c6e7482a",
+      "sha256": "e1d861e9ea5de7161f15c5ee3a09453eaeff1ec3189c40a302fe6bf68dbdfd5c",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -504,13 +504,7 @@
       "status": "candidate"
     }
   ],
-  "pending": [
-    {
-      "id": "N10C-P01",
-      "reason": "三个状态冲突取值、按引用暂存响应的基线包摘要键、状态查询的返回说明",
-      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-107）"
-    }
-  ],
+  "pending": [],
   "open_questions": [
     {
       "id": "n10c-q01",

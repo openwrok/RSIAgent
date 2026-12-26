@@ -2,8 +2,8 @@
   "task": "N12-promotion-chain",
   "source": {
     "spec_sha256": [
-      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
+      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
+      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -11,7 +11,7 @@
     {
       "id": "N12-anchor-rules",
       "path": "anchor-rules.json",
-      "sha256": "e67f6cc912c48570cbaf0b9e82b58b02f6a5db1b0f4af2f4c17bf3fa7100ac73",
+      "sha256": "03f3216c60c554e11c2224db0d4f0b13386796420fa54ac28193d8c03befd08d",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -25,7 +25,7 @@
     {
       "id": "N12-baseline-arm",
       "path": "baseline-arm.json",
-      "sha256": "a93d8c4c68a5e74edf01e75181203e25e7e952b42bdfe2963567832a3acd2b70",
+      "sha256": "421dea5470c5df01b13babeb4cb644db39494be913fd5cd1f7d51d5a9f0a5b30",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -53,7 +53,7 @@
     {
       "id": "N12-operations",
       "path": "operations.json",
-      "sha256": "2c0d4c69e136675b0369b7a7581c8bd44779f1b24a6b3806ff8af271665e1ca9",
+      "sha256": "a47696e5ecc17d88c28c92428f1e617710643268662b66979eb638d22590be04",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -123,7 +123,7 @@
     {
       "id": "N12-schema-promotion-management-job",
       "path": "schemas/promotion-management-job.schema.json",
-      "sha256": "143565f9d2470c99706cc3b7d72dfe25e0bf688268da55e5f2bf0bd63d16a46d",
+      "sha256": "e7430655f71e6b2c0d29fac8b0f31833a41c808789b28df2811361d63f67e49b",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -151,7 +151,7 @@
     {
       "id": "N12-schema-promotion-registration.v1",
       "path": "schemas/promotion-registration.v1.schema.json",
-      "sha256": "277a7fcfd5560c5318f3c61805d8c0cab69c9b5202e8d45641c9e25020ee983e",
+      "sha256": "619a499f9bd88e77df4074419812e89c1353933fec377c04ca18b931bda7c18d",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -235,7 +235,7 @@
     {
       "id": "N12-vectors-cases",
       "path": "vectors/cases.json",
-      "sha256": "57b57f072d9ea5ac4330a34f77e7bcc12bd9fe8f06f8722977c7aa1d9de084a1",
+      "sha256": "9d46dfd794345c283c8c8a1bbda7c4adc05a6fad72c21ad872d3d3d3ba0073a9",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -411,31 +411,6 @@
       "id": "N12-P05",
       "reason": "registered_external_host 下经真实套接字窗口的请求向量",
       "blocked_by": "任务 plan2:P2-7；验收 plan2:H2-12（须真实多 UID 的部分随 plan2:LC-06b）"
-    },
-    {
-      "id": "N12-P06",
-      "reason": "experiment.register 改按实例拒绝开发通道实例",
-      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-94）"
-    },
-    {
-      "id": "N12-P07",
-      "reason": "基线包摘要改在登记时核对",
-      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-98）"
-    },
-    {
-      "id": "N12-P08",
-      "reason": "命令次序补两个服务操作与烟测计费域例外",
-      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-113）"
-    },
-    {
-      "id": "N12-P09",
-      "reason": "作业记录的名额明细字段 error_details",
-      "blocked_by": "条文补漏尚未批准，批准后加（plan2:D-113）"
-    },
-    {
-      "id": "N12-P10",
-      "reason": "锚点种子是否读取、锚点执行与总次数的关系",
-      "blocked_by": "条文补漏尚未批准，批准后定（plan2:D-98）"
     }
   ],
   "open_questions": [
@@ -529,12 +504,13 @@
         "单独种子生成",
         "现行锚点办法，种子不参与"
       ],
-      "resolution": "not_frozen",
-      "handled_as": "两处条文口径不一，待批；本包只记现行代码的 9 个锚点与规则。登记记录照条文保留锚点种子承诺字段，不写它是否被读取"
+      "resolution": "determined",
+      "handled_as": "照现行锚点办法取；锚点种子照常承诺，生成时不读取（anchor-rules.json 的 seed）"
     },
     {
       "id": "n12-q08",
       "anchors": [
+        "plan2:D-88",
         "plan2:D-98",
         "plan2:LC-06b"
       ],
@@ -543,8 +519,8 @@
         "只计主体题",
         "锚点一并计入"
       ],
-      "resolution": "not_frozen",
-      "handled_as": "待批；anchor-rules.json 的次数是现行代码两臂实际执行的次数"
+      "resolution": "determined",
+      "handled_as": "锚点执行计入总次数；总次数可由题数推出，本包不另写"
     }
   ]
 }

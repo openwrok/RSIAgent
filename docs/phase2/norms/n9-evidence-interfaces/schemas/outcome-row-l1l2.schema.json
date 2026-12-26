@@ -17,6 +17,8 @@
     "truncation_reason",
     "token_cap_exceeded",
     "usage_incomplete_requests",
+    "over_reserve_requests",
+    "unclassified_usage_requests",
     "input_tokens",
     "output_tokens",
     "usage_by_category",
@@ -208,6 +210,20 @@
       "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
       "x-note": "同一张表各行相同；无效行同样带",
       "maxLength": 64
+    },
+    "over_reserve_requests": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "unclassified_usage_requests": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
     }
   },
   "x-unique": [
@@ -303,6 +319,16 @@
             }
           },
           "usage_by_category": {
+            "not": {
+              "const": null
+            }
+          },
+          "over_reserve_requests": {
+            "not": {
+              "const": null
+            }
+          },
+          "unclassified_usage_requests": {
             "not": {
               "const": null
             }

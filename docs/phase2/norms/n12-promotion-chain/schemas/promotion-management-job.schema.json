@@ -115,6 +115,11 @@
       "minimum": -9223372036854775808,
       "maximum": 9223372036854775807
     },
+    "error_details": {
+      "type": "object",
+      "x-phase": "二期新增",
+      "x-note": "与 error_code 成对，没有明细时整个键缺席；本合同两个操作的作业不要求填写"
+    },
     "pending_terminal_state": {
       "enum": [
         "succeeded",
@@ -154,6 +159,15 @@
     }
   },
   "x-source-existing": "crates/evo-engine/src/dispatch.rs:8946@df5fc78",
+  "dependentSchemas": {
+    "error_details": {
+      "properties": {
+        "error_code": {
+          "type": "string"
+        }
+      }
+    }
+  },
   "$defs": {
     "sha256": {
       "type": "string",

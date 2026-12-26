@@ -610,7 +610,8 @@
         {
           "code": "trace_content_in_use",
           "landing": "http",
-          "http_status": 409
+          "http_status": 409,
+          "x_note": "来源轨迹在接收时按服务运行集建边，见 n4 routes.json 的 /v1/host/trace"
         },
         {
           "code": "development_control_code_changed",
@@ -725,6 +726,24 @@
         },
         {
           "code": "model_dispatch_concurrent",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "development_execution_outcome_unknown",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "development_execution_unrecorded",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "development_execution_concurrent",
           "landing": "job",
           "job_field": "error_code",
           "job_state": "blocked"

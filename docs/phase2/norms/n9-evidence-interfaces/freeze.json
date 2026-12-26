@@ -4,8 +4,8 @@
   "ruling_note": "ruled 表示条文未写明，按授权裁决定稿，尚未并入规范",
   "source": {
     "spec_sha256": [
-      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
+      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
+      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -13,7 +13,7 @@
     {
       "id": "N9-dst-capacity",
       "path": "dst-capacity.json",
-      "sha256": "0058f3dfa9c846024955c5158fdc09a4c257609d7268e87fead8e7976bc4aa9e",
+      "sha256": "20f1332d63bd8620f345a7d5ee126c857e34c8dada19d3e5367f3c08835627e2",
       "anchors": [
         "plan2:RV-112",
         "plan2:D-104",
@@ -21,10 +21,7 @@
       ],
       "target_path": "crates/evo-engine/tests/dst/capacity.json",
       "status": "candidate",
-      "scope": "indexed",
-      "pending_parts": [
-        "缩小上限的作用域与键名（OQ-16）"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N9-gate0-registration-delta",
@@ -49,7 +46,7 @@
     {
       "id": "N9-metering-proxy-dispositions",
       "path": "metering-proxy.dispositions.json",
-      "sha256": "5aa0d42a3417be1c556919e82defc22be3bde6a67f740303b04660132093be7b",
+      "sha256": "a30562c9435dd6d2b387a4ecdbfc5a2d141eb7e3c3c03343a44610301426f87d",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
@@ -60,10 +57,7 @@
       ],
       "target_path": "eval/runner/contract/metering-proxy.dispositions.json",
       "status": "candidate",
-      "scope": "indexed",
-      "pending_parts": [
-        "两类异常的记录列（OQ-08）"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N9-pool-verify-contract",
@@ -123,17 +117,14 @@
     {
       "id": "N9-dst-capacity-profile-schema",
       "path": "schemas/dst-capacity-profile.schema.json",
-      "sha256": "b108c20860c7072db030e78b3fa9fa1201025acbce54aed8ffb669d997c06702",
+      "sha256": "852b3a2a21f5d3eaf9488c3cb97d43bd925d43b860050d1ce2b9d25b13ebf3ad",
       "anchors": [
         "plan2:RV-112",
         "plan2:D-104"
       ],
       "target_path": "crates/evo-engine/tests/dst/dst-capacity-profile.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "pending_parts": [
-        "缩小上限的作用域与键名（OQ-16）"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N9-f1-variance-input-schema",
@@ -191,7 +182,7 @@
     {
       "id": "N9-outcome-row-l1l2-schema",
       "path": "schemas/outcome-row-l1l2.schema.json",
-      "sha256": "9a86b740a54eda76d65a1da0dd2a1a1baa4127806c388a832e4222f059ece2c7",
+      "sha256": "a1fe296e943dd5e29994818d0534cbb4eb7b2fbf6928db44cbaf9f17a4cdef78",
       "anchors": [
         "plan2:RV-101",
         "plan2:D-105"
@@ -204,7 +195,7 @@
     {
       "id": "N9-outcome-row-schema",
       "path": "schemas/outcome-row.schema.json",
-      "sha256": "dab2f2d462ce6cf5792b9c47c371557d6852165dd7d7df89512c1539a5aa32ee",
+      "sha256": "9a01462620568b3c2ac62c907bdec954e40d510ea4ca5fa30658b1f0c6ec8ba7",
       "anchors": [
         "plan2:D-116",
         "plan2:D-105",
@@ -216,9 +207,6 @@
       "scope": "dependency",
       "needed_by": [
         "plan2:RV-101"
-      ],
-      "pending_parts": [
-        "两类异常的记录列（OQ-08）"
       ]
     },
     {
@@ -651,8 +639,8 @@
         "加列",
         "另文件"
       ],
-      "handled_as": "开放结构，只记动作",
-      "resolution": "not_frozen"
+      "handled_as": "结局行加两列异常计数",
+      "resolution": "determined"
     },
     {
       "id": "OQ-09",
@@ -758,8 +746,8 @@
         "记忆事件",
         "实例级事件"
       ],
-      "handled_as": "键名非规范，事件项加注",
-      "resolution": "not_frozen"
+      "handled_as": "事件指每库 diff_events，run 指实例级 run",
+      "resolution": "determined"
     },
     {
       "id": "OQ-17",

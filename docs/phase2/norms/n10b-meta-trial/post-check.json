@@ -1,0 +1,154 @@
+{
+  "schema": "rsia.norms.meta_trial_post_check.v1",
+  "x-anchors": [
+    "plan2:RV-163",
+    "plan2:RV-166",
+    "plan2:A4-07"
+  ],
+  "run_by": "仓内脚本，报告入库之前逐流程执行",
+  "reads": {
+    "source": "各实例 backup.create 所得备份中的 rsia.sqlite3，只读打开",
+    "new_read_interface": false,
+    "backup_taken": "本流程 read_holdout 成功之后"
+  },
+  "result": {
+    "any_item_fails": "未按登记执行",
+    "backup_or_record_unreadable": "未能核对",
+    "either_counts_as": "不通过，该位置不可比"
+  },
+  "items": [
+    {
+      "n": 1,
+      "check": "本流程 9 个技能世界：source_closure 集合彼此相同"
+    },
+    {
+      "n": 2,
+      "check": "编辑模板 skill_id 等于登记值；同轮三组 skill_version 一致；edits 与 evidence 为空"
+    },
+    {
+      "n": 3,
+      "check": "三组基础控制为 rsia.model_projection_control.v1，除例外键外逐键相等",
+      "exempt_keys": [
+        "id",
+        "billing_scope",
+        "root_budget_id",
+        "created_at_unix_seconds"
+      ],
+      "new_server_filled_key": "须在同一 PR 列入例外"
+    },
+    {
+      "n": 4,
+      "check": "留出记录 executor_model_digest 等于登记的开发执行模型摘要"
+    },
+    {
+      "n": 5,
+      "check": "全部步骤与留出作业的 routing_policy_digest 相同；三个路由键的模型与采样摘要等于登记值；登记为 null 的键无路由"
+    },
+    {
+      "n": 6,
+      "check": "三组根预算上限与阶段计划一致，时段内无改限与绑定",
+      "also": [
+        {
+          "id": "rows_all_own",
+          "scope": "四个计费域，不限时段",
+          "rule": "账本行分组键是本流程世界 id，或 call_id 为本流程留出调用"
+        },
+        {
+          "id": "same_currency_and_pricing",
+          "scope": "四个根预算"
+        },
+        {
+          "id": "meta_per_call_cap_not_below_groups",
+          "scope": "时段内生效值"
+        },
+        {
+          "id": "no_stop_amend",
+          "scope": "四个计费域，时段终点之前含时段之前",
+          "automatic_stops": "不计，照实进报告"
+        }
+      ]
+    },
+    {
+      "n": 7,
+      "check": "时段内受理的管理操作都在允许清单内",
+      "allowed": {
+        "meta.start": [
+          "open_world",
+          "register_improver",
+          "run_holdout",
+          "read_holdout",
+          "stop_trial"
+        ],
+        "exploration.step": "本流程各世界",
+        "prepare_inputs_by_name": [
+          "optimization.source_selection.grant",
+          "development.control.register",
+          "development.edit_template.register",
+          "development.improver_patch.register"
+        ],
+        "other": [
+          "budget.call.reconcile",
+          "view.*",
+          "job.status",
+          "budget.calls.list_open"
+        ]
+      },
+      "cancel": {
+        "rule": "本流程步骤或留出作业 cancel_requested 为真即不符",
+        "time_window": false
+      },
+      "catalog_table": "脚本覆盖管理目录全部操作，CI 与目录逐项对应",
+      "host_routes": "不在此项"
+    },
+    {
+      "n": 8,
+      "check": "四个计费域没有 execution_close_reason 为 process_restarted 的账本行"
+    }
+  ],
+  "time_window": {
+    "start": "本流程第一条 open_world 行",
+    "end": "read_holdout 首个成功作业的 created_at",
+    "compare": "按秒",
+    "same_second_as_either_end": "不在时段内",
+    "changed_after_window": "时段后改过的值按事件里的旧值回推；回推不了记“未能核对”"
+  },
+  "before_first_open_world": "按状态核对：基础控制与模板由第 1～3 项，计费域由第 6 项",
+  "not_lockable_report_materials": [
+    {
+      "id": "build_change",
+      "list": "从 open_trial 起到读留出为止，每个实例用过的构建提交"
+    },
+    {
+      "id": "network_or_provider_failure",
+      "list": "按组按轮的不确定节点数、失败与不明调用数、对账金额、候选数"
+    },
+    {
+      "id": "data_dir_rollback",
+      "list": "对照账单与账本的合计，逐笔解释差额"
+    },
+    {
+      "id": "direct_database_access",
+      "list": "声明未绕过接口，给审计链末端摘要"
+    },
+    {
+      "id": "endpoint_controlled_by_operator",
+      "list": "端点主机名，是否直连"
+    },
+    {
+      "id": "stop_and_rerun_timing",
+      "list": "停止时各组得分与原因、对账、补跑申请与批复时刻"
+    },
+    {
+      "id": "read_order",
+      "list": "各位置读取时刻与其余位置进度"
+    },
+    {
+      "id": "step_order_and_interval",
+      "list": "各步骤与留出作业起止时刻、名额不够时受阻的步骤"
+    }
+  ],
+  "also_report": [
+    "起点轨迹的 run id、条数、宿主",
+    "打标签前是否重抽种子无法事后查证"
+  ]
+}

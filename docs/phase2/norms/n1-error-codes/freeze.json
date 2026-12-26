@@ -2,8 +2,8 @@
   "task": "n1-error-codes",
   "source": {
     "spec_sha256": [
-      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
+      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
+      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -11,7 +11,7 @@
     {
       "id": "n1-error-codes-table",
       "path": "error-codes.toml",
-      "sha256": "a9097bfaa2b9cc9e9ef3325a68046666f94bdc3761f3dfd24490d8dc81ef1d5b",
+      "sha256": "6c05c5a98c6357c219725d20be5048205a3cb321643ad6f66ac807ae7f8944d8",
       "anchors": [
         "plan2:D-107",
         "plan2:D-114",
@@ -41,7 +41,7 @@
     {
       "id": "n1-error-codes-schema",
       "path": "error-codes.schema.json",
-      "sha256": "2e6e1a15ca853b232d54cc59514d31f7f7c2fc989b899d4eb32339e6e8a0999e",
+      "sha256": "6de843bb859d0f1cd2a7c06940d036f9b356e1857e41a483db3becc8a27b1ca5",
       "anchors": [
         "plan2:D-107",
         "plan2:RV-59",
@@ -85,13 +85,7 @@
       ]
     }
   ],
-  "pending": [
-    {
-      "id": "N1-P01",
-      "reason": "开发通道样本拒绝的判定口径、两个步骤输入字段值、三个正式状态冲突取值、三个生产者的同键处置",
-      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-107）"
-    }
-  ],
+  "pending": [],
   "open_questions": [
     {
       "id": "n1-q1",

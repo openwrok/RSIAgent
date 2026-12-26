@@ -120,7 +120,8 @@
     "one_task_per_cluster",
     "both_purposes_meet_min_clusters"
    ],
-   "x-note": "扩充层组合会改现行目录摘要，旧开发控制须重登记"
+   "x-note": "扩充层组合会改现行目录摘要，旧开发控制须重登记",
+   "x-entry_note": "登记与开发评测认本目录时只收 Development 簇；晋级目录的题同样不收"
   },
   {
    "name": "config_precedence_promotion_generator.v1",
@@ -195,7 +196,18 @@
    "merge_cases": [
     "no_cluster_name_overlap_with_other_catalogs",
     "fixture_seed_yields_n_distinct_clusters"
-   ]
+   ],
+   "dimension_rule": {
+    "rule": "现有三个层名装不下三套目录所需的簇",
+    "must_add": [
+     "层名（总数不少于 5）",
+     "模板",
+     "键类型"
+    ],
+    "choice": "由实现决定；选定的维度，生成与判题两处一起改",
+    "pr_states": "所得簇数",
+    "if_target_source_changes": "升合同版本"
+   }
   }
  ]
 }

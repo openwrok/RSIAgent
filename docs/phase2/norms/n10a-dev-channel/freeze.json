@@ -3,8 +3,8 @@
   "scope_note": "开发通道与编排命令",
   "source": {
     "spec_sha256": [
-      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
+      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
+      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -12,7 +12,7 @@
     {
       "id": "N10A-def-evolve",
       "path": "cli/evolve.json",
-      "sha256": "bd8446f45058c2afa1be0933229985ed7b00bb2ec7d40718f3e346dc18a25767",
+      "sha256": "3207d5aecb39c9402485ed085ff737ab0a8e9dd20f19e8bd6b2849febae5872e",
       "anchors": [
         "plan2:AM-56",
         "plan2:D-99",
@@ -26,7 +26,7 @@
     {
       "id": "N10A-def-operations",
       "path": "operations.json",
-      "sha256": "1ee59f5ed1fe162e269e4dae5c934751afc299f421ddbd914171a65bf9333af1",
+      "sha256": "e167a86160184bd0c2d0835cb0620191f13f45585c00ccf43db55e0c99302e14",
       "anchors": [
         "plan2:AM-53",
         "plan2:D-107",
@@ -35,7 +35,9 @@
         "plan2:D-123",
         "plan2:D-58",
         "plan2:D-94",
-        "plan2:RV-26"
+        "plan2:RV-26",
+        "plan2:RV-145",
+        "plan2:RV-146"
       ],
       "target_path": null,
       "status": "candidate"
@@ -122,7 +124,7 @@
     {
       "id": "N10A-def-dev-parent-selection.v1",
       "path": "schemas/dev-parent-selection.v1.schema.json",
-      "sha256": "0b34de7ceff0a82ff99f92c735889132771c32adde66598a2071c926e4cb915f",
+      "sha256": "49a1b1a0204781dc81cfec8bd39103b005bc9a48a56a0eebd697bda235094925",
       "anchors": [
         "plan2:D-112",
         "plan2:D-123",
@@ -146,7 +148,7 @@
     {
       "id": "N10A-def-development-control-register.request",
       "path": "schemas/development-control-register.request.schema.json",
-      "sha256": "0b82baaf7bf06fba87c041c0c4322efd89208ccb96e4cf45e6fa25966c31f82b",
+      "sha256": "2a522c7a53adedbd664c156ab78cd24f68ab7e7ca95cdbb883ca4383f946f30b",
       "anchors": [
         "plan2:D-123",
         "plan2:D-58",
@@ -227,7 +229,7 @@
     {
       "id": "N10A-def-optimization-step.result",
       "path": "schemas/optimization-step.result.schema.json",
-      "sha256": "58a89ad9e475f9e2d537d6c13b076f48f1cb1384d95ea9ef10f5d4feb5ebd7d8",
+      "sha256": "eeac89e37511412549cc91b2d460a0d612178f8ad83c6a8491d4f0d45a372824",
       "anchors": [
         "plan2:AM-56",
         "plan2:D-123",
@@ -262,7 +264,7 @@
     {
       "id": "N10A-vec-schema-cases",
       "path": "vectors/schema-cases.json",
-      "sha256": "fbb314321efc695ab2f523aeabf5f402fd7464e958ebd5eca3e10c2fe8e424ea",
+      "sha256": "806ffb3172514a54dad4d9f0d879c49a250dc9e7bdc3d55b86006c4c192bceb9",
       "anchors": [
         "plan2:AM-53",
         "plan2:AM-56",
@@ -303,6 +305,28 @@
       ],
       "target_path": null,
       "status": "candidate"
+    },
+    {
+      "id": "N10A-def-serve-task-pool",
+      "path": "cli/serve-task-pool.json",
+      "sha256": "26bc905580f572ad111e14c2145e11a26a1243c50ffaaf9ebfdec191814fa006",
+      "anchors": [
+        "plan2:D-123"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-vec-service-run-set",
+      "path": "vectors/service-run-set.json",
+      "sha256": "fa553af23aff3fd85eca4a7ea3151179f962e494c9f9fa09d77823a8672faed0",
+      "anchors": [
+        "plan2:AM-53",
+        "plan2:D-94",
+        "plan2:RV-147"
+      ],
+      "target_path": null,
+      "status": "candidate"
     }
   ],
   "pending": [
@@ -330,11 +354,6 @@
       "id": "N10A-P05",
       "reason": "预留上限的向量",
       "blocked_by": "本仓不记金额，能否公开归 owner；任务 plan2:A-3（rsia evolve cycle）；验收 plan2:A3-10"
-    },
-    {
-      "id": "N10A-P08",
-      "reason": "开发通道装载判定、服务运行集及其向量",
-      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-123）"
     }
   ],
   "open_questions": [

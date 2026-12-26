@@ -249,10 +249,10 @@ interfaces = ["POST /v1/tools/prepare", "POST /v1/tools/feedback", "POST /v1/too
 [[codes]]
 code = "conflict"
 http_status = 409
-condition = "现行笼统冲突；所列含同键异载荷接口"
+condition = "现行笼统冲突；含同键异载荷（三个生产者除外）"
 interfaces = ["POST /v1/tools/prepare", "POST /v1/tools/feedback", "POST /v1/tools/propose", "POST /v1/host/trace", "POST /v1/host/snapshot", "POST /v1/host/application", "POST /v1/manage/{operation}", "GET /v1/manage/jobs/{job_id}", "POST /v1/manage/jobs/{job_id}/cancel", "evaluation.start"]
 case_group = "same_key_different_payload"
-note = "jobs：事实不可展示；snapshot：快照；签票：来源不全，作业终态"
+note = "jobs 不可展示；快照；签票来源不全；明细见 error_details"
 
 [codes.details]
 optional = true
@@ -618,6 +618,24 @@ condition = "同一调用被并发派发"
 interfaces = ["optimization.step"]
 
 [[codes]]
+code = "development_execution_outcome_unknown"
+http_status = "none"
+condition = "开发执行器报错，结果无法确定，须人工处置"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "development_execution_unrecorded"
+http_status = "none"
+condition = "重入时只见派发记录，缺观测结果"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "development_execution_concurrent"
+http_status = "none"
+condition = "认领失败：另一次执行已经认领"
+interfaces = ["optimization.step"]
+
+[[codes]]
 code = "model_transport_outcome_unknown"
 http_status = "none"
 condition = "派发后传输结果不明"
@@ -820,7 +838,7 @@ note = "预留前复核不过时作业终态同名"
 
 [codes.details]
 required = ["field"]
-field = ["control_sources", "control_stage_plan", "development_tasks", "parent", "edit_template.<字段名>", "s0_template.<字段名>", "control_billing_scope", "improver_patch", "policy", "model_digest"]
+field = ["control_sources", "control_stage_plan", "development_tasks", "parent", "edit_template.<字段名>", "s0_template.<字段名>", "control_billing_scope", "improver_patch", "policy", "model_digest", "control_evaluator", "source_selection"]
 reason = ["kind_not_allowed", "not_found", "profile_mismatch"]
 
 [[codes]]
@@ -910,7 +928,7 @@ interfaces = ["dev.channel.disable", "optimization.step"]
 [[codes]]
 code = "dev_channel_run_not_evidence"
 http_status = 409
-condition = "样本含经开发通道装载的运行"
+condition = "实例写过开发通道技能候选启用记录"
 interfaces = ["experiment.register"]
 
 [[codes]]
@@ -972,10 +990,11 @@ code = "formal_state_conflict"
 http_status = "none"
 condition = "前置状态不满足，或评分终结使票据作废"
 interfaces = ["formal-authority-socket", "release.approve", "release.canary", "release.activate", "release.rollback"]
+note = "取值先后：登记两值，生命周期现值，再取专用值"
 
 [codes.details]
 required = ["state"]
-state = ["reserved", "running", "ready_for_final", "stop_requested", "draining", "early_stopped", "complete_batch", "invalid", "candidate_absent", "candidate_digest_mismatch", "candidate_not_pending", "candidate_foreign_proposer", "stage_content_not_accepted", "root_has_formal_control", "root_call_open", "root_unresolved", "lease_expiring", "call_uncertain", "root_pricing_mismatch", "ticket_unfinishable", "pointer_moved", "profile_version_not_next", "registration_not_latest", "registration_stale", "registration_chain_broken", "source_lineage_unreadable"]
+state = ["reserved", "running", "ready_for_final", "stop_requested", "draining", "early_stopped", "complete_batch", "invalid", "candidate_absent", "candidate_digest_mismatch", "candidate_not_pending", "candidate_foreign_proposer", "stage_content_not_accepted", "root_has_formal_control", "root_call_open", "root_unresolved", "lease_expiring", "call_uncertain", "root_pricing_mismatch", "ticket_unfinishable", "pointer_moved", "profile_version_not_next", "registration_not_latest", "registration_stale", "registration_chain_broken", "source_lineage_unreadable", "seal_missing", "cost_missing", "profile_registration_mismatch"]
 
 [[codes]]
 code = "formal_grader_not_independent"

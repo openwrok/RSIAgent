@@ -53,10 +53,8 @@
 首次正式晋级链的定义见 `n12-promotion-chain`。
 
 P0-9 关闭判据逐项见 `closure`，目前有未满足项。
+条文审定完成不等于可以冻结：`not_met` 的行清掉之前不得冻结。
 `met` 指所需定义已以候选形式入包，不表示已审定或已实现。
-
-问题里写明“等条文补漏批准”的几项，目录按现行规范记录或暂不写；
-对应的 `pending` 与 `pending_parts` 批准前不得据以编码。
 
 ## 移交给实现任务的项
 
@@ -80,8 +78,7 @@ P0-9 关闭判据逐项见 `closure`，目前有未满足项。
 
 ## 待定事项在哪里看
 
-- 仍未定或待确认的问题：`index.json` 的 `open_rulings`。
-  `blocks` 为空的行，目录里现有写法可照用，待审定确认。
+- 条文层面未定或待确认的问题：`index.json` 的 `open_rulings`，目前没有。
   `under_review` 是待定，`ruled_not_written` 是已裁而未写回。
 - 全部未决问题：各 `freeze.json` 的 `open_questions`。
 - 暂缺内容与原因：各 `freeze.json` 的 `pending`。

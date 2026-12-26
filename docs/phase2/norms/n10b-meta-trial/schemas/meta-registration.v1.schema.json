@@ -26,7 +26,9 @@
     "prompts",
     "price_snapshot",
     "budget",
-    "holdout_order"
+    "holdout_order",
+    "evaluator",
+    "comparison_rule"
   ],
   "properties": {
     "schema": {
@@ -137,6 +139,7 @@
           "stream_seq",
           "trial_id",
           "s0_template_digest",
+          "skill_id",
           "billing_scopes"
         ],
         "properties": {
@@ -197,6 +200,13 @@
                 "pattern": "^[A-Za-z0-9_.:-]+$"
               }
             }
+          },
+          "skill_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "x-maxBytes": 128,
+            "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
           }
         }
       }
@@ -587,6 +597,12 @@
     },
     "holdout_order": {
       "const": "origin_first_then_after_each_round"
+    },
+    "evaluator": {
+      "const": "model_projection.v1"
+    },
+    "comparison_rule": {
+      "const": "rsia.a4.endpoint_comparison.v1"
     }
   },
   "x-constraints": [

@@ -24,7 +24,17 @@
         "formal_idempotency_conflict",
         "formal_client_mismatch"
       ],
-      "writes": true
+      "writes": true,
+      "replay": {
+        "call_states_after_reserved": [
+          "dispatched",
+          "finalized",
+          "uncertain"
+        ],
+        "returns": "原 dispatch_id，new_dispatch=false",
+        "state_changes": 0,
+        "lost_first_response": "同样处理，只能以 failed 提交"
+      }
     },
     {
       "operation": "commit_execution",
@@ -46,7 +56,29 @@
       "non_zero_write_refusal": [
         "completed_steps_kept"
       ],
-      "replay_note": "第三组合仅见于转为 uncertain 的首个响应，不重放；再提交得 call_uncertain"
+      "replay_note": "第三组合仅见于转为 uncertain 的首个响应，不重放；再提交得 call_uncertain",
+      "settled_call": {
+        "capture_source": "账本 transport_artifact（含 host_pid、host_uid）",
+        "uses_connection_peer": false,
+        "response_digest_differs": {
+          "refusal": "formal_idempotency_conflict",
+          "writes": 0
+        },
+        "oversize_placeholder": "不写捕获对象，按响应不可用返回"
+      },
+      "finalized_replay": {
+        "response_usable_true": "从已完成步骤续做，都做完返回原结果",
+        "response_usable_not_true": {
+          "regardless_of_receipt": true,
+          "open_execution": "先关闭，这是唯一写入",
+          "closed_execution_writes": 0,
+          "capture_and_receipt": false,
+          "returns": "响应不可用的那一种结果组合（调用已结算）",
+          "block_reason_from": "账本行的 response_block_reason",
+          "block_reason_when_null": "reconciled_without_response"
+        },
+        "check_lives_in": "本命令的处理函数"
+      }
     },
     {
       "operation": "prepare_grade",
@@ -103,7 +135,13 @@
       "specific_codes": [
         "formal_state_conflict"
       ],
-      "writes": true
+      "writes": true,
+      "existing_seal": {
+        "when": "票上封账记录现行有效，monetary_complete 为 true",
+        "returns": "原结果",
+        "events": 0,
+        "checked_before": "票据状态前置"
+      }
     },
     {
       "operation": "capture_cost",
@@ -118,7 +156,15 @@
         "formal_state_conflict",
         "formal_client_mismatch"
       ],
-      "writes": false
+      "writes": false,
+      "pre_check": {
+        "field": "profile_registration_id",
+        "must_equal": "本票候选编译绑定所钉的档案登记 id",
+        "refusal": "formal_state_conflict",
+        "state": "profile_registration_mismatch",
+        "writes": 0,
+        "retry_after_fix": true
+      }
     },
     {
       "operation": "record_cost",
@@ -136,7 +182,15 @@
         "formal_idempotency_conflict",
         "formal_client_mismatch"
       ],
-      "writes": true
+      "writes": true,
+      "pre_check": {
+        "field": "profile_registration_id",
+        "must_equal": "本票候选编译绑定所钉的档案登记 id",
+        "refusal": "formal_state_conflict",
+        "state": "profile_registration_mismatch",
+        "writes": 0,
+        "retry_after_fix": true
+      }
     },
     {
       "operation": "finalize",
@@ -155,7 +209,20 @@
       "writes": true,
       "non_zero_write_refusal": [
         "ticket_invalidated"
-      ]
+      ],
+      "replay": {
+        "original_result_only_when": "complete_batch 且已有正式报告",
+        "returns": [
+          "report_id",
+          "report_digest",
+          "environment_signature_id"
+        ],
+        "other_terminal": {
+          "refusal": "formal_state_conflict",
+          "state": "票据 lifecycle 现值",
+          "writes": 0
+        }
+      }
     },
     {
       "operation": "status",
@@ -192,7 +259,8 @@
           "StageBundleRequest",
           "CurrentStageBundleRequest"
         ]
-      }
+      },
+      "response_note": "baseline_bundle_digest 由服务端按所钉档案把候选可写项全部重置为基线后编译得出；重放同样返回"
     }
   ],
   "existing_command_codes": {
@@ -357,7 +425,10 @@
     "registration_not_latest",
     "registration_stale",
     "registration_chain_broken",
-    "source_lineage_unreadable"
+    "source_lineage_unreadable",
+    "seal_missing",
+    "cost_missing",
+    "profile_registration_mismatch"
   ],
   "existing_command_responses": {
     "approve": "schemas/approve.response.schema.json"
@@ -377,5 +448,61 @@
     "canary": "schemas/complete-envelope.schema.json#/$defs/object_value",
     "activate": "schemas/complete-envelope.schema.json#/$defs/object_value",
     "rollback": "schemas/complete-envelope.schema.json#/$defs/object_value"
+  },
+  "state_value_rule": {
+    "dedicated": {
+      "seal_missing": [
+        "capture_cost",
+        "record_cost",
+        "finalize"
+      ],
+      "cost_missing": [
+        "finalize"
+      ],
+      "profile_registration_mismatch": [
+        "capture_cost",
+        "record_cost"
+      ]
+    },
+    "new_commands_first_match": [
+      "registration_not_latest 或 registration_stale",
+      "生命周期不合该命令要求：取票据 lifecycle 现值",
+      "其他前置不成立：取专用值"
+    ],
+    "several_dedicated": {
+      "capture_cost": [
+        "profile_registration_mismatch",
+        "seal_missing"
+      ],
+      "record_cost": [
+        "profile_registration_mismatch",
+        "seal_missing"
+      ],
+      "finalize": [
+        "seal_missing",
+        "cost_missing"
+      ]
+    },
+    "replays_and_original_results": "各命令的同键重放与原样返回先于本规则",
+    "existing_variants_and_stage": "只在标给它的专用值适用时回 formal_state_conflict，其余回无码 refused"
+  },
+  "startup_chain_walk": {
+    "when": [
+      "rollback",
+      "serve_start"
+    ],
+    "serve_start_failure": {
+      "serve_refuses_to_start": false,
+      "stderr_line": [
+        "pointer",
+        "failed_version",
+        "failure_kind"
+      ],
+      "pointer_serving": false,
+      "until": "修复后重启并回溯通过",
+      "other_pointers_affected": false,
+      "writes": 0
+    },
+    "delivery_path_checks": "只核所钉那一版自身"
   }
 }

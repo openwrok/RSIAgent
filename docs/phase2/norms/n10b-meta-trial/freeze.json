@@ -2,8 +2,8 @@
   "task": "n10b-meta-trial",
   "source": {
     "spec_sha256": [
-      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
+      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
+      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -108,7 +108,7 @@
     {
       "id": "n10b-meta-registration.v1",
       "path": "schemas/meta-registration.v1.schema.json",
-      "sha256": "0c6cf5f3104fb72b28b5b469f6350620c74f0dcc53393decca3eba7e522352ee",
+      "sha256": "ff0103068711f8510988b92fa7cd27acd5e9c7af62b4b118e7aa3f391e9f4505",
       "anchors": [
         "plan2:RV-124",
         "plan2:D-112",
@@ -131,7 +131,7 @@
     {
       "id": "n10b-meta-start-holdout.v2.request",
       "path": "schemas/meta-start-holdout.v2.request.schema.json",
-      "sha256": "d7c831d4756341588b29e9451061bf37c02107b5f57e0dda99b4dd2b8a463d66",
+      "sha256": "0faa03cb8c5934f1bd572b0cb050a825870091c4de38aebc52372adb02804602",
       "anchors": [
         "plan2:RV-117",
         "plan2:A4-07"
@@ -245,7 +245,7 @@
     {
       "id": "n10b-operations",
       "path": "operations.json",
-      "sha256": "ab2345eced94b741800f730a3d7e923e8fcfaa9d681c5a7e83fb6ff5a9393bd5",
+      "sha256": "a94072fd3badb3aa1f566f2f8fea6b213014e56a2f4725221565983a5b10451e",
       "anchors": [
         "plan2:RV-34",
         "plan2:RV-117",
@@ -258,7 +258,7 @@
     {
       "id": "n10b-catalogs",
       "path": "catalogs.json",
-      "sha256": "14b2a72dc7570f9b51d4ab68fe22a92de0312553ba2f6a322f29db3b723e4634",
+      "sha256": "62db3d4a4f457b006da756d648f5781bdfca1925103182204f5ff0f48d231eed",
       "anchors": [
         "plan2:D-88",
         "plan2:D-89",
@@ -269,6 +269,52 @@
         "plan2:LC-06b"
       ],
       "target_path": "conformance-vectors/phase2/meta-trial/catalogs.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-exploration-step-error-details.v1",
+      "path": "schemas/exploration-step-error-details.v1.schema.json",
+      "sha256": "8ea3a18cc8b618b14431927a273422c7b902e043dd7e01644a93bdddfe64ad9c",
+      "anchors": [
+        "plan2:RV-34",
+        "plan2:D-123"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/exploration-step-error-details.v1.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-endpoint-comparison",
+      "path": "vectors/endpoint-comparison.json",
+      "sha256": "befd7b3f38a30b88edb8e7e1e29c7337ab0d1331513335837cbe63b8f649c92a",
+      "anchors": [
+        "plan2:A4-07",
+        "plan2:D-89",
+        "plan2:RV-164"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/vectors/endpoint-comparison.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-world-context-signature",
+      "path": "vectors/world-context-signature.json",
+      "sha256": "6e507387af90e0314b652f6de56c82a3b167f7041083d3a696755439b9ea724d",
+      "anchors": [
+        "plan2:D-112",
+        "plan2:RV-124"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/vectors/world-context-signature.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-post-check",
+      "path": "post-check.json",
+      "sha256": "eb9df3822454c542bd27d50c58dac47705e114b8afae0b8ce5a633eb6d4811ea",
+      "anchors": [
+        "plan2:RV-163",
+        "plan2:RV-166",
+        "plan2:A4-07"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/post-check.json",
       "status": "candidate"
     }
   ],
@@ -300,23 +346,8 @@
     },
     {
       "id": "meta-trial-capacity",
-      "reason": "元试验记录的容量项未定，由 P2-10 定",
+      "reason": "上限 16 条（初值）已定，常量随实现入码；到顶时的拒绝未定",
       "blocked_by": "任务 plan2:P2-10；验收：A4 机制项阶段退出"
-    },
-    {
-      "id": "open-world-parent-order",
-      "reason": "开世界时父授权名额的判定次序",
-      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-112）"
-    },
-    {
-      "id": "technique-world-input-checks",
-      "reason": "技能世界的评测器与来源选择两项核对",
-      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-112）"
-    },
-    {
-      "id": "exploration-step-error-details",
-      "reason": "作业记录的名额明细字段 error_details",
-      "blocked_by": "条文补漏尚未批准，批准后加（plan2:D-113）"
     }
   ],
   "open_questions": [
