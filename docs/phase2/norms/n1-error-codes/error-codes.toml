@@ -622,17 +622,38 @@ code = "development_execution_outcome_unknown"
 http_status = "none"
 condition = "开发执行器报错，结果无法确定，须人工处置"
 interfaces = ["optimization.step"]
+note = "只记在步骤终态事实，作业记部分提交"
 
 [[codes]]
 code = "development_execution_unrecorded"
 http_status = "none"
 condition = "重入时只见派发记录，缺观测结果"
 interfaces = ["optimization.step"]
+note = "只记在步骤终态事实，作业记部分提交"
 
 [[codes]]
 code = "development_execution_concurrent"
 http_status = "none"
 condition = "认领失败：另一次执行已经认领"
+interfaces = ["optimization.step"]
+note = "只记在步骤终态事实，作业记部分提交"
+
+[[codes]]
+code = "blocked_partial_commit"
+http_status = "none"
+condition = "部分效果已提交，作业停在未完成处"
+interfaces = ["optimization.step", "experiment.register"]
+
+[[codes]]
+code = "grant_unavailable"
+http_status = "none"
+condition = "来源授权不允许出站调用"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "bundle_compile_failed"
+http_status = "none"
+condition = "编辑结果编不成包"
 interfaces = ["optimization.step"]
 
 [[codes]]
@@ -1093,42 +1114,49 @@ code = "step_error_invalid"
 http_status = "none"
 condition = "步骤因输入无效类错误结束"
 interfaces = ["optimization.step"]
+note = "编译后只记终态事实，作业记部分提交"
 
 [[codes]]
 code = "step_error_forbidden"
 http_status = "none"
 condition = "步骤因无权类错误结束"
 interfaces = ["optimization.step"]
+note = "编译后只记终态事实，作业记部分提交"
 
 [[codes]]
 code = "step_error_not_found"
 http_status = "none"
 condition = "步骤因对象不存在类错误结束"
 interfaces = ["optimization.step"]
+note = "编译后只记终态事实，作业记部分提交"
 
 [[codes]]
 code = "step_error_budget"
 http_status = "none"
 condition = "步骤因预算类错误结束"
 interfaces = ["optimization.step"]
+note = "编译后只记终态事实，作业记部分提交"
 
 [[codes]]
 code = "step_error_conflict"
 http_status = "none"
 condition = "步骤因冲突或容量类错误结束"
 interfaces = ["optimization.step"]
+note = "编译后只记终态事实，作业记部分提交"
 
 [[codes]]
 code = "step_error_cancelled"
 http_status = "none"
 condition = "步骤因取消类错误结束"
 interfaces = ["optimization.step"]
+note = "编译后只记终态事实，作业记部分提交"
 
 [[codes]]
 code = "step_error_internal"
 http_status = "none"
 condition = "步骤因内部故障类错误结束"
 interfaces = ["optimization.step"]
+note = "编译后只记终态事实，作业记部分提交"
 
 [[codes]]
 code = "capacity_conflict"

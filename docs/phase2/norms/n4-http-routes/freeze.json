@@ -12,7 +12,7 @@
     {
       "id": "N4-routes",
       "path": "routes.json",
-      "sha256": "658b545f47f79d3bd66b17c3451660e30a54df18ea1f3454466ec2a0eab5795c",
+      "sha256": "68ffe904589aabeeaa177ae992871bc16fb86115e23beb821c4ad082add46004",
       "anchors": [
         "plan2:MT-19",
         "plan2:AM-34",

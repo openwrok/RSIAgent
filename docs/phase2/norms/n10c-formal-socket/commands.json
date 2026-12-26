@@ -67,7 +67,17 @@
         "oversize_placeholder": "不写捕获对象，按响应不可用返回"
       },
       "finalized_replay": {
-        "response_usable_true": "从已完成步骤续做，都做完返回原结果",
+        "response_usable_true": {
+          "without_receipt": "尚无回执：接着做未完成的步骤，捕获以账本为准，做完返回结果",
+          "with_receipt": {
+            "original_result_when": [
+              "response_utf8_digest_equals_stored",
+              "latency_micros_equals_stored"
+            ],
+            "otherwise": "formal_idempotency_conflict",
+            "writes": 0
+          }
+        },
         "response_usable_not_true": {
           "regardless_of_receipt": true,
           "open_execution": "先关闭，这是唯一写入",

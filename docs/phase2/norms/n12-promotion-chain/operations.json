@@ -309,6 +309,13 @@
           "landing": "job",
           "job_state": "failed",
           "when": "受理之后依赖来源被撤销"
+        },
+        {
+          "code": "blocked_partial_commit",
+          "landing": "job",
+          "job_state": "blocked",
+          "step": "control_registered",
+          "when": "控制记录已登记而留出记录未登记"
         }
       ]
     },
@@ -559,6 +566,6 @@
     },
     "amend_and_smoke_before": "budget.stage_plan.bind"
   },
-  "sequence_scope": "只列从 stage 起的部分，即 plan2:D-113 所定次序的第 3～5 步；第 1、2、6～8 步不在本包",
+  "sequence_scope": "从 stage 起的部分即 plan2:D-113 所定次序的第 3～5 步；第 2 步只在 before_sequence 列预算授权与服务登记的先后，其余不列；第 1、6～8 步不在本包",
   "vectors_note": "请求与记录类向量取自程序夹具：evidence_scope 为 program_fixture，锚点矩阵只含一道题，样本数是夹具值；与 anchor-rules.json 的题数、principals.json 的适用范围不同，只用于核对结构与摘要"
 }

@@ -420,7 +420,7 @@
     {
       "id": "N10C-def-commands",
       "path": "commands.json",
-      "sha256": "81b4537c64d86ba7c42afe4a5cd9a3faeea0fd32dce536934b2047b4135eb160",
+      "sha256": "84cdf4845cdd8cd2759e9df47c22ca5dd8e8ce0537b9036b0998be94d0192137",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -472,7 +472,7 @@
     {
       "id": "N10C-vec-cases",
       "path": "vectors/cases.json",
-      "sha256": "e1d861e9ea5de7161f15c5ee3a09453eaeff1ec3189c40a302fe6bf68dbdfd5c",
+      "sha256": "5e99a458e0e3de514d6be2d329b06fb14605a9e985922f16a83e219cc528a732",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",

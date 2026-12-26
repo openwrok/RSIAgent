@@ -732,21 +732,33 @@
         },
         {
           "code": "development_execution_outcome_unknown",
-          "landing": "job",
-          "job_field": "error_code",
-          "job_state": "blocked"
+          "landing": "job_step_terminal_fact",
+          "compiled_fact": "after_only",
+          "fact_status": "uncertain",
+          "job_state": "blocked",
+          "job_step": "optimization_partial_commit",
+          "error_code": "blocked_partial_commit",
+          "job_result": null
         },
         {
           "code": "development_execution_unrecorded",
-          "landing": "job",
-          "job_field": "error_code",
-          "job_state": "blocked"
+          "landing": "job_step_terminal_fact",
+          "compiled_fact": "after_only",
+          "fact_status": "uncertain",
+          "job_state": "blocked",
+          "job_step": "optimization_partial_commit",
+          "error_code": "blocked_partial_commit",
+          "job_result": null
         },
         {
           "code": "development_execution_concurrent",
-          "landing": "job",
-          "job_field": "error_code",
-          "job_state": "blocked"
+          "landing": "job_step_terminal_fact",
+          "compiled_fact": "after_only",
+          "fact_status": "uncertain",
+          "job_state": "blocked",
+          "job_step": "optimization_partial_commit",
+          "error_code": "blocked_partial_commit",
+          "job_result": null
         },
         {
           "code": "model_transport_outcome_unknown",
@@ -809,46 +821,83 @@
           "job_state": "blocked"
         },
         {
+          "code": "grant_unavailable",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked",
+          "compiled_fact": "before_only"
+        },
+        {
+          "code": "bundle_compile_failed",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked",
+          "compiled_fact": "before_only"
+        },
+        {
           "code": "step_error_invalid",
           "landing": "job",
           "job_field": "error_code",
-          "job_state": "blocked"
+          "job_state": "blocked",
+          "compiled_fact": "before_or_after",
+          "after_compiled_landing": "job_step_terminal_fact"
         },
         {
           "code": "step_error_forbidden",
           "landing": "job",
           "job_field": "error_code",
-          "job_state": "blocked"
+          "job_state": "blocked",
+          "compiled_fact": "before_or_after",
+          "after_compiled_landing": "job_step_terminal_fact"
         },
         {
           "code": "step_error_not_found",
           "landing": "job",
           "job_field": "error_code",
-          "job_state": "blocked"
+          "job_state": "blocked",
+          "compiled_fact": "before_or_after",
+          "after_compiled_landing": "job_step_terminal_fact"
         },
         {
           "code": "step_error_budget",
           "landing": "job",
           "job_field": "error_code",
-          "job_state": "blocked"
+          "job_state": "blocked",
+          "compiled_fact": "before_or_after",
+          "after_compiled_landing": "job_step_terminal_fact"
         },
         {
           "code": "step_error_conflict",
           "landing": "job",
           "job_field": "error_code",
-          "job_state": "blocked"
+          "job_state": "blocked",
+          "compiled_fact": "before_or_after",
+          "after_compiled_landing": "job_step_terminal_fact"
         },
         {
           "code": "step_error_cancelled",
           "landing": "job",
           "job_field": "error_code",
-          "job_state": "blocked"
+          "job_state": "blocked",
+          "compiled_fact": "before_or_after",
+          "after_compiled_landing": "job_step_terminal_fact"
         },
         {
           "code": "step_error_internal",
           "landing": "job",
           "job_field": "error_code",
-          "job_state": "blocked"
+          "job_state": "blocked",
+          "compiled_fact": "before_or_after",
+          "after_compiled_landing": "job_step_terminal_fact"
+        },
+        {
+          "code": "blocked_partial_commit",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked",
+          "compiled_fact": "after_only",
+          "job_step": "optimization_partial_commit",
+          "job_result": null
         }
       ],
       "scope": "indexed",
@@ -870,6 +919,12 @@
             "keep_incumbent_not_improved",
             "keep_incumbent_retention_broken"
           ]
+        },
+        "job_step_terminal_fact": {
+          "fact_kind": "step_completed",
+          "fact_field": "payload.reason",
+          "class_field": "payload.class",
+          "read_by": "management_completed_outcome"
         }
       },
       "ranking_output_schema": "schemas/ranking.output.schema.json"

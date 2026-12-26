@@ -207,7 +207,7 @@
     {
       "id": "n6-operations",
       "path": "operations.json",
-      "sha256": "49b74a01c0fbde6739aa32abf56273412a0cd0d8762e6916d90d0736ea6dea7e",
+      "sha256": "0b97dc184545ba4c358aacc19bf724bc13b59d1a5808c1cdb8f2895077f82205",
       "anchors": [
         "plan2:AM-28",
         "plan2:AM-29",

@@ -258,7 +258,7 @@
     {
       "id": "n10b-catalogs",
       "path": "catalogs.json",
-      "sha256": "62db3d4a4f457b006da756d648f5781bdfca1925103182204f5ff0f48d231eed",
+      "sha256": "ff9d4ffbf222630b50dd0781ec74c5a7d5da30da87d09b6609621a2e056bfd59",
       "anchors": [
         "plan2:D-88",
         "plan2:D-89",

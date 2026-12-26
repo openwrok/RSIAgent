@@ -40045,6 +40045,21 @@
           "close_execution"
         ]
       }
+    },
+    {
+      "id": "finalized_usable_replay_latency_differs",
+      "given": {
+        "call_state": "finalized",
+        "response_usable": true,
+        "receipt_exists": true,
+        "response_digest_equals_stored": true,
+        "latency_micros_equals_stored": false
+      },
+      "command": "commit_execution",
+      "expect": {
+        "code": "formal_idempotency_conflict",
+        "writes": 0
+      }
     }
   ]
 }

@@ -184,6 +184,10 @@
           "candidate_not_revoked_by_closure",
           "projection_recomputed_equal"
         ],
+        "projection_check": {
+          "when": "宿主表面现行且原始能力俱在",
+          "otherwise": "两者缺一则不做 projection_recomputed_equal，其余各项照做，本项不产生 409"
+        },
         "not_compared": [
           "candidate_environment_digest",
           "namespace_revocation_watermark"
@@ -391,7 +395,11 @@
             "会话标识相同的取回运行（多身份时另须宿主类相同）",
             "同命名空间（多身份时另须宿主类相同）、创建不早于下界、不在前一项、应用快照非零技能基线的取回运行"
           ],
-          "applies": "拒收处置下任一在场即 409 trace_content_in_use、零写入；接收处置下同样建边",
+          "applies": "拒收处置下按在用内容是否非空判：非空即 409 trace_content_in_use、零写入；接收处置下对并集内各运行建依赖边，前提未落地的构建不得改为接收",
+          "in_use_content": {
+            "from": "并集内各运行装载的候选或发布，按其应用快照的引用认定",
+            "zero_skill_baseline": "不计；只含零技能快照的并集照常接收"
+          },
           "over_max_code": "conflict",
           "second_part_floor": {
             "from": "本会话最早一次取回的创建时刻",
@@ -399,7 +407,11 @@
             "initial_value": true,
             "earlier_delivery": "认不出，列已知限制"
           },
-          "run_without_session_id": "同样拒绝",
+          "header_run_without_session_id": {
+            "status": 404,
+            "code": "not_found",
+            "note": "只指头行所指的运行；并集第二部分里没有会话标识的运行照常计入"
+          },
           "anchors": [
             "plan2:RV-147"
           ]

@@ -53,7 +53,7 @@
     {
       "id": "N12-operations",
       "path": "operations.json",
-      "sha256": "a47696e5ecc17d88c28c92428f1e617710643268662b66979eb638d22590be04",
+      "sha256": "3353f48a1f45b48057a29d92d8ba4f22d57b24ce4374454944d709207293668a",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
