@@ -46,12 +46,6 @@
         "V-06",
         "钩子摘要字符集（OQ-17）",
         "仓级基线字段含义（OQ-18b）"
-      ],
-      "rulings": [
-        "E04",
-        "E20",
-        "E21",
-        "E22"
       ]
     },
     {
@@ -211,10 +205,7 @@
       ],
       "target_path": "eval/runner/schema/host-config-manifest.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E20"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N9-outcome-row-l1l2-schema",
@@ -227,10 +218,7 @@
       "target_path": "eval/runner/schema/outcome-row-l1l2.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E22"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "N9-outcome-row-schema",
@@ -253,9 +241,6 @@
         "子任务与移出清单字段类型（OQ-07）",
         "两类异常的记录列（OQ-08）",
         "无效行能否为 null（OQ-24）"
-      ],
-      "rulings": [
-        "E22"
       ]
     },
     {
@@ -316,10 +301,7 @@
       ],
       "target_path": "conformance-vectors/p0-9/evidence/budget-authorization.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E21"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N9-canary-probe-set-v",
@@ -331,10 +313,7 @@
       ],
       "target_path": "conformance-vectors/p0-9/evidence/canary-probe-set.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E04"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N9-dst-selection-v",
@@ -375,10 +354,7 @@
       ],
       "target_path": "conformance-vectors/p0-9/evidence/host-config-digest.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E20"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N9-metering-v",
@@ -431,7 +407,7 @@
       "target_path": "eval/gate0/schema/call-unit-outcome-keys.schema.json",
       "status": "candidate",
       "scope": "indexed",
-      "sha256": "8e1d488dbb9cdae8ba906114bf48490010f28f97dee1906b6e05a1d094f61b77",
+      "sha256": "06e9f270d547d727b5c879aa9afb4ad7ea2157888e2327a5e5e2b8d494c8883d",
       "rulings": [
         "E39"
       ]
@@ -447,6 +423,21 @@
       "status": "candidate",
       "scope": "indexed",
       "sha256": "cc35ae477072408813d155c5c0e4d40b72c403efb01ddd29ce7bc99b681d1f05"
+    },
+    {
+      "id": "N9-call-unit-outcome-v",
+      "path": "vectors/call-unit-outcome.json",
+      "anchors": [
+        "plan2:D-116",
+        "plan2:D-121"
+      ],
+      "target_path": "conformance-vectors/p0-9/evidence/call-unit-outcome.json",
+      "status": "candidate",
+      "scope": "indexed",
+      "sha256": "467b2c1241080750efc36b8a4146d2986fb7417cabdb8168fe9dcc01e1e115c7",
+      "rulings": [
+        "E39"
+      ]
     },
     {
       "id": "N9-dispatch-prior-v",
@@ -840,8 +831,7 @@
         "文件名带登记号"
       ],
       "handled_as": "固定名行第 2 份起一律加序号后缀",
-      "resolution": "ruled",
-      "ruling": "E21"
+      "resolution": "determined"
     },
     {
       "id": "OQ-20",
@@ -884,8 +874,7 @@
         "首行表头"
       ],
       "handled_as": "结局行每行带 host_config_paths_sha256",
-      "resolution": "ruled",
-      "ruling": "E22"
+      "resolution": "determined"
     },
     {
       "id": "OQ-23",
@@ -965,7 +954,7 @@
         "另立三种格式",
         "只定共同必带键"
       ],
-      "handled_as": "只定四键；其余由各脚本 PR 定：Gate 0 前、pilot 前、A-1 退出前",
+      "handled_as": "只定四键与分项行的 part；其余由各脚本 PR 在 Gate 0 前、pilot 前、A-1 退出前定",
       "resolution": "ruled",
       "ruling": "E39"
     }

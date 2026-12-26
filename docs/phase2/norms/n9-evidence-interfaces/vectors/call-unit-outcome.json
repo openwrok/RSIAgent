@@ -1,0 +1,74 @@
+{
+  "anchors": [
+    "plan2:D-116",
+    "plan2:D-121"
+  ],
+  "note": "标识为合成占位",
+  "schema_file": "schemas/call-unit-outcome-keys.schema.json",
+  "cases": [
+    {
+      "name": "itemized_with_part",
+      "input": {
+        "budget_line": "B-02",
+        "name": "syn-1",
+        "attempt_no": 0,
+        "call_unit_id": "cu-0123456789abcdef0123456789abcdef",
+        "part": "a0b"
+      },
+      "valid": true
+    },
+    {
+      "name": "plain_line_without_part",
+      "input": {
+        "budget_line": "B-05",
+        "name": "syn-1",
+        "attempt_no": 0,
+        "call_unit_id": "cu-0123456789abcdef0123456789abcdef"
+      },
+      "valid": true
+    },
+    {
+      "name": "plain_line_null_part",
+      "input": {
+        "budget_line": "B-05",
+        "name": "syn-1",
+        "attempt_no": 0,
+        "call_unit_id": "cu-0123456789abcdef0123456789abcdef",
+        "part": null
+      },
+      "valid": true
+    },
+    {
+      "name": "itemized_missing_part",
+      "input": {
+        "budget_line": "B-02",
+        "name": "syn-1",
+        "attempt_no": 0,
+        "call_unit_id": "cu-0123456789abcdef0123456789abcdef"
+      },
+      "valid": false
+    },
+    {
+      "name": "itemized_null_part",
+      "input": {
+        "budget_line": "B-02",
+        "name": "syn-1",
+        "attempt_no": 0,
+        "call_unit_id": "cu-0123456789abcdef0123456789abcdef",
+        "part": null
+      },
+      "valid": false
+    },
+    {
+      "name": "plain_line_with_part",
+      "input": {
+        "budget_line": "B-05",
+        "name": "syn-1",
+        "attempt_no": 0,
+        "call_unit_id": "cu-0123456789abcdef0123456789abcdef",
+        "part": "a0b"
+      },
+      "valid": false
+    }
+  ]
+}
