@@ -2,7 +2,8 @@
   "anchors": [
     "plan2:D-115",
     "plan2:RV-72",
-    "plan2:RV-78"
+    "plan2:RV-78",
+    "plan2:D-121"
   ],
   "input_note": "路径与端点为占位值",
   "compare": "按解析出的数组比较；示例的空白、选项次序与首元素写法非规范",
@@ -80,5 +81,162 @@
       "name": "null_element",
       "stdout": "[\"rsia\",null]\n"
     }
-  ]
+  ],
+  "hooks": {
+    "compare": "两个数组逐项按次序相等",
+    "schema": "schemas/mcp-config-generic-hooks.schema.json",
+    "input_schemas_from": {
+      "rsia.hook_input.v1": "n3-host-adapter/schemas/rsia.hook_input.v1.schema.json",
+      "rsia.hook_event.v1": "n3-host-adapter/schemas/rsia.hook_event.v1.schema.json"
+    },
+    "cases": [
+      {
+        "name": "read_only",
+        "inputs": {
+          "endpoint": "http://127.0.0.1:7788",
+          "token_file": "/tmp/fake dir/fake agent token.txt",
+          "state_dir": "/tmp/fake dir/state",
+          "host_token_file": null,
+          "bank_id": null,
+          "scope": []
+        },
+        "recall_command": [
+          "rsia",
+          "recall",
+          "--tool",
+          "generic",
+          "--part",
+          "all",
+          "--endpoint",
+          "http://127.0.0.1:7788",
+          "--token-file",
+          "/tmp/fake dir/fake agent token.txt",
+          "--state-dir",
+          "/tmp/fake dir/state"
+        ],
+        "capture_command": null
+      },
+      {
+        "name": "with_host_token",
+        "inputs": {
+          "endpoint": "http://127.0.0.1:7788",
+          "token_file": "/tmp/fake dir/fake agent token.txt",
+          "state_dir": "/tmp/fake dir/state",
+          "host_token_file": "/tmp/fake dir/fake host token.txt",
+          "bank_id": null,
+          "scope": []
+        },
+        "recall_command": [
+          "rsia",
+          "recall",
+          "--tool",
+          "generic",
+          "--part",
+          "all",
+          "--endpoint",
+          "http://127.0.0.1:7788",
+          "--token-file",
+          "/tmp/fake dir/fake agent token.txt",
+          "--state-dir",
+          "/tmp/fake dir/state"
+        ],
+        "capture_command": [
+          "rsia",
+          "capture",
+          "--tool",
+          "generic",
+          "--endpoint",
+          "http://127.0.0.1:7788",
+          "--host-token-file",
+          "/tmp/fake dir/fake host token.txt",
+          "--state-dir",
+          "/tmp/fake dir/state"
+        ]
+      },
+      {
+        "name": "with_bank_id",
+        "inputs": {
+          "endpoint": "http://127.0.0.1:7788",
+          "token_file": "/tmp/fake dir/fake agent token.txt",
+          "state_dir": "/tmp/fake dir/state",
+          "host_token_file": "/tmp/fake dir/fake host token.txt",
+          "bank_id": "bank_vec",
+          "scope": []
+        },
+        "recall_command": [
+          "rsia",
+          "recall",
+          "--tool",
+          "generic",
+          "--part",
+          "all",
+          "--endpoint",
+          "http://127.0.0.1:7788",
+          "--token-file",
+          "/tmp/fake dir/fake agent token.txt",
+          "--state-dir",
+          "/tmp/fake dir/state",
+          "--bank-id",
+          "bank_vec"
+        ],
+        "capture_command": [
+          "rsia",
+          "capture",
+          "--tool",
+          "generic",
+          "--endpoint",
+          "http://127.0.0.1:7788",
+          "--host-token-file",
+          "/tmp/fake dir/fake host token.txt",
+          "--state-dir",
+          "/tmp/fake dir/state",
+          "--bank-id",
+          "bank_vec"
+        ]
+      },
+      {
+        "name": "with_scope",
+        "inputs": {
+          "endpoint": "http://127.0.0.1:7788",
+          "token_file": "/tmp/fake dir/fake agent token.txt",
+          "state_dir": "/tmp/fake dir/state",
+          "host_token_file": "/tmp/fake dir/fake host token.txt",
+          "bank_id": null,
+          "scope": [
+            "proj:00000000000000000000000000000000"
+          ]
+        },
+        "recall_command": [
+          "rsia",
+          "recall",
+          "--tool",
+          "generic",
+          "--part",
+          "all",
+          "--endpoint",
+          "http://127.0.0.1:7788",
+          "--token-file",
+          "/tmp/fake dir/fake agent token.txt",
+          "--state-dir",
+          "/tmp/fake dir/state",
+          "--scope",
+          "proj:00000000000000000000000000000000"
+        ],
+        "capture_command": [
+          "rsia",
+          "capture",
+          "--tool",
+          "generic",
+          "--endpoint",
+          "http://127.0.0.1:7788",
+          "--host-token-file",
+          "/tmp/fake dir/fake host token.txt",
+          "--state-dir",
+          "/tmp/fake dir/state",
+          "--scope",
+          "proj:00000000000000000000000000000000"
+        ]
+      }
+    ]
+  }
 }

@@ -22,7 +22,8 @@
     },
     "session_id": {
       "type": "string",
-      "pattern": "^[0-9a-f]{32}$"
+      "pattern": "^[0-9a-f]{32}$",
+      "maxLength": 32
     },
     "batch": {
       "type": "integer",
