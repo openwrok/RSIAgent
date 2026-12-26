@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 import copy
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -25,6 +26,26 @@ HEX_B = "b" * 64
 DEFAULT_TS = "2027-06-01T00:00:00Z"
 
 
+def price_object(p_in: int, p_out: int) -> dict:
+    return {"input_micros_per_mtok": p_in, "output_micros_per_mtok": p_out}
+
+
+def jcs_bytes(value: object) -> bytes:
+    # Equals JCS for the integer-and-ASCII objects used here.
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def digest_of(value: object) -> str:
+    return hashlib.sha256(jcs_bytes(value)).hexdigest()
+
+
+FLAGSHIP = (4_000_000, 20_000_000)
+BALANCED = (2_000_000, 10_000_000)
+FLAG_SHA = digest_of(price_object(*FLAGSHIP))
+BAL_SHA = digest_of(price_object(*BALANCED))
+SNAPSHOT_OBJECTS = {FLAG_SHA: price_object(*FLAGSHIP), BAL_SHA: price_object(*BALANCED)}
+
+
 def make_valid_doc(line: str, /, **overrides) -> dict:
     """Build a valid rsia.budget_authorization.v1 document for any of the 12 monetary lines."""
     base_by_line = {
@@ -41,7 +62,7 @@ def make_valid_doc(line: str, /, **overrides) -> dict:
                 {"part": "main", "limit_usd_micros": 571_560_000},
             ],
             "exec_profile_sha256": HEX_A,
-            "price_snapshot_sha256": HEX_B,
+            "price_snapshot_sha256": FLAG_SHA,
             "billing_scope": None,
             "authorized_at_utc": DEFAULT_TS,
             "approval_presence": "unenforced",
@@ -57,7 +78,7 @@ def make_valid_doc(line: str, /, **overrides) -> dict:
                 {"part": "m2", "limit_usd_micros": 50_000_000},
             ],
             "exec_profile_sha256": HEX_A,
-            "price_snapshot_sha256": HEX_B,
+            "price_snapshot_sha256": FLAG_SHA,
             "billing_scope": None,
             "authorized_at_utc": DEFAULT_TS,
             "approval_presence": "enforced",
@@ -70,7 +91,7 @@ def make_valid_doc(line: str, /, **overrides) -> dict:
             "limit_usd_micros": 100_000_000,
             "parts": [],
             "exec_profile_sha256": HEX_A,
-            "price_snapshot_sha256": HEX_B,
+            "price_snapshot_sha256": FLAG_SHA,
             "billing_scope": None,
             "authorized_at_utc": DEFAULT_TS,
             "approval_presence": "unenforced",
@@ -83,7 +104,7 @@ def make_valid_doc(line: str, /, **overrides) -> dict:
             "limit_usd_micros": 100_000_000,
             "parts": [],
             "exec_profile_sha256": HEX_A,
-            "price_snapshot_sha256": HEX_B,
+            "price_snapshot_sha256": FLAG_SHA,
             "billing_scope": None,
             "authorized_at_utc": DEFAULT_TS,
             "approval_presence": "unenforced",
@@ -96,7 +117,7 @@ def make_valid_doc(line: str, /, **overrides) -> dict:
             "limit_usd_micros": 120_000_000,
             "parts": [],
             "exec_profile_sha256": HEX_A,
-            "price_snapshot_sha256": HEX_B,
+            "price_snapshot_sha256": FLAG_SHA,
             "billing_scope": None,
             "authorized_at_utc": DEFAULT_TS,
             "approval_presence": "enforced",
@@ -109,7 +130,7 @@ def make_valid_doc(line: str, /, **overrides) -> dict:
             "limit_usd_micros": 200_000_000,
             "parts": [],
             "exec_profile_sha256": HEX_A,
-            "price_snapshot_sha256": HEX_B,
+            "price_snapshot_sha256": FLAG_SHA,
             "billing_scope": None,
             "authorized_at_utc": DEFAULT_TS,
             "approval_presence": "unenforced",
@@ -125,7 +146,7 @@ def make_valid_doc(line: str, /, **overrides) -> dict:
                 {"part": "arms", "limit_usd_micros": 1_066_560_000},
             ],
             "exec_profile_sha256": HEX_A,
-            "price_snapshot_sha256": HEX_B,
+            "price_snapshot_sha256": FLAG_SHA,
             "billing_scope": None,
             "authorized_at_utc": DEFAULT_TS,
             "approval_presence": "unenforced",
@@ -138,7 +159,7 @@ def make_valid_doc(line: str, /, **overrides) -> dict:
             "limit_usd_micros": 200_000_000,
             "parts": [],
             "exec_profile_sha256": HEX_A,
-            "price_snapshot_sha256": HEX_B,
+            "price_snapshot_sha256": FLAG_SHA,
             "billing_scope": None,
             "authorized_at_utc": DEFAULT_TS,
             "approval_presence": "unenforced",
@@ -154,7 +175,7 @@ def make_valid_doc(line: str, /, **overrides) -> dict:
                 {"part": "arms", "limit_usd_micros": 1_066_560_000},
             ],
             "exec_profile_sha256": HEX_A,
-            "price_snapshot_sha256": HEX_B,
+            "price_snapshot_sha256": FLAG_SHA,
             "billing_scope": None,
             "authorized_at_utc": DEFAULT_TS,
             "approval_presence": "enforced",
@@ -185,7 +206,7 @@ def make_valid_doc(line: str, /, **overrides) -> dict:
                 {"part": "main", "limit_usd_micros": 571_560_000},
             ],
             "exec_profile_sha256": HEX_A,
-            "price_snapshot_sha256": HEX_B,
+            "price_snapshot_sha256": FLAG_SHA,
             "billing_scope": None,
             "authorized_at_utc": DEFAULT_TS,
             "approval_presence": "unenforced",
@@ -204,7 +225,30 @@ def make_valid_doc(line: str, /, **overrides) -> dict:
             "approval_presence": "enforced",
         },
     }
+    base_by_line["B-14"] = {
+        "schema": vba.SCHEMA_VERSION,
+        "budget_line": "B-14",
+        "registration_id": "a4-20270801-a",
+        "attempt": None,
+        "limit_usd_micros": 250_000_000,
+        "parts": [
+            {"part": "search", "limit_usd_micros": 216_000_000},
+            {"part": "holdout_meta", "limit_usd_micros": 34_000_000},
+        ],
+        "exec_profile_sha256": None,
+        "price_snapshot_sha256": BAL_SHA,
+        "billing_scope": None,
+        "authorized_at_utc": DEFAULT_TS,
+        "approval_presence": "unenforced",
+    }
     doc = copy.deepcopy(base_by_line[line])
+    doc.update(
+        authorization_seq=1,
+        supersedes_authorization_sha256=None,
+        prior_settled_usd_micros=0,
+        prior_open_reserve_usd_micros=0,
+        billing_scopes=scope_items(216_000_000, 34_000_000) if line == "B-14" else None,
+    )
     doc.update(overrides)
     return doc
 
@@ -217,6 +261,18 @@ def write_json(path: Path, obj: object) -> Path:
 
 def error_codes(errors: list[dict]) -> set[str]:
     return {item["code"] for item in errors}
+
+
+# The line fixtures cite flagship unit prices; B-14 cites balanced ones.
+OLD_SNAPSHOTS = {FLAG_SHA: FLAGSHIP, BAL_SHA: BALANCED}
+
+
+def validate_doc(doc, **kwargs) -> list:
+    return vba.validate_authorization_document(doc, price_snapshots=OLD_SNAPSHOTS, **kwargs)
+
+
+def validate_all(docs, **kwargs) -> dict:
+    return vba.validate_authorization_collection(docs, price_snapshots=OLD_SNAPSHOTS, **kwargs)
 
 
 class BudgetAuthorizationValidatorTests(unittest.TestCase):
@@ -238,7 +294,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # Positive tests: all 12 monetary lines, tightening, permutations, series
     # ------------------------------------------------------------------
-    def test_all_twelve_monetary_budget_lines_pass(self) -> None:
+    def test_all_thirteen_monetary_budget_lines_pass(self) -> None:
         expected_lines = {
             "B-01",
             "B-02",
@@ -252,10 +308,11 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
             "B-10",
             "B-12",
             "B-13",
+            "B-14",
         }
         self.assertEqual(set(vba.BUDGET_LINE_CAPS), expected_lines)
         self.assertNotIn("B-11", vba.BUDGET_LINE_CAPS)
-        self.assertEqual(vba.PARTED_BUDGET_LINES, {"B-01", "B-02", "B-07", "B-09", "B-12"})
+        self.assertEqual(vba.PARTED_BUDGET_LINES, {"B-01", "B-02", "B-07", "B-09", "B-12", "B-14"})
         self.assertEqual(
             vba.NON_PARTED_BUDGET_LINES,
             {"B-03", "B-04", "B-05", "B-06", "B-08", "B-10", "B-13"},
@@ -263,7 +320,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         for line in sorted(expected_lines):
             with self.subTest(budget_line=line):
                 doc = make_valid_doc(line)
-                errs = vba.validate_authorization_document(doc)
+                errs = validate_doc(doc, registrations={"a4-20270801-a": meta_registration()})
                 self.assertEqual(errs, [], f"{line} unexpectedly failed: {errs}")
 
     def test_tighter_budgets_and_permuted_part_order_pass(self) -> None:
@@ -271,14 +328,14 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
             "B-01",
             limit_usd_micros=500_000_000,
             parts=[
-                {"part": "main", "limit_usd_micros": 376_560_000},
+                {"part": "main", "limit_usd_micros": 351_560_000},
                 {"part": "canary", "limit_usd_micros": 13_440_000},
-                {"part": "pilot", "limit_usd_micros": 100_000_000},
-                {"part": "smoke", "limit_usd_micros": 10_000_000},
+                {"part": "pilot", "limit_usd_micros": 120_000_000},
+                {"part": "smoke", "limit_usd_micros": 15_000_000},
             ],
             authorized_at_utc="2028-02-29T23:59:59Z",
         )
-        self.assertEqual(vba.validate_authorization_document(b01_tight), [])
+        self.assertEqual(validate_doc(b01_tight), [])
 
         b02_tight = make_valid_doc(
             "B-02",
@@ -288,7 +345,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 {"part": "a0b", "limit_usd_micros": 80_000_000},
             ],
         )
-        self.assertEqual(vba.validate_authorization_document(b02_tight), [])
+        self.assertEqual(error_codes(validate_doc(b02_tight)), {"part_formula_mismatch"})
 
         b07_reordered = make_valid_doc(
             "B-07",
@@ -298,20 +355,20 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 {"part": "canary", "limit_usd_micros": 13_440_000},
             ],
         )
-        self.assertEqual(vba.validate_authorization_document(b07_reordered), [])
+        self.assertEqual(validate_doc(b07_reordered), [])
 
     def test_gate0_series_attempts_1_and_1_2_and_1_2_3_pass(self) -> None:
         a1 = make_valid_doc("B-01", registration_id="g0-a1", attempt=1)
         a2 = make_valid_doc("B-12", registration_id="g0-a2", attempt=2)
         a3 = make_valid_doc("B-12", registration_id="g0-a3", attempt=3)
 
-        r1 = vba.validate_authorization_collection([a1], max_attempts_m=1)
+        r1 = validate_all([a1], max_attempts_m=1)
         self.assertTrue(r1["valid"], r1)
 
-        r2 = vba.validate_authorization_collection([a1, a2], max_attempts_m=2)
+        r2 = validate_all([a1, a2], max_attempts_m=2)
         self.assertTrue(r2["valid"], r2)
 
-        r3 = vba.validate_authorization_collection([a1, a2, a3], max_attempts_m=3)
+        r3 = validate_all([a1, a2, a3], max_attempts_m=3)
         self.assertTrue(r3["valid"], r3)
 
         # Full 12-line collection with 3 Gate 0 attempts (13 files total) passes.
@@ -330,7 +387,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 "B-13",
             )
         ]
-        full = vba.validate_authorization_collection(all_docs, max_attempts_m=3)
+        full = validate_all(all_docs, max_attempts_m=3)
         self.assertTrue(full["valid"], full)
         self.assertEqual(full["files_checked"], 13)
 
@@ -359,20 +416,21 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
             make_valid_doc("B-09"),
             make_valid_doc("B-10"),
             make_valid_doc("B-13"),
+            make_valid_doc("B-14"),
         ]
         for doc in docs:
+            seed_price_source(self.root, doc)
             rel = vba.canonical_relative_path(doc["budget_line"], doc["registration_id"])
             write_json(self.root / rel, doc)
 
         # Non-budget-auth JSON files under eval/gate0/ must be ignored by discovery.
         write_json(self.root / "eval/gate0/schema/template.registration.json", {"ignored": True})
-        write_json(self.root / "eval/gate0/g0-r1/registration.json", {"ignored": True})
         write_json(self.root / "eval/gate0/g0-r1/gate0-authorization.json", {"ignored": True})
         write_json(self.root / "eval/gate0/g0-r1/seeds.json", {"ignored": True})
 
         report = vba.validate_repo(self.root)
         self.assertTrue(report["valid"], report)
-        self.assertEqual(report["files_checked"], 13)
+        self.assertEqual(report["files_checked"], 14)
 
     # ------------------------------------------------------------------
     # Counterexamples: JSON parsing, schema keys, budget_line, limit_usd_micros
@@ -404,28 +462,28 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
     def test_unknown_missing_and_invalid_schema_keys_rejected(self) -> None:
         unknown = make_valid_doc("B-03")
         unknown["extra_key"] = 1
-        self.assertIn("unknown_keys", error_codes(vba.validate_authorization_document(unknown)))
+        self.assertIn("unknown_keys", error_codes(validate_doc(unknown)))
 
         missing = make_valid_doc("B-03")
         del missing["approval_presence"]
-        self.assertIn("missing_keys", error_codes(vba.validate_authorization_document(missing)))
+        self.assertIn("missing_keys", error_codes(validate_doc(missing)))
 
         bad_schema = make_valid_doc("B-03", schema="rsia.budget_authorization.v2")
-        self.assertIn("invalid_schema", error_codes(vba.validate_authorization_document(bad_schema)))
+        self.assertIn("invalid_schema", error_codes(validate_doc(bad_schema)))
 
     def test_b11_and_unknown_budget_lines_rejected(self) -> None:
         b11 = make_valid_doc("B-03", budget_line="B-11")
         self.assertIn(
             "non_monetary_budget_line",
-            error_codes(vba.validate_authorization_document(b11)),
+            error_codes(validate_doc(b11)),
         )
 
-        for bad_line in ("B-00", "B-14", "b-01", "", None, 1):
+        for bad_line in ("B-00", "B-15", "b-01", "", None, 1):
             with self.subTest(budget_line=bad_line):
                 doc = make_valid_doc("B-03", budget_line=bad_line)
                 self.assertIn(
                     "unknown_budget_line",
-                    error_codes(vba.validate_authorization_document(doc)),
+                    error_codes(validate_doc(doc)),
                 )
 
     def test_limit_usd_micros_bounds_and_types_rejected(self) -> None:
@@ -434,7 +492,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 over = make_valid_doc(line, limit_usd_micros=cap + 1)
                 self.assertIn(
                     "limit_exceeds_line_cap",
-                    error_codes(vba.validate_authorization_document(over)),
+                    error_codes(validate_doc(over)),
                 )
 
         for non_pos in (0, -1, -100_000):
@@ -442,7 +500,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 doc = make_valid_doc("B-03", limit_usd_micros=non_pos)
                 self.assertIn(
                     "limit_non_positive",
-                    error_codes(vba.validate_authorization_document(doc)),
+                    error_codes(validate_doc(doc)),
                 )
 
         for bad_type in (True, False, 100_000_000.0, "100000000", None):
@@ -450,7 +508,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 doc = make_valid_doc("B-03", limit_usd_micros=bad_type)
                 self.assertIn(
                     "invalid_limit_type",
-                    error_codes(vba.validate_authorization_document(doc)),
+                    error_codes(validate_doc(doc)),
                 )
 
     # ------------------------------------------------------------------
@@ -462,7 +520,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         for line in sorted(vba.PARTED_BUDGET_LINES):
             with self.subTest(case="empty_parts", line=line):
                 doc = make_valid_doc(line, parts=[])
-                codes = error_codes(vba.validate_authorization_document(doc))
+                codes = error_codes(validate_doc(doc))
                 self.assertIn("parted_line_too_few_parts", codes)
                 self.assertIn("missing_parts", codes)
 
@@ -470,7 +528,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
             "B-07",
             parts=[{"part": "canary", "limit_usd_micros": 1_080_000_000}],
         )
-        codes = error_codes(vba.validate_authorization_document(single_part))
+        codes = error_codes(validate_doc(single_part))
         self.assertIn("parted_line_too_few_parts", codes)
         self.assertIn("missing_parts", codes)
 
@@ -483,7 +541,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         )
         self.assertIn(
             "parts_sum_mismatch",
-            error_codes(vba.validate_authorization_document(sum_mismatch)),
+            error_codes(validate_doc(sum_mismatch)),
         )
 
         b01_missing = make_valid_doc(
@@ -496,7 +554,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         )
         self.assertIn(
             "missing_parts",
-            error_codes(vba.validate_authorization_document(b01_missing)),
+            error_codes(validate_doc(b01_missing)),
         )
 
         extra_part = make_valid_doc(
@@ -509,7 +567,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         )
         self.assertIn(
             "unexpected_part",
-            error_codes(vba.validate_authorization_document(extra_part)),
+            error_codes(validate_doc(extra_part)),
         )
 
         dup_part = make_valid_doc(
@@ -519,7 +577,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 {"part": "a0b", "limit_usd_micros": 75_000_000},
             ],
         )
-        dup_codes = error_codes(vba.validate_authorization_document(dup_part))
+        dup_codes = error_codes(validate_doc(dup_part))
         self.assertIn("duplicate_part", dup_codes)
         self.assertIn("missing_parts", dup_codes)
 
@@ -541,7 +599,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 )
                 self.assertIn(
                     expected_code,
-                    error_codes(vba.validate_authorization_document(doc)),
+                    error_codes(validate_doc(doc)),
                 )
 
         # Part item closed keys & type checks.
@@ -554,7 +612,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         )
         self.assertIn(
             "invalid_part_entry",
-            error_codes(vba.validate_authorization_document(unknown_part_key)),
+            error_codes(validate_doc(unknown_part_key)),
         )
 
         # Part cap upper bounds on B-01, B-12, and B-02.
@@ -569,7 +627,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         )
         self.assertIn(
             "part_limit_exceeds_cap",
-            error_codes(vba.validate_authorization_document(b01_over_smoke)),
+            error_codes(validate_doc(b01_over_smoke)),
         )
 
         b12_over_pilot = make_valid_doc(
@@ -583,7 +641,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         )
         self.assertIn(
             "part_limit_exceeds_cap",
-            error_codes(vba.validate_authorization_document(b12_over_pilot)),
+            error_codes(validate_doc(b12_over_pilot)),
         )
 
         b02_over_a0b = make_valid_doc(
@@ -595,7 +653,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         )
         self.assertIn(
             "part_limit_exceeds_cap",
-            error_codes(vba.validate_authorization_document(b02_over_a0b)),
+            error_codes(validate_doc(b02_over_a0b)),
         )
 
         b02_over_m2 = make_valid_doc(
@@ -607,7 +665,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         )
         self.assertIn(
             "part_limit_exceeds_cap",
-            error_codes(vba.validate_authorization_document(b02_over_m2)),
+            error_codes(validate_doc(b02_over_m2)),
         )
 
     def test_non_parted_lines_reject_non_empty_parts_and_bad_parts_type(self) -> None:
@@ -619,13 +677,13 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 )
                 self.assertIn(
                     "non_parted_line_has_parts",
-                    error_codes(vba.validate_authorization_document(doc)),
+                    error_codes(validate_doc(doc)),
                 )
 
         bad_parts_type = make_valid_doc("B-03", parts=None)
         self.assertIn(
             "invalid_parts_type",
-            error_codes(vba.validate_authorization_document(bad_parts_type)),
+            error_codes(validate_doc(bad_parts_type)),
         )
 
     # ------------------------------------------------------------------
@@ -650,7 +708,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 doc = make_valid_doc("B-01", registration_id=bad_reg)
                 self.assertIn(
                     "invalid_registration_id",
-                    error_codes(vba.validate_authorization_document(doc)),
+                    error_codes(validate_doc(doc)),
                 )
 
         for line in ("B-02", "B-03", "B-04", "B-05", "B-10", "B-13"):
@@ -658,7 +716,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 doc = make_valid_doc(line, registration_id="unexpected-reg")
                 self.assertIn(
                     "invalid_registration_id",
-                    error_codes(vba.validate_authorization_document(doc)),
+                    error_codes(validate_doc(doc)),
                 )
 
     def test_attempt_rules(self) -> None:
@@ -667,7 +725,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 doc = make_valid_doc("B-01", attempt=bad_b01)
                 self.assertIn(
                     "invalid_attempt",
-                    error_codes(vba.validate_authorization_document(doc)),
+                    error_codes(validate_doc(doc)),
                 )
 
         for bad_b12 in (None, 0, 1, 4, -2, True, "2"):
@@ -675,15 +733,15 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 doc = make_valid_doc("B-12", attempt=bad_b12)
                 self.assertIn(
                     "invalid_attempt",
-                    error_codes(vba.validate_authorization_document(doc)),
+                    error_codes(validate_doc(doc)),
                 )
 
         # B-12 attempt=3 rejected when max_attempts_m=2.
         b12_a3 = make_valid_doc("B-12", attempt=3)
-        self.assertEqual(vba.validate_authorization_document(b12_a3, max_attempts_m=3), [])
+        self.assertEqual(validate_doc(b12_a3, max_attempts_m=3), [])
         self.assertIn(
             "invalid_attempt",
-            error_codes(vba.validate_authorization_document(b12_a3, max_attempts_m=2)),
+            error_codes(validate_doc(b12_a3, max_attempts_m=2)),
         )
 
         # Non-Gate-0 lines reject non-null attempt.
@@ -692,7 +750,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 doc = make_valid_doc(line, attempt=1)
                 self.assertIn(
                     "invalid_attempt",
-                    error_codes(vba.validate_authorization_document(doc)),
+                    error_codes(validate_doc(doc)),
                 )
 
     def test_x_plane_hashes_and_billing_scope_rules(self) -> None:
@@ -701,12 +759,12 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 doc_ep = make_valid_doc("B-01", exec_profile_sha256=bad_sha)
                 self.assertIn(
                     "invalid_exec_profile_sha256",
-                    error_codes(vba.validate_authorization_document(doc_ep)),
+                    error_codes(validate_doc(doc_ep)),
                 )
                 doc_ps = make_valid_doc("B-07", price_snapshot_sha256=bad_sha)
                 self.assertIn(
                     "invalid_price_snapshot_sha256",
-                    error_codes(vba.validate_authorization_document(doc_ps)),
+                    error_codes(validate_doc(doc_ps)),
                 )
 
         for line in ("B-10", "B-13"):
@@ -714,7 +772,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 self.assertIn(
                     "invalid_exec_profile_sha256",
                     error_codes(
-                        vba.validate_authorization_document(
+                        validate_doc(
                             make_valid_doc(line, exec_profile_sha256=HEX_A)
                         )
                     ),
@@ -722,7 +780,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 self.assertIn(
                     "invalid_price_snapshot_sha256",
                     error_codes(
-                        vba.validate_authorization_document(
+                        validate_doc(
                             make_valid_doc(line, price_snapshot_sha256=HEX_B)
                         )
                     ),
@@ -744,7 +802,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 doc = make_valid_doc("B-10", billing_scope=bad_scope)
                 self.assertIn(
                     "invalid_billing_scope",
-                    error_codes(vba.validate_authorization_document(doc)),
+                    error_codes(validate_doc(doc)),
                 )
 
         for line in ("B-01", "B-02", "B-05", "B-07", "B-12"):
@@ -752,7 +810,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 doc = make_valid_doc(line, billing_scope="unexpected-scope")
                 self.assertIn(
                     "invalid_billing_scope",
-                    error_codes(vba.validate_authorization_document(doc)),
+                    error_codes(validate_doc(doc)),
                 )
 
     def test_authorized_at_utc_and_approval_presence_rules(self) -> None:
@@ -775,7 +833,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 doc = make_valid_doc("B-03", authorized_at_utc=bad_ts)
                 self.assertIn(
                     "invalid_authorized_at_utc",
-                    error_codes(vba.validate_authorization_document(doc)),
+                    error_codes(validate_doc(doc)),
                 )
 
         for bad_presence in (None, "", "ENFORCED", "optional", True, 1):
@@ -783,7 +841,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
                 doc = make_valid_doc("B-03", approval_presence=bad_presence)
                 self.assertIn(
                     "invalid_approval_presence",
-                    error_codes(vba.validate_authorization_document(doc)),
+                    error_codes(validate_doc(doc)),
                 )
 
     # ------------------------------------------------------------------
@@ -794,13 +852,13 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         a1 = make_valid_doc("B-01", registration_id="g0-1", attempt=1)
         a2a = make_valid_doc("B-12", registration_id="g0-2a", attempt=2)
         a2b = make_valid_doc("B-12", registration_id="g0-2b", attempt=2)
-        res_dup_attempt = vba.validate_authorization_collection([a1, a2a, a2b])
+        res_dup_attempt = validate_all([a1, a2a, a2b])
         self.assertFalse(res_dup_attempt["valid"])
         self.assertIn("duplicate_gate0_attempt", error_codes(res_dup_attempt["collection_errors"]))
 
         # Two attempt=1 B-01 files trigger both duplicate_budget_line and duplicate_gate0_attempt.
         a1b = make_valid_doc("B-01", registration_id="g0-1b", attempt=1)
-        res_dup_b01 = vba.validate_authorization_collection([a1, a1b])
+        res_dup_b01 = validate_all([a1, a1b])
         self.assertFalse(res_dup_b01["valid"])
         dup_b01_codes = error_codes(res_dup_b01["collection_errors"])
         self.assertIn("duplicate_gate0_attempt", dup_b01_codes)
@@ -808,14 +866,14 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
 
         # 2. Non-contiguous Gate 0 attempts: [1, 3] and [2].
         a3 = make_valid_doc("B-12", registration_id="g0-3", attempt=3)
-        res_gap_1_3 = vba.validate_authorization_collection([a1, a3])
+        res_gap_1_3 = validate_all([a1, a3])
         self.assertFalse(res_gap_1_3["valid"])
         self.assertIn(
             "non_contiguous_gate0_attempts",
             error_codes(res_gap_1_3["collection_errors"]),
         )
 
-        res_only_2 = vba.validate_authorization_collection([a2a])
+        res_only_2 = validate_all([a2a])
         self.assertFalse(res_only_2["valid"])
         self.assertIn(
             "non_contiguous_gate0_attempts",
@@ -824,7 +882,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
 
         # 3. Duplicate registration_id across Gate 0 and across non-Gate-0 lines.
         a2_same_reg = make_valid_doc("B-12", registration_id="g0-1", attempt=2)
-        res_dup_reg_g0 = vba.validate_authorization_collection([a1, a2_same_reg])
+        res_dup_reg_g0 = validate_all([a1, a2_same_reg])
         self.assertFalse(res_dup_reg_g0["valid"])
         self.assertIn(
             "duplicate_registration_id",
@@ -833,7 +891,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
 
         b06 = make_valid_doc("B-06", registration_id="shared-reg")
         b07 = make_valid_doc("B-07", registration_id="shared-reg")
-        res_dup_reg_funnel = vba.validate_authorization_collection([b06, b07])
+        res_dup_reg_funnel = validate_all([b06, b07])
         self.assertFalse(res_dup_reg_funnel["valid"])
         self.assertIn(
             "duplicate_registration_id",
@@ -841,7 +899,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         )
 
         # 4. Duplicate non-attempt budget line (e.g. two B-05 authorizations).
-        res_dup_line = vba.validate_authorization_collection(
+        res_dup_line = validate_all(
             [make_valid_doc("B-05"), make_valid_doc("B-05")]
         )
         self.assertFalse(res_dup_line["valid"])
@@ -853,7 +911,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         # 5. Duplicate billing_scope across B-10 and B-13.
         b10 = make_valid_doc("B-10", billing_scope="shared-scope")
         b13 = make_valid_doc("B-13", billing_scope="shared-scope")
-        res_dup_scope = vba.validate_authorization_collection([b10, b13])
+        res_dup_scope = validate_all([b10, b13])
         self.assertFalse(res_dup_scope["valid"])
         self.assertIn(
             "duplicate_billing_scope",
@@ -861,7 +919,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         )
 
         # 6. Series exceeding max_attempts_m=2.
-        res_exceeds_m = vba.validate_authorization_collection(
+        res_exceeds_m = validate_all(
             [a1, a2a, a3], max_attempts_m=2
         )
         self.assertFalse(res_exceeds_m["valid"])
@@ -892,11 +950,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
 
         snap_path = write_json(
             self.root / "price_snapshot.json",
-            {
-                "input_micros_per_mtok": 4_000_000,
-                "output_micros_per_mtok": 20_000_000,
-                "sha256": HEX_B,
-            },
+            price_object(*FLAGSHIP),
         )
         b07_ok = write_json(self.root / "b07.json", make_valid_doc("B-07"))
         code, stdout, _ = self.run_cli("--price-snapshot", str(snap_path), str(b07_ok))
@@ -970,7 +1024,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
             self.root / "eval/gate0/other-dir/budget-auth-gate0-g0-20270115-a.json",
             make_valid_doc("B-01", registration_id="g0-20270115-a"),
         )
-        repo_res = vba.validate_repo(self.root)
+        repo_res = vba.validate_repo(self.root, price_snapshots=OLD_SNAPSHOTS)
         self.assertFalse(repo_res["valid"])
         self.assertIn("non_canonical_path", error_codes(repo_res["files"][0]["errors"]))
 
@@ -990,9 +1044,13 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
 
     def test_cli_exit_codes_and_single_vs_series_modes(self) -> None:
         b12_path = write_json(self.root / "b12.json", make_valid_doc("B-12", attempt=2))
+        snap = str(write_json(
+            self.root / "snap.json",
+            price_object(*FLAGSHIP),
+        ))
 
         # Single positional B-12 validates the standalone document (series_checked=False).
-        code, stdout, _ = self.run_cli(str(b12_path))
+        code, stdout, _ = self.run_cli("--price-snapshot", snap, str(b12_path))
         self.assertEqual(code, 0, stdout)
         parsed = json.loads(stdout)
         self.assertTrue(parsed["valid"])
@@ -1003,7 +1061,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         )
 
         # Explicit --check-series catches non-contiguous [2] on CLI with exit code 1.
-        code, stdout, _ = self.run_cli("--check-series", str(b12_path))
+        code, stdout, _ = self.run_cli("--price-snapshot", snap, "--check-series", str(b12_path))
         self.assertEqual(code, 1)
         parsed = json.loads(stdout)
         self.assertFalse(parsed["valid"])
@@ -1016,7 +1074,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
             only_b12_repo / vba.canonical_relative_path("B-12", "g0-only2"),
             doc_b12,
         )
-        code, stdout, _ = self.run_cli("--repo-root", str(only_b12_repo))
+        code, stdout, _ = self.run_cli("--price-snapshot", snap, "--repo-root", str(only_b12_repo))
         self.assertEqual(code, 1)
         self.assertIn(
             "non_contiguous_gate0_attempts",
@@ -1073,7 +1131,8 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
     def _init_approved_repo(self) -> tuple[Path, FakeGitHub]:
         repo = self.root / "git-repo"
         repo.mkdir()
-        self._git(repo, "init")
+        self._git(repo, "init", "--initial-branch=main")
+        self._git(repo, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/main")
         github = FakeGitHub()
         patcher = patch.object(vba.owner_approval, "_run_gh", github)
         patcher.start()
@@ -1179,7 +1238,10 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         # Nor later than the commit.
         self._commit_authorization(repo, rel, "2027-06-07T00:00:00Z", "2027-06-06T00:00:00Z")
         github.comments = [self._approve(repo, rel, 2, "2027-06-08T00:00:00Z")]
-        self.assertEqual(self._entry_errors(repo), {"authorized_at_after_commit"})
+        # Committing the file again also rewrites it.
+        self.assertEqual(
+            self._entry_errors(repo), {"authorized_at_after_commit", "authorization_history_rewritten"}
+        )
 
     def test_verify_git_commit_refuses_an_older_authorization_brought_back(self) -> None:
         repo, github = self._init_approved_repo()
@@ -1189,11 +1251,16 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         first = self._approve(repo, rel, 1, "2027-06-01T00:00:00Z")
         self._commit_authorization(repo, rel, "2027-06-02T00:00:00Z", "2027-06-02T00:00:00Z")
         github.comments = [first, self._approve(repo, rel, 2, "2027-06-02T00:00:00Z")]
-        self.assertEqual(self._entry_errors(repo), set())
+        # The newer bytes are approved, but the file was rewritten: the run refuses it.
+        code, stdout, _ = self.run_cli("--repo-root", str(repo), "--verify-git-commit")
+        report = json.loads(stdout)
+        self.assertEqual(code, 1, stdout)
+        self.assertEqual(error_codes(report["files"][0]["errors"]), {"authorization_history_rewritten"})
+        self.assertEqual(error_codes(report["collection_errors"]), {"authorization_history_rewritten"})
         self.assertIn("approval_digest_mismatch", self._entry_errors(repo, "--commit", old, str(repo / rel)))
         (repo / rel).write_bytes(old_bytes)
         self._git(repo, "commit", "-am", "Go back", when="2027-06-03T00:00:00Z")
-        self.assertEqual(self._entry_errors(repo), {"approval_digest_mismatch"})
+        self.assertEqual(self._entry_errors(repo), {"approval_digest_mismatch", "authorization_history_rewritten"})
 
     def test_verify_git_commit_refuses_when_github_cannot_be_read(self) -> None:
         repo, github = self._init_approved_repo()
@@ -1235,20 +1302,15 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         nested_reg = write_json(
             self.root / "reg_with_price.json",
             {
-                "cost_metric": {
-                    "price_snapshot": {
-                        "input_micros_per_mtok": 4_000_000,
-                        "output_micros_per_mtok": 20_000_000,
-                        "sha256": HEX_B,
-                    }
-                }
+                "cost_metric": {"price_snapshot": price_object(*FLAGSHIP)}
             },
         )
         b01_file = write_json(self.root / "b01_ok.json", make_valid_doc("B-01"))
         code, stdout, _ = self.run_cli("--price-snapshot", str(nested_reg), str(b01_file))
         self.assertEqual(code, 0, stdout)
         code, stdout, _ = self.run_cli("--expected-canary-micros", "13440000", str(b01_file))
-        self.assertEqual(code, 0, stdout)
+        self.assertEqual(code, 1, stdout)
+        self.assertEqual(error_codes(json.loads(stdout)["files"][0]["errors"]), {"price_snapshot_missing"})
         code, stdout, _ = self.run_cli("--expected-canary-micros", "13440001", str(b01_file))
         self.assertEqual(code, 1)
         self.assertIn(
@@ -1269,7 +1331,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
 
         # Non-dict part entries and empty part name rejected cleanly without crashing.
         bad_parts_entries = make_valid_doc("B-02", parts=["a0b", {"part": "", "limit_usd_micros": 1}])
-        codes = error_codes(vba.validate_authorization_document(bad_parts_entries))
+        codes = error_codes(validate_doc(bad_parts_entries))
         self.assertIn("invalid_part_entry", codes)
         self.assertIn("invalid_part_name", codes)
 
@@ -1294,6 +1356,1490 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         sym_report = vba.validate_repo(sym_repo)
         self.assertFalse(sym_report["valid"])
         self.assertIn("unsafe_path", error_codes(sym_report["collection_errors"]))
+
+
+# ----------------------------------------------------------------------
+# plan2:D-79 / D-116 / D-121 / RV-95 / RV-97: reauthorization series,
+# dispatch-record recomputation, part formulas and B-14.
+# ----------------------------------------------------------------------
+VECTOR_DIR = REPO_ROOT / "docs/phase2/norms/n9-evidence-interfaces/vectors"
+
+
+def read_vectors(name: str) -> dict:
+    return json.loads((VECTOR_DIR / name).read_text(encoding="utf-8"))
+
+
+def meta_registration(registration_id: str = "a4-20270801-a", prefix: str = "a4") -> dict:
+    return {
+        "schema": "rsia.meta_registration.v1",
+        "registration_id": registration_id,
+        "price_snapshot": price_object(*BALANCED),
+        "streams": [
+            {
+                "stream_seq": seq,
+                "billing_scopes": {
+                    name: f"{prefix}:{seq}:{name}" for name in ("fixed", "evolving", "random", "meta")
+                },
+            }
+            for seq in range(3)
+        ],
+    }
+
+
+def scope_items(search: int, holdout: int, prefix: str = "a4") -> list:
+    items = [
+        {"part": "search", "stream": s, "group": g, "billing_scope": f"{prefix}:{s}:{g}",
+         "limit_usd_micros": search // 9}
+        for s in range(3)
+        for g in ("fixed", "evolving", "random")
+    ]
+    items += [
+        {"part": "holdout_meta", "stream": s, "group": None, "billing_scope": f"{prefix}:{s}:meta",
+         "limit_usd_micros": holdout // 3}
+        for s in range(3)
+    ]
+    return items
+
+
+def b14_doc(**overrides) -> dict:
+    return make_valid_doc("B-14", **overrides)
+
+
+def row(seq: int, amount: int, part=None, by: str = "usage", **overrides) -> dict:
+    record = {
+        "arm_run_id": "a" * 32,
+        "attempt_no": 0,
+        "request_seq": None,
+        "authorization_seq": seq,
+        "part": part,
+        "settled_usd_micros": amount,
+        "settled_by": by,
+        "terminal_reason": "completed" if by == "usage" else "no_response",
+    }
+    record.update(overrides)
+    return record
+
+
+def seed_price_source(root: Path, doc: dict, **registration) -> None:
+    """Repository source of the price snapshot a fixture cites, if absent."""
+    snapshot = SNAPSHOT_OBJECTS.get(doc.get("price_snapshot_sha256"))
+    line, reg = doc["budget_line"], doc.get("registration_id")
+    if snapshot is None:
+        return
+    if line in ("B-01", "B-12"):
+        rel = f"eval/gate0/{reg}/registration.json"
+        body = {"registration_id": reg, "max_attempts_M": 3, "cost_metric": {"price_snapshot": snapshot}}
+    elif line == "B-14":
+        rel = f"eval/registrations/{reg}.json"
+        body = dict(meta_registration(reg), price_snapshot=snapshot)
+    elif reg is not None:
+        rel = f"eval/registrations/{reg}.json"
+        body = {"registration_id": reg, "cost_metric": {"price_snapshot": snapshot}}
+    else:
+        path = root / f"eval/price-snapshots/{digest_of(snapshot)}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(jcs_bytes(snapshot))
+        return
+    if not os.path.lexists(root / rel):
+        write_json(root / rel, dict(body, **registration))
+
+
+class _RepoCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="rsia-budget-reauth-test-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve() / "repo"
+        self.root.mkdir()
+
+    # helpers ----------------------------------------------------------
+    def scan(self, *extra: str) -> tuple[int, dict]:
+        args = ["--repo-root", str(self.root)]
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+            try:
+                code = vba.main(args + list(extra))
+            except SystemExit as exc:
+                code = exc.code
+        return code, json.loads(stdout.getvalue() or '{"files": [], "collection_errors": []}')
+
+    def codes(self, report: dict) -> set:
+        found = set(error_codes(report["collection_errors"]))
+        for entry in report["files"]:
+            found |= set(error_codes(entry["errors"]))
+        return found
+
+    def assert_rejected(self, code_name: str, *extra: str) -> dict:
+        code, report = self.scan(*extra)
+        self.assertEqual(code, 1, report)
+        self.assertIn(code_name, self.codes(report), report)
+        return report
+
+    def assert_accepted(self, *extra: str) -> dict:
+        code, report = self.scan(*extra)
+        self.assertEqual(code, 0, json.dumps(report, indent=1))
+        return report
+
+    def seed(self, doc: dict, **registration) -> None:
+        seed_price_source(self.root, doc, **registration)
+
+    def put(self, doc: dict, *, renewal: bool | None = None, seed: bool = True) -> Path:
+        seq = doc["authorization_seq"]
+        rel = vba.canonical_relative_path(
+            doc["budget_line"], doc["registration_id"], seq,
+            same_registration_renewal=seq > 1 if renewal is None else renewal,
+        )
+        if seed:
+            self.seed(doc)
+        return write_json(self.root / rel, doc)
+
+    def renew(self, previous: Path, line: str, seq: int, *, settled: int, reserve: int = 0, **overrides) -> dict:
+        return make_valid_doc(
+            line,
+            authorization_seq=seq,
+            supersedes_authorization_sha256=hashlib.sha256(previous.read_bytes()).hexdigest(),
+            prior_settled_usd_micros=settled,
+            prior_open_reserve_usd_micros=reserve,
+            **overrides,
+        )
+
+    def records(self, rel_dir: str, rows: list) -> Path:
+        path = self.root / rel_dir / "dispatches.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        numbered, counts = [], {}
+        for item in rows:
+            if item["request_seq"] is None:
+                item = dict(item, request_seq=counts.get(item["arm_run_id"], 0))
+            counts[item["arm_run_id"]] = item["request_seq"] + 1
+            numbered.append(item)
+        path.write_text("".join(json.dumps(r) + "\n" for r in numbered), encoding="utf-8")
+        return path
+
+    def b05_series(self, rows: list | None, *, settled: int = 7, reserve: int = 3, **overrides) -> None:
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=1_000_000))
+        self.put(self.renew(first, "B-05", 2, settled=settled, reserve=reserve, limit_usd_micros=1_000_000, **overrides))
+        if rows is not None:
+            self.records("reports/budget/B-05", rows)
+
+    def git_repo(self, manifest: object) -> FakeGitHub:
+        github = FakeGitHub()
+        patcher = patch.object(vba.owner_approval, "_run_gh", github)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.git("init", "--initial-branch=main")
+        self.git("symbolic-ref", "refs/remotes/origin/main", "refs/heads/main")
+        if manifest is not None:
+            write_json(self.root / "governance/plan2-manifest.json", manifest)
+        return github
+
+    def git(self, *args: str, when: str = DEFAULT_TS) -> str:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
+                   GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
+        identity = ["-c", "user.name=RSIA Test", "-c", "user.email=test@example.test"]
+        return subprocess.run(["git", *identity, *args], cwd=str(self.root), env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def commit(self, when: str = DEFAULT_TS) -> None:
+        self.git("add", "-A", when=when)
+        self.git("commit", "-m", "Fixture", when=when)
+
+    def approve_all(self, github: FakeGitHub, *rels: str) -> None:
+        head = self.git("rev-parse", "HEAD")
+        github.comments = [
+            comment(
+                f"RSIA approve file {rel} commit {head} sha256 "
+                f"{hashlib.sha256((self.root / rel).read_bytes()).hexdigest()}",
+                number, "2027-06-09T00:00:00Z",
+            )
+            for number, rel in enumerate(rels, 1)
+        ]
+
+
+class ReauthorizationTests(_RepoCase):
+    GOOD_ROWS = [row(1, 7), row(1, 3, by="reserve"), row(2, 999)]
+
+    # plan2:D-79 item 5 ------------------------------------------------
+    def test_new_fields_are_required(self) -> None:
+        for key in (
+            "authorization_seq",
+            "supersedes_authorization_sha256",
+            "prior_settled_usd_micros",
+            "prior_open_reserve_usd_micros",
+            "billing_scopes",
+        ):
+            with self.subTest(key=key):
+                doc = make_valid_doc("B-05")
+                del doc[key]
+                self.assertIn("missing_keys", error_codes(vba.validate_authorization_document(doc)))
+
+    def test_new_field_types(self) -> None:
+        cases = [
+            ("authorization_seq", (0, -1, True, 1.0, "1", None), "invalid_authorization_seq"),
+            ("prior_settled_usd_micros", (-1, False, 0.0, "0", None), "invalid_prior_amount"),
+            ("prior_open_reserve_usd_micros", (-1, True, 0.5, None), "invalid_prior_amount"),
+            ("supersedes_authorization_sha256", ("A" * 64, "a" * 63, 1, ""), "supersedes_digest"),
+        ]
+        for field, values, code_name in cases:
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    doc = make_valid_doc("B-05", **{field: value})
+                    self.assertIn(code_name, error_codes(vba.validate_authorization_document(doc)))
+
+    def test_first_authorization_has_no_predecessor(self) -> None:
+        for field, value, code_name in (
+            ("supersedes_authorization_sha256", HEX_A, "supersedes_digest"),
+            ("prior_settled_usd_micros", 1, "prior_totals"),
+            ("prior_open_reserve_usd_micros", 1, "prior_totals"),
+        ):
+            with self.subTest(field=field):
+                doc = make_valid_doc("B-05", **{field: value})
+                self.assertIn(code_name, error_codes(vba.validate_authorization_document(doc)))
+
+    def test_valid_renewal_and_only_newest_is_effective(self) -> None:
+        self.b05_series(self.GOOD_ROWS)
+        report = self.assert_accepted()
+        effective = {e["authorization_seq"]: e["effective"] for e in report["files"]}
+        self.assertEqual(effective, {1: False, 2: True})
+        sources = {e["authorization_seq"]: e["prior_totals_source"] for e in report["files"]}
+        self.assertEqual(sources, {1: "first", 2: "dispatch_records"})
+
+    def test_sequence_gap_and_missing_predecessor(self) -> None:
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=5))
+        third = self.put(self.renew(first, "B-05", 3, settled=0, limit_usd_micros=5))
+        self.records("reports/budget/B-05", [])
+        self.assert_rejected("seq_contiguous")
+        first.unlink()
+        self.assert_rejected("prior_files_supplied")
+        code, report = self.scan(str(third))
+        self.assertEqual(code, 1)
+        self.assertIn("prior_files_supplied", self.codes(report))
+
+    def test_two_files_with_the_same_seq(self) -> None:
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=5))
+        second = self.renew(first, "B-05", 2, settled=0, limit_usd_micros=5)
+        path = self.put(second)
+        write_json(path.with_name("budget-auth-a1-gold-other.json"), dict(second, limit_usd_micros=6))
+        self.records("reports/budget/B-05", [])
+        self.assert_rejected("single_effective")
+
+    def test_wrong_previous_digest_covers_byte_changes(self) -> None:
+        self.b05_series(self.GOOD_ROWS)
+        first = self.root / "eval/budget/budget-auth-a1-gold.json"
+        first.write_bytes(first.read_bytes() + b"\n")
+        self.assert_rejected("supersedes_digest")
+
+    def test_settled_total_may_not_decrease(self) -> None:
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=5))
+        second = self.put(self.renew(first, "B-05", 2, settled=7, limit_usd_micros=5))
+        self.put(self.renew(second, "B-05", 3, settled=6, limit_usd_micros=5))
+        self.records("reports/budget/B-05", [row(1, 6)])
+        self.assert_rejected("settled_below_previous")
+
+    def test_cumulative_amount_over_line_cap(self) -> None:
+        cap = vba.BUDGET_LINE_CAPS["B-05"]
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=cap))
+        self.records("reports/budget/B-05", [row(1, 7), row(1, 3, by="reserve")])
+        second = self.renew(first, "B-05", 2, settled=7, reserve=3, limit_usd_micros=cap - 10)
+        path = self.put(second)
+        self.assert_accepted()
+        write_json(path, dict(second, limit_usd_micros=cap - 9))
+        self.assert_rejected("cumulative_cap")
+
+    def test_renewal_file_names(self) -> None:
+        self.assertEqual(vba.canonical_relative_path("B-05", None, 2), "eval/budget/budget-auth-a1-gold-s2.json")
+        self.assertEqual(
+            vba.canonical_relative_path("B-01", "g0-1", 2, same_registration_renewal=True),
+            "eval/gate0/g0-1/budget-auth-gate0-g0-1-s2.json",
+        )
+        self.assertEqual(
+            vba.canonical_relative_path("B-01", "g0-1", 2),
+            "eval/gate0/g0-1/budget-auth-gate0-g0-1.json",
+        )
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=5))
+        write_json(first.with_name("budget-auth-a1-gold-s3.json"), self.renew(first, "B-05", 2, settled=0, limit_usd_micros=5))
+        self.records("reports/budget/B-05", [])
+        self.assert_rejected("non_canonical_path")
+
+    def gate0_series(self, second_registration: str) -> None:
+        first = self.put(make_valid_doc("B-01"))
+        renewed = self.renew(
+            first, "B-01", 2, settled=11, reserve=0,
+            registration_id=second_registration, limit_usd_micros=700_000_000,
+            parts=[
+                {"part": "smoke", "limit_usd_micros": 15_000_000},
+                {"part": "pilot", "limit_usd_micros": 120_000_000},
+                {"part": "canary", "limit_usd_micros": 13_440_000},
+                {"part": "main", "limit_usd_micros": 551_560_000},
+            ],
+        )
+        self.put(renewed, renewal=second_registration == "g0-20270115-a")
+        self.records("reports/gate0/g0-20270115-a", [row(1, 11, part="smoke")])
+
+    def test_gate0_renewal_of_the_same_registration(self) -> None:
+        self.gate0_series("g0-20270115-a")
+        self.assert_accepted()
+
+    def test_gate0_reregistration_keeps_plain_name(self) -> None:
+        self.gate0_series("g0-20270301-b")
+        self.assert_accepted()
+
+    def test_one_registration_id_cannot_serve_two_series(self) -> None:
+        self.put(make_valid_doc("B-06"))
+        self.put(make_valid_doc("B-08", registration_id="a2-l1-20270520-a"))
+        self.assert_rejected("duplicate_registration_id")
+
+    # plan2:D-121 dispatch records -------------------------------------
+    def test_dispatch_totals_must_match(self) -> None:
+        for settled, reserve in ((8, 3), (7, 2), (10, 0)):
+            with self.subTest(settled=settled, reserve=reserve):
+                self.b05_series(self.GOOD_ROWS, settled=settled, reserve=reserve)
+                self.assert_rejected("prior_totals")
+
+    def test_dispatch_rows_in_any_order(self) -> None:
+        self.b05_series(list(reversed(self.GOOD_ROWS)))
+        self.assert_accepted()
+
+    def test_dispatch_records_missing_has_no_fallback(self) -> None:
+        self.b05_series(None, settled=0, reserve=0)
+        self.assert_rejected("dispatch_records_missing")
+
+    def test_dispatch_records_need_a_repo_root(self) -> None:
+        self.b05_series(self.GOOD_ROWS)
+        files = sorted(str(p) for p in (self.root / "eval/budget").iterdir())
+        result = vba.validate_files(files)
+        self.assertFalse(result["valid"])
+        self.assertIn("dispatch_records_missing", self.codes(result))
+
+    def test_dispatch_records_of_another_line_do_not_count(self) -> None:
+        self.b05_series(None)
+        self.records("reports/budget/B-03", self.GOOD_ROWS)
+        self.assert_rejected("dispatch_records_missing")
+
+    def test_row_filed_under_the_wrong_registration(self) -> None:
+        self.gate0_series("g0-20270301-b")
+        path = self.root / "reports/gate0/g0-20270115-a/dispatches.jsonl"
+        first = self.root / "eval/gate0/g0-20270115-a/budget-auth-gate0-g0-20270115-a.json"
+        second = self.root / "eval/gate0/g0-20270301-b/budget-auth-gate0-g0-20270301-b.json"
+        third = self.renew(second, "B-01", 3, settled=11, registration_id="g0-20270301-b",
+                           limit_usd_micros=700_000_000,
+                           parts=json.loads(second.read_text())["parts"])
+        self.put(third)
+        self.records("reports/gate0/g0-20270301-b", [])
+        self.assert_accepted()
+        path.write_text(json.dumps(row(2, 0, part="smoke", request_seq=0)) + "\n")
+        self.assertTrue(first.exists())
+        self.assert_rejected("invalid_dispatch_record")
+
+    def test_dispatch_row_part_must_belong_to_releasing_authorization(self) -> None:
+        self.b05_series([row(1, 7, part="smoke"), row(1, 3, by="reserve")])
+        self.assert_rejected("part_not_in_authorization")
+
+    def test_malformed_dispatch_rows(self) -> None:
+        def line(seq: int, amount: int, **overrides) -> str:
+            # A row that is well numbered, so that only the named fault can refuse it.
+            return json.dumps(row(seq, amount, **{"request_seq": 2, **overrides})) + "\n"
+
+        def without(key: str) -> str:
+            record = row(1, 0, request_seq=2)
+            del record[key]
+            return json.dumps(record) + "\n"
+
+        good = line(1, 7, request_seq=0) + line(1, 3, request_seq=1, by="reserve")
+        bad = {
+            "no_seq": without("authorization_seq"),
+            "no_part": without("part"),
+            "duplicate_key": line(1, 0)[:-2] + ',"authorization_seq":2}\n',
+            "bool_amount": line(1, True),
+            "float_amount": line(1, 1.0),
+            "negative": line(1, -1),
+            "bool_seq": line(True, 0),
+            "zero_seq": line(0, 0),
+            "bool_request_seq": line(1, 0, request_seq=True),
+            "float_request_seq": line(1, 0, request_seq=2.0),
+            "settled_by": line(1, 0, by="other"),
+            "terminal_pairing": line(1, 0, terminal_reason="usage_incomplete"),
+            "http_error_charged": line(1, 5, terminal_reason="http_error"),
+            "arm_run_id": line(1, 0, request_seq=0, arm_run_id="../x"),
+            "array": "[]\n",
+            "blank_line": "\n",
+            "nan": '{"authorization_seq": NaN}\n',
+            "deep": "[" * 100_000 + "\n",
+        }
+        self.b05_series([])
+        path = self.root / "reports/budget/B-05/dispatches.jsonl"
+        path.write_text(good + line(1, 0), encoding="utf-8")
+        self.assert_accepted()
+        for name, extra in bad.items():
+            with self.subTest(name=name):
+                path.write_text(good + extra, encoding="utf-8")
+                self.assert_rejected("invalid_dispatch_record")
+        path.write_bytes(b"\xff\xfe\n")
+        self.assert_rejected("invalid_dispatch_record")
+        path.write_text(good + line(1, 10), encoding="utf-8")
+        self.assert_rejected("prior_totals")
+
+    def test_dispatch_records_symlink_and_path_escape(self) -> None:
+        self.b05_series(None)
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        (outside / "dispatches.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in self.GOOD_ROWS), encoding="utf-8"
+        )
+        (self.root / "reports/budget").mkdir(parents=True)
+        (self.root / "reports/budget/B-05").symlink_to(outside)
+        self.assert_rejected("unsafe_path")
+        (self.root / "reports/budget/B-05").unlink()
+        (self.root / "reports/budget/B-05").mkdir()
+        (self.root / "reports/budget/B-05/dispatches.jsonl").symlink_to(outside / "dispatches.jsonl")
+        self.assert_rejected("unsafe_path")
+
+    # plan2:D-79 item 4 part formulas and item 6 counterexamples ---------
+    def test_parts_must_equal_formula(self) -> None:
+        base = make_valid_doc("B-01")
+        for name, values in {
+            "pilot_115_56_main_576": (15_000_000, 115_560_000, 13_440_000, 576_000_000),
+            "pilot_one_low": (15_000_000, 119_999_999, 13_440_000, 571_560_001),
+            "smoke_one_low": (14_999_999, 120_000_000, 13_440_000, 571_560_001),
+            "canary_one_low": (15_000_000, 120_000_000, 13_439_999, 571_560_001),
+        }.items():
+            with self.subTest(name=name):
+                parts = [{"part": p, "limit_usd_micros": v} for p, v in zip(("smoke", "pilot", "canary", "main"), values)]
+                self.put(dict(base, parts=parts, limit_usd_micros=sum(values)))
+                self.assert_rejected("part_formula_mismatch")
+
+    def test_price_snapshot_is_required_and_bound(self) -> None:
+        self.put(make_valid_doc("B-07"), seed=False)
+        self.assert_rejected("price_snapshot_missing")
+        path = self.root / "eval/registrations/a2-l2-20270601-a.json"
+        body = {"registration_id": "a2-l2-20270601-a", "cost_metric": {"price_snapshot": price_object(*FLAGSHIP)}}
+        write_json(path, body)
+        self.assert_accepted()
+        body["cost_metric"]["price_snapshot"]["output_micros_per_mtok"] += 1
+        write_json(path, body)
+        self.assert_rejected("price_snapshot_sha256_mismatch")
+        write_json(path, dict(body, registration_id="a2-l2-other"))
+        self.assert_rejected("invalid_registration_file")
+
+    def test_two_tiers_quoting_one_page_digest_validate_together(self) -> None:
+        for line, reg, prices in (("B-07", "r-flag", FLAGSHIP), ("B-09", "r-balanced", BALANCED)):
+            snapshot = dict(price_object(*prices), sha256=HEX_A)
+            canary = vba.compute_canary_limit_usd_micros(*prices)
+            doc = make_valid_doc(
+                line, registration_id=reg, price_snapshot_sha256=digest_of(snapshot),
+                parts=[{"part": "canary", "limit_usd_micros": canary},
+                       {"part": "arms", "limit_usd_micros": 1_080_000_000 - canary}])
+            write_json(self.root / f"eval/registrations/{reg}.json",
+                       {"registration_id": reg, "cost_metric": {"price_snapshot": snapshot}})
+            self.put(doc)
+        self.assert_accepted()
+
+    def test_unregistered_lines_read_a_content_addressed_snapshot(self) -> None:
+        self.put(make_valid_doc("B-05"), seed=False)
+        self.assertEqual(self.assert_accepted()["files"][0]["price_snapshot"], "not_checked")
+        path = self.root / f"eval/price-snapshots/{FLAG_SHA}.json"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(jcs_bytes(price_object(*FLAGSHIP)))
+        self.assertEqual(self.assert_accepted()["files"][0]["price_snapshot"], "matched_repository")
+        for bad in (jcs_bytes(price_object(*FLAGSHIP)) + b"\n", jcs_bytes(price_object(*BALANCED))):
+            path.write_bytes(bad)
+            self.assert_rejected("invalid_price_snapshot")
+
+    def test_snapshot_under_the_budget_directory_is_refused(self) -> None:
+        self.put(make_valid_doc("B-05"))
+        write_json(self.root / "eval/budget/price.json", price_object(*FLAGSHIP))
+        self.assert_rejected("missing_keys")
+
+    def test_supplied_snapshot_must_agree_with_the_repository(self) -> None:
+        self.put(make_valid_doc("B-07"))
+        same = write_json(self.root.parent / "same.json", price_object(*FLAGSHIP))
+        self.assert_accepted("--price-snapshot", str(same))
+        other = write_json(self.root.parent / "other.json", price_object(3_000_000, 15_000_000))
+        self.assert_rejected("price_snapshot_conflict", "--price-snapshot", str(other))
+
+    def test_jcs_digest_equals_the_registration_validator(self) -> None:
+        spec = importlib.util.spec_from_file_location("gate0", REPO_ROOT / "eval/gate0/rsia-gate0-validate.py")
+        gate0 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate0)
+        value = {"b": [1, "\u00e9\n\u007f\u001f\\\"", None, True], "a": {"\U0001f600": 2, "\uffff": 3}}
+        self.assertEqual(vba.price_snapshot_digest(value), gate0.jcs_sha256(value))
+        for bad in ({"a": 1.5}, {"a": 2**53}):
+            with self.assertRaises(ValueError):
+                vba.price_snapshot_digest(bad)
+
+    def test_price_source_must_be_committed_with_the_authorization(self) -> None:
+        github = self.git_repo(None)
+        rel = "eval/budget/budget-auth-a1-gold.json"
+        self.put(make_valid_doc("B-05"), seed=False)
+        self.commit()
+        self.seed(make_valid_doc("B-05"))
+        self.commit("2027-06-02T00:00:00Z")
+        self.approve_all(github, rel)
+        self.assert_rejected("price_source_late", "--verify-git-commit")
+
+    def test_unknown_price_tier_is_refused(self) -> None:
+        other = price_object(3_000_000, 15_000_000)
+        doc = make_valid_doc(
+            "B-07", price_snapshot_sha256=digest_of(other),
+            parts=[{"part": "canary", "limit_usd_micros": 10_080_000},
+                   {"part": "arms", "limit_usd_micros": 1_069_920_000}])
+        write_json(self.root / "eval/registrations/a2-l2-20270601-a.json",
+                   {"registration_id": "a2-l2-20270601-a", "cost_metric": {"price_snapshot": other}})
+        self.put(doc)
+        self.assert_rejected("price_tier_unknown")
+
+    # plan2:D-79 F2(b) (ii) --------------------------------------------
+    def test_c_cap_times_480_within_main(self) -> None:
+        self.put(make_valid_doc("B-01"))
+        caps = {
+            "schema": "rsia.gate0_caps.v1", "registration_id": "g0-20270115-a", "cap_in": 1, "cap_out": 1,
+            "c_cap_usd_micros": 1_100_000, "pilot_outcomes_sha256": HEX_A,
+        }
+        path = write_json(self.root.parent / "caps.json", caps)
+        self.assertEqual(self.assert_accepted("--caps", str(path))["files"][0]["c_cap_check"], "passed")
+        write_json(path, dict(caps, c_cap_usd_micros=1_200_000))
+        self.assertEqual(self.assert_accepted("--caps", str(path))["files"][0]["c_cap_check"], "exceeds_main")
+        for bad in (dict(caps, c_cap_usd_micros=True), dict(caps, c_cap_usd_micros=-100_000),
+                    dict(caps, c_cap_usd_micros=100_001), dict(caps, extra=1),
+                    dict(caps, registration_id="g0-unrelated")):
+            with self.subTest(bad=bad):
+                write_json(path, bad)
+                self.assert_rejected("invalid_caps", "--caps", str(path))
+
+    def test_require_caps_needs_a_repository(self) -> None:
+        path = write_json(self.root / "b.json", make_valid_doc("B-05"))
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+            vba.main(["--require-caps", "g0-20270115-a", str(path)])
+        self.assertEqual(caught.exception.code, 2)
+
+    # plan2:D-79 item 5, plan2:D-121 -----------------------------------
+    def test_dispatch_records_must_be_committed_no_later_than_renewal(self) -> None:
+        github = self.git_repo(None)
+        rels = ("eval/budget/budget-auth-a1-gold.json", "eval/budget/budget-auth-a1-gold-s2.json")
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=100))
+        self.commit()
+        records = self.records("reports/budget/B-05", [row(1, 7)])
+        self.put(self.renew(first, "B-05", 2, settled=7, limit_usd_micros=100))
+        self.commit()
+        self.approve_all(github, *rels)
+        self.assert_accepted("--verify-git-commit")
+        # a later row of the new authorization does not disturb the check
+        records.write_text(records.read_text() + json.dumps(row(2, 1, arm_run_id="b" * 32, request_seq=0)) + "\n")
+        self.assert_rejected("git_working_tree_drift", "--verify-git-commit")
+        self.commit("2027-06-02T00:00:00Z")
+        self.approve_all(github, *rels)
+        self.assert_accepted("--verify-git-commit")
+        # an earlier-seq row that arrives after the renewal is refused
+        records.write_text(records.read_text() + json.dumps(row(1, 0, arm_run_id="c" * 32, request_seq=0)) + "\n")
+        self.commit("2027-06-03T00:00:00Z")
+        self.approve_all(github, *rels)
+        self.assert_rejected("dispatch_records_late", "--verify-git-commit")
+
+    def test_dispatch_records_committed_after_renewal_are_late(self) -> None:
+        github = self.git_repo(None)
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=100))
+        self.put(self.renew(first, "B-05", 2, settled=7, limit_usd_micros=100))
+        self.commit()
+        self.records("reports/budget/B-05", [row(1, 7)])
+        self.commit("2027-06-02T00:00:00Z")
+        self.approve_all(github, "eval/budget/budget-auth-a1-gold.json", "eval/budget/budget-auth-a1-gold-s2.json")
+        self.assert_rejected("dispatch_records_late", "--verify-git-commit")
+
+    # plan2:D-105 / D-121 B-14 -----------------------------------------
+    def test_b14_accepted_against_its_registration(self) -> None:
+        write_json(self.root / "eval/registrations/a4-20270801-a.json", meta_registration())
+        self.put(b14_doc())
+        self.assert_accepted()
+
+    def test_b14_parts_and_scopes(self) -> None:
+        write_json(self.root / "eval/registrations/a4-20270801-a.json", meta_registration())
+        good = b14_doc()
+        uneven = scope_items(216_000_000, 34_000_000)
+        uneven[0]["limit_usd_micros"] -= 1
+        swapped = scope_items(216_000_000, 34_000_000)
+        swapped[0]["billing_scope"], swapped[1]["billing_scope"] = swapped[1]["billing_scope"], swapped[0]["billing_scope"]
+        boolean = scope_items(216_000_000, 34_000_000)
+        boolean[3]["stream"] = True
+        extra = scope_items(216_000_000, 34_000_000)
+        extra[0]["note"] = "x"
+        smoke = scope_items(216_000_000, 34_000_000)
+        smoke[0]["billing_scope"] = "smoke:a:b"
+        low_search = [{"part": "search", "limit_usd_micros": 215_999_999},
+                      {"part": "holdout_meta", "limit_usd_micros": 34_000_001}]
+        cases = [
+            ({"billing_scopes": None}, "invalid_billing_scopes"),
+            ({"billing_scopes": uneven}, "billing_scope_split_mismatch"),
+            ({"billing_scopes": swapped}, "billing_scope_registration_mismatch"),
+            ({"billing_scopes": boolean}, "invalid_billing_scopes"),
+            ({"billing_scopes": extra}, "invalid_billing_scopes"),
+            ({"billing_scopes": smoke}, "invalid_billing_scopes"),
+            ({"parts": low_search}, "part_formula_mismatch"),
+            ({"exec_profile_sha256": HEX_A}, "invalid_exec_profile_sha256"),
+            ({"price_snapshot_sha256": None}, "invalid_price_snapshot_sha256"),
+            ({"billing_scope": "a4:main"}, "invalid_billing_scope"),
+            ({"registration_id": None}, "invalid_registration_id"),
+            ({"attempt": 1}, "invalid_attempt"),
+            ({"limit_usd_micros": 250_000_001}, "limit_exceeds_line_cap"),
+        ]
+        for overrides, code_name in cases:
+            with self.subTest(code=code_name, keys=list(overrides)):
+                self.put(good)
+                write_json(self.root / "eval/budget/budget-auth-a4.json", dict(good, **overrides))
+                self.assert_rejected(code_name)
+        other = make_valid_doc("B-05", billing_scopes=scope_items(216_000_000, 34_000_000))
+        self.assertIn("invalid_billing_scopes", error_codes(vba.validate_authorization_document(other)))
+
+    def test_b14_registration_missing_or_supplementary(self) -> None:
+        self.put(b14_doc(), seed=False)
+        self.assert_rejected("registration_unavailable")
+        path = self.root / "eval/registrations/a4-20270801-a.json"
+        supplement = {"schema": "rsia.meta_registration_supplement.v1", "registration_id": "a4-20270801-a"}
+        write_json(path, supplement)
+        self.assert_rejected("supplement_registration_not_authorizable")
+        write_json(path, meta_registration("a4-other"))
+        self.assert_rejected("invalid_registration_file")
+        path.unlink()
+        outside = write_json(self.root.parent / "reg.json", meta_registration())
+        path.symlink_to(outside)
+        self.assert_rejected("unsafe_path")
+
+    def test_skipped_recomputation_is_not_reported_as_done(self) -> None:
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=5))
+        second = self.put(self.renew(first, "B-05", 2, settled=0, limit_usd_micros=5))
+        code, report = self.scan(str(second))
+        self.assertEqual(code, 1)
+        self.assertEqual(report["files"][0]["prior_totals_source"], "unverified")
+        self.assertEqual(report["files"][0]["canonical_path"], "eval/budget/budget-auth-a1-gold-s2.json")
+
+    def test_registration_file_must_match_the_commit(self) -> None:
+        github = self.git_repo(None)
+        path = write_json(self.root / "eval/registrations/a4-20270801-a.json", meta_registration())
+        self.put(b14_doc())
+        self.commit()
+        self.approve_all(github, "eval/budget/budget-auth-a4.json")
+        self.assert_accepted("--verify-git-commit")
+        path.write_text(path.read_text() + "\n", encoding="utf-8")
+        self.assert_rejected("git_working_tree_drift", "--verify-git-commit")
+
+    # plan2 vectors, read from the frozen definition files ---------------
+    def test_vector_filenames(self) -> None:
+        cases = read_vectors("budget-authorization.json")["filename"]
+        self.assertGreater(len(cases), 0)
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                data = case["input"]
+                self.assertEqual(
+                    vba.renewal_path(
+                        data["base_path"],
+                        path_has_registration_id=data["path_has_registration_id"],
+                        authorization_seq=data["authorization_seq"],
+                        same_registration_renewal=data["same_registration_renewal"],
+                    ),
+                    case["expected"],
+                )
+
+    def test_vector_series(self) -> None:
+        cases = read_vectors("budget-authorization.json")["series"]
+        self.assertGreater(len(cases), 0)
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                data = case["input"]
+                priors = [
+                    (vba.parse_strict_json(text), hashlib.sha256(text.encode()).hexdigest())
+                    for text in data["prior_files_utf8"]
+                ]
+                failures = vba.series_failures(
+                    vba.parse_strict_json(data["target_file_utf8"]), priors,
+                    line_cap=data["line_cap_usd_micros"],
+                )
+                expected = case["expected"]
+                self.assertEqual(not failures, expected["accepted"], failures)
+                if failures:
+                    self.assertEqual(failures[0][0], expected["failed_check"], failures)
+
+    def test_vector_billing_scopes(self) -> None:
+        cases = read_vectors("budget-authorization.json")["billing_scopes"]["cases"]
+        self.assertGreater(len(cases), 0)
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                failures = vba.billing_scope_failures(case["value"], {"search": 9000, "holdout_meta": 1500})
+                self.assertEqual(not failures, case["valid"], failures)
+
+    def test_vector_dispatch_prior(self) -> None:
+        cases = read_vectors("dispatch-prior.json")["cases"]
+        self.assertGreater(len(cases), 0)
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                data = case["input"]
+                failures = vba.prior_dispatch_failures(
+                    target_seq=data["target_seq"],
+                    declared_settled=data["declared_settled"],
+                    declared_open_reserve=data["declared_open_reserve"],
+                    previous_file_settled=data["previous_file_settled"],
+                    parts_by_seq={int(k): v for k, v in data["parts_by_seq"].items()},
+                    rows=data["prior_dispatches"],
+                    same_series=data["same_series"],
+                )
+                expected = case["expected"]
+                self.assertEqual(not failures, expected["accepted"], failures)
+                if failures:
+                    self.assertEqual(failures[0][0], expected["failed_check"], failures)
+
+
+class RulingPointTests(_RepoCase):
+    """Cases the ruling asks for beside its defect list."""
+
+    def b14_renewal(self, registration_id: str, prefix: str) -> None:
+        first = self.put(b14_doc())
+        self.put(self.renew(
+            first, "B-14", 2, settled=0, registration_id=registration_id,
+            billing_scopes=scope_items(216_000_000, 34_000_000, prefix),
+            limit_usd_micros=250_000_000), renewal=True)
+        if registration_id != "a4-20270801-a":
+            write_json(self.root / f"eval/registrations/{registration_id}.json",
+                       meta_registration(registration_id, prefix))
+
+    def test_b14_second_file_under_the_same_registration_is_refused(self) -> None:
+        for prefix in ("a4", "a4b"):
+            with self.subTest(prefix=prefix):
+                self.b14_renewal("a4-20270801-a", prefix)
+                report = self.assert_rejected("b14_registration_reused")
+                self.assertNotIn("billing_scope_registration_mismatch", self.codes(report))
+                self.assertNotIn("engine_plane_renewal_unsupported", self.codes(report))
+
+    def test_b14_second_file_under_a_new_registration_is_refused_as_a_renewal(self) -> None:
+        self.b14_renewal("a4-20270901-b", "a4b")
+        report = self.assert_rejected("engine_plane_renewal_unsupported")
+        self.assertEqual(self.codes(report), {"engine_plane_renewal_unsupported"})
+        self.assertIn("eval/budget/budget-auth-a4-s2.json", [e["path"] for e in report["files"]])
+
+    def test_b10_renewal_needs_a_new_billing_scope(self) -> None:
+        first = self.put(make_valid_doc("B-10", billing_scope="a3:e1", limit_usd_micros=100))
+        second = self.renew(first, "B-10", 2, settled=0, billing_scope="a3:e1", limit_usd_micros=100)
+        self.put(second)
+        self.assert_rejected("duplicate_billing_scope")
+        self.put(dict(second, billing_scope="a3:e2"))
+        self.assertNotIn("duplicate_billing_scope", self.codes(self.assert_rejected("engine_plane_renewal_unsupported")))
+
+    def test_one_registration_cannot_serve_b01_and_b12(self) -> None:
+        first = self.put(make_valid_doc("B-01", registration_id="g0-x"))
+        doc = make_valid_doc(
+            "B-12", registration_id="g0-x", authorization_seq=2, supersedes_authorization_sha256=HEX_A)
+        write_json(self.root / "eval/gate0/g0-x/budget-auth-gate0-g0-x-s2.json", doc)
+        report = self.assert_rejected("duplicate_registration_id")
+        self.assertIn("more than one", json.dumps(report["collection_errors"]))
+        self.assertTrue(first.exists())
+
+    def test_newer_file_removed_from_the_working_tree_is_noticed(self) -> None:
+        github = self.git_repo(None)
+        self.b05_series([row(1, 7), row(1, 3, by="reserve")])
+        self.commit()
+        first = "eval/budget/budget-auth-a1-gold.json"
+        self.approve_all(github, first)
+        (self.root / "eval/budget/budget-auth-a1-gold-s2.json").unlink()
+        self.assert_rejected("git_working_tree_drift", "--verify-git-commit", str(self.root / first))
+
+    def test_unreadable_file_beside_a_single_file_fails_closed(self) -> None:
+        path = self.put(make_valid_doc("B-05"))
+        (self.root / "eval/budget/budget-auth-a3-engine.json").write_text("{", encoding="utf-8")
+        self.assert_rejected("unreadable_series_context", str(path))
+
+
+class RulingDefectTests(_RepoCase):
+    """Trigger inputs of the defects listed in the ruling on the earlier local commit."""
+
+    def test_defect_02_a_superseded_file_given_alone_is_not_effective(self) -> None:
+        self.b05_series([row(1, 7), row(1, 3, by="reserve")])
+        first = self.root / "eval/budget/budget-auth-a1-gold.json"
+        code, report = self.scan(str(first))
+        self.assertEqual(code, 1, report)
+        self.assertIs(report["files"][0]["effective"], False)
+        newest = self.root / "eval/budget/budget-auth-a1-gold-s2.json"
+        code, report = self.scan(str(newest))
+        self.assertEqual(code, 0, report)
+        self.assertIs(report["files"][0]["effective"], True)
+        self.assertEqual(report["files"][0]["prior_totals_source"], "dispatch_records")
+        report = vba.validate_files([first], price_snapshots=OLD_SNAPSHOTS)
+        self.assertIsNone(report["files"][0]["effective"])
+
+    def test_defect_03_dispatch_rows_are_unique_contiguous_and_owned(self) -> None:
+        arm = "b" * 32
+        cases = {
+            "repeated": [row(1, 7, request_seq=0), row(1, 3, by="reserve", request_seq=1),
+                         row(1, 0, request_seq=1)],
+            "gap": [row(1, 7, request_seq=0), row(1, 3, by="reserve", request_seq=2)],
+            "starts_at_one": [row(1, 7, request_seq=1), row(1, 3, by="reserve", request_seq=2)],
+            "two_attempts": [row(1, 7), row(1, 3, by="reserve", attempt_no=1)],
+            "unknown_seq": [row(1, 7), row(1, 3, by="reserve"), row(99, 500_000_000, arm_run_id=arm)],
+            "current_seq_repeated": [row(1, 7), row(1, 3, by="reserve"), row(2, 1, arm_run_id=arm, request_seq=0),
+                                     row(2, 1, arm_run_id=arm, request_seq=0)],
+        }
+        for name, rows in cases.items():
+            with self.subTest(case=name):
+                self.b05_series(rows)
+                report = self.assert_rejected("invalid_dispatch_record")
+                self.assertNotIn("dispatch_records", [e["prior_totals_source"] for e in report["files"]])
+
+    def test_defect_03_first_file_alone_and_empty_file(self) -> None:
+        self.put(make_valid_doc("B-05"))
+        self.records("reports/budget/B-05", [row(1, 7, request_seq=0), row(1, 7, request_seq=0)])
+        self.assert_rejected("invalid_dispatch_record")
+        self.records("reports/budget/B-05", [])
+        self.assert_accepted()
+
+    def gate0_three_attempts(self, **registration) -> None:
+        docs = [
+            make_valid_doc("B-01", registration_id="g0-m1"),
+            make_valid_doc("B-12", registration_id="g0-m2", attempt=2),
+            make_valid_doc("B-12", registration_id="g0-m3", attempt=3),
+        ]
+        self.seed(docs[0], **registration)
+        for doc in docs:
+            self.put(doc)
+
+    def test_defect_04_attempt_bound_comes_from_the_first_registration(self) -> None:
+        self.gate0_three_attempts(max_attempts_M=2)
+        self.assert_rejected("gate0_attempts_exceed_max")
+        self.assert_rejected("gate0_attempts_exceed_max", "--max-attempts", "3")
+
+    def test_defect_04_unreadable_bound_is_two(self) -> None:
+        self.gate0_three_attempts(max_attempts_M=True)
+        self.assertEqual(self.assert_rejected("gate0_attempts_exceed_max")["max_attempts_m"], 2)
+
+    def test_defect_04_registered_bound_of_three_and_a_smaller_one(self) -> None:
+        self.gate0_three_attempts(max_attempts_M=3)
+        self.assert_accepted()
+        self.assert_rejected("gate0_attempts_exceed_max", "--max-attempts", "2")
+
+    def test_defect_05_b12_has_a_price_tier(self) -> None:
+        cheap = price_object(1, 1)
+        doc = make_valid_doc(
+            "B-12", price_snapshot_sha256=digest_of(cheap),
+            parts=[{"part": p, "limit_usd_micros": v} for p, v in zip(
+                ("smoke", "pilot", "canary", "main"), (15_000_000, 120_000_000, 2, 584_999_998))],
+        )
+        errors = vba.validate_authorization_document(doc, price_snapshots={digest_of(cheap): (1, 1)})
+        self.assertIn("price_tier_unknown", error_codes(errors))
+
+    def test_defect_05_snapshot_digest_binds_the_prices(self) -> None:
+        page = dict(price_object(*FLAGSHIP), sha256=HEX_A)
+        one = write_json(self.root / "one.json", page)
+        two = write_json(self.root / "two.json", dict(page, input_micros_per_mtok=4_000_001))
+        self.assertEqual(vba.load_price_snapshot(one)[2], digest_of(page))
+        self.assertNotEqual(vba.load_price_snapshot(one)[2], vba.load_price_snapshot(two)[2])
+
+    def b01_renewal_with_caps(self, c_cap: int) -> tuple:
+        small = make_valid_doc(
+            "B-01", limit_usd_micros=500_000_000,
+            parts=[{"part": p, "limit_usd_micros": v} for p, v in zip(
+                ("smoke", "pilot", "canary", "main"), (15_000_000, 120_000_000, 13_440_000, 351_560_000))])
+        first = self.put(small)
+        second = self.put(self.renew(
+            first, "B-01", 2, settled=0, limit_usd_micros=713_000_000,
+            parts=[{"part": p, "limit_usd_micros": v} for p, v in zip(
+                ("smoke", "pilot", "canary", "main"), (15_000_000, 120_000_000, 13_440_000, 564_560_000))]))
+        self.records("reports/gate0/g0-20270115-a", [])
+        caps = {"schema": "rsia.gate0_caps.v1", "registration_id": "g0-20270115-a", "cap_in": 1, "cap_out": 1,
+                "c_cap_usd_micros": c_cap, "pilot_outcomes_sha256": HEX_A}
+        return first, second, caps
+
+    def effective_entry(self, report: dict) -> dict:
+        return next(e for e in report["files"] if e["effective"])
+
+    def test_defect_07_caps_are_not_applied_to_a_superseded_file(self) -> None:
+        first, second, caps = self.b01_renewal_with_caps(900_000)
+        report = vba.validate_files(
+            [first, second], repo_root=self.root, price_snapshots={},
+            caps={"g0-20270115-a": 900_000})
+        self.assertTrue(report["valid"], report)
+        self.assertEqual([e["c_cap_check"] for e in report["files"]], ["superseded_not_checked", "passed"])
+
+    def test_defect_07_missing_caps_is_reported_and_required_mode_refuses(self) -> None:
+        _, _, caps = self.b01_renewal_with_caps(900_000)
+        rel = self.root / "reports/gate0/g0-20270115-a/caps.json"
+        report = self.assert_accepted()
+        self.assertEqual(self.effective_entry(report)["c_cap_check"], "not_checked_no_caps")
+        self.assertIn("c_cap", self.effective_entry(report)["not_checked"])
+        require = ("--require-caps", "g0-20270115-a")
+        self.assert_rejected("caps_missing", *require)
+        write_json(rel, caps)
+        self.assert_accepted(*require)
+        write_json(rel, dict(caps, c_cap_usd_micros=0))
+        self.assert_rejected("caps_zero", *require)
+        report = self.assert_accepted()
+        self.assertEqual(self.effective_entry(report)["c_cap_check"], "not_checked_zero_c_cap")
+        write_json(rel, dict(caps, c_cap_usd_micros=1_200_000))
+        report = self.assert_accepted()
+        self.assertEqual(self.effective_entry(report)["c_cap_check"], "exceeds_main")
+        self.assert_rejected("c_cap_exceeds_main", *require)
+        write_json(rel, dict(caps, registration_id="g0-other"))
+        self.assert_rejected("invalid_caps")
+        self.assert_rejected("invalid_caps", *require)
+
+    def test_defect_07_required_registration_must_be_effective(self) -> None:
+        first = self.put(make_valid_doc("B-01", registration_id="g0-old"))
+        self.put(self.renew(first, "B-01", 2, settled=0, registration_id="g0-new",
+                            limit_usd_micros=700_000_000,
+                            parts=[{"part": p, "limit_usd_micros": v} for p, v in zip(
+                                ("smoke", "pilot", "canary", "main"),
+                                (15_000_000, 120_000_000, 13_440_000, 551_560_000))]), renewal=False)
+        self.records("reports/gate0/g0-old", [])
+        caps = {"schema": "rsia.gate0_caps.v1", "registration_id": "g0-old", "cap_in": 1, "cap_out": 1,
+                "c_cap_usd_micros": 100_000, "pilot_outcomes_sha256": HEX_A}
+        write_json(self.root / "reports/gate0/g0-old/caps.json", caps)
+        self.assert_rejected("caps_not_effective", "--require-caps", "g0-old")
+        self.assert_rejected("caps_not_effective", "--require-caps", "g0-absent")
+
+    def test_defect_07_supplied_caps_must_agree_with_the_repository(self) -> None:
+        _, _, caps = self.b01_renewal_with_caps(100_000)
+        write_json(self.root / "reports/gate0/g0-20270115-a/caps.json", caps)
+        other = write_json(self.root.parent / "caps.json", dict(caps, c_cap_usd_micros=200_000))
+        self.assert_rejected("invalid_caps", "--caps", str(other))
+
+    def test_defect_08_offline_scan_of_parted_lines_needs_no_arguments(self) -> None:
+        for line in ("B-01", "B-02", "B-07"):
+            self.put(make_valid_doc(line))
+        report = self.assert_accepted()
+        self.assertEqual({e["price_snapshot"] for e in report["files"]}, {"matched_repository"})
+        self.assertIn("approval_comment", report["files"][0]["not_checked"])
+
+    def test_defect_09_one_price_page_may_quote_two_tiers(self) -> None:
+        paths = [write_json(self.root / f"{n}.json", dict(price_object(*p), sha256=HEX_A))
+                 for n, p in (("flag", FLAGSHIP), ("balanced", BALANCED))]
+        self.assertEqual(sorted(vba.load_price_snapshots(paths).values()), [BALANCED, FLAGSHIP])
+
+    def b12_flagship(self, **overrides) -> dict:
+        parts = [{"part": p, "limit_usd_micros": v} for p, v in zip(
+            ("smoke", "pilot", "canary", "main"), (15_000_000, 120_000_000, 13_440_000, 576_000_000))]
+        return make_valid_doc("B-12", limit_usd_micros=724_440_000, parts=parts, **overrides)
+
+    def test_defect_10_b12_has_its_own_flagship_cap(self) -> None:
+        def check(lines, **overrides) -> set:
+            return error_codes(vba.validate_authorization_document(
+                self.b12_flagship(**overrides), price_snapshots=dict(OLD_SNAPSHOTS),
+                flagship_lines=frozenset(lines)))
+
+        self.assertEqual(check({"B-12"}), set())
+        self.assertEqual(check({"B-01"}), {"limit_exceeds_line_cap"})
+        self.assertEqual(check(set()), {"limit_exceeds_line_cap"})
+        self.assertIn("price_tier_unknown", error_codes(vba.validate_authorization_document(
+            self.b12_flagship(), price_snapshots={FLAG_SHA: (3_000_000, 15_000_000)},
+            flagship_lines=frozenset({"B-12"}))))
+
+
+class RepositoryWideTests(_RepoCase):
+    """Checks that reach beyond the files named on the command line."""
+
+    B13 = "eval/budget/budget-auth-a3-first-promotion.json"
+    FIRST = "eval/budget/budget-auth-a1-gold.json"
+    SECOND = "eval/budget/budget-auth-a1-gold-s2.json"
+    ROWS = [row(1, 7), row(1, 3, by="reserve")]
+
+    def test_duplicate_billing_scope_of_another_file_is_found(self) -> None:
+        self.put(make_valid_doc("B-10", billing_scope="a3:x"))
+        self.put(make_valid_doc("B-13", billing_scope="a3:x"))
+        for extra in ((), ("--check-series",)):
+            report = self.assert_rejected("duplicate_billing_scope", str(self.root / self.B13), *extra)
+            self.assertTrue(report["series_checked"])
+
+    def test_duplicate_registration_id_of_another_file_is_found(self) -> None:
+        path = self.put(make_valid_doc("B-06"))
+        self.put(make_valid_doc("B-08", registration_id="a2-l1-20270520-a"))
+        self.assert_rejected("duplicate_registration_id", str(path))
+
+    def test_faults_among_other_files_only_are_not_reported(self) -> None:
+        self.put(make_valid_doc("B-10", billing_scope="a3:x"))
+        self.put(make_valid_doc("B-13", billing_scope="a3:x"))
+        self.put(make_valid_doc("B-05"))
+        self.assert_accepted(str(self.root / self.FIRST))
+
+    def test_b12_alone_counts_the_b01_of_the_repository(self) -> None:
+        self.put(make_valid_doc("B-01"))
+        path = self.put(make_valid_doc("B-12", registration_id="g0-b"))
+        self.assert_accepted(str(path), "--check-series")
+
+    def test_price_message_names_the_repository_source(self) -> None:
+        path = self.put(make_valid_doc("B-07"))
+        source = self.root / "eval/registrations/a2-l2-20270601-a.json"
+        body = json.loads(source.read_text())
+        body["cost_metric"]["price_snapshot"]["output_micros_per_mtok"] += 1
+        write_json(source, body)
+        report = self.assert_rejected("price_snapshot_sha256_mismatch", str(path))
+        messages = [e["message"] for e in report["files"][0]["errors"] if e["code"] == "price_snapshot_sha256_mismatch"]
+        self.assertIn("eval/registrations/a2-l2-20270601-a.json", messages[0])
+        self.assertNotIn("supplied", messages[0])
+
+    def test_engine_plane_renewals_are_refused(self) -> None:
+        for line, extra in (("B-10", {"billing_scope": "a3:e2"}), ("B-13", {"billing_scope": "a3:p2"})):
+            with self.subTest(line=line):
+                first = self.put(make_valid_doc(line, limit_usd_micros=100))
+                self.assert_accepted()
+                second = self.put(self.renew(first, line, 2, settled=0, limit_usd_micros=100, **extra))
+                report = self.assert_rejected("engine_plane_renewal_unsupported", str(second))
+                self.assertIn("not implemented", json.dumps(report))
+                self.assertEqual(self.codes(report), {"engine_plane_renewal_unsupported"})
+                self.assertNotIn("unverified_prior_totals", report)
+                second.unlink()
+                first.unlink()
+
+    def test_superseded_file_alone_does_not_exit_zero(self) -> None:
+        self.b05_series(self.ROWS)
+        report = self.assert_rejected("superseded_authorization", str(self.root / self.FIRST))
+        self.assertIs(report["files"][0]["effective"], False)
+        self.assert_accepted()
+        self.assert_accepted(str(self.root / self.FIRST), str(self.root / self.SECOND))
+
+    def test_file_outside_the_repository_has_unknown_effect(self) -> None:
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=1_000_000))
+        forged = write_json(self.root.parent / "forged.json",
+                            self.renew(first, "B-05", 2, settled=0, limit_usd_micros=1_000_000))
+        self.records("reports/budget/B-05", [])
+        _, report = self.scan(str(forged))
+        self.assertIsNone(report["files"][0]["effective"])
+        self.assertIn("effective", report["files"][0]["not_checked"])
+        _, report = self.scan(str(forged), str(first))
+        self.assertIs(self.entry(report, self.FIRST)["effective"], True)
+        inside = write_json(self.root / "drafts/a.json", make_valid_doc("B-05"))
+        first.unlink()
+        _, report = self.scan(str(inside))
+        self.assertIsNone(report["files"][0]["effective"])
+
+    def test_file_outside_the_repository_cannot_satisfy_required_caps(self) -> None:
+        caps = {"schema": "rsia.gate0_caps.v1", "registration_id": "g0-20270115-a", "cap_in": 1, "cap_out": 1,
+                "c_cap_usd_micros": 100_000, "pilot_outcomes_sha256": HEX_A}
+        self.seed(make_valid_doc("B-01"))
+        write_json(self.root / "reports/gate0/g0-20270115-a/caps.json", caps)
+        outside = write_json(self.root.parent / "b01.json", make_valid_doc("B-01"))
+        self.assert_rejected("caps_not_effective", "--require-caps", "g0-20270115-a", str(outside))
+
+    def entry(self, report: dict, rel: str) -> dict:
+        return next(e for e in report["files"] if e["path"] == rel)
+
+    def test_misnamed_authorization_files_are_errors(self) -> None:
+        for name in ("eval/budget/budget-auth-a1-gold-s2.JSON", "eval/Budget/budget-auth-a1-gold-s2.json",
+                     "eval/gate0/g0-x/Budget-Auth-gate0-g0-x.json", "eval/Gate0/g0-x/budget-auth-gate0-g0-x.json"):
+            with self.subTest(name=name):
+                first = self.put(make_valid_doc("B-05"))
+                path = write_json(self.root / name, {"budget_line": "B-05"})
+                self.assert_rejected("non_canonical_path")
+                self.assert_rejected("non_canonical_path", str(first))
+                path.unlink()
+                self.assert_accepted()
+
+    def test_wrong_budget_line_beside_the_checked_file_is_an_error(self) -> None:
+        self.b05_series(self.ROWS)
+        newer = self.root / self.SECOND
+        good = json.loads(newer.read_text())
+        for line in ("B-5", "B-03", None):
+            with self.subTest(line=line):
+                write_json(newer, dict(good, budget_line=line))
+                self.assert_rejected("unreadable_series_context", str(self.root / self.FIRST))
+
+
+class WrittenOnceTests(_RepoCase):
+    """An authorization file that reached main is written once (first-parent history)."""
+
+    FIRST = "eval/budget/budget-auth-a1-gold.json"
+    OTHER = "eval/budget/budget-auth-a0b-codex.json"
+    NEW = "eval/budget/budget-auth-a0b-claude-code.json"
+    VERIFY = "--verify-git-commit"
+    REWRITTEN = "authorization_history_rewritten"
+
+    def start(self) -> FakeGitHub:
+        self.github = self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.put(make_valid_doc("B-03"))
+        self.commit()
+        return self.github
+
+    def approve_present(self) -> None:
+        self.approve_all(self.github, *sorted(
+            p.relative_to(self.root).as_posix() for p in (self.root / "eval").rglob("budget-auth-*.json")
+            if p.is_file()))
+
+    def passes(self, *extra: str) -> dict:
+        self.approve_present()
+        return self.assert_accepted(self.VERIFY, *extra)
+
+    def refused(self, code_name: str = REWRITTEN, *extra: str) -> dict:
+        self.approve_present()
+        return self.assert_rejected(code_name, self.VERIFY, *extra)
+
+    def entry(self, report: dict, rel: str) -> dict:
+        return next(e for e in report["files"] if e["path"] == rel)
+
+    def branch(self, name: str = "side", start: str = "HEAD") -> None:
+        self.git("checkout", "-q", "-b", name, start)
+
+    def merge(self, branch: str = "side", *extra: str) -> None:
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", *extra, "-m", "Merge", branch)
+
+    def rewrite(self, line: str = "B-05") -> None:
+        self.put(make_valid_doc(line, authorized_at_utc="2027-05-31T00:00:00Z"))
+
+    def test_untouched_history_passes(self) -> None:
+        self.start()
+        report = self.passes("--main-ref", "refs/heads/main")
+        history = report["history"]
+        self.assertEqual((history["basis"], history["main_ref"]), ("first_parent", "refs/heads/main"))
+        self.assertEqual(history["commit"], history["main_commit"])
+        self.assertIs(history["commit_is_main_head"], True)
+
+    def test_add_then_change_on_a_branch_passes(self) -> None:
+        self.start()
+        self.branch()
+        self.put(make_valid_doc("B-02"))
+        self.commit()
+        self.rewrite("B-02")
+        self.commit()
+        self.merge()
+        self.passes()
+
+    def test_delete_and_restore_on_a_branch_passes(self) -> None:
+        self.start()
+        self.branch()
+        raw = (self.root / self.OTHER).read_bytes()
+        (self.root / self.OTHER).unlink()
+        self.commit()
+        (self.root / self.OTHER).write_bytes(raw)
+        self.commit()
+        self.merge()
+        self.passes()
+
+    def test_a_branch_that_changes_a_file_of_main_is_refused(self) -> None:
+        self.start()
+        self.branch()
+        self.rewrite()
+        self.commit()
+        self.merge()
+        report = self.refused()
+        self.assertIn(self.git("rev-parse", "HEAD"), json.dumps(report["history"]["violations"]))
+
+    def test_a_branch_that_deletes_a_file_of_main_is_refused(self) -> None:
+        self.start()
+        self.branch()
+        (self.root / self.OTHER).unlink()
+        self.commit()
+        self.merge()
+        self.refused()
+
+    def test_delete_and_restore_on_main_is_refused(self) -> None:
+        self.start()
+        raw = (self.root / self.OTHER).read_bytes()
+        (self.root / self.OTHER).unlink()
+        self.commit()
+        (self.root / self.OTHER).write_bytes(raw)
+        self.commit()
+        self.refused()
+
+    def test_renamed_on_main(self) -> None:
+        self.start()
+        self.git("mv", self.OTHER, "eval/kept.json")
+        self.commit()
+        self.refused()
+
+    def test_type_changed_on_main(self) -> None:
+        self.start()
+        path = self.root / self.OTHER
+        path.unlink()
+        path.symlink_to("budget-auth-a1-gold.json")
+        self.commit()
+        path.unlink()
+        self.commit()
+        self.refused()
+
+    def test_mode_changed_on_main(self) -> None:
+        self.start()
+        (self.root / self.OTHER).chmod(0o755)
+        self.commit()
+        self.refused()
+
+    def test_gate0_replaced_registration_marks_the_new_file(self) -> None:
+        self.start()
+        old = self.put(make_valid_doc("B-01", registration_id="r1"))
+        self.commit()
+        old.unlink()
+        new = self.put(make_valid_doc("B-01", registration_id="r2"))
+        self.commit()
+        report = self.refused()
+        rel = new.relative_to(self.root).as_posix()
+        self.assertIn(self.REWRITTEN, error_codes(self.entry(report, rel)["errors"]))
+        self.assertEqual(self.entry(report, self.FIRST)["errors"], [])
+
+    def test_file_that_never_reached_main_may_be_dropped(self) -> None:
+        self.start()
+        self.branch()
+        self.put(make_valid_doc("B-02"))
+        self.commit()
+        self.merge("side", "-s", "ours")
+        self.git("config", "log.diffMerges", "off")
+        self.passes()
+
+    def test_a_merge_that_drops_a_file_of_main_is_refused(self) -> None:
+        self.start()
+        self.branch()
+        self.git("checkout", "-q", "main")
+        self.put(make_valid_doc("B-02"))
+        self.commit()
+        self.git("checkout", "-q", "side")
+        self.git("merge", "-q", "-s", "ours", "-m", "Drop", "main")
+        self.merge()
+        self.assertFalse((self.root / self.NEW).exists())
+        self.refused()
+
+    def rewritten_branch_taking_main_in(self) -> None:
+        self.github = self.git_repo(None)
+        write_json(self.root / "note.json", {})
+        self.commit()
+        self.branch("forged")
+        self.rewrite()
+        self.commit()
+        self.git("checkout", "-q", "main")
+        self.put(make_valid_doc("B-05"))
+        self.commit()
+        self.git("checkout", "-q", "forged")
+        self.git("merge", "-q", "-s", "ours", "-m", "Take main", "main")
+
+    def test_branch_head_that_hides_a_rewrite_is_not_on_main(self) -> None:
+        self.rewritten_branch_taking_main_in()
+        self.refused("commit_not_on_main")
+
+    def test_that_branch_is_refused_once_merged(self) -> None:
+        self.rewritten_branch_taking_main_in()
+        self.merge("forged")
+        self.refused()
+
+    def test_unmerged_head_and_the_trial_merge(self) -> None:
+        self.start()
+        self.branch()
+        self.put(make_valid_doc("B-02"))
+        self.commit()
+        self.refused("commit_not_on_main")
+        self.branch("trial", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "Trial", "side")
+        code, report = self.scan("--check-history", "HEAD")
+        self.assertEqual(code, 0, report)
+
+    def test_main_ref_and_shallow_clone(self) -> None:
+        self.start()
+        self.refused("main_ref_missing", "--main-ref", "refs/heads/absent")
+        write_json(self.root / "note.json", {})
+        self.commit()
+        clone = self.root.parent / "shallow"
+        self.git("clone", "-q", "--depth", "1", self.root.as_uri(), str(clone))
+        self.root = clone
+        self.refused("shallow_history")
+        code, report = self.scan("--check-history")
+        self.assertEqual(code, 1, report)
+        self.assertIn("shallow_history", self.codes(report))
+        self.assert_accepted()
+
+    def test_check_history_needs_a_repository(self) -> None:
+        code, report = self.scan("--check-history")
+        self.assertEqual(code, 1, report)
+        self.assertIn("git_history_error", self.codes(report))
+
+    def test_scope_is_the_budget_line(self) -> None:
+        self.github = self.git_repo(None)
+        seven = self.put(make_valid_doc("B-07"))
+        nine = self.put(make_valid_doc("B-09"))
+        self.commit()
+        self.rewrite("B-07")
+        self.commit()
+        rels = [p.relative_to(self.root).as_posix() for p in (seven, nine)]
+        report = self.passes(str(nine))
+        self.assertEqual([v["path"] for v in report["history"]["violations"]], rels[:1])
+        self.assertEqual(report["history"]["violations"][0]["lines"], ["B-07"])
+        self.assertIn(self.REWRITTEN, error_codes(self.refused(self.REWRITTEN, str(seven))["files"][0]["errors"]))
+        report = self.refused()
+        self.assertTrue(self.entry(report, rels[1])["valid"])
+        self.assertFalse(self.entry(report, rels[0])["valid"])
+
+    def test_unrecognised_name_counts_for_every_line(self) -> None:
+        self.start()
+        stray = write_json(self.root / "eval/budget/notes.json", {})
+        self.commit()
+        stray.unlink()
+        self.commit()
+        for rel in (self.FIRST, self.OTHER):
+            report = self.refused(self.REWRITTEN, str(self.root / rel))
+            self.assertIn(self.REWRITTEN, error_codes(report["files"][0]["errors"]))
+
+    def test_repository_tricks_do_not_hide_history(self) -> None:
+        self.start()
+        self.rewrite()
+        self.commit()
+        self.git("config", "log.diffMerges", "off")
+        self.refused()
+        grafts = self.root / ".git/info/grafts"
+        grafts.parent.mkdir(exist_ok=True)
+        grafts.write_text(self.git("rev-parse", "HEAD") + "\n")
+        self.refused()
+        grafts.unlink()
+        self.git("replace", "--graft", "HEAD")
+        self.refused()
+
+    def test_check_history_is_offline_and_repository_wide(self) -> None:
+        self.start()
+
+        def no_network(*args: object) -> None:
+            raise AssertionError("GitHub was called")
+
+        with patch.object(vba.owner_approval, "_run_gh", no_network):
+            code, report = self.scan("--check-history")
+            self.assertEqual(code, 0, report)
+            self.assertEqual(report["history"]["basis"], "first_parent")
+            self.rewrite()
+            self.commit()
+            code, report = self.scan("--check-history")
+        self.assertEqual(code, 1, report)
+        self.assertIn(self.REWRITTEN, self.codes(report))
+
+    def test_without_repo_root(self) -> None:
+        self.start()
+        self.rewrite()
+        self.commit()
+        self.approve_present()
+        result = vba.validate_files([self.root / self.FIRST], verify_git_commit=True,
+                                    price_snapshots=dict(OLD_SNAPSHOTS))
+        self.assertIn(self.REWRITTEN, self.codes(result))
+
+class SeriesEquivalenceTests(_RepoCase):
+    """Naming one file of a series gives the verdict of naming the series and of the full scan."""
+
+    FIRST = "eval/budget/budget-auth-a1-gold.json"
+    SECOND = "eval/budget/budget-auth-a1-gold-s2.json"
+    THIRD = "eval/budget/budget-auth-a1-gold-s3.json"
+    RECORDS = "reports/budget/B-05"
+    VERIFY = "--verify-git-commit"
+    UNIT = 12_000_000
+
+    def three_files(self, fault: str | None = None) -> FakeGitHub:
+        """s1 spends 12M, s2 spends 12M, s3 releases the rest of the line; one fault at most."""
+        github = self.git_repo(None)
+        spent = lambda seq, arm: row(seq, self.UNIT, arm_run_id=arm * 32, request_seq=0)
+        late_first = {"authorized_at_utc": "2027-12-01T00:00:00Z"} if fault == "dated_after_commit" else {}
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=self.UNIT, **late_first),
+                         seed=fault != "price_source_late")
+        records = self.records(self.RECORDS, [spent(1, "a")])
+        if fault == "records_of_s1_late":
+            records.unlink()
+        self.commit()
+        second = self.renew(first, "B-05", 2, settled=self.UNIT, limit_usd_micros=self.UNIT)
+        if fault == "wrong_digest":
+            second["supersedes_authorization_sha256"] = HEX_A
+        if fault == "wrong_prior":
+            second["prior_settled_usd_micros"] = self.UNIT - 1
+        if fault == "bad_member_document":
+            second["approval_presence"] = "maybe"
+        second = self.put(second, seed=fault != "price_source_late")
+        self.commit()
+        if fault == "price_source_late":
+            self.seed(make_valid_doc("B-05"))
+        if fault == "records_of_s1_late":
+            self.records(self.RECORDS, [spent(1, "a")])
+            self.commit()
+        rows = [spent(1, "a"), spent(2, "b")]
+        settled = 2 * self.UNIT
+        if fault == "records_rewritten":
+            rows, settled = [spent(2, "b")], self.UNIT
+        if fault == "bad_record_row":
+            rows.append(row(9, 1, arm_run_id="c" * 32, request_seq=0))
+        self.records(self.RECORDS, rows)
+        self.put(self.renew(second, "B-05", 3, settled=settled, limit_usd_micros=120_000_000 - settled))
+        self.commit()
+        if fault == "predecessor_rewritten":
+            write_json(first, make_valid_doc("B-05", limit_usd_micros=self.UNIT - 1))
+            self.commit()
+        if fault == "predecessor_missing":
+            first.unlink()
+            self.commit()
+        if fault == "two_files_one_seq":
+            write_json(second.with_name("budget-auth-a1-gold-other.json"), json.loads(second.read_text()))
+            self.commit()
+        if fault == "predecessor_misnamed":
+            self.git("mv", self.SECOND, "eval/budget/budget-auth-a1-gold-s9.json")
+            self.commit()
+        rels = sorted(p.relative_to(self.root).as_posix() for p in (self.root / "eval/budget").glob("*.json"))
+        if fault == "predecessor_unapproved":
+            rels.remove(self.FIRST)
+        self.approve_all(github, *rels)
+        if fault == "predecessor_revoked":
+            github.comments.append(comment(f"RSIA revoke file {self.FIRST}", 9, "2027-07-01T00:00:00Z"))
+        return github
+
+    FAULTS = (
+        "records_rewritten", "records_of_s1_late", "price_source_late", "dated_after_commit", "wrong_digest",
+        "wrong_prior", "bad_member_document", "bad_record_row", "predecessor_rewritten", "predecessor_missing",
+        "two_files_one_seq", "predecessor_misnamed",
+    )
+
+    def verdict(self, *names: str) -> tuple:
+        code, report = self.scan(self.VERIFY, *(str(self.root / n) for n in names))
+        entry = next(e for e in report["files"] if e["path"] == self.THIRD)
+        return code, entry["effective"], sorted(error_codes(entry["errors"]))
+
+    def test_records_rewritten_after_a_renewal_refuse_the_newest_alone(self) -> None:
+        self.three_files("records_rewritten")
+        report = self.assert_rejected("dispatch_records_late", self.VERIFY, str(self.root / self.THIRD))
+        self.assertEqual([e["path"] for e in report["files"]], [self.THIRD])
+        self.assertIn(self.SECOND, json.dumps(report["files"][0]["errors"]))
+
+    def test_one_file_the_series_and_the_full_scan_agree(self) -> None:
+        base = self.root
+        for fault in (None, *self.FAULTS):
+            with self.subTest(fault=fault):
+                self.root = base / str(fault)
+                self.root.mkdir()
+                self.three_files(fault)
+                scan = self.verdict()
+                present = [r for r in (self.FIRST, self.SECOND, self.THIRD) if (self.root / r).is_file()]
+                self.assertEqual(self.verdict(self.THIRD), scan)
+                self.assertEqual(self.verdict(*present), scan)
+                self.assertEqual(scan[0], 0 if fault is None else 1, scan)
+
+    def test_a_superseded_file_named_alone_satisfies_no_required_caps(self) -> None:
+        first = self.put(make_valid_doc("B-01"))
+        self.put(self.renew(first, "B-01", 2, settled=0, limit_usd_micros=700_000_000, parts=[
+            {"part": p, "limit_usd_micros": v} for p, v in zip(
+                ("smoke", "pilot", "canary", "main"), (15_000_000, 120_000_000, 13_440_000, 551_560_000))]))
+        self.records("reports/gate0/g0-20270115-a", [])
+        write_json(self.root / "reports/gate0/g0-20270115-a/caps.json", {
+            "schema": "rsia.gate0_caps.v1", "registration_id": "g0-20270115-a", "cap_in": 1, "cap_out": 1,
+            "c_cap_usd_micros": 100_000, "pilot_outcomes_sha256": HEX_A})
+        report = self.assert_rejected("caps_not_effective", "--require-caps", "g0-20270115-a", str(first))
+        self.assertIn("superseded_authorization", self.codes(report))
+
+    def test_only_the_head_of_main_says_what_is_effective(self) -> None:
+        github = self.git_repo(None)
+        self.put(make_valid_doc("B-05", limit_usd_micros=100))
+        self.commit()
+        old = self.git("rev-parse", "HEAD")
+        write_json(self.root / "note.json", {})
+        self.commit()
+        self.git("checkout", "-q", "--detach", old)
+        self.approve_all(github, self.FIRST)
+        report = self.assert_accepted(self.VERIFY)
+        entry = report["files"][0]
+        self.assertIsNone(entry["effective"])
+        self.assertIn("effective", entry["not_checked"])
+        self.assertIn("effective_needs_the_head_of_main", entry["not_checked"])
+        self.git("checkout", "-q", "main")
+        self.approve_all(github, self.FIRST)
+        entry = self.assert_accepted(self.VERIFY)["files"][0]
+        self.assertIs(entry["effective"], True)
+        self.assertNotIn("effective_needs_the_head_of_main", entry["not_checked"])
+
+    def test_commit_ids_do_not_depend_on_the_log_encoding(self) -> None:
+        self.git_repo(None)
+        path = self.put(make_valid_doc("B-05"))
+        self.commit()
+        path.unlink()
+        self.commit()
+        self.git("config", "i18n.logOutputEncoding", "UTF-16")
+        report = self.assert_rejected("authorization_history_rewritten", "--check-history")
+        self.assertEqual(report["history"]["violations"][0]["commit"], self.git("rev-parse", "HEAD"))
 
 
 if __name__ == "__main__":
