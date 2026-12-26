@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:n10b:improver-content.v2",
+  "title": "improver-content.v2",
+  "x-anchors": [
+    "plan2:RV-129"
+  ],
+  "x-source": "crates/evo-core/src/improver.rs:36@df5fc78",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "mechanism"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.improver_content.v2"
+    },
+    "mechanism": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "class",
+        "policy"
+      ],
+      "properties": {
+        "class": {
+          "const": "exploration_policy"
+        },
+        "policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "significant_gain_micros",
+            "stagnation_abs_gain_micros",
+            "stagnation_window",
+            "max_focus_actions",
+            "fairness_wait_rounds"
+          ],
+          "properties": {
+            "schema_version": {
+              "const": "rsia.elastic_priority.v1"
+            },
+            "significant_gain_micros": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 100000
+            },
+            "stagnation_abs_gain_micros": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 50000
+            },
+            "stagnation_window": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2
+            },
+            "max_focus_actions": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4
+            },
+            "fairness_wait_rounds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 11
+            }
+          },
+          "x-note": "另须停滞阈值小于显著增益阈值"
+        }
+      }
+    }
+  },
+  "x-maxBytes": 8192
+}

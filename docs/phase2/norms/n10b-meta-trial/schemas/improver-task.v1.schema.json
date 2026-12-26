@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:n10b:improver-task.v1",
+  "title": "improver-task.v1",
+  "x-anchors": [
+    "plan2:RV-34"
+  ],
+  "x-source": "crates/evo-core/src/strategy.rs:24-33@df5fc78",
+  "x-note": "请求 input 第 2 段，label=improver-task",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "base",
+    "bounds",
+    "action"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.a4.improver_task.v1"
+    },
+    "base": {
+      "$ref": "urn:rsia:n10b:improver-content.v2"
+    },
+    "bounds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "significant_gain_micros",
+        "stagnation_abs_gain_micros",
+        "stagnation_window",
+        "max_focus_actions",
+        "fairness_wait_rounds",
+        "constraint"
+      ],
+      "properties": {
+        "significant_gain_micros": {
+          "const": {
+            "min": 1000,
+            "max": 100000
+          }
+        },
+        "stagnation_abs_gain_micros": {
+          "const": {
+            "min": 0,
+            "max": 50000
+          }
+        },
+        "stagnation_window": {
+          "const": {
+            "min": 1,
+            "max": 2
+          }
+        },
+        "max_focus_actions": {
+          "const": {
+            "min": 1,
+            "max": 4
+          }
+        },
+        "fairness_wait_rounds": {
+          "const": {
+            "min": 1,
+            "max": 11
+          }
+        },
+        "constraint": {
+          "const": "stagnation_abs_gain_micros < significant_gain_micros"
+        }
+      }
+    },
+    "action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "action_seq"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "widen",
+            "deepen"
+          ]
+        },
+        "action_seq": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}

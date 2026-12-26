@@ -1,0 +1,892 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:n10b:meta-trial.v2",
+  "title": "meta-trial.v2",
+  "x-anchors": [
+    "plan2:RV-125",
+    "plan2:RV-127",
+    "plan2:D-123",
+    "plan2:A4-04"
+  ],
+  "x-note": "流程级键只在首行；清理只置空改进器内容",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "trial_id",
+    "seq",
+    "action",
+    "registration_sha256",
+    "stream_seq",
+    "group",
+    "round",
+    "subject",
+    "world_id",
+    "improver_content",
+    "candidate_digest",
+    "approved_parent_digest",
+    "mechanism_used_to_propose",
+    "mechanism_used_to_select",
+    "selected_node_id",
+    "outcome",
+    "billing_scopes",
+    "s0_template_digest",
+    "preregistration_digest",
+    "preregistration",
+    "source_closure",
+    "revoke_watermark",
+    "parent_authority_id",
+    "parent_node_id",
+    "parent_score_micros",
+    "created_at_ms"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.meta_trial.v2"
+    },
+    "id": {
+      "type": "string",
+      "maxLength": 36,
+      "pattern": "^mtr-[0-9a-f]{32}$"
+    },
+    "trial_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "x-maxBytes": 64,
+      "pattern": "^[A-Za-z0-9_.:-]+$"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "action": {
+      "enum": [
+        "open_trial",
+        "open_world",
+        "register_improver",
+        "stop_trial"
+      ]
+    },
+    "registration_sha256": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "stream_seq": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "group": {
+      "anyOf": [
+        {
+          "enum": [
+            "fixed",
+            "evolving",
+            "random"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "round": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "subject": {
+      "anyOf": [
+        {
+          "enum": [
+            "skill",
+            "improver"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "world_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "improver_content": {
+      "anyOf": [
+        {
+          "$ref": "urn:rsia:n10b:improver-content.v2"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "x-note": "写入时必有值；null 只表示已清理"
+    },
+    "candidate_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "approved_parent_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "mechanism_used_to_propose": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "mechanism_used_to_select": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "selected_node_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "outcome": {
+      "anyOf": [
+        {
+          "enum": [
+            "improver_registered",
+            "no_improver_change",
+            "revoked",
+            "budget_exhausted",
+            "infrastructure",
+            "operator_decision"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "billing_scopes": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "fixed",
+            "evolving",
+            "random",
+            "meta"
+          ],
+          "properties": {
+            "fixed": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            },
+            "evolving": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            },
+            "random": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            },
+            "meta": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "s0_template_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "preregistration_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "preregistration": {
+      "anyOf": [
+        {
+          "$ref": "urn:rsia:n10b:meta-stream-preregistration.v1"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "source_closure": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "x-maxBytes": 128,
+            "pattern": "^[A-Za-z0-9_.:-]+$"
+          },
+          "uniqueItems": true,
+          "x-note": "run id；次序见 operations.json"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "revoke_watermark": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "parent_authority_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "parent_node_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "parent_score_micros": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "created_at_ms": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "const": "open_trial"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "then": {
+        "properties": {
+          "seq": {
+            "const": 1
+          },
+          "registration_sha256": {
+            "type": "string"
+          },
+          "stream_seq": {
+            "type": "integer"
+          },
+          "billing_scopes": {
+            "type": "object"
+          },
+          "s0_template_digest": {
+            "type": "string"
+          },
+          "preregistration_digest": {
+            "type": "string"
+          },
+          "preregistration": {
+            "type": "object"
+          },
+          "source_closure": {
+            "type": "array",
+            "maxItems": 0
+          },
+          "revoke_watermark": {
+            "type": "integer"
+          },
+          "parent_authority_id": {
+            "type": "string"
+          },
+          "group": {
+            "type": "null"
+          },
+          "round": {
+            "type": "null"
+          },
+          "subject": {
+            "type": "null"
+          },
+          "world_id": {
+            "type": "null"
+          },
+          "improver_content": {
+            "type": "null"
+          },
+          "candidate_digest": {
+            "type": "null"
+          },
+          "approved_parent_digest": {
+            "type": "null"
+          },
+          "selected_node_id": {
+            "type": "null"
+          },
+          "outcome": {
+            "type": "null"
+          },
+          "parent_node_id": {
+            "type": "null"
+          },
+          "parent_score_micros": {
+            "type": "null"
+          },
+          "mechanism_used_to_propose": {
+            "type": "null"
+          },
+          "mechanism_used_to_select": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "enum": [
+              "open_world",
+              "register_improver",
+              "stop_trial"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "then": {
+        "properties": {
+          "registration_sha256": {
+            "type": "null"
+          },
+          "stream_seq": {
+            "type": "null"
+          },
+          "billing_scopes": {
+            "type": "null"
+          },
+          "s0_template_digest": {
+            "type": "null"
+          },
+          "preregistration_digest": {
+            "type": "null"
+          },
+          "preregistration": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "const": "open_world"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "then": {
+        "properties": {
+          "group": {
+            "type": "string"
+          },
+          "round": {
+            "type": "integer"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "world_id": {
+            "type": "string"
+          },
+          "source_closure": {
+            "type": "array",
+            "minItems": 1
+          },
+          "revoke_watermark": {
+            "type": "integer"
+          },
+          "candidate_digest": {
+            "type": "null"
+          },
+          "approved_parent_digest": {
+            "type": "null"
+          },
+          "selected_node_id": {
+            "type": "null"
+          },
+          "outcome": {
+            "type": "null"
+          },
+          "mechanism_used_to_propose": {
+            "type": "null"
+          },
+          "mechanism_used_to_select": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "const": "open_world"
+          },
+          "subject": {
+            "const": "improver"
+          }
+        },
+        "required": [
+          "action",
+          "subject"
+        ]
+      },
+      "then": {
+        "properties": {
+          "group": {
+            "const": "evolving"
+          },
+          "round": {
+            "enum": [
+              1,
+              3
+            ]
+          },
+          "parent_authority_id": {
+            "type": "null"
+          },
+          "parent_node_id": {
+            "type": "null"
+          },
+          "parent_score_micros": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "const": "open_world"
+          },
+          "subject": {
+            "const": "skill"
+          }
+        },
+        "required": [
+          "action",
+          "subject"
+        ]
+      },
+      "then": {
+        "properties": {
+          "parent_authority_id": {
+            "type": "string"
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "parent_node_id": {
+                "type": "null"
+              },
+              "parent_score_micros": {
+                "type": "null"
+              }
+            }
+          },
+          {
+            "properties": {
+              "parent_node_id": {
+                "type": "string"
+              },
+              "parent_score_micros": {
+                "type": "integer"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "const": "open_world"
+          },
+          "subject": {
+            "const": "skill"
+          },
+          "round": {
+            "const": 1
+          }
+        },
+        "required": [
+          "action",
+          "subject",
+          "round"
+        ]
+      },
+      "then": {
+        "properties": {
+          "parent_node_id": {
+            "type": "null"
+          },
+          "parent_score_micros": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "const": "register_improver"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "then": {
+        "properties": {
+          "group": {
+            "const": "evolving"
+          },
+          "round": {
+            "enum": [
+              1,
+              3
+            ]
+          },
+          "subject": {
+            "const": "improver"
+          },
+          "world_id": {
+            "type": "string"
+          },
+          "source_closure": {
+            "type": "array",
+            "minItems": 1
+          },
+          "revoke_watermark": {
+            "type": "integer"
+          },
+          "outcome": {
+            "enum": [
+              "improver_registered",
+              "no_improver_change"
+            ]
+          },
+          "approved_parent_digest": {
+            "type": "string"
+          },
+          "parent_authority_id": {
+            "type": "null"
+          },
+          "parent_node_id": {
+            "type": "null"
+          },
+          "parent_score_micros": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "const": "register_improver"
+          },
+          "outcome": {
+            "const": "improver_registered"
+          }
+        },
+        "required": [
+          "action",
+          "outcome"
+        ]
+      },
+      "then": {
+        "properties": {
+          "selected_node_id": {
+            "type": "string"
+          },
+          "candidate_digest": {
+            "type": "string"
+          },
+          "mechanism_used_to_propose": {
+            "type": "string"
+          },
+          "mechanism_used_to_select": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "const": "register_improver"
+          },
+          "outcome": {
+            "const": "no_improver_change"
+          }
+        },
+        "required": [
+          "action",
+          "outcome"
+        ]
+      },
+      "then": {
+        "properties": {
+          "selected_node_id": {
+            "type": "null"
+          },
+          "candidate_digest": {
+            "type": "null"
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "mechanism_used_to_propose": {
+                "type": "null"
+              },
+              "mechanism_used_to_select": {
+                "type": "null"
+              }
+            }
+          },
+          {
+            "properties": {
+              "mechanism_used_to_propose": {
+                "type": "string"
+              },
+              "mechanism_used_to_select": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "const": "stop_trial"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "then": {
+        "properties": {
+          "outcome": {
+            "enum": [
+              "revoked",
+              "budget_exhausted",
+              "infrastructure",
+              "operator_decision"
+            ]
+          },
+          "group": {
+            "type": "null"
+          },
+          "round": {
+            "type": "null"
+          },
+          "subject": {
+            "type": "null"
+          },
+          "world_id": {
+            "type": "null"
+          },
+          "improver_content": {
+            "type": "null"
+          },
+          "candidate_digest": {
+            "type": "null"
+          },
+          "approved_parent_digest": {
+            "type": "null"
+          },
+          "selected_node_id": {
+            "type": "null"
+          },
+          "source_closure": {
+            "type": "null"
+          },
+          "revoke_watermark": {
+            "type": "null"
+          },
+          "parent_authority_id": {
+            "type": "null"
+          },
+          "parent_node_id": {
+            "type": "null"
+          },
+          "parent_score_micros": {
+            "type": "null"
+          },
+          "mechanism_used_to_propose": {
+            "type": "null"
+          },
+          "mechanism_used_to_select": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ]
+}

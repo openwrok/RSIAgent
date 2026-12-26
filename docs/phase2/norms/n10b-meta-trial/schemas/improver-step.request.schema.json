@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:n10b:improver-step.request",
+  "title": "improver-step.request",
+  "x-anchors": [
+    "plan2:RV-34"
+  ],
+  "x-note": "crate 内部请求；request_id 按作业派生",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "request_id",
+    "world_id",
+    "expected_decision_round",
+    "incumbent",
+    "billing_scope"
+  ],
+  "properties": {
+    "request_id": {
+      "type": "string",
+      "maxLength": 79,
+      "pattern": "^management-opt-[0-9a-f]{64}$"
+    },
+    "world_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+$"
+    },
+    "expected_decision_round": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "incumbent": {
+      "$ref": "urn:rsia:n10b:improver-content.v2"
+    },
+    "billing_scope": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+$"
+    }
+  }
+}

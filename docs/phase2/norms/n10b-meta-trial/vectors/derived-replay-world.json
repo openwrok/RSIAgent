@@ -1,0 +1,539 @@
+{
+  "x-anchors": [
+    "plan2:RV-34",
+    "plan2:A4-04"
+  ],
+  "note": "单个已结束技能世界",
+  "object": {
+    "schema_version": "rsia.a4.derived_replay.v1",
+    "world_id": "a4-vec-evolving-r1",
+    "world_context_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+    "approved_parent_digest": "a50399b580df41a70a8fe9c128cbf6cc1133701d1435185e4b6112510eb9ae58",
+    "initial_baseline_quality_micros": 0,
+    "initial_root_budget_micros": 1000,
+    "initial_recovery_dispatches": 2,
+    "caps": {
+      "schema_version": "rsia.exploration_caps.v1",
+      "w_online": 1,
+      "max_nodes": 8,
+      "max_depth": 4,
+      "max_repair_dispatches_per_episode": 1
+    },
+    "roots": [
+      {
+        "root_slot": 1,
+        "branch_seq": 1,
+        "action_seq": 1,
+        "estimated_cost_upper_micros": 10
+      },
+      {
+        "root_slot": 2,
+        "branch_seq": 2,
+        "action_seq": 2,
+        "estimated_cost_upper_micros": 10
+      },
+      {
+        "root_slot": 3,
+        "branch_seq": 3,
+        "action_seq": 3,
+        "estimated_cost_upper_micros": 10
+      },
+      {
+        "root_slot": 4,
+        "branch_seq": 4,
+        "action_seq": 4,
+        "estimated_cost_upper_micros": 10
+      },
+      {
+        "root_slot": 5,
+        "branch_seq": 5,
+        "action_seq": 5,
+        "estimated_cost_upper_micros": 10
+      },
+      {
+        "root_slot": 6,
+        "branch_seq": 6,
+        "action_seq": 6,
+        "estimated_cost_upper_micros": 10
+      },
+      {
+        "root_slot": 7,
+        "branch_seq": 7,
+        "action_seq": 7,
+        "estimated_cost_upper_micros": 10
+      },
+      {
+        "root_slot": 8,
+        "branch_seq": 8,
+        "action_seq": 8,
+        "estimated_cost_upper_micros": 10
+      }
+    ],
+    "action_catalog": [
+      {
+        "record_seq": 1,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "branch_seq": 1,
+        "target_depth": 1,
+        "action_kind": {
+          "action": "widen",
+          "root_slot": 1
+        },
+        "estimated_cost_upper_micros": 10,
+        "writes_shared_workspace": false
+      },
+      {
+        "record_seq": 2,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "branch_seq": 2,
+        "target_depth": 1,
+        "action_kind": {
+          "action": "widen",
+          "root_slot": 2
+        },
+        "estimated_cost_upper_micros": 10,
+        "writes_shared_workspace": false
+      },
+      {
+        "record_seq": 3,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "branch_seq": 3,
+        "target_depth": 1,
+        "action_kind": {
+          "action": "widen",
+          "root_slot": 3
+        },
+        "estimated_cost_upper_micros": 10,
+        "writes_shared_workspace": false
+      },
+      {
+        "record_seq": 4,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "branch_seq": 4,
+        "target_depth": 1,
+        "action_kind": {
+          "action": "widen",
+          "root_slot": 4
+        },
+        "estimated_cost_upper_micros": 10,
+        "writes_shared_workspace": false
+      },
+      {
+        "record_seq": 5,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "branch_seq": 5,
+        "target_depth": 1,
+        "action_kind": {
+          "action": "widen",
+          "root_slot": 5
+        },
+        "estimated_cost_upper_micros": 10,
+        "writes_shared_workspace": false
+      },
+      {
+        "record_seq": 6,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "branch_seq": 6,
+        "target_depth": 1,
+        "action_kind": {
+          "action": "widen",
+          "root_slot": 6
+        },
+        "estimated_cost_upper_micros": 10,
+        "writes_shared_workspace": false
+      },
+      {
+        "record_seq": 7,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "branch_seq": 7,
+        "target_depth": 1,
+        "action_kind": {
+          "action": "widen",
+          "root_slot": 7
+        },
+        "estimated_cost_upper_micros": 10,
+        "writes_shared_workspace": false
+      },
+      {
+        "record_seq": 8,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "branch_seq": 8,
+        "target_depth": 1,
+        "action_kind": {
+          "action": "widen",
+          "root_slot": 8
+        },
+        "estimated_cost_upper_micros": 10,
+        "writes_shared_workspace": false
+      },
+      {
+        "record_seq": 1000002,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "1360f629cfb48abc319a118161f2e72eb16edf327dafcc1175cc2077e03b9d6e",
+        "branch_seq": 1,
+        "target_depth": 2,
+        "action_kind": {
+          "action": "deepen",
+          "parent_node_seq": 1
+        },
+        "estimated_cost_upper_micros": 10,
+        "writes_shared_workspace": false
+      },
+      {
+        "record_seq": 1000004,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "b96f03a738aa751184d3e8d9a97feac4201c8aa17b8718bd4675604a4e2e39e1",
+        "branch_seq": 1,
+        "target_depth": 3,
+        "action_kind": {
+          "action": "deepen",
+          "parent_node_seq": 1000002
+        },
+        "estimated_cost_upper_micros": 10,
+        "writes_shared_workspace": false
+      },
+      {
+        "record_seq": 1000008,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "d0c8b01e205083f9ec435dd8441910554d9638ae0444559f5eb266d724ab5f12",
+        "branch_seq": 1,
+        "target_depth": 4,
+        "action_kind": {
+          "action": "deepen",
+          "parent_node_seq": 1000004
+        },
+        "estimated_cost_upper_micros": 10,
+        "writes_shared_workspace": false
+      },
+      {
+        "record_seq": 1000010,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "51551652a7866fdf779939977504a433f3be7c85fd0475e9b131cd24a4e0c1e0",
+        "branch_seq": 3,
+        "target_depth": 2,
+        "action_kind": {
+          "action": "deepen",
+          "parent_node_seq": 3
+        },
+        "estimated_cost_upper_micros": 10,
+        "writes_shared_workspace": false
+      },
+      {
+        "record_seq": 1000012,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "92a80388de6133168688d2b4e7cbea4e80607aea821ed45dc599d5d450ec41aa",
+        "branch_seq": 4,
+        "target_depth": 2,
+        "action_kind": {
+          "action": "deepen",
+          "parent_node_seq": 4
+        },
+        "estimated_cost_upper_micros": 10,
+        "writes_shared_workspace": false
+      },
+      {
+        "record_seq": 1000014,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "d33b672259f161ff3f2e12f5280e0a6e18880bc4deddb8cf7802cdf7f2ed80f8",
+        "branch_seq": 5,
+        "target_depth": 2,
+        "action_kind": {
+          "action": "deepen",
+          "parent_node_seq": 5
+        },
+        "estimated_cost_upper_micros": 10,
+        "writes_shared_workspace": false
+      }
+    ],
+    "transitions": [
+      {
+        "record_id": "dispatch-37f2ae16b40d8cdb7681aba6648e2c7e",
+        "record_seq": 1,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "action_kind": {
+          "action": "widen",
+          "root_slot": 1
+        },
+        "next_context_signature": "1360f629cfb48abc319a118161f2e72eb16edf327dafcc1175cc2077e03b9d6e",
+        "outcome": {
+          "outcome": "observed",
+          "status": {
+            "status": "valid",
+            "quality_micros": 400000
+          }
+        },
+        "actual_usage": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_micros": 7,
+          "latency_millis": null
+        },
+        "source_ids": [],
+        "observation_source_id": "dispatch-37f2ae16b40d8cdb7681aba6648e2c7e"
+      },
+      {
+        "record_id": "dispatch-a6cac4d4dd57a519442c18b070ea298e",
+        "record_seq": 2,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "action_kind": {
+          "action": "widen",
+          "root_slot": 2
+        },
+        "next_context_signature": "4b1700cc7ea1e71792f4cf77202c20b615369ce5bf5fe7913c828bc8a1773716",
+        "outcome": {
+          "outcome": "observed",
+          "status": {
+            "status": "hard_failure"
+          }
+        },
+        "actual_usage": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_micros": 7,
+          "latency_millis": null
+        },
+        "source_ids": [],
+        "observation_source_id": "dispatch-a6cac4d4dd57a519442c18b070ea298e"
+      },
+      {
+        "record_id": "dispatch-62745367ef94696b4c60d048e46efc13",
+        "record_seq": 3,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "action_kind": {
+          "action": "widen",
+          "root_slot": 3
+        },
+        "next_context_signature": "51551652a7866fdf779939977504a433f3be7c85fd0475e9b131cd24a4e0c1e0",
+        "outcome": {
+          "outcome": "observed",
+          "status": {
+            "status": "valid",
+            "quality_micros": 300000
+          }
+        },
+        "actual_usage": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_micros": 7,
+          "latency_millis": null
+        },
+        "source_ids": [],
+        "observation_source_id": "dispatch-62745367ef94696b4c60d048e46efc13"
+      },
+      {
+        "record_id": "dispatch-6f3a072038d5cef66b597d28b1fda772",
+        "record_seq": 4,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "action_kind": {
+          "action": "widen",
+          "root_slot": 4
+        },
+        "next_context_signature": "92a80388de6133168688d2b4e7cbea4e80607aea821ed45dc599d5d450ec41aa",
+        "outcome": {
+          "outcome": "observed",
+          "status": {
+            "status": "valid",
+            "quality_micros": 600000
+          }
+        },
+        "actual_usage": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_micros": 7,
+          "latency_millis": null
+        },
+        "source_ids": [],
+        "observation_source_id": "dispatch-6f3a072038d5cef66b597d28b1fda772"
+      },
+      {
+        "record_id": "dispatch-b21a7de7ca5132464cc21f8cb0f04b0c",
+        "record_seq": 5,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "action_kind": {
+          "action": "widen",
+          "root_slot": 5
+        },
+        "next_context_signature": "d33b672259f161ff3f2e12f5280e0a6e18880bc4deddb8cf7802cdf7f2ed80f8",
+        "outcome": {
+          "outcome": "observed",
+          "status": {
+            "status": "valid",
+            "quality_micros": 300000
+          }
+        },
+        "actual_usage": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_micros": 7,
+          "latency_millis": null
+        },
+        "source_ids": [],
+        "observation_source_id": "dispatch-b21a7de7ca5132464cc21f8cb0f04b0c"
+      },
+      {
+        "record_id": "dispatch-da749ec9dd74c86b01fa3baea88231d9",
+        "record_seq": 6,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "action_kind": {
+          "action": "widen",
+          "root_slot": 6
+        },
+        "next_context_signature": "4df10fb3f7b28323419aa341fd5ce9f13227a52401084c5de01ccbc19098bebe",
+        "outcome": {
+          "outcome": "observed",
+          "status": {
+            "status": "hard_failure"
+          }
+        },
+        "actual_usage": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_micros": 7,
+          "latency_millis": null
+        },
+        "source_ids": [],
+        "observation_source_id": "dispatch-da749ec9dd74c86b01fa3baea88231d9"
+      },
+      {
+        "record_id": "dispatch-1d69fa3bc9abffb232c937db3f70f35d",
+        "record_seq": 1000002,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "1360f629cfb48abc319a118161f2e72eb16edf327dafcc1175cc2077e03b9d6e",
+        "action_kind": {
+          "action": "deepen",
+          "parent_node_seq": 1
+        },
+        "next_context_signature": "b96f03a738aa751184d3e8d9a97feac4201c8aa17b8718bd4675604a4e2e39e1",
+        "outcome": {
+          "outcome": "observed",
+          "status": {
+            "status": "valid",
+            "quality_micros": 200000
+          }
+        },
+        "actual_usage": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_micros": 7,
+          "latency_millis": null
+        },
+        "source_ids": [],
+        "observation_source_id": "dispatch-1d69fa3bc9abffb232c937db3f70f35d"
+      },
+      {
+        "record_id": "dispatch-3d6f0c006090aab3a7a9a71eea6f426b",
+        "record_seq": 1000004,
+        "generation_signature": "e7633189452ff148def1830011cd59802249112097f554b04e5c92c9536794e3",
+        "parent_context_signature": "b96f03a738aa751184d3e8d9a97feac4201c8aa17b8718bd4675604a4e2e39e1",
+        "action_kind": {
+          "action": "deepen",
+          "parent_node_seq": 1000002
+        },
+        "next_context_signature": "d0c8b01e205083f9ec435dd8441910554d9638ae0444559f5eb266d724ab5f12",
+        "outcome": {
+          "outcome": "observed",
+          "status": {
+            "status": "valid",
+            "quality_micros": 0
+          }
+        },
+        "actual_usage": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_micros": 7,
+          "latency_millis": null
+        },
+        "source_ids": [],
+        "observation_source_id": "dispatch-3d6f0c006090aab3a7a9a71eea6f426b"
+      }
+    ]
+  },
+  "world_digest": "a00a2863c4a2dc445fbafcf1a7fd790673d5df8efcfd07c005dc09f89a7f5c1c",
+  "replay_profile": {
+    "simulation_version": "rsia.unit_probe_barrier.v1",
+    "objective": "pareto_attainment_v2",
+    "w_sim": 1,
+    "probe_budget": 4,
+    "horizon": 4,
+    "lambda_work_micros": 50000,
+    "lambda_round_micros": 50000,
+    "fixed_seed": 0,
+    "global_recovery_dispatch_limit": 1,
+    "pool_digest": "a00a2863c4a2dc445fbafcf1a7fd790673d5df8efcfd07c005dc09f89a7f5c1c",
+    "purpose": "development",
+    "target_runtime_profile": "simulation_only"
+  },
+  "replay_profile_digest": "cf7e56582754f3d20e9114578220c7eeabc194381eef0fa05ec8f689523e8e6c",
+  "first_dispatch": {
+    "action_seq": 1,
+    "dispatch_id": "dispatch-37f2ae16b40d8cdb7681aba6648e2c7e",
+    "next_context_signature": "1360f629cfb48abc319a118161f2e72eb16edf327dafcc1175cc2077e03b9d6e"
+  },
+  "content_digests": [
+    {
+      "content": {
+        "schema_version": "rsia.improver_content.v2",
+        "mechanism": {
+          "class": "exploration_policy",
+          "policy": {
+            "schema_version": "rsia.elastic_priority.v1",
+            "significant_gain_micros": 20000,
+            "stagnation_abs_gain_micros": 5000,
+            "stagnation_window": 2,
+            "max_focus_actions": 2,
+            "fairness_wait_rounds": 4
+          }
+        }
+      },
+      "digest": "7f79becfa89f0e951c0fafea209956938f7e9b28804ad6255cf30b65fc9d9c2a"
+    },
+    {
+      "content": {
+        "schema_version": "rsia.improver_content.v2",
+        "mechanism": {
+          "class": "exploration_policy",
+          "policy": {
+            "schema_version": "rsia.elastic_priority.v1",
+            "significant_gain_micros": 20000,
+            "stagnation_abs_gain_micros": 5000,
+            "stagnation_window": 2,
+            "max_focus_actions": 2,
+            "fairness_wait_rounds": 1
+          }
+        }
+      },
+      "digest": "7fab07bd50a5bdd1f7f88abdbc7e57a6da25ee1b23dbba7fb1b616a59ac91066"
+    },
+    {
+      "content": {
+        "schema_version": "rsia.improver_content.v2",
+        "mechanism": {
+          "class": "exploration_policy",
+          "policy": {
+            "schema_version": "rsia.elastic_priority.v1",
+            "significant_gain_micros": 20000,
+            "stagnation_abs_gain_micros": 5000,
+            "stagnation_window": 2,
+            "max_focus_actions": 1,
+            "fairness_wait_rounds": 4
+          }
+        }
+      },
+      "digest": "255f0bef9b2447863cadc9ea2926a30efcf251bd761f5c41863812c51334fe01"
+    }
+  ]
+}

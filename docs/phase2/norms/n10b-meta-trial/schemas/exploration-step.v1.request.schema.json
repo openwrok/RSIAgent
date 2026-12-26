@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:n10b:exploration-step.v1.request",
+  "title": "exploration-step.v1.request",
+  "x-anchors": [
+    "plan2:RV-34",
+    "plan2:RV-126",
+    "plan2:D-123"
+  ],
+  "x-note": "inputs 是否为 null 取决于世界的 subject，结构内不可判",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "request_key",
+    "world_id",
+    "expected_decision_round",
+    "inputs"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.management.exploration_step.v1"
+    },
+    "request_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+$"
+    },
+    "world_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+$"
+    },
+    "expected_decision_round": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "inputs": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source_selection_ref",
+            "edit_template_ref",
+            "improver_patch_ref",
+            "development_control_id"
+          ],
+          "properties": {
+            "source_selection_ref": {
+              "type": "string",
+              "maxLength": 73,
+              "pattern": "^optgrant-[0-9a-f]{64}$"
+            },
+            "edit_template_ref": {
+              "type": "string",
+              "maxLength": 70,
+              "pattern": "^edtpl-[0-9a-f]{64}$"
+            },
+            "improver_patch_ref": {
+              "type": "string",
+              "maxLength": 73,
+              "pattern": "^imppatch-[0-9a-f]{64}$"
+            },
+            "development_control_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}

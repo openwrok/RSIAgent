@@ -1,0 +1,306 @@
+{
+  "x-anchors": [
+    "plan2:RV-34",
+    "plan2:A4-04"
+  ],
+  "note": "仅供重放与选胜层测试，分值任意",
+  "world_base": {
+    "file": "derived-replay-world.json",
+    "replaced": [
+      "world_id",
+      "initial_baseline_quality_micros",
+      "action_catalog",
+      "transitions"
+    ],
+    "null_quality_means": "hard_failure"
+  },
+  "worlds": [
+    {
+      "round": 1,
+      "world_id": "a4-gen-evolving-r1",
+      "world_policy": "I0",
+      "initial_baseline_quality_micros": 0,
+      "dispatches": [
+        {
+          "action_seq": 1,
+          "quality_micros": 1009
+        },
+        {
+          "action_seq": 1000002,
+          "quality_micros": null
+        },
+        {
+          "action_seq": 2,
+          "quality_micros": 220326
+        },
+        {
+          "action_seq": 1000006,
+          "quality_micros": 263748
+        },
+        {
+          "action_seq": 3,
+          "quality_micros": 40788
+        },
+        {
+          "action_seq": 4,
+          "quality_micros": 1009
+        },
+        {
+          "action_seq": 5,
+          "quality_micros": null
+        },
+        {
+          "action_seq": 6,
+          "quality_micros": 1009
+        }
+      ],
+      "world_digest": "bdb7b3c7ec6f75267a86993a530955c9e835c377df97c2c77c3292226206396b",
+      "replay_profile_digest": "2a280d4a00840d4346adeae529c62c56e595976777d47f6d32da777a8308ff5c"
+    },
+    {
+      "round": 2,
+      "world_id": "a4-gen-evolving-r2",
+      "world_policy": "I1",
+      "initial_baseline_quality_micros": 263748,
+      "dispatches": [
+        {
+          "action_seq": 1,
+          "quality_micros": 530006
+        },
+        {
+          "action_seq": 2,
+          "quality_micros": 457176
+        },
+        {
+          "action_seq": 1000002,
+          "quality_micros": 768961
+        },
+        {
+          "action_seq": 1000004,
+          "quality_micros": 388811
+        },
+        {
+          "action_seq": 1000006,
+          "quality_micros": null
+        },
+        {
+          "action_seq": 3,
+          "quality_micros": null
+        },
+        {
+          "action_seq": 4,
+          "quality_micros": 536443
+        },
+        {
+          "action_seq": 5,
+          "quality_micros": 195236
+        }
+      ],
+      "world_digest": "104252aa1f6807f451225b605556bc73b0ba1af054e49b7af2ed23a1eac6b5a2",
+      "replay_profile_digest": "936b3fb6a68e107cb4f01122829bf839a6a1a28c229764b4d218eca6279c3bde"
+    },
+    {
+      "round": 3,
+      "world_id": "a4-gen-evolving-r3",
+      "world_policy": "I1",
+      "initial_baseline_quality_micros": 768961,
+      "dispatches": [
+        {
+          "action_seq": 1,
+          "quality_micros": 901114
+        },
+        {
+          "action_seq": 2,
+          "quality_micros": 892183
+        },
+        {
+          "action_seq": 1000002,
+          "quality_micros": 990007
+        },
+        {
+          "action_seq": 1000004,
+          "quality_micros": 973437
+        },
+        {
+          "action_seq": 1000006,
+          "quality_micros": 990007
+        },
+        {
+          "action_seq": 3,
+          "quality_micros": null
+        },
+        {
+          "action_seq": 4,
+          "quality_micros": 671519
+        },
+        {
+          "action_seq": 5,
+          "quality_micros": 928439
+        }
+      ],
+      "world_digest": "9d6717f6f7a175b84518cff24d7f331a797c7ddbb6a5d1d1bc2f4923a40c9c79",
+      "replay_profile_digest": "0cb7534e5de3e784dbe616bfc467f18de30da575aba27c695f8448d374080807"
+    }
+  ],
+  "improvers": [
+    {
+      "name": "I0",
+      "content": {
+        "schema_version": "rsia.improver_content.v2",
+        "mechanism": {
+          "class": "exploration_policy",
+          "policy": {
+            "schema_version": "rsia.elastic_priority.v1",
+            "significant_gain_micros": 20000,
+            "stagnation_abs_gain_micros": 5000,
+            "stagnation_window": 2,
+            "max_focus_actions": 2,
+            "fairness_wait_rounds": 4
+          }
+        }
+      },
+      "content_digest": "7f79becfa89f0e951c0fafea209956938f7e9b28804ad6255cf30b65fc9d9c2a",
+      "replays": [
+        {
+          "round": 1,
+          "actions": [
+            1,
+            1000002,
+            2,
+            1000006
+          ],
+          "terminal": "BudgetExhausted",
+          "score_v2_micros": 21523
+        }
+      ],
+      "node_quality_micros": 121523
+    },
+    {
+      "name": "I1",
+      "content": {
+        "schema_version": "rsia.improver_content.v2",
+        "mechanism": {
+          "class": "exploration_policy",
+          "policy": {
+            "schema_version": "rsia.elastic_priority.v1",
+            "significant_gain_micros": 26336,
+            "stagnation_abs_gain_micros": 5013,
+            "stagnation_window": 2,
+            "max_focus_actions": 1,
+            "fairness_wait_rounds": 5
+          }
+        }
+      },
+      "content_digest": "ecfc8fb98a39d911af656fbe905c6b72701bee6b29771654e55d44ddc6dbce5a",
+      "replays": [
+        {
+          "round": 1,
+          "actions": [
+            1,
+            2,
+            1000002,
+            1000006
+          ],
+          "terminal": "BudgetExhausted",
+          "score_v2_micros": 76352
+        },
+        {
+          "round": 2,
+          "actions": [
+            1,
+            2,
+            1000002,
+            1000004
+          ],
+          "terminal": "BudgetExhausted",
+          "score_v2_micros": 549483
+        },
+        {
+          "round": 3,
+          "actions": [
+            1,
+            2,
+            1000002,
+            1000004
+          ],
+          "terminal": "BudgetExhausted",
+          "score_v2_micros": 845560
+        }
+      ],
+      "node_quality_micros": 590465,
+      "node_quality_on_round1_micros": 176352
+    },
+    {
+      "name": "I2",
+      "content": {
+        "schema_version": "rsia.improver_content.v2",
+        "mechanism": {
+          "class": "exploration_policy",
+          "policy": {
+            "schema_version": "rsia.elastic_priority.v1",
+            "significant_gain_micros": 66020,
+            "stagnation_abs_gain_micros": 49118,
+            "stagnation_window": 1,
+            "max_focus_actions": 3,
+            "fairness_wait_rounds": 6
+          }
+        }
+      },
+      "content_digest": "746c47a489c8ccaa6ba9fafc43de4c22279064af19095d76f9ce23a44d81e83a",
+      "replays": [
+        {
+          "round": 1,
+          "actions": [
+            1,
+            2,
+            1000006,
+            3
+          ],
+          "terminal": "BudgetExhausted",
+          "score_v2_micros": 87207
+        },
+        {
+          "round": 2,
+          "actions": [
+            1,
+            1000002,
+            1000006,
+            2
+          ],
+          "terminal": "BudgetExhausted",
+          "score_v2_micros": 609222
+        },
+        {
+          "round": 3,
+          "actions": [
+            1,
+            1000002,
+            1000006,
+            2
+          ],
+          "terminal": "BudgetExhausted",
+          "score_v2_micros": 867783
+        }
+      ],
+      "node_quality_micros": 621404
+    }
+  ],
+  "winners": [
+    {
+      "candidate": "I1",
+      "incumbent": "I0",
+      "rounds": [
+        1
+      ]
+    },
+    {
+      "candidate": "I2",
+      "incumbent": "I1",
+      "rounds": [
+        1,
+        2,
+        3
+      ]
+    }
+  ]
+}

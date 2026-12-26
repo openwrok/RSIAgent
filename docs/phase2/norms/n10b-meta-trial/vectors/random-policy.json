@@ -1,0 +1,57 @@
+{
+  "x-anchors": [
+    "plan2:RV-129",
+    "plan2:A4-01"
+  ],
+  "fixture": true,
+  "x-note": "seed 是自造夹具值",
+  "cases": [
+    {
+      "seed": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "stream_seq": 0,
+      "round": 1,
+      "attempts": [
+        {
+          "attempt": 1,
+          "values": {
+            "significant_gain_micros": 72115,
+            "stagnation_abs_gain_micros": 38729,
+            "stagnation_window": 2,
+            "max_focus_actions": 4,
+            "fairness_wait_rounds": 8
+          },
+          "accepted": true
+        }
+      ]
+    },
+    {
+      "seed": "0000000000000000000000000000000000000000000000000000000000000001",
+      "stream_seq": 0,
+      "round": 1,
+      "attempts": [
+        {
+          "attempt": 1,
+          "values": {
+            "significant_gain_micros": 19647,
+            "stagnation_abs_gain_micros": 42792,
+            "stagnation_window": 2,
+            "max_focus_actions": 1,
+            "fairness_wait_rounds": 2
+          },
+          "accepted": false
+        },
+        {
+          "attempt": 2,
+          "values": {
+            "significant_gain_micros": 60672,
+            "stagnation_abs_gain_micros": 20162,
+            "stagnation_window": 2,
+            "max_focus_actions": 2,
+            "fairness_wait_rounds": 5
+          },
+          "accepted": true
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:n10b:meta-start-holdout.v2.request",
+  "title": "meta-start-holdout.v2.request",
+  "x-anchors": [
+    "plan2:RV-117",
+    "plan2:A4-07"
+  ],
+  "x-before-implementation": {
+    "status": 400,
+    "code": "invalid_input",
+    "details_field": "action",
+    "writes": 0,
+    "paid_calls": 0
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "request_key",
+        "action",
+        "trial_id",
+        "group",
+        "round"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.management.meta_start.v2"
+        },
+        "request_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "action": {
+          "const": "run_holdout"
+        },
+        "trial_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "x-maxBytes": 64,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "group": {
+          "enum": [
+            "origin",
+            "fixed",
+            "evolving",
+            "random"
+          ]
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "group": {
+                "const": "origin"
+              }
+            },
+            "required": [
+              "group"
+            ]
+          },
+          "then": {
+            "properties": {
+              "round": {
+                "const": 0
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "round": {
+                "minimum": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "request_key",
+        "action",
+        "trial_id"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.management.meta_start.v2"
+        },
+        "request_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "action": {
+          "const": "read_holdout"
+        },
+        "trial_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "x-maxBytes": 64,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        }
+      }
+    }
+  ]
+}

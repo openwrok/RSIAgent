@@ -1,0 +1,227 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:n10b:meta-holdout.v1",
+  "title": "meta-holdout.v1",
+  "x-anchors": [
+    "plan2:RV-117",
+    "plan2:A4-07"
+  ],
+  "x-note": "派发分组与请求标识用本记录 id；留出来源按被评包的来源集登记",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "trial_id",
+    "group",
+    "round",
+    "parent_node_id",
+    "candidate_id",
+    "bundle_digest",
+    "executor_model_digest",
+    "tasks",
+    "revoke_watermark",
+    "created_at_ms"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.meta_holdout.v1"
+    },
+    "id": {
+      "type": "string",
+      "maxLength": 36,
+      "pattern": "^mho-[0-9a-f]{32}$"
+    },
+    "trial_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "x-maxBytes": 64,
+      "pattern": "^[A-Za-z0-9_.:-]+$"
+    },
+    "group": {
+      "enum": [
+        "origin",
+        "fixed",
+        "evolving",
+        "random"
+      ]
+    },
+    "round": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 3
+    },
+    "parent_node_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "candidate_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "bundle_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "executor_model_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "tasks": {
+      "type": "array",
+      "minItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "cluster_id",
+          "call_id",
+          "state",
+          "score_micros"
+        ],
+        "properties": {
+          "cluster_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "x-maxBytes": 128,
+            "pattern": "^[A-Za-z0-9_.:-]+$"
+          },
+          "call_id": {
+            "type": "string",
+            "maxLength": 35,
+            "pattern": "^mh-[0-9a-f]{32}$"
+          },
+          "state": {
+            "enum": [
+              "scored",
+              "failed",
+              "uncertain"
+            ]
+          },
+          "score_micros": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "enum": [
+                    "failed",
+                    "uncertain"
+                  ]
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "properties": {
+                "score_micros": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "scored"
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "properties": {
+                "score_micros": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "maxItems": 8
+    },
+    "revoke_watermark": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "created_at_ms": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "group": {
+            "const": "origin"
+          }
+        },
+        "required": [
+          "group"
+        ]
+      },
+      "then": {
+        "properties": {
+          "round": {
+            "const": 0
+          },
+          "parent_node_id": {
+            "type": "null"
+          },
+          "candidate_id": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "round": {
+            "minimum": 1
+          }
+        }
+      }
+    }
+  ]
+}

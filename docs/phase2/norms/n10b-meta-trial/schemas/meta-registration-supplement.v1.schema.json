@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:n10b:meta-registration-supplement.v1",
+  "title": "meta-registration-supplement.v1",
+  "x-anchors": [
+    "plan2:RV-124",
+    "plan2:A4-07"
+  ],
+  "x-note": "只用于付费小试的补跑；budget 内部字段未写",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "registration_id",
+    "supplements",
+    "replaces_trial_id",
+    "stream",
+    "budget"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.meta_registration_supplement.v1"
+    },
+    "registration_id": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "supplements": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "x-note": "原登记文件的 registration_sha256"
+    },
+    "replaces_trial_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "x-maxBytes": 64,
+      "pattern": "^[A-Za-z0-9_.:-]+$"
+    },
+    "stream": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stream_seq",
+        "trial_id",
+        "s0_template_digest",
+        "billing_scopes"
+      ],
+      "properties": {
+        "stream_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "trial_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "x-maxBytes": 64,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "s0_template_digest": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$",
+          "x-note": "等于该流程首行同名字段，由仓内脚本事后核对"
+        },
+        "billing_scopes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "fixed",
+            "evolving",
+            "random",
+            "meta"
+          ],
+          "properties": {
+            "fixed": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            },
+            "evolving": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            },
+            "random": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            },
+            "meta": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            }
+          }
+        }
+      }
+    },
+    "budget": {
+      "type": "object"
+    }
+  },
+  "x-constraints": [
+    "trial_id_differs_from_replaces_trial_id",
+    "stream_seq_equals_replaced_stream",
+    "billing_scopes_new_and_distinct",
+    "other_registration_items_unchanged",
+    "tagged_before_first_paid_call"
+  ]
+}
