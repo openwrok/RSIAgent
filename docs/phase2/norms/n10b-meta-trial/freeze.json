@@ -245,7 +245,7 @@
     {
       "id": "n10b-operations",
       "path": "operations.json",
-      "sha256": "3165c7e8533b3a913bf15a1a98fa13f5bea1501a01bfbb4c3d178af65641c802",
+      "sha256": "3334c401f415e82de696e501bf8fc552c87829fa10abcbd53b5fcdd375c53af9",
       "anchors": [
         "plan2:RV-34",
         "plan2:RV-117",

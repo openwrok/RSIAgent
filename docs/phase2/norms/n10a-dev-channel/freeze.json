@@ -26,7 +26,7 @@
     {
       "id": "N10A-def-operations",
       "path": "operations.json",
-      "sha256": "154de18115aa039a12b09cd4034871d9f9458ab0ba3d72f976bc1fe49546c281",
+      "sha256": "042f9d40243aaae99e669ad1328f36f81d1cc368f3acf215159f9d6747bc3e1a",
       "anchors": [
         "plan2:AM-53",
         "plan2:D-107",
