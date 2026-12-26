@@ -89,7 +89,7 @@ The approval counts from your first comment of an unbroken series of identical a
 
 To revoke:
 
-1. First delete all your approval comments for that file or tag.
+1. First delete all your approval comments for that file or tag. Before that, if anything already relies on one of them, have its address, time and text noted in the pull request or release notes that rely on it: the address stops working once the comment is deleted.
 2. Then write one of these as a new comment on a pull request:
 
    ```
@@ -99,7 +99,7 @@ To revoke:
 
 3. Ask a window to run the check. It must refuse with `approval_revoked` and name your new comment. Another refusal is not enough: a misspelled path or name revokes nothing.
 
-To replace an approval with one for a new version, use the same order: delete the old approval first, then post the new line. This way, someone who deletes your revocation or new approval afterwards has no earlier approval to bring back.
+To replace an approval with one for a new version, use the same order as in steps 1 and 2: note what is already relied on, delete the old approval, then post the new line. This way, someone who deletes your revocation or new approval afterwards has no earlier approval to bring back.
 
 What an approval does not prove:
 
