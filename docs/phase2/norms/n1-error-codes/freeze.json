@@ -2,8 +2,8 @@
   "task": "n1-error-codes",
   "source": {
     "spec_sha256": [
-      "30adae9a948263c5f86773cd4a5b0e35ce96819486636477e7fba85294f65e6c",
-      "5685d41409912ce4bffbeefe109072b21808b88336653c847ca9c6eb1a831431"
+      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
+      "2beccfd16be96095521d9164591784e84176d670e0c9676cee9aef35ca275d02"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -11,7 +11,7 @@
     {
       "id": "n1-error-codes-table",
       "path": "error-codes.toml",
-      "sha256": "e6e90520230e44cd95aa072d7861aa5aca8c5711257bf66569b33fa3efc27871",
+      "sha256": "1efba1523bdf02a72557521554db5304eb2505cb72e0c2c8e8242d032390a50c",
       "anchors": [
         "plan2:D-107",
         "plan2:D-114",
@@ -21,7 +21,15 @@
         "plan2:MT-03",
         "plan2:MT-14",
         "plan2:AM-57",
-        "plan2:D-121"
+        "plan2:D-121",
+        "plan2:AM-53",
+        "plan2:D-112",
+        "plan2:D-113",
+        "plan2:D-122",
+        "plan2:D-123",
+        "plan2:D-124",
+        "plan2:UV-36",
+        "plan2:UV-42"
       ],
       "target_path": "governance/error-codes.toml",
       "status": "candidate",
@@ -43,11 +51,12 @@
     {
       "id": "n1-error-codes-schema",
       "path": "error-codes.schema.json",
-      "sha256": "e4c5eebda1da61c000f9f5518edf34af22d3e0c3762df694368d5c78affd57f6",
+      "sha256": "2e6e1a15ca853b232d54cc59514d31f7f7c2fc989b899d4eb32339e6e8a0999e",
       "anchors": [
         "plan2:D-107",
         "plan2:RV-59",
-        "plan2:RV-62"
+        "plan2:RV-62",
+        "plan2:D-121"
       ],
       "target_path": "governance/error-codes.schema.json",
       "status": "candidate",
@@ -58,75 +67,38 @@
       "rulings": [
         "E05"
       ]
+    },
+    {
+      "id": "n1-error-code-exceptions",
+      "path": "error-code-exceptions.toml",
+      "sha256": "fe5e04e3a8b8689b420e9efcbba2d77aabef26d4ebb43066ce8f7ad2e61c3571",
+      "anchors": [
+        "plan2:D-107",
+        "plan2:D-121"
+      ],
+      "target_path": "governance/error-code-exceptions.toml",
+      "status": "candidate",
+      "scope": "dependency",
+      "needed_by": [
+        "plan2:D-107"
+      ]
+    },
+    {
+      "id": "n1-error-code-exceptions-schema",
+      "path": "error-code-exceptions.schema.json",
+      "sha256": "53e9fcbc0512900a6c6094628b61091296e80ae6ef1540e9ce3fcfe2d7ab497e",
+      "anchors": [
+        "plan2:D-121"
+      ],
+      "target_path": "governance/error-code-exceptions.schema.json",
+      "status": "candidate",
+      "scope": "dependency",
+      "needed_by": [
+        "plan2:D-107"
+      ]
     }
   ],
-  "pending": [
-    {
-      "id": "dev_channel_digest_mismatch",
-      "reason": "定义属于退回重写的开发通道条文",
-      "blocked_by": "plan2:D-112"
-    },
-    {
-      "id": "dev_channel_subject_not_pending",
-      "reason": "定义属于退回重写的开发通道条文",
-      "blocked_by": "plan2:D-112"
-    },
-    {
-      "id": "dev_channel_skill_too_long",
-      "reason": "定义属于退回重写的开发通道条文",
-      "blocked_by": "plan2:D-112"
-    },
-    {
-      "id": "dev_channel_not_enabled",
-      "reason": "定义属于退回重写的开发通道条文",
-      "blocked_by": "plan2:D-112"
-    },
-    {
-      "id": "dev_channel_run_not_evidence",
-      "reason": "定义属于退回重写的开发通道条文",
-      "blocked_by": "plan2:D-112"
-    },
-    {
-      "id": "dev_channel_active",
-      "reason": "定义属于退回重写的开发通道条文",
-      "blocked_by": "plan2:D-112"
-    },
-    {
-      "id": "formal_state_conflict",
-      "reason": "定义属于退回重写的套接字命令表",
-      "blocked_by": "plan2:D-113"
-    },
-    {
-      "id": "formal_grader_not_independent",
-      "reason": "定义属于退回重写的套接字命令表",
-      "blocked_by": "plan2:D-113"
-    },
-    {
-      "id": "improver_not_registered",
-      "reason": "定义属于退回重写的递归改进条文",
-      "blocked_by": "plan2:D-112"
-    },
-    {
-      "id": "improver_candidate_rejected",
-      "reason": "定义属于退回重写的递归改进条文",
-      "blocked_by": "plan2:D-112"
-    },
-    {
-      "id": "meta_depth_reached",
-      "reason": "定义属于退回重写的递归改进条文",
-      "blocked_by": "plan2:D-112"
-    },
-    {
-      "id": "meta_group_limit_reached",
-      "reason": "定义属于退回重写的递归改进条文",
-      "blocked_by": "plan2:D-112"
-    },
-    {
-      "id": "stale_decision_round",
-      "reason": "定义属于退回重写的递归改进条文",
-      "blocked_by": "plan2:D-112"
-    }
-  ],
+  "pending": [],
   "open_questions": [
     {
       "id": "n1-q1",
@@ -146,12 +118,12 @@
       "anchors": [
         "plan2:D-107"
       ],
-      "question": "称为错误类名或只写入标准错误的名字是否入表",
+      "question": "只写标准错误或只伴随退出码的名字是否入表",
       "readings": [
         "属于错误码",
         "不是错误码"
       ],
-      "handled_as": "不入表：identity_file_invalid_permissions identity_file_owner_mismatch identity_file_symlink identity_schema_invalid identity_namespace_mismatch identity_count_out_of_range identity_duplicate_actor identity_reserved_actor identity_host_class_invalid identity_token_invalid identity_token_duplicate identity_source_conflict admin_credential_source_conflict admin_token_digest_invalid reachability_file_unset reachability_file_missing reachability_file_invalid_permissions reachability_file_owner_mismatch reachability_file_symlink reachability_file_schema_invalid reachability_file_stale reachability_file_time_in_future request_digest_mismatch credential_access_denied bank_not_found bank_not_selected skill_exceeds_hook_limit run_id_unavailable payload_schema_changed project_scope_unavailable trace_submit_failed trace_quota_skipped batch_trimmed patch_too_large projection_backfill_mismatch draft_migrations_not_frozen",
+      "handled_as": "不入表，逐个列入例外清单",
       "resolution": "determined"
     },
     {
@@ -159,13 +131,13 @@
       "anchors": [
         "plan2:D-107"
       ],
-      "question": "只与退出码同时出现、没有称谓的名字是否入表",
+      "question": "只与退出码同时出现的名字如何处置",
       "readings": [
         "属于错误码",
         "不是错误码"
       ],
-      "handled_as": "不入表也不作约束：eval_arm_invalid eval_arm_invalid_args eval_arm_requires_ephemeral_eval eval_arm_skill_too_long init_dir_not_empty bff_forbidden_credential_env hooks_not_available_before_v2 projection_backfill_required shallow_clone_not_supported",
-      "resolution": "not_frozen"
+      "handled_as": "不入表，逐个列入例外清单",
+      "resolution": "determined"
     },
     {
       "id": "n1-q3",
@@ -179,7 +151,7 @@
         "入表，只收点名者",
         "入表，收源码枚举全量"
       ],
-      "handled_as": "点名的 9 个与同族另外 4 个入表，落在作业 error_code",
+      "handled_as": "规范点名且落在作业 error_code 的入表；成功作业的结局取值列例外清单",
       "resolution": "determined"
     },
     {
@@ -235,7 +207,7 @@
         "可冻结",
         "随命令表一起待定"
       ],
-      "handled_as": "四个码按表外依据记 candidate；套接字接口名待重写稿复核",
+      "handled_as": "命令表已定稿，拒绝码全部入表",
       "resolution": "determined"
     },
     {
@@ -248,7 +220,7 @@
         "可冻结",
         "随开发通道一起待定"
       ],
-      "handled_as": "记 candidate，只冻结码名、状态与接口；退回条文中点名的其他码与接口不收",
+      "handled_as": "开发通道条文已定稿，相关码全部入表",
       "resolution": "determined"
     },
     {
@@ -276,7 +248,7 @@
         "入表，接口待指定",
         "不入表"
       ],
-      "handled_as": "不入表：不在登记表的必收范围内",
+      "handled_as": "入表，429，接口记 meta.start",
       "resolution": "determined"
     },
     {
@@ -289,7 +261,7 @@
         "由规范补接口",
         "保持未定"
       ],
-      "handled_as": "write_deadline_exceeded 入表；另两个不入表",
+      "handled_as": "write_deadline_exceeded 入表；development_projection_mismatch 列例外清单",
       "resolution": "ruled",
       "ruling": "E03"
     },
@@ -303,14 +275,88 @@
         "入表",
         "它是作业的步骤名，不入表"
       ],
-      "handled_as": "不入表：现行源码只把它写在作业的 step；伴随的 error_code 随重写稿核对",
+      "handled_as": "不入表，列例外清单",
+      "resolution": "determined"
+    },
+    {
+      "id": "n1-q13",
+      "anchors": [
+        "plan2:A0A-14"
+      ],
+      "question": "批准核对脚本的错误码是否属本登记表",
+      "readings": [
+        "入表",
+        "由脚本自管"
+      ],
+      "handled_as": "治理脚本的输出，逐个列例外清单，不入表",
+      "resolution": "determined"
+    },
+    {
+      "id": "n1-q14",
+      "anchors": [
+        "plan2:D-107"
+      ],
+      "question": "几个现行原因串是否算错误码",
+      "readings": [
+        "算错误码",
+        "内部或既有封装"
+      ],
+      "handled_as": "capacity_conflict 入表；另五个列例外清单",
+      "resolution": "determined"
+    },
+    {
+      "id": "n1-q15",
+      "anchors": [
+        "plan2:D-121"
+      ],
+      "question": "jobs 取消入口是否同样返回 conflict",
+      "readings": [
+        "同样返回",
+        "只读取入口"
+      ],
+      "handled_as": "读取与取消两入口都列 conflict",
+      "resolution": "determined"
+    },
+    {
+      "id": "n1-q16",
+      "anchors": [
+        "plan2:UV-36"
+      ],
+      "question": "签票经管理作业或操作命令发起时在用内容拒绝的外显形式",
+      "readings": [
+        "同名码",
+        "其他形式"
+      ],
+      "handled_as": "接口记 evaluation.start，外显形式未定",
+      "resolution": "not_frozen"
+    },
+    {
+      "id": "n1-q17",
+      "anchors": [
+        "plan2:D-123"
+      ],
+      "question": "meta.start 实例条件不满足时返回哪个码",
+      "readings": [
+        "沿用开发通道的实例码",
+        "另有码"
+      ],
+      "handled_as": "未定，不为 meta.start 加列任何码",
+      "resolution": "not_frozen"
+    },
+    {
+      "id": "n1-q18",
+      "anchors": [
+        "plan2:D-124"
+      ],
+      "question": "exploration.step 遇路由登记与构建不符是否返回同名码",
+      "readings": [
+        "返回",
+        "未定"
+      ],
+      "handled_as": "列 exploration.step，只作作业终态码",
       "resolution": "determined"
     }
   ],
   "scope_note": "冻结范围口径见 plan2:D-103；逐条看 scope",
-  "ruling_note": "ruled 表示条文未写明，按授权裁决定稿，尚未并入规范",
-  "pending_anchors": [
-    "plan2:AM-57",
-    "plan2:D-121"
-  ]
+  "ruling_note": "ruled 表示条文未写明，按授权裁决定稿，尚未并入规范"
 }
