@@ -4,7 +4,9 @@
   "x-anchors": [
     "plan2:RV-62",
     "plan2:RV-64",
-    "plan2:D-114"
+    "plan2:D-114",
+    "plan2:D-122",
+    "plan2:D-124"
   ],
   "type": "object",
   "additionalProperties": false,
@@ -21,7 +23,8 @@
       "properties": {
         "code": {
           "type": "string",
-          "pattern": "^[a-z0-9_]+$"
+          "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)?$",
+          "maxLength": 64
         },
         "details": {
           "type": "object"
@@ -126,6 +129,215 @@
                   "delta": {
                     "type": "integer",
                     "minimum": 0
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "dev_channel_subject_not_pending"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "details"
+            ],
+            "properties": {
+              "details": {
+                "type": "object",
+                "required": [
+                  "producer_job_state"
+                ],
+                "properties": {
+                  "producer_job_state": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "parent_release_unusable"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "details"
+            ],
+            "properties": {
+              "details": {
+                "type": "object",
+                "required": [
+                  "release_id",
+                  "reason"
+                ],
+                "properties": {
+                  "release_id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "reason": {
+                    "enum": [
+                      "release_parent_unsupported",
+                      "source_revoked",
+                      "profile_changed",
+                      "repromotion_required"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "lineage_limit_exceeded"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "details"
+            ],
+            "properties": {
+              "details": {
+                "type": "object",
+                "required": [
+                  "limit_name",
+                  "limit",
+                  "actual"
+                ],
+                "properties": {
+                  "limit_name": {
+                    "enum": [
+                      "lineage_depth",
+                      "lineage_sources"
+                    ]
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "actual": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "step_inputs_mismatch"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "details"
+            ],
+            "properties": {
+              "details": {
+                "type": "object",
+                "required": [
+                  "field"
+                ],
+                "properties": {
+                  "field": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "reason": {
+                    "enum": [
+                      "kind_not_allowed",
+                      "not_found",
+                      "profile_mismatch"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "formal_state_conflict"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "details"
+            ],
+            "properties": {
+              "details": {
+                "type": "object",
+                "required": [
+                  "state"
+                ],
+                "properties": {
+                  "state": {
+                    "enum": [
+                      "reserved",
+                      "running",
+                      "ready_for_final",
+                      "stop_requested",
+                      "draining",
+                      "early_stopped",
+                      "complete_batch",
+                      "invalid",
+                      "candidate_absent",
+                      "candidate_digest_mismatch",
+                      "candidate_not_pending",
+                      "candidate_foreign_proposer",
+                      "stage_content_not_accepted",
+                      "root_has_formal_control",
+                      "root_call_open",
+                      "root_unresolved",
+                      "lease_expiring",
+                      "call_uncertain",
+                      "root_pricing_mismatch",
+                      "ticket_unfinishable",
+                      "pointer_moved",
+                      "profile_version_not_next",
+                      "registration_not_latest",
+                      "registration_stale",
+                      "registration_chain_broken",
+                      "source_lineage_unreadable"
+                    ]
                   }
                 }
               }

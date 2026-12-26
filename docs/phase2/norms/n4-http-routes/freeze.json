@@ -4,8 +4,8 @@
   "scope_note": "标记为 extra 的文件与条目仅为草稿，未纳入冻结",
   "source": {
     "spec_sha256": [
-      "30adae9a948263c5f86773cd4a5b0e35ce96819486636477e7fba85294f65e6c",
-      "5685d41409912ce4bffbeefe109072b21808b88336653c847ca9c6eb1a831431"
+      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
+      "2beccfd16be96095521d9164591784e84176d670e0c9676cee9aef35ca275d02"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -13,13 +13,16 @@
     {
       "id": "N4-routes",
       "path": "routes.json",
-      "sha256": "b42de3e733a99cb44fc51e792bfef878c674f798752a72950da8f59278298749",
+      "sha256": "1c58b4c4bcb09ba10566bddc281af05bd2b27017fc847778fd39acd043e0a01f",
       "anchors": [
         "plan2:MT-19",
         "plan2:AM-34",
         "plan2:D-114",
         "plan2:AM-57",
-        "plan2:D-121"
+        "plan2:D-121",
+        "plan2:UV-36",
+        "plan2:UV-42",
+        "plan2:D-124"
       ],
       "target_path": "governance/http-routes.json",
       "status": "candidate",
@@ -36,7 +39,7 @@
     {
       "id": "N4-schema-common",
       "path": "schemas/common.schema.json",
-      "sha256": "a6386acc0c69f77b7f6465c29e5efdbc387d0dfa7815e60f35b625001d39be90",
+      "sha256": "f7b726e836ae46d140a4452781ade6bd69e2b63e4b1c018548189ec8d0db03ec",
       "anchors": [
         "plan2:D-51",
         "plan2:D-64",
@@ -54,7 +57,7 @@
     {
       "id": "N4-schema-error-body",
       "path": "schemas/error-body.schema.json",
-      "sha256": "27e38425086ab33cf7fc149036a67179574714911e0301c1deb883a86eac8719",
+      "sha256": "243eedcd3e621d70136e00ea49b4b05ca9bc596520ed67ccb20fab9018fcc04e",
       "anchors": [
         "plan2:RV-62",
         "plan2:RV-64",
@@ -139,7 +142,7 @@
     {
       "id": "N4-schema-memory-promote-scope.response",
       "path": "schemas/memory-promote-scope.response.schema.json",
-      "sha256": "8fb349b7312b70013095b77048476eada4bc9d761077dc55bce61499a93e7632",
+      "sha256": "9abc801341132b6a9bb94008e0318bdfc9d665705b31c512f6750dadce4fd54e",
       "anchors": [
         "plan2:D-83",
         "plan2:RV-43",
@@ -242,7 +245,7 @@
     {
       "id": "N4-schema-prepare-v2.response",
       "path": "schemas/prepare-v2.response.schema.json",
-      "sha256": "a951995de5871e600bd36d31aafd72bf616b50b608d9b3bb8a297a68c0d5350a",
+      "sha256": "91669c0aebf0abed11128ea918e0de64f1168ae581daecc99903cf8fe496f923",
       "anchors": [
         "plan2:AM-12",
         "plan2:AM-54",
@@ -259,7 +262,7 @@
     {
       "id": "N4-schema-v1-health.response",
       "path": "schemas/v1-health.response.schema.json",
-      "sha256": "28b6eca2a28d846a8fac19c5ce87a96aedafcb56fa8f3a0558cb48598546b33a",
+      "sha256": "3d63483aab926898f1826545cab1b1624fb040ebb0de82e08b1c18ab8d88d030",
       "anchors": [
         "plan2:AM-34",
         "plan2:D-78",
@@ -273,7 +276,7 @@
     {
       "id": "N4-schema-v2-health.response",
       "path": "schemas/v2-health.response.schema.json",
-      "sha256": "6a95bc6ae41b1cfbefe605bc77b43ed920c9c2006a73fab3c967f57bee785017",
+      "sha256": "b03419f7bf2f7140c05332f5c4684acd19ac9ae52d92c66dd10085ac183bf677",
       "anchors": [
         "plan2:AM-34",
         "plan2:D-49",
@@ -335,7 +338,7 @@
     {
       "id": "N4-P3",
       "reason": "dev channel request structures",
-      "blocked_by": "rewrite of dev channel sections"
+      "blocked_by": "other norm task"
     },
     {
       "id": "N4-P5",
@@ -530,12 +533,21 @@
         "不可以，拒收",
         "可以"
       ],
-      "handled_as": "路由表按拒收写；待复看，结论不同则改回",
-      "resolution": "escalated"
+      "handled_as": "定稿写明拒收，路由表照写",
+      "resolution": "determined"
+    },
+    {
+      "id": "N4-Q15",
+      "anchors": [
+        "plan2:D-121"
+      ],
+      "question": "jobs 取消入口是否也返回 conflict",
+      "readings": [
+        "返回",
+        "只读取入口"
+      ],
+      "handled_as": "取消与读取走同一装载，conflict 列规范码",
+      "resolution": "determined"
     }
-  ],
-  "pending_anchors": [
-    "plan2:AM-57",
-    "plan2:D-121"
   ]
 }
