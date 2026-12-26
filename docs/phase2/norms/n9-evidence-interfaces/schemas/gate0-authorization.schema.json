@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "rsia.gate0_authorization.v1 授权记录",
+  "x-anchors": [
+    "plan2:D-43",
+    "plan2:D-117",
+    "plan2:D-121",
+    "plan2:AM-31"
+  ],
+  "type": "object",
+  "required": [
+    "category",
+    "registration_sha256",
+    "exec_profile_sha256",
+    "budget_authorization_sha256",
+    "network_allowlist",
+    "credential_injection",
+    "review"
+  ],
+  "properties": {
+    "category": {
+      "const": "authorized_research_action"
+    },
+    "registration_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
+    },
+    "exec_profile_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
+    },
+    "budget_authorization_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
+    },
+    "network_allowlist": {},
+    "credential_injection": {},
+    "review": {
+      "type": "object",
+      "required": [
+        "level",
+        "reviewer",
+        "record_sha256",
+        "frozen_at_utc",
+        "reviewed_at_utc"
+      ],
+      "properties": {
+        "level": {
+          "enum": [
+            "independent",
+            "self"
+          ]
+        },
+        "reviewer": {
+          "type": "integer"
+        },
+        "record_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "frozen_at_utc": {
+          "type": "string"
+        },
+        "reviewed_at_utc": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "x-file": "eval/gate0/<registration_id>/gate0-authorization.json",
+  "x-note": "删除义务与格式名的键名未给，不约束"
+}

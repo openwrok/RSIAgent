@@ -1,0 +1,74 @@
+{
+  "anchors": [
+    "plan2:D-116",
+    "plan2:D-121"
+  ],
+  "note": "标识为合成占位",
+  "cases": [
+    {
+      "name": "smoke_no_registration",
+      "input": {
+        "schema": "rsia.call_unit.v1",
+        "budget_line": "B-02",
+        "registration_id": null,
+        "kind": "smoke",
+        "name": "syn-smoke-1",
+        "attempt_no": 0
+      },
+      "canonical_utf8": "{\"attempt_no\":0,\"budget_line\":\"B-02\",\"kind\":\"smoke\",\"name\":\"syn-smoke-1\",\"registration_id\":null,\"schema\":\"rsia.call_unit.v1\"}",
+      "expected": "cu-d5dae7344f32b40442cea4854110209b"
+    },
+    {
+      "name": "canary",
+      "input": {
+        "schema": "rsia.call_unit.v1",
+        "budget_line": "B-01",
+        "registration_id": "g0-synthetic-a",
+        "kind": "canary",
+        "name": "syn-probe-01",
+        "attempt_no": 0
+      },
+      "canonical_utf8": "{\"attempt_no\":0,\"budget_line\":\"B-01\",\"kind\":\"canary\",\"name\":\"syn-probe-01\",\"registration_id\":\"g0-synthetic-a\",\"schema\":\"rsia.call_unit.v1\"}",
+      "expected": "cu-1f7288f8115c6ada650037b21236ab6c"
+    },
+    {
+      "name": "golden_trace",
+      "input": {
+        "schema": "rsia.call_unit.v1",
+        "budget_line": "B-05",
+        "registration_id": null,
+        "kind": "golden_trace",
+        "name": "syn-trace-1",
+        "attempt_no": 0
+      },
+      "canonical_utf8": "{\"attempt_no\":0,\"budget_line\":\"B-05\",\"kind\":\"golden_trace\",\"name\":\"syn-trace-1\",\"registration_id\":null,\"schema\":\"rsia.call_unit.v1\"}",
+      "expected": "cu-3348c3dce5eb26fab589d20cc3432433"
+    },
+    {
+      "name": "golden_trace_rerun",
+      "input": {
+        "schema": "rsia.call_unit.v1",
+        "budget_line": "B-05",
+        "registration_id": null,
+        "kind": "golden_trace",
+        "name": "syn-trace-1",
+        "attempt_no": 1
+      },
+      "canonical_utf8": "{\"attempt_no\":1,\"budget_line\":\"B-05\",\"kind\":\"golden_trace\",\"name\":\"syn-trace-1\",\"registration_id\":null,\"schema\":\"rsia.call_unit.v1\"}",
+      "expected": "cu-2936a353c420484007224503df58faf1"
+    },
+    {
+      "name": "non_ascii_name",
+      "input": {
+        "schema": "rsia.call_unit.v1",
+        "budget_line": "B-03",
+        "registration_id": null,
+        "kind": "smoke",
+        "name": "合成-单元",
+        "attempt_no": 0
+      },
+      "canonical_utf8": "{\"attempt_no\":0,\"budget_line\":\"B-03\",\"kind\":\"smoke\",\"name\":\"合成-单元\",\"registration_id\":null,\"schema\":\"rsia.call_unit.v1\"}",
+      "expected": "cu-ff638c2e222255e139ee92f04da5ed24"
+    }
+  ]
+}

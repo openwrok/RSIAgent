@@ -1,0 +1,93 @@
+{
+  "anchors": [
+    "plan2:D-43",
+    "plan2:D-121"
+  ],
+  "note": "标识与时间全为合成值；只判审阅项",
+  "cases": [
+    {
+      "name": "self_exactly_72h",
+      "input": {
+        "owner_id": 1001,
+        "level": "self",
+        "reviewer": 1001,
+        "frozen_at_utc": "2027-03-01T00:00:00Z",
+        "reviewed_at_utc": "2027-03-04T00:00:00Z",
+        "approval_effective_utc": "2027-03-10T00:00:00Z"
+      },
+      "expected": true
+    },
+    {
+      "name": "self_one_second_short",
+      "input": {
+        "owner_id": 1001,
+        "level": "self",
+        "reviewer": 1001,
+        "frozen_at_utc": "2027-03-01T00:00:00Z",
+        "reviewed_at_utc": "2027-03-03T23:59:59Z",
+        "approval_effective_utc": "2027-03-10T00:00:00Z"
+      },
+      "expected": false
+    },
+    {
+      "name": "self_other_reviewer",
+      "input": {
+        "owner_id": 1001,
+        "level": "self",
+        "reviewer": 2002,
+        "frozen_at_utc": "2027-03-01T00:00:00Z",
+        "reviewed_at_utc": "2027-03-05T00:00:00Z",
+        "approval_effective_utc": "2027-03-10T00:00:00Z"
+      },
+      "expected": false
+    },
+    {
+      "name": "reviewed_at_approval",
+      "input": {
+        "owner_id": 1001,
+        "level": "self",
+        "reviewer": 1001,
+        "frozen_at_utc": "2027-03-01T00:00:00Z",
+        "reviewed_at_utc": "2027-03-10T00:00:00Z",
+        "approval_effective_utc": "2027-03-10T00:00:00Z"
+      },
+      "expected": true
+    },
+    {
+      "name": "reviewed_after_approval",
+      "input": {
+        "owner_id": 1001,
+        "level": "self",
+        "reviewer": 1001,
+        "frozen_at_utc": "2027-03-01T00:00:00Z",
+        "reviewed_at_utc": "2027-03-10T00:00:01Z",
+        "approval_effective_utc": "2027-03-10T00:00:00Z"
+      },
+      "expected": false
+    },
+    {
+      "name": "independent_no_wait",
+      "input": {
+        "owner_id": 1001,
+        "level": "independent",
+        "reviewer": 2002,
+        "frozen_at_utc": "2027-03-01T00:00:00Z",
+        "reviewed_at_utc": "2027-03-01T01:00:00Z",
+        "approval_effective_utc": "2027-03-10T00:00:00Z"
+      },
+      "expected": true
+    },
+    {
+      "name": "independent_is_owner",
+      "input": {
+        "owner_id": 1001,
+        "level": "independent",
+        "reviewer": 1001,
+        "frozen_at_utc": "2027-03-01T00:00:00Z",
+        "reviewed_at_utc": "2027-03-05T00:00:00Z",
+        "approval_effective_utc": "2027-03-10T00:00:00Z"
+      },
+      "expected": false
+    }
+  ]
+}

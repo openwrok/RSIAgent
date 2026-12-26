@@ -408,7 +408,8 @@
       "status": "required",
       "anchors": [
         "plan2:D-85",
-        "plan2:D-96"
+        "plan2:D-96",
+        "plan2:D-121"
       ],
       "scope": "dependency",
       "needed_by": [
@@ -456,25 +457,25 @@
         "class": "R-20",
         "class_range": "R-1..R-20",
         "reject_when": [
+          "file_missing",
+          "format_mismatch",
           "file_sha256_differs_from_registration",
           "probe_count_not_20",
           "any_request_body_over_limit",
-          "any_request_has_cache_marker"
+          "any_request_has_cache_marker",
+          "output_cap_not_exactly_2000"
         ],
         "body_limit": {
           "see": "plan2:RV-98"
         },
-        "pending": [
-          "probe_file_format",
-          "measured_byte_string",
-          "cache_marker_definition"
-        ],
-        "vectors": "n9-evidence-interfaces/vectors/canary-probe-set.json"
+        "vectors": "n9-evidence-interfaces/vectors/canary-probe-set.json",
+        "format": "n9-evidence-interfaces/schemas/canary-probe-set.schema.json"
       },
       "status": "required",
       "anchors": [
         "plan2:D-105",
-        "plan2:RV-98"
+        "plan2:RV-98",
+        "plan2:D-121"
       ],
       "scope": "indexed",
       "rulings": [
@@ -670,7 +671,14 @@
             ],
             "first": 0,
             "later": "等于以前各份合计",
-            "x-note": "合计的取数来源见 OQ-23"
+            "x_plane": {
+              "source": "以前各份的派发记录",
+              "missing": "reject",
+              "only": "authorization_seq 小于本份",
+              "committed": "不晚于新一份授权文件"
+            },
+            "e_plane": "owner 从账本读出后复核",
+            "not_below_previous": "prior_settled_usd_micros"
           },
           {
             "id": "cumulative_cap",
@@ -680,14 +688,25 @@
               "limit_usd_micros"
             ],
             "max": "该预算行上限"
+          },
+          {
+            "id": "series_match",
+            "rule": "以前各份的 (budget_line, attempt) 与本份相同",
+            "on_fail": "reject"
+          },
+          {
+            "id": "part_in_authorization",
+            "rule": "各行 part 属于放行它的授权分项；不分项为 null"
           }
-        ]
+        ],
+        "vectors": "n9-evidence-interfaces/vectors/dispatch-prior.json"
       },
       "status": "required",
       "anchors": [
         "plan2:D-79",
         "plan2:D-116",
-        "plan2:RV-95"
+        "plan2:RV-95",
+        "plan2:D-121"
       ],
       "scope": "indexed"
     },

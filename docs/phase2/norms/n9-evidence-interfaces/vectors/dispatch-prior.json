@@ -1,0 +1,545 @@
+{
+  "anchors": [
+    "plan2:D-79",
+    "plan2:D-121"
+  ],
+  "note": "金额与序号全为合成值；只覆盖执行器平面",
+  "cases": [
+    {
+      "name": "first_zero",
+      "input": {
+        "target_seq": 1,
+        "declared_settled": 0,
+        "declared_open_reserve": 0,
+        "previous_file_settled": null,
+        "parts_by_seq": {
+          "1": [
+            "smoke",
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": true,
+        "failed_check": null
+      }
+    },
+    {
+      "name": "second_sums",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 18,
+        "declared_open_reserve": 13,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": [
+            "smoke",
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "authorization_seq": 1,
+            "part": "smoke",
+            "settled_usd_micros": 7,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 11,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 13,
+            "settled_by": "reserve"
+          },
+          {
+            "authorization_seq": 2,
+            "part": "main",
+            "settled_usd_micros": 17,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 2,
+            "part": "main",
+            "settled_usd_micros": 19,
+            "settled_by": "reserve"
+          },
+          {
+            "authorization_seq": 3,
+            "part": "main",
+            "settled_usd_micros": 1000,
+            "settled_by": "usage"
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": true,
+        "failed_check": null
+      }
+    },
+    {
+      "name": "third_sums_later_rows_ignored",
+      "input": {
+        "target_seq": 3,
+        "declared_settled": 35,
+        "declared_open_reserve": 32,
+        "previous_file_settled": 18,
+        "parts_by_seq": {
+          "1": [
+            "smoke",
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "authorization_seq": 1,
+            "part": "smoke",
+            "settled_usd_micros": 7,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 11,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 13,
+            "settled_by": "reserve"
+          },
+          {
+            "authorization_seq": 2,
+            "part": "main",
+            "settled_usd_micros": 17,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 2,
+            "part": "main",
+            "settled_usd_micros": 19,
+            "settled_by": "reserve"
+          },
+          {
+            "authorization_seq": 3,
+            "part": "main",
+            "settled_usd_micros": 1000,
+            "settled_by": "usage"
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": true,
+        "failed_check": null
+      }
+    },
+    {
+      "name": "mismatch_settled",
+      "input": {
+        "target_seq": 3,
+        "declared_settled": 36,
+        "declared_open_reserve": 32,
+        "previous_file_settled": 18,
+        "parts_by_seq": {
+          "1": [
+            "smoke",
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "authorization_seq": 1,
+            "part": "smoke",
+            "settled_usd_micros": 7,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 11,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 13,
+            "settled_by": "reserve"
+          },
+          {
+            "authorization_seq": 2,
+            "part": "main",
+            "settled_usd_micros": 17,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 2,
+            "part": "main",
+            "settled_usd_micros": 19,
+            "settled_by": "reserve"
+          },
+          {
+            "authorization_seq": 3,
+            "part": "main",
+            "settled_usd_micros": 1000,
+            "settled_by": "usage"
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": false,
+        "failed_check": "prior_totals"
+      }
+    },
+    {
+      "name": "mismatch_reserve",
+      "input": {
+        "target_seq": 3,
+        "declared_settled": 35,
+        "declared_open_reserve": 31,
+        "previous_file_settled": 18,
+        "parts_by_seq": {
+          "1": [
+            "smoke",
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "authorization_seq": 1,
+            "part": "smoke",
+            "settled_usd_micros": 7,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 11,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 13,
+            "settled_by": "reserve"
+          },
+          {
+            "authorization_seq": 2,
+            "part": "main",
+            "settled_usd_micros": 17,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 2,
+            "part": "main",
+            "settled_usd_micros": 19,
+            "settled_by": "reserve"
+          },
+          {
+            "authorization_seq": 3,
+            "part": "main",
+            "settled_usd_micros": 1000,
+            "settled_by": "usage"
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": false,
+        "failed_check": "prior_totals"
+      }
+    },
+    {
+      "name": "records_missing",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 18,
+        "declared_open_reserve": 13,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": [
+            "smoke",
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": null,
+        "same_series": true
+      },
+      "expected": {
+        "accepted": false,
+        "failed_check": "dispatch_records_missing"
+      }
+    },
+    {
+      "name": "lower_than_previous_file",
+      "input": {
+        "target_seq": 3,
+        "declared_settled": 35,
+        "declared_open_reserve": 32,
+        "previous_file_settled": 36,
+        "parts_by_seq": {
+          "1": [
+            "smoke",
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "authorization_seq": 1,
+            "part": "smoke",
+            "settled_usd_micros": 7,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 11,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 13,
+            "settled_by": "reserve"
+          },
+          {
+            "authorization_seq": 2,
+            "part": "main",
+            "settled_usd_micros": 17,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 2,
+            "part": "main",
+            "settled_usd_micros": 19,
+            "settled_by": "reserve"
+          },
+          {
+            "authorization_seq": 3,
+            "part": "main",
+            "settled_usd_micros": 1000,
+            "settled_by": "usage"
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": false,
+        "failed_check": "settled_below_previous"
+      }
+    },
+    {
+      "name": "part_not_in_releasing_file",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 18,
+        "declared_open_reserve": 13,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": [
+            "smoke",
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "authorization_seq": 1,
+            "part": "main",
+            "settled_usd_micros": 31,
+            "settled_by": "usage"
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": false,
+        "failed_check": "part_not_in_authorization"
+      }
+    },
+    {
+      "name": "unpartitioned_null",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 5,
+        "declared_open_reserve": 0,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": []
+        },
+        "prior_dispatches": [
+          {
+            "authorization_seq": 1,
+            "part": null,
+            "settled_usd_micros": 5,
+            "settled_by": "usage"
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": true,
+        "failed_check": null
+      }
+    },
+    {
+      "name": "unpartitioned_with_part",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 5,
+        "declared_open_reserve": 0,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": []
+        },
+        "prior_dispatches": [
+          {
+            "authorization_seq": 1,
+            "part": "smoke",
+            "settled_usd_micros": 5,
+            "settled_by": "usage"
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": false,
+        "failed_check": "part_not_in_authorization"
+      }
+    },
+    {
+      "name": "partitioned_with_null",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 5,
+        "declared_open_reserve": 0,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": [
+            "smoke",
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "authorization_seq": 1,
+            "part": null,
+            "settled_usd_micros": 5,
+            "settled_by": "usage"
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": false,
+        "failed_check": "part_not_in_authorization"
+      }
+    },
+    {
+      "name": "other_series_file",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 18,
+        "declared_open_reserve": 13,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": [
+            "smoke",
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "authorization_seq": 1,
+            "part": "smoke",
+            "settled_usd_micros": 7,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 11,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 13,
+            "settled_by": "reserve"
+          },
+          {
+            "authorization_seq": 2,
+            "part": "main",
+            "settled_usd_micros": 17,
+            "settled_by": "usage"
+          },
+          {
+            "authorization_seq": 2,
+            "part": "main",
+            "settled_usd_micros": 19,
+            "settled_by": "reserve"
+          },
+          {
+            "authorization_seq": 3,
+            "part": "main",
+            "settled_usd_micros": 1000,
+            "settled_by": "usage"
+          }
+        ],
+        "same_series": false
+      },
+      "expected": {
+        "accepted": false,
+        "failed_check": "series_mismatch"
+      }
+    }
+  ]
+}

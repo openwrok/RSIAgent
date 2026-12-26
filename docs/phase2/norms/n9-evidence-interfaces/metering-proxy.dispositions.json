@@ -4,7 +4,8 @@
     "plan2:D-116",
     "plan2:RV-98",
     "plan2:RV-99",
-    "plan2:RV-104"
+    "plan2:RV-104",
+    "plan2:D-121"
   ],
   "credential": {
     "source_file_mode": "0600",
@@ -31,7 +32,18 @@
       "cache_marker": false,
       "max_output_tokens": {
         "see": "plan2:D-105"
-      }
+      },
+      "cache_marker_rule": {
+        "any_level_key_contains": "cache",
+        "case_insensitive": true,
+        "top_level_key": "tools"
+      },
+      "output_cap_keys_exactly_one": [
+        "max_tokens",
+        "max_output_tokens",
+        "max_completion_tokens"
+      ],
+      "bytes_of": "收到的请求体原文"
     }
   },
   "actual_cost": "ceil(sum(count * unit_price) / 1e6); subset_fields 不计",
@@ -193,5 +205,23 @@
       "pilot_and_main"
     ],
     "latency_ms_same_window": true
+  },
+  "crash_recovery": {
+    "before_forward": {
+      "persist": [
+        "request_id",
+        "u"
+      ]
+    },
+    "on_restart": "已落盘且无结算行者一律按 u 补 reserve 行",
+    "before_backfill_done": [
+      "no_dispatch",
+      "no_prior_sum"
+    ],
+    "record_damaged_or_missing": [
+      "stop_this_authorization",
+      "escalate"
+    ],
+    "stop_dispatch_without_response": "先按 u 结算为 reserve 再取数"
   }
 }

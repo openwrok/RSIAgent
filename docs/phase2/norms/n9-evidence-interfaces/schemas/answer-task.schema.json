@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "rsia.answer_task.v1 题目元数据",
+  "x-anchors": [
+    "plan2:D-80",
+    "plan2:D-97"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "cluster_id",
+    "subtask_id",
+    "order",
+    "repo_url",
+    "base_commit",
+    "prompt_sha256",
+    "solution_sha256",
+    "hidden_tests_sha256",
+    "compare",
+    "author",
+    "reviewer",
+    "author_minutes",
+    "review_minutes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.answer_task.v1"
+    },
+    "cluster_id": {
+      "type": "string"
+    },
+    "subtask_id": {
+      "type": "string"
+    },
+    "order": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3
+    },
+    "repo_url": {
+      "type": "string",
+      "minLength": 1
+    },
+    "base_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "maxLength": 40
+    },
+    "prompt_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
+    },
+    "solution_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
+    },
+    "hidden_tests_sha256": {
+      "const": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "compare": {
+      "const": "final_line_exact.v1"
+    },
+    "author": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reviewer": {
+      "type": "string",
+      "minLength": 1
+    },
+    "author_minutes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "review_minutes": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "x-file": "eval/tasks/<cluster_id>/<subtask_id>/meta.json",
+  "x-prompt-max-bytes": 16384,
+  "x-provisional": [
+    "x-prompt-max-bytes"
+  ]
+}
