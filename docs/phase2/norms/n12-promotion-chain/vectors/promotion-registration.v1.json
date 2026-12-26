@@ -1,0 +1,11 @@
+{
+  "schema": "rsia.promotion_registration.v1",
+  "registration_id": "registration-fixture-1",
+  "generator": "config_precedence_promotion_generator.v1",
+  "profile_digest": "6d210632b7c759c59209f52fdf59124eca921ffe7d9703214eb47b2ba7a402f9",
+  "n": 20,
+  "seed_sha256": "c386d8e8d07342f2e39e189c8e6c57bb205bb373fe4e3a6f69404a8bb767b417",
+  "anchor_seed_sha256": "68e4d75d23e31bd23f43266f769567b2588d9f3d3010fa7cacae7efd6f5ce0ad",
+  "anchor_count": 9,
+  "precheck_record_sha256": "9f7b65257492e6bbbacf5c3e8815ad02f4e1dc07037a153c95df2a02d4f915f6"
+}

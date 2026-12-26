@@ -1,0 +1,10 @@
+{
+  "request_key": "start-1",
+  "schema_version": "rsia.management.evaluation_start.v1",
+  "ticket": {
+    "holdout_id": "holdout-1",
+    "issued_at_unix_seconds": 5,
+    "registration_id": "control-1",
+    "ticket_id": "ticket-1"
+  }
+}

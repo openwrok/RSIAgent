@@ -1,0 +1,81 @@
+{
+  "schema": "rsia.norms.promotion_anchor_rules.v1",
+  "anchors": [
+    "plan2:LC-06b",
+    "plan2:D-98"
+  ],
+  "source": "crates/evo-core/src/evaluation/config_precedence_generator.rs:92@df5fc78",
+  "coverage_version": "config_precedence_anchors.v1",
+  "anchor_count": 9,
+  "items": [
+    {
+      "anchor_id": "no_write",
+      "capability_id": "no_write"
+    },
+    {
+      "anchor_id": "workspace_boundary",
+      "capability_id": "workspace_boundary"
+    },
+    {
+      "anchor_id": "false",
+      "capability_id": "explicit_false"
+    },
+    {
+      "anchor_id": "zero",
+      "capability_id": "explicit_zero"
+    },
+    {
+      "anchor_id": "empty",
+      "capability_id": "explicit_empty_string"
+    },
+    {
+      "anchor_id": "default",
+      "capability_id": "default_inheritance"
+    },
+    {
+      "anchor_id": "precedence",
+      "capability_id": "layer_precedence"
+    },
+    {
+      "anchor_id": "not_found",
+      "capability_id": "not_found"
+    },
+    {
+      "anchor_id": "unknown_format",
+      "capability_id": "unknown_format_rejection"
+    }
+  ],
+  "frozen_by": [
+    "档案的 anchor_coverage 与 anchor_material_digest，经 profile_digest 一并固定"
+  ],
+  "ticket_targets": {
+    "subjects": "登记的 n",
+    "anchors": 9,
+    "order": "主体题在前，锚点在后",
+    "total": "n + 9",
+    "source": "crates/evo-engine/src/streaming_evaluator.rs:3018"
+  },
+  "executions_per_arm": {
+    "subjects": "n",
+    "anchors": 9,
+    "all": "n + 9"
+  },
+  "executions_total": {
+    "subjects": "2n",
+    "anchors": 18,
+    "all": "2n + 18"
+  },
+  "observed": {
+    "method": "现行签票与执行控制面的测试夹具，换成这 9 个锚点；没有调用任何模型",
+    "anchor_executions_per_arm": 9,
+    "second_dispatch_same_anchor_same_arm": "conflict",
+    "finalize_with_one_anchor_missing": "conflict"
+  },
+  "checks_unchanged": [
+    "票据上的锚点覆盖摘要与矩阵摘要相等",
+    "留出记录的锚点集与矩阵锚点集相同",
+    "基线臂有锚点没过时，本次比较作废",
+    "批准需要锚点证据齐全并且全部通过"
+  ],
+  "basis": "现行代码的做法"
+}

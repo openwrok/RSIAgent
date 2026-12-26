@@ -1,0 +1,55 @@
+{
+  "schema": "rsia.norms.promotion_principals.v1",
+  "anchors": [
+    "plan2:D-98",
+    "plan2:D-113",
+    "plan2:AM-43"
+  ],
+  "applies_when": "evidence_scope = registered_external_host",
+  "source": "crates/evo-engine/src/formal_authority.rs:2226",
+  "mapping": [
+    {
+      "control_field": "executor_actor",
+      "principal": "principals.host",
+      "os_user": "UID_HOST",
+      "socket_role": "host",
+      "does": "执行两侧任务、采集并提交成本记录"
+    },
+    {
+      "control_field": "evaluator_actor",
+      "principal": "principals.grader",
+      "os_user": "UID_GRADER",
+      "socket_role": "evaluator",
+      "does": "登记控制与留出、签票、评分、终结"
+    },
+    {
+      "control_field": "proposer_actor",
+      "principal": "principals.worker",
+      "os_user": "UID_ENGINE",
+      "socket_role": "worker",
+      "does": "暂存候选"
+    },
+    {
+      "control_field": "approver_actor",
+      "principal": "principals.administrator",
+      "os_user": "UID_ADMIN",
+      "socket_role": "admin",
+      "does": "封账、批准与发布"
+    }
+  ],
+  "proposal_chain": {
+    "submit": {
+      "channel": "POST /v1/manage/optimization.step",
+      "role": "admin"
+    },
+    "execute_as": "principals.worker.actor",
+    "recorded_as": "候选 proposer_actor",
+    "checked_at": [
+      "stage",
+      "register_control",
+      "evaluation.start 所得票据的 proposer_actor"
+    ],
+    "phase": "二期新增（提交者与执行者分离）"
+  },
+  "distinctness": "四个 actor 两两不同"
+}

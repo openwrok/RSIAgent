@@ -1,0 +1,518 @@
+{
+  "schema": "rsia.norms.operations.v1",
+  "sequence": [
+    {
+      "step": 1,
+      "name": "stage",
+      "where": "维护窗",
+      "caller": "UID_ENGINE",
+      "note": "按引用暂存；结构见正式套接字包"
+    },
+    {
+      "step": 2,
+      "name": "register_control",
+      "where": "维护窗",
+      "caller": "UID_GRADER"
+    },
+    {
+      "step": 3,
+      "name": "experiment.register",
+      "where": "rsia serve",
+      "caller": "Evaluator 令牌"
+    },
+    {
+      "step": 4,
+      "name": "evaluation.start",
+      "where": "rsia serve",
+      "caller": "Evaluator 令牌"
+    },
+    {
+      "step": 5,
+      "name": "prepare_execution 起的执行与终结命令",
+      "where": "维护窗",
+      "note": "ticket_id 取自第 4 步作业结果；结构见正式套接字包"
+    }
+  ],
+  "operations": [
+    {
+      "name": "register_control",
+      "channel": "formal_authority_socket",
+      "caller": {
+        "os_user": "UID_GRADER",
+        "principal": "principals.grader",
+        "role": "evaluator"
+      },
+      "request_schema": "schemas/register-control.command.schema.json",
+      "envelope": "正式套接字包的 operator-envelope",
+      "response_value": {
+        "type": "string",
+        "meaning": "控制记录摘要，算法见 digest-rules.json"
+      },
+      "anchors": [
+        "plan2:D-113",
+        "plan2:D-107",
+        "plan2:AM-43"
+      ],
+      "preconditions": [
+        {
+          "check": "控制记录自身校验通过",
+          "source": "crates/evo-engine/src/streaming_evaluator.rs:276"
+        },
+        {
+          "check": "evaluator_actor 等于认证主体",
+          "source": "crates/evo-engine/src/streaming_evaluator.rs:2594"
+        },
+        {
+          "check": "evidence_scope 为 registered_external_host 时四个 actor 与主体集逐一对应",
+          "source": "crates/evo-engine/src/formal_authority.rs:2226"
+        },
+        {
+          "check": "billing_scope 的根预算已存在、未停止，币种、价格版本、上限、授权回执与控制记录一致",
+          "source": "crates/evo-engine/src/streaming_evaluator.rs:7760"
+        },
+        {
+          "check": "billing_scope 等于 optimization_budget.root_budget_scope_id",
+          "source": "crates/evo-engine/src/streaming_evaluator.rs:7765"
+        },
+        {
+          "check": "根预算的授权命名空间等于调用者的命名空间",
+          "source": "crates/evo-engine/src/streaming_evaluator.rs:7787"
+        },
+        {
+          "check": "根预算的付款主体等于 optimization_budget.payer_id",
+          "source": "crates/evo-engine/src/streaming_evaluator.rs:7803"
+        },
+        {
+          "check": "该根有现行阶段预算计划，且与控制记录的 optimization_budget 摘要相同",
+          "source": "crates/evo-engine/src/streaming_evaluator.rs:2616"
+        },
+        {
+          "check": "控制记录 id 未被使用",
+          "source": "crates/evo-engine/src/streaming_evaluator.rs:2609"
+        },
+        {
+          "check": "本窗宿主登记是最新一版所引者",
+          "phase": "二期新增",
+          "code": "formal_state_conflict",
+          "details_state": "registration_not_latest"
+        },
+        {
+          "check": "V3 宿主：档案所引供应商登记的币种与价格版本等于根预算的",
+          "phase": "二期新增",
+          "code": "formal_state_conflict",
+          "details_state": "root_pricing_mismatch"
+        },
+        {
+          "check": "V3 宿主：这个 billing_scope 上还没有另一条正式评测控制",
+          "phase": "二期新增",
+          "code": "formal_state_conflict",
+          "details_state": "root_has_formal_control"
+        }
+      ],
+      "writes": "控制记录、主体见证、阶段计划引用与审计在一个事务内提交",
+      "idempotency": {
+        "key": null,
+        "resubmit": "同一 id 再次提交被拒、零写入，不返回首次摘要，也不比较内容",
+        "source": "crates/evo-engine/src/streaming_evaluator.rs:2609",
+        "vector": "vectors/register-control.resubmit.json",
+        "after_disconnect": [
+          "先原样重发一次；成功表示先前没有落库，现在落了",
+          "若被拒，直接做第 3 步：它把请求里控制记录的摘要同库内记录比对；步骤为 current_holdout_registered 或 experiment_already_registered 即说明库内就是这份内容",
+          "得到 conflict 表示库内内容不同或仍没有记录，停下排查"
+        ]
+      },
+      "refusals": {
+        "current": "除时钟回退与容量两类外只回不带码的 refused",
+        "current_source": "crates/evo-engine/src/formal_authority.rs:80",
+        "codes": [
+          "formal_state_conflict",
+          "formal_peer_role_mismatch",
+          "eval_arm_mode_forbids_formal",
+          "formal_authority_unavailable",
+          "capacity_conflict"
+        ]
+      }
+    },
+    {
+      "name": "experiment.register",
+      "channel": "POST /v1/manage/experiment.register",
+      "plane": "Dispatch",
+      "execution": "AsyncJob",
+      "paid_policy": "Never",
+      "caller": {
+        "role": "evaluator",
+        "actor": "principals.grader.actor，且等于 control.evaluator_actor"
+      },
+      "request_schema": "schemas/experiment-register.request.schema.json",
+      "response_schema": "schemas/promotion-management-job.schema.json",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:AM-43"
+      ],
+      "preconditions": [
+        {
+          "check": "同一控制记录（摘要相同）已经由 register_control 登记",
+          "source": "crates/evo-engine/src/dispatch.rs:2823"
+        },
+        {
+          "check": "控制记录与留出记录引用的对象没有撤销",
+          "source": "crates/evo-engine/src/dispatch.rs:1635"
+        }
+      ],
+      "result": {
+        "state": "succeeded",
+        "steps": [
+          "current_holdout_registered",
+          "experiment_already_registered"
+        ],
+        "result": "experiment_registered"
+      },
+      "idempotency": {
+        "key": [
+          "namespace",
+          "actor",
+          "operation",
+          "request_key"
+        ],
+        "same_payload": "返回原作业",
+        "different_payload": {
+          "code": "conflict",
+          "http_status": 409
+        },
+        "new_key_same_content": "新作业成功，step 为 experiment_already_registered",
+        "source": "crates/evo-storage/src/lib.rs:5238",
+        "key_reused_after_private_input_redacted": {
+          "code": "conflict",
+          "http_status": 409,
+          "source": "crates/evo-storage/src/lib.rs:5250"
+        }
+      },
+      "errors": [
+        {
+          "code": "unknown_management_operation",
+          "landing": "http",
+          "http_status": 400
+        },
+        {
+          "code": "invalid_management_payload",
+          "landing": "http",
+          "http_status": 400,
+          "when": [
+            "请求体不是无重复键的 JSON"
+          ]
+        },
+        {
+          "code": "body_identity_forbidden",
+          "landing": "http",
+          "http_status": 403
+        },
+        {
+          "code": "invalid_input",
+          "landing": "http",
+          "http_status": 400,
+          "when": [
+            "结构不符",
+            "schema_version 不支持",
+            "标识符不合法"
+          ]
+        },
+        {
+          "code": "forbidden",
+          "landing": "http",
+          "http_status": 403,
+          "when": [
+            "角色不是 Evaluator",
+            "evaluator_actor 或 registration_id 不符"
+          ]
+        },
+        {
+          "code": "conflict",
+          "landing": "http",
+          "http_status": 409,
+          "when": [
+            "request_key 换了内容",
+            "依赖来源已撤销",
+            "同键重放而私有输入已清理",
+            "容量"
+          ]
+        },
+        {
+          "code": "dev_channel_run_not_evidence",
+          "landing": "http",
+          "http_status": 409,
+          "phase": "二期新增",
+          "when": [
+            "样本含开发通道 run"
+          ]
+        }
+      ],
+      "job_errors": [
+        {
+          "code": "cancelled",
+          "landing": "job",
+          "job_state": "cancelled",
+          "when": "提交任何效果之前被取消"
+        },
+        {
+          "code": "conflict",
+          "landing": "job",
+          "job_state": "failed",
+          "when": "控制记录尚未登记"
+        },
+        {
+          "code": "conflict",
+          "landing": "job",
+          "job_state": "failed",
+          "when": "已登记内容与请求不同"
+        },
+        {
+          "code": "invalid_input",
+          "landing": "job",
+          "job_state": "failed",
+          "when": "留出记录与控制记录不一致"
+        },
+        {
+          "code": "invalid_input",
+          "landing": "job",
+          "job_state": "failed",
+          "when": "控制记录校验不过"
+        },
+        {
+          "code": "conflict",
+          "landing": "job",
+          "job_state": "failed",
+          "when": "留出记录的冻结配置摘要不符"
+        },
+        {
+          "code": "conflict",
+          "landing": "job",
+          "job_state": "failed",
+          "when": "受理之后依赖来源被撤销"
+        }
+      ]
+    },
+    {
+      "name": "evaluation.start",
+      "channel": "POST /v1/manage/evaluation.start",
+      "plane": "Dispatch",
+      "execution": "AsyncJob",
+      "paid_policy": "Never",
+      "caller": {
+        "role": "evaluator",
+        "actor": "等于控制记录的 evaluator_actor"
+      },
+      "request_schema": "schemas/evaluation-start.request.schema.json",
+      "response_schema": "schemas/promotion-management-job.schema.json",
+      "ticket_schema": "schemas/evaluation-ticket.v4.schema.json",
+      "anchors": [
+        "plan2:D-113",
+        "plan2:UV-42",
+        "plan2:AM-43"
+      ],
+      "preconditions": [
+        {
+          "check": "控制记录与留出记录都已登记且彼此相符",
+          "source": "crates/evo-engine/src/streaming_evaluator.rs:2820"
+        },
+        {
+          "check": "issued_at_unix_seconds 不早于控制记录与 manifest 的时间",
+          "source": "crates/evo-engine/src/streaming_evaluator.rs:2843"
+        },
+        {
+          "check": "根预算一致，控制记录绑定在现行阶段预算计划上",
+          "source": "crates/evo-engine/src/streaming_evaluator.rs:2867"
+        },
+        {
+          "check": "候选记录存在；研究族查询名额与 alpha 分配未用尽",
+          "source": "crates/evo-engine/src/streaming_evaluator.rs:2891"
+        },
+        {
+          "check": "候选依赖闭包里的供应商登记出自当前构建",
+          "code": "conflict",
+          "landing": "job",
+          "merged_after_baseline": true,
+          "source": "crates/evo-engine/src/streaming_evaluator.rs:2897@b8725fa"
+        },
+        {
+          "check": "接收处置下，被评候选的 sources 须已含全部在用内容来源；缺列、不符、读不出同码（拒收处置另按 trace_content_in_use）",
+          "phase": "二期新增",
+          "code": "conflict",
+          "landing": "job",
+          "http_status_class": 409
+        }
+      ],
+      "result": {
+        "state": "blocked",
+        "step": "ticket_issued_execution_blocked",
+        "error_code": "execution_provider_unconfigured",
+        "result": "evaluation_ticket_blocked",
+        "meaning": "票据已签出，执行走维护窗；这是成功路径，该名收入错误码表，不带 HTTP 状态"
+      },
+      "ticket_id": "由服务端派生，不等于请求里的 ticket_id；请求值记在 source_plan_binding.logical_ticket_id",
+      "idempotency": {
+        "key": [
+          "namespace",
+          "actor",
+          "operation",
+          "request_key"
+        ],
+        "same_payload": "返回原作业",
+        "different_payload": {
+          "code": "conflict",
+          "http_status": 409
+        },
+        "new_key_same_ticket": "签发冲突后按同一组请求字段找回已有票据",
+        "source": "crates/evo-engine/src/dispatch.rs:2957",
+        "key_reused_after_private_input_redacted": {
+          "code": "conflict",
+          "http_status": 409,
+          "source": "crates/evo-storage/src/lib.rs:5250"
+        }
+      },
+      "errors": [
+        {
+          "code": "unknown_management_operation",
+          "landing": "http",
+          "http_status": 400
+        },
+        {
+          "code": "invalid_management_payload",
+          "landing": "http",
+          "http_status": 400,
+          "when": [
+            "请求体不是无重复键的 JSON"
+          ]
+        },
+        {
+          "code": "body_identity_forbidden",
+          "landing": "http",
+          "http_status": 403,
+          "when": [
+            "请求体顶层带 actor、role 或 namespace"
+          ]
+        },
+        {
+          "code": "invalid_input",
+          "landing": "http",
+          "http_status": 400,
+          "when": [
+            "结构不符",
+            "schema_version 不支持",
+            "request_key、registration_id 或 holdout_id 不合法"
+          ]
+        },
+        {
+          "code": "forbidden",
+          "landing": "http",
+          "http_status": 403,
+          "when": [
+            "角色不是 Evaluator"
+          ]
+        },
+        {
+          "code": "conflict",
+          "landing": "http",
+          "http_status": 409,
+          "when": [
+            "request_key 换了内容",
+            "依赖来源已撤销",
+            "同键重放而私有输入已清理",
+            "容量"
+          ]
+        }
+      ],
+      "job_errors": [
+        {
+          "code": "cancelled",
+          "landing": "job",
+          "job_state": "cancelled",
+          "when": "提交任何效果之前被取消"
+        },
+        {
+          "code": "not_found",
+          "landing": "job",
+          "job_state": "failed",
+          "when": "控制记录或留出记录不存在"
+        },
+        {
+          "code": "invalid_input",
+          "landing": "job",
+          "job_state": "failed",
+          "when": [
+            "ticket_id 不合法",
+            "issued_at_unix_seconds 为负或换算溢出",
+            "时间早于登记事实",
+            "控制记录或留出记录校验不过"
+          ]
+        },
+        {
+          "code": "forbidden",
+          "landing": "job",
+          "job_state": "failed",
+          "when": "认证主体不是控制记录的 evaluator"
+        },
+        {
+          "code": "conflict",
+          "landing": "job",
+          "job_state": "failed",
+          "when": [
+            "阶段计划或控制引用与现行不符",
+            "根预算与控制记录不符",
+            "候选记录缺失",
+            "切片或题簇已被占用",
+            "alpha 名额已占",
+            "冻结配置摘要不符",
+            "受理之后依赖来源被撤销",
+            "供应商登记出自别的构建",
+            "被评候选的来源列不全或读不出"
+          ]
+        },
+        {
+          "code": "budget_unavailable",
+          "landing": "job",
+          "job_state": "failed",
+          "when": [
+            "根预算或授权回执缺失",
+            "研究族查询名额用尽"
+          ]
+        },
+        {
+          "code": "delivery_surface_changed",
+          "landing": "job",
+          "job_state": "failed",
+          "when": "送达环境摘要与档案所引不等",
+          "phase": "二期新增"
+        },
+        {
+          "code": "trace_content_in_use",
+          "landing": "job",
+          "job_state": "failed",
+          "when": "来源 run 的在用内容按处置不得作来源",
+          "phase": "二期新增"
+        },
+        {
+          "code": "formal_episode_root_mismatch",
+          "landing": "job",
+          "job_state": "failed",
+          "when": "产出作业缺失、多于一个或根不同",
+          "phase": "二期新增",
+          "applies_to": "V3 宿主且 evidence_scope 为 registered_external_host"
+        },
+        {
+          "code": "formal_registration_stale",
+          "landing": "job",
+          "job_state": "failed",
+          "when": "候选所钉登记不是最新一版",
+          "phase": "二期新增"
+        }
+      ],
+      "conflict_without_existing_ticket": {
+        "behaviour": "返回原错误",
+        "merged_after_baseline": true,
+        "source": "crates/evo-engine/src/dispatch.rs:2986@b8725fa"
+      }
+    }
+  ],
+  "sequence_scope": "只列从 stage 起的部分，即 plan2:D-113 所定次序的第 3～5 步；第 1、2、6～8 步不在本包",
+  "vectors_note": "请求与记录类向量取自程序夹具：evidence_scope 为 program_fixture，锚点矩阵只含一道题，样本数是夹具值；与 anchor-rules.json 的题数、principals.json 的适用范围不同，只用于核对结构与摘要"
+}

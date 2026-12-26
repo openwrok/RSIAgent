@@ -1,0 +1,80 @@
+{
+  "baseline_digest": "65c23e6c26aea4ae8e1b3f8f7375efe33a954cce62a030b96595936c6d9832df",
+  "compiler_version": "rsia.bundle_compiler.v3",
+  "digest": "d2ab11f47432c5c8c0ba980c31d31de29bb8f59c8e8cac7b5f250cd62435b280",
+  "improver": {
+    "instruction": "Preserve the unchanged host baseline; no evolution instruction is applied.",
+    "max_candidates": 1,
+    "max_rounds": 1,
+    "require_counterexample": true,
+    "schema_version": "evo.strategy.v1"
+  },
+  "origins": [
+    {
+      "field": "skill.content",
+      "layer": "explicit",
+      "op": "set",
+      "source_digest": "c6773fb81889e872b0ab4dd548d3eb90589ba3fcb0411c788f1780a4c4604ed8",
+      "value_digest": "5229ff24b2c1f8183fbfcc084680fb55e4b814542092ce3291d2d7f016aa4b2d"
+    },
+    {
+      "field": "skill.applicability",
+      "layer": "parent",
+      "op": "inherit",
+      "source_digest": "09fc333c79554abaf2b12d0aa64c34c1aa4f9dd2fe552f2bc18d71e8a86a77d7",
+      "value_digest": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126"
+    },
+    {
+      "field": "skill.counterexample",
+      "layer": "parent",
+      "op": "inherit",
+      "source_digest": "09fc333c79554abaf2b12d0aa64c34c1aa4f9dd2fe552f2bc18d71e8a86a77d7",
+      "value_digest": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126"
+    },
+    {
+      "field": "skill.required_capabilities",
+      "layer": "parent",
+      "op": "inherit",
+      "source_digest": "09fc333c79554abaf2b12d0aa64c34c1aa4f9dd2fe552f2bc18d71e8a86a77d7",
+      "value_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    },
+    {
+      "field": "skill.dependencies",
+      "layer": "parent",
+      "op": "inherit",
+      "source_digest": "09fc333c79554abaf2b12d0aa64c34c1aa4f9dd2fe552f2bc18d71e8a86a77d7",
+      "value_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    },
+    {
+      "field": "improver.instruction",
+      "layer": "explicit",
+      "op": "set",
+      "source_digest": "0195e7d69990a83c5a982bfd44dc63995b2053e136d0fc298564ca89821678f9",
+      "value_digest": "7d8541b3eb649f2062b9e483fb1d7878afd08a6206214459a32389350feb388d"
+    },
+    {
+      "field": "improver.max_candidates",
+      "layer": "explicit",
+      "op": "set",
+      "source_digest": "0cec33e792ec90cd79dafec409df6b95ba89760ede124d3bf1a7ad45ad748950",
+      "value_digest": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+    },
+    {
+      "field": "improver.max_rounds",
+      "layer": "explicit",
+      "op": "set",
+      "source_digest": "9fe5e10cbce9c573caa05d1103dd5f5c4c8f4a345d817c9b6406df91ada4d86d",
+      "value_digest": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+    }
+  ],
+  "parent_digest": "09fc333c79554abaf2b12d0aa64c34c1aa4f9dd2fe552f2bc18d71e8a86a77d7",
+  "profile_id": "development-fixture",
+  "schema_version": "rsia.resolved_bundle.v3",
+  "skill": {
+    "applicability": "",
+    "content": "streaming execution fixture",
+    "counterexample": "",
+    "dependencies": [],
+    "required_capabilities": []
+  }
+}

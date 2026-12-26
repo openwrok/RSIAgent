@@ -1,0 +1,33 @@
+{
+  "cancel_requested": false,
+  "committed_side_effects": [
+    {
+      "kind": "ticket",
+      "ticket_id": "evaluation-ticket-v4-49969b37dfc052450ee14ba723c9062024d358c4b7bf006443947021b75e032c"
+    }
+  ],
+  "created_at": 0,
+  "diagnostics": [],
+  "error_code": "execution_provider_unconfigured",
+  "fee_knowledge": {
+    "state": "known_none"
+  },
+  "generation": 1,
+  "id": "management-job-897dcc11dbd2f5c4f0f59f4a",
+  "job_schema_version": "rsia.management_job.v2",
+  "lease_until": 0,
+  "operation": "evaluation.start",
+  "owner_actor": "evaluator",
+  "owner_role": "evaluator",
+  "payload_digest": "bf68307ab4f5953c8b480e99bfdcde3b7f4bdea6b7ea57d04e2ee77c9f89a07a",
+  "pending_fees": [],
+  "private_input_ref": "management-input-897dcc11dbd2f5c4f0f59f4a",
+  "request_key": "start-1",
+  "result": {
+    "result": "evaluation_ticket_blocked",
+    "ticket_id": "evaluation-ticket-v4-49969b37dfc052450ee14ba723c9062024d358c4b7bf006443947021b75e032c"
+  },
+  "schema_version": "rsia.management_job_status.v1",
+  "state": "blocked",
+  "step": "ticket_issued_execution_blocked"
+}

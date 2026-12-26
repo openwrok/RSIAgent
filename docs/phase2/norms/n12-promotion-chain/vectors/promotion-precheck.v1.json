@@ -1,0 +1,1 @@
+{"default_policy_score_sum_micros":0,"engine_commit":"0000000000000000000000000000000000000001","generator":"config_precedence_promotion_generator.v1","passed":true,"precedence_policy_score_sum_micros":20000000,"profile_digest":"6d210632b7c759c59209f52fdf59124eca921ffe7d9703214eb47b2ba7a402f9","schema":"rsia.promotion_precheck.v1","tasks":20,"threshold_micros":500000}

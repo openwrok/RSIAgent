@@ -1,0 +1,17 @@
+{
+  "schema": "rsia.norms.register_control_resubmit.v1",
+  "request_file": "register-control.command.json",
+  "first": {
+    "outcome": "accepted",
+    "value": "控制记录摘要"
+  },
+  "second": {
+    "outcome": "refused",
+    "library_error_kind": "conflict",
+    "socket_reply": {
+      "status": "refused"
+    },
+    "writes": 0
+  },
+  "socket_reply_source": "crates/evo-engine/src/formal_authority.rs:80@df5fc78"
+}
