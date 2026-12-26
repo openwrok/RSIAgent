@@ -7,13 +7,16 @@
     "plan2:D-75",
     "plan2:H1-04",
     "plan2:D-49",
-    "plan2:H1-11"
+    "plan2:H1-11",
+    "plan2:UV-37",
+    "plan2:UV-42"
   ],
   "type": "object",
   "required": [
     "items",
     "next_cursor",
     "as_of_ms",
+    "pointer",
     "uncertified"
   ],
   "properties": {
@@ -126,6 +129,12 @@
               },
               "edit_manifest_digest": {
                 "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "maxLength": 64
+              },
+              "delivery_environment_digest": {
+                "type": "string",
+                "maxLength": 64,
                 "pattern": "^[0-9a-f]{64}$"
               }
             },
@@ -192,7 +201,8 @@
             },
             "policy_sha256": {
               "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}$",
+              "maxLength": 64
             },
             "approval_presence": {
               "enum": [
@@ -217,6 +227,27 @@
         "null"
       ],
       "x-note": "指针无宿主类后缀时为 null"
+    },
+    "pointer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "active_release_id",
+        "epoch"
+      ],
+      "properties": {
+        "active_release_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      }
     }
   },
   "x-maxBytes": 458752,

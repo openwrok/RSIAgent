@@ -40,15 +40,18 @@
               },
               "parent_digest": {
                 "type": "string",
-                "pattern": "^[0-9a-f]{64}$"
+                "pattern": "^[0-9a-f]{64}$",
+                "maxLength": 64
               },
               "bundle_digest": {
                 "type": "string",
-                "pattern": "^[0-9a-f]{64}$"
+                "pattern": "^[0-9a-f]{64}$",
+                "maxLength": 64
               },
               "edit_manifest_digest": {
                 "type": "string",
-                "pattern": "^[0-9a-f]{64}$"
+                "pattern": "^[0-9a-f]{64}$",
+                "maxLength": 64
               },
               "report_id": {
                 "type": [
@@ -61,7 +64,8 @@
                   "string",
                   "null"
                 ],
-                "pattern": "^[0-9a-f]{64}$"
+                "pattern": "^[0-9a-f]{64}$",
+                "maxLength": 64
               },
               "profile_id": {
                 "type": "string"

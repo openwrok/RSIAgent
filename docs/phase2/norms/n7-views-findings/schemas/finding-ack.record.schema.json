@@ -24,11 +24,13 @@
     },
     "id": {
       "type": "string",
-      "pattern": "^fack-[0-9a-f]{32}$"
+      "pattern": "^fack-[0-9a-f]{32}$",
+      "maxLength": 37
     },
     "finding_key": {
       "type": "string",
-      "pattern": "^[0-9a-f]{32}$"
+      "pattern": "^[0-9a-f]{32}$",
+      "maxLength": 32
     },
     "kind": {
       "enum": [
@@ -54,7 +56,8 @@
         "null"
       ],
       "pattern": "^[0-9a-f]{64}$",
-      "x-note": "无 note 为 null；空串取其摘要"
+      "x-note": "无 note 为 null；空串取其摘要",
+      "maxLength": 64
     },
     "created_at_ms": {
       "type": "integer"

@@ -197,7 +197,11 @@
           "over_max_bytes": "view_bound_exceeded"
         },
         "next_cursor": null
-      }
+      },
+      "envelope_extra_required": [
+        "pointer",
+        "uncertified"
+      ]
     },
     {
       "name": "view.reports.list",
@@ -361,9 +365,11 @@
       "item_max_bytes": 456704,
       "request_schema": "schemas/view.budget.summary.request.schema.json",
       "response_schema": "schemas/view.budget.summary.response.schema.json",
-      "response_partial": "N7-P4",
       "response_status": "pending",
-      "scope": "extra"
+      "scope": "extra",
+      "envelope_extra_required": [
+        "routing_binding"
+      ]
     },
     {
       "name": "view.memory.banks",

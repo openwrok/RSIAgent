@@ -11,7 +11,8 @@
   "required": [
     "items",
     "next_cursor",
-    "as_of_ms"
+    "as_of_ms",
+    "routing_binding"
   ],
   "properties": {
     "items": {
@@ -22,21 +23,106 @@
         "anyOf": [
           {
             "type": "object",
+            "additionalProperties": false,
             "required": [
-              "billing_scope"
+              "billing_scope",
+              "root_budget_id",
+              "currency",
+              "pricing_version",
+              "total_limit_micros",
+              "per_call_cap_micros",
+              "spent_micros",
+              "reserved_micros",
+              "stopped",
+              "limit_amend_count",
+              "stage_plan"
             ],
             "properties": {
               "billing_scope": {
                 "type": "string"
               },
+              "root_budget_id": {
+                "type": "string"
+              },
+              "currency": {
+                "type": "string"
+              },
+              "pricing_version": {
+                "type": "string"
+              },
+              "total_limit_micros": {
+                "type": "integer"
+              },
+              "per_call_cap_micros": {
+                "type": "integer"
+              },
+              "spent_micros": {
+                "type": "integer"
+              },
+              "reserved_micros": {
+                "type": "integer"
+              },
               "stopped": {
-                "x-note": "类型见 OQ-08"
+                "type": "boolean"
+              },
+              "limit_amend_count": {
+                "type": "integer"
+              },
+              "stage_plan": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "seq",
+                      "plan_digest",
+                      "stages"
+                    ],
+                    "properties": {
+                      "seq": {
+                        "type": "integer"
+                      },
+                      "plan_digest": {
+                        "type": "string"
+                      },
+                      "stages": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "stage",
+                            "per_call_limit_micros",
+                            "allocated_micros",
+                            "occupied_micros"
+                          ],
+                          "properties": {
+                            "stage": {
+                              "type": "string"
+                            },
+                            "per_call_limit_micros": {
+                              "type": "integer"
+                            },
+                            "allocated_micros": {
+                              "type": "integer"
+                            },
+                            "occupied_micros": {
+                              "type": "integer"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
               },
               "item_truncated": {
                 "type": "boolean"
               }
-            },
-            "x-note": "其余字段键名见 OQ-08"
+            }
           },
           {
             "type": "object",
@@ -69,7 +155,42 @@
     },
     "as_of_ms": {
       "type": "integer"
+    },
+    "routing_binding": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "binding_seq",
+            "policy_digest",
+            "pricing_version",
+            "ranking_routed"
+          ],
+          "properties": {
+            "binding_seq": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "policy_digest": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "pricing_version": {
+              "type": "string"
+            },
+            "ranking_routed": {
+              "type": "boolean"
+            }
+          }
+        }
+      ]
     }
   },
-  "x-maxBytes": 458752
+  "x-maxBytes": 458752,
+  "additionalProperties": false
 }
