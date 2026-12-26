@@ -1,0 +1,64 @@
+{
+  "x-anchors": [
+    "plan2:RV-34",
+    "plan2:A4-04"
+  ],
+  "note": "得分任意，只测取整与夹取；含和为负且不整除",
+  "cases": [
+    {
+      "scores_v2_micros": [
+        -60000,
+        -50000,
+        -40001
+      ],
+      "quality_micros": 49999
+    },
+    {
+      "scores_v2_micros": [
+        -1
+      ],
+      "quality_micros": 99999
+    },
+    {
+      "scores_v2_micros": [
+        -100001
+      ],
+      "quality_micros": 0
+    },
+    {
+      "scores_v2_micros": [
+        -200000,
+        -1,
+        -1
+      ],
+      "quality_micros": 33332
+    },
+    {
+      "scores_v2_micros": [
+        0
+      ],
+      "quality_micros": 100000
+    },
+    {
+      "scores_v2_micros": [
+        900000,
+        900001
+      ],
+      "quality_micros": 1000000
+    },
+    {
+      "scores_v2_micros": [
+        1000000
+      ],
+      "quality_micros": 1000000
+    },
+    {
+      "scores_v2_micros": [
+        263748,
+        -50000,
+        7
+      ],
+      "quality_micros": 171251
+    }
+  ]
+}

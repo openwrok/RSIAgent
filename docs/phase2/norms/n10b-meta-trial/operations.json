@@ -1,0 +1,739 @@
+{
+  "schema": "rsia.norms.operations.v1",
+  "operations": [
+    {
+      "name": "meta.start",
+      "plane": "Dispatch",
+      "principals": [
+        "Admin"
+      ],
+      "execution": "AsyncJob",
+      "paid_policy": "Conditional(run_holdout)",
+      "request_schema": "schemas/meta-start.v2.request.schema.json",
+      "result_schemas": [
+        "schemas/meta-job-results.schema.json",
+        "schemas/meta-holdout-job-results.schema.json"
+      ],
+      "holdout_actions_before_merge": {
+        "actions": [
+          "run_holdout",
+          "read_holdout"
+        ],
+        "error": {
+          "code": "invalid_input",
+          "http_status": 400,
+          "details_field": [
+            "action"
+          ]
+        },
+        "writes": 0,
+        "paid": false
+      },
+      "legacy_v1": {
+        "job_state": "blocked",
+        "step": "blocked_feature",
+        "error_code": "meta.start_consumer_unavailable"
+      },
+      "anchors": [
+        "plan2:RV-117",
+        "plan2:RV-125",
+        "plan2:D-112"
+      ],
+      "common_order": [
+        "replay",
+        "role_format",
+        "instance_if_listed",
+        "trial_exists_except_open_trial",
+        "trial_stopped",
+        "action_own_checks"
+      ],
+      "trial_stopped_means": "只看 stop_trial 记录",
+      "actions": {
+        "open_trial": {
+          "order": [
+            "replay",
+            "role_format",
+            "instance",
+            "existing_trial",
+            "sampling_record",
+            "billing_scopes",
+            "parent_authority"
+          ],
+          "errors": [
+            {
+              "code": "forbidden",
+              "http_status": 403
+            },
+            {
+              "code": "invalid_input",
+              "http_status": 400
+            },
+            {
+              "code": "conflict",
+              "http_status": 409
+            },
+            {
+              "code": "budget_unavailable",
+              "http_status": 429
+            },
+            {
+              "code": "step_inputs_mismatch",
+              "http_status": 409
+            },
+            {
+              "code": "zero_skill_bundle_missing",
+              "http_status": 409
+            },
+            {
+              "code": "source_revoked",
+              "http_status": 409
+            },
+            {
+              "code": "revoke_watermark_changed",
+              "http_status": 409
+            },
+            {
+              "code": "dev_channel_forbidden_formal_instance",
+              "http_status": 409
+            }
+          ],
+          "invalid_input_fields": [
+            "preregistration.profile_digest",
+            "s0_template.dependencies",
+            "s0_template.simulation",
+            "s0_template.caps.max_nodes"
+          ],
+          "step_inputs_mismatch_fields": {
+            "parent_authority": {
+              "details_field": "s0_template.approved_parent_digest",
+              "reason": [
+                "not_found",
+                "kind_not_allowed",
+                "profile_mismatch"
+              ]
+            },
+            "first_unequal": [
+              "s0_template.parent_skill_digest",
+              "s0_template.parent_bundle_digest",
+              "s0_template.environment_digest",
+              "s0_template.context_signature",
+              "s0_template.initial_baseline_quality_micros"
+            ]
+          },
+          "sampling_record": {
+            "catalogs": "catalogs.json",
+            "lookup_by": "preregistration.profile_digest",
+            "request_carries_profile_materials_or_task_text": false,
+            "invalid_input_when": [
+              "profile_digest_not_found",
+              "fixed_value_mismatch",
+              "seed",
+              "shape",
+              "schema_version",
+              "clusters_insufficient"
+            ],
+            "conflict_when": [
+              "slices_overlap",
+              "holdout_shared",
+              "recompute_mismatch"
+            ],
+            "clusters_insufficient": "不复用、不减题数",
+            "writes": 0
+          },
+          "rechecked_in_write_txn": true
+        },
+        "open_world": {
+          "order": [
+            "replay",
+            "role_format",
+            "instance",
+            "trial_exists",
+            "trial_stopped",
+            "improver_and_depth",
+            "duplicate_world",
+            "round_not_finished",
+            "source_revoked",
+            "in_use_content",
+            "lineage_limit",
+            "world_quota"
+          ],
+          "errors": [
+            {
+              "code": "forbidden",
+              "http_status": 403
+            },
+            {
+              "code": "invalid_input",
+              "http_status": 400
+            },
+            {
+              "code": "invalid_input",
+              "http_status": 400,
+              "when": [
+                "too_many_sources"
+              ],
+              "details_keys": [
+                "limit_name",
+                "limit",
+                "actual"
+              ],
+              "limit_name": [
+                "step_sources",
+                "reflection_batch_traces"
+              ]
+            },
+            {
+              "code": "not_found",
+              "http_status": 404
+            },
+            {
+              "code": "improver_not_registered",
+              "http_status": 409
+            },
+            {
+              "code": "meta_depth_reached",
+              "http_status": 409
+            },
+            {
+              "code": "conflict",
+              "http_status": 409
+            },
+            {
+              "code": "meta_round_not_finished",
+              "http_status": 409
+            },
+            {
+              "code": "source_revoked",
+              "http_status": 409
+            },
+            {
+              "code": "lineage_limit_exceeded",
+              "http_status": 409,
+              "details_keys": [
+                "limit_name",
+                "limit",
+                "actual"
+              ],
+              "limit_name": [
+                "lineage_depth",
+                "lineage_sources"
+              ]
+            },
+            {
+              "code": "trace_content_in_use",
+              "http_status": 409
+            },
+            {
+              "code": "meta_trial_stopped",
+              "http_status": 409
+            },
+            {
+              "code": "dev_channel_forbidden_formal_instance",
+              "http_status": 409
+            }
+          ],
+          "conflict_when": [
+            "duplicate_world",
+            "world_id_taken",
+            "in_use_content_unreadable"
+          ],
+          "source_union": {
+            "skill_world_max": 16,
+            "improver_world_max_before_in_use": 48,
+            "in_use_sources": "并入同一并集并写入世界登记",
+            "over_48_checked_by": "lineage_sources 上限 256"
+          },
+          "rechecked_in_write_txn": true
+        },
+        "register_improver": {
+          "order": [
+            "replay",
+            "role_format",
+            "trial_exists",
+            "trial_stopped",
+            "world_of_trial",
+            "already_registered",
+            "world_not_finished",
+            "source_revoked",
+            "winner_match"
+          ],
+          "winner_rule": {
+            "max": "quality_micros",
+            "tie": "min action_seq"
+          },
+          "errors": [
+            {
+              "code": "forbidden",
+              "http_status": 403
+            },
+            {
+              "code": "invalid_input",
+              "http_status": 400
+            },
+            {
+              "code": "not_found",
+              "http_status": 404
+            },
+            {
+              "code": "improver_candidate_rejected",
+              "http_status": 409
+            },
+            {
+              "code": "conflict",
+              "http_status": 409
+            },
+            {
+              "code": "meta_round_not_finished",
+              "http_status": 409
+            },
+            {
+              "code": "source_revoked",
+              "http_status": 409
+            },
+            {
+              "code": "meta_trial_stopped",
+              "http_status": 409
+            }
+          ]
+        },
+        "run_holdout": {
+          "order": [
+            "replay",
+            "role_format",
+            "instance",
+            "trial_exists",
+            "trial_stopped",
+            "record_exists",
+            "world_not_finished",
+            "source_revoked",
+            "balance"
+          ],
+          "errors": [
+            {
+              "code": "forbidden",
+              "http_status": 403
+            },
+            {
+              "code": "invalid_input",
+              "http_status": 400
+            },
+            {
+              "code": "not_found",
+              "http_status": 404
+            },
+            {
+              "code": "meta_trial_stopped",
+              "http_status": 409
+            },
+            {
+              "code": "conflict",
+              "http_status": 409
+            },
+            {
+              "code": "meta_round_not_finished",
+              "http_status": 409
+            },
+            {
+              "code": "source_revoked",
+              "http_status": 409
+            },
+            {
+              "code": "budget_unavailable",
+              "http_status": 429
+            },
+            {
+              "code": "step_inputs_mismatch",
+              "http_status": 409,
+              "details_field": [
+                "model_digest"
+              ]
+            },
+            {
+              "code": "dev_channel_forbidden_formal_instance",
+              "http_status": 409
+            }
+          ],
+          "claim_recheck": {
+            "rechecks": [
+              "role_format",
+              "instance",
+              "trial_exists",
+              "trial_stopped",
+              "record_exists",
+              "world_not_finished",
+              "source_revoked",
+              "balance"
+            ],
+            "writes": 0,
+            "paid": false
+          },
+          "reserve_txn_recheck": [
+            "no_stop_trial_record"
+          ]
+        },
+        "read_holdout": {
+          "order": [
+            "replay",
+            "role_format",
+            "trial_exists",
+            "read_condition"
+          ],
+          "errors": [
+            {
+              "code": "forbidden",
+              "http_status": 403
+            },
+            {
+              "code": "invalid_input",
+              "http_status": 400
+            },
+            {
+              "code": "not_found",
+              "http_status": 404
+            },
+            {
+              "code": "meta_round_not_finished",
+              "http_status": 409
+            },
+            {
+              "code": "conflict",
+              "http_status": 409
+            }
+          ]
+        },
+        "stop_trial": {
+          "order": [
+            "replay",
+            "role_format",
+            "trial_exists",
+            "trial_stopped"
+          ],
+          "errors": [
+            {
+              "code": "forbidden",
+              "http_status": 403
+            },
+            {
+              "code": "invalid_input",
+              "http_status": 400
+            },
+            {
+              "code": "not_found",
+              "http_status": 404
+            },
+            {
+              "code": "conflict",
+              "http_status": 409
+            }
+          ]
+        }
+      },
+      "read_condition": "走完且留出记录齐全，或已提前停止",
+      "result_orders": {
+        "incomplete_and_records": [
+          "origin_first",
+          "round",
+          "fixed_evolving_random"
+        ],
+        "source_closure": "同世界依赖次序；改进器世界按字节升序"
+      },
+      "cleared_content_read": {
+        "code": "source_revoked",
+        "http_status": 409
+      }
+    },
+    {
+      "name": "exploration.step",
+      "plane": "Dispatch",
+      "principals": [
+        "Admin"
+      ],
+      "execution": "AsyncJob",
+      "paid_policy": "Always",
+      "request_schema": "schemas/exploration-step.v1.request.schema.json",
+      "result_schemas": [
+        "schemas/meta-job-results.schema.json"
+      ],
+      "private_input_schema": "../n10a-dev-channel/schemas/management-private-input.v2.schema.json",
+      "anchors": [
+        "plan2:RV-34",
+        "plan2:RV-126",
+        "plan2:D-123"
+      ],
+      "order": [
+        "replay",
+        "role_format_world",
+        "trial_stopped",
+        "instance",
+        "depth_and_group_limit",
+        "source_revoked",
+        "watermark",
+        "decision_round",
+        "inputs_match",
+        "in_use_content",
+        "lineage_limit",
+        "accept_and_queue",
+        "claim_recheck"
+      ],
+      "claim_recheck": {
+        "rechecks": [
+          "depth_and_group_limit",
+          "source_revoked",
+          "watermark",
+          "decision_round",
+          "inputs_match",
+          "in_use_content(stored)",
+          "lineage_limit"
+        ],
+        "also": "world_ledger_group",
+        "failure": {
+          "job_state": "failed",
+          "nodes": 0,
+          "reservations": 0
+        }
+      },
+      "recover_action": "受理或认领时算出即按损坏处理：409 conflict，零写入、零付费",
+      "deepen_parent_without_candidate": "按损坏处理：409 conflict",
+      "action_kinds_phase2": [
+        "widen",
+        "deepen"
+      ],
+      "errors": [
+        {
+          "code": "forbidden",
+          "http_status": 403
+        },
+        {
+          "code": "invalid_input",
+          "http_status": 400
+        },
+        {
+          "code": "invalid_input",
+          "http_status": 400,
+          "when": [
+            "too_many_sources"
+          ],
+          "details_keys": [
+            "limit_name",
+            "limit",
+            "actual"
+          ],
+          "limit_name": [
+            "step_sources",
+            "reflection_batch_traces"
+          ]
+        },
+        {
+          "code": "not_found",
+          "http_status": 404
+        },
+        {
+          "code": "dev_channel_forbidden_formal_instance",
+          "http_status": 409
+        },
+        {
+          "code": "meta_depth_reached",
+          "http_status": 409
+        },
+        {
+          "code": "meta_group_limit_reached",
+          "http_status": 409
+        },
+        {
+          "code": "source_revoked",
+          "http_status": 409
+        },
+        {
+          "code": "revoke_watermark_changed",
+          "http_status": 409
+        },
+        {
+          "code": "stale_decision_round",
+          "http_status": 409
+        },
+        {
+          "code": "step_inputs_mismatch",
+          "http_status": 409,
+          "details_field": [
+            "control_sources",
+            "control_stage_plan",
+            "control_billing_scope",
+            "development_tasks",
+            "improver_patch",
+            "model_digest",
+            "edit_template.<field>"
+          ]
+        },
+        {
+          "code": "trace_content_in_use",
+          "http_status": 409
+        },
+        {
+          "code": "development_control_code_changed",
+          "http_status": 409
+        },
+        {
+          "code": "zero_skill_bundle_missing",
+          "http_status": 409
+        },
+        {
+          "code": "lineage_limit_exceeded",
+          "http_status": 409,
+          "details_keys": [
+            "limit_name",
+            "limit",
+            "actual"
+          ],
+          "limit_name": [
+            "lineage_depth",
+            "lineage_sources"
+          ]
+        },
+        {
+          "code": "meta_trial_stopped",
+          "http_status": 409
+        },
+        {
+          "code": "conflict",
+          "http_status": 409
+        },
+        {
+          "code": "parent_ambiguous",
+          "http_status": 409
+        }
+      ],
+      "job_errors": [
+        {
+          "code": "source_revoked",
+          "job_state": "failed"
+        },
+        {
+          "code": "revoke_watermark_changed",
+          "job_state": "failed"
+        },
+        {
+          "code": "development_control_code_changed",
+          "job_state": "failed"
+        },
+        {
+          "code": "ledger_call_missing",
+          "job_state": "failed",
+          "phase": "claim"
+        },
+        {
+          "code": "foreign_ledger_call",
+          "job_state": "failed",
+          "phase": "claim"
+        },
+        {
+          "code": "ledger_call_missing",
+          "job_state": "blocked",
+          "phase": "finish"
+        },
+        {
+          "code": "foreign_ledger_call",
+          "job_state": "blocked",
+          "phase": "finish"
+        },
+        {
+          "code": "routing_service_retired",
+          "job_state": "failed"
+        },
+        {
+          "code": "routing_service_code_changed",
+          "job_state": "failed"
+        },
+        {
+          "code": "stale_decision_round",
+          "job_state": "failed",
+          "when": [
+            "execution_start_decision_differs"
+          ],
+          "dispatches": 0
+        },
+        {
+          "code": "conflict",
+          "job_state": "failed",
+          "when": [
+            "global_quota_full_in_claim_txn"
+          ],
+          "nodes": 0,
+          "reservations": 0,
+          "details": "写明名额项"
+        },
+        {
+          "code": "conflict",
+          "job_state": "failed",
+          "when": [
+            "deterministic_diagnostic_reused",
+            "policy_digest_differs_from_world"
+          ]
+        },
+        {
+          "code": "step_inputs_mismatch",
+          "job_state": "failed",
+          "when": [
+            "pre_reservation_recheck"
+          ],
+          "details_field": [
+            "development_tasks"
+          ]
+        }
+      ],
+      "terminal_listing": {
+        "content_mismatched_ledger_row": "两类终态清单各列一次并带 mismatch",
+        "also_lists": [
+          "world_id",
+          "node_id"
+        ]
+      },
+      "reserve_txn_recheck": [
+        "no_stop_trial_record"
+      ]
+    }
+  ],
+  "existing_operation_checks": [
+    {
+      "name": "exploration.start",
+      "anchors": [
+        "plan2:RV-35",
+        "plan2:A4-11"
+      ],
+      "errors": [
+        {
+          "code": "step_inputs_mismatch",
+          "http_status": 409,
+          "details_field": [
+            "policy"
+          ]
+        }
+      ],
+      "rechecked_in_write_txn": true
+    }
+  ],
+  "output_digest_hidden_when": {
+    "call_record_stage": "meta_evaluation",
+    "view_field_added": false
+  },
+  "step_terminal_classes": [
+    "improver_candidate_won",
+    "improver_candidate_not_better",
+    "improver_candidate_unscored",
+    "improver_content_rejected",
+    "improver_content_unchanged"
+  ],
+  "node_quality_micros": {
+    "formula": "clamp(floor(sum(score_v2_micros)/world_count)+100000, 0, 1000000)",
+    "rounding": "toward_negative_infinity",
+    "vector": "vectors/node-quality.json"
+  },
+  "evidence_labels_added": [
+    "replay_verified"
+  ],
+  "model_stages_added": [
+    {
+      "model_stage": "propose_improver",
+      "budget_stage": "meta_evaluation"
+    }
+  ]
+}

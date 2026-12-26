@@ -1,0 +1,201 @@
+{
+ "schema": "rsia.norms.catalogs.v1",
+ "catalogs": [
+  {
+   "name": "config_precedence_a4_generator.v1",
+   "profile_id": "config_precedence.v1",
+   "anchors": [
+    "plan2:D-89",
+    "plan2:D-123",
+    "plan2:RV-39",
+    "plan2:RV-124",
+    "plan2:A4-02"
+   ],
+   "cluster_list": {
+    "in_this_package": false,
+    "source_file": "crates/evo-core/src/evaluation/config_precedence_a4_catalog.rs"
+   },
+   "tasks_per_cluster": 1,
+   "task_id_equals_cluster_id": true,
+   "min_clusters": {
+    "Development": 27,
+    "AcceptanceEpoch": 24
+   },
+   "slice_purpose": {
+    "s0_task_family": "Development",
+    "development": "Development",
+    "holdout": "AcceptanceEpoch"
+   },
+   "cross_catalog": [
+    {
+     "with": "config_precedence.v1",
+     "rule": "no_purpose_swap",
+     "purposes": [
+      "Development",
+      "AcceptanceEpoch"
+     ],
+     "x-note": "两个方向都不许换用途"
+    }
+   ],
+   "entries": [
+    {
+     "entry": "development.control.register",
+     "field": "control.task_selectors",
+     "purposes": [
+      "Development"
+     ]
+    },
+    {
+     "entry": "development_evaluators",
+     "purposes": [
+      "Development"
+     ]
+    },
+    {
+     "entry": "meta.start",
+     "action": "run_holdout",
+     "purposes": [
+      "AcceptanceEpoch"
+     ],
+     "task_text": "服务端内部生成"
+    }
+   ],
+   "refusals": [
+    {
+     "entry": "development.control.register",
+     "when": "acceptance_epoch_cluster_submitted",
+     "via": [
+      "control.task_selectors",
+      "control.task_pool"
+     ],
+     "code": "invalid_input",
+     "http_status": 400
+    },
+    {
+     "entry": "development.control.register",
+     "when": "selector_not_development",
+     "code": "invalid_input",
+     "http_status": 400,
+     "details": {
+      "field": "task_selectors"
+     }
+    },
+    {
+     "entry": "meta.start",
+     "action": "open_trial",
+     "when": "profile_digest_not_found",
+     "code": "invalid_input",
+     "http_status": 400,
+     "details": {
+      "field": "preregistration.profile_digest"
+     },
+     "writes": 0
+    },
+    {
+     "entry": "meta.start",
+     "action": "open_trial",
+     "when": "fixed_value_or_recompute_input_invalid",
+     "includes": [
+      "seed",
+      "shape",
+      "schema_version",
+      "clusters_insufficient"
+     ],
+     "code": "invalid_input",
+     "http_status": 400,
+     "writes": 0
+    },
+    {
+     "entry": "meta.start",
+     "action": "open_trial",
+     "when": "slices_overlap_or_holdout_shared_or_recompute_mismatch",
+     "code": "conflict",
+     "http_status": 409,
+     "writes": 0
+    }
+   ],
+   "merge_cases": [
+    "fixture_seed_preregister_succeeds",
+    "fixture_seed_validate_against_passes",
+    "one_task_per_cluster",
+    "both_purposes_meet_min_clusters"
+   ],
+   "x-note": "扩充层组合会改现行目录摘要，旧开发控制须重登记"
+  },
+  {
+   "name": "config_precedence_promotion_generator.v1",
+   "profile_id": "config_precedence.v1",
+   "anchors": [
+    "plan2:D-88",
+    "plan2:LC-06b"
+   ],
+   "cluster_list": {
+    "in_this_package": false
+   },
+   "tasks_per_cluster": 1,
+   "min_clusters": {
+    "AcceptanceEpoch": {
+     "formula": "n * M",
+     "n": {
+      "value": 177,
+      "initial_value": true,
+      "meaning": "首次晋级实验样本数"
+     },
+     "M": {
+      "value": 1,
+      "initial_value": true,
+      "meaning": "本目录供应的尝试次数"
+     }
+    }
+   },
+   "all_clusters_purpose": "AcceptanceEpoch",
+   "anchor_tasks": "另出，不占本目录的簇",
+   "multiple_attempts": "按种子次序每 n 簇供一次，互不重叠",
+   "cluster_reuse": {
+    "across_tickets": false,
+    "voided_ticket_counts_as_used": true,
+    "when_exhausted": "须新的目录版本"
+   },
+   "cross_catalog": [
+    {
+     "with": [
+      "config_precedence.v1",
+      "config_precedence_a4_generator.v1"
+     ],
+     "rule": "no_shared_cluster_name",
+     "compare_by": "cluster_digest",
+     "regardless_of_purpose": true
+    },
+    {
+     "with": "later_catalogs",
+     "rule": "must_not_include_these_clusters"
+    }
+   ],
+   "entries": [
+    {
+     "entry": "LC-06b",
+     "purposes": [
+      "AcceptanceEpoch"
+     ],
+     "task_text": "承载进程内按目录与种子生成",
+     "request_carries_task_text": false
+    }
+   ],
+   "refusals": [
+    {
+     "entry": "development.control.register",
+     "when": "selector_not_development",
+     "code": "invalid_input",
+     "http_status": 400,
+     "details": {
+      "field": "task_selectors"
+     }
+    }
+   ],
+   "merge_cases": [
+    "no_cluster_name_overlap_with_other_catalogs",
+    "fixture_seed_yields_n_distinct_clusters"
+   ]
+  }
+ ]
+}

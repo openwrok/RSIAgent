@@ -1,0 +1,546 @@
+{
+  "task": "n10b-meta-trial",
+  "source": {
+    "spec_sha256": [
+      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
+      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
+    ],
+    "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
+  },
+  "items": [
+    {
+      "id": "n10b-derived-replay.v1",
+      "path": "schemas/derived-replay.v1.schema.json",
+      "sha256": "17f1fdd16f3699cb3bd7e8434b6d43aba1d37a578b009971dd6e9302254b791c",
+      "anchors": [
+        "plan2:RV-34",
+        "plan2:UV-24",
+        "plan2:A4-04"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/derived-replay.v1.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-exploration-step.v1.request",
+      "path": "schemas/exploration-step.v1.request.schema.json",
+      "sha256": "1d4e7b40acd6bad9675b4bb7d5e6736f2927214203f03b182dbfe2142281a4a3",
+      "anchors": [
+        "plan2:RV-34",
+        "plan2:RV-126",
+        "plan2:D-123"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/exploration-step.v1.request.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-improver-content.v2",
+      "path": "schemas/improver-content.v2.schema.json",
+      "sha256": "e0eca5a7aa58249df8c787a56f178dea7ef4fe14ac9e08ad56d3d1ecdad0a54f",
+      "anchors": [
+        "plan2:RV-129"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/improver-content.v2.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-improver-evidence.v1",
+      "path": "schemas/improver-evidence.v1.schema.json",
+      "sha256": "0cb5e2ce272fa3f8838014add708703b8c19b8878420f7e57ba1cbe065305f0a",
+      "anchors": [
+        "plan2:RV-34",
+        "plan2:A4-02"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/improver-evidence.v1.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-improver-step.request",
+      "path": "schemas/improver-step.request.schema.json",
+      "sha256": "847f3b576347540f244691d41c311647b85fcd0e3e7b7731cefb3df4f023a4f7",
+      "anchors": [
+        "plan2:RV-34"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/improver-step.request.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-improver-task.v1",
+      "path": "schemas/improver-task.v1.schema.json",
+      "sha256": "d3924481ce24641134a07e125a04f66d53492854ee33014571d1ac0130802c3e",
+      "anchors": [
+        "plan2:RV-34"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/improver-task.v1.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-meta-holdout-job-results",
+      "path": "schemas/meta-holdout-job-results.schema.json",
+      "sha256": "e786baab9d9b99e942c383fa5a71dfe31e1972d17666e8ecdb1f34970adf1610",
+      "anchors": [
+        "plan2:RV-117",
+        "plan2:A4-07"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/meta-holdout-job-results.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-meta-holdout.v1",
+      "path": "schemas/meta-holdout.v1.schema.json",
+      "sha256": "bdbb071064b7a9445a5662d18c266e0f86108370cf663b8eeb1ad4a12c6d7435",
+      "anchors": [
+        "plan2:RV-117",
+        "plan2:A4-07"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/meta-holdout.v1.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-meta-job-results",
+      "path": "schemas/meta-job-results.schema.json",
+      "sha256": "1d1983ffda05a88f4fb3cb2b4ae73b85f414dc4a9f1399c73346234c8efccac0",
+      "anchors": [
+        "plan2:RV-127"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/meta-job-results.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-meta-registration.v1",
+      "path": "schemas/meta-registration.v1.schema.json",
+      "sha256": "0c6cf5f3104fb72b28b5b469f6350620c74f0dcc53393decca3eba7e522352ee",
+      "anchors": [
+        "plan2:RV-124",
+        "plan2:D-112",
+        "plan2:A4-07"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/meta-registration.v1.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-meta-registration-supplement.v1",
+      "path": "schemas/meta-registration-supplement.v1.schema.json",
+      "sha256": "3d1c48ba9614a6cfce1838a3b3a9be840956e835613cbe69118a47dfe2d9afa1",
+      "anchors": [
+        "plan2:RV-124",
+        "plan2:A4-07"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/meta-registration-supplement.v1.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-meta-start-holdout.v2.request",
+      "path": "schemas/meta-start-holdout.v2.request.schema.json",
+      "sha256": "d7c831d4756341588b29e9451061bf37c02107b5f57e0dda99b4dd2b8a463d66",
+      "anchors": [
+        "plan2:RV-117",
+        "plan2:A4-07"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/meta-start-holdout.v2.request.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-meta-start.v2.request",
+      "path": "schemas/meta-start.v2.request.schema.json",
+      "sha256": "e33843ee1656909f03057c6e0c4b4b449b12582525ece89f9178724f014bec1d",
+      "anchors": [
+        "plan2:RV-117",
+        "plan2:RV-125",
+        "plan2:D-123",
+        "plan2:A4-01"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/meta-start.v2.request.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-meta-stream-preregistration.v1",
+      "path": "schemas/meta-stream-preregistration.v1.schema.json",
+      "sha256": "9437b4e185deee3ce92485914ef0a4255229123664b9a2c24ebf3be47d8cff05",
+      "anchors": [
+        "plan2:RV-124",
+        "plan2:RV-39"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/meta-stream-preregistration.v1.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-meta-trial.v2",
+      "path": "schemas/meta-trial.v2.schema.json",
+      "sha256": "d7c4fcb3a2d4e1384f4dfd1c04141910bf79c1363ef1f20794b2467f62ef6c50",
+      "anchors": [
+        "plan2:RV-125",
+        "plan2:RV-127",
+        "plan2:D-123",
+        "plan2:A4-04"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/meta-trial.v2.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-s0-template",
+      "path": "schemas/s0-template.schema.json",
+      "sha256": "b66b9199c45bff88b33ebed9a3324048dd2389543b458a0f67bbf213f8ff2cac",
+      "anchors": [
+        "plan2:RV-34",
+        "plan2:D-123"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/schemas/s0-template.schema.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-vec-random-policy",
+      "path": "vectors/random-policy.json",
+      "sha256": "cc9d4d77fd65d9b16565e1b20e603b592557d93ba1ed18561db155735fdb5585",
+      "anchors": [
+        "plan2:RV-129",
+        "plan2:A4-01"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/vectors/random-policy.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-vec-derived-replay",
+      "path": "vectors/derived-replay-world.json",
+      "sha256": "affed7cde860af26fd0c2959d2c25454e0dda4799c1fb7db67e21743abdf3eee",
+      "anchors": [
+        "plan2:RV-34",
+        "plan2:A4-04"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/vectors/derived-replay-world.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-vec-identifiers",
+      "path": "vectors/identifiers.json",
+      "sha256": "ee44fc9845cf84277e1100c36d051e707ba19cde2296312e1f7878c35b1bc1c3",
+      "anchors": [
+        "plan2:RV-117",
+        "plan2:RV-127"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/vectors/identifiers.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-vec-two-generation",
+      "path": "vectors/two-generation-replay.json",
+      "sha256": "f98d61833352e2183381f979d14b998bd4c8a55872f7ed59317de6fc676b0dda",
+      "anchors": [
+        "plan2:RV-34",
+        "plan2:A4-04"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/vectors/two-generation-replay.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-vec-node-quality",
+      "path": "vectors/node-quality.json",
+      "sha256": "f2b691dc7c4d61867517a0ebe94fbecdcfffcfc228339d3c64e0c18cbe0a8990",
+      "anchors": [
+        "plan2:RV-34",
+        "plan2:A4-04"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/vectors/node-quality.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-operations",
+      "path": "operations.json",
+      "sha256": "3165c7e8533b3a913bf15a1a98fa13f5bea1501a01bfbb4c3d178af65641c802",
+      "anchors": [
+        "plan2:RV-34",
+        "plan2:RV-117",
+        "plan2:RV-125",
+        "plan2:D-123"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/operations.json",
+      "status": "candidate"
+    },
+    {
+      "id": "n10b-catalogs",
+      "path": "catalogs.json",
+      "sha256": "14b2a72dc7570f9b51d4ab68fe22a92de0312553ba2f6a322f29db3b723e4634",
+      "anchors": [
+        "plan2:D-88",
+        "plan2:D-89",
+        "plan2:D-123",
+        "plan2:RV-39",
+        "plan2:RV-124",
+        "plan2:A4-02",
+        "plan2:LC-06b"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/catalogs.json",
+      "status": "candidate"
+    }
+  ],
+  "pending": [
+    {
+      "id": "improver-output-contract-text",
+      "reason": "固定提示文字未写",
+      "blocked_by": "plan2:D-112"
+    },
+    {
+      "id": "a4-task-catalog",
+      "reason": "目录簇清单由实现 PR 放源码，不在本包",
+      "blocked_by": "plan2:RV-124"
+    },
+    {
+      "id": "compiler-derivation-vectors",
+      "reason": "派生向量待补",
+      "blocked_by": "plan2:D-123"
+    },
+    {
+      "id": "meta-stream-sampler-vector",
+      "reason": "仓内只收夹具种子用例，由承接目录的实现 PR 附",
+      "blocked_by": "plan2:RV-124"
+    },
+    {
+      "id": "replay-score-recompute",
+      "reason": "得分只经自写重放复算，未跑现行代码",
+      "blocked_by": "plan2:UV-24"
+    },
+    {
+      "id": "meta-trial-capacity",
+      "reason": "元试验记录的容量项未定，由 P2-10 定",
+      "blocked_by": "plan2:P2-10"
+    },
+    {
+      "id": "meta-registration-supplement-budget",
+      "reason": "补充登记 budget 内部字段未写，只限定为对象",
+      "blocked_by": "plan2:RV-124"
+    }
+  ],
+  "open_questions": [
+    {
+      "id": "n10b-q01",
+      "anchors": [
+        "plan2:RV-117"
+      ],
+      "question": "留出执行结果体的 tasks 是什么类型",
+      "readings": [
+        "整数计数",
+        "逐题数组"
+      ],
+      "resolution": "determined",
+      "handled_as": "返回整数计数，不带逐题内容与得分"
+    },
+    {
+      "id": "n10b-q02",
+      "anchors": [
+        "plan2:RV-117"
+      ],
+      "question": "读取结果的 records 与 incomplete 元素取什么形状",
+      "readings": [
+        "整条记录",
+        "子集投影"
+      ],
+      "resolution": "determined",
+      "handled_as": "已记录的给全条，其余每组轮给五项计数"
+    },
+    {
+      "id": "n10b-q03",
+      "anchors": [
+        "plan2:RV-125",
+        "plan2:D-123"
+      ],
+      "question": "流程记录各动作行的键何时为空",
+      "readings": [
+        "只写本动作相关键",
+        "流程级键逐行重复"
+      ],
+      "resolution": "determined",
+      "handled_as": "按动作分支约束各键空值，流程级键只在首行"
+    },
+    {
+      "id": "n10b-q04",
+      "anchors": [
+        "plan2:RV-125"
+      ],
+      "question": "记录里来源闭包的元素是什么形状",
+      "readings": [
+        "run id 字符串",
+        "带摘要的对象"
+      ],
+      "resolution": "determined",
+      "handled_as": "只存运行编号，顺序随世界依赖且不重复"
+    },
+    {
+      "id": "n10b-q05",
+      "anchors": [
+        "plan2:RV-34"
+      ],
+      "question": "提出步请求体的 bounds 形状与 action.kind 取值",
+      "readings": [
+        "按参数名的区间对象",
+        "区间数组"
+      ],
+      "resolution": "determined",
+      "handled_as": "区间与约束串写成常量，动作限两种取值"
+    },
+    {
+      "id": "n10b-q06",
+      "anchors": [
+        "plan2:RV-34"
+      ],
+      "question": "证据体各步字段的取值与空值规则",
+      "readings": [
+        "沿用节点状态对象",
+        "扁平字符串"
+      ],
+      "resolution": "determined",
+      "handled_as": "平铺字段；仅有效状态带得分，未结清花费留空"
+    },
+    {
+      "id": "n10b-q07",
+      "anchors": [
+        "plan2:RV-34"
+      ],
+      "question": "步函数请求的 request_id 怎样取",
+      "readings": [
+        "等于作业派发 id",
+        "等于模型请求 id"
+      ],
+      "resolution": "determined",
+      "handled_as": "按作业派生，不复用模型请求编号"
+    },
+    {
+      "id": "n10b-q08",
+      "anchors": [
+        "plan2:D-112"
+      ],
+      "question": "登记文件若干字符串字段用什么格式",
+      "readings": [
+        "沿用现行标识规则",
+        "另定格式"
+      ],
+      "resolution": "determined",
+      "handled_as": "编号、提交号与平台各按既有格式校验"
+    },
+    {
+      "id": "n10b-q09",
+      "anchors": [
+        "plan2:D-112"
+      ],
+      "question": "价格快照的必带键与未知键怎样处置",
+      "readings": [
+        "沿用示例全部键",
+        "只核单价"
+      ],
+      "resolution": "determined",
+      "handled_as": "沿用既有价格快照结构，不可为空、拒多余键"
+    },
+    {
+      "id": "n10b-q10",
+      "anchors": [
+        "plan2:D-123"
+      ],
+      "question": "首轮模板的 dependencies 取什么",
+      "readings": [
+        "取开发根引用",
+        "任意占位且被覆盖"
+      ],
+      "resolution": "determined",
+      "handled_as": "起点模板依赖必须为空数组"
+    },
+    {
+      "id": "n10b-q11",
+      "anchors": [
+        "plan2:RV-125"
+      ],
+      "question": "流程不存在等判定的码与次序",
+      "readings": [
+        "404 not_found",
+        "409 conflict"
+      ],
+      "resolution": "determined",
+      "handled_as": "固定共同判定次序，流程不存在回未找到"
+    },
+    {
+      "id": "n10b-q12",
+      "anchors": [
+        "plan2:RV-127"
+      ],
+      "question": "停止决策时结果体四个摘要是否为空",
+      "readings": [
+        "全部为空",
+        "机制摘要照填"
+      ],
+      "resolution": "determined",
+      "handled_as": "停止时节点与四个摘要全空，原因两选一"
+    },
+    {
+      "id": "n10b-q13",
+      "anchors": [
+        "plan2:RV-117"
+      ],
+      "question": "预算结算视图的隐藏条件落在哪里",
+      "readings": [
+        "按调用记录阶段判",
+        "按计费域判"
+      ],
+      "resolution": "determined",
+      "handled_as": "按调用记录阶段置空输出摘要，视图不加字段"
+    },
+    {
+      "id": "n10b-q14",
+      "anchors": [
+        "plan2:RV-34"
+      ],
+      "question": "证据段怎样放进模型请求结构",
+      "readings": [
+        "现行三段字段",
+        "另立请求类型"
+      ],
+      "resolution": "determined",
+      "handled_as": "沿用现行模型请求，输入固定三段带标签"
+    },
+    {
+      "id": "n10b-q15",
+      "anchors": [
+        "plan2:RV-117"
+      ],
+      "question": "自然停止是否算流程已停止而拒绝补做留出",
+      "readings": [
+        "只有人工停止才拒",
+        "两种停止都拒"
+      ],
+      "resolution": "determined",
+      "handled_as": "只有停止记录才拒绝补做留出"
+    },
+    {
+      "id": "n10b-q16",
+      "anchors": [
+        "plan2:D-121"
+      ],
+      "question": "meta.start 实例条件不满足时返回什么码",
+      "readings": [
+        "沿用开发态实例码",
+        "另定"
+      ],
+      "resolution": "determined",
+      "handled_as": "三动作返开发态实例码（409）"
+    },
+    {
+      "id": "n10b-q17",
+      "anchors": [
+        "plan2:RV-124"
+      ],
+      "question": "登记文件里放行排序按什么判",
+      "readings": [
+        "看 models.ranking",
+        "另立字段"
+      ],
+      "resolution": "determined",
+      "handled_as": "models.ranking 非 null 才含排序契约"
+    }
+  ],
+  "notes": [
+    {
+      "id": "s0-simulation-online-only",
+      "anchors": [
+        "plan2:D-123"
+      ],
+      "source": "crates/evo-engine/src/exploration.rs:1149-1175@df5fc78",
+      "text": "只收 online；源码对 offline 且宽度为 1 不报错，以本条为准"
+    }
+  ]
+}

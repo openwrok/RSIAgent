@@ -1,0 +1,195 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:n10b:meta-holdout-job-results",
+  "title": "meta-holdout-job-results",
+  "x-anchors": [
+    "plan2:RV-117",
+    "plan2:A4-07"
+  ],
+  "x-before-implementation": {
+    "status": 400,
+    "code": "invalid_input",
+    "details_field": "action",
+    "writes": 0,
+    "paid_calls": 0
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "result",
+        "record_id",
+        "trial_id",
+        "group",
+        "round",
+        "tasks"
+      ],
+      "properties": {
+        "result": {
+          "const": "meta_holdout_recorded"
+        },
+        "record_id": {
+          "type": "string",
+          "maxLength": 36,
+          "pattern": "^mho-[0-9a-f]{32}$"
+        },
+        "trial_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "x-maxBytes": 64,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "group": {
+          "enum": [
+            "origin",
+            "fixed",
+            "evolving",
+            "random"
+          ]
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "tasks": {
+          "type": "integer",
+          "const": 8,
+          "x-note": "题目计数"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "result",
+        "trial_id",
+        "stopped_by",
+        "records",
+        "incomplete"
+      ],
+      "properties": {
+        "result": {
+          "const": "meta_holdout_read"
+        },
+        "trial_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "x-maxBytes": 64,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "stopped_by": {
+          "enum": [
+            "stop_trial",
+            "completed"
+          ]
+        },
+        "records": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:rsia:n10b:meta-holdout.v1"
+          },
+          "maxItems": 10
+        },
+        "incomplete": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "group",
+              "round",
+              "settled_calls",
+              "unsettled_calls",
+              "settled_cost_micros"
+            ],
+            "properties": {
+              "group": {
+                "enum": [
+                  "origin",
+                  "fixed",
+                  "evolving",
+                  "random"
+                ]
+              },
+              "round": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3
+              },
+              "settled_calls": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 8
+              },
+              "unsettled_calls": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 8
+              },
+              "settled_cost_micros": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "group": {
+                      "const": "origin"
+                    }
+                  },
+                  "required": [
+                    "group"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "round": {
+                      "const": 0
+                    }
+                  }
+                },
+                "else": {
+                  "properties": {
+                    "round": {
+                      "minimum": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "x-note": "次序见 operations.json",
+          "maxItems": 10
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "stopped_by": {
+                "const": "completed"
+              }
+            },
+            "required": [
+              "stopped_by"
+            ]
+          },
+          "then": {
+            "properties": {
+              "incomplete": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,346 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:n10b:meta-start.v2.request",
+  "title": "meta-start.v2.request",
+  "x-anchors": [
+    "plan2:RV-117",
+    "plan2:RV-125",
+    "plan2:D-123",
+    "plan2:A4-01"
+  ],
+  "x-note": "计费域互异等跨字段判定见 operations.json",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "request_key",
+        "action",
+        "trial_id",
+        "registration_sha256",
+        "preregistration",
+        "stream_seq",
+        "s0_template",
+        "groups",
+        "meta_billing_scope"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.management.meta_start.v2"
+        },
+        "request_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "action": {
+          "const": "open_trial"
+        },
+        "trial_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "x-maxBytes": 64,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "registration_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "preregistration": {
+          "$ref": "urn:rsia:n10b:meta-stream-preregistration.v1"
+        },
+        "stream_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "s0_template": {
+          "$ref": "urn:rsia:n10b:s0-template"
+        },
+        "groups": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "group",
+              "billing_scope"
+            ],
+            "properties": {
+              "group": {
+                "enum": [
+                  "fixed",
+                  "evolving",
+                  "random"
+                ]
+              },
+              "billing_scope": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "x-maxBytes": 128,
+                "pattern": "^[A-Za-z0-9_.:-]+$"
+              }
+            }
+          },
+          "allOf": [
+            {
+              "contains": {
+                "properties": {
+                  "group": {
+                    "const": "fixed"
+                  }
+                },
+                "required": [
+                  "group"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "properties": {
+                  "group": {
+                    "const": "evolving"
+                  }
+                },
+                "required": [
+                  "group"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "properties": {
+                  "group": {
+                    "const": "random"
+                  }
+                },
+                "required": [
+                  "group"
+                ]
+              }
+            }
+          ]
+        },
+        "meta_billing_scope": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "request_key",
+        "action",
+        "trial_id",
+        "group",
+        "round",
+        "subject",
+        "source_selection_ref"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.management.meta_start.v2"
+        },
+        "request_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "action": {
+          "const": "open_world"
+        },
+        "trial_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "x-maxBytes": 64,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "group": {
+          "enum": [
+            "fixed",
+            "evolving",
+            "random"
+          ]
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        "subject": {
+          "enum": [
+            "skill",
+            "improver"
+          ]
+        },
+        "source_selection_ref": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 73,
+              "pattern": "^optgrant-[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "subject": {
+                "const": "improver"
+              }
+            },
+            "required": [
+              "subject"
+            ]
+          },
+          "then": {
+            "properties": {
+              "group": {
+                "const": "evolving"
+              },
+              "round": {
+                "enum": [
+                  1,
+                  3
+                ]
+              },
+              "source_selection_ref": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source_selection_ref": {
+                "type": "string",
+                "maxLength": 73,
+                "pattern": "^optgrant-[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "request_key",
+        "action",
+        "trial_id",
+        "world_id",
+        "node_id"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.management.meta_start.v2"
+        },
+        "request_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "action": {
+          "const": "register_improver"
+        },
+        "trial_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "x-maxBytes": 64,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "world_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "node_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "$ref": "urn:rsia:n10b:meta-start-holdout.v2.request"
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "request_key",
+        "action",
+        "trial_id",
+        "reason"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.management.meta_start.v2"
+        },
+        "request_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "action": {
+          "const": "stop_trial"
+        },
+        "trial_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "x-maxBytes": 64,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "reason": {
+          "enum": [
+            "revoked",
+            "budget_exhausted",
+            "infrastructure",
+            "operator_decision"
+          ]
+        }
+      }
+    }
+  ]
+}

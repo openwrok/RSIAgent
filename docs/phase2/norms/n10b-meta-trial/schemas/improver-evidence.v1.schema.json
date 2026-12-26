@@ -1,0 +1,136 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:n10b:improver-evidence.v1",
+  "title": "improver-evidence.v1",
+  "x-anchors": [
+    "plan2:RV-34",
+    "plan2:A4-02"
+  ],
+  "x-note": "请求 input 第 3 段，label=improver-evidence",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "worlds"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.a4.improver_evidence.v1"
+    },
+    "worlds": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "round",
+          "baseline_quality_micros",
+          "steps"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          },
+          "baseline_quality_micros": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action_seq",
+                "parent_action_seq",
+                "status",
+                "quality_micros",
+                "cost_micros"
+              ],
+              "properties": {
+                "action_seq": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "parent_action_seq": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "status": {
+                  "enum": [
+                    "valid",
+                    "hard_failure",
+                    "usage_uncertain"
+                  ]
+                },
+                "quality_micros": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 1000000
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "cost_micros": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "status": {
+                        "const": "valid"
+                      }
+                    },
+                    "required": [
+                      "status"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "quality_micros": {
+                        "type": "integer"
+                      }
+                    }
+                  },
+                  "else": {
+                    "properties": {
+                      "quality_micros": {
+                        "type": "null"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

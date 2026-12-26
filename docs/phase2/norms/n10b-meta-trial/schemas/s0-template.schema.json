@@ -1,0 +1,250 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:n10b:s0-template",
+  "title": "s0-template",
+  "x-anchors": [
+    "plan2:RV-34",
+    "plan2:D-123"
+  ],
+  "x-source": "crates/evo-engine/src/exploration.rs:2481@df5fc78",
+  "x-note": "现行世界结构加首轮限制；起点无来源",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "approved_parent_digest",
+    "context_signature",
+    "parent_skill_digest",
+    "parent_bundle_digest",
+    "environment_digest",
+    "model_digest",
+    "tools_digest",
+    "grader_digest",
+    "rules_digest",
+    "source_watermark",
+    "caps",
+    "policy",
+    "simulation",
+    "root_opportunities",
+    "dependencies",
+    "successor_cost_upper_micros",
+    "initial_baseline_quality_micros",
+    "remaining_root_micros",
+    "remaining_recovery_dispatches",
+    "state",
+    "node_ids",
+    "dispatch_ids",
+    "history_ids",
+    "current_branch_focus_actions",
+    "decision_round",
+    "waits"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.exploration_world.v1"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+$"
+    },
+    "approved_parent_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "context_signature": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "parent_skill_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "parent_bundle_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "environment_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "model_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "tools_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "grader_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "rules_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "source_watermark": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "caps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "w_online",
+        "max_nodes",
+        "max_depth",
+        "max_repair_dispatches_per_episode"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.exploration_caps.v1"
+        },
+        "w_online": {
+          "const": 1
+        },
+        "max_nodes": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 8
+        },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "max_repair_dispatches_per_episode": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "policy": {
+      "const": {
+        "schema_version": "rsia.elastic_priority.v1",
+        "significant_gain_micros": 20000,
+        "stagnation_abs_gain_micros": 5000,
+        "stagnation_window": 2,
+        "max_focus_actions": 2,
+        "fairness_wait_rounds": 4
+      }
+    },
+    "simulation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "online"
+      ],
+      "properties": {
+        "online": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "fixed_seed"
+          ],
+          "properties": {
+            "fixed_seed": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "root_opportunities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "root_slot",
+          "branch_seq",
+          "action_seq",
+          "estimated_cost_upper_micros"
+        ],
+        "properties": {
+          "root_slot": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "branch_seq": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "action_seq": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 999999
+          },
+          "estimated_cost_upper_micros": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "dependencies": {
+      "type": "array",
+      "maxItems": 0
+    },
+    "successor_cost_upper_micros": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "initial_baseline_quality_micros": {
+      "const": 0
+    },
+    "remaining_root_micros": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "remaining_recovery_dispatches": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    },
+    "state": {
+      "const": "collecting"
+    },
+    "node_ids": {
+      "type": "array",
+      "maxItems": 0
+    },
+    "dispatch_ids": {
+      "type": "array",
+      "maxItems": 0
+    },
+    "history_ids": {
+      "type": "array",
+      "maxItems": 0
+    },
+    "current_branch_seq": {
+      "type": "null"
+    },
+    "current_branch_focus_actions": {
+      "const": 0
+    },
+    "decision_round": {
+      "const": 0
+    },
+    "waits": {
+      "type": "array",
+      "maxItems": 0
+    }
+  }
+}

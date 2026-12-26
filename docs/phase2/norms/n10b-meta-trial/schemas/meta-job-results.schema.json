@@ -1,0 +1,492 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:n10b:meta-job-results",
+  "title": "meta-job-results",
+  "x-anchors": [
+    "plan2:RV-127"
+  ],
+  "x-source": "crates/evo-storage/src/lib.rs:549@df5fc78",
+  "x-note": "ManagementResultV2 的封闭变体",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "result",
+        "record_id",
+        "trial_id",
+        "action",
+        "world_id",
+        "outcome",
+        "mechanism_used_to_propose",
+        "mechanism_used_to_select",
+        "candidate_digest",
+        "approved_parent_digest"
+      ],
+      "properties": {
+        "result": {
+          "const": "meta_trial_recorded"
+        },
+        "record_id": {
+          "type": "string",
+          "maxLength": 36,
+          "pattern": "^mtr-[0-9a-f]{32}$"
+        },
+        "trial_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "x-maxBytes": 64,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "action": {
+          "enum": [
+            "open_trial",
+            "open_world",
+            "register_improver",
+            "stop_trial"
+          ]
+        },
+        "world_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "enum": [
+                "improver_registered",
+                "no_improver_change",
+                "revoked",
+                "budget_exhausted",
+                "infrastructure",
+                "operator_decision"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mechanism_used_to_propose": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mechanism_used_to_select": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "candidate_digest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "approved_parent_digest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "open_trial"
+              }
+            },
+            "required": [
+              "action"
+            ]
+          },
+          "then": {
+            "properties": {
+              "world_id": {
+                "type": "null"
+              },
+              "outcome": {
+                "type": "null"
+              },
+              "mechanism_used_to_propose": {
+                "type": "null"
+              },
+              "mechanism_used_to_select": {
+                "type": "null"
+              },
+              "candidate_digest": {
+                "type": "null"
+              },
+              "approved_parent_digest": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "open_world"
+              }
+            },
+            "required": [
+              "action"
+            ]
+          },
+          "then": {
+            "properties": {
+              "world_id": {
+                "type": "string"
+              },
+              "outcome": {
+                "type": "null"
+              },
+              "mechanism_used_to_propose": {
+                "type": "null"
+              },
+              "mechanism_used_to_select": {
+                "type": "null"
+              },
+              "candidate_digest": {
+                "type": "null"
+              },
+              "approved_parent_digest": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "register_improver"
+              }
+            },
+            "required": [
+              "action"
+            ]
+          },
+          "then": {
+            "properties": {
+              "world_id": {
+                "type": "string"
+              },
+              "outcome": {
+                "enum": [
+                  "improver_registered",
+                  "no_improver_change"
+                ]
+              },
+              "approved_parent_digest": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "register_improver"
+              },
+              "outcome": {
+                "const": "improver_registered"
+              }
+            },
+            "required": [
+              "action",
+              "outcome"
+            ]
+          },
+          "then": {
+            "properties": {
+              "mechanism_used_to_propose": {
+                "type": "string"
+              },
+              "mechanism_used_to_select": {
+                "type": "string"
+              },
+              "candidate_digest": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "register_improver"
+              },
+              "outcome": {
+                "const": "no_improver_change"
+              }
+            },
+            "required": [
+              "action",
+              "outcome"
+            ]
+          },
+          "then": {
+            "oneOf": [
+              {
+                "properties": {
+                  "mechanism_used_to_propose": {
+                    "type": "null"
+                  },
+                  "mechanism_used_to_select": {
+                    "type": "null"
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "mechanism_used_to_propose": {
+                    "type": "string"
+                  },
+                  "mechanism_used_to_select": {
+                    "type": "string"
+                  }
+                }
+              }
+            ],
+            "properties": {
+              "candidate_digest": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "stop_trial"
+              }
+            },
+            "required": [
+              "action"
+            ]
+          },
+          "then": {
+            "properties": {
+              "world_id": {
+                "type": "null"
+              },
+              "outcome": {
+                "enum": [
+                  "revoked",
+                  "budget_exhausted",
+                  "infrastructure",
+                  "operator_decision"
+                ]
+              },
+              "mechanism_used_to_propose": {
+                "type": "null"
+              },
+              "mechanism_used_to_select": {
+                "type": "null"
+              },
+              "candidate_digest": {
+                "type": "null"
+              },
+              "approved_parent_digest": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "result",
+        "world_id",
+        "decision_round",
+        "node_id",
+        "stop_reason",
+        "mechanism_used_to_propose",
+        "mechanism_used_to_select",
+        "candidate_digest",
+        "approved_parent_digest"
+      ],
+      "properties": {
+        "result": {
+          "const": "exploration_stepped"
+        },
+        "world_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "decision_round": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "node_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stop_reason": {
+          "anyOf": [
+            {
+              "enum": [
+                "no_legal_action_with_authorized_cost",
+                "world_not_collecting"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mechanism_used_to_propose": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mechanism_used_to_select": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "candidate_digest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "approved_parent_digest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "node_id": {
+              "type": "string"
+            },
+            "stop_reason": {
+              "type": "null"
+            },
+            "mechanism_used_to_propose": {
+              "type": "string"
+            },
+            "mechanism_used_to_select": {
+              "type": "string"
+            },
+            "approved_parent_digest": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "properties": {
+            "node_id": {
+              "type": "null"
+            },
+            "stop_reason": {
+              "type": "string"
+            },
+            "mechanism_used_to_propose": {
+              "type": "null"
+            },
+            "mechanism_used_to_select": {
+              "type": "null"
+            },
+            "candidate_digest": {
+              "type": "null"
+            },
+            "approved_parent_digest": {
+              "type": "null"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

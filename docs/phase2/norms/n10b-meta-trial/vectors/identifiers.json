@@ -1,0 +1,93 @@
+{
+  "x-anchors": [
+    "plan2:RV-117",
+    "plan2:RV-127"
+  ],
+  "cases": [
+    {
+      "kind": "meta_trial_record_id",
+      "input": {
+        "schema_version": "rsia.meta_trial.v2",
+        "seq": 1,
+        "trial_id": "a4-vec"
+      },
+      "value": "mtr-2588a11f6cdf4f31466300c817f76ac8"
+    },
+    {
+      "kind": "meta_trial_record_id",
+      "input": {
+        "schema_version": "rsia.meta_trial.v2",
+        "seq": 2,
+        "trial_id": "a4-vec"
+      },
+      "value": "mtr-cffc275a4ef5b85ed7db68f9f6b8f820"
+    },
+    {
+      "kind": "meta_trial_record_id",
+      "input": {
+        "schema_version": "rsia.meta_trial.v2",
+        "seq": 15,
+        "trial_id": "a4-vec"
+      },
+      "value": "mtr-baba70226748127e7de6a43be5734715"
+    },
+    {
+      "kind": "holdout_call_id",
+      "input": {
+        "trial_id": "a4-vec",
+        "group": "origin",
+        "round": 0,
+        "cluster_id": "cluster-0001"
+      },
+      "value": "mh-0406f806f91ac2f86945177db26e263b"
+    },
+    {
+      "kind": "holdout_call_id",
+      "input": {
+        "trial_id": "a4-vec",
+        "group": "evolving",
+        "round": 3,
+        "cluster_id": "cluster-0001"
+      },
+      "value": "mh-b6150d2fc8d215abed5eeea63091e088"
+    },
+    {
+      "kind": "holdout_record_id",
+      "input": {
+        "schema_version": "rsia.meta_holdout.v1",
+        "trial_id": "a4-vec",
+        "group": "origin",
+        "round": 0
+      },
+      "value": "mho-096074b2e415820b4575994882199b81"
+    },
+    {
+      "kind": "holdout_record_id",
+      "input": {
+        "schema_version": "rsia.meta_holdout.v1",
+        "trial_id": "a4-vec",
+        "group": "evolving",
+        "round": 3
+      },
+      "value": "mho-c707e472ff823ea4a8852bef5be7f7bf"
+    },
+    {
+      "kind": "improver_model_request_id",
+      "input": {
+        "world_id": "a4-vec-evolving-r1-imp",
+        "action_seq": 1
+      },
+      "value": "mi-cff3c6ab1ad586e72822f791101fe852"
+    },
+    {
+      "kind": "world_id",
+      "input": {
+        "trial_id": "a4-vec",
+        "group": "evolving",
+        "round": 1,
+        "subject": "improver"
+      },
+      "value": "a4-vec-evolving-r1-imp"
+    }
+  ]
+}

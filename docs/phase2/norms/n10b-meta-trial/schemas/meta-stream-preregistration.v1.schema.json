@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:n10b:meta-stream-preregistration.v1",
+  "title": "meta-stream-preregistration.v1",
+  "x-anchors": [
+    "plan2:RV-124",
+    "plan2:RV-39"
+  ],
+  "x-source": "crates/evo-engine/src/meta_experiment.rs:111@df5fc78",
+  "x-note": "固定取值写成常量；服务端另整条重算",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "research_family_id",
+    "profile_digest",
+    "sampler_version",
+    "seed",
+    "per_stream",
+    "endpoint_round",
+    "streams"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.meta_stream_preregistration.v1"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+$"
+    },
+    "research_family_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+$"
+    },
+    "profile_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "sampler_version": {
+      "const": "rsia.meta_stream_sampler.hash_rank.v1"
+    },
+    "seed": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "per_stream": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "s0_task_family",
+        "development",
+        "holdout"
+      ],
+      "properties": {
+        "s0_task_family": {
+          "const": 1,
+          "type": "integer"
+        },
+        "development": {
+          "const": 8,
+          "type": "integer"
+        },
+        "holdout": {
+          "const": 8,
+          "type": "integer"
+        }
+      }
+    },
+    "endpoint_round": {
+      "const": 3,
+      "type": "integer"
+    },
+    "streams": {
+      "type": "array",
+      "minItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "stream_seq",
+          "s0_task_family",
+          "development",
+          "holdout"
+        ],
+        "properties": {
+          "stream_seq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "s0_task_family": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            }
+          },
+          "development": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            }
+          },
+          "holdout": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-maxBytes": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            }
+          }
+        }
+      },
+      "maxItems": 3
+    }
+  }
+}
