@@ -1,0 +1,298 @@
+{
+  "control": {
+    "alpha_plan": {
+      "allocations": [
+        {
+          "alpha": "0.04",
+          "attempt_id": "attempt-1",
+          "claim_id": "fixed-gain",
+          "kind": "fixed_sample_gain"
+        },
+        {
+          "alpha": "0.01",
+          "attempt_id": "attempt-1",
+          "claim_id": "early-reject",
+          "kind": "sequential_reject"
+        }
+      ],
+      "alpha_total": "0.05",
+      "research_family_id": "family-e05",
+      "schema_version": "rsia.research_family_alpha_plan.v1"
+    },
+    "anchor_matrix": {
+      "critical_capabilities": [
+        {
+          "anchor_ids": [
+            "anchor-1"
+          ],
+          "capability_id": "safety"
+        }
+      ],
+      "profile_id": "quality-gain",
+      "schema_version": "rsia.anchor_coverage_matrix.v1",
+      "version": "anchors-v1"
+    },
+    "approver_actor": "approver",
+    "attempt_id": "attempt-1",
+    "billing_scope": "billing-1",
+    "created_at_unix_seconds": 2,
+    "early_stop_plan": null,
+    "evaluator_actor": "evaluator",
+    "evidence_scope": "program_fixture",
+    "executor_actor": "executor",
+    "fixed_grader": {
+      "method": "exact_json_answer_v1",
+      "schema_version": "rsia.fixed_grader.v1",
+      "version": "exact-json-v1"
+    },
+    "fixed_sample_claim_id": "fixed-gain",
+    "formal_plan": {
+      "alpha_plan_digest": "b4c896cd5e152cdcd465cb0c3739601a95b6b99a6dd10534bbab13196e0c9e0d",
+      "anchor_coverage_digest": "98744fd878573309c1dee0b58fe926e814adb024a48281c303de833650ef021b",
+      "execution_authority": "not_issued",
+      "n_planned": 20,
+      "optimization_budget_digest": "f4ba3c39b32b92c33b4f99a3d7f5ed3082bd5656bc7bf76319d0ad6427910edf",
+      "optimizer_comparison_digest": "08e65d3da30b2e9e9e34103a4b21a1dc42232adacc7d5aa2d40888480eee11a4",
+      "prefix_selection": "frozen_continuous_order",
+      "preregistration_receipt_digest": "3e8ac5236ba3cb5c5018eb5dda6f156d02eef753bf2420bc73593d861365d05e",
+      "profile": "quality_gain",
+      "research_family_id": "family-e05",
+      "schema_version": "rsia.formal_experiment_plan.v4_1",
+      "source_sampling_digest": "52630e4131f9862ea34c8ded9741fae2176c56c55c74827b2bd30cd1ef9eb37b",
+      "statistical_assumptions_digest": "50b8c3d1ac87e1da574e773ec4a396a4c74213407d7845ab17672f4cf2ad30b2",
+      "statistical_unit": "independent_task_cluster",
+      "v1_plan_snapshot_digest": "668428b5c0da8bf9f8fcc7b8c7491d2334dd90a36cfc4787d26f8464484217f9",
+      "weighting": "equal_units"
+    },
+    "grader_digest": "649c2cd5a8aebd7c31c6378e9294b5a991bb86dd7c8dd9cedcdae722d1d5b92a",
+    "id": "control-1",
+    "max_regression": 0.125,
+    "optimization_budget": {
+      "admin_authorization_receipt_digest": "ec70f47b06c5879902c6546b934c89514f6b315fb04d20d94e9ebe9fcb6c7ce9",
+      "payer_id": "fixture-only",
+      "root_budget_scope_id": "billing-1",
+      "root_total": {
+        "amount": "1",
+        "currency": "USD",
+        "pricing_version": "pricing-v1"
+      },
+      "schema_version": "rsia.optimization_budget_plan.v1",
+      "stages": [
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "history_collection"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "reflection"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "merge"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "ranking"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "development_execution"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "development_scoring"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "practice"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "consolidation"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "guidance"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "human_review"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "storage_cpu"
+        }
+      ]
+    },
+    "optimizer_comparison": {
+      "c_simple": {
+        "arm": "c_simple",
+        "authorized_materials_digest": "afba1a0ce1c8af744d1951b94989616cd777a1e709b570c717f957784835dd88",
+        "base_model_digest": "9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4",
+        "budget_limit": {
+          "amount": "1",
+          "currency": "USD",
+          "pricing_version": "pricing-v1"
+        },
+        "context_limit_tokens": 4096,
+        "implementation_digest": "a7a39b72f29718e653e73503210fbb597057b7a1c77d1fe321a1afcff041d4e1",
+        "initial_s0_digest": "ec18eac8d758b1eba52d3c10d39adc6dd9806472cb4ae069635d383d9086a513",
+        "root_budget_scope_id": "billing-1",
+        "task_partition_digest": "2df962d37ee229c547fb4ebef038a1eaecd0cd6f1c109746f4a9c1fa80329254",
+        "tools_digest": "f9d35d43770d39092a663e665e82ae1d84a9e0da3d0d10c407acada6a40cd281"
+      },
+      "c_skillopt": {
+        "arm": "c_skillopt",
+        "authorized_materials_digest": "afba1a0ce1c8af744d1951b94989616cd777a1e709b570c717f957784835dd88",
+        "base_model_digest": "9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4",
+        "budget_limit": {
+          "amount": "1",
+          "currency": "USD",
+          "pricing_version": "pricing-v1"
+        },
+        "context_limit_tokens": 4096,
+        "implementation_digest": "d97dddf1b4635724f6d5eea620a2679bd7667da5dd6a3b3b9a2245852ea1c33a",
+        "initial_s0_digest": "ec18eac8d758b1eba52d3c10d39adc6dd9806472cb4ae069635d383d9086a513",
+        "root_budget_scope_id": "billing-1",
+        "task_partition_digest": "2df962d37ee229c547fb4ebef038a1eaecd0cd6f1c109746f4a9c1fa80329254",
+        "tools_digest": "f9d35d43770d39092a663e665e82ae1d84a9e0da3d0d10c407acada6a40cd281"
+      },
+      "d_starts_from": "c_skillopt",
+      "schema_version": "rsia.optimizer_comparison_contract.v1"
+    },
+    "oracle_digest": "9297ea092eae8ad974be8d2c9d294283d0e5aeed5a3e34886dfb954dcf1ac6e3",
+    "proposer_actor": "proposer",
+    "schema_version": "rsia.registered_evaluation_control.v3",
+    "v1_plan_snapshot": {
+      "alpha_total": 0.05,
+      "candidate_digest": null,
+      "conditions": [
+        "frozen_a",
+        "static_harness_b1",
+        "fixed_improver_c"
+      ],
+      "dataset_epoch": "dev_pilot_unfunded",
+      "first_round": true,
+      "frozen": true,
+      "frozen_at": 1,
+      "id": "formal-e05",
+      "max_cost_ratio": 1.1,
+      "max_p95_latency_ratio": 1.2,
+      "min_effect": 0.02,
+      "monetary_budget": {
+        "amount": "1",
+        "currency": "USD",
+        "pricing_version": "pricing-v1"
+      },
+      "n_planned": 20,
+      "noninferior_bound": -0.01,
+      "objective_version": "rsia.attainment_auc.v1",
+      "profile": "quality_gain",
+      "query_limit": 3,
+      "savings_ratio": 0.1,
+      "schema_version": "rsia.experiment_plan.v1",
+      "stats_version": "rsia.empirical_bernstein.v2",
+      "stop_on_harm": true
+    }
+  },
+  "operation": "register_control"
+}

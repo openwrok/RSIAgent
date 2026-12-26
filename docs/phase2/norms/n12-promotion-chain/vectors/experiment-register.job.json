@@ -1,0 +1,37 @@
+{
+  "cancel_requested": false,
+  "committed_side_effects": [
+    {
+      "holdout_digest": "5a2ea9ce50d4384d9f9a862d8290399744c83728ee515d0d13b2d18829e8b1ba",
+      "holdout_id": "holdout-1",
+      "kind": "holdout"
+    }
+  ],
+  "created_at": 0,
+  "diagnostics": [],
+  "error_code": null,
+  "fee_knowledge": {
+    "state": "known_none"
+  },
+  "generation": 1,
+  "id": "management-job-ceeaad91a9d8749247917a2b",
+  "job_schema_version": "rsia.management_job.v2",
+  "lease_until": 0,
+  "operation": "experiment.register",
+  "owner_actor": "evaluator",
+  "owner_role": "evaluator",
+  "payload_digest": "fe017749b96b006885351062f264503283741073b3304d2f30427c79f79af8db",
+  "pending_fees": [],
+  "private_input_ref": "management-input-ceeaad91a9d8749247917a2b",
+  "request_key": "register-1",
+  "result": {
+    "control_digest": "c64aa2a5c1db549fa2cb00d2a552a5f93ab428ccc0225385142d038c63d323b4",
+    "control_id": "control-1",
+    "holdout_digest": "5a2ea9ce50d4384d9f9a862d8290399744c83728ee515d0d13b2d18829e8b1ba",
+    "holdout_id": "holdout-1",
+    "result": "experiment_registered"
+  },
+  "schema_version": "rsia.management_job_status.v1",
+  "state": "succeeded",
+  "step": "current_holdout_registered"
+}

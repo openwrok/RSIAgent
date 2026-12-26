@@ -1,0 +1,293 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "protected-holdout-record.v2.schema.json",
+  "title": "protected-holdout-record.v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "registration_id",
+    "frozen_configuration_digest",
+    "pair",
+    "manifest",
+    "candidate_bundle_digest",
+    "baseline_bundle_digest",
+    "rotating_inputs",
+    "anchor_inputs",
+    "oracle_entries",
+    "oracle_payload_digest"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.protected_holdout_record.v2"
+    },
+    "id": {
+      "$ref": "#/$defs/ident"
+    },
+    "registration_id": {
+      "$ref": "#/$defs/ident"
+    },
+    "frozen_configuration_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "pair": {
+      "$ref": "#/$defs/candidate_pair"
+    },
+    "manifest": {
+      "$ref": "#/$defs/holdout_manifest"
+    },
+    "candidate_bundle_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "baseline_bundle_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "rotating_inputs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/protected_input"
+      }
+    },
+    "anchor_inputs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/protected_input"
+      }
+    },
+    "oracle_entries": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/oracle_entry"
+      }
+    },
+    "oracle_payload_digest": {
+      "$ref": "#/$defs/sha256"
+    }
+  },
+  "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:754@df5fc78",
+  "x-semantic-rules": [
+    "registration_id 等于控制记录的 id",
+    "rotating_inputs 与 manifest 的簇序逐项对应，source_closure_digests 同长",
+    "anchor_inputs 恰覆盖锚点矩阵列出的全部锚点",
+    "target_id 在两组输入内不重复，oracle_entries 恰覆盖全部目标",
+    "oracle_payload_digest 是 oracle_entries 的 SHA-256",
+    "frozen_configuration_digest 由控制记录的快照与 max_regression 算出",
+    "manifest 的各摘要与控制记录、pair 一致；oracle_version 等于控制记录的 oracle_digest",
+    "各摘要的输入与字节次序见 digest-rules.json"
+  ],
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:60@df5fc78"
+    },
+    "ident": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "x-source-existing": "crates/evo-core/src/lib.rs:112@df5fc78"
+    },
+    "candidate_pair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "v1_plan_snapshot_digest",
+        "candidate_digest",
+        "baseline_digest",
+        "frozen_at_unix_ms"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.frozen_candidate_pair.v1"
+        },
+        "v1_plan_snapshot_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "candidate_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "baseline_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "frozen_at_unix_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/holdout.rs:160@df5fc78"
+    },
+    "sequential_mode": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "const": "disabled"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "early_stop_plan_digest"
+          ],
+          "properties": {
+            "mode": {
+              "const": "reject_only"
+            },
+            "early_stop_plan_digest": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        }
+      ],
+      "x-source-existing": "crates/evo-core/src/holdout.rs:207@df5fc78",
+      "x-note": "现行读取对 disabled 分支会忽略多出的键；此处按写入形状取封闭"
+    },
+    "holdout_manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "research_family_id",
+        "alpha_plan_digest",
+        "v1_plan_snapshot_digest",
+        "sequential_mode",
+        "candidate_pair_digest",
+        "epoch_id",
+        "slice_id",
+        "ordered_task_cluster_ids",
+        "source_closure_digests",
+        "sampler_version",
+        "oracle_version",
+        "anchor_coverage_digest",
+        "grader_digest",
+        "sequence_commitment",
+        "environment_digest",
+        "private_seed_commitment",
+        "issued_at_unix_ms"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.dual_timescale_holdout.v1"
+        },
+        "research_family_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "alpha_plan_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "v1_plan_snapshot_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "sequential_mode": {
+          "$ref": "#/$defs/sequential_mode"
+        },
+        "candidate_pair_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "epoch_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "slice_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "ordered_task_cluster_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ident"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "source_closure_digests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/sha256"
+          },
+          "minItems": 1
+        },
+        "sampler_version": {
+          "$ref": "#/$defs/ident"
+        },
+        "oracle_version": {
+          "$ref": "#/$defs/ident"
+        },
+        "anchor_coverage_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "grader_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "sequence_commitment": {
+          "$ref": "#/$defs/sha256"
+        },
+        "environment_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "private_seed_commitment": {
+          "$ref": "#/$defs/sha256"
+        },
+        "issued_at_unix_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/holdout.rs:214@df5fc78"
+    },
+    "protected_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target_id",
+        "cluster_or_anchor_id",
+        "input_artifact_id",
+        "input_digest"
+      ],
+      "properties": {
+        "target_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "cluster_or_anchor_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "input_artifact_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "input_digest": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:614@df5fc78"
+    },
+    "oracle_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target_id",
+        "expected_answer_json"
+      ],
+      "properties": {
+        "target_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "expected_answer_json": {
+          "type": "string",
+          "x-note": "须是无重复键的单个 JSON 值"
+        }
+      },
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:607@df5fc78"
+    }
+  }
+}

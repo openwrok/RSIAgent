@@ -1,0 +1,217 @@
+{
+  "schema": "rsia.norms.promotion_digest_rules.v1",
+  "anchors": [
+    "plan2:D-113",
+    "plan2:D-98",
+    "plan2:AM-43"
+  ],
+  "algorithm": {
+    "hash": "SHA-256，记作 64 位小写十六进制",
+    "bytes": "serde_json 无空白序列化的 UTF-8 字节",
+    "object_key_order": "结构体字段声明次序，不按键名排序",
+    "arrays": "保持原次序",
+    "null": "照写 null",
+    "source": "crates/evo-core/src/lib.rs:125@df5fc78"
+  },
+  "order_from_schema": "下列各项除 bundle 与 issue_receipt 外，键次序即所列 schema 中 properties 的书写次序",
+  "digests": [
+    {
+      "name": "control",
+      "used_in": [
+        "register_control 的返回值",
+        "作业结果 control_digest",
+        "票据 registration_digest"
+      ],
+      "input": "整条控制记录",
+      "blanked": [],
+      "schema": "schemas/registered-evaluation-control.v3.schema.json"
+    },
+    {
+      "name": "holdout",
+      "used_in": [
+        "作业结果 holdout_digest"
+      ],
+      "input": "整条留出记录",
+      "blanked": [],
+      "schema": "schemas/protected-holdout-record.v2.schema.json"
+    },
+    {
+      "name": "frozen_configuration",
+      "used_in": [
+        "留出记录 frozen_configuration_digest"
+      ],
+      "input": "两元数组：字符串 rsia.fixed_sample_configuration.v1，对象（键依次为 plan、max_regression，取控制记录的 v1_plan_snapshot 与 max_regression）",
+      "blanked": [],
+      "source": "crates/evo-core/src/evaluation.rs:589@df5fc78"
+    },
+    {
+      "name": "oracle_payload",
+      "used_in": [
+        "留出记录 oracle_payload_digest"
+      ],
+      "input": "oracle_entries 数组",
+      "blanked": []
+    },
+    {
+      "name": "candidate_pair",
+      "used_in": [
+        "manifest.candidate_pair_digest"
+      ],
+      "input": "留出记录的 pair",
+      "blanked": []
+    },
+    {
+      "name": "manifest",
+      "used_in": [
+        "票据 manifest_digest"
+      ],
+      "input": "留出记录的 manifest",
+      "blanked": []
+    },
+    {
+      "name": "sequence_commitment",
+      "used_in": [
+        "manifest.sequence_commitment"
+      ],
+      "input": "manifest.ordered_task_cluster_ids 数组",
+      "blanked": []
+    },
+    {
+      "name": "v1_plan_snapshot",
+      "used_in": [
+        "formal_plan.v1_plan_snapshot_digest"
+      ],
+      "input": "控制记录的 v1_plan_snapshot",
+      "blanked": []
+    },
+    {
+      "name": "formal_plan",
+      "used_in": [
+        "票据 formal_plan_digest"
+      ],
+      "input": "控制记录的 formal_plan",
+      "blanked": []
+    },
+    {
+      "name": "alpha_plan",
+      "used_in": [
+        "manifest 与票据的 alpha_plan_digest"
+      ],
+      "input": "控制记录的 alpha_plan",
+      "blanked": []
+    },
+    {
+      "name": "anchor_coverage",
+      "used_in": [
+        "manifest.anchor_coverage_digest"
+      ],
+      "input": "控制记录的 anchor_matrix",
+      "blanked": []
+    },
+    {
+      "name": "grader",
+      "used_in": [
+        "控制记录 grader_digest"
+      ],
+      "input": "控制记录的 fixed_grader",
+      "blanked": []
+    },
+    {
+      "name": "bound_v1_plan",
+      "used_in": [
+        "票据 bound_v1_plan_digest"
+      ],
+      "input": "v1_plan_snapshot，其 candidate_digest 换成 pair.candidate_digest",
+      "blanked": []
+    },
+    {
+      "name": "issue_receipt",
+      "used_in": [
+        "票据 issue_receipt_digest"
+      ],
+      "input": "签票回执对象",
+      "blanked": [],
+      "field_order": [
+        "schema_version",
+        "ticket_id",
+        "registration_digest",
+        "manifest_digest",
+        "evaluator_actor",
+        "issued_at_unix_seconds"
+      ],
+      "schema_version_value": "rsia.evaluation_ticket_issue_receipt.v1"
+    },
+    {
+      "name": "job_payload",
+      "used_in": [
+        "作业 payload_digest"
+      ],
+      "input": "请求对象，最前面另加键 operation（取 experiment_register 或 evaluation_start），其余按请求 schema 次序",
+      "blanked": [],
+      "source": "crates/evo-engine/src/dispatch.rs:601@df5fc78"
+    },
+    {
+      "name": "bundle",
+      "used_in": [
+        "留出记录与票据的 candidate_bundle_digest、baseline_bundle_digest",
+        "包的 digest"
+      ],
+      "input": "整个解析包",
+      "blanked": [
+        "digest 置为空串"
+      ],
+      "source": "crates/evo-core/src/contract.rs:4240@df5fc78",
+      "field_order": {
+        "bundle": [
+          "schema_version",
+          "compiler_version",
+          "profile_id",
+          "parent_digest",
+          "baseline_digest",
+          "skill",
+          "improver",
+          "origins",
+          "digest"
+        ],
+        "skill": [
+          "content",
+          "applicability",
+          "counterexample",
+          "required_capabilities",
+          "dependencies"
+        ],
+        "improver": [
+          "schema_version",
+          "instruction",
+          "max_candidates",
+          "max_rounds",
+          "require_counterexample"
+        ],
+        "origins[]": [
+          "field",
+          "layer",
+          "source_digest",
+          "op",
+          "value_digest"
+        ]
+      }
+    },
+    {
+      "name": "origin_value",
+      "used_in": [
+        "origins[].value_digest"
+      ],
+      "input": "该字段在包里的值本身",
+      "blanked": []
+    }
+  ],
+  "not_recomputable_here": {
+    "票据 candidate_digest、baseline_digest": "照抄 pair 的同名值",
+    "票据 environment_digest": "照抄 manifest 的同名值",
+    "source_plan_binding 内的两个摘要": "依赖候选记录，本包没有该记录"
+  },
+  "other_commitments": {
+    "precheck_record_sha256": "见 schemas/promotion-precheck.v1.schema.json 的编码说明",
+    "种子承诺": "见 vectors/seed-commitment.json"
+  }
+}

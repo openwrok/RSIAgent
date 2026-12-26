@@ -1,0 +1,1261 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "experiment-register.request.schema.json",
+  "title": "experiment-register.request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "request_key",
+    "control",
+    "holdout"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.management.experiment_register.v2"
+    },
+    "request_key": {
+      "$ref": "#/$defs/ident"
+    },
+    "control": {
+      "$ref": "#/$defs/control_v3"
+    },
+    "holdout": {
+      "$ref": "#/$defs/holdout_v2"
+    }
+  },
+  "x-source-existing": "crates/evo-engine/src/dispatch.rs:142@df5fc78",
+  "x-semantic-rules": [
+    "control.evaluator_actor 等于认证主体",
+    "holdout.registration_id 等于 control.id"
+  ],
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:60@df5fc78"
+    },
+    "ident": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "x-source-existing": "crates/evo-core/src/lib.rs:112@df5fc78"
+    },
+    "text128": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$",
+      "x-maxBytes": 128,
+      "x-source-existing": "crates/evo-core/src/lib.rs:104@df5fc78"
+    },
+    "decimal": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{0,7}[1-9])?$",
+      "x-source-existing": "crates/evo-core/src/sequential.rs:28@df5fc78"
+    },
+    "money": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "currency",
+        "pricing_version",
+        "amount"
+      ],
+      "properties": {
+        "currency": {
+          "$ref": "#/$defs/ident"
+        },
+        "pricing_version": {
+          "$ref": "#/$defs/text128"
+        },
+        "amount": {
+          "$ref": "#/$defs/decimal"
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/evaluation.rs:96@df5fc78"
+    },
+    "profile_kind": {
+      "enum": [
+        "quality_gain",
+        "noninferior_savings"
+      ],
+      "x-source-existing": "crates/evo-core/src/evaluation.rs:79@df5fc78"
+    },
+    "control_condition": {
+      "enum": [
+        "frozen_a",
+        "memory_only_b0",
+        "static_harness_b1",
+        "fixed_improver_c",
+        "evolving_improver_d"
+      ],
+      "x-source-existing": "crates/evo-core/src/evaluation.rs:53@df5fc78"
+    },
+    "experiment_plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "id",
+        "objective_version",
+        "stats_version",
+        "profile",
+        "conditions",
+        "first_round",
+        "min_effect",
+        "noninferior_bound",
+        "savings_ratio",
+        "max_cost_ratio",
+        "max_p95_latency_ratio",
+        "alpha_total",
+        "n_planned",
+        "query_limit",
+        "monetary_budget",
+        "stop_on_harm",
+        "frozen",
+        "frozen_at",
+        "dataset_epoch"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.experiment_plan.v1"
+        },
+        "id": {
+          "$ref": "#/$defs/ident"
+        },
+        "objective_version": {
+          "const": "rsia.attainment_auc.v1"
+        },
+        "stats_version": {
+          "enum": [
+            "rsia.hoeffding.v1",
+            "rsia.empirical_bernstein.v2"
+          ]
+        },
+        "profile": {
+          "$ref": "#/$defs/profile_kind"
+        },
+        "conditions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/control_condition"
+          },
+          "minItems": 1,
+          "maxItems": 5,
+          "uniqueItems": true,
+          "contains": {
+            "const": "fixed_improver_c"
+          }
+        },
+        "first_round": {
+          "type": "boolean"
+        },
+        "min_effect": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "noninferior_bound": {
+          "type": "number",
+          "minimum": -1,
+          "maximum": 0
+        },
+        "savings_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "max_cost_ratio": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 10
+        },
+        "max_p95_latency_ratio": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 10
+        },
+        "alpha_total": {
+          "type": "number",
+          "minimum": 0.0001,
+          "exclusiveMaximum": 0.5
+        },
+        "n_planned": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 100000
+        },
+        "query_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        },
+        "monetary_budget": {
+          "$ref": "#/$defs/money"
+        },
+        "stop_on_harm": {
+          "type": "boolean"
+        },
+        "frozen": {
+          "const": true
+        },
+        "frozen_at": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "candidate_digest": {
+          "type": "null"
+        },
+        "dataset_epoch": {
+          "$ref": "#/$defs/ident"
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/evaluation.rs:181@df5fc78",
+      "if": {
+        "properties": {
+          "first_round": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "conditions": {
+            "items": {
+              "not": {
+                "enum": [
+                  "memory_only_b0",
+                  "evolving_improver_d"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "x-note": "此处是控制记录内的取值域（已冻结、未绑定候选），比类型本身窄"
+    },
+    "formal_plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "v1_plan_snapshot_digest",
+        "preregistration_receipt_digest",
+        "research_family_id",
+        "alpha_plan_digest",
+        "optimizer_comparison_digest",
+        "optimization_budget_digest",
+        "anchor_coverage_digest",
+        "source_sampling_digest",
+        "statistical_assumptions_digest",
+        "profile",
+        "statistical_unit",
+        "weighting",
+        "prefix_selection",
+        "execution_authority",
+        "n_planned"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.formal_experiment_plan.v4_1"
+        },
+        "v1_plan_snapshot_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "preregistration_receipt_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "research_family_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "alpha_plan_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "optimizer_comparison_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "optimization_budget_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "anchor_coverage_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "source_sampling_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "statistical_assumptions_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "profile": {
+          "$ref": "#/$defs/profile_kind"
+        },
+        "statistical_unit": {
+          "enum": [
+            "independent_task_cluster",
+            "independent_complete_stratified_block"
+          ]
+        },
+        "weighting": {
+          "const": "equal_units"
+        },
+        "prefix_selection": {
+          "const": "frozen_continuous_order"
+        },
+        "execution_authority": {
+          "const": "not_issued"
+        },
+        "n_planned": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 4294967295
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/evaluation.rs:2571@df5fc78"
+    },
+    "claim_kind": {
+      "enum": [
+        "fixed_sample_gain",
+        "fixed_sample_cost",
+        "sequential_reject",
+        "other_formal_metric"
+      ],
+      "x-source-existing": "crates/evo-core/src/sequential.rs:107@df5fc78"
+    },
+    "alpha_allocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "claim_id",
+        "attempt_id",
+        "kind",
+        "alpha"
+      ],
+      "properties": {
+        "claim_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "attempt_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "kind": {
+          "$ref": "#/$defs/claim_kind"
+        },
+        "alpha": {
+          "$ref": "#/$defs/decimal"
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/sequential.rs:116@df5fc78"
+    },
+    "alpha_plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "research_family_id",
+        "alpha_total",
+        "allocations"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.research_family_alpha_plan.v1"
+        },
+        "research_family_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "alpha_total": {
+          "$ref": "#/$defs/decimal"
+        },
+        "allocations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/alpha_allocation"
+          },
+          "minItems": 1
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/sequential.rs:126@df5fc78"
+    },
+    "optimizer_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "arm",
+        "implementation_digest",
+        "initial_s0_digest",
+        "base_model_digest",
+        "tools_digest",
+        "authorized_materials_digest",
+        "task_partition_digest",
+        "context_limit_tokens",
+        "root_budget_scope_id",
+        "budget_limit"
+      ],
+      "properties": {
+        "arm": {
+          "enum": [
+            "c_simple",
+            "c_skillopt"
+          ]
+        },
+        "implementation_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "initial_s0_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "base_model_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "tools_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "authorized_materials_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "task_partition_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "context_limit_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "root_budget_scope_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "budget_limit": {
+          "$ref": "#/$defs/money"
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/evaluation.rs:2400@df5fc78"
+    },
+    "optimizer_comparison": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "c_simple",
+        "c_skillopt",
+        "d_starts_from"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.optimizer_comparison_contract.v1"
+        },
+        "c_simple": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/optimizer_spec"
+            },
+            {
+              "properties": {
+                "arm": {
+                  "const": "c_simple"
+                }
+              }
+            }
+          ]
+        },
+        "c_skillopt": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/optimizer_spec"
+            },
+            {
+              "properties": {
+                "arm": {
+                  "const": "c_skillopt"
+                }
+              }
+            }
+          ]
+        },
+        "d_starts_from": {
+          "enum": [
+            "c_simple",
+            "c_skillopt"
+          ]
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/evaluation.rs:2441@df5fc78"
+    },
+    "stage_money": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stage",
+        "per_call_limit",
+        "experiment_total"
+      ],
+      "properties": {
+        "stage": {
+          "enum": [
+            "history_collection",
+            "reflection",
+            "merge",
+            "ranking",
+            "development_execution",
+            "development_scoring",
+            "practice",
+            "consolidation",
+            "guidance",
+            "human_review",
+            "storage_cpu"
+          ]
+        },
+        "per_call_limit": {
+          "$ref": "#/$defs/money"
+        },
+        "experiment_total": {
+          "$ref": "#/$defs/money"
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/evaluation.rs:2122@df5fc78"
+    },
+    "optimization_budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "root_budget_scope_id",
+        "payer_id",
+        "root_total",
+        "stages"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.optimization_budget_plan.v1"
+        },
+        "root_budget_scope_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "payer_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "root_total": {
+          "$ref": "#/$defs/money"
+        },
+        "admin_authorization_receipt_digest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/stage_money"
+          },
+          "minItems": 11,
+          "maxItems": 11,
+          "allOf": [
+            {
+              "contains": {
+                "properties": {
+                  "stage": {
+                    "const": "history_collection"
+                  }
+                },
+                "required": [
+                  "stage"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "properties": {
+                  "stage": {
+                    "const": "reflection"
+                  }
+                },
+                "required": [
+                  "stage"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "properties": {
+                  "stage": {
+                    "const": "merge"
+                  }
+                },
+                "required": [
+                  "stage"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "properties": {
+                  "stage": {
+                    "const": "ranking"
+                  }
+                },
+                "required": [
+                  "stage"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "properties": {
+                  "stage": {
+                    "const": "development_execution"
+                  }
+                },
+                "required": [
+                  "stage"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "properties": {
+                  "stage": {
+                    "const": "development_scoring"
+                  }
+                },
+                "required": [
+                  "stage"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "properties": {
+                  "stage": {
+                    "const": "practice"
+                  }
+                },
+                "required": [
+                  "stage"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "properties": {
+                  "stage": {
+                    "const": "consolidation"
+                  }
+                },
+                "required": [
+                  "stage"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "properties": {
+                  "stage": {
+                    "const": "guidance"
+                  }
+                },
+                "required": [
+                  "stage"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "properties": {
+                  "stage": {
+                    "const": "human_review"
+                  }
+                },
+                "required": [
+                  "stage"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "properties": {
+                  "stage": {
+                    "const": "storage_cpu"
+                  }
+                },
+                "required": [
+                  "stage"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/evaluation.rs:2130@df5fc78"
+    },
+    "early_stop_plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "early_stop_version",
+        "cs_version",
+        "v1_plan_snapshot_digest",
+        "alpha_plan_digest",
+        "alpha_stop_claim_id",
+        "attempt_id",
+        "rho",
+        "alpha_stop_i",
+        "min_gain_micros",
+        "max_regression_micros",
+        "noninferiority_margin_micros",
+        "n_planned",
+        "profile",
+        "ordered_cluster_ids",
+        "statistical_assumptions_digest",
+        "source_sampling_digest",
+        "anchor_coverage_digest"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.early_stop_plan.v1"
+        },
+        "early_stop_version": {
+          "const": "rsia.sequential_reject_only.v1"
+        },
+        "cs_version": {
+          "const": "rsia.normal_mixture_bounded.v1"
+        },
+        "v1_plan_snapshot_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "alpha_plan_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "alpha_stop_claim_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "attempt_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "rho": {
+          "const": "1"
+        },
+        "alpha_stop_i": {
+          "$ref": "#/$defs/decimal"
+        },
+        "min_gain_micros": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "max_regression_micros": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "noninferiority_margin_micros": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "n_planned": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 100000
+        },
+        "profile": {
+          "$ref": "#/$defs/profile_kind"
+        },
+        "ordered_cluster_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ident"
+          },
+          "minItems": 2,
+          "maxItems": 100000,
+          "uniqueItems": true
+        },
+        "statistical_assumptions_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "source_sampling_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "anchor_coverage_digest": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/sequential.rs:214@df5fc78"
+    },
+    "capability_coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "capability_id",
+        "anchor_ids"
+      ],
+      "properties": {
+        "capability_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "anchor_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ident"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/holdout.rs:28@df5fc78"
+    },
+    "anchor_matrix": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "profile_id",
+        "version",
+        "critical_capabilities"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.anchor_coverage_matrix.v1"
+        },
+        "profile_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "version": {
+          "$ref": "#/$defs/ident"
+        },
+        "critical_capabilities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/capability_coverage"
+          },
+          "minItems": 1
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/holdout.rs:35@df5fc78",
+      "x-note": "这里是通用结构；正式晋级链对锚点的条数与来源另见 anchor-rules.json"
+    },
+    "fixed_grader": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "version",
+        "method"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.fixed_grader.v1"
+        },
+        "version": {
+          "$ref": "#/$defs/ident"
+        },
+        "method": {
+          "const": "exact_json_answer_v1"
+        }
+      },
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:588@df5fc78"
+    },
+    "control_v3": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "id",
+        "v1_plan_snapshot",
+        "max_regression",
+        "formal_plan",
+        "alpha_plan",
+        "optimizer_comparison",
+        "optimization_budget",
+        "anchor_matrix",
+        "attempt_id",
+        "fixed_sample_claim_id",
+        "billing_scope",
+        "executor_actor",
+        "evaluator_actor",
+        "proposer_actor",
+        "approver_actor",
+        "oracle_digest",
+        "grader_digest",
+        "fixed_grader",
+        "evidence_scope",
+        "created_at_unix_seconds"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.registered_evaluation_control.v3"
+        },
+        "id": {
+          "$ref": "#/$defs/ident"
+        },
+        "v1_plan_snapshot": {
+          "$ref": "#/$defs/experiment_plan"
+        },
+        "max_regression": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "formal_plan": {
+          "$ref": "#/$defs/formal_plan"
+        },
+        "alpha_plan": {
+          "$ref": "#/$defs/alpha_plan"
+        },
+        "optimizer_comparison": {
+          "$ref": "#/$defs/optimizer_comparison"
+        },
+        "optimization_budget": {
+          "$ref": "#/$defs/optimization_budget"
+        },
+        "early_stop_plan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/early_stop_plan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "anchor_matrix": {
+          "$ref": "#/$defs/anchor_matrix"
+        },
+        "attempt_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "fixed_sample_claim_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "billing_scope": {
+          "$ref": "#/$defs/ident"
+        },
+        "executor_actor": {
+          "$ref": "#/$defs/ident"
+        },
+        "evaluator_actor": {
+          "$ref": "#/$defs/ident"
+        },
+        "proposer_actor": {
+          "$ref": "#/$defs/ident"
+        },
+        "approver_actor": {
+          "$ref": "#/$defs/ident"
+        },
+        "oracle_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "grader_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "fixed_grader": {
+          "$ref": "#/$defs/fixed_grader"
+        },
+        "evidence_scope": {
+          "enum": [
+            "program_fixture",
+            "registered_external_host"
+          ]
+        },
+        "created_at_unix_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        }
+      },
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:218@df5fc78",
+      "x-semantic-rules": [
+        "四个 actor 两两不同",
+        "grader_digest 等于 fixed_grader 按字段声明次序序列化后的 SHA-256",
+        "formal_plan 的摘要与 research_family_id、profile、n_planned 同所引的各对象一致，anchor_coverage_digest 同 anchor_matrix",
+        "v1_plan_snapshot、两个对照臂与 optimization_budget 使用同一根预算与同一金额",
+        "alpha_plan 中有 (fixed_sample_claim_id, attempt_id, fixed_sample_gain) 一项",
+        "分配之和不超过 alpha_total，claim_id 不重复",
+        "登记时另要求：root_total 为正且最多六位小数，admin_authorization_receipt_digest 非空（类型本身两者都放宽）",
+        "早停计划存在时与正式计划一致，且 max_regression 等于 max_regression_micros 除以一百万",
+        "各摘要的输入与字节次序见 digest-rules.json"
+      ]
+    },
+    "candidate_pair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "v1_plan_snapshot_digest",
+        "candidate_digest",
+        "baseline_digest",
+        "frozen_at_unix_ms"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.frozen_candidate_pair.v1"
+        },
+        "v1_plan_snapshot_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "candidate_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "baseline_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "frozen_at_unix_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/holdout.rs:160@df5fc78"
+    },
+    "sequential_mode": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "const": "disabled"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "early_stop_plan_digest"
+          ],
+          "properties": {
+            "mode": {
+              "const": "reject_only"
+            },
+            "early_stop_plan_digest": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        }
+      ],
+      "x-source-existing": "crates/evo-core/src/holdout.rs:207@df5fc78",
+      "x-note": "现行读取对 disabled 分支会忽略多出的键；此处按写入形状取封闭"
+    },
+    "holdout_manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "research_family_id",
+        "alpha_plan_digest",
+        "v1_plan_snapshot_digest",
+        "sequential_mode",
+        "candidate_pair_digest",
+        "epoch_id",
+        "slice_id",
+        "ordered_task_cluster_ids",
+        "source_closure_digests",
+        "sampler_version",
+        "oracle_version",
+        "anchor_coverage_digest",
+        "grader_digest",
+        "sequence_commitment",
+        "environment_digest",
+        "private_seed_commitment",
+        "issued_at_unix_ms"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.dual_timescale_holdout.v1"
+        },
+        "research_family_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "alpha_plan_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "v1_plan_snapshot_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "sequential_mode": {
+          "$ref": "#/$defs/sequential_mode"
+        },
+        "candidate_pair_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "epoch_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "slice_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "ordered_task_cluster_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ident"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "source_closure_digests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/sha256"
+          },
+          "minItems": 1
+        },
+        "sampler_version": {
+          "$ref": "#/$defs/ident"
+        },
+        "oracle_version": {
+          "$ref": "#/$defs/ident"
+        },
+        "anchor_coverage_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "grader_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "sequence_commitment": {
+          "$ref": "#/$defs/sha256"
+        },
+        "environment_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "private_seed_commitment": {
+          "$ref": "#/$defs/sha256"
+        },
+        "issued_at_unix_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/holdout.rs:214@df5fc78"
+    },
+    "protected_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target_id",
+        "cluster_or_anchor_id",
+        "input_artifact_id",
+        "input_digest"
+      ],
+      "properties": {
+        "target_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "cluster_or_anchor_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "input_artifact_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "input_digest": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:614@df5fc78"
+    },
+    "oracle_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target_id",
+        "expected_answer_json"
+      ],
+      "properties": {
+        "target_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "expected_answer_json": {
+          "type": "string",
+          "x-note": "须是无重复键的单个 JSON 值"
+        }
+      },
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:607@df5fc78"
+    },
+    "holdout_v2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "id",
+        "registration_id",
+        "frozen_configuration_digest",
+        "pair",
+        "manifest",
+        "candidate_bundle_digest",
+        "baseline_bundle_digest",
+        "rotating_inputs",
+        "anchor_inputs",
+        "oracle_entries",
+        "oracle_payload_digest"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.protected_holdout_record.v2"
+        },
+        "id": {
+          "$ref": "#/$defs/ident"
+        },
+        "registration_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "frozen_configuration_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "pair": {
+          "$ref": "#/$defs/candidate_pair"
+        },
+        "manifest": {
+          "$ref": "#/$defs/holdout_manifest"
+        },
+        "candidate_bundle_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "baseline_bundle_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "rotating_inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/protected_input"
+          }
+        },
+        "anchor_inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/protected_input"
+          }
+        },
+        "oracle_entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/oracle_entry"
+          }
+        },
+        "oracle_payload_digest": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:754@df5fc78",
+      "x-semantic-rules": [
+        "registration_id 等于控制记录的 id",
+        "rotating_inputs 与 manifest 的簇序逐项对应，source_closure_digests 同长",
+        "anchor_inputs 恰覆盖锚点矩阵列出的全部锚点",
+        "target_id 在两组输入内不重复，oracle_entries 恰覆盖全部目标",
+        "oracle_payload_digest 是 oracle_entries 的 SHA-256",
+        "frozen_configuration_digest 由控制记录的快照与 max_regression 算出",
+        "manifest 的各摘要与控制记录、pair 一致；oracle_version 等于控制记录的 oracle_digest",
+        "各摘要的输入与字节次序见 digest-rules.json"
+      ]
+    }
+  }
+}

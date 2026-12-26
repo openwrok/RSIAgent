@@ -1,0 +1,881 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "evaluation-ticket.v4.schema.json",
+  "title": "evaluation-ticket.v4",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "registration_id",
+    "registration_digest",
+    "holdout_id",
+    "manifest_digest",
+    "v1_plan_snapshot_digest",
+    "bound_v1_plan_digest",
+    "formal_plan_digest",
+    "profile",
+    "n_planned",
+    "research_family_id",
+    "alpha_plan_digest",
+    "candidate_digest",
+    "baseline_digest",
+    "candidate_bundle_digest",
+    "baseline_bundle_digest",
+    "environment_digest",
+    "proposer_actor",
+    "evaluator_actor",
+    "executor_actor",
+    "approver_actor",
+    "issue_receipt_digest",
+    "evidence_scope",
+    "attempt_id",
+    "targets",
+    "lifecycle",
+    "next_sequence",
+    "late_execution_receipt_ids",
+    "late_grader_receipt_ids",
+    "unattributed_budget_call_ids",
+    "invalid_reasons",
+    "issued_at_unix_seconds",
+    "source_plan_binding"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.evaluation_ticket.v4"
+    },
+    "id": {
+      "$ref": "#/$defs/ident"
+    },
+    "registration_id": {
+      "$ref": "#/$defs/ident"
+    },
+    "registration_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "holdout_id": {
+      "$ref": "#/$defs/ident"
+    },
+    "manifest_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "v1_plan_snapshot_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "bound_v1_plan_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "formal_plan_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "profile": {
+      "$ref": "#/$defs/profile_kind"
+    },
+    "n_planned": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "research_family_id": {
+      "$ref": "#/$defs/ident"
+    },
+    "alpha_plan_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "candidate_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "baseline_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "candidate_bundle_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "baseline_bundle_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "environment_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "proposer_actor": {
+      "$ref": "#/$defs/ident"
+    },
+    "evaluator_actor": {
+      "$ref": "#/$defs/ident"
+    },
+    "executor_actor": {
+      "$ref": "#/$defs/ident"
+    },
+    "approver_actor": {
+      "$ref": "#/$defs/ident"
+    },
+    "issue_receipt_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "evidence_scope": {
+      "enum": [
+        "program_fixture",
+        "registered_external_host"
+      ]
+    },
+    "attempt_id": {
+      "$ref": "#/$defs/ident"
+    },
+    "targets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/target"
+      }
+    },
+    "lifecycle": {
+      "$ref": "#/$defs/lifecycle"
+    },
+    "next_sequence": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "pending_certificate": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/certificate"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "stop_member_terminal_digest": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/sha256"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "late_execution_receipt_ids": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ident"
+      }
+    },
+    "late_grader_receipt_ids": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ident"
+      }
+    },
+    "unattributed_budget_call_ids": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ident"
+      }
+    },
+    "invalid_reasons": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "issued_at_unix_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    },
+    "candidate_dependency_binding": {
+      "$ref": "#/$defs/dep_binding"
+    },
+    "source_plan_binding": {
+      "$ref": "#/$defs/source_plan_binding"
+    }
+  },
+  "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:1351@df5fc78",
+  "x-note": "库内记录；管理面只回票据标识与生命周期摘要",
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:60@df5fc78"
+    },
+    "ident": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "x-source-existing": "crates/evo-core/src/lib.rs:112@df5fc78"
+    },
+    "profile_kind": {
+      "enum": [
+        "quality_gain",
+        "noninferior_savings"
+      ],
+      "x-source-existing": "crates/evo-core/src/evaluation.rs:79@df5fc78"
+    },
+    "slot_phase": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "phase"
+          ],
+          "properties": {
+            "phase": {
+              "const": "reserved_bound"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "phase",
+            "dispatch_id",
+            "dispatched_at_unix_seconds"
+          ],
+          "properties": {
+            "phase": {
+              "const": "dispatched"
+            },
+            "dispatch_id": {
+              "$ref": "#/$defs/ident"
+            },
+            "dispatched_at_unix_seconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            }
+          }
+        }
+      ],
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:939@df5fc78"
+    },
+    "slot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "budget_call_id",
+        "request_digest",
+        "phase"
+      ],
+      "properties": {
+        "side": {
+          "enum": [
+            "candidate",
+            "baseline"
+          ]
+        },
+        "budget_call_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "request_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "phase": {
+          "$ref": "#/$defs/slot_phase"
+        },
+        "receipt_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ident"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:949@df5fc78"
+    },
+    "target_state": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "const": "planned"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "const": "running"
+            },
+            "candidate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/slot"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "baseline": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/slot"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "candidate_score_micros",
+            "baseline_score_micros",
+            "candidate_receipt_id",
+            "baseline_receipt_id",
+            "grader_receipt_id",
+            "completion_sequence"
+          ],
+          "properties": {
+            "state": {
+              "const": "completed"
+            },
+            "candidate_score_micros": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "baseline_score_micros": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "anchor_result": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "passed",
+                    "critical_regression"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "candidate_receipt_id": {
+              "$ref": "#/$defs/ident"
+            },
+            "baseline_receipt_id": {
+              "$ref": "#/$defs/ident"
+            },
+            "grader_receipt_id": {
+              "$ref": "#/$defs/ident"
+            },
+            "completion_sequence": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "reason"
+          ],
+          "properties": {
+            "state": {
+              "const": "planned_failure"
+            },
+            "reason": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "reason"
+          ],
+          "properties": {
+            "state": {
+              "const": "environment_invalid"
+            },
+            "reason": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "released_call_ids"
+          ],
+          "properties": {
+            "state": {
+              "const": "not_dispatched"
+            },
+            "released_call_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ident"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "const": "cancelled_after_dispatch"
+            },
+            "candidate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/slot"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "baseline": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/slot"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "const": "running_usage_unknown"
+            },
+            "candidate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/slot"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "baseline": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/slot"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:903@df5fc78"
+    },
+    "target_kind": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "cluster_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "rotating"
+            },
+            "cluster_id": {
+              "$ref": "#/$defs/ident"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "anchor_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "anchor"
+            },
+            "anchor_id": {
+              "$ref": "#/$defs/ident"
+            }
+          }
+        }
+      ],
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:896@df5fc78"
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target_id",
+        "kind",
+        "input_artifact_id",
+        "input_digest",
+        "state"
+      ],
+      "properties": {
+        "target_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "kind": {
+          "$ref": "#/$defs/target_kind"
+        },
+        "input_artifact_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "input_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "state": {
+          "$ref": "#/$defs/target_state"
+        }
+      },
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:983@df5fc78"
+    },
+    "certificate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "ticket_id",
+        "v1_plan_snapshot_digest",
+        "early_stop_plan_digest",
+        "alpha_plan_digest",
+        "manifest_digest",
+        "slice_id",
+        "candidate_digest",
+        "baseline_digest",
+        "grader_digest",
+        "issuer_receipt_digest",
+        "k",
+        "completed_prefix_digest",
+        "member_terminal_digest",
+        "stop_reason",
+        "stopped_at_unix_ms",
+        "stop_sequence",
+        "usage_uncertain"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.early_stop_certificate.v1"
+        },
+        "ticket_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "v1_plan_snapshot_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "early_stop_plan_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "alpha_plan_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "manifest_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "slice_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "candidate_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "baseline_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "grader_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "issuer_receipt_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "k": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "lcb": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ucb": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "completed_prefix_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "member_terminal_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "stop_reason": {
+          "enum": [
+            "collecting",
+            "continue",
+            "final_fixed_sample",
+            "critical_regression",
+            "futility_quality_gain",
+            "futility_noninferiority",
+            "regressed_sequential"
+          ]
+        },
+        "stopped_at_unix_ms": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "stop_sequence": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "usage_uncertain": {
+          "type": "boolean"
+        }
+      },
+      "x-source-existing": "crates/evo-core/src/sequential.rs:591@df5fc78"
+    },
+    "source_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "content_digest"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ident"
+        },
+        "id": {
+          "$ref": "#/$defs/ident"
+        },
+        "content_digest": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "x-source-existing": "crates/evo-engine/src/release_store.rs:34@df5fc78"
+    },
+    "dep_node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "schema_version",
+        "logical_id",
+        "content_digest",
+        "outgoing_edge_digest",
+        "outgoing_edge_count"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ident"
+        },
+        "id": {
+          "$ref": "#/$defs/ident"
+        },
+        "schema_version": {
+          "$ref": "#/$defs/ident"
+        },
+        "record_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ident"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "logical_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "content_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "outgoing_edge_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "outgoing_edge_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:6023@df5fc78"
+    },
+    "dep_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "namespace",
+        "candidate_id",
+        "candidate_record_digest",
+        "bundle_digest",
+        "parent_digest",
+        "profile_id",
+        "environment_digest",
+        "proposer_actor",
+        "sources",
+        "revoke_watermark_seq",
+        "revoke_watermark_digest",
+        "nodes"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string"
+        },
+        "namespace": {
+          "$ref": "#/$defs/ident"
+        },
+        "candidate_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "candidate_record_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "bundle_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "parent_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "profile_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "environment_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "proposer_actor": {
+          "$ref": "#/$defs/ident"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/source_ref"
+          }
+        },
+        "revoke_watermark_seq": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "revoke_watermark_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/dep_node"
+          },
+          "minItems": 1,
+          "maxItems": 10000
+        }
+      },
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:6039@df5fc78"
+    },
+    "source_plan_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "namespace",
+        "logical_ticket_id",
+        "plan_id",
+        "plan_digest",
+        "candidate_record_digest"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.evaluation_ticket_source_plan_binding.v2"
+        },
+        "namespace": {
+          "$ref": "#/$defs/ident"
+        },
+        "logical_ticket_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "plan_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "plan_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "candidate_record_digest": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:1039@df5fc78"
+    },
+    "lifecycle": {
+      "enum": [
+        "reserved",
+        "running",
+        "ready_for_final",
+        "stop_requested",
+        "draining",
+        "early_stopped",
+        "complete_batch",
+        "invalid"
+      ],
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:993@df5fc78"
+    }
+  }
+}

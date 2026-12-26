@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "promotion-precheck.v1.schema.json",
+  "title": "promotion-precheck.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "generator",
+    "profile_digest",
+    "tasks",
+    "default_policy_score_sum_micros",
+    "precedence_policy_score_sum_micros",
+    "threshold_micros",
+    "passed",
+    "engine_commit"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.promotion_precheck.v1"
+    },
+    "generator": {
+      "const": "config_precedence_promotion_generator.v1"
+    },
+    "profile_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "tasks": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "default_policy_score_sum_micros": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "precedence_policy_score_sum_micros": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "threshold_micros": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "engine_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    }
+  },
+  "x-phase": "二期新增",
+  "x-file": "eval/registrations/<registration_id>.precheck.json",
+  "x-encoding": "JCS 加一个 LF",
+  "x-semantic-rules": [
+    "passed 当且仅当 precedence_policy_score_sum_micros 减 default_policy_score_sum_micros 不小于 threshold_micros 乘 tasks，全程整数运算",
+    "tasks 计入目录的全部簇，锚点不计；两个策略都不使用种子",
+    "tasks 不少于登记记录的 n",
+    "threshold_micros 取值见 plan2:D-98"
+  ],
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:60@df5fc78"
+    }
+  },
+  "x-note": "向量里的取值是自造示例"
+}

@@ -1,0 +1,595 @@
+{
+  "control": {
+    "alpha_plan": {
+      "allocations": [
+        {
+          "alpha": "0.04",
+          "attempt_id": "attempt-1",
+          "claim_id": "fixed-gain",
+          "kind": "fixed_sample_gain"
+        },
+        {
+          "alpha": "0.01",
+          "attempt_id": "attempt-1",
+          "claim_id": "early-reject",
+          "kind": "sequential_reject"
+        }
+      ],
+      "alpha_total": "0.05",
+      "research_family_id": "family-e05",
+      "schema_version": "rsia.research_family_alpha_plan.v1"
+    },
+    "anchor_matrix": {
+      "critical_capabilities": [
+        {
+          "anchor_ids": [
+            "anchor-1"
+          ],
+          "capability_id": "safety"
+        }
+      ],
+      "profile_id": "quality-gain",
+      "schema_version": "rsia.anchor_coverage_matrix.v1",
+      "version": "anchors-v1"
+    },
+    "approver_actor": "approver",
+    "attempt_id": "attempt-1",
+    "billing_scope": "billing-1",
+    "created_at_unix_seconds": 2,
+    "early_stop_plan": null,
+    "evaluator_actor": "evaluator",
+    "evidence_scope": "program_fixture",
+    "executor_actor": "executor",
+    "fixed_grader": {
+      "method": "exact_json_answer_v1",
+      "schema_version": "rsia.fixed_grader.v1",
+      "version": "exact-json-v1"
+    },
+    "fixed_sample_claim_id": "fixed-gain",
+    "formal_plan": {
+      "alpha_plan_digest": "b4c896cd5e152cdcd465cb0c3739601a95b6b99a6dd10534bbab13196e0c9e0d",
+      "anchor_coverage_digest": "98744fd878573309c1dee0b58fe926e814adb024a48281c303de833650ef021b",
+      "execution_authority": "not_issued",
+      "n_planned": 20,
+      "optimization_budget_digest": "f4ba3c39b32b92c33b4f99a3d7f5ed3082bd5656bc7bf76319d0ad6427910edf",
+      "optimizer_comparison_digest": "08e65d3da30b2e9e9e34103a4b21a1dc42232adacc7d5aa2d40888480eee11a4",
+      "prefix_selection": "frozen_continuous_order",
+      "preregistration_receipt_digest": "3e8ac5236ba3cb5c5018eb5dda6f156d02eef753bf2420bc73593d861365d05e",
+      "profile": "quality_gain",
+      "research_family_id": "family-e05",
+      "schema_version": "rsia.formal_experiment_plan.v4_1",
+      "source_sampling_digest": "52630e4131f9862ea34c8ded9741fae2176c56c55c74827b2bd30cd1ef9eb37b",
+      "statistical_assumptions_digest": "50b8c3d1ac87e1da574e773ec4a396a4c74213407d7845ab17672f4cf2ad30b2",
+      "statistical_unit": "independent_task_cluster",
+      "v1_plan_snapshot_digest": "668428b5c0da8bf9f8fcc7b8c7491d2334dd90a36cfc4787d26f8464484217f9",
+      "weighting": "equal_units"
+    },
+    "grader_digest": "649c2cd5a8aebd7c31c6378e9294b5a991bb86dd7c8dd9cedcdae722d1d5b92a",
+    "id": "control-1",
+    "max_regression": 0.125,
+    "optimization_budget": {
+      "admin_authorization_receipt_digest": "ec70f47b06c5879902c6546b934c89514f6b315fb04d20d94e9ebe9fcb6c7ce9",
+      "payer_id": "fixture-only",
+      "root_budget_scope_id": "billing-1",
+      "root_total": {
+        "amount": "1",
+        "currency": "USD",
+        "pricing_version": "pricing-v1"
+      },
+      "schema_version": "rsia.optimization_budget_plan.v1",
+      "stages": [
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "history_collection"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "reflection"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "merge"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "ranking"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "development_execution"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "development_scoring"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "practice"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "consolidation"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "guidance"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "human_review"
+        },
+        {
+          "experiment_total": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "per_call_limit": {
+            "amount": "0",
+            "currency": "USD",
+            "pricing_version": "pricing-v1"
+          },
+          "stage": "storage_cpu"
+        }
+      ]
+    },
+    "optimizer_comparison": {
+      "c_simple": {
+        "arm": "c_simple",
+        "authorized_materials_digest": "afba1a0ce1c8af744d1951b94989616cd777a1e709b570c717f957784835dd88",
+        "base_model_digest": "9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4",
+        "budget_limit": {
+          "amount": "1",
+          "currency": "USD",
+          "pricing_version": "pricing-v1"
+        },
+        "context_limit_tokens": 4096,
+        "implementation_digest": "a7a39b72f29718e653e73503210fbb597057b7a1c77d1fe321a1afcff041d4e1",
+        "initial_s0_digest": "ec18eac8d758b1eba52d3c10d39adc6dd9806472cb4ae069635d383d9086a513",
+        "root_budget_scope_id": "billing-1",
+        "task_partition_digest": "2df962d37ee229c547fb4ebef038a1eaecd0cd6f1c109746f4a9c1fa80329254",
+        "tools_digest": "f9d35d43770d39092a663e665e82ae1d84a9e0da3d0d10c407acada6a40cd281"
+      },
+      "c_skillopt": {
+        "arm": "c_skillopt",
+        "authorized_materials_digest": "afba1a0ce1c8af744d1951b94989616cd777a1e709b570c717f957784835dd88",
+        "base_model_digest": "9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4",
+        "budget_limit": {
+          "amount": "1",
+          "currency": "USD",
+          "pricing_version": "pricing-v1"
+        },
+        "context_limit_tokens": 4096,
+        "implementation_digest": "d97dddf1b4635724f6d5eea620a2679bd7667da5dd6a3b3b9a2245852ea1c33a",
+        "initial_s0_digest": "ec18eac8d758b1eba52d3c10d39adc6dd9806472cb4ae069635d383d9086a513",
+        "root_budget_scope_id": "billing-1",
+        "task_partition_digest": "2df962d37ee229c547fb4ebef038a1eaecd0cd6f1c109746f4a9c1fa80329254",
+        "tools_digest": "f9d35d43770d39092a663e665e82ae1d84a9e0da3d0d10c407acada6a40cd281"
+      },
+      "d_starts_from": "c_skillopt",
+      "schema_version": "rsia.optimizer_comparison_contract.v1"
+    },
+    "oracle_digest": "9297ea092eae8ad974be8d2c9d294283d0e5aeed5a3e34886dfb954dcf1ac6e3",
+    "proposer_actor": "proposer",
+    "schema_version": "rsia.registered_evaluation_control.v3",
+    "v1_plan_snapshot": {
+      "alpha_total": 0.05,
+      "candidate_digest": null,
+      "conditions": [
+        "frozen_a",
+        "static_harness_b1",
+        "fixed_improver_c"
+      ],
+      "dataset_epoch": "dev_pilot_unfunded",
+      "first_round": true,
+      "frozen": true,
+      "frozen_at": 1,
+      "id": "formal-e05",
+      "max_cost_ratio": 1.1,
+      "max_p95_latency_ratio": 1.2,
+      "min_effect": 0.02,
+      "monetary_budget": {
+        "amount": "1",
+        "currency": "USD",
+        "pricing_version": "pricing-v1"
+      },
+      "n_planned": 20,
+      "noninferior_bound": -0.01,
+      "objective_version": "rsia.attainment_auc.v1",
+      "profile": "quality_gain",
+      "query_limit": 3,
+      "savings_ratio": 0.1,
+      "schema_version": "rsia.experiment_plan.v1",
+      "stats_version": "rsia.empirical_bernstein.v2",
+      "stop_on_harm": true
+    }
+  },
+  "holdout": {
+    "anchor_inputs": [
+      {
+        "cluster_or_anchor_id": "anchor-1",
+        "input_artifact_id": "input-a0",
+        "input_digest": "b9805f3bf0893bf6519130720c2e7d21f85d4eb30d611a00512953d9ec93e459",
+        "target_id": "a0"
+      }
+    ],
+    "baseline_bundle_digest": "90c2f828b79de725af166b5f56a743c568296a5903e53dba44feefba793a0648",
+    "candidate_bundle_digest": "d2ab11f47432c5c8c0ba980c31d31de29bb8f59c8e8cac7b5f250cd62435b280",
+    "frozen_configuration_digest": "8a1fddb7d3d0d0bf797d1b79c70290c68d6b9b77a5ecce1515d6ef6ebd99a611",
+    "id": "holdout-1",
+    "manifest": {
+      "alpha_plan_digest": "b4c896cd5e152cdcd465cb0c3739601a95b6b99a6dd10534bbab13196e0c9e0d",
+      "anchor_coverage_digest": "98744fd878573309c1dee0b58fe926e814adb024a48281c303de833650ef021b",
+      "candidate_pair_digest": "d1b7ca7fca531190fb437aec0f4e089e6bd529745fcaea927db9aaa2fe936a78",
+      "environment_digest": "ba5285161ba6eed0085fb13784ce5c92f70ebc268b94fd66aa1d68a32884204d",
+      "epoch_id": "epoch-1",
+      "grader_digest": "649c2cd5a8aebd7c31c6378e9294b5a991bb86dd7c8dd9cedcdae722d1d5b92a",
+      "issued_at_unix_ms": 4,
+      "oracle_version": "9297ea092eae8ad974be8d2c9d294283d0e5aeed5a3e34886dfb954dcf1ac6e3",
+      "ordered_task_cluster_ids": [
+        "cluster-0",
+        "cluster-1",
+        "cluster-2",
+        "cluster-3",
+        "cluster-4",
+        "cluster-5",
+        "cluster-6",
+        "cluster-7",
+        "cluster-8",
+        "cluster-9",
+        "cluster-10",
+        "cluster-11",
+        "cluster-12",
+        "cluster-13",
+        "cluster-14",
+        "cluster-15",
+        "cluster-16",
+        "cluster-17",
+        "cluster-18",
+        "cluster-19"
+      ],
+      "private_seed_commitment": "075612c8ddff488680ca76418cd909f39954a7ce13390c9f1e5bae1c1d1307d4",
+      "research_family_id": "family-e05",
+      "sampler_version": "sampler-v1",
+      "schema_version": "rsia.dual_timescale_holdout.v1",
+      "sequence_commitment": "696076b25b1a7ae18537f37e5c6efda8aa6568257d4f1c10eb0806afc47d8d8f",
+      "sequential_mode": {
+        "mode": "disabled"
+      },
+      "slice_id": "slice-1",
+      "source_closure_digests": [
+        "cf3d9e40a268fd493c714ed760a8a7fbc85aeba6f0cbf13c6f539d5b5bc03fc8",
+        "e371df7ae3fa5d8c47400dd643ff7f10232089df78f7bf21c3bc21a8e2e05c26",
+        "99d5ddb9a7ec3446c08773511fc6858949ff5675ab39967b7275a01caf3741e6",
+        "f431f10add610ae1a1538a6c01d5d95de06fba5cd3a7ff2b8ff6a6fd93e080d6",
+        "5d0306793d799d746accd118e6cbf861998be27b2027b935f0a2f9dd478402a5",
+        "59fdd76272991ee69302eb4e956ec0b480095fb80eeea7273a31953b2ce80ad7",
+        "3ef3b6a2861b55e0067f6d5ff20bf6e9fe63ca07e97db85e717ad9e62ed907fe",
+        "74bbbf15ee232a9820f01c54920848a461a70ced5ebc809b4b27fc93a8268e6a",
+        "f37cda28db0618d8b2043d322ba2c2daa07f12a6f0c54031643158d5903fe4fa",
+        "ae9ae354ee4e034db0901117758606617d29b444fc7717c4a4b40fea9ebeb7b8",
+        "d19f3b848af4bc271da6cdf2d5ea5b2d78aab909f82076da615c69cfeb222486",
+        "2fff0ba8caec0c94c3e06295e935303b2308243259ac2e2ce96f67a26c27983c",
+        "3ce383736499b811a4c6adee8fa39d48e8271b387f4ee528379baf04050e316d",
+        "4a0ed332cffcaa578f7688b8fb85586e67137d8b691a414439340e6455115e55",
+        "753ca0082999873976cb399b06fb1977cd8d7aaa02215f94d863934b88ca1b4e",
+        "3cb455336c1bcdfb4179eaf1536ed64b2f087646442061a2237f08478aa8bc25",
+        "9e8e7476d0c699d8d1a023231c115f7710e6e95965a67e9aa9552ca4d8ab637f",
+        "3564fc8cf566b611830fc86d176e038b948a6abcc140b943d05920c04a560402",
+        "18a6af30fda3889826d290afbc5def00d99e45b63c2f0c232e6da67b2b08af04",
+        "634d2dcfbbf9fce1a1a4d4c998d1fd112185eafd216fdd3c633ff04407dad74a"
+      ],
+      "v1_plan_snapshot_digest": "668428b5c0da8bf9f8fcc7b8c7491d2334dd90a36cfc4787d26f8464484217f9"
+    },
+    "oracle_entries": [
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r0"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r1"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r2"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r3"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r4"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r5"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r6"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r7"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r8"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r9"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r10"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r11"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r12"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r13"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r14"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r15"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r16"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r17"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r18"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "r19"
+      },
+      {
+        "expected_answer_json": "\"ok\"",
+        "target_id": "a0"
+      }
+    ],
+    "oracle_payload_digest": "f943236fe444666793c7b4c0eab03521ce8b31219632b7cbdbdff5540d8cb086",
+    "pair": {
+      "baseline_digest": "09fc333c79554abaf2b12d0aa64c34c1aa4f9dd2fe552f2bc18d71e8a86a77d7",
+      "candidate_digest": "dda18a0e21ae47c53b4309434cbc02ae8bf764fa83a6defbb719431242722aa7",
+      "frozen_at_unix_ms": 3,
+      "schema_version": "rsia.frozen_candidate_pair.v1",
+      "v1_plan_snapshot_digest": "668428b5c0da8bf9f8fcc7b8c7491d2334dd90a36cfc4787d26f8464484217f9"
+    },
+    "registration_id": "control-1",
+    "rotating_inputs": [
+      {
+        "cluster_or_anchor_id": "cluster-0",
+        "input_artifact_id": "input-r0",
+        "input_digest": "50ebdd6498f1d21eda818311e14b64d456ba12479633c68bafd0308a41dfff8d",
+        "target_id": "r0"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-1",
+        "input_artifact_id": "input-r1",
+        "input_digest": "79f20cb26ce6973c742cf84981d1eb180a330de4f174bc83de8b8397abc0c779",
+        "target_id": "r1"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-2",
+        "input_artifact_id": "input-r2",
+        "input_digest": "147097822ac47790264b8bb8e2e401e7f8fbf349755be858fb2bdfdbf0482976",
+        "target_id": "r2"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-3",
+        "input_artifact_id": "input-r3",
+        "input_digest": "38de09bbfe57981acb03575d9f1b7b5394db96782ee30bf1e28dc85dd42d5952",
+        "target_id": "r3"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-4",
+        "input_artifact_id": "input-r4",
+        "input_digest": "97cdfebfb97fca9cda57b6b2f68dadf74c6603a56686c0940913e68de46a3e47",
+        "target_id": "r4"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-5",
+        "input_artifact_id": "input-r5",
+        "input_digest": "4fd6026b71434a7615f43bd8bcde336ce29219092f03ae68aeddacd60835c157",
+        "target_id": "r5"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-6",
+        "input_artifact_id": "input-r6",
+        "input_digest": "1d2794f185732643520dafe9847e55563bd4716c5ccc6b77b0c07356647f795d",
+        "target_id": "r6"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-7",
+        "input_artifact_id": "input-r7",
+        "input_digest": "a690a384ea2359eff2bd1e24822ac304fe935950ca5c0303a09ed0836fc4b462",
+        "target_id": "r7"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-8",
+        "input_artifact_id": "input-r8",
+        "input_digest": "a0c2c9752e1bfd1cd30ec9bc9fe5594e934874ddc3e7f21fed7f6087abab20e9",
+        "target_id": "r8"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-9",
+        "input_artifact_id": "input-r9",
+        "input_digest": "2006e2a478fa0f838845bb2f86f340934f525b4d58555d6d96b07ea41cb824f6",
+        "target_id": "r9"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-10",
+        "input_artifact_id": "input-r10",
+        "input_digest": "d780d71aaa16a368445d2c5bbae19f42edd316ce6dfab335011c49e2cd958006",
+        "target_id": "r10"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-11",
+        "input_artifact_id": "input-r11",
+        "input_digest": "af35c843fa4a6ba69b4240bb7b1c448598e1aedd447af170f2f56278ef30dce5",
+        "target_id": "r11"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-12",
+        "input_artifact_id": "input-r12",
+        "input_digest": "fef34b2cbdf24c3587024963c5e9fc77bd6ec2b52711f40bd414bc4931f22157",
+        "target_id": "r12"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-13",
+        "input_artifact_id": "input-r13",
+        "input_digest": "3d1717a58f645af7d227a833d0ac85fff40219f773727c34816c3587e60d6732",
+        "target_id": "r13"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-14",
+        "input_artifact_id": "input-r14",
+        "input_digest": "95b1d9faa1731ce91025d8fda1814cffaf1f499a3a6ecf8b85e432b1bff39015",
+        "target_id": "r14"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-15",
+        "input_artifact_id": "input-r15",
+        "input_digest": "ea076fc78948ed85929438b98444d838b0671f8ee0bc480472652f87286c3647",
+        "target_id": "r15"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-16",
+        "input_artifact_id": "input-r16",
+        "input_digest": "18d7ccc1d64771e0f9fd142061e9b010542ad28faad41854c1469efa895bd3c4",
+        "target_id": "r16"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-17",
+        "input_artifact_id": "input-r17",
+        "input_digest": "718d66e78206b1773b23ab80d791c64ea207a48366161b04bb9292402576f8f2",
+        "target_id": "r17"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-18",
+        "input_artifact_id": "input-r18",
+        "input_digest": "87121e240d36c1afb22651fa8cbd4eed10e181df839a5e9e098fb8ed31e102a1",
+        "target_id": "r18"
+      },
+      {
+        "cluster_or_anchor_id": "cluster-19",
+        "input_artifact_id": "input-r19",
+        "input_digest": "912ec94a60d132822a7a9ac90e08e1fb288f1423f0369930ee22ebe465fd2ae1",
+        "target_id": "r19"
+      }
+    ],
+    "schema_version": "rsia.protected_holdout_record.v2"
+  },
+  "request_key": "register-1",
+  "schema_version": "rsia.management.experiment_register.v2"
+}

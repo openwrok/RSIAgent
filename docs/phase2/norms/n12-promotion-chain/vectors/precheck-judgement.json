@@ -1,0 +1,54 @@
+{
+  "schema": "rsia.norms.precheck_judgement_vectors.v1",
+  "note": "样本数与门槛都是自造示例",
+  "cases": [
+    {
+      "id": "full-separation",
+      "tasks": 20,
+      "default_policy_score_sum_micros": 0,
+      "precedence_policy_score_sum_micros": 20000000,
+      "threshold_micros": 500000,
+      "passed": true
+    },
+    {
+      "id": "exactly-threshold",
+      "tasks": 20,
+      "default_policy_score_sum_micros": 0,
+      "precedence_policy_score_sum_micros": 10000000,
+      "threshold_micros": 500000,
+      "passed": true
+    },
+    {
+      "id": "one-below",
+      "tasks": 20,
+      "default_policy_score_sum_micros": 0,
+      "precedence_policy_score_sum_micros": 9999999,
+      "threshold_micros": 500000,
+      "passed": false
+    },
+    {
+      "id": "offset-exactly",
+      "tasks": 20,
+      "default_policy_score_sum_micros": 1000000,
+      "precedence_policy_score_sum_micros": 11000000,
+      "threshold_micros": 500000,
+      "passed": true
+    },
+    {
+      "id": "offset-one-below",
+      "tasks": 20,
+      "default_policy_score_sum_micros": 1000000,
+      "precedence_policy_score_sum_micros": 10999999,
+      "threshold_micros": 500000,
+      "passed": false
+    },
+    {
+      "id": "reversed",
+      "tasks": 20,
+      "default_policy_score_sum_micros": 20000000,
+      "precedence_policy_score_sum_micros": 0,
+      "threshold_micros": 500000,
+      "passed": false
+    }
+  ]
+}

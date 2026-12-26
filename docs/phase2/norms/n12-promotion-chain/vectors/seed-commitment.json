@@ -1,0 +1,26 @@
+{
+  "schema": "rsia.norms.seed_commitment_vectors.v1",
+  "note": "自造夹具种子",
+  "cases": [
+    {
+      "use": "subject",
+      "seed_ascii": "0000000000000000000000000000000000000000000000000000000000000001",
+      "commitment": "c386d8e8d07342f2e39e189c8e6c57bb205bb373fe4e3a6f69404a8bb767b417"
+    },
+    {
+      "use": "anchor",
+      "seed_ascii": "0000000000000000000000000000000000000000000000000000000000000002",
+      "commitment": "68e4d75d23e31bd23f43266f769567b2588d9f3d3010fa7cacae7efd6f5ce0ad"
+    }
+  ],
+  "wrong": [
+    {
+      "case": "hashed_raw_32_bytes",
+      "value": "ec4916dd28fc4c10d78e287ca5d9cc51ee1ae73cbfde08c6b37324cbfaac8bc5"
+    },
+    {
+      "case": "hashed_with_trailing_lf",
+      "value": "f774fbb3f4cc0777bc80b6e86e6bf5ab70e2875ecc4c8cf102840d801a9a74ab"
+    }
+  ]
+}

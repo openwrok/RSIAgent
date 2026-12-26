@@ -1,0 +1,45 @@
+{
+  "schema": "rsia.norms.promotion_baseline_arm.v1",
+  "anchors": [
+    "plan2:D-98",
+    "plan2:LC-06b"
+  ],
+  "definition": "拿候选所用的同一份档案编译，补丁里每个字段都取回到基线",
+  "patch_fields": [
+    "skill.content",
+    "skill.applicability",
+    "skill.counterexample",
+    "skill.required_capabilities",
+    "skill.dependencies",
+    "improver.instruction",
+    "improver.max_candidates",
+    "improver.max_rounds",
+    "memory_policy"
+  ],
+  "op": "reset_to_baseline",
+  "not_a_patch_field": {
+    "improver.require_counterexample": "沿用父侧的值（现行各父侧均为 true）"
+  },
+  "profile_constraint": {
+    "baseline_skill": "content、applicability、counterexample 为空串，required_capabilities 与 dependencies 为空数组",
+    "consequence": "基线臂不带任何技能",
+    "enforced_by_current_code": false
+  },
+  "not_the_same_as": "空根凭证里的零技能包；两者摘要不做相等核对",
+  "registration_baseline_kind": "本链不填该字段",
+  "digest_binding": {
+    "rule": "留出记录的 baseline_bundle_digest 须是上述编译结果的摘要",
+    "current_check_point": "执行准备时按编译结果核对，不符即 conflict",
+    "checked_at_registration_or_issue": false,
+    "source": "crates/evo-engine/src/formal_authority.rs:4685@df5fc78",
+    "digest_rule": "digest-rules.json 的 bundle 一项"
+  },
+  "vectors": {
+    "baseline_arm": "vectors/baseline-arm.bundle.json",
+    "candidate_arm": "vectors/candidate-arm.bundle.json",
+    "note": "取自程序夹具；该夹具档案的 baseline_skill 为空；现行夹具包没有记忆策略项"
+  },
+  "phase2_only_fields": [
+    "memory_policy"
+  ]
+}

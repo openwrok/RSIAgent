@@ -1,0 +1,434 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "promotion-management-job.schema.json",
+  "title": "promotion-management-job",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "job_schema_version",
+    "id",
+    "operation",
+    "request_key",
+    "payload_digest",
+    "owner_actor",
+    "owner_role",
+    "state",
+    "step",
+    "private_input_ref",
+    "result",
+    "error_code",
+    "cancel_requested",
+    "lease_until",
+    "generation",
+    "diagnostics",
+    "created_at",
+    "committed_side_effects",
+    "fee_knowledge",
+    "pending_fees"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.management_job_status.v1"
+    },
+    "job_schema_version": {
+      "const": "rsia.management_job.v2"
+    },
+    "id": {
+      "$ref": "#/$defs/ident"
+    },
+    "operation": {
+      "enum": [
+        "experiment.register",
+        "evaluation.start"
+      ]
+    },
+    "request_key": {
+      "$ref": "#/$defs/ident"
+    },
+    "payload_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "owner_actor": {
+      "$ref": "#/$defs/ident"
+    },
+    "owner_role": {
+      "const": "evaluator"
+    },
+    "state": {
+      "enum": [
+        "queued",
+        "running",
+        "draining",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "blocked"
+      ]
+    },
+    "step": {
+      "type": "string"
+    },
+    "private_input_ref": {
+      "$ref": "#/$defs/ident"
+    },
+    "result": {
+      "$ref": "#/$defs/job_result"
+    },
+    "error_code": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "cancel_requested": {
+      "type": "boolean"
+    },
+    "cancel_arrival": {
+      "enum": [
+        "before_side_effect",
+        "after_side_effect"
+      ]
+    },
+    "lease_until": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/diagnostic"
+      }
+    },
+    "created_at": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807
+    },
+    "pending_terminal_state": {
+      "enum": [
+        "succeeded",
+        "failed",
+        "cancelled",
+        "blocked"
+      ]
+    },
+    "committed_side_effects": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/effect"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "fee_knowledge": {
+      "$ref": "#/$defs/fee_knowledge"
+    },
+    "pending_fees": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/fee_call"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "x-source-existing": "crates/evo-engine/src/dispatch.rs:8946@df5fc78",
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:60@df5fc78"
+    },
+    "ident": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "x-source-existing": "crates/evo-core/src/lib.rs:112@df5fc78"
+    },
+    "effect": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "control_id",
+            "control_digest"
+          ],
+          "properties": {
+            "kind": {
+              "const": "control"
+            },
+            "control_id": {
+              "$ref": "#/$defs/ident"
+            },
+            "control_digest": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "holdout_id",
+            "holdout_digest"
+          ],
+          "properties": {
+            "kind": {
+              "const": "holdout"
+            },
+            "holdout_id": {
+              "$ref": "#/$defs/ident"
+            },
+            "holdout_digest": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "ticket_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "ticket"
+            },
+            "ticket_id": {
+              "$ref": "#/$defs/ident"
+            }
+          }
+        }
+      ],
+      "x-source-existing": "crates/evo-engine/src/dispatch.rs:8805@df5fc78"
+    },
+    "job_result": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "result",
+            "control_id",
+            "control_digest",
+            "holdout_id",
+            "holdout_digest"
+          ],
+          "properties": {
+            "result": {
+              "const": "experiment_registered"
+            },
+            "control_id": {
+              "$ref": "#/$defs/ident"
+            },
+            "control_digest": {
+              "$ref": "#/$defs/sha256"
+            },
+            "holdout_id": {
+              "$ref": "#/$defs/ident"
+            },
+            "holdout_digest": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "result",
+            "control_id",
+            "control_digest"
+          ],
+          "properties": {
+            "result": {
+              "const": "control_registered"
+            },
+            "control_id": {
+              "$ref": "#/$defs/ident"
+            },
+            "control_digest": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "result",
+            "ticket_id"
+          ],
+          "properties": {
+            "result": {
+              "const": "evaluation_ticket_blocked"
+            },
+            "ticket_id": {
+              "$ref": "#/$defs/ident"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "x-source-existing": "crates/evo-storage/src/lib.rs:430@df5fc78"
+    },
+    "diagnostic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "observed_generation",
+        "recorded_at"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "observed_generation": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "recorded_at": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        }
+      },
+      "x-source-existing": "crates/evo-storage/src/lib.rs:487@df5fc78"
+    },
+    "fee_call": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "billing_scope",
+        "call_id",
+        "state",
+        "actual_cost_micros",
+        "reserved_micros",
+        "actual_currency",
+        "actual_pricing_version",
+        "execution_closed"
+      ],
+      "properties": {
+        "billing_scope": {
+          "$ref": "#/$defs/ident"
+        },
+        "call_id": {
+          "$ref": "#/$defs/ident"
+        },
+        "state": {
+          "type": "string"
+        },
+        "actual_cost_micros": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9223372036854775808,
+              "maximum": 9223372036854775807
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reserved_micros": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "actual_currency": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actual_pricing_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "execution_closed": {
+          "type": "boolean"
+        }
+      },
+      "x-source-existing": "crates/evo-engine/src/dispatch.rs:8792@df5fc78"
+    },
+    "fee_knowledge": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "enum": [
+                "known_none",
+                "unknown_provenance"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "calls"
+          ],
+          "properties": {
+            "state": {
+              "const": "trusted_calls"
+            },
+            "calls": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/fee_call"
+              }
+            }
+          }
+        }
+      ],
+      "x-source-existing": "crates/evo-engine/src/dispatch.rs:8785@df5fc78"
+    }
+  }
+}
