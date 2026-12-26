@@ -295,7 +295,7 @@
               }
             }
           },
-          "x-note": "评分合同已定；实现合入之前返回 400 invalid_input"
+          "x-note": "评分合同已定；实现合入之前返回 400 invalid_input；serve 未配置题目池目录时返回 400 invalid_input"
         }
       },
       "oneOf": [

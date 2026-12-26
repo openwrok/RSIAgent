@@ -138,7 +138,7 @@
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^(echo_[a-z_]+(:.+)?|(orphan_tool_result|candidates_truncated|output_tripwire|human_record_protected|lineage_restarted|active_capacity_skipped|fragment_budget_skipped):.+|code_round_skipped)$"
+        "pattern": "^(echo_[a-z_]+(:.+)?|(orphan_tool_result|candidates_truncated|output_tripwire|human_record_protected|lineage_restarted|active_capacity_skipped|fragment_budget_skipped):.+|code_round_skipped)(?![\\s\\S])"
       }
     },
     "replayed": {

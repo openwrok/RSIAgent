@@ -28,7 +28,7 @@
     "host_digest": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "principals": {
       "type": "object",
@@ -86,7 +86,7 @@
             "credential_digest": {
               "type": "string",
               "maxLength": 64,
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
             }
           }
         },
@@ -114,7 +114,7 @@
             "credential_digest": {
               "type": "string",
               "maxLength": 64,
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
             }
           }
         },
@@ -142,7 +142,7 @@
             "credential_digest": {
               "type": "string",
               "maxLength": 64,
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
             }
           }
         },
@@ -170,7 +170,7 @@
             "credential_digest": {
               "type": "string",
               "maxLength": 64,
-              "pattern": "^[0-9a-f]{64}$"
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
             }
           }
         }
@@ -190,7 +190,7 @@
     "serving_executable_digest": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "serving_workspace": {
       "type": "string"

@@ -1,0 +1,47 @@
+{
+  "x-anchors": [
+    "plan2:D-112",
+    "plan2:RV-124"
+  ],
+  "note": "摘要自造；签名取七个摘要与水位的紧凑 JSON 数组的 SHA-256",
+  "source": "crates/evo-engine/src/exploration.rs:245-262@df5fc78",
+  "fields": [
+    "parent_skill_digest",
+    "parent_bundle_digest",
+    "environment_digest",
+    "model_digest",
+    "tools_digest",
+    "grader_digest",
+    "rules_digest",
+    "source_watermark"
+  ],
+  "digests": [
+    "1111111111111111111111111111111111111111111111111111111111111111",
+    "2222222222222222222222222222222222222222222222222222222222222222",
+    "3333333333333333333333333333333333333333333333333333333333333333",
+    "4444444444444444444444444444444444444444444444444444444444444444",
+    "5555555555555555555555555555555555555555555555555555555555555555",
+    "6666666666666666666666666666666666666666666666666666666666666666",
+    "7777777777777777777777777777777777777777777777777777777777777777"
+  ],
+  "cases": [
+    {
+      "id": "template_at_open_trial",
+      "source_watermark": 0,
+      "context_signature": "24e29019474ccc4f09648a28f80eee81d0cbfb6546080c7c95d5658230620062"
+    },
+    {
+      "id": "watermark_changed_after_open_trial",
+      "source_watermark": 3,
+      "context_signature": "e028e04b21a4277e4233493cc73f601ff4b03b841eec3362beadb49c45989a18",
+      "equals_template_signature": false
+    },
+    {
+      "id": "recompute_s0_digest_from_round1_world",
+      "world_source_watermark": 3,
+      "substituted_source_watermark": 0,
+      "context_signature": "24e29019474ccc4f09648a28f80eee81d0cbfb6546080c7c95d5658230620062",
+      "equals_template_signature": true
+    }
+  ]
+}

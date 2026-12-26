@@ -129,13 +129,13 @@
               },
               "edit_manifest_digest": {
                 "type": "string",
-                "pattern": "^[0-9a-f]{64}$",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
                 "maxLength": 64
               },
               "delivery_environment_digest": {
                 "type": "string",
                 "maxLength": 64,
-                "pattern": "^[0-9a-f]{64}$"
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
               }
             },
             "additionalProperties": false,
@@ -201,7 +201,7 @@
             },
             "policy_sha256": {
               "type": "string",
-              "pattern": "^[0-9a-f]{64}$",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
               "maxLength": 64
             },
             "approval_presence": {

@@ -1,0 +1,214 @@
+{
+  "x-anchors": [
+    "plan2:AM-53",
+    "plan2:D-94",
+    "plan2:RV-147"
+  ],
+  "note": "服务 run 集的自造例子；expected_run_ids 是应计入的 run；outcome 按拒收处置取值",
+  "rule": {
+    "a": "session_id 相同（多身份下 host_class 相同）的取回 run",
+    "b": "同命名空间（多身份下同 host_class）、created_at 不早于 T0 减 window_before_t0_seconds、不属于 a、快照非零技能基线",
+    "T0": "a 中最早的 created_at",
+    "max_total": 64,
+    "over_max": "conflict",
+    "window_before_t0_seconds": 3600,
+    "window_is_initial_value": true
+  },
+  "cases": [
+    {
+      "id": "v1_and_other_session_counted",
+      "mode": "multi_identity",
+      "session_id": "s1",
+      "host_class": "claude-code",
+      "runs": [
+        {
+          "run": "r1",
+          "host_class": "claude-code",
+          "created_at": 10100,
+          "zero_skill_snapshot": true,
+          "session_id": "s1"
+        },
+        {
+          "run": "r2",
+          "host_class": "claude-code",
+          "created_at": 10110,
+          "zero_skill_snapshot": false
+        },
+        {
+          "run": "r3",
+          "host_class": "claude-code",
+          "created_at": 10120,
+          "zero_skill_snapshot": false,
+          "session_id": "s2"
+        },
+        {
+          "run": "r4",
+          "host_class": "claude-code",
+          "created_at": 10130,
+          "zero_skill_snapshot": true,
+          "session_id": "s2"
+        },
+        {
+          "run": "r5",
+          "host_class": "claude-code",
+          "created_at": 10090,
+          "zero_skill_snapshot": false,
+          "session_id": "s3"
+        },
+        {
+          "run": "r6",
+          "host_class": "other-host",
+          "created_at": 10140,
+          "zero_skill_snapshot": false,
+          "session_id": "s3"
+        },
+        {
+          "run": "r7",
+          "host_class": "claude-code",
+          "created_at": 10150,
+          "zero_skill_snapshot": false,
+          "session_id": "s1"
+        },
+        {
+          "host_class": "claude-code",
+          "zero_skill_snapshot": false,
+          "session_id": "s3",
+          "run": "r8",
+          "created_at": 6499
+        },
+        {
+          "host_class": "claude-code",
+          "zero_skill_snapshot": false,
+          "session_id": "s3",
+          "run": "r9",
+          "created_at": 6500
+        }
+      ],
+      "expected_run_ids": [
+        "r1",
+        "r2",
+        "r3",
+        "r5",
+        "r7",
+        "r9"
+      ],
+      "outcome": "trace_content_in_use"
+    },
+    {
+      "id": "channel_never_enabled",
+      "mode": "multi_identity",
+      "session_id": "s1",
+      "host_class": "claude-code",
+      "runs": [
+        {
+          "run": "r1",
+          "host_class": "claude-code",
+          "created_at": 10100,
+          "zero_skill_snapshot": true,
+          "session_id": "s1"
+        },
+        {
+          "run": "r2",
+          "host_class": "claude-code",
+          "created_at": 10110,
+          "zero_skill_snapshot": true
+        },
+        {
+          "run": "r3",
+          "host_class": "claude-code",
+          "created_at": 10120,
+          "zero_skill_snapshot": true,
+          "session_id": "s2"
+        }
+      ],
+      "expected_run_ids": [
+        "r1"
+      ],
+      "outcome": "accepted"
+    },
+    {
+      "id": "over_limit",
+      "mode": "multi_identity",
+      "session_id": "s1",
+      "host_class": "claude-code",
+      "generated": {
+        "first": {
+          "run": "r0",
+          "host_class": "claude-code",
+          "created_at": 10100,
+          "zero_skill_snapshot": true,
+          "session_id": "s1"
+        },
+        "others": {
+          "count": 64,
+          "session_id": "s2",
+          "created_at": 10101,
+          "zero_skill_snapshot": false
+        }
+      },
+      "expected_total": 65,
+      "outcome": "conflict"
+    },
+    {
+      "id": "delivered_without_session_before_first_identified_fetch",
+      "mode": "multi_identity",
+      "session_id": "s1",
+      "host_class": "claude-code",
+      "runs": [
+        {
+          "run": "r1",
+          "host_class": "claude-code",
+          "created_at": 10000,
+          "zero_skill_snapshot": false
+        },
+        {
+          "run": "r2",
+          "host_class": "claude-code",
+          "created_at": 13600,
+          "zero_skill_snapshot": true,
+          "session_id": "s1"
+        }
+      ],
+      "expected_run_ids": [
+        "r1",
+        "r2"
+      ],
+      "outcome": "trace_content_in_use"
+    },
+    {
+      "id": "delivery_older_than_window",
+      "mode": "multi_identity",
+      "session_id": "s1",
+      "host_class": "claude-code",
+      "runs": [
+        {
+          "run": "r1",
+          "host_class": "claude-code",
+          "created_at": 10000,
+          "zero_skill_snapshot": false
+        },
+        {
+          "run": "r2",
+          "host_class": "claude-code",
+          "created_at": 13601,
+          "zero_skill_snapshot": true,
+          "session_id": "s1"
+        }
+      ],
+      "expected_run_ids": [
+        "r2"
+      ],
+      "outcome": "accepted"
+    }
+  ],
+  "trace_backfill": {
+    "for": "没有依赖边的旧轨迹",
+    "cutoff": "该轨迹写入时的审计行时间（操作 optimization.source.host）",
+    "multiple_rows": "取最早",
+    "no_row": "截止到补算之时"
+  },
+  "known_limits": [
+    "delivery_older_than_window",
+    "same_key_replay_after_disable"
+  ]
+}

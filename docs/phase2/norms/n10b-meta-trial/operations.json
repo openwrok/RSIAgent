@@ -140,7 +140,14 @@
             "clusters_insufficient": "不复用、不减题数",
             "writes": 0
           },
-          "rechecked_in_write_txn": true
+          "rechecked_in_write_txn": true,
+          "s0_digest_recompute_from_round1_world": {
+            "substitute": {
+              "source_watermark": "open_trial 行的 revoke_watermark"
+            },
+            "then_recompute": "context_signature",
+            "vector": "vectors/world-context-signature.json"
+          }
         },
         "open_world": {
           "order": [
@@ -153,9 +160,11 @@
             "duplicate_world",
             "round_not_finished",
             "source_revoked",
+            "source_selection_match",
             "in_use_content",
             "lineage_limit",
-            "world_quota"
+            "world_quota",
+            "parent_record_capacity"
           ],
           "errors": [
             {
@@ -237,6 +246,16 @@
               "when": [
                 "parent_record_capacity"
               ]
+            },
+            {
+              "code": "step_inputs_mismatch",
+              "http_status": 409,
+              "details_field": [
+                "source_selection"
+              ],
+              "when": [
+                "skill_world_source_closure_differs"
+              ]
             }
           ],
           "conflict_when": [
@@ -250,7 +269,37 @@
             "in_use_sources": "并入同一并集并写入世界登记",
             "over_48_checked_by": "lineage_sources 上限 256"
           },
-          "rechecked_in_write_txn": true
+          "rechecked_in_write_txn": true,
+          "source_selection_rule": {
+            "applies_to": "subject=skill",
+            "compare": "source_closure 按 run id 集合，不计次序",
+            "baseline": "以本流程最早登记的技能世界为基准",
+            "no_baseline": "不判",
+            "writes": 0,
+            "paid": false
+          },
+          "parent_record_capacity_rule": {
+            "only_when": "本次确要新写 dev-parent-<candidate_id>",
+            "existing": "不判",
+            "checked_at": [
+              "accept",
+              "registration_txn"
+            ],
+            "writes": 0
+          },
+          "world_derivation": {
+            "improver_world": {
+              "from_template": [
+                "approved_parent_digest",
+                "parent_skill_digest",
+                "parent_bundle_digest",
+                "environment_digest"
+              ],
+              "recompute": "context_signature",
+              "source_watermark": "本事务读到的水位"
+            },
+            "vector": "vectors/world-context-signature.json"
+          }
         },
         "register_improver": {
           "order": [
@@ -395,6 +444,26 @@
             ],
             "job_state": "accepted",
             "error": null
+          },
+          "reservation": {
+            "new_row": "预留取该根当时生效的单次上限（per_call_cap_micros）",
+            "existing_row": "沿用该行 reserved_micros，不重取",
+            "balance_check_uses": "同一取值"
+          },
+          "executor_model_digest": {
+            "anchor": "meta_billing_scope 下 mh- 开头账本行中最早预留一条的请求体",
+            "no_row": "本次即第一次",
+            "must_equal": true,
+            "mismatch": {
+              "details_field": "model_digest",
+              "paid": false
+            },
+            "body_unreadable": {
+              "treat_as": "损坏",
+              "http_status": 409,
+              "paid": false
+            },
+            "record_field": "executor_model_digest"
           }
         },
         "read_holdout": {
@@ -587,6 +656,7 @@
             "development_tasks",
             "improver_patch",
             "model_digest",
+            "control_evaluator",
             "edit_template.<field>"
           ]
         },
@@ -685,7 +755,19 @@
           ],
           "nodes": 0,
           "reservations": 0,
-          "details": "写明名额项"
+          "details_field": "error_details",
+          "details_required": true,
+          "details_keys": [
+            "item",
+            "used",
+            "limit",
+            "delta"
+          ],
+          "item_values": [
+            "exploration_nodes",
+            "concurrent_optimization_jobs"
+          ],
+          "item_rule": "先核 exploration_nodes，先不足者写入"
         },
         {
           "code": "conflict",
@@ -715,7 +797,32 @@
       },
       "reserve_txn_recheck": [
         "no_stop_trial_record"
-      ]
+      ],
+      "error_details_schema": "schemas/exploration-step-error-details.v1.schema.json",
+      "job_error_details": {
+        "field": "error_details",
+        "paired_with": "error_code",
+        "absent_when_none": true,
+        "when_other_code": "可选，测试只断言 error_code"
+      },
+      "meta_skill_world_checks": [
+        {
+          "field": "control_evaluator",
+          "rule": "基础控制须是 rsia.model_projection_control.v1"
+        },
+        {
+          "field": [
+            "edit_template.edits",
+            "edit_template.evidence"
+          ],
+          "rule": "edits 与 evidence 的三个列表须为空"
+        }
+      ],
+      "meta_skill_world_checks_position": {
+        "same_as": "控制与模板核对",
+        "writes": 0,
+        "paid": false
+      }
     }
   ],
   "existing_operation_checks": [

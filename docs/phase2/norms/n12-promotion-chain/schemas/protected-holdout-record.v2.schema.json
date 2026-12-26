@@ -79,14 +79,14 @@
   "$defs": {
     "sha256": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
       "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:60@df5fc78"
     },
     "ident": {
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])",
       "x-source-existing": "crates/evo-core/src/lib.rs:112@df5fc78"
     },
     "candidate_pair": {

@@ -121,7 +121,7 @@
         "record_in_outcomes",
         "escalate"
       ],
-      "see": "OQ-08"
+      "column": "unclassified_usage_requests"
     },
     {
       "when": "actual_gt_reserve",
@@ -129,7 +129,7 @@
         "record_in_outcomes",
         "escalate"
       ],
-      "see": "OQ-08"
+      "column": "over_reserve_requests"
     },
     {
       "when": "canary_body_over_limit",

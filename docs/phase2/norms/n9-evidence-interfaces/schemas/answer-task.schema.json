@@ -44,17 +44,17 @@
     },
     "base_commit": {
       "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
+      "pattern": "^[0-9a-f]{40}(?![\\s\\S])",
       "maxLength": 40
     },
     "prompt_sha256": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
       "maxLength": 64
     },
     "solution_sha256": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
       "maxLength": 64
     },
     "hidden_tests_sha256": {

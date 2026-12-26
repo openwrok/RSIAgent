@@ -23,7 +23,7 @@
       "properties": {
         "code": {
           "type": "string",
-          "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)?$",
+          "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)?(?![\\s\\S])",
           "maxLength": 64
         },
         "details": {

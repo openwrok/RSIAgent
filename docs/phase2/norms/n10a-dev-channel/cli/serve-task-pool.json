@@ -1,0 +1,39 @@
+{
+  "schema": "rsia.norms.serve_task_pool.v1",
+  "x-anchors": [
+    "plan2:D-123"
+  ],
+  "options": [
+    {
+      "name": "--task-pool-dir",
+      "layout": [
+        "<pool_id>.json"
+      ]
+    },
+    {
+      "name": "--task-pool-task-dir",
+      "layout": [
+        "<cluster_id>/<subtask_id>/task.md",
+        "<cluster_id>/<subtask_id>/meta.json"
+      ]
+    },
+    {
+      "name": "--task-pool-grader-dir",
+      "layout": [
+        "<cluster_id>/<subtask_id>/answer.txt"
+      ]
+    }
+  ],
+  "all_or_none": true,
+  "partial": "只给其中一部分：进程起不来（按参数错误报）",
+  "none_given": {
+    "applies_to": "带 task_pool 的请求",
+    "code": "invalid_input",
+    "http_status": 400,
+    "details_field": "task_pool",
+    "writes": 0
+  },
+  "read_only": true,
+  "paths_recorded": false,
+  "pool_file_digest_must_equal": "pool_sha256"
+}

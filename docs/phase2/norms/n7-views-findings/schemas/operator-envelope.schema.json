@@ -32,7 +32,7 @@
     },
     "credential_keychain_entry": {
       "type": "string",
-      "pattern": "^rsia-formal:[A-Za-z0-9._:-]{1,128}$",
+      "pattern": "^rsia-formal:[A-Za-z0-9._:-]{1,128}(?![\\s\\S])",
       "maxLength": 140,
       "not": {
         "pattern": "\\n"
@@ -40,7 +40,7 @@
     },
     "expected_command_sha256": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
       "maxLength": 64
     },
     "command": {

@@ -11953,6 +11953,22 @@
           "base": "assisted",
           "op": "delete",
           "at": "/ai_tool_vendors"
+        },
+        {
+          "name": "assisted_without_vendor",
+          "base": "assisted",
+          "op": "set",
+          "at": "/ai_tool_vendors",
+          "value": []
+        },
+        {
+          "name": "not_assisted_with_vendor",
+          "base": "not_assisted",
+          "op": "set",
+          "at": "/ai_tool_vendors",
+          "value": [
+            "example-vendor"
+          ]
         }
       ]
     }

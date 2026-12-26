@@ -6,7 +6,7 @@
       "name": "stage",
       "where": "维护窗",
       "caller": "UID_ENGINE",
-      "note": "按引用暂存；结构见正式套接字包"
+      "note": "按引用暂存；结构见正式套接字包；响应带 baseline_bundle_digest，供评分方填留出记录"
     },
     {
       "step": 2,
@@ -157,6 +157,11 @@
         {
           "check": "控制记录与留出记录引用的对象没有撤销",
           "source": "crates/evo-engine/src/dispatch.rs:1635"
+        },
+        {
+          "check": "V3 宿主：留出记录所填 baseline_bundle_digest 须与服务端自算的基线包摘要相等",
+          "phase": "二期新增",
+          "checked": "作业写入之前"
         }
       ],
       "result": {
@@ -242,8 +247,15 @@
           "http_status": 409,
           "phase": "二期新增",
           "when": [
-            "样本含开发通道 run"
-          ]
+            "本实例写过开发通道技能候选启用记录"
+          ],
+          "rule": {
+            "scope": "全实例，不分命名空间",
+            "writes": 0,
+            "job_created": false,
+            "lifted_by_disable_or_restore": false,
+            "judged": "次序：先判角色和格式，再判本项，其余在后"
+          }
         }
       ],
       "job_errors": [
@@ -275,6 +287,15 @@
           "code": "invalid_input",
           "landing": "job",
           "job_state": "failed",
+          "when": "基线包摘要与重算值不等",
+          "writes": 0,
+          "resubmit": "改正后可重交",
+          "phase": "二期新增"
+        },
+        {
+          "code": "invalid_input",
+          "landing": "job",
+          "job_state": "failed",
           "when": "控制记录校验不过"
         },
         {
@@ -288,6 +309,13 @@
           "landing": "job",
           "job_state": "failed",
           "when": "受理之后依赖来源被撤销"
+        },
+        {
+          "code": "blocked_partial_commit",
+          "landing": "job",
+          "job_state": "blocked",
+          "step": "control_registered",
+          "when": "控制记录已登记而留出记录未登记"
         }
       ]
     },
@@ -513,6 +541,31 @@
       }
     }
   ],
-  "sequence_scope": "只列从 stage 起的部分，即 plan2:D-113 所定次序的第 3～5 步；第 1、2、6～8 步不在本包",
+  "before_sequence": {
+    "anchors": [
+      "plan2:D-113",
+      "plan2:RV-186"
+    ],
+    "before_optimization_step": [
+      "budget.root.authorize（父授权）",
+      "service.register",
+      "service.routing.bind",
+      "budget.root.amend（需要时）",
+      "budget.stage_plan.bind"
+    ],
+    "all_loopback_endpoints": "不做烟测，父授权与服务登记不分先后",
+    "root_authorize_reads_routing": false,
+    "pricing_version": {
+      "same_root": "授权时须按路由价格集事先算出",
+      "separate_work_root": "路由绑定之后授权，取其响应值",
+      "mismatch": "换计费域重新授权"
+    },
+    "billing_scope": {
+      "paid_calls": "同一个 billing_scope",
+      "exception": "服务登记烟测的一次性 smoke:* 计费域，从父授权扣减"
+    },
+    "amend_and_smoke_before": "budget.stage_plan.bind"
+  },
+  "sequence_scope": "从 stage 起的部分即 plan2:D-113 所定次序的第 3～5 步；第 2 步只在 before_sequence 列预算授权与服务登记的先后，其余不列；第 1、6～8 步不在本包",
   "vectors_note": "请求与记录类向量取自程序夹具：evidence_scope 为 program_fixture，锚点矩阵只含一道题，样本数是夹具值；与 anchor-rules.json 的题数、principals.json 的适用范围不同，只用于核对结构与摘要"
 }

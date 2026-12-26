@@ -32,27 +32,27 @@
   "$defs": {
     "sha256": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
       "x-source-existing": "crates/evo-engine/src/streaming_evaluator.rs:60@df5fc78"
     },
     "ident": {
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])",
       "x-source-existing": "crates/evo-core/src/lib.rs:112@df5fc78"
     },
     "text128": {
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
-      "pattern": "^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$",
+      "pattern": "^[^\\u0000]*[^\\s\\u0000][^\\u0000]*(?![\\s\\S])",
       "x-maxBytes": 128,
       "x-source-existing": "crates/evo-core/src/lib.rs:104@df5fc78"
     },
     "decimal": {
       "type": "string",
-      "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{0,7}[1-9])?$",
+      "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{0,7}[1-9])?(?![\\s\\S])",
       "x-source-existing": "crates/evo-core/src/sequential.rs:28@df5fc78"
     },
     "money": {

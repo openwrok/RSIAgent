@@ -26,7 +26,9 @@
     "prompts",
     "price_snapshot",
     "budget",
-    "holdout_order"
+    "holdout_order",
+    "evaluator",
+    "comparison_rule"
   ],
   "properties": {
     "schema": {
@@ -35,7 +37,7 @@
     "registration_id": {
       "type": "string",
       "maxLength": 128,
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?![\\s\\S])"
     },
     "phase": {
       "const": "A-4"
@@ -46,7 +48,7 @@
     "engine_commit": {
       "type": "string",
       "maxLength": 40,
-      "pattern": "^[0-9a-f]{40}$"
+      "pattern": "^[0-9a-f]{40}(?![\\s\\S])"
     },
     "platform": {
       "enum": [
@@ -70,7 +72,7 @@
         "profile_digest": {
           "type": "string",
           "maxLength": 64,
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
         }
       }
     },
@@ -91,7 +93,7 @@
         "seed_sha256": {
           "type": "string",
           "maxLength": 64,
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
         },
         "per_stream": {
           "type": "object",
@@ -137,6 +139,7 @@
           "stream_seq",
           "trial_id",
           "s0_template_digest",
+          "skill_id",
           "billing_scopes"
         ],
         "properties": {
@@ -150,12 +153,12 @@
             "minLength": 1,
             "maxLength": 64,
             "x-maxBytes": 64,
-            "pattern": "^[A-Za-z0-9_.:-]+$"
+            "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
           },
           "s0_template_digest": {
             "type": "string",
             "maxLength": 64,
-            "pattern": "^[0-9a-f]{64}$",
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
             "x-note": "等于该流程首行同名字段，由仓内脚本事后核对"
           },
           "billing_scopes": {
@@ -173,30 +176,37 @@
                 "minLength": 1,
                 "maxLength": 128,
                 "x-maxBytes": 128,
-                "pattern": "^[A-Za-z0-9_.:-]+$"
+                "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
               },
               "evolving": {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 128,
                 "x-maxBytes": 128,
-                "pattern": "^[A-Za-z0-9_.:-]+$"
+                "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
               },
               "random": {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 128,
                 "x-maxBytes": 128,
-                "pattern": "^[A-Za-z0-9_.:-]+$"
+                "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
               },
               "meta": {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 128,
                 "x-maxBytes": 128,
-                "pattern": "^[A-Za-z0-9_.:-]+$"
+                "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
               }
             }
+          },
+          "skill_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "x-maxBytes": 128,
+            "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
           }
         }
       }
@@ -239,7 +249,7 @@
     "incumbent_content_digest": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "models": {
       "type": "object",
@@ -263,12 +273,12 @@
                 "service_model_digest": {
                   "type": "string",
                   "maxLength": 64,
-                  "pattern": "^[0-9a-f]{64}$"
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
                 },
                 "sampling_digest": {
                   "type": "string",
                   "maxLength": 64,
-                  "pattern": "^[0-9a-f]{64}$"
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
                 }
               }
             },
@@ -290,12 +300,12 @@
                 "service_model_digest": {
                   "type": "string",
                   "maxLength": 64,
-                  "pattern": "^[0-9a-f]{64}$"
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
                 },
                 "sampling_digest": {
                   "type": "string",
                   "maxLength": 64,
-                  "pattern": "^[0-9a-f]{64}$"
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
                 }
               }
             },
@@ -317,12 +327,12 @@
                 "service_model_digest": {
                   "type": "string",
                   "maxLength": 64,
-                  "pattern": "^[0-9a-f]{64}$"
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
                 },
                 "sampling_digest": {
                   "type": "string",
                   "maxLength": 64,
-                  "pattern": "^[0-9a-f]{64}$"
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
                 }
               }
             },
@@ -349,7 +359,7 @@
           "sha256": {
             "type": "string",
             "maxLength": 64,
-            "pattern": "^[0-9a-f]{64}$"
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
           }
         }
       },
@@ -401,12 +411,12 @@
         "retrieved_at_utc": {
           "type": "string",
           "maxLength": 20,
-          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z(?![\\s\\S])"
         },
         "sha256": {
           "type": "string",
           "maxLength": 64,
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
         },
         "input_micros_per_mtok": {
           "type": "integer",
@@ -587,6 +597,12 @@
     },
     "holdout_order": {
       "const": "origin_first_then_after_each_round"
+    },
+    "evaluator": {
+      "const": "model_projection.v1"
+    },
+    "comparison_rule": {
+      "const": "rsia.a4.endpoint_comparison.v1"
     }
   },
   "x-constraints": [

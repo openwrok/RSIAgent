@@ -2,8 +2,8 @@
   "task": "N10-formal-socket",
   "source": {
     "spec_sha256": [
-      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
+      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
+      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -11,7 +11,7 @@
     {
       "id": "N10C-schema-capture-cost.request",
       "path": "schemas/capture-cost.request.schema.json",
-      "sha256": "12b92a484a33d56db7d5aedf179c2cc799543bbb6b09c87b763be544dfada615",
+      "sha256": "0aea5f0d6fdd9726dc207e77d809554a1e7c5954aeaa9650de118754b6d82ef5",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -25,7 +25,7 @@
     {
       "id": "N10C-schema-capture-cost.response",
       "path": "schemas/capture-cost.response.schema.json",
-      "sha256": "11360d8881e0288a49f5d4d287c9508ca906b8b5f6c7fb178b5b689a78e30a3d",
+      "sha256": "0c24d5a68889e95c6224d6dfc5e0b4b4fb1982b58aad0d408efe79192aff3d6d",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -39,7 +39,7 @@
     {
       "id": "N10C-schema-commit-execution.request",
       "path": "schemas/commit-execution.request.schema.json",
-      "sha256": "8286d935a93214ac630829c36f8b42432c72309ca8438ad3e39bcbdabc6a2d4a",
+      "sha256": "9cbf971389e36ea8519bef3a89eb3875afe0a531ddfe2e9dda16c1f035da4419",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -52,7 +52,7 @@
     {
       "id": "N10C-schema-commit-execution.response",
       "path": "schemas/commit-execution.response.schema.json",
-      "sha256": "4ca8e167059bac72943c987eb211243426ea069f06e87548df65001e74ed04ad",
+      "sha256": "ef9d97ccdc60c9c1fb55f8919ef567afb75554fe14ee04ab4f93ad51139f53f7",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -65,7 +65,7 @@
     {
       "id": "N10C-schema-commit-grade.request",
       "path": "schemas/commit-grade.request.schema.json",
-      "sha256": "9e665aef578b4131af0168ea1a63c2d4028c36da609377b0563427afffd41b3f",
+      "sha256": "eb0600c633911ac97d7a44437b72e8c13c581d69e3b2dddbcd38476c56bdbdf6",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -116,7 +116,7 @@
     {
       "id": "N10C-schema-finalize.response",
       "path": "schemas/finalize.response.schema.json",
-      "sha256": "2975122809a9900b613095cb43b6abecafee8c8dd98f953812cae053ed831c2a",
+      "sha256": "c036f97aedf3ba9ab1565f440b451f1bbbcc1373939e8b293106bcc5ffd7c3a1",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -129,7 +129,7 @@
     {
       "id": "N10C-schema-formal-principal-set-observation.v2",
       "path": "schemas/formal-principal-set-observation.v2.schema.json",
-      "sha256": "db713d1d5cf1735af4f90841dfd03276a957e5ba4ce2b16fecfaba86b770ee7a",
+      "sha256": "f1730ad556b75c0ae0cf9107a8ca70c4c2c808722dc441462692f5cfcb389793",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -142,7 +142,7 @@
     {
       "id": "N10C-schema-formal-registration-version.v1",
       "path": "schemas/formal-registration-version.v1.schema.json",
-      "sha256": "3d89cba69fb21b0f1683be4fb9b4b183e636c3a75d610ee0d71e53a7e6ccee11",
+      "sha256": "eb8226784c9fe732fffa39f18647b3164834326fd67262fcdf5d91be427d75d5",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -182,7 +182,7 @@
     {
       "id": "N10C-schema-prepare-execution.request",
       "path": "schemas/prepare-execution.request.schema.json",
-      "sha256": "33aef3b00059231d78f98581e72df102cd06fceb479ce390082277c8c06ec567",
+      "sha256": "1b2d1460572f49f3c33cc93204c2625be25c4975be33bb4195c3993704e687b0",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -196,7 +196,7 @@
     {
       "id": "N10C-schema-prepare-execution.response",
       "path": "schemas/prepare-execution.response.schema.json",
-      "sha256": "65ee12f97a6f9851d3f2bd37be9a37ee1e8e13c0b7404e2bfcc43fe9c5928c9e",
+      "sha256": "f8ad9a265a17ad06bfbd036cc0f0321191fd04a387ccfee62d1c85e3efa41692",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -223,7 +223,7 @@
     {
       "id": "N10C-schema-prepare-grade.response",
       "path": "schemas/prepare-grade.response.schema.json",
-      "sha256": "3c2e1af9eae7159615e965d785e427ad7e8635077aa2d77f03afd22b564dcced",
+      "sha256": "8574742840d840e5d937d13f24c09fc34754bc500a471af6bebae4fb6983e828",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -236,7 +236,7 @@
     {
       "id": "N10C-schema-record-cost.request",
       "path": "schemas/record-cost.request.schema.json",
-      "sha256": "73b8ddc13d8b7436f0f60a9fa31d4ca179c2f8203e1b48c85ae7c250576f6d65",
+      "sha256": "e5218a603ff114c8549a373fa17791b55ba3fb9a569b089d61a87448b6f830a9",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -275,7 +275,7 @@
     {
       "id": "N10C-schema-refusal.client",
       "path": "schemas/refusal.client.schema.json",
-      "sha256": "2815bdc4a52188bcca4c35a98860396329adce458cc52e6b44d0753c71d577d5",
+      "sha256": "711c139ee2e8470899327faa5d65e36352433c1682fafcbe99f157ca2f2a4bc2",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -288,7 +288,7 @@
     {
       "id": "N10C-schema-refusal.wire",
       "path": "schemas/refusal.wire.schema.json",
-      "sha256": "e63c19797d73ffd938480c3bf3a013ceb1f90cfe0e5d4f73a85e88ddebd8646f",
+      "sha256": "fbb320b41807a6c4d0025006201707c78243dfd1a70343c14d06cb0d0d183745",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -301,7 +301,7 @@
     {
       "id": "N10C-schema-registered-external-provider.v3",
       "path": "schemas/registered-external-provider.v3.schema.json",
-      "sha256": "f7809725ad768ea1a8d96cb6fcc525c9e6490380fc9d3fef316d94e11ee6032d",
+      "sha256": "fe0721b88e4cb873c39354b59409d9b5a8164e2f4dc686368b0ba5f134c99953",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -314,7 +314,7 @@
     {
       "id": "N10C-schema-registered-formal-host.v3",
       "path": "schemas/registered-formal-host.v3.schema.json",
-      "sha256": "40bd425e2f477c0ff01101a7395fc878339afd57fcdbce3405d97d60be1127c1",
+      "sha256": "5aef1bcfddf82a3cfe03b77d0ee3df661ec06b18ab5c132ca0e9fa64d5633426",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -341,7 +341,7 @@
     {
       "id": "N10C-schema-seal-budget.response",
       "path": "schemas/seal-budget.response.schema.json",
-      "sha256": "42945966721cd269ee827537660a98a6e23b9e54c790e0b578729a6d6f358096",
+      "sha256": "0a4645906bcc64f206e979048cf91ec15fe0cb7c852dc04daf2b7c35d9623fd6",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -354,7 +354,7 @@
     {
       "id": "N10C-schema-serving-principal",
       "path": "schemas/serving-principal.schema.json",
-      "sha256": "28f492dacebee6d53df4dfe2f9b4f71ddc5aea41fe73adfe4555cc8aabcc01a2",
+      "sha256": "38627b2806fd35d4edf2b9beeafdcfac29db3eadb2abdd4f6d1b76c0afc5ee1f",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -368,7 +368,7 @@
     {
       "id": "N10C-schema-stage-by-reference.request",
       "path": "schemas/stage-by-reference.request.schema.json",
-      "sha256": "5e54100cc4c26e2f28c9591cfd7498fa7ced948283eeba45120bf6f5957da29c",
+      "sha256": "a65bc55b0d49dc77ba289ff095f3aa97b7a23c34fb81b6705dea7c00c0a5e671",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -382,7 +382,7 @@
     {
       "id": "N10C-schema-stage-by-reference.response",
       "path": "schemas/stage-by-reference.response.schema.json",
-      "sha256": "b8a9c16730ec3357d0646e71f6245582ec31ff5041f3d18ddfc62ca86687c0cf",
+      "sha256": "5a6508498fbe19ec921f9f49e9efd9e2405872bbd249e5ee14604f95a650e391",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -420,7 +420,7 @@
     {
       "id": "N10C-def-commands",
       "path": "commands.json",
-      "sha256": "9ba898efd1aff6bc6cb0830d277abb24fe8f46063191e67786b86670666cf07f",
+      "sha256": "84cdf4845cdd8cd2759e9df47c22ca5dd8e8ce0537b9036b0998be94d0192137",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -472,7 +472,7 @@
     {
       "id": "N10C-vec-cases",
       "path": "vectors/cases.json",
-      "sha256": "2592ac4cfdf3a8aed6d397e3d441b8cacab565530d94a6f459954961c6e7482a",
+      "sha256": "5e99a458e0e3de514d6be2d329b06fb14605a9e985922f16a83e219cc528a732",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -484,7 +484,7 @@
     {
       "id": "N10C-schema-approve.response",
       "path": "schemas/approve.response.schema.json",
-      "sha256": "4da15906e37e66c636aa7dff8cbd3f29f21f1bf8a7db2cecdae70efe48ce6dc0",
+      "sha256": "1c9eadf46f070aa151f749b7fa4bb31f9b2add5c1f7f62a3500af176e0a18260",
       "anchors": [
         "plan2:AM-27",
         "plan2:UV-42"
@@ -504,13 +504,7 @@
       "status": "candidate"
     }
   ],
-  "pending": [
-    {
-      "id": "N10C-P01",
-      "reason": "三个状态冲突取值、按引用暂存响应的基线包摘要键、状态查询的返回说明",
-      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-107）"
-    }
-  ],
+  "pending": [],
   "open_questions": [
     {
       "id": "n10c-q01",

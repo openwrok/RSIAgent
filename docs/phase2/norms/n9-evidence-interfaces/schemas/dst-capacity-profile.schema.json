@@ -12,7 +12,7 @@
     "active_records_session",
     "upstream_closure_nodes_per_record",
     "code_threads",
-    "events",
+    "diff_events",
     "runs"
   ],
   "properties": {
@@ -28,12 +28,13 @@
     "code_threads": {
       "const": 10
     },
-    "events": {
+    "diff_events": {
       "const": 400,
-      "x-note": "所指上限项待 P1-3 确认"
+      "x-note": "每库 memory_diff_events"
     },
     "runs": {
-      "const": 60
+      "const": 60,
+      "x-note": "实例级 run"
     }
   },
   "x-provisional": "初值",

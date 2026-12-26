@@ -19,7 +19,7 @@
     "report_digest": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "environment_signature_id": {
       "type": "string",

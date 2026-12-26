@@ -19,14 +19,14 @@
     "request_id": {
       "type": "string",
       "maxLength": 79,
-      "pattern": "^management-opt-[0-9a-f]{64}$"
+      "pattern": "^management-opt-[0-9a-f]{64}(?![\\s\\S])"
     },
     "world_id": {
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
       "x-maxBytes": 128,
-      "pattern": "^[A-Za-z0-9_.:-]+$"
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
     },
     "expected_decision_round": {
       "type": "integer",
@@ -41,7 +41,7 @@
       "minLength": 1,
       "maxLength": 128,
       "x-maxBytes": 128,
-      "pattern": "^[A-Za-z0-9_.:-]+$"
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
     }
   }
 }

@@ -48,6 +48,11 @@
   "frozen_by": [
     "档案的 anchor_coverage 与 anchor_material_digest，经 profile_digest 一并固定"
   ],
+  "seed": {
+    "anchor_seed_sha256": "照常取数并承诺",
+    "used_by_generation": false,
+    "statement": "锚点办法现在不用该种子，换种子不换题"
+  },
   "ticket_targets": {
     "subjects": "登记的 n",
     "anchors": 9,

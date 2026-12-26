@@ -39,7 +39,7 @@
               },
               "signal_sha256": {
                 "type": "string",
-                "pattern": "^[0-9a-f]{64}$",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
                 "maxLength": 64
               },
               "parent_record_id": {
@@ -88,7 +88,7 @@
               },
               "content_sha256": {
                 "type": "string",
-                "pattern": "^[0-9a-f]{64}$",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
                 "maxLength": 64
               },
               "run_id": {

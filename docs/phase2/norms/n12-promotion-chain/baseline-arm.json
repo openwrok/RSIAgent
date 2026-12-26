@@ -30,7 +30,9 @@
   "digest_binding": {
     "rule": "留出记录的 baseline_bundle_digest 须是上述编译结果的摘要",
     "current_check_point": "执行准备时按编译结果核对，不符即 conflict",
-    "checked_at_registration_or_issue": false,
+    "expected_value_from": "按引用 stage 响应的 baseline_bundle_digest",
+    "checked_at_registration_or_issue": true,
+    "check_point": "experiment.register 写入之前（V3 宿主实例）",
     "source": "crates/evo-engine/src/formal_authority.rs:4685@df5fc78",
     "digest_rule": "digest-rules.json 的 bundle 一项"
   },

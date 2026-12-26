@@ -46,7 +46,7 @@
       "properties": {
         "code": {
           "type": "string",
-          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)?$",
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)?(?![\\s\\S])",
           "maxLength": 64
         },
         "http_status": {
@@ -562,8 +562,8 @@
         },
         "field": {
           "type": "array",
-          "minItems": 10,
-          "maxItems": 10,
+          "minItems": 12,
+          "maxItems": 12,
           "uniqueItems": true,
           "items": {
             "enum": [
@@ -576,7 +576,9 @@
               "control_billing_scope",
               "improver_patch",
               "policy",
-              "model_digest"
+              "model_digest",
+              "control_evaluator",
+              "source_selection"
             ]
           }
         },
@@ -657,8 +659,8 @@
         },
         "state": {
           "type": "array",
-          "minItems": 26,
-          "maxItems": 26,
+          "minItems": 29,
+          "maxItems": 29,
           "uniqueItems": true,
           "items": {
             "enum": [
@@ -687,7 +689,10 @@
               "registration_not_latest",
               "registration_stale",
               "registration_chain_broken",
-              "source_lineage_unreadable"
+              "source_lineage_unreadable",
+              "seal_missing",
+              "cost_missing",
+              "profile_registration_mismatch"
             ]
           }
         }

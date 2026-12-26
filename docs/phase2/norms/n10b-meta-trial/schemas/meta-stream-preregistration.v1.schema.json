@@ -30,19 +30,19 @@
       "minLength": 1,
       "maxLength": 128,
       "x-maxBytes": 128,
-      "pattern": "^[A-Za-z0-9_.:-]+$"
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
     },
     "research_family_id": {
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
       "x-maxBytes": 128,
-      "pattern": "^[A-Za-z0-9_.:-]+$"
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
     },
     "profile_digest": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "sampler_version": {
       "const": "rsia.meta_stream_sampler.hash_rank.v1"
@@ -50,7 +50,7 @@
     "seed": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "per_stream": {
       "type": "object",
@@ -103,7 +103,7 @@
               "minLength": 1,
               "maxLength": 128,
               "x-maxBytes": 128,
-              "pattern": "^[A-Za-z0-9_.:-]+$"
+              "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
             }
           },
           "development": {
@@ -113,7 +113,7 @@
               "minLength": 1,
               "maxLength": 128,
               "x-maxBytes": 128,
-              "pattern": "^[A-Za-z0-9_.:-]+$"
+              "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
             }
           },
           "holdout": {
@@ -123,7 +123,7 @@
               "minLength": 1,
               "maxLength": 128,
               "x-maxBytes": 128,
-              "pattern": "^[A-Za-z0-9_.:-]+$"
+              "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
             }
           }
         }

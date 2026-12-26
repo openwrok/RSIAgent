@@ -26,14 +26,14 @@
       "minLength": 1,
       "maxLength": 128,
       "x-maxBytes": 128,
-      "pattern": "^[A-Za-z0-9_.:-]+$"
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
     },
     "world_id": {
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
       "x-maxBytes": 128,
-      "pattern": "^[A-Za-z0-9_.:-]+$"
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
     },
     "expected_decision_round": {
       "type": "integer",
@@ -55,24 +55,24 @@
             "source_selection_ref": {
               "type": "string",
               "maxLength": 73,
-              "pattern": "^optgrant-[0-9a-f]{64}$"
+              "pattern": "^optgrant-[0-9a-f]{64}(?![\\s\\S])"
             },
             "edit_template_ref": {
               "type": "string",
               "maxLength": 70,
-              "pattern": "^edtpl-[0-9a-f]{64}$"
+              "pattern": "^edtpl-[0-9a-f]{64}(?![\\s\\S])"
             },
             "improver_patch_ref": {
               "type": "string",
               "maxLength": 73,
-              "pattern": "^imppatch-[0-9a-f]{64}$"
+              "pattern": "^imppatch-[0-9a-f]{64}(?![\\s\\S])"
             },
             "development_control_id": {
               "type": "string",
               "minLength": 1,
               "maxLength": 128,
               "x-maxBytes": 128,
-              "pattern": "^[A-Za-z0-9_.:-]+$"
+              "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
             }
           }
         },
