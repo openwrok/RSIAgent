@@ -147,6 +147,10 @@ jobs:
         id: ancestry_check
         continue-on-error: true
         run: python3 scripts/check_support_scope.py --repo-root . --verify-git-ancestry HEAD > out/ancestry-check.txt 2>&1
+      - name: Budget history check
+        id: budget_history_check
+        continue-on-error: true
+        run: python3 scripts/validate_budget_authorization.py --repo-root . --check-history HEAD > out/budget-history.txt 2>&1
       - name: CLI smoke
         id: smoke
         continue-on-error: true
@@ -202,6 +206,7 @@ jobs:
           LEDGER_DRIFT_CHECK: ${{ steps.ledger_drift_check.outcome }}
           README_BADGE_CHECK: ${{ steps.readme_badge_check.outcome }}
           ANCESTRY_CHECK: ${{ steps.ancestry_check.outcome }}
+          BUDGET_HISTORY_CHECK: ${{ steps.budget_history_check.outcome }}
           INVENTORY: ${{ steps.inventory.outcome }}
           ARCHIVE: ${{ steps.archive.outcome }}
         run: |
@@ -224,5 +229,6 @@ jobs:
           test "$LEDGER_DRIFT_CHECK" = success
           test "$README_BADGE_CHECK" = success
           test "$ANCESTRY_CHECK" = success
+          test "$BUDGET_HISTORY_CHECK" = success
           test "$INVENTORY" = success
           test "$ARCHIVE" = success

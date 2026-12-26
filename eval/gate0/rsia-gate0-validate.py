@@ -2626,43 +2626,56 @@ def _check_r14(
         )
         return
     reg_id = doc["registration_id"]
-    rel_parts = ["eval", "gate0", reg_id, f"budget-auth-gate0-{reg_id}.json"]
-    rel_path = "/".join(rel_parts)
-    entry = git_reader.resolve_path(rel_parts)
-    if entry is None:
+    folder = f"eval/gate0/{reg_id}"
+    base = f"budget-auth-gate0-{reg_id}"
+    entry = git_reader.resolve_path(["eval", "gate0", reg_id])
+    listing = None
+    if entry is not None and entry[0] == "040000" and entry[1] == "tree":
+        listing = git_reader.list_tree(entry[2])
+    # plan2:D-121: the first file, or a renewal -s<N> with N >= 2 and no leading zero.
+    name_re = re.compile(re.escape(base) + r"(?:-s(?:[2-9]|[1-9][0-9]+))?\.json")
+    names = sorted(name for name in (listing or {}) if name_re.fullmatch(name))
+    if not names:
         _add_error(
             errors,
             "R-14",
             "budget_authorization_sha256",
-            f"budget authorization file missing at commit: {rel_path}",
+            f"budget authorization file missing at commit: {folder}/{base}.json",
         )
         return
-    mode, obj_type, oid = entry
-    if mode not in ("100644", "100755") or obj_type != "blob":
-        _add_error(
-            errors,
-            "R-14",
-            "budget_authorization_sha256",
-            f"budget authorization path is not a regular file: {rel_path}",
-        )
+    problems: list[str] = []
+    for name in names:
+        rel_path = f"{folder}/{name}"
+        mode, obj_type, oid = listing[name]
+        if mode not in ("100644", "100755") or obj_type != "blob":
+            problems.append(f"budget authorization path is not a regular file: {rel_path}")
+            continue
+        raw_bytes = git_reader.read_blob(oid)
+        if raw_bytes is None:
+            problems.append(f"unable to read budget authorization blob: {rel_path}")
+            continue
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if actual_sha != expected_sha:
+            problems.append(f"budget_authorization_sha256 ({expected_sha}) != SHA-256 of {rel_path} ({actual_sha})")
+            continue
+        # The series and its digest chain are checked by the budget authorization validator.
+        try:
+            auth = loads_strict_json(raw_bytes)
+        except (ValueError, RecursionError):
+            auth = None
+        if (
+            not isinstance(auth, dict)
+            or auth.get("registration_id") != reg_id
+            or auth.get("budget_line") not in ("B-01", "B-12")
+        ):
+            _add_error(
+                errors,
+                "R-14",
+                "budget_authorization_sha256",
+                f"{rel_path} is not a B-01 or B-12 authorization of {reg_id!r}",
+            )
         return
-    raw_bytes = git_reader.read_blob(oid)
-    if raw_bytes is None:
-        _add_error(
-            errors,
-            "R-14",
-            "budget_authorization_sha256",
-            f"unable to read budget authorization blob: {rel_path}",
-        )
-        return
-    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-    if actual_sha != expected_sha:
-        _add_error(
-            errors,
-            "R-14",
-            "budget_authorization_sha256",
-            f"budget_authorization_sha256 ({expected_sha}) != SHA-256 of {rel_path} ({actual_sha})",
-        )
+    _add_error(errors, "R-14", "budget_authorization_sha256", "; ".join(problems))
 
 
 def _check_r15(doc: dict[str, Any], errors: list[dict[str, str]]) -> None:

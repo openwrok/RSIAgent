@@ -229,7 +229,6 @@ REVIEWED_STEPS = {
         '1b86e0ef8f61be6ebe37844d1836a2e85b6184aac7429c41b87ceec7319cd397',
         '1cfb979f6108b756bd90c703527fdd93f0b2f5b3846e2f47d02aaa9c275ed26f',
         '250ffb8c8b68e74748d829e24545eebb8faeca1cdc28f55e96a27742704b8074',
-        '2f08779ae5f3515bed374e39453bbc58d4d00295d90c75c3a7fb489b7207a49c',
         '483f544e1f470761204097a0457ca004c309516d2cb87fa72dd50616c19cd8bd',
         '50c3901dd8979bd533772017d91c14501e39dd61d885163aead5c533748e667f',
         '52e84492baaad095b9d64104a36498c519623b784b500aaba1e012d037380fd6',
@@ -243,11 +242,13 @@ REVIEWED_STEPS = {
         '8e14847468c7bd1b168d715a7f6a0eebc0a5cd182cfca932b282d73108eab5fb',
         'a9b6c103140046e27ec459a17606ef0bec0ec5a9c778495d2a28dd58ca1b0f28',
         'ab0d944ad33e647d4fa88001ec991a830a66e7829c60fbee431374d76524a231',
+        'b087b32c01c05b97f951b987bbfd7ee09daeb1cab8b391f40da3ff30c0f971ee',
         'be7fca0a63238911dc4902147243d5e805472f14dbc0d011a11bcab0eaa21ea8',
         'c8a4ec17087dcb4588d39a0b583af55b84978a346c2ebe2ceedf60e91ef927af',
         'd19ea2d815f0cb9f555f1ab099977595a2100facade10fac36cccd598ab796c6',
         'ddf38305ea4a215feddb6646e136aec5f74e93ec761f71f90f6d5070508a430f',
         'ec4df22d439ddaa8b5ec35ee753434bd5baa5a8a10df33865f8d507c93c63026',
+        'f6a6d2ffb3a84846da0873a9138f696421b605540da58a6306533b604ef18026',
         'fc5a7074a7f127d88a251e9c3821823eb8aa7b427e33c5ae59dcb4832a3d9d66',
     )),
     'dependency-audit.yml': frozenset((
@@ -292,7 +293,8 @@ REQUIRED_CI_GATES = (
     ('Ledger drift check', '1cfb979f6108b756bd90c703527fdd93f0b2f5b3846e2f47d02aaa9c275ed26f'),
     ('README badge check', '130087fde4b31a01ab16603bc2382f1c734973dcd546bbdcc7e794a5eb1a696e'),
     ('Ancestry check', '5d5ce2682e76c26e9a992e2c0a2f79918a1d2215347e6e33ebb1af8410490ec6'),
-    ('Quality gate', '2f08779ae5f3515bed374e39453bbc58d4d00295d90c75c3a7fb489b7207a49c'),
+    ('Budget history check', 'b087b32c01c05b97f951b987bbfd7ee09daeb1cab8b391f40da3ff30c0f971ee'),
+    ('Quality gate', 'f6a6d2ffb3a84846da0873a9138f696421b605540da58a6306533b604ef18026'),
 )
 
 # Only ci.yml verifies git ancestry, so only its first step fetches full history,
