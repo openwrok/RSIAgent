@@ -529,8 +529,7 @@
         },
         "no_resend_http_status": [
           400,
-          413,
-          422
+          413
         ],
         "rejected_keep": 10,
         "epoch_mismatch": "重读 health 后重试 1 次",
@@ -738,7 +737,7 @@
         {
           "name": "--bank-id",
           "required": false,
-          "x-note": "是否写入生成的命令：n8-Q36"
+          "x-note": "桥命令是否带它：n8-Q36"
         },
         {
           "name": "--scope",
@@ -785,7 +784,40 @@
             "exit_code": 1,
             "error_name": "hooks_not_available_before_v2",
             "stdout": ""
-          }
+          },
+          "stdout_schema": "schemas/mcp-config-generic-hooks.schema.json",
+          "vectors": "vectors/mcp-config-generic.json",
+          "recall_command_words": [
+            "rsia",
+            "recall",
+            "--tool",
+            "generic",
+            "--part",
+            "all",
+            "--endpoint",
+            "<url>",
+            "--token-file",
+            "<agent-token-file>",
+            "--state-dir",
+            "<dir>"
+          ],
+          "capture_command_words": [
+            "rsia",
+            "capture",
+            "--tool",
+            "generic",
+            "--endpoint",
+            "<url>",
+            "--host-token-file",
+            "<host-token-file>",
+            "--state-dir",
+            "<dir>"
+          ],
+          "appended_when_given": [
+            "--bank-id",
+            "--scope"
+          ],
+          "one_argument_per_item": true
         }
       },
       "exit_codes": [
@@ -816,7 +848,8 @@
         "plan2:AM-56",
         "plan2:D-99",
         "plan2:D-115",
-        "plan2:RV-74"
+        "plan2:RV-74",
+        "plan2:D-112"
       ],
       "args": [
         {
@@ -877,8 +910,18 @@
       },
       "prints": [
         "serve_env_vars",
-        "serve_command"
-      ]
+        "serve_command",
+        "dev_actor_names"
+      ],
+      "dev_actors": {
+        "names": [
+          "rsia-engine-worker",
+          "rsia-dev-executor",
+          "rsia-dev-grader"
+        ],
+        "files_or_tokens": false,
+        "in_identity_file": false
+      }
     },
     "rsia init instance": {
       "anchors": [
@@ -1029,7 +1072,18 @@
       ],
       "scope": "extra",
       "status": "pending",
-      "blocked_by": "plan2:D-103"
+      "blocked_by": "plan2:D-103",
+      "reserved_actor_names": [
+        "service-admin",
+        "reference-host-gateway",
+        "rsia-engine-worker",
+        "rsia-dev-executor",
+        "rsia-dev-grader",
+        "rsia-engine-dev-executor",
+        "rsia-engine-dev-grader",
+        "rsia-restore-scrub"
+      ],
+      "instance_kind_check_see": "n10c-formal-socket/commands.json"
     },
     "rsia serve (reachability file)": {
       "anchors": [
@@ -1210,6 +1264,126 @@
       },
       "when_off": "prepare 响应不带 notices 键",
       "scope": "indexed"
+    },
+    "rsia upgrade-snapshot": {
+      "anchors": [
+        "plan2:AM-59",
+        "plan2:D-119",
+        "plan2:A1-21"
+      ],
+      "args": [
+        {
+          "name": "--data-dir",
+          "required": true
+        },
+        {
+          "name": "--name",
+          "required": true
+        },
+        {
+          "name": "--check",
+          "required": false,
+          "x-note": "只检查，零写入"
+        },
+        {
+          "name": "--accept-listed",
+          "required": false,
+          "value": "清单的 SHA-256"
+        }
+      ],
+      "run_by": "数据目录属主；多 UID 档为 UID_ENGINE",
+      "offline": true,
+      "token": false,
+      "network": false,
+      "paid": false,
+      "lock_file": ".rsia.lock",
+      "refuses": [
+        "serve 在运行",
+        "恢复后尚未准入的目录"
+      ],
+      "steps": [
+        "取锁",
+        "不跑迁移、不新建文件地开库",
+        "核迁移账本",
+        "升级前置扫描与补行判据",
+        "单事务写 0 级行与审计",
+        "wal_checkpoint(TRUNCATE)",
+        "出快照并自查后原子落盘",
+        "标准输出一行 JSON"
+      ],
+      "stdout": {
+        "format": "一行 JSON",
+        "field_names": "留给实现"
+      },
+      "exit_codes": [
+        {
+          "code": 0,
+          "meaning": "完成；--check 时为无阻碍"
+        },
+        {
+          "code": 1,
+          "meaning": "拒绝或失败"
+        },
+        {
+          "code": 2,
+          "meaning": "参数错误"
+        },
+        {
+          "code": 3,
+          "meaning": "仅余待确认项，不写入"
+        }
+      ],
+      "confirmation": {
+        "output": [
+          "list",
+          "list_sha256"
+        ],
+        "accept": "--accept-listed 与清单摘要相等",
+        "key_names": "留给实现"
+      },
+      "external_services": {
+        "reports": [
+          "used",
+          "remaining",
+          "limit",
+          "expected"
+        ],
+        "limit": 50,
+        "short": "只提示，不改退出码"
+      },
+      "snapshot": {
+        "dir": "<data-dir>/backups/<name>/",
+        "dir_mode": "0700",
+        "file_mode": "0600",
+        "entries": [
+          "rsia.sqlite3",
+          "blobs/<part>/<sha256>",
+          "backup-manifest.json"
+        ],
+        "extra_files": false,
+        "manifest_keys": [
+          "schema_version",
+          "complete",
+          "database",
+          "blobs",
+          "migrations",
+          "watermarks",
+          "created_at"
+        ],
+        "manifest_schema_version": "rsia.backup.v2",
+        "watermarks_min_rows": 1,
+        "blobs_complete": true,
+        "database_made_by": "VACUUM INTO",
+        "wal_mode": false
+      },
+      "revoke_delta": {
+        "path": "<data-dir>/backups/<name>.revoke-delta.json",
+        "schema_version": "rsia.revoke_delta.v1",
+        "base_manifest_sha256": "快照清单的摘要",
+        "events": "空",
+        "latest": "等于 base"
+      },
+      "scope": "extra"
     }
   }
 }

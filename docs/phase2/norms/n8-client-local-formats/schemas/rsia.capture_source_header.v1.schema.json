@@ -33,14 +33,18 @@
       "type": "string",
       "pattern": "^[A-Za-z0-9_.:-]+$",
       "maxLength": 128,
-      "x-note": "prepare 的 run_id；取值同 identifier()（crates/evo-core/src/lib.rs:112@df5fc78）"
+      "x-note": "prepare 的 run_id；取值同 identifier()（crates/evo-core/src/lib.rs:112@df5fc78）",
+      "not": {
+        "pattern": "\\n"
+      }
     },
     "schema": {
       "const": "rsia.capture_source_header.v1"
     },
     "session_id": {
       "type": "string",
-      "pattern": "^[0-9a-f]{32}$"
+      "pattern": "^[0-9a-f]{32}$",
+      "maxLength": 32
     },
     "tool": {
       "enum": [

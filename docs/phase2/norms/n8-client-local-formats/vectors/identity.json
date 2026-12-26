@@ -3,7 +3,9 @@
     "plan2:AM-22",
     "plan2:D-51",
     "plan2:D-115",
-    "plan2:RV-74"
+    "plan2:RV-74",
+    "plan2:D-112",
+    "plan2:D-97"
   ],
   "input_note": "输入为示例值，仅算法为规范性；normative_input 除外",
   "token_rule": {
@@ -620,6 +622,114 @@
       },
       "valid": false,
       "error_class": "identity_namespace_mismatch"
+    },
+    {
+      "name": "reserved_engine_worker",
+      "document": {
+        "schema": "rsia.identities.v1",
+        "namespace": "default",
+        "identities": [
+          {
+            "role": "agent",
+            "actor": "rsia-engine-worker",
+            "token_file": "/home/u/.config/rsia/tokens/rsia-engine-worker",
+            "host_class": "claude-code",
+            "ingress": "mcp_bridge"
+          }
+        ]
+      },
+      "valid": false,
+      "error_class": "identity_reserved_actor"
+    },
+    {
+      "name": "reserved_dev_executor",
+      "document": {
+        "schema": "rsia.identities.v1",
+        "namespace": "default",
+        "identities": [
+          {
+            "role": "agent",
+            "actor": "rsia-dev-executor",
+            "token_file": "/home/u/.config/rsia/tokens/rsia-dev-executor",
+            "host_class": "claude-code",
+            "ingress": "mcp_bridge"
+          }
+        ]
+      },
+      "valid": false,
+      "error_class": "identity_reserved_actor"
+    },
+    {
+      "name": "reserved_dev_grader",
+      "document": {
+        "schema": "rsia.identities.v1",
+        "namespace": "default",
+        "identities": [
+          {
+            "role": "agent",
+            "actor": "rsia-dev-grader",
+            "token_file": "/home/u/.config/rsia/tokens/rsia-dev-grader",
+            "host_class": "claude-code",
+            "ingress": "mcp_bridge"
+          }
+        ]
+      },
+      "valid": false,
+      "error_class": "identity_reserved_actor"
+    },
+    {
+      "name": "reserved_engine_dev_executor",
+      "document": {
+        "schema": "rsia.identities.v1",
+        "namespace": "default",
+        "identities": [
+          {
+            "role": "agent",
+            "actor": "rsia-engine-dev-executor",
+            "token_file": "/home/u/.config/rsia/tokens/rsia-engine-dev-executor",
+            "host_class": "claude-code",
+            "ingress": "mcp_bridge"
+          }
+        ]
+      },
+      "valid": false,
+      "error_class": "identity_reserved_actor"
+    },
+    {
+      "name": "reserved_engine_dev_grader",
+      "document": {
+        "schema": "rsia.identities.v1",
+        "namespace": "default",
+        "identities": [
+          {
+            "role": "agent",
+            "actor": "rsia-engine-dev-grader",
+            "token_file": "/home/u/.config/rsia/tokens/rsia-engine-dev-grader",
+            "host_class": "claude-code",
+            "ingress": "mcp_bridge"
+          }
+        ]
+      },
+      "valid": false,
+      "error_class": "identity_reserved_actor"
+    },
+    {
+      "name": "reserved_restore_scrub",
+      "document": {
+        "schema": "rsia.identities.v1",
+        "namespace": "default",
+        "identities": [
+          {
+            "role": "agent",
+            "actor": "rsia-restore-scrub",
+            "token_file": "/home/u/.config/rsia/tokens/rsia-restore-scrub",
+            "host_class": "claude-code",
+            "ingress": "mcp_bridge"
+          }
+        ]
+      },
+      "valid": false,
+      "error_class": "identity_reserved_actor"
     }
   ],
   "raw_cases": [

@@ -5,7 +5,9 @@
     "plan2:AM-22",
     "plan2:D-51",
     "plan2:D-115",
-    "plan2:RV-74"
+    "plan2:RV-74",
+    "plan2:D-112",
+    "plan2:D-97"
   ],
   "x-see": "crates/evo-core/src/lib.rs:104-121@df5fc78",
   "type": "object",
@@ -99,9 +101,22 @@
           "x-maxBytes": 128,
           "pattern": "^[A-Za-z0-9._:-]+$",
           "not": {
-            "enum": [
-              "service-admin",
-              "reference-host-gateway"
+            "anyOf": [
+              {
+                "enum": [
+                  "service-admin",
+                  "reference-host-gateway",
+                  "rsia-engine-worker",
+                  "rsia-dev-executor",
+                  "rsia-dev-grader",
+                  "rsia-engine-dev-executor",
+                  "rsia-engine-dev-grader",
+                  "rsia-restore-scrub"
+                ]
+              },
+              {
+                "pattern": "\\n"
+              }
             ]
           }
         },
@@ -110,7 +125,10 @@
         },
         "host_class": {
           "type": "string",
-          "pattern": "^[a-z0-9-]{1,32}$"
+          "pattern": "^[a-z0-9-]{1,32}$",
+          "not": {
+            "pattern": "\\n"
+          }
         },
         "ingress": {
           "enum": [

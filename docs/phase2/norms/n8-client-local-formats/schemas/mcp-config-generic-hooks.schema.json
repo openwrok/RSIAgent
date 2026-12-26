@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "rsia mcp-config --tool generic --part hooks 输出",
+  "x-anchors": [
+    "plan2:D-115",
+    "plan2:D-121"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "recall_command",
+    "capture_command",
+    "input_schemas"
+  ],
+  "properties": {
+    "recall_command": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string"
+      }
+    },
+    "capture_command": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "input_schemas": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rsia.hook_input.v1",
+        "rsia.hook_event.v1"
+      ],
+      "properties": {
+        "rsia.hook_input.v1": {
+          "type": "object"
+        },
+        "rsia.hook_event.v1": {
+          "type": "object"
+        }
+      }
+    }
+  }
+}

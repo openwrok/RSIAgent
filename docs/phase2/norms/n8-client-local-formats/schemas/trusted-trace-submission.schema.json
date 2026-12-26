@@ -52,7 +52,8 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^strace-[0-9a-f]{32}$"
+          "pattern": "^strace-[0-9a-f]{32}$",
+          "maxLength": 39
         },
         "body": {
           "type": "array",
@@ -99,14 +100,16 @@
       "properties": {
         "run_id": {
           "type": "string",
-          "pattern": "^strace-[0-9a-f]{32}$"
+          "pattern": "^strace-[0-9a-f]{32}$",
+          "maxLength": 39
         },
         "parent_family": {
           "const": "rsia-capture-sessions"
         },
         "source_digest": {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
         },
         "purpose": {
           "const": "development"
@@ -130,10 +133,10 @@
           "x-note": "body 中头行之后的部分；非空白判断同源码 trim()",
           "x-cases": {
             "accept": [
-              "\ufeff"
+              "﻿"
             ],
             "reject": [
-              "\u0085",
+              "",
               "a\u0000"
             ]
           }

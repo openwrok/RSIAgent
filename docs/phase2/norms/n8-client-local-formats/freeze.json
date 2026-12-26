@@ -1,15 +1,10 @@
 {
   "task": "n8-client-local-formats",
   "ruling_note": "ruled 表示条文未写明，按授权裁决定稿，尚未并入规范",
-  "pending_anchors": [
-    "plan2:AM-57",
-    "plan2:D-120",
-    "plan2:D-121"
-  ],
   "source": {
     "spec_sha256": [
-      "30adae9a948263c5f86773cd4a5b0e35ce96819486636477e7fba85294f65e6c",
-      "5685d41409912ce4bffbeefe109072b21808b88336653c847ca9c6eb1a831431"
+      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
+      "2beccfd16be96095521d9164591784e84176d670e0c9676cee9aef35ca275d02"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -17,7 +12,7 @@
     {
       "id": "n8-cli",
       "path": "cli.json",
-      "sha256": "85682a42144c043dc604370a6731cd7e081c58bb2ecf94115de5c747c451153d",
+      "sha256": "d1b7a35f74fdc2319272e2dd05b21c421909211bff69859ae0483dcbe43bc152",
       "anchors": [
         "plan2:AM-22",
         "plan2:AM-24",
@@ -48,7 +43,10 @@
         "plan2:RV-77",
         "plan2:RV-78",
         "plan2:RV-80",
-        "plan2:RV-81"
+        "plan2:RV-81",
+        "plan2:AM-59",
+        "plan2:D-112",
+        "plan2:D-119"
       ],
       "target_path": "governance/client-cli.json",
       "status": "candidate",
@@ -79,7 +77,7 @@
     {
       "id": "n8-capture-id-preimage-schema",
       "path": "schemas/capture-id-preimage.schema.json",
-      "sha256": "eff89d144e8b03a2c1a6927f742ebee2c875a0e2c9a4308737dde34c724a0cd5",
+      "sha256": "cfa1c7fbff8419b9b2738e687d0208b2c842edeb7b8d9fdcb12d63cb2fc0324b",
       "anchors": [
         "plan2:RV-80",
         "plan2:D-97"
@@ -91,7 +89,7 @@
     {
       "id": "n8-rsia.capture_source_header.v1-schema",
       "path": "schemas/rsia.capture_source_header.v1.schema.json",
-      "sha256": "7ea5bc12d5321228f0b68e59c52ba5951c7e89e5a9a3edbfcf4f68eaf5ec0854",
+      "sha256": "c6a09c3d58e4976e3a88189364429912ee1326e22cd98204270cbd083232dbaa",
       "anchors": [
         "plan2:D-120"
       ],
@@ -102,7 +100,7 @@
     {
       "id": "n8-rsia.credential_reachability.v1-schema",
       "path": "schemas/rsia.credential_reachability.v1.schema.json",
-      "sha256": "3a1a9d8663f89aeb6b85a3c0005957e5d6f013e5f9b4fabaabfdf00296620a67",
+      "sha256": "cd087cdd14e2ecc1a2f9a00bea70ec016f1f57d2de0199e8ab812156df624125",
       "anchors": [
         "plan2:AM-34",
         "plan2:RV-115",
@@ -130,12 +128,14 @@
     {
       "id": "n8-rsia.identities.v1-schema",
       "path": "schemas/rsia.identities.v1.schema.json",
-      "sha256": "4f1aa655534670a182cd7dd58cbbda58e7fa06d626bdf370ad35928e13b98ba9",
+      "sha256": "c11f9c782d09aa242465ab134d904cc21a4a6a43234159092f004f9f3777651d",
       "anchors": [
         "plan2:AM-22",
         "plan2:D-51",
         "plan2:D-115",
-        "plan2:RV-74"
+        "plan2:RV-74",
+        "plan2:D-112",
+        "plan2:D-97"
       ],
       "target_path": "conformance-vectors/client-local-formats/schemas/rsia.identities.v1.schema.json",
       "status": "candidate",
@@ -168,7 +168,7 @@
     {
       "id": "n8-trusted-trace-submission-schema",
       "path": "schemas/trusted-trace-submission.schema.json",
-      "sha256": "d9013eab8f3d443d965fc21510c718caababe7139e50f0e9900b4f613bae4382",
+      "sha256": "61d146c35492ef559a2dd4bd720c4ea6da4ac050df144186ef21f8a7489cd5df",
       "anchors": [
         "plan2:D-97",
         "plan2:D-115",
@@ -258,12 +258,14 @@
     {
       "id": "n8-identity",
       "path": "vectors/identity.json",
-      "sha256": "ebebe3f515627d4031982c2d7373f63753e3cc391f11db1a93302f3cd3256126",
+      "sha256": "f46d78e19793a476b9add5de4008f954240fa9aa71e19a3385ca83f970c62e24",
       "anchors": [
         "plan2:AM-22",
         "plan2:D-51",
         "plan2:D-115",
-        "plan2:RV-74"
+        "plan2:RV-74",
+        "plan2:D-112",
+        "plan2:D-97"
       ],
       "target_path": "conformance-vectors/client-local-formats/vectors/identity.json",
       "status": "candidate",
@@ -280,11 +282,12 @@
     {
       "id": "n8-mcp-config-generic",
       "path": "vectors/mcp-config-generic.json",
-      "sha256": "8cb1f01b9ab9a6ad3ba8fc3dd4d5762ab6c3bce676b04ce3dc57dbe61cad7bb0",
+      "sha256": "6b5f80b95933f83ec0170b69d1399971776da5bcef6201a0adc843235b7cb13b",
       "anchors": [
         "plan2:D-115",
         "plan2:RV-72",
-        "plan2:RV-78"
+        "plan2:RV-78",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/client-local-formats/vectors/mcp-config-generic.json",
       "status": "candidate",
@@ -448,6 +451,21 @@
       "rulings": [
         "E06",
         "E35"
+      ]
+    },
+    {
+      "id": "n8-mcp-config-generic-hooks-schema",
+      "path": "schemas/mcp-config-generic-hooks.schema.json",
+      "anchors": [
+        "plan2:D-115",
+        "plan2:D-121"
+      ],
+      "target_path": "conformance-vectors/client-local-formats/vectors/mcp-config-generic-hooks.schema.json",
+      "status": "candidate",
+      "sha256": "89231cf38fde17f8e06d2b676aa3c405037ebfe951190299b037c21691aaed92",
+      "scope": "indexed",
+      "rulings": [
+        "E08"
       ]
     }
   ],
@@ -988,12 +1006,12 @@
       "anchors": [
         "plan2:D-121"
       ],
-      "question": "mcp-config 的 --bank-id 是否写入 generic 所打印的各命令",
+      "question": "mcp-config 的 --bank-id 是否写入 generic 的桥命令未写",
       "readings": [
         "原样写入",
         "不写入"
       ],
-      "handled_as": "只登记参数",
+      "handled_as": "钩子两命令按条文追加；桥命令不定",
       "resolution": "not_frozen"
     },
     {
@@ -1008,6 +1026,33 @@
         "另行清除"
       ],
       "handled_as": "按 JSON 转义，不另清除",
+      "resolution": "determined"
+    },
+    {
+      "id": "n8-Q38",
+      "anchors": [
+        "plan2:UV-42",
+        "plan2:RV-81"
+      ],
+      "question": "取回遇送达环境不等的 409 是否计入失败次数未写",
+      "readings": [
+        "同 409 conflict，不计",
+        "按失败计"
+      ],
+      "handled_as": "不定",
+      "resolution": "not_frozen"
+    },
+    {
+      "id": "n8-Q39",
+      "anchors": [
+        "plan2:AM-59"
+      ],
+      "question": "升级快照命令的输出字段名与错误码名未给出",
+      "readings": [
+        "实现自定",
+        "合同固定"
+      ],
+      "handled_as": "留给实现该命令的 PR（A-1），A1-21 之前回填",
       "resolution": "determined"
     }
   ],
