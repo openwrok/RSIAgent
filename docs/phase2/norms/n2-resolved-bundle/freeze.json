@@ -2,8 +2,8 @@
   "task": "N2",
   "source": {
     "spec_sha256": [
-      "30adae9a948263c5f86773cd4a5b0e35ce96819486636477e7fba85294f65e6c",
-      "5685d41409912ce4bffbeefe109072b21808b88336653c847ca9c6eb1a831431"
+      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
+      "2beccfd16be96095521d9164591784e84176d670e0c9676cee9aef35ca275d02"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -11,11 +11,12 @@
     {
       "id": "authenticated-bundle.v4",
       "path": "schemas/authenticated-bundle.v4.schema.json",
-      "sha256": "0834b1735072b79d6aaa5b7a388d14058a1121542e5ad72ac76a4be586e6de04",
+      "sha256": "28ff6a1c99d9628e137454fd8d24acc6427ed38b54fe2a21a32e1c9642f038c4",
       "anchors": [
         "plan2:D-81",
         "plan2:RV-45",
-        "plan2:AM-48"
+        "plan2:AM-48",
+        "plan2:D-122"
       ],
       "target_path": "conformance-vectors/resolved-bundle/schema/authenticated-bundle.v4.schema.json",
       "status": "candidate",
@@ -27,7 +28,7 @@
     {
       "id": "memory-policy-patch.v1",
       "path": "schemas/memory-policy-patch.v1.schema.json",
-      "sha256": "c6afddf724beb87a4da1c811a54861bc4f4ceee30547b0210b6c15e8678e223d",
+      "sha256": "9f441a0f557513a7de5c2dd0e84fdbf6038ed2795a0ba99982cc6f21eef15cb6",
       "anchors": [
         "plan2:AM-48",
         "plan2:D-107",
@@ -64,11 +65,12 @@
     {
       "id": "release-candidate.v3",
       "path": "schemas/release-candidate.v3.schema.json",
-      "sha256": "7a69fa523b64ec9f08517cec7c30ee2bacb55b485fcdfe5c0d29d36106957979",
+      "sha256": "e12163bbd7442130a71af3ab5f5bcf6467e6bce5d7b38b62e770b4b60ce05f85",
       "anchors": [
         "plan2:D-81",
         "plan2:RV-45",
-        "plan2:AM-48"
+        "plan2:AM-48",
+        "plan2:D-122"
       ],
       "target_path": "conformance-vectors/resolved-bundle/schema/release-candidate.v3.schema.json",
       "status": "candidate",
@@ -80,7 +82,7 @@
     {
       "id": "resolved-bundle.v4",
       "path": "schemas/resolved-bundle.v4.schema.json",
-      "sha256": "bf3cb8fdd42ef941a09522ef6a48bf176ac485d55c5bbc117e07514a6c422008",
+      "sha256": "3b14dc48f40547662c0372168d6786e9a945f17ad3724c95d64526ef831b2e2b",
       "anchors": [
         "plan2:AM-48",
         "plan2:D-107",
@@ -314,6 +316,69 @@
       "target_path": "conformance-vectors/resolved-bundle/x5-v4-ninth-baseline-with-policy.json",
       "status": "candidate",
       "scope": "indexed"
+    },
+    {
+      "id": "dev-authenticated-bundle.v1",
+      "path": "schemas/dev-authenticated-bundle.v1.schema.json",
+      "sha256": "91fe2a077f349594a91cf043fe19e157c58ab7caae8ce934bcb9864afb7847eb",
+      "anchors": [
+        "plan2:D-122",
+        "plan2:D-81"
+      ],
+      "target_path": "conformance-vectors/resolved-bundle/schema/dev-authenticated-bundle.v1.schema.json",
+      "status": "candidate",
+      "scope": "dependency",
+      "needed_by": [
+        "plan2:D-122"
+      ],
+      "pending_parts": [
+        "input",
+        "original_parent",
+        "binding"
+      ]
+    },
+    {
+      "id": "release-candidate-id.v1",
+      "path": "schemas/release-candidate-id.v1.schema.json",
+      "sha256": "8d06b5e3cf0a858906f4c0820ab93ca82dd27bf1533d77fe72f29e6191b2a144",
+      "anchors": [
+        "plan2:D-122"
+      ],
+      "target_path": "conformance-vectors/resolved-bundle/schema/release-candidate-id.v1.schema.json",
+      "status": "candidate",
+      "scope": "dependency",
+      "needed_by": [
+        "plan2:D-122"
+      ]
+    },
+    {
+      "id": "x6-candidate-id",
+      "path": "vectors/x6-candidate-id.json",
+      "sha256": "10f6868fef492119fa4e194189f099db66919bc6d208620922c97ec4439857f4",
+      "anchors": [
+        "plan2:D-122"
+      ],
+      "target_path": "conformance-vectors/resolved-bundle/x6-candidate-id.json",
+      "status": "candidate",
+      "scope": "dependency",
+      "needed_by": [
+        "plan2:D-122"
+      ]
+    },
+    {
+      "id": "x7-string-boundaries",
+      "path": "vectors/x7-string-boundaries.json",
+      "sha256": "b4f4d26e4dde59f8899e2229d3701fedf8a2b20aa6348f10392772bd2bf4b232",
+      "anchors": [
+        "plan2:D-107",
+        "plan2:D-122"
+      ],
+      "target_path": "conformance-vectors/resolved-bundle/x7-string-boundaries.json",
+      "status": "candidate",
+      "scope": "dependency",
+      "needed_by": [
+        "plan2:D-122"
+      ]
     }
   ],
   "pending": [
@@ -326,7 +391,7 @@
     },
     {
       "id": "outer-record-vectors",
-      "reason": "两种外层记录只给结构，无实例向量",
+      "reason": "三种外层记录只给结构，无实例向量",
       "blocked_by": [
         "外层记录实现"
       ]
@@ -336,6 +401,13 @@
       "reason": "g5 的拒绝与 x1 的版本组合未经实现执行；由二期内核改动 PR 补真跑暂存的测试",
       "blocked_by": [
         "V4 暂存实现"
+      ]
+    },
+    {
+      "id": "dev-credential-nested-types",
+      "reason": "开发态凭证内层的编译输入、父包与绑定类型没有字段定义",
+      "blocked_by": [
+        "开发态类型定义"
       ]
     }
   ],
@@ -424,6 +496,33 @@
       ],
       "resolution": "determined",
       "handled_as": "重算包摘要"
+    },
+    {
+      "id": "OQ-7",
+      "anchors": [
+        "plan2:D-122",
+        "plan2:D-81"
+      ],
+      "question": "开发态凭证的编译输入、父包、绑定各有哪些字段",
+      "readings": [
+        "比照正式类型改换开发态记录",
+        "另行定义"
+      ],
+      "resolution": "not_frozen",
+      "handled_as": "三处只约束为对象，不编字段"
+    },
+    {
+      "id": "OQ-8",
+      "anchors": [
+        "plan2:D-122"
+      ],
+      "question": "直接暂存被拒的两种情形（无步骤写入的步骤形 id；步骤 id 而内容不同）对外返回什么",
+      "readings": [
+        "带错误码",
+        "不带错误码"
+      ],
+      "resolution": "not_frozen",
+      "handled_as": "只写被拒与零写入；后一种不出用例"
     }
   ],
   "scope_note": "冻结范围口径见 plan2:D-103；逐条看 scope",

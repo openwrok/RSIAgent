@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:schema:rsia.release_candidate_id.v1",
+  "title": "rsia.release_candidate_id.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "namespace",
+    "episode_id",
+    "step",
+    "bundle_digest"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.release_candidate_id.v1"
+    },
+    "namespace": {
+      "type": "string"
+    },
+    "episode_id": {
+      "type": "string"
+    },
+    "step": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "bundle_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
+    }
+  },
+  "x-constraints": [
+    "candidate_id = cand_ + first 32 hex of SHA-256(JCS(object))",
+    "optimization.step: episode_id is the job's management-episode-..., step 0",
+    "exploration.step: episode_id is the world id, step is decision round + 1 (the node_seq)"
+  ]
+}

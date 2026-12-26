@@ -3,7 +3,6 @@
   "$id": "urn:rsia:schema:rsia.memory_policy_patch.v1",
   "title": "rsia.memory_policy_patch.v1",
   "type": "object",
-  "additionalProperties": false,
   "required": [
     "schema_version",
     "memory_policy"
@@ -16,7 +15,6 @@
       "oneOf": [
         {
           "type": "object",
-          "additionalProperties": false,
           "required": [
             "op"
           ],
@@ -28,7 +26,6 @@
         },
         {
           "type": "object",
-          "additionalProperties": false,
           "required": [
             "op"
           ],
@@ -40,7 +37,6 @@
         },
         {
           "type": "object",
-          "additionalProperties": false,
           "required": [
             "op",
             "value"
@@ -68,7 +64,7 @@
     "In-memory compiler input; never stored. Recovered from memory_policy and the ninth origin",
     "set with value null means explicitly no policy",
     "Baseline content (empty root, frozen profile) reads as no policy; v3 parents too",
-    "Extra keys in an op object are rejected here; current PatchOp silently drops them"
+    "No unknown-key rule: the object has no external JSON entry"
   ],
   "$defs": {
     "memoryPolicy": {

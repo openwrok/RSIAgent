@@ -1,0 +1,191 @@
+{
+  "id": "x6-candidate-id",
+  "group": "candidate-id",
+  "operation": "derive_candidate_id",
+  "cases": [
+    {
+      "input": {
+        "operation": "optimization.step",
+        "actor": "service-admin",
+        "request_key": "vec-1",
+        "namespace": "default",
+        "step": 0,
+        "bundle_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expect": {
+        "job_id": "management-job-9af33ec88bf9dba69899e193",
+        "episode_id": "management-episode-83b019db067ee5ff952c10c6b07a9d90b2af2d06e66590bbbb0764302fdd6fa4",
+        "preimage_jcs": "{\"bundle_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"episode_id\":\"management-episode-83b019db067ee5ff952c10c6b07a9d90b2af2d06e66590bbbb0764302fdd6fa4\",\"namespace\":\"default\",\"schema\":\"rsia.release_candidate_id.v1\",\"step\":0}",
+        "candidate_id": "cand_ec46712824a3ef59b58d99bd42e028be",
+        "credential_suffix": "be7c4f03c878f21fc5ac00387b36d70d",
+        "credential_id": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-be7c4f03c878f21fc5ac00387b36d70d"
+      }
+    },
+    {
+      "input": {
+        "operation": "optimization.step",
+        "actor": "service-admin",
+        "request_key": "vec-2",
+        "namespace": "default",
+        "step": 0,
+        "bundle_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expect": {
+        "job_id": "management-job-6da76c3490891f46ea4350a7",
+        "episode_id": "management-episode-5d08124089e9ff70a5331e5ee16494c46c104edb7e6efc3f131a8f807b481bbe",
+        "preimage_jcs": "{\"bundle_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"episode_id\":\"management-episode-5d08124089e9ff70a5331e5ee16494c46c104edb7e6efc3f131a8f807b481bbe\",\"namespace\":\"default\",\"schema\":\"rsia.release_candidate_id.v1\",\"step\":0}",
+        "candidate_id": "cand_a4a505e42deee8465966e561df0c48ea",
+        "credential_suffix": "32ba7264d846be8b50f0392c4f92686d",
+        "credential_id": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-32ba7264d846be8b50f0392c4f92686d"
+      }
+    },
+    {
+      "input": {
+        "operation": "optimization.step",
+        "actor": "service-admin",
+        "request_key": "vec-1",
+        "namespace": "default",
+        "step": 0,
+        "bundle_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "expect": {
+        "job_id": "management-job-9af33ec88bf9dba69899e193",
+        "episode_id": "management-episode-83b019db067ee5ff952c10c6b07a9d90b2af2d06e66590bbbb0764302fdd6fa4",
+        "preimage_jcs": "{\"bundle_digest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"episode_id\":\"management-episode-83b019db067ee5ff952c10c6b07a9d90b2af2d06e66590bbbb0764302fdd6fa4\",\"namespace\":\"default\",\"schema\":\"rsia.release_candidate_id.v1\",\"step\":0}",
+        "candidate_id": "cand_55631b55d63b5eb9c64bd52a22ec505b",
+        "credential_suffix": "28c678e337903b45555f860a8fa5f2b6",
+        "credential_id": "formal-bundle-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-28c678e337903b45555f860a8fa5f2b6"
+      }
+    },
+    {
+      "input": {
+        "operation": "optimization.step",
+        "actor": "service-admin",
+        "request_key": "vec-1",
+        "namespace": "other",
+        "step": 0,
+        "bundle_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expect": {
+        "job_id": "management-job-a37d716352cd11ff97290a8b",
+        "episode_id": "management-episode-f589025f9c1d3e02907c97ee8a00e771bcdeb79d5c92b39d285b7f27715b68c6",
+        "preimage_jcs": "{\"bundle_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"episode_id\":\"management-episode-f589025f9c1d3e02907c97ee8a00e771bcdeb79d5c92b39d285b7f27715b68c6\",\"namespace\":\"other\",\"schema\":\"rsia.release_candidate_id.v1\",\"step\":0}",
+        "candidate_id": "cand_4f526e6f7846cc4dbb2f8fb0e1c006f7",
+        "credential_suffix": "c5e890edd138f30dc8226c6860a02381",
+        "credential_id": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-c5e890edd138f30dc8226c6860a02381"
+      }
+    },
+    {
+      "input": {
+        "operation": "exploration.step",
+        "world_id": "world-vec",
+        "namespace": "default",
+        "step": 1,
+        "bundle_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expect": {
+        "episode_id": "world-vec",
+        "preimage_jcs": "{\"bundle_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"episode_id\":\"world-vec\",\"namespace\":\"default\",\"schema\":\"rsia.release_candidate_id.v1\",\"step\":1}",
+        "candidate_id": "cand_0872095e6a45948010b2595d317835b5",
+        "credential_suffix": "5d534b46fff4fdadb03cd3d14dfcf92b",
+        "credential_id": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-5d534b46fff4fdadb03cd3d14dfcf92b"
+      }
+    },
+    {
+      "input": {
+        "operation": "exploration.step",
+        "world_id": "world-vec",
+        "namespace": "default",
+        "step": 2,
+        "bundle_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expect": {
+        "episode_id": "world-vec",
+        "preimage_jcs": "{\"bundle_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"episode_id\":\"world-vec\",\"namespace\":\"default\",\"schema\":\"rsia.release_candidate_id.v1\",\"step\":2}",
+        "candidate_id": "cand_4f086b9603265c32d0192561bf826b71",
+        "credential_suffix": "892c5a378f731ec6dfbd75eb814d3f97",
+        "credential_id": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-892c5a378f731ec6dfbd75eb814d3f97"
+      }
+    }
+  ],
+  "credential_id_cases": [
+    {
+      "case": "candidate-credential",
+      "bundle_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "candidate_id": "cand_ec46712824a3ef59b58d99bd42e028be",
+      "id": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-be7c4f03c878f21fc5ac00387b36d70d",
+      "expect": "accepted"
+    },
+    {
+      "case": "zero-skill-credential",
+      "bundle_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "candidate_id": null,
+      "id": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expect": "accepted"
+    },
+    {
+      "case": "candidate-without-suffix",
+      "bundle_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "candidate_id": "cand_ec46712824a3ef59b58d99bd42e028be",
+      "id": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expect": "rejected",
+      "error_class": "conflict",
+      "note": "不是 source_revoked"
+    },
+    {
+      "case": "other-candidate-suffix",
+      "bundle_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "candidate_id": "cand_ec46712824a3ef59b58d99bd42e028be",
+      "id": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-32ba7264d846be8b50f0392c4f92686d",
+      "expect": "rejected",
+      "error_class": "conflict",
+      "note": "不是 source_revoked"
+    },
+    {
+      "case": "other-bundle-digest",
+      "bundle_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "candidate_id": "cand_ec46712824a3ef59b58d99bd42e028be",
+      "id": "formal-bundle-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-be7c4f03c878f21fc5ac00387b36d70d",
+      "expect": "rejected",
+      "error_class": "conflict",
+      "note": "不是 source_revoked"
+    },
+    {
+      "case": "zero-skill-with-suffix",
+      "bundle_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "candidate_id": null,
+      "id": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-be7c4f03c878f21fc5ac00387b36d70d",
+      "expect": "rejected",
+      "error_class": "conflict",
+      "note": "不是 source_revoked"
+    }
+  ],
+  "stage_current_cases": [
+    {
+      "case": "shaped-id-not-written-by-step",
+      "candidate_id": "cand_ec46712824a3ef59b58d99bd42e028be",
+      "written_by_step": false,
+      "expect": {
+        "result": "rejected",
+        "writes": 0
+      }
+    },
+    {
+      "case": "step-id-same-content",
+      "candidate_id": "cand_ec46712824a3ef59b58d99bd42e028be",
+      "written_by_step": true,
+      "content_equal": true,
+      "expect": {
+        "result": "accepted"
+      }
+    },
+    {
+      "case": "operator-id-other-shape",
+      "candidate_id": "cand-operator-1",
+      "written_by_step": false,
+      "expect": {
+        "result": "accepted_by_this_rule"
+      }
+    }
+  ]
+}
