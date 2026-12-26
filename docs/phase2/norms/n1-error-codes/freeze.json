@@ -11,7 +11,7 @@
     {
       "id": "n1-error-codes-table",
       "path": "error-codes.toml",
-      "sha256": "f424a5873a3e89f67b44e898a49f983de71434391f404540a2a2816afd29d9d9",
+      "sha256": "1efba1523bdf02a72557521554db5304eb2505cb72e0c2c8e8242d032390a50c",
       "anchors": [
         "plan2:D-107",
         "plan2:D-114",
@@ -51,7 +51,7 @@
     {
       "id": "n1-error-codes-schema",
       "path": "error-codes.schema.json",
-      "sha256": "8016ff88f092b695bdc2eaa37e49527e945b50998d9cd7c1cba17e91d393e002",
+      "sha256": "2e6e1a15ca853b232d54cc59514d31f7f7c2fc989b899d4eb32339e6e8a0999e",
       "anchors": [
         "plan2:D-107",
         "plan2:RV-59",
@@ -71,7 +71,7 @@
     {
       "id": "n1-error-code-exceptions",
       "path": "error-code-exceptions.toml",
-      "sha256": "ba275947d71e68e4ba4a88a856f2fe3b592cb0075c0028470a4a5a271811c121",
+      "sha256": "fe5e04e3a8b8689b420e9efcbba2d77aabef26d4ebb43066ce8f7ad2e61c3571",
       "anchors": [
         "plan2:D-107",
         "plan2:D-121"

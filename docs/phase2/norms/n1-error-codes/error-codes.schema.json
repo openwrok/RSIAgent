@@ -333,6 +333,50 @@
             ],
             "properties": {
               "code": {
+                "const": "conflict"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/conflictDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "capacity_conflict"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/capacity_conflictDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
                 "not": {
                   "enum": [
                     "invalid_input",
@@ -344,7 +388,9 @@
                     "formal_state_conflict",
                     "delivery_surface_missing",
                     "delivery_surface_not_current",
-                    "delivery_surface_incompatible"
+                    "delivery_surface_incompatible",
+                    "conflict",
+                    "capacity_conflict"
                   ]
                 }
               }
@@ -411,31 +457,62 @@
       "additionalProperties": false,
       "required": [
         "optional",
-        "required",
-        "limit_name"
+        "shapes"
       ],
       "properties": {
         "optional": {
           "const": true
         },
-        "required": {
-          "const": [
-            "limit_name",
-            "limit",
-            "actual"
-          ]
-        },
-        "limit_name": {
+        "shapes": {
           "type": "array",
           "minItems": 2,
           "maxItems": 2,
-          "uniqueItems": true,
-          "items": {
-            "enum": [
-              "step_sources",
-              "reflection_batch_traces"
-            ]
-          }
+          "prefixItems": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "required",
+                "limit_name"
+              ],
+              "properties": {
+                "required": {
+                  "const": [
+                    "limit_name",
+                    "limit",
+                    "actual"
+                  ]
+                },
+                "limit_name": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "uniqueItems": true,
+                  "items": {
+                    "enum": [
+                      "step_sources",
+                      "reflection_batch_traces"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "required"
+              ],
+              "properties": {
+                "required": {
+                  "const": [
+                    "field"
+                  ]
+                }
+              }
+            }
+          ],
+          "items": false
         }
       }
     },
@@ -696,6 +773,60 @@
               "host_not_v3"
             ]
           }
+        }
+      }
+    },
+    "conflictDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "optional",
+        "required",
+        "integer_fields"
+      ],
+      "properties": {
+        "optional": {
+          "const": true
+        },
+        "required": {
+          "const": [
+            "item",
+            "used",
+            "limit",
+            "delta"
+          ]
+        },
+        "integer_fields": {
+          "const": [
+            "used",
+            "limit",
+            "delta"
+          ]
+        }
+      }
+    },
+    "capacity_conflictDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "integer_fields"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "item",
+            "used",
+            "limit",
+            "delta"
+          ]
+        },
+        "integer_fields": {
+          "const": [
+            "used",
+            "limit",
+            "delta"
+          ]
         }
       }
     }

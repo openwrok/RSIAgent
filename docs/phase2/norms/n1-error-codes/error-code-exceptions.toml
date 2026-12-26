@@ -404,3 +404,18 @@ reason = "源码中不存在的名字，不新增"
 name = "dispatch_rejected"
 kind = "not_introduced"
 reason = "源码中不存在的名字，不新增"
+
+[[exceptions]]
+name = "formal_candidate_dependency_binding_changed"
+kind = "internal_text"
+reason = "内部错误文本，不外显为错误码"
+
+[[exceptions]]
+name = "environment_below_contract"
+kind = "governance_script"
+reason = "基准运行的判定名，不在产品接口"
+
+[[exceptions]]
+name = "duplicate_budget_line"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"

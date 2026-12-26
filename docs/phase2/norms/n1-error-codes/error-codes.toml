@@ -9,8 +9,13 @@ interfaces = ["all-body-routes", "POST /v1/tools/prepare", "POST /v1/host/trace"
 
 [codes.details]
 optional = true
+
+[[codes.details.shapes]]
 required = ["limit_name", "limit", "actual"]
 limit_name = ["step_sources", "reflection_batch_traces"]
+
+[[codes.details.shapes]]
+required = ["field"]
 
 [[codes]]
 code = "invalid_prepare_payload"
@@ -247,6 +252,11 @@ condition = "现行笼统冲突；所列含同键异载荷接口"
 interfaces = ["POST /v1/tools/prepare", "POST /v1/tools/feedback", "POST /v1/tools/propose", "POST /v1/host/trace", "POST /v1/host/snapshot", "POST /v1/host/application", "POST /v1/manage/{operation}", "GET /v1/manage/jobs/{job_id}", "POST /v1/manage/jobs/{job_id}/cancel", "evaluation.start"]
 case_group = "same_key_different_payload"
 note = "jobs：事实不可展示；snapshot：快照校验；签票：来源不全或读不出"
+
+[codes.details]
+optional = true
+required = ["item", "used", "limit", "delta"]
+integer_fields = ["used", "limit", "delta"]
 
 [[codes]]
 code = "idempotency_payload_mismatch"
@@ -1105,3 +1115,7 @@ http_status = "none"
 condition = "现行容量封装的拒绝码"
 interfaces = ["formal-authority-socket"]
 note = "现行封装，不在正式拒绝码表内"
+
+[codes.details]
+required = ["item", "used", "limit", "delta"]
+integer_fields = ["used", "limit", "delta"]
