@@ -13,7 +13,8 @@
   "properties": {
     "source_selection_ref": {
       "type": "string",
-      "pattern": "^optgrant-[0-9a-f]{64}$"
+      "pattern": "^optgrant-[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 73
     },
     "revoke_watermark": {
       "type": "integer",
@@ -24,5 +25,5 @@
       "x-note": "首次是否必带见 N5-Q05"
     }
   },
-  "x-note": "未知键处置见 N5-Q01"
+  "x-note": "记录与响应的未知键：条文未写"
 }

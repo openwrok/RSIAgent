@@ -13,7 +13,12 @@
   "properties": {
     "request_key": {
       "type": "string",
-      "x-note": "长度与字符集见 N5-Q02"
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "not": {
+        "pattern": "[\\r\\n]"
+      }
     },
     "patch": {
       "$ref": "urn:rsia:n5:improver-patch"

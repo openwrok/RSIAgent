@@ -3,7 +3,8 @@
     "plan2:AM-11",
     "plan2:D-64",
     "plan2:RV-69",
-    "plan2:RV-66"
+    "plan2:RV-66",
+    "plan2:D-121"
   ],
   "processing_order": [
     "tripwire_detect_raw_bytes",
@@ -80,6 +81,8 @@
   },
   "fix_condition": {
     "same": "normalized_command",
+    "executions": "with_outcome_by_event_index",
+    "pair": "adjacent",
     "sequence": [
       "failed",
       "succeeded"
@@ -87,7 +90,9 @@
     "between_any_of": [
       "edit",
       "file_change"
-    ]
+    ],
+    "changed_paths_from": "between_the_pair",
+    "earlier_failures": "ignored"
   },
   "fix_qualifier": {
     "source": "failed_run",
@@ -120,7 +125,10 @@
     "narrative_summary_max_bytes": 512,
     "own_details_max_bytes": 4000,
     "inherited_details_block_max_bytes": 1200,
-    "upstream_closure_max_nodes": 9000
+    "upstream_closure_max_nodes": 9000,
+    "fragment_read_max_bytes": 4096,
+    "fragment_reads_per_request_max": 5,
+    "fragment_total_max_bytes": 12288
   },
   "priority_order": [
     "fix",
@@ -133,10 +141,27 @@
     "orphan_tool_result:<event_index>",
     "echo_residual:<event_index>",
     "candidates_truncated:<n>",
+    "fragment_budget_skipped:<n>",
     "output_tripwire:<rule_id>",
     "human_record_protected:<record_id>",
     "lineage_restarted:<lineage_id>",
     "active_capacity_skipped:<n>",
     "code_round_skipped"
-  ]
+  ],
+  "candidate_selection": {
+    "order": [
+      "dedup_same_signal_keep_last",
+      "tripwire_recheck_drop",
+      "take_first_by_priority"
+    ],
+    "truncated_count": "passed_recheck_not_written_by_cap"
+  },
+  "fragment_reader": {
+    "within": "structured_parse",
+    "interface": "none",
+    "source": "request_events_after_redaction",
+    "over_budget": "skip_candidate",
+    "gap_reason_form": "fragment_budget_skipped:<n>",
+    "others": "still_written"
+  }
 }

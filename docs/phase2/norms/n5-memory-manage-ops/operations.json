@@ -119,7 +119,14 @@
         "plan2:D-84"
       ],
       "request_schema": "schemas/memory-records-archive.request.schema.json",
-      "error_codes": [],
+      "error_codes": [
+        {
+          "code": "not_active",
+          "http_status": "none",
+          "landing": "job",
+          "per_item": true
+        }
+      ],
       "item_results": [
         "not_active"
       ],
@@ -135,7 +142,8 @@
       "anchors": [
         "plan2:AM-16",
         "plan2:AM-50",
-        "plan2:D-84"
+        "plan2:D-84",
+        "plan2:D-121"
       ],
       "request_schema": "schemas/memory-cleanup-run.request.schema.json",
       "error_codes": [
@@ -145,6 +153,13 @@
           "landing": "http",
           "phase": "submit",
           "job_created": false
+        },
+        {
+          "code": "service_run_archive_capacity_exceeded",
+          "http_status": 409,
+          "landing": "job",
+          "job_state": "blocked",
+          "result_records": "archived_run_count"
         }
       ],
       "limits": {
@@ -160,7 +175,9 @@
       "indexed_parts": [
         "session_archive_after_days",
         "idle_archive_after_days"
-      ]
+      ],
+      "replay_before_submit_refusal": true,
+      "service_run_archive_page": "min(500, remaining_capacity)"
     },
     {
       "name": "memory.policy.enable",
@@ -328,7 +345,9 @@
       "role": "Admin",
       "execution": "SyncCommand",
       "anchors": [
-        "plan2:D-107"
+        "plan2:D-107",
+        "plan2:D-121",
+        "plan2:D-123"
       ],
       "request_schema": "schemas/development-edit-template-register.request.schema.json",
       "response_schema": "schemas/development-edit-template-register.response.schema.json",
@@ -347,6 +366,42 @@
           "code": "conflict",
           "http_status": 409,
           "landing": "http"
+        },
+        {
+          "code": "dev_channel_forbidden_formal_instance",
+          "http_status": 409,
+          "landing": "http",
+          "variant": "bind"
+        },
+        {
+          "code": "dev_parent_revoked",
+          "http_status": 409,
+          "landing": "http",
+          "variant": "bind"
+        },
+        {
+          "code": "zero_skill_bundle_missing",
+          "http_status": 409,
+          "landing": "http",
+          "variant": "bind"
+        },
+        {
+          "code": "parent_ambiguous",
+          "http_status": 409,
+          "landing": "http",
+          "variant": "bind"
+        },
+        {
+          "code": "parent_release_unusable",
+          "http_status": 409,
+          "landing": "http",
+          "variant": "bind"
+        },
+        {
+          "code": "step_inputs_mismatch",
+          "http_status": 409,
+          "landing": "http",
+          "variant": "bind"
         }
       ],
       "ref_prefix": "edtpl-",
@@ -354,8 +409,18 @@
         "vectors/cold-start-refs.json"
       ],
       "scope": "indexed",
-      "status": "pending",
-      "blocked_by": "plan2:RV-26"
+      "status": "candidate",
+      "request_variants": {
+        "rule": "xor_else_400_invalid_input",
+        "template": "schemas/development-edit-template-register.request.schema.json",
+        "bind": "n10a-dev-channel/schemas/development-edit-template-register.bind.request.schema.json"
+      },
+      "response_variants": {
+        "template": "schemas/development-edit-template-register.response.schema.json",
+        "bind": "n10a-dev-channel/schemas/development-edit-template-register.bind.response.schema.json"
+      },
+      "bind_errors_defined_in": "n10a-dev-channel/operations.json",
+      "extra_keys": "any_level_400_invalid_input_zero_write"
     },
     {
       "name": "development.improver_patch.register",
@@ -389,8 +454,8 @@
         "vectors/cold-start-refs.json"
       ],
       "scope": "indexed",
-      "status": "pending",
-      "blocked_by": "plan2:RV-26"
+      "status": "candidate",
+      "extra_keys": "any_level_400_invalid_input_zero_write"
     },
     {
       "name": "optimization.source_selection.grant",
@@ -400,7 +465,9 @@
       "anchors": [
         "plan2:D-107",
         "plan2:RV-37",
-        "plan2:RV-114"
+        "plan2:RV-114",
+        "plan2:AM-57",
+        "plan2:D-119"
       ],
       "request_schema": "schemas/optimization-source-selection-grant.request.schema.json",
       "response_schema": "schemas/optimization-source-selection-grant.response.schema.json",
@@ -441,32 +508,58 @@
           "x-source": "crates/evo-engine/src/optimization.rs:3680-3686@df5fc78"
         },
         "selection_validate",
-        "stored_sources_not_revoked",
-        "missing_watermark_row_reads_as_0"
+        {
+          "order": [
+            "outbound_grant",
+            "source_revocation",
+            "source_exists_trusted",
+            "source_diagnosis_empty"
+          ]
+        },
+        {
+          "check": "any_source_trace_diagnosis_non_empty",
+          "error_code": "invalid_input",
+          "detail": "run_id_only"
+        },
+        "server_reads_watermark_in_write_tx",
+        {
+          "check": "watermark_row_required",
+          "missing_row": "conflict",
+          "level_0": "explicit_row seq=0 digest=64_zeros"
+        },
+        "all_before_first_write"
       ],
       "scope": "indexed",
-      "status": "pending",
-      "blocked_by": "plan2:RV-26"
+      "status": "candidate",
+      "extra_keys": "any_level_400_invalid_input_zero_write",
+      "writes": [
+        "object",
+        "audit",
+        "dependency_edges_to_runs"
+      ]
     }
   ],
   "listed_only": [
     {
       "name": "dev.channel.enable",
       "status": "pending",
-      "reason": "returned_for_rewrite",
-      "scope": "indexed"
+      "reason": "defined_in_other_package",
+      "scope": "indexed",
+      "x_see": "n10a-dev-channel/operations.json"
     },
     {
       "name": "dev.channel.disable",
       "status": "pending",
-      "reason": "returned_for_rewrite",
-      "scope": "indexed"
+      "reason": "defined_in_other_package",
+      "scope": "indexed",
+      "x_see": "n10a-dev-channel/operations.json"
     },
     {
       "name": "findings.ack",
       "status": "pending",
       "reason": "outside_n5",
-      "scope": "indexed"
+      "scope": "indexed",
+      "x_see": "n7-views-findings/operations.json"
     },
     {
       "name": "restore.scrub",
@@ -483,8 +576,9 @@
     {
       "name": "formal.authority.status",
       "status": "pending",
-      "reason": "outside_n5",
-      "scope": "extra"
+      "reason": "defined_in_other_package",
+      "scope": "extra",
+      "x_see": "n10c-formal-socket/commands.json"
     }
   ]
 }

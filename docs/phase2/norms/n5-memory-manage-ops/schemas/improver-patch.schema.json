@@ -3,7 +3,8 @@
   "$id": "urn:rsia:n5:improver-patch",
   "title": "improver-patch",
   "x-anchors": [
-    "plan2:D-107"
+    "plan2:D-107",
+    "plan2:D-121"
   ],
   "type": "object",
   "additionalProperties": false,
@@ -19,7 +20,8 @@
             "op": {
               "const": "inherit"
             }
-          }
+          },
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -30,7 +32,8 @@
             "op": {
               "const": "reset_to_baseline"
             }
-          }
+          },
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -45,10 +48,10 @@
             "value": {
               "type": "string"
             }
-          }
+          },
+          "additionalProperties": false
         }
-      ],
-      "x-note": "多余键见 N5-Q14"
+      ]
     },
     "max_candidates": {
       "oneOf": [
@@ -61,7 +64,8 @@
             "op": {
               "const": "inherit"
             }
-          }
+          },
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -72,7 +76,8 @@
             "op": {
               "const": "reset_to_baseline"
             }
-          }
+          },
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -89,10 +94,10 @@
               "minimum": 0,
               "maximum": 255
             }
-          }
+          },
+          "additionalProperties": false
         }
-      ],
-      "x-note": "多余键见 N5-Q14"
+      ]
     },
     "max_rounds": {
       "oneOf": [
@@ -105,7 +110,8 @@
             "op": {
               "const": "inherit"
             }
-          }
+          },
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -116,7 +122,8 @@
             "op": {
               "const": "reset_to_baseline"
             }
-          }
+          },
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -133,11 +140,12 @@
               "minimum": 0,
               "maximum": 255
             }
-          }
+          },
+          "additionalProperties": false
         }
-      ],
-      "x-note": "多余键见 N5-Q14"
+      ]
     }
   },
-  "x-source": "crates/evo-core/src/contract.rs:144-153,250-259@df5fc78"
+  "x-source": "crates/evo-core/src/contract.rs:144-153,250-259@df5fc78",
+  "x-note": "登记入口核对；一期类型读旧记录不变"
 }
