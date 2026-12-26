@@ -8,7 +8,6 @@
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
-  "ruling_note": "ruled 表示条文未写明，按授权裁决定稿，尚未并入规范",
   "items": [
     {
       "id": "N7-findings-kinds",
@@ -29,12 +28,7 @@
       "pending_parts": [
         "summary_templates.others（OQ-17 不冻结）"
       ],
-      "scope": "indexed",
-      "rulings": [
-        "E17",
-        "E19",
-        "E31"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N7-operations",
@@ -64,10 +58,6 @@
         "view.memory.records（extra）",
         "view.memory.recall（extra）",
         "hub-bff.upstream_and_startup（extra）"
-      ],
-      "rulings": [
-        "E18",
-        "E38"
       ]
     },
     {
@@ -82,10 +72,7 @@
       ],
       "target_path": "conformance-vectors/phase2/views/schemas/commands-render.request.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E01"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N7-s-commands-render.response",
@@ -111,10 +98,7 @@
       ],
       "target_path": "conformance-vectors/phase2/views/schemas/finding-ack.record.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E16"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N7-s-finding-key.preimage",
@@ -141,11 +125,7 @@
       ],
       "target_path": "conformance-vectors/phase2/views/schemas/findings-ack.request.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E01",
-        "E16"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N7-s-findings-ack.response",
@@ -159,10 +139,7 @@
       ],
       "target_path": "conformance-vectors/phase2/views/schemas/findings-ack.response.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E18"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N7-s-operator-envelope",
@@ -227,10 +204,7 @@
       "target_path": "conformance-vectors/phase2/views/schemas/view.budget.summary.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "N7-s-view.budget.summary.response",
@@ -244,9 +218,6 @@
       ],
       "target_path": "conformance-vectors/phase2/views/schemas/view.budget.summary.response.schema.json",
       "status": "pending",
-      "pending_parts": [
-        "上限、用量、计数与计划摘要键名"
-      ],
       "scope": "extra",
       "blocked_by": "plan2:D-103"
     },
@@ -263,11 +234,7 @@
       "target_path": "conformance-vectors/phase2/views/schemas/view.candidate.diff.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01",
-        "E38"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "N7-s-view.candidates.list.request",
@@ -282,10 +249,7 @@
       "target_path": "conformance-vectors/phase2/views/schemas/view.candidates.list.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "N7-s-view.candidates.list.response",
@@ -317,10 +281,7 @@
       "target_path": "conformance-vectors/phase2/views/schemas/view.candidates.pending.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "N7-s-view.candidates.pending.response",
@@ -389,10 +350,7 @@
       "target_path": "conformance-vectors/phase2/views/schemas/view.jobs.list.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "N7-s-view.jobs.list.response",
@@ -426,10 +384,7 @@
       "target_path": "conformance-vectors/phase2/views/schemas/view.memory.banks.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "N7-s-view.memory.banks.response",
@@ -463,10 +418,7 @@
       "target_path": "conformance-vectors/phase2/views/schemas/view.memory.recall.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "N7-s-view.memory.recall.response",
@@ -498,10 +450,7 @@
       "target_path": "conformance-vectors/phase2/views/schemas/view.memory.records.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "N7-s-view.memory.records.response",
@@ -532,11 +481,7 @@
       "target_path": "conformance-vectors/phase2/views/schemas/view.releases.chain.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01",
-        "E38"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "N7-s-view.releases.chain.response",
@@ -555,12 +500,7 @@
       "target_path": "conformance-vectors/phase2/views/schemas/view.releases.chain.response.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E15",
-        "E30",
-        "E38"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "N7-s-view.reports.list.request",
@@ -576,10 +516,7 @@
       "target_path": "conformance-vectors/phase2/views/schemas/view.reports.list.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "N7-s-view.reports.list.response",
@@ -613,10 +550,7 @@
       "target_path": "conformance-vectors/phase2/views/schemas/view.skills.list.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "N7-s-view.skills.list.response",
@@ -650,10 +584,7 @@
       "target_path": "conformance-vectors/phase2/views/schemas/view.skills.search.request.schema.json",
       "status": "pending",
       "scope": "extra",
-      "blocked_by": "plan2:D-103",
-      "rulings": [
-        "E01"
-      ]
+      "blocked_by": "plan2:D-103"
     },
     {
       "id": "N7-v-finding-ack-note",
@@ -665,10 +596,7 @@
       ],
       "target_path": "conformance-vectors/phase2/views/vectors/finding-ack-note.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E16"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N7-v-finding-key",
@@ -683,10 +611,7 @@
       ],
       "target_path": "conformance-vectors/phase2/views/vectors/finding-key.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E19"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N7-v-findings-selection",
@@ -701,10 +626,7 @@
       ],
       "target_path": "conformance-vectors/phase2/views/vectors/findings-selection.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E31"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N7-v-render-digest",
@@ -766,10 +688,7 @@
         "view.memory.records（extra）",
         "view.memory.recall（extra）"
       ],
-      "scope": "mixed",
-      "rulings": [
-        "E38"
-      ]
+      "scope": "mixed"
     }
   ],
   "pending": [
@@ -807,8 +726,7 @@
         "忽略"
       ],
       "handled_as": "拒收，返 invalid_input",
-      "resolution": "ruled",
-      "ruling": "E01"
+      "resolution": "determined"
     },
     {
       "id": "OQ-01b",
@@ -821,9 +739,8 @@
         "忽略"
       ],
       "handled_as": "请求对象封闭，返 invalid_input",
-      "resolution": "ruled",
-      "scope": "extra",
-      "ruling": "E01"
+      "resolution": "determined",
+      "scope": "extra"
     },
     {
       "id": "OQ-02",
@@ -893,8 +810,7 @@
         "顶层标注"
       ],
       "handled_as": "两标注为策略对象内布尔；顶层布尔 uncertified",
-      "resolution": "ruled",
-      "ruling": "E15"
+      "resolution": "determined"
     },
     {
       "id": "OQ-07",
@@ -978,8 +894,7 @@
         "null"
       ],
       "handled_as": "note_sha256 恒在可 null；note 不收 null",
-      "resolution": "ruled",
-      "ruling": "E16"
+      "resolution": "determined"
     },
     {
       "id": "OQ-12",
@@ -1017,8 +932,7 @@
         "结束时间"
       ],
       "handled_as": "取作业记录 created_at 转毫秒",
-      "resolution": "ruled",
-      "ruling": "E17"
+      "resolution": "determined"
     },
     {
       "id": "OQ-14",
@@ -1087,8 +1001,7 @@
         "另定回执"
       ],
       "handled_as": "返回确认记录与 replayed",
-      "resolution": "ruled",
-      "ruling": "E18"
+      "resolution": "determined"
     },
     {
       "id": "OQ-19",
@@ -1128,8 +1041,7 @@
         "用计数列名"
       ],
       "handled_as": "五个 limit_name 取值",
-      "resolution": "ruled",
-      "ruling": "E19"
+      "resolution": "determined"
     },
     {
       "id": "OQ-22a",
@@ -1141,9 +1053,8 @@
         "含"
       ],
       "handled_as": "next_cursor 为必带键",
-      "resolution": "ruled",
-      "scope": "extra",
-      "ruling": "E38"
+      "resolution": "determined",
+      "scope": "extra"
     },
     {
       "id": "OQ-22b",
@@ -1155,10 +1066,9 @@
         "恒为 null",
         "可非空"
       ],
-      "handled_as": "page_size 忽略，cursor 拒收，next_cursor 恒 null",
-      "resolution": "ruled",
-      "scope": "extra",
-      "ruling": "E38"
+      "handled_as": "page_size 只查类型，cursor 拒收，next_cursor 恒 null",
+      "resolution": "determined",
+      "scope": "extra"
     },
     {
       "id": "OQ-23a",
@@ -1264,8 +1174,7 @@
         "另定"
       ],
       "handled_as": "指针无宿主类后缀时为 null",
-      "resolution": "ruled",
-      "ruling": "E30"
+      "resolution": "determined"
     },
     {
       "id": "OQ-29",
@@ -1279,8 +1188,7 @@
         "finished_at"
       ],
       "handled_as": "按作业 created_at，满 7 天即列",
-      "resolution": "ruled",
-      "ruling": "E31"
+      "resolution": "determined"
     },
     {
       "id": "OQ-30",
