@@ -228,6 +228,24 @@
           "when": [
             "same_key_different_request"
           ]
+        },
+        {
+          "code": "budget_unavailable",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "failed",
+          "when": [
+            "root_budget_missing"
+          ]
+        },
+        {
+          "code": "conflict",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "failed",
+          "when": [
+            "root_budget_id_mismatch"
+          ]
         }
       ],
       "status": "candidate",

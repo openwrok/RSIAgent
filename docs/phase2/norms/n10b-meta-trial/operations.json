@@ -230,6 +230,13 @@
             {
               "code": "dev_channel_forbidden_formal_instance",
               "http_status": 409
+            },
+            {
+              "code": "dev_channel_capacity_exceeded",
+              "http_status": 409,
+              "when": [
+                "parent_record_capacity"
+              ]
             }
           ],
           "conflict_when": [

@@ -1,5 +1,6 @@
 # plan2:D-107 错误码登记表
 # http_status: none 表示无 HTTP 状态（本包的表示法）
+# all-async-jobs: 全部异步管理作业（本包的集合记号）
 
 [[codes]]
 code = "invalid_input"
@@ -442,8 +443,8 @@ interfaces = ["dev.channel.enable", "optimization.step", "exploration.step", "de
 [[codes]]
 code = "dev_channel_capacity_exceeded"
 http_status = 409
-condition = "开发通道启用记录到达上限"
-interfaces = ["dev.channel.enable"]
+condition = "开发通道启用记录或父授权记录到顶"
+interfaces = ["dev.channel.enable", "meta.start"]
 
 [[codes]]
 code = "finding_not_ackable"
@@ -876,7 +877,7 @@ interfaces = ["optimization.step", "exploration.step"]
 code = "budget_unavailable"
 http_status = 429
 condition = "预算未授权或余额不足"
-interfaces = ["meta.start"]
+interfaces = ["meta.start", "development.control.register", "evaluation.start"]
 
 [[codes]]
 code = "dev_channel_digest_mismatch"
@@ -1120,3 +1121,17 @@ note = "现行封装，不在正式拒绝码表内"
 [codes.details]
 required = ["item", "used", "limit", "delta"]
 integer_fields = ["used", "limit", "delta"]
+
+[[codes]]
+code = "execution_provider_unconfigured"
+http_status = "none"
+condition = "票据已签发；执行不在本进程承载，作业停在 blocked"
+interfaces = ["evaluation.start"]
+note = "成功路径；作业停 blocked，结果带 ticket_id"
+
+[[codes]]
+code = "cancelled"
+http_status = "none"
+condition = "作业在提交任何效果之前被取消"
+interfaces = ["all-async-jobs"]
+note = "未认领 step=cancelled_before_claim，余同名"

@@ -11,7 +11,7 @@
     {
       "id": "n1-error-codes-table",
       "path": "error-codes.toml",
-      "sha256": "dd1b06cea25bc5131213a3d77f67785e531f9b534f688b324452d9264dfbd267",
+      "sha256": "a9097bfaa2b9cc9e9ef3325a68046666f94bdc3761f3dfd24490d8dc81ef1d5b",
       "anchors": [
         "plan2:D-107",
         "plan2:D-114",
@@ -165,7 +165,7 @@
         "表的下限是规范点名的码",
         "表覆盖实现返回的全部码"
       ],
-      "handled_as": "不入表：authentication_not_configured bearer_token_required shutting_down review_unavailable review_internal_error cancelled clock_regressed occurrence_time_column_invalid internal_error。表外的现行线上码保持现有行为不变，本表不是封闭集合",
+      "handled_as": "不入表：authentication_not_configured bearer_token_required shutting_down review_unavailable review_internal_error clock_regressed occurrence_time_column_invalid internal_error。表外的现行线上码保持现有行为不变，本表不是封闭集合",
       "resolution": "determined"
     },
     {
@@ -232,7 +232,7 @@
         "入表，接口待指定",
         "不入表"
       ],
-      "handled_as": "入表，429，接口记 meta.start",
+      "handled_as": "入表，429，接口记 meta.start、development.control.register、evaluation.start",
       "resolution": "determined"
     },
     {
