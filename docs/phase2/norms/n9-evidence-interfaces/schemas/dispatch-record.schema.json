@@ -3,12 +3,19 @@
   "title": "dispatches.jsonl 单行",
   "x-anchors": [
     "plan2:D-116",
-    "plan2:RV-101"
+    "plan2:RV-101",
+    "plan2:D-121"
   ],
   "type": "object",
   "properties": {
     "arm_run_id": {
-      "x-note": "无臂次调用的填法见 OQ-05b"
+      "type": "string",
+      "pattern": "^(cu-)?[0-9a-f]{32}$",
+      "maxLength": 35,
+      "not": {
+        "pattern": "\\n"
+      },
+      "x-note": "无臂次调用填 cu- 调用单元标识"
     },
     "attempt_no": {
       "type": "integer",
@@ -25,8 +32,10 @@
         "main",
         "a0b",
         "m2",
-        "arms"
-      ]
+        "arms",
+        null
+      ],
+      "x-note": "不分项的行取 null"
     },
     "settled_usd_micros": {
       "type": "integer",
@@ -40,19 +49,30 @@
     },
     "terminal_reason": {
       "x-note": "取值与类型见 OQ-04"
+    },
+    "authorization_seq": {
+      "type": "integer",
+      "minimum": 1,
+      "x-note": "放行该请求的授权序号"
     }
   },
   "x-file": "dispatches.jsonl",
-  "x-dir": "reports/gate0/<registration_id>/",
+  "x-dir": [
+    "reports/gate0/<registration_id>/",
+    "reports/experiments/<registration_id>/",
+    "reports/budget/<budget_line>/"
+  ],
   "x-note": "列出的键必带，未知键不拒收",
   "x-coverage": "含烟测与金丝雀在内的全部派发",
   "required": [
     "arm_run_id",
     "attempt_no",
     "request_seq",
+    "authorization_seq",
     "part",
     "settled_usd_micros",
     "settled_by",
     "terminal_reason"
-  ]
+  ],
+  "x-append-only": true
 }

@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "调用单元结局记录的必带键",
+  "x-anchors": [
+    "plan2:D-116",
+    "plan2:D-121"
+  ],
+  "type": "object",
+  "required": [
+    "budget_line",
+    "name",
+    "attempt_no",
+    "call_unit_id"
+  ],
+  "properties": {
+    "budget_line": {
+      "type": "string",
+      "minLength": 1
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "attempt_no": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "call_unit_id": {
+      "type": "string",
+      "pattern": "^cu-[0-9a-f]{32}$",
+      "maxLength": 35
+    },
+    "part": {
+      "enum": [
+        "smoke",
+        "pilot",
+        "canary",
+        "main",
+        "a0b",
+        "m2",
+        "arms",
+        null
+      ],
+      "x-note": "取值同派发记录"
+    }
+  },
+  "if": {
+    "required": [
+      "budget_line"
+    ],
+    "properties": {
+      "budget_line": {
+        "enum": [
+          "B-01",
+          "B-02",
+          "B-07",
+          "B-09",
+          "B-12"
+        ]
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "part"
+    ],
+    "properties": {
+      "part": {
+        "not": {
+          "type": "null"
+        }
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "part": {
+        "type": "null"
+      }
+    }
+  },
+  "x-note": "其余键由各写记录脚本的 PR 定并回填"
+}

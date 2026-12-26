@@ -1,0 +1,163 @@
+{
+  "anchors": [
+    "plan2:D-80",
+    "plan2:D-97"
+  ],
+  "compare": "final_line_exact.v1",
+  "note": "内容为合成占位",
+  "cases": [
+    {
+      "name": "single",
+      "outputs": [
+        "ANSWER: 42"
+      ],
+      "answer_file_utf8": "42\n",
+      "score": 1
+    },
+    {
+      "name": "second_accepted_line",
+      "outputs": [
+        "ANSWER:b"
+      ],
+      "answer_file_utf8": "a\nb\n",
+      "score": 1
+    },
+    {
+      "name": "last_line_wins",
+      "outputs": [
+        "ANSWER: a\nANSWER: b\n"
+      ],
+      "answer_file_utf8": "a\n",
+      "score": 0
+    },
+    {
+      "name": "crlf_and_trailing_text",
+      "outputs": [
+        "ANSWER: a \t\r\nbye"
+      ],
+      "answer_file_utf8": "a\n",
+      "score": 1
+    },
+    {
+      "name": "case_not_folded",
+      "outputs": [
+        "ANSWER: Yes"
+      ],
+      "answer_file_utf8": "yes\n",
+      "score": 0
+    },
+    {
+      "name": "no_line",
+      "outputs": [
+        "42"
+      ],
+      "answer_file_utf8": "42\n",
+      "score": 0
+    },
+    {
+      "name": "prefix_must_start_line",
+      "outputs": [
+        " ANSWER: a"
+      ],
+      "answer_file_utf8": "a\n",
+      "score": 0
+    },
+    {
+      "name": "blocks_joined",
+      "outputs": [
+        "ANSW",
+        "ER: a"
+      ],
+      "answer_file_utf8": "a\n",
+      "score": 1
+    },
+    {
+      "name": "no_unicode_normalize",
+      "outputs": [
+        "ANSWER: é"
+      ],
+      "answer_file_utf8": "é\n",
+      "score": 0
+    },
+    {
+      "name": "nbsp_not_stripped",
+      "outputs": [
+        "ANSWER:  a"
+      ],
+      "answer_file_utf8": "a\n",
+      "score": 0
+    }
+  ],
+  "answer_file_cases": [
+    {
+      "name": "one_line",
+      "answer_file_utf8": "a\n",
+      "valid": true
+    },
+    {
+      "name": "eight_lines",
+      "answer_file_utf8": "a\na\na\na\na\na\na\na\n",
+      "valid": true
+    },
+    {
+      "name": "nine_lines",
+      "answer_file_utf8": "a\na\na\na\na\na\na\na\na\n",
+      "valid": false
+    },
+    {
+      "name": "line_256",
+      "answer_file_utf8": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+      "valid": true
+    },
+    {
+      "name": "line_257",
+      "answer_file_utf8": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+      "valid": false
+    },
+    {
+      "name": "bytes_over_multibyte",
+      "answer_file_utf8": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\n",
+      "valid": false
+    },
+    {
+      "name": "empty_file",
+      "answer_file_utf8": "",
+      "valid": false
+    },
+    {
+      "name": "empty_line",
+      "answer_file_utf8": "\n",
+      "valid": false
+    },
+    {
+      "name": "no_final_lf",
+      "answer_file_utf8": "a",
+      "valid": false
+    },
+    {
+      "name": "crlf",
+      "answer_file_utf8": "a\r\n",
+      "valid": false
+    },
+    {
+      "name": "control_char",
+      "answer_file_utf8": "a\u0007b\n",
+      "valid": false
+    },
+    {
+      "name": "leading_space",
+      "answer_file_utf8": " a\n",
+      "valid": false
+    },
+    {
+      "name": "trailing_space",
+      "answer_file_utf8": "a \n",
+      "valid": false
+    },
+    {
+      "name": "inner_space",
+      "answer_file_utf8": "a b\n",
+      "valid": true
+    }
+  ]
+}

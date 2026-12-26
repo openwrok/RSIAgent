@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "rsia.canary_probe_set.v1",
+  "x-anchors": [
+    "plan2:RV-98",
+    "plan2:D-121"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "probes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.canary_probe_set.v1"
+    },
+    "probes": {
+      "type": "array",
+      "minItems": 20,
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "probe_id",
+          "body",
+          "answer"
+        ],
+        "properties": {
+          "probe_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1
+          },
+          "answer": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  },
+  "x-file": "canary-probes.json",
+  "x-note": "编号互异与无重复键须由程序核"
+}

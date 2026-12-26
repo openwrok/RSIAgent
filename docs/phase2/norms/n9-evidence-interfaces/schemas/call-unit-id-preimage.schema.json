@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "调用单元标识原像",
+  "x-anchors": [
+    "plan2:D-116",
+    "plan2:D-121"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "budget_line",
+    "registration_id",
+    "kind",
+    "name",
+    "attempt_no"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.call_unit.v1"
+    },
+    "budget_line": {
+      "enum": [
+        "B-01",
+        "B-02",
+        "B-03",
+        "B-04",
+        "B-05",
+        "B-06",
+        "B-07",
+        "B-08",
+        "B-09",
+        "B-10",
+        "B-12",
+        "B-13",
+        "B-14"
+      ]
+    },
+    "registration_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "kind": {
+      "enum": [
+        "smoke",
+        "canary",
+        "golden_trace"
+      ]
+    },
+    "name": {
+      "type": "string",
+      "x-note": "取自该单元结局记录的编号"
+    },
+    "attempt_no": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "x-derive": "'cu-' + hex(SHA-256(JCS(obj)))[0:32]",
+  "x-unique": [
+    "budget_line",
+    "registration_id",
+    "kind",
+    "name"
+  ]
+}

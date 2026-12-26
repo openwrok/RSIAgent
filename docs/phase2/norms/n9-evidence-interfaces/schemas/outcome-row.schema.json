@@ -186,7 +186,8 @@
     "host_config_paths_sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$",
-      "x-note": "同一张表各行相同；无效行同样带"
+      "x-note": "同一张表各行相同；无效行同样带",
+      "maxLength": 64
     }
   },
   "x-file": "outcomes.jsonl",
