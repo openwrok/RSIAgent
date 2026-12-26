@@ -1,0 +1,98 @@
+"""Measure how often a poll of a management job is refused only because the job moved.
+
+usage: race_driver.py BINARY MODE OPERATION JOBS INTERVAL_S [--cpu N]
+MODE: cli  - the way scripts/smoke_cli.py polls (one `rsia manage job.status` process per poll)
+      http - raw GET /v1/manage/jobs/{id} on one keep-alive connection
+Loopback only, no model call. Every job has its own request_key.
+"""
+import http.client, json, os, subprocess, sys, tempfile, time
+from collections import Counter
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, "/tmp/claude-0/s/679736282002/scratchpad/wt/race/scripts")
+import smoke_cli as smoke
+
+binary, mode, operation, jobs, interval = Path(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]), float(sys.argv[5])
+FRESH_DB_EVERY = 400
+
+def payload(op, key):
+    if op == "replay.run":
+        return smoke.replay_run_request(key, smoke.MISSING_POOL_DIGEST)
+    if op == "meta.start":
+        return {"schema_version": "rsia.management.meta_start.v1", "request_key": key}
+    if op == "backup.create":
+        return {"schema_version": "rsia.management.backup_create.v1", "request_key": key, "relative_name": key}
+    raise SystemExit(op)
+
+def serve(root, port, errlog):
+    env = smoke.credential_environment(RSIA_HTTP_TOKEN=smoke.AGENT_TOKEN, RSIA_HOST_TOKEN=smoke.HOST_TOKEN, RSIA_ADMIN_TOKEN=smoke.ADMIN_TOKEN)
+    p = subprocess.Popen([str(binary), "serve", "--bind", f"127.0.0.1:{port}", "--data", str(root / "http.sqlite3"),
+                          "--namespace", "smoke", "--actor", "agent-a"], stdout=subprocess.DEVNULL, stderr=errlog, env=env)
+    smoke.wait_http(f"http://127.0.0.1:{port}")
+    return p
+
+class Http:
+    def __init__(self, port):
+        self.c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+    def ask(self, method, path, body=None):
+        self.c.request(method, path, body=None if body is None else json.dumps(body).encode(),
+                       headers={"content-type": "application/json", "authorization": f"Bearer {smoke.ADMIN_TOKEN}"})
+        r = self.c.getresponse()
+        return r.status, json.loads(r.read())
+
+stats, by_index, states, first_bad, polls, hit_jobs, polls_per_job = Counter(), Counter(), Counter(), [], 0, 0, Counter()
+port = smoke.free_port()
+errlog = open(os.environ.get("RACE_SERVE_LOG", os.devnull), "a")
+began = time.monotonic()
+done = 0
+while done < jobs:
+    with tempfile.TemporaryDirectory(prefix="race-") as tmp:
+        root = Path(tmp); os.chmod(root, 0o700)
+        p = serve(root, port, errlog)
+        if operation == "backup.create":  # a namespace without a watermark row cannot be backed up
+            p.terminate(); p.wait(20)
+            import sqlite3
+            con = sqlite3.connect(root / "http.sqlite3")
+            con.execute("INSERT OR IGNORE INTO revoke_watermark(namespace,seq,digest) VALUES('smoke',0,?)", ("0" * 64,))
+            con.commit(); con.close()
+            p = serve(root, port, errlog)
+        try:
+            web = Http(port); base = f"http://127.0.0.1:{port}"
+            for _ in range(min(FRESH_DB_EVERY, jobs - done)):
+                key = f"race-{done}"; done += 1
+                if mode == "cli":
+                    r = smoke.cli_submit(binary, base, root, "request", operation, payload(operation, key))
+                    if r.returncode: raise SystemExit(f"submit failed: {r.stderr}")
+                    job = json.loads(r.stdout)
+                else:
+                    code, job = web.ask("POST", f"/v1/manage/{operation}", payload(operation, key))
+                    if code != 200: raise SystemExit(f"submit failed: {code} {job}")
+                index, hit = 0, False
+                while True:
+                    polls += 1; index += 1
+                    if mode == "cli":
+                        r = smoke.cli_manage(binary, base, "job.status", "--job-id", job["id"])
+                        code = 200 if r.returncode == 0 else int(r.stderr.split("HTTP ")[1].split()[0]) if "HTTP " in r.stderr else -1
+                        view = json.loads(r.stdout) if code == 200 else {}
+                    else:
+                        code, view = web.ask("GET", f"/v1/manage/jobs/{job['id']}")
+                    stats[code] += 1
+                    if code != 200:
+                        by_index[index] += 1; hit = True
+                        if len(first_bad) < 3: first_bad.append((key, index, code, view or r.stderr.strip()))
+                    elif view.get("state") in smoke.TERMINAL_STATES:
+                        states[(view["state"], view.get("error_code"))] += 1; break
+                    if index > 5000: raise SystemExit("job never finished")
+                    if interval: time.sleep(interval)
+                polls_per_job[min(index, 9)] += 1
+                hit_jobs += hit
+        finally:
+            p.terminate(); p.wait(20)
+print(f"mode={mode} operation={operation} interval={interval}s jobs={jobs} polls={polls} seconds={time.monotonic()-began:.1f}")
+print(f"  answers by status: {dict(stats)}")
+print(f"  jobs with at least one refused poll: {hit_jobs}/{jobs} = {hit_jobs/max(jobs,1):.3%}")
+print(f"  refused poll was number (in its job): {dict(sorted(by_index.items())[:12])}")
+print(f"  polls per job (9 = 9 or more): {dict(sorted(polls_per_job.items()))}")
+print(f"  final states: {dict(states)}")
+print(f"  first refused: {first_bad}")

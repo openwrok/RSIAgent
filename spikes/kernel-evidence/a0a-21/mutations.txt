@@ -1,0 +1,14 @@
+commit 9f0f9db5b0797298876a3e554b6cc10e4c44e373
+$ python3 /tmp/claude-0/s/679736282002/scratchpad/race-ev/mutate.py
+Fri Dec 25 22:17:08 UTC 2026
+M0 no edit: tests run 4, red: none
+M1 replay: refuse again when the job moved: tests run 4, red: ['a_replay_status_answers_from_the_job_it_moved_to_while_it_was_read', 'a_repeated_submission_answers_with_the_job_it_moved_to_while_it_was_read', 'a_replay_status_still_refuses_what_the_job_it_moved_to_may_not_show']
+M2 optimization: refuse again when the job moved: tests run 4, red: ['an_optimization_status_answers_from_the_job_it_moved_to_while_it_was_read']
+M3 replay: answer with the job read first: tests run 4, red: ['a_replay_status_answers_from_the_job_it_moved_to_while_it_was_read', 'a_repeated_submission_answers_with_the_job_it_moved_to_while_it_was_read']
+M4 replay: read the projection job without the redaction check: tests run 4, red: ['a_replay_status_still_refuses_what_the_job_it_moved_to_may_not_show']
+M5 optimization: read the projection job without the redaction check: tests run 4, red: ['an_optimization_status_answers_from_the_job_it_moved_to_while_it_was_read']
+M6 replay: a succeeded job without a ReplayStored result is answered: tests run 4, red: ['a_replay_status_still_refuses_what_the_job_it_moved_to_may_not_show']
+M7 optimization: accounting of the new job, answer with the job read first: tests run 4, red: ['an_optimization_status_answers_from_the_job_it_moved_to_while_it_was_read']
+M8 shared read: redaction check skipped for every state: tests run 4, red: ['a_replay_status_still_refuses_what_the_job_it_moved_to_may_not_show', 'an_optimization_status_answers_from_the_job_it_moved_to_while_it_was_read']
+exit 0
+Fri Dec 25 22:25:44 UTC 2026

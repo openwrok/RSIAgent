@@ -1,0 +1,12 @@
+commit 9f0f9db5b0797298876a3e554b6cc10e4c44e373
+$ python3 /tmp/claude-0/s/679736282002/scratchpad/race-ev/asnobody.py /tmp/claude-0/s/679736282002/scratchpad/wt/race /tmp/claude-0/s/679736282002/scratchpad/target-race python3 /tmp/claude-0/s/679736282002/scratchpad/target-race/race_driver.py /tmp/claude-0/s/679736282002/scratchpad/target-race/debug/rsia cli replay.run 400 0.02
+Fri Dec 25 22:11:56 UTC 2026
+mode=cli operation=replay.run interval=0.02s jobs=400 polls=800 seconds=33.1
+  answers by status: {200: 800}
+  jobs with at least one refused poll: 0/400 = 0.000%
+  refused poll was number (in its job): {}
+  polls per job (9 = 9 or more): {2: 400}
+  final states: {('failed', 'not_found'): 400}
+  first refused: []
+exit 0
+Fri Dec 25 22:12:29 UTC 2026

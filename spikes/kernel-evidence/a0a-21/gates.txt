@@ -1,0 +1,61 @@
+commit 9f0f9db5b0797298876a3e554b6cc10e4c44e373
+$ bash -c set -ex; cargo fetch --locked; python3 scripts/check_build_inputs.py; python3 scripts/check_build_inputs.py --check-runtime; python3 scripts/check_dependency_register.py --input-only; python3 scripts/check_dependency_register.py; python3 scripts/gen_ledger.py; git diff --exit-code reports/generated-ledger.json docs/generated-ledger.md; python3 scripts/smoke_workspace.py; python3 scripts/check_harness2_v123.py --repo-root .; python3 scripts/check_support_scope.py --repo-root . --verify-git-ancestry HEAD; python3 scripts/statistics_reference.py > /dev/null; git status --short
+Fri Dec 25 16:14:50 UTC 2026
++ cargo fetch --locked
++ python3 scripts/check_build_inputs.py
+BUILD_INPUTS_OK
++ python3 scripts/check_build_inputs.py --check-runtime
+BUILD_INPUTS_OK
++ python3 scripts/check_dependency_register.py --input-only
+DEPENDENCY_REGISTER_OK: input_only
++ python3 scripts/check_dependency_register.py
+DEPENDENCY_REGISTER_OK: complete
++ python3 scripts/gen_ledger.py
+LEDGER_GENERATED reports/generated-ledger.json docs/generated-ledger.md
++ git diff --exit-code reports/generated-ledger.json docs/generated-ledger.md
++ python3 scripts/smoke_workspace.py
+SMOKE_WORKSPACE_OK
+migrations=0001_runtime.sql,0002_revoke_graph.sql,0004_replay_worlds.sql,0005_root_budget.sql,0006_revoke_cleanup.sql,0007_formal_parent_kind.sql,0008_root_stage_plan.sql
+reserved_migrations=0003
+next_assignable_migration=0009
+migration_sha256[0001_runtime.sql]=a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684
+migration_sha256[0002_revoke_graph.sql]=1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057
+migration_sha256[0004_replay_worlds.sql]=528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9
++ python3 scripts/check_harness2_v123.py --repo-root .
+{
+  "v123_valid": true,
+  "harness2_commit": "1cfe254e8d25b15f37048c3730134686abe60335",
+  "project_license_sha256": "164d42969d38c372e7cd85fe0daf749b6e8409fbd28afd36d1d2b098c5e9debb",
+  "hs_count": 8,
+  "hsf_count": 17,
+  "scanned_artifact_count": 6,
+  "scanned_artifacts": [
+    "eval/gate0/schema/rsia.gate0_registration.v1.json",
+    "eval/gate0/schema/template.registration.json",
+    "reports/experiments/meta/README.md",
+    "reports/experiments/mvc/README.md",
+    "reports/experiments/replay/README.md",
+    "reports/longitudinal/README.md"
+  ],
+  "errors": []
+}
++ python3 scripts/check_support_scope.py --repo-root . --verify-git-ancestry HEAD
+{
+  "commit": "9f0f9db5b0797298876a3e554b6cc10e4c44e373",
+  "errors": [],
+  "exceptions_applied": [
+    "E03.ag079_local_scoped_acceptance",
+    "E04.ag082_local_scoped_acceptance",
+    "E04.ag206_reconcile_without_output_v45",
+    "E13.ag081_local_scoped_acceptance",
+    "E16.5.ag205_trace_export_capacity_single_authority_v45"
+  ],
+  "r24_records": 24,
+  "r24_with_supersedes": 17,
+  "records_passing": 242,
+  "records_with_merged_sha": 247
+}
++ python3 scripts/statistics_reference.py
++ git status --short
+exit 0
+Fri Dec 25 16:15:27 UTC 2026

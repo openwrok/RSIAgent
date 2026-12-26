@@ -1,0 +1,10 @@
+commit 9f0f9db5b0797298876a3e554b6cc10e4c44e373
+$ cargo check --workspace --all-targets --locked
+Fri Dec 25 16:10:49 UTC 2026
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/wt/race/crates/evo-engine)
+   Compiling evo-http v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/wt/race/crates/evo-http)
+    Checking evo-mcp v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/wt/race/crates/evo-mcp)
+    Checking rsia v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/wt/race/apps/rsia)
+    Finished `dev` profile [unoptimized] target(s) in 1m 51s
+exit 0
+Fri Dec 25 16:12:41 UTC 2026

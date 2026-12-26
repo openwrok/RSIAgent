@@ -1,4 +1,4 @@
-# Evidence for the kernel fixes plan2:A0A-16, plan2:A0A-18, plan2:A0A-19 and plan2:A0A-20
+# Evidence for the kernel fixes plan2:A0A-16, plan2:A0A-18, plan2:A0A-19, plan2:A0A-20 and plan2:A0A-21
 
 Real-chain runs that need root and two operating-system accounts, so they are not part of the test suite. This branch holds evidence only; no product code.
 
@@ -103,6 +103,10 @@ Commit `4cdaa4b`, base `dbcad43`. The runs used the source before a last `cargo 
 | `new-registration/variants-nb.txt`, `new-registration/extra-nb.txt`, `new-registration/new_registration.rs` | wrong orders, the old host record, a new host record that still names the old `profile_id`, a held data directory lock, and the test source, which is appended to `chain_harness.rs` |
 
 More runs, including recovery attempts on a damaged database, are on `main` under `spikes/p0-8/cleanup-gaps/evidence/`.
+
+## a0a-21: a status read of a job that moves
+
+A status read of a `replay.run` or `optimization.step` job no longer answers `conflict` when the job moved while it was read. `a0a-21/README.txt` lists the files: the whole suite as an ordinary user, the repeated CLI smoke, the polling measurement with and without the change, the new tests on the unchanged code and the single edits.
 
 ## combined
 

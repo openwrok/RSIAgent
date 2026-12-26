@@ -1,0 +1,139 @@
+commit 9f0f9db5b0797298876a3e554b6cc10e4c44e373
+$ python3 /tmp/claude-0/s/679736282002/scratchpad/race-ev/asnobody.py /tmp/claude-0/s/679736282002/scratchpad/wt/race /tmp/claude-0/s/679736282002/scratchpad/target-race python3 scripts/test_mcp_stdio.py /tmp/claude-0/s/679736282002/scratchpad/target-race/debug/rsia
+Fri Dec 25 22:12:29 UTC 2026
+test_admin_curriculum_step_rpc_not_found (__main__.McpStdioTests.test_admin_curriculum_step_rpc_not_found) ... MCP_PROCESS test_admin_curriculum_step_rpc_not_found:1 exit=0
+ok
+test_admin_evaluation_start_rpc_not_found (__main__.McpStdioTests.test_admin_evaluation_start_rpc_not_found) ... MCP_PROCESS test_admin_evaluation_start_rpc_not_found:1 exit=0
+ok
+test_admin_evaluation_status_rpc_not_found (__main__.McpStdioTests.test_admin_evaluation_status_rpc_not_found) ... MCP_PROCESS test_admin_evaluation_status_rpc_not_found:1 exit=0
+ok
+test_admin_experiment_register_rpc_not_found (__main__.McpStdioTests.test_admin_experiment_register_rpc_not_found) ... MCP_PROCESS test_admin_experiment_register_rpc_not_found:1 exit=0
+ok
+test_admin_exploration_start_rpc_not_found (__main__.McpStdioTests.test_admin_exploration_start_rpc_not_found) ... MCP_PROCESS test_admin_exploration_start_rpc_not_found:1 exit=0
+ok
+test_admin_meta_start_rpc_not_found (__main__.McpStdioTests.test_admin_meta_start_rpc_not_found) ... MCP_PROCESS test_admin_meta_start_rpc_not_found:1 exit=0
+ok
+test_admin_replay_run_rpc_not_found (__main__.McpStdioTests.test_admin_replay_run_rpc_not_found) ... MCP_PROCESS test_admin_replay_run_rpc_not_found:1 exit=0
+ok
+test_business_prepare_empty_goal (__main__.McpStdioTests.test_business_prepare_empty_goal) ... MCP_PROCESS test_business_prepare_empty_goal:1 exit=0
+ok
+test_business_prepare_malformed_capability (__main__.McpStdioTests.test_business_prepare_malformed_capability) ... MCP_PROCESS test_business_prepare_malformed_capability:1 exit=0
+ok
+test_business_prepare_ungranted_capability (__main__.McpStdioTests.test_business_prepare_ungranted_capability) ... MCP_PROCESS test_business_prepare_ungranted_capability:1 exit=0
+ok
+test_cache_and_read_isolation_actor (__main__.McpStdioTests.test_cache_and_read_isolation_actor) ... MCP_PROCESS test_cache_and_read_isolation_actor:1 exit=0
+MCP_PROCESS test_cache_and_read_isolation_actor:2 exit=0
+MCP_PROCESS test_cache_and_read_isolation_actor:3 exit=0
+ok
+test_cache_and_read_isolation_namespace (__main__.McpStdioTests.test_cache_and_read_isolation_namespace) ... MCP_PROCESS test_cache_and_read_isolation_namespace:1 exit=0
+MCP_PROCESS test_cache_and_read_isolation_namespace:2 exit=0
+MCP_PROCESS test_cache_and_read_isolation_namespace:3 exit=0
+ok
+test_frame_reject_eof_half_frame_restart_clean_key (__main__.McpStdioTests.test_frame_reject_eof_half_frame_restart_clean_key) ... MCP_BAD_FRAME eof_half_frame wire_bytes=151 expected_reason='unterminated MCP JSON frame'
+MCP_PROCESS test_frame_reject_eof_half_frame_restart_clean_key:1 exit=1 stderr='rsia startup: code_execution=disabled sandbox=unavailable recovery=normal\nError: unterminated MCP JSON frame\n'
+MCP_PROCESS test_frame_reject_eof_half_frame_restart_clean_key:2 exit=0
+ok
+test_frame_reject_escaped_duplicate_restart_clean_key (__main__.McpStdioTests.test_frame_reject_escaped_duplicate_restart_clean_key) ... MCP_BAD_FRAME escaped_duplicate wire_bytes=179 expected_reason='duplicate JSON key: goal'
+MCP_PROCESS test_frame_reject_escaped_duplicate_restart_clean_key:1 exit=1 stderr='rsia startup: code_execution=disabled sandbox=unavailable recovery=normal\nError: duplicate JSON key: goal at line 1 column 143\n'
+MCP_PROCESS test_frame_reject_escaped_duplicate_restart_clean_key:2 exit=0
+ok
+test_frame_reject_illegal_json_restart_clean_key (__main__.McpStdioTests.test_frame_reject_illegal_json_restart_clean_key) ... MCP_BAD_FRAME illegal_json wire_bytes=154 expected_reason='trailing comma'
+MCP_PROCESS test_frame_reject_illegal_json_restart_clean_key:1 exit=1 stderr='rsia startup: code_execution=disabled sandbox=unavailable recovery=normal\nError: trailing comma at line 1 column 153\n'
+MCP_PROCESS test_frame_reject_illegal_json_restart_clean_key:2 exit=0
+ok
+test_frame_reject_nested_duplicate_restart_clean_key (__main__.McpStdioTests.test_frame_reject_nested_duplicate_restart_clean_key) ... MCP_BAD_FRAME nested_duplicate wire_bytes=179 expected_reason='duplicate JSON key: request_key'
+MCP_PROCESS test_frame_reject_nested_duplicate_restart_clean_key:1 exit=1 stderr='rsia startup: code_execution=disabled sandbox=unavailable recovery=normal\nError: duplicate JSON key: request_key at line 1 column 129\n'
+MCP_PROCESS test_frame_reject_nested_duplicate_restart_clean_key:2 exit=0
+ok
+test_frame_reject_overlong_crlf_restart_clean_key (__main__.McpStdioTests.test_frame_reject_overlong_crlf_restart_clean_key) ... MCP_BAD_FRAME overlong_crlf wire_bytes=65538 expected_reason='MCP JSON frame exceeds 65536 bytes'
+MCP_PROCESS test_frame_reject_overlong_crlf_restart_clean_key:1 exit=1 stderr='rsia startup: code_execution=disabled sandbox=unavailable recovery=normal\nError: MCP JSON frame exceeds 65536 bytes\n'
+MCP_PROCESS test_frame_reject_overlong_crlf_restart_clean_key:2 exit=0
+ok
+test_frame_reject_overlong_lf_restart_clean_key (__main__.McpStdioTests.test_frame_reject_overlong_lf_restart_clean_key) ... MCP_BAD_FRAME overlong_lf wire_bytes=65538 expected_reason='MCP JSON frame exceeds 65536 bytes'
+MCP_PROCESS test_frame_reject_overlong_lf_restart_clean_key:1 exit=1 stderr='rsia startup: code_execution=disabled sandbox=unavailable recovery=normal\nError: MCP JSON frame exceeds 65536 bytes\n'
+MCP_PROCESS test_frame_reject_overlong_lf_restart_clean_key:2 exit=0
+ok
+test_frame_reject_utf8_duplicate_restart_clean_key (__main__.McpStdioTests.test_frame_reject_utf8_duplicate_restart_clean_key) ... MCP_BAD_FRAME utf8_duplicate wire_bytes=175 expected_reason='duplicate JSON key: clé'
+MCP_PROCESS test_frame_reject_utf8_duplicate_restart_clean_key:1 exit=1 stderr='rsia startup: code_execution=disabled sandbox=unavailable recovery=normal\nError: duplicate JSON key: clé at line 1 column 169\n'
+MCP_PROCESS test_frame_reject_utf8_duplicate_restart_clean_key:2 exit=0
+ok
+test_frame_valid_blank_lines (__main__.McpStdioTests.test_frame_valid_blank_lines) ... MCP_PROCESS test_frame_valid_blank_lines:1 exit=0
+ok
+test_frame_valid_chunked (__main__.McpStdioTests.test_frame_valid_chunked) ... MCP_PROCESS test_frame_valid_chunked:1 exit=0
+ok
+test_frame_valid_crlf (__main__.McpStdioTests.test_frame_valid_crlf) ... MCP_PROCESS test_frame_valid_crlf:1 exit=0
+ok
+test_frame_valid_crlf_content_65535_wire_65537 (__main__.McpStdioTests.test_frame_valid_crlf_content_65535_wire_65537) ... MCP_FRAME test_frame_valid_crlf_content_65535_wire_65537:1 content_bytes=65535 wire_bytes=65537 delimiter=b'\r\n'
+MCP_PROCESS test_frame_valid_crlf_content_65535_wire_65537:1 exit=0
+ok
+test_frame_valid_lf (__main__.McpStdioTests.test_frame_valid_lf) ... MCP_PROCESS test_frame_valid_lf:1 exit=0
+ok
+test_frame_valid_lf_content_65536_wire_65537 (__main__.McpStdioTests.test_frame_valid_lf_content_65536_wire_65537) ... MCP_FRAME test_frame_valid_lf_content_65536_wire_65537:1 content_bytes=65536 wire_bytes=65537 delimiter=b'\n'
+MCP_PROCESS test_frame_valid_lf_content_65536_wire_65537:1 exit=0
+ok
+test_handshake_four_v1_goldens (__main__.McpStdioTests.test_handshake_four_v1_goldens) ... MCP_OBSERVATION {"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"rsia","version":"0.2.0"},"instructions":"Four bounded RSIA model tools. Identity is fixed by trusted startup configuration."}
+MCP_SCHEMA evo_prepare compact_utf8_bytes=401
+MCP_SCHEMA evo_feedback compact_utf8_bytes=720
+MCP_SCHEMA evo_propose compact_utf8_bytes=921
+MCP_SCHEMA evo_inspect compact_utf8_bytes=441
+MCP_PROCESS test_handshake_four_v1_goldens:1 exit=0
+ok
+test_inspect_missing_is_business_not_found (__main__.McpStdioTests.test_inspect_missing_is_business_not_found) ... MCP_PROCESS test_inspect_missing_is_business_not_found:1 exit=0
+ok
+test_mcp_rejects_credential_arguments_without_echo_or_writes (__main__.McpStdioTests.test_mcp_rejects_credential_arguments_without_echo_or_writes) ... ok
+test_normal_prepare_feedback_propose_inspect (__main__.McpStdioTests.test_normal_prepare_feedback_propose_inspect) ... MCP_PROCESS test_normal_prepare_feedback_propose_inspect:1 exit=0
+ok
+test_restart_evo_feedback_replay_and_conflict (__main__.McpStdioTests.test_restart_evo_feedback_replay_and_conflict) ... MCP_PROCESS test_restart_evo_feedback_replay_and_conflict:1 exit=0
+MCP_PROCESS test_restart_evo_feedback_replay_and_conflict:2 exit=0
+ok
+test_restart_evo_prepare_replay_and_conflict (__main__.McpStdioTests.test_restart_evo_prepare_replay_and_conflict) ... MCP_PROCESS test_restart_evo_prepare_replay_and_conflict:1 exit=0
+MCP_PROCESS test_restart_evo_prepare_replay_and_conflict:2 exit=0
+ok
+test_restart_evo_propose_replay_and_conflict (__main__.McpStdioTests.test_restart_evo_propose_replay_and_conflict) ... MCP_PROCESS test_restart_evo_propose_replay_and_conflict:1 exit=0
+MCP_PROCESS test_restart_evo_propose_replay_and_conflict:2 exit=0
+ok
+test_stdio_run_uses_explicit_structural_reference_identity (__main__.McpStdioTests.test_stdio_run_uses_explicit_structural_reference_identity) ... MCP_PROCESS test_stdio_run_uses_explicit_structural_reference_identity:1 exit=0
+ok
+test_tool_only_bootstrap_restart_is_idempotent_and_excludes_protocol_surface_items (__main__.McpStdioTests.test_tool_only_bootstrap_restart_is_idempotent_and_excludes_protocol_surface_items) ... MCP_PROCESS test_tool_only_bootstrap_restart_is_idempotent_and_excludes_protocol_surface_items:1 exit=0
+MCP_PROCESS test_tool_only_bootstrap_restart_is_idempotent_and_excludes_protocol_surface_items:2 exit=0
+ok
+test_typed_evo_feedback_actor (__main__.McpStdioTests.test_typed_evo_feedback_actor) ... MCP_PROCESS test_typed_evo_feedback_actor:1 exit=0
+ok
+test_typed_evo_feedback_namespace (__main__.McpStdioTests.test_typed_evo_feedback_namespace) ... MCP_PROCESS test_typed_evo_feedback_namespace:1 exit=0
+ok
+test_typed_evo_feedback_role (__main__.McpStdioTests.test_typed_evo_feedback_role) ... MCP_PROCESS test_typed_evo_feedback_role:1 exit=0
+ok
+test_typed_evo_feedback_unknown (__main__.McpStdioTests.test_typed_evo_feedback_unknown) ... MCP_PROCESS test_typed_evo_feedback_unknown:1 exit=0
+ok
+test_typed_evo_inspect_actor (__main__.McpStdioTests.test_typed_evo_inspect_actor) ... MCP_PROCESS test_typed_evo_inspect_actor:1 exit=0
+ok
+test_typed_evo_inspect_namespace (__main__.McpStdioTests.test_typed_evo_inspect_namespace) ... MCP_PROCESS test_typed_evo_inspect_namespace:1 exit=0
+ok
+test_typed_evo_inspect_role (__main__.McpStdioTests.test_typed_evo_inspect_role) ... MCP_PROCESS test_typed_evo_inspect_role:1 exit=0
+ok
+test_typed_evo_inspect_unknown (__main__.McpStdioTests.test_typed_evo_inspect_unknown) ... MCP_PROCESS test_typed_evo_inspect_unknown:1 exit=0
+ok
+test_typed_evo_prepare_actor (__main__.McpStdioTests.test_typed_evo_prepare_actor) ... MCP_PROCESS test_typed_evo_prepare_actor:1 exit=0
+ok
+test_typed_evo_prepare_namespace (__main__.McpStdioTests.test_typed_evo_prepare_namespace) ... MCP_PROCESS test_typed_evo_prepare_namespace:1 exit=0
+ok
+test_typed_evo_prepare_role (__main__.McpStdioTests.test_typed_evo_prepare_role) ... MCP_PROCESS test_typed_evo_prepare_role:1 exit=0
+ok
+test_typed_evo_prepare_unknown (__main__.McpStdioTests.test_typed_evo_prepare_unknown) ... MCP_PROCESS test_typed_evo_prepare_unknown:1 exit=0
+ok
+test_typed_evo_propose_actor (__main__.McpStdioTests.test_typed_evo_propose_actor) ... MCP_PROCESS test_typed_evo_propose_actor:1 exit=0
+ok
+test_typed_evo_propose_namespace (__main__.McpStdioTests.test_typed_evo_propose_namespace) ... MCP_PROCESS test_typed_evo_propose_namespace:1 exit=0
+ok
+test_typed_evo_propose_role (__main__.McpStdioTests.test_typed_evo_propose_role) ... MCP_PROCESS test_typed_evo_propose_role:1 exit=0
+ok
+test_typed_evo_propose_unknown (__main__.McpStdioTests.test_typed_evo_propose_unknown) ... MCP_PROCESS test_typed_evo_propose_unknown:1 exit=0
+ok
+
+----------------------------------------------------------------------
+Ran 50 tests in 4.373s
+
+OK
+MCP_STDIO_SUMMARY {"errors": 0, "exit": 0, "failures": 0, "passed": 50, "process_exits": {"0": 57, "1": 7}, "scope": "local disabled/reference-host; no real Claude or cancellation claim", "skipped": 0, "tests": 50}
+exit 0
+Fri Dec 25 22:12:34 UTC 2026

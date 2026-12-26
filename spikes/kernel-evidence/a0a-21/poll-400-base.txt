@@ -1,0 +1,12 @@
+commit 9f0f9db5b0797298876a3e554b6cc10e4c44e373
+$ python3 /tmp/claude-0/s/679736282002/scratchpad/race-ev/asnobody.py /tmp/claude-0/s/679736282002/scratchpad/wt/race /tmp/claude-0/s/679736282002/scratchpad/target-race python3 /tmp/claude-0/s/679736282002/scratchpad/target-race/race_driver.py /tmp/claude-0/s/679736282002/scratchpad/target-race/rsia-base cli replay.run 400 0.02
+Fri Dec 25 22:26:36 UTC 2026
+mode=cli operation=replay.run interval=0.02s jobs=400 polls=800 seconds=26.6
+  answers by status: {200: 786, 409: 14}
+  jobs with at least one refused poll: 14/400 = 3.500%
+  refused poll was number (in its job): {1: 14}
+  polls per job (9 = 9 or more): {2: 400}
+  final states: {('failed', 'not_found'): 400}
+  first refused: [('race-1', 1, 409, 'Error: management request failed with HTTP 409 Conflict'), ('race-4', 1, 409, 'Error: management request failed with HTTP 409 Conflict'), ('race-26', 1, 409, 'Error: management request failed with HTTP 409 Conflict')]
+exit 0
+Fri Dec 25 22:27:03 UTC 2026

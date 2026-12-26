@@ -1,0 +1,22 @@
+# Runs one shell command as uid 65534 in a private mount namespace, in the source tree.
+# usage: asnobody.py TREE TARGET_DIR 'command'
+import subprocess, sys
+S = '/tmp/claude-0/s/679736282002/scratchpad'
+tree, target, cmd = sys.argv[1:]
+script = f'''set -e
+mount -t tmpfs tmpfs /mnt
+mkdir /mnt/tree /mnt/target /mnt/node
+mount --bind {tree} /mnt/tree
+mount --bind {target} /mnt/target
+mount --bind {S}/node26 /mnt/node
+mount -t tmpfs -o mode=755 tmpfs /tmp/claude-0
+mkdir -p {tree} {target} {S}/node26 {S}/bin /tmp/claude-0/home
+mount --bind /mnt/tree {tree}
+mount --bind /mnt/target {target}
+mount --bind /mnt/node {S}/node26
+ln -s /usr/bin/python3.12 {S}/bin/python3
+printf '[safe]\n\tdirectory = %s\n' {tree} > /tmp/claude-0/home/.gitconfig
+chown -R 65534:65534 /tmp/claude-0/home; chmod 700 /tmp/claude-0/home
+exec setpriv --reuid=65534 --regid=65534 --clear-groups env -C {tree} HOME=/tmp/claude-0/home TMPDIR=/tmp/claude-0/home PYTHONDONTWRITEBYTECODE=1 PYTHONOPTIMIZE=0 PATH={S}/bin:{S}/node26/bin:/usr/bin:/bin {cmd} </dev/null
+'''
+sys.exit(subprocess.run(['unshare', '-m', '--propagation', 'private', 'sh'], input=script, text=True).returncode)

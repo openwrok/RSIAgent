@@ -1,0 +1,63 @@
+commit 9f0f9db5b0797298876a3e554b6cc10e4c44e373
+$ bash /tmp/claude-0/s/679736282002/scratchpad/race-ev/red-unchanged.sh
+Fri Dec 25 22:16:07 UTC 2026
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/wt/race/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 54.57s
+     Running tests/dispatch_management.rs (/tmp/claude-0/s/679736282002/scratchpad/target-race/debug/deps/dispatch_management-6acf237b4ce2f605)
+
+running 3 tests
+test a_replay_status_answers_from_the_job_it_moved_to_while_it_was_read ... FAILED
+test a_replay_status_still_refuses_what_the_job_it_moved_to_may_not_show ... FAILED
+test a_repeated_submission_answers_with_the_job_it_moved_to_while_it_was_read ... FAILED
+
+failures:
+
+---- a_replay_status_answers_from_the_job_it_moved_to_while_it_was_read stdout ----
+
+thread 'a_replay_status_answers_from_the_job_it_moved_to_while_it_was_read' (16145) panicked at crates/evo-engine/tests/dispatch_management.rs:3954:6:
+a job that moved is not a refusal: Conflict("replay job changed during read projection")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- a_replay_status_still_refuses_what_the_job_it_moved_to_may_not_show stdout ----
+
+thread 'a_replay_status_still_refuses_what_the_job_it_moved_to_may_not_show' (16146) panicked at crates/evo-engine/tests/dispatch_management.rs:4024:46:
+replay job changed during read projection
+
+---- a_repeated_submission_answers_with_the_job_it_moved_to_while_it_was_read stdout ----
+
+thread 'a_repeated_submission_answers_with_the_job_it_moved_to_while_it_was_read' (16144) panicked at crates/evo-engine/tests/dispatch_management.rs:4075:10:
+the same request again is not a conflict: Conflict("replay job changed during read projection")
+
+
+failures:
+    a_repeated_submission_answers_with_the_job_it_moved_to_while_it_was_read
+    a_replay_status_answers_from_the_job_it_moved_to_while_it_was_read
+    a_replay_status_still_refuses_what_the_job_it_moved_to_may_not_show
+
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 34 filtered out; finished in 0.18s
+
+error: test failed, to rerun pass `-p evo-engine --test dispatch_management`
+   Compiling evo-engine v0.2.0 (/tmp/claude-0/s/679736282002/scratchpad/wt/race/crates/evo-engine)
+    Finished `test` profile [unoptimized] target(s) in 4.88s
+     Running tests/management_cancellation_v43.rs (/tmp/claude-0/s/679736282002/scratchpad/target-race/debug/deps/management_cancellation_v43-2411495552bd7965)
+
+running 1 test
+test an_optimization_status_answers_from_the_job_it_moved_to_while_it_was_read ... FAILED
+
+failures:
+
+---- an_optimization_status_answers_from_the_job_it_moved_to_while_it_was_read stdout ----
+
+thread 'an_optimization_status_answers_from_the_job_it_moved_to_while_it_was_read' (16192) panicked at crates/evo-engine/tests/management_cancellation_v43.rs:2663:10:
+a job that moved is not a refusal: Conflict("management job changed during status projection")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    an_optimization_status_answers_from_the_job_it_moved_to_while_it_was_read
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 1.96s
+
+error: test failed, to rerun pass `-p evo-engine --test management_cancellation_v43`
+exit 0
+Fri Dec 25 22:17:08 UTC 2026

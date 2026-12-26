@@ -1,0 +1,40 @@
+commit 9f0f9db5b0797298876a3e554b6cc10e4c44e373
+Fri Dec 25 16:10:22 UTC 2026
+== uid 65534, git without safe.directory (the setting of the failed run)
+see git message below
+fatal: detected dubious ownership in repository at '/tmp/claude-0/s/679736282002/scratchpad/wt/race'
+To add an exception for this directory, call:
+
+	git config --global --add safe.directory /tmp/claude-0/s/679736282002/scratchpad/wt/race
+git exit 128
+
+running 1 test
+test embedded_catalog_metadata_license_and_git_blob_match ... FAILED
+
+failures:
+
+---- embedded_catalog_metadata_license_and_git_blob_match stdout ----
+
+thread 'embedded_catalog_metadata_license_and_git_blob_match' (10283) panicked at crates/evo-engine/tests/builtin_seed_catalog_v43.rs:154:9:
+assertion failed: output.status.success()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    embedded_catalog_metadata_license_and_git_blob_match
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.02s
+
+exit 101
+== uid 65534, safe.directory set to the tree under test
+
+running 4 tests
+test catalog_rejects_changed_content_path_blob_and_license ... ok
+test embedded_catalog_metadata_license_and_git_blob_match ... ok
+test catalog_version_change_is_new_u_and_requires_normal_staging ... ok
+test unregistered_builtin_install_and_reset_refuse_before_writes ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+exit 0
+Fri Dec 25 16:10:22 UTC 2026
