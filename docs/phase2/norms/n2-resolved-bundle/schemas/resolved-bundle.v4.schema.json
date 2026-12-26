@@ -215,11 +215,15 @@
       "type": "string",
       "pattern": "^[A-Za-z0-9_.:-]+$",
       "maxLength": 128,
-      "x-maxBytes": 128
+      "x-maxBytes": 128,
+      "not": {
+        "pattern": "[\\r\\n]"
+      }
     },
     "digest": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
     },
     "skillSnapshot": {
       "type": "object",
@@ -236,19 +240,28 @@
           "type": "string",
           "maxLength": 16384,
           "x-maxBytes": 16384,
-          "pattern": "^$|^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$"
+          "pattern": "^$|^[^\\u0000]*[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u0000][^\\u0000]*$",
+          "not": {
+            "const": "\n"
+          }
         },
         "applicability": {
           "type": "string",
           "maxLength": 4096,
           "x-maxBytes": 4096,
-          "pattern": "^$|^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$"
+          "pattern": "^$|^[^\\u0000]*[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u0000][^\\u0000]*$",
+          "not": {
+            "const": "\n"
+          }
         },
         "counterexample": {
           "type": "string",
           "maxLength": 4096,
           "x-maxBytes": 4096,
-          "pattern": "^$|^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$"
+          "pattern": "^$|^[^\\u0000]*[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u0000][^\\u0000]*$",
+          "not": {
+            "const": "\n"
+          }
         },
         "required_capabilities": {
           "type": "array",
@@ -284,7 +297,7 @@
           "type": "string",
           "maxLength": 8192,
           "x-maxBytes": 8192,
-          "pattern": "^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$"
+          "pattern": "^[^\\u0000]*[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u0000][^\\u0000]*$"
         },
         "max_candidates": {
           "type": "integer",

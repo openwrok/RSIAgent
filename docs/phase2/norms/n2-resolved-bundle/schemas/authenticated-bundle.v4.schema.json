@@ -15,7 +15,12 @@
   ],
   "properties": {
     "id": {
-      "$ref": "#/$defs/identifier"
+      "type": "string",
+      "pattern": "^formal-bundle-[0-9a-f]{64}(-[0-9a-f]{32})?$",
+      "maxLength": 111,
+      "not": {
+        "pattern": "[\\r\\n]"
+      }
     },
     "schema_version": {
       "const": "rsia.authenticated_bundle.v4"
@@ -37,7 +42,11 @@
     }
   },
   "x-constraints": [
-    "id is formal-bundle- followed by bundle.digest (crates/evo-engine/src/compiler.rs:386@df5fc78)",
+    "id of a candidate credential: formal-bundle-<bundle.digest>-<first 32 hex of SHA-256(UTF-8(candidate_id))>",
+    "id of the zero-skill credential: formal-bundle-<bundle.digest>, no suffix",
+    "id is checked against bundle.digest and candidate id on read; an existing record must be byte equal",
+    "One credential per candidate; a redacted credential is never rewritten",
+    "Zero-skill credential is written once, in the dev root or formal empty root transaction",
     "bundle replays exactly from input.profile, original_parent and original_baseline (crates/evo-engine/src/compiler.rs:393-415@df5fc78)",
     "input.profile.baseline_digest equals bundle.baseline_digest (crates/evo-engine/src/compiler.rs:417@df5fc78)",
     "input.profile.parent_digest equals bundle.parent_digest (crates/evo-engine/src/compiler.rs:418@df5fc78)",
@@ -49,18 +58,23 @@
     "replay: input.profile.parent_digest is the digest of original_parent (crates/evo-core/src/contract.rs:4144-4171@df5fc78)",
     "approved_release.bundle is parsed by its own schema_version",
     "Nested input, binding, baseline and empty root types are those of the v3 record",
-    "The v3 record keeps its v3 bundle type unchanged"
+    "The v3 record keeps its v3 bundle type unchanged",
+    "Dev and formal paths reject each other's credential schema"
   ],
   "$defs": {
     "identifier": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_.:-]+$",
       "maxLength": 128,
-      "x-maxBytes": 128
+      "x-maxBytes": 128,
+      "not": {
+        "pattern": "[\\r\\n]"
+      }
     },
     "digest": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
     },
     "skillSnapshot": {
       "type": "object",
@@ -77,19 +91,28 @@
           "type": "string",
           "maxLength": 16384,
           "x-maxBytes": 16384,
-          "pattern": "^$|^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$"
+          "pattern": "^$|^[^\\u0000]*[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u0000][^\\u0000]*$",
+          "not": {
+            "const": "\n"
+          }
         },
         "applicability": {
           "type": "string",
           "maxLength": 4096,
           "x-maxBytes": 4096,
-          "pattern": "^$|^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$"
+          "pattern": "^$|^[^\\u0000]*[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u0000][^\\u0000]*$",
+          "not": {
+            "const": "\n"
+          }
         },
         "counterexample": {
           "type": "string",
           "maxLength": 4096,
           "x-maxBytes": 4096,
-          "pattern": "^$|^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$"
+          "pattern": "^$|^[^\\u0000]*[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u0000][^\\u0000]*$",
+          "not": {
+            "const": "\n"
+          }
         },
         "required_capabilities": {
           "type": "array",
@@ -125,7 +148,7 @@
           "type": "string",
           "maxLength": 8192,
           "x-maxBytes": 8192,
-          "pattern": "^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$"
+          "pattern": "^[^\\u0000]*[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u0000][^\\u0000]*$"
         },
         "max_candidates": {
           "type": "integer",
@@ -997,7 +1020,7 @@
           "type": "string",
           "maxLength": 128,
           "x-maxBytes": 128,
-          "pattern": "^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$"
+          "pattern": "^[^\\u0000]*[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u0000][^\\u0000]*$"
         },
         "model_id": {
           "$ref": "#/$defs/identifier"

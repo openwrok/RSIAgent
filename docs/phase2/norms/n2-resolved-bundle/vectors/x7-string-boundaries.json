@@ -1,0 +1,415 @@
+{
+  "id": "x7-string-boundaries",
+  "group": "string-boundaries",
+  "operation": "schema_validate_value",
+  "cases": [
+    {
+      "case": "only-u0085",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/content",
+      "value": "",
+      "valid": false
+    },
+    {
+      "case": "only-u3000",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/content",
+      "value": "　",
+      "valid": false
+    },
+    {
+      "case": "only-ufeff",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/content",
+      "value": "﻿",
+      "valid": true
+    },
+    {
+      "case": "only-u001c",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/content",
+      "value": "\u001c",
+      "valid": true
+    },
+    {
+      "case": "nul",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/content",
+      "value": "a\u0000",
+      "valid": false
+    },
+    {
+      "case": "empty",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/content",
+      "value": "",
+      "valid": true
+    },
+    {
+      "case": "only-lf",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/content",
+      "value": "\n",
+      "valid": false
+    },
+    {
+      "case": "only-u0085",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/applicability",
+      "value": "",
+      "valid": false
+    },
+    {
+      "case": "only-u3000",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/applicability",
+      "value": "　",
+      "valid": false
+    },
+    {
+      "case": "only-ufeff",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/applicability",
+      "value": "﻿",
+      "valid": true
+    },
+    {
+      "case": "only-u001c",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/applicability",
+      "value": "\u001c",
+      "valid": true
+    },
+    {
+      "case": "nul",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/applicability",
+      "value": "a\u0000",
+      "valid": false
+    },
+    {
+      "case": "empty",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/applicability",
+      "value": "",
+      "valid": true
+    },
+    {
+      "case": "only-lf",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/applicability",
+      "value": "\n",
+      "valid": false
+    },
+    {
+      "case": "only-u0085",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/counterexample",
+      "value": "",
+      "valid": false
+    },
+    {
+      "case": "only-u3000",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/counterexample",
+      "value": "　",
+      "valid": false
+    },
+    {
+      "case": "only-ufeff",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/counterexample",
+      "value": "﻿",
+      "valid": true
+    },
+    {
+      "case": "only-u001c",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/counterexample",
+      "value": "\u001c",
+      "valid": true
+    },
+    {
+      "case": "nul",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/counterexample",
+      "value": "a\u0000",
+      "valid": false
+    },
+    {
+      "case": "empty",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/counterexample",
+      "value": "",
+      "valid": true
+    },
+    {
+      "case": "only-lf",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/skillSnapshot/properties/counterexample",
+      "value": "\n",
+      "valid": false
+    },
+    {
+      "case": "only-u0085",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/strategy/properties/instruction",
+      "value": "",
+      "valid": false
+    },
+    {
+      "case": "only-u3000",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/strategy/properties/instruction",
+      "value": "　",
+      "valid": false
+    },
+    {
+      "case": "only-ufeff",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/strategy/properties/instruction",
+      "value": "﻿",
+      "valid": true
+    },
+    {
+      "case": "only-u001c",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/strategy/properties/instruction",
+      "value": "\u001c",
+      "valid": true
+    },
+    {
+      "case": "nul",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/strategy/properties/instruction",
+      "value": "a\u0000",
+      "valid": false
+    },
+    {
+      "case": "empty",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/strategy/properties/instruction",
+      "value": "",
+      "valid": false
+    },
+    {
+      "case": "only-lf",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/strategy/properties/instruction",
+      "value": "\n",
+      "valid": false
+    },
+    {
+      "case": "only-u0085",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/$defs/systemSnapshotV3/properties/host_version",
+      "value": "",
+      "valid": false
+    },
+    {
+      "case": "only-u3000",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/$defs/systemSnapshotV3/properties/host_version",
+      "value": "　",
+      "valid": false
+    },
+    {
+      "case": "only-ufeff",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/$defs/systemSnapshotV3/properties/host_version",
+      "value": "﻿",
+      "valid": true
+    },
+    {
+      "case": "only-u001c",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/$defs/systemSnapshotV3/properties/host_version",
+      "value": "\u001c",
+      "valid": true
+    },
+    {
+      "case": "nul",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/$defs/systemSnapshotV3/properties/host_version",
+      "value": "a\u0000",
+      "valid": false
+    },
+    {
+      "case": "empty",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/$defs/systemSnapshotV3/properties/host_version",
+      "value": "",
+      "valid": false
+    },
+    {
+      "case": "only-lf",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/$defs/systemSnapshotV3/properties/host_version",
+      "value": "\n",
+      "valid": false
+    },
+    {
+      "case": "digest",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/digest",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": true
+    },
+    {
+      "case": "digest-trailing-newline",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/digest",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+      "valid": false
+    },
+    {
+      "case": "identifier",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/identifier",
+      "value": "profile-fixture",
+      "valid": true
+    },
+    {
+      "case": "identifier-trailing-newline",
+      "schema": "schemas/resolved-bundle.v4.schema.json#/$defs/identifier",
+      "value": "profile-fixture\n",
+      "valid": false
+    },
+    {
+      "case": "digest",
+      "schema": "schemas/release-candidate.v3.schema.json#/$defs/digest",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": true
+    },
+    {
+      "case": "digest-trailing-newline",
+      "schema": "schemas/release-candidate.v3.schema.json#/$defs/digest",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+      "valid": false
+    },
+    {
+      "case": "identifier",
+      "schema": "schemas/release-candidate.v3.schema.json#/$defs/identifier",
+      "value": "profile-fixture",
+      "valid": true
+    },
+    {
+      "case": "identifier-trailing-newline",
+      "schema": "schemas/release-candidate.v3.schema.json#/$defs/identifier",
+      "value": "profile-fixture\n",
+      "valid": false
+    },
+    {
+      "case": "digest",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/$defs/digest",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": true
+    },
+    {
+      "case": "digest-trailing-newline",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/$defs/digest",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+      "valid": false
+    },
+    {
+      "case": "identifier",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/$defs/identifier",
+      "value": "profile-fixture",
+      "valid": true
+    },
+    {
+      "case": "identifier-trailing-newline",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/$defs/identifier",
+      "value": "profile-fixture\n",
+      "valid": false
+    },
+    {
+      "case": "digest",
+      "schema": "schemas/dev-authenticated-bundle.v1.schema.json#/$defs/digest",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": true
+    },
+    {
+      "case": "digest-trailing-newline",
+      "schema": "schemas/dev-authenticated-bundle.v1.schema.json#/$defs/digest",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+      "valid": false
+    },
+    {
+      "case": "identifier",
+      "schema": "schemas/dev-authenticated-bundle.v1.schema.json#/$defs/identifier",
+      "value": "profile-fixture",
+      "valid": true
+    },
+    {
+      "case": "identifier-trailing-newline",
+      "schema": "schemas/dev-authenticated-bundle.v1.schema.json#/$defs/identifier",
+      "value": "profile-fixture\n",
+      "valid": false
+    },
+    {
+      "case": "digest-trailing-newline",
+      "schema": "schemas/release-candidate-id.v1.schema.json#/properties/bundle_digest",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+      "valid": false
+    },
+    {
+      "case": "candidate-id",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/properties/id",
+      "value": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-be7c4f03c878f21fc5ac00387b36d70d",
+      "valid": true
+    },
+    {
+      "case": "zero-skill-id",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/properties/id",
+      "value": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": true
+    },
+    {
+      "case": "candidate-id-newline",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/properties/id",
+      "value": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-be7c4f03c878f21fc5ac00387b36d70d\n",
+      "valid": false
+    },
+    {
+      "case": "zero-skill-id-newline",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/properties/id",
+      "value": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+      "valid": false
+    },
+    {
+      "case": "short-suffix",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/properties/id",
+      "value": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-be7c4f03c878f21fc5ac00387b36d70",
+      "valid": false
+    },
+    {
+      "case": "long-suffix",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/properties/id",
+      "value": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-be7c4f03c878f21fc5ac00387b36d70d0",
+      "valid": false
+    },
+    {
+      "case": "upper-suffix",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/properties/id",
+      "value": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-BE7C4F03C878F21FC5AC00387B36D70D",
+      "valid": false
+    },
+    {
+      "case": "no-prefix",
+      "schema": "schemas/authenticated-bundle.v4.schema.json#/properties/id",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-be7c4f03c878f21fc5ac00387b36d70d",
+      "valid": false
+    },
+    {
+      "case": "candidate-id",
+      "schema": "schemas/dev-authenticated-bundle.v1.schema.json#/properties/id",
+      "value": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-be7c4f03c878f21fc5ac00387b36d70d",
+      "valid": true
+    },
+    {
+      "case": "zero-skill-id",
+      "schema": "schemas/dev-authenticated-bundle.v1.schema.json#/properties/id",
+      "value": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": true
+    },
+    {
+      "case": "candidate-id-newline",
+      "schema": "schemas/dev-authenticated-bundle.v1.schema.json#/properties/id",
+      "value": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-be7c4f03c878f21fc5ac00387b36d70d\n",
+      "valid": false
+    },
+    {
+      "case": "zero-skill-id-newline",
+      "schema": "schemas/dev-authenticated-bundle.v1.schema.json#/properties/id",
+      "value": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+      "valid": false
+    },
+    {
+      "case": "short-suffix",
+      "schema": "schemas/dev-authenticated-bundle.v1.schema.json#/properties/id",
+      "value": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-be7c4f03c878f21fc5ac00387b36d70",
+      "valid": false
+    },
+    {
+      "case": "long-suffix",
+      "schema": "schemas/dev-authenticated-bundle.v1.schema.json#/properties/id",
+      "value": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-be7c4f03c878f21fc5ac00387b36d70d0",
+      "valid": false
+    },
+    {
+      "case": "upper-suffix",
+      "schema": "schemas/dev-authenticated-bundle.v1.schema.json#/properties/id",
+      "value": "formal-bundle-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-BE7C4F03C878F21FC5AC00387B36D70D",
+      "valid": false
+    },
+    {
+      "case": "no-prefix",
+      "schema": "schemas/dev-authenticated-bundle.v1.schema.json#/properties/id",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-be7c4f03c878f21fc5ac00387b36d70d",
+      "valid": false
+    }
+  ]
+}

@@ -1,0 +1,666 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:schema:rsia.dev_authenticated_bundle.v1",
+  "title": "rsia.dev_authenticated_bundle.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "schema_version",
+    "bundle",
+    "input",
+    "binding",
+    "original_baseline",
+    "original_parent"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^formal-bundle-[0-9a-f]{64}(-[0-9a-f]{32})?$",
+      "maxLength": 111,
+      "not": {
+        "pattern": "[\\r\\n]"
+      }
+    },
+    "schema_version": {
+      "const": "rsia.dev_authenticated_bundle.v1"
+    },
+    "bundle": {
+      "$ref": "#/$defs/resolvedBundleV4"
+    },
+    "input": {
+      "type": "object",
+      "x-note": "development type; fields not defined yet (OQ-7)"
+    },
+    "binding": {
+      "type": "object",
+      "x-note": "type not stated for the development credential (OQ-7)"
+    },
+    "original_baseline": {
+      "$ref": "#/$defs/devCompilerProfile"
+    },
+    "original_parent": {
+      "type": "object",
+      "x-note": "development type; fields not defined yet (OQ-7)"
+    }
+  },
+  "x-constraints": [
+    "id of a candidate credential: formal-bundle-<bundle.digest>-<first 32 hex of SHA-256(UTF-8(candidate_id))>",
+    "id of the zero-skill credential: formal-bundle-<bundle.digest>, no suffix",
+    "id is checked against bundle.digest and candidate id on read; an existing record must be byte equal",
+    "One credential per candidate; a redacted credential is never rewritten",
+    "Zero-skill credential is written once, in the dev root or formal empty root transaction",
+    "Field names are those of rsia.authenticated_bundle.v4",
+    "Dev and formal paths reject each other's credential schema",
+    "Redaction clears the body"
+  ],
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "not": {
+        "pattern": "[\\r\\n]"
+      }
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
+    },
+    "resolvedBundleV4": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "compiler_version",
+        "profile_id",
+        "parent_digest",
+        "baseline_digest",
+        "skill",
+        "improver",
+        "memory_policy",
+        "origins",
+        "digest"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.resolved_bundle.v4"
+        },
+        "compiler_version": {
+          "const": "rsia.bundle_compiler.v4"
+        },
+        "profile_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "parent_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "baseline_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "skill": {
+          "$ref": "#/$defs/skillSnapshot"
+        },
+        "improver": {
+          "$ref": "#/$defs/strategy"
+        },
+        "memory_policy": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/memoryPolicy"
+            }
+          ]
+        },
+        "origins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/valueOrigin"
+          },
+          "minItems": 9,
+          "maxItems": 9,
+          "allOf": [
+            {
+              "contains": {
+                "type": "object",
+                "required": [
+                  "field"
+                ],
+                "properties": {
+                  "field": {
+                    "const": "skill.content"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "required": [
+                  "field"
+                ],
+                "properties": {
+                  "field": {
+                    "const": "skill.applicability"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "required": [
+                  "field"
+                ],
+                "properties": {
+                  "field": {
+                    "const": "skill.counterexample"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "required": [
+                  "field"
+                ],
+                "properties": {
+                  "field": {
+                    "const": "skill.required_capabilities"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "required": [
+                  "field"
+                ],
+                "properties": {
+                  "field": {
+                    "const": "skill.dependencies"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "required": [
+                  "field"
+                ],
+                "properties": {
+                  "field": {
+                    "const": "improver.instruction"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "required": [
+                  "field"
+                ],
+                "properties": {
+                  "field": {
+                    "const": "improver.max_candidates"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "required": [
+                  "field"
+                ],
+                "properties": {
+                  "field": {
+                    "const": "improver.max_rounds"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "required": [
+                  "field"
+                ],
+                "properties": {
+                  "field": {
+                    "const": "memory_policy"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            }
+          ]
+        },
+        "digest": {
+          "$ref": "#/$defs/digest"
+        }
+      }
+    },
+    "skillSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "applicability",
+        "counterexample",
+        "required_capabilities",
+        "dependencies"
+      ],
+      "properties": {
+        "content": {
+          "type": "string",
+          "maxLength": 16384,
+          "x-maxBytes": 16384,
+          "pattern": "^$|^[^\\u0000]*[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u0000][^\\u0000]*$",
+          "not": {
+            "const": "\n"
+          }
+        },
+        "applicability": {
+          "type": "string",
+          "maxLength": 4096,
+          "x-maxBytes": 4096,
+          "pattern": "^$|^[^\\u0000]*[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u0000][^\\u0000]*$",
+          "not": {
+            "const": "\n"
+          }
+        },
+        "counterexample": {
+          "type": "string",
+          "maxLength": 4096,
+          "x-maxBytes": 4096,
+          "pattern": "^$|^[^\\u0000]*[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u0000][^\\u0000]*$",
+          "not": {
+            "const": "\n"
+          }
+        },
+        "required_capabilities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/identifier"
+          },
+          "maxItems": 32
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/identifier"
+          },
+          "maxItems": 32
+        }
+      }
+    },
+    "strategy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "instruction",
+        "max_candidates",
+        "max_rounds",
+        "require_counterexample"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "evo.strategy.v1"
+        },
+        "instruction": {
+          "type": "string",
+          "maxLength": 8192,
+          "x-maxBytes": 8192,
+          "pattern": "^[^\\u0000]*[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u0000][^\\u0000]*$"
+        },
+        "max_candidates": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "max_rounds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        "require_counterexample": {
+          "type": "boolean"
+        }
+      }
+    },
+    "memoryPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "bm25plus",
+        "max_delivered",
+        "max_context_bytes"
+      ],
+      "properties": {
+        "schema": {
+          "const": "rsia.memory_policy.v1"
+        },
+        "bm25plus": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "k1_milli",
+            "b_milli",
+            "delta_milli"
+          ],
+          "properties": {
+            "k1_milli": {
+              "type": "integer",
+              "minimum": 500,
+              "maximum": 2000
+            },
+            "b_milli": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "delta_milli": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000
+            }
+          }
+        },
+        "max_delivered": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        },
+        "max_context_bytes": {
+          "type": "integer",
+          "minimum": 512,
+          "maximum": 4096
+        }
+      }
+    },
+    "valueOrigin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "field",
+        "layer",
+        "source_digest",
+        "op",
+        "value_digest"
+      ],
+      "properties": {
+        "field": {
+          "type": "string"
+        },
+        "layer": {
+          "enum": [
+            "parent",
+            "baseline",
+            "explicit"
+          ]
+        },
+        "source_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "op": {
+          "enum": [
+            "inherit",
+            "reset_to_baseline",
+            "set"
+          ]
+        },
+        "value_digest": {
+          "$ref": "#/$defs/digest"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "layer": {
+                "const": "parent"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "op": {
+                "const": "inherit"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "layer": {
+                "const": "baseline"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "op": {
+                "const": "reset_to_baseline"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "layer": {
+                "const": "explicit"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "op": {
+                "const": "set"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "systemSnapshotV3": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "profile_id",
+        "host_id",
+        "host_version",
+        "model_id",
+        "tools",
+        "mandatory_context_digest",
+        "tool_source"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.system_snapshot.v3"
+        },
+        "profile_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "host_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "host_version": {
+          "type": "string",
+          "maxLength": 128,
+          "x-maxBytes": 128,
+          "pattern": "^[^\\u0000]*[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u0000][^\\u0000]*$"
+        },
+        "model_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/identifier"
+          }
+        },
+        "mandatory_context_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "tool_source": {
+          "$ref": "#/$defs/toolSource"
+        }
+      }
+    },
+    "toolSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "domain",
+        "producer_id",
+        "producer_version",
+        "definitions"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.tool_source.v1"
+        },
+        "domain": {
+          "enum": [
+            "mcp_protocol",
+            "http_protocol",
+            "registered_chat_wire_v1_adapter"
+          ]
+        },
+        "producer_id": {
+          "type": "string"
+        },
+        "producer_version": {
+          "type": "string"
+        },
+        "definitions": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "available",
+        "granted"
+      ],
+      "properties": {
+        "available": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "granted": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "devCompilerProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "id",
+        "namespace",
+        "profile_id",
+        "version",
+        "system_snapshot",
+        "capabilities",
+        "environment_digest",
+        "baseline_skill",
+        "baseline_strategy",
+        "purpose",
+        "application_order",
+        "authorized_by"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.dev_compiler_profile.v1"
+        },
+        "id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "profile_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "system_snapshot": {
+          "$ref": "#/$defs/systemSnapshotV3"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/capabilities"
+        },
+        "environment_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "baseline_skill": {
+          "$ref": "#/$defs/skillSnapshot"
+        },
+        "baseline_strategy": {
+          "$ref": "#/$defs/strategy"
+        },
+        "purpose": {
+          "const": "development"
+        },
+        "application_order": {
+          "const": [
+            "mandatory_context",
+            "skill",
+            "task"
+          ]
+        },
+        "authorized_by": {
+          "$ref": "#/$defs/identifier"
+        }
+      }
+    }
+  }
+}
