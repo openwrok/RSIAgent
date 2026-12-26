@@ -361,7 +361,9 @@
       "reopened_jobs": {
         "listed": true,
         "since_ms": "原撤权时刻的 created_at",
-        "condition_changed": false
+        "condition_changed": false,
+        "finding_key_changed": false,
+        "prior_ack_applies": true
       }
     },
     {

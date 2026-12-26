@@ -5,7 +5,7 @@
   "source": {
     "spec_sha256": [
       "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "2beccfd16be96095521d9164591784e84176d670e0c9676cee9aef35ca275d02"
+      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -66,8 +66,7 @@
       "pending_parts": [
         "终止原因与非 2xx 结算来源（OQ-04）",
         "两类异常的记录列（OQ-08）",
-        "预留取整与烟测拒发状态码（OQ-21）",
-        "缓存标记判定与计长字节串（P-10）"
+        "预留取整与烟测拒发状态码（OQ-21）"
       ]
     },
     {
@@ -100,7 +99,7 @@
     {
       "id": "N9-budget-authorization-reauth-schema",
       "path": "schemas/budget-authorization-reauth.schema.json",
-      "sha256": "dd812cb1c1c7e04f41ad37aa2a4cc7e1c29ee543f92fb1be2f93a00b2d526549",
+      "sha256": "9ca177940440ea66e9230bd9ce258950f8f581d08701b122bfe1c57da12c51b0",
       "anchors": [
         "plan2:D-79",
         "plan2:D-116",
@@ -112,7 +111,7 @@
       "status": "candidate",
       "scope": "indexed",
       "pending_parts": [
-        "billing_scopes 数量与分项细分（plan2:D-112）",
+        "billing_scopes 项数与分项构成未编码（P-07）",
         "billing_scopes 取值、唯一性与顺序（OQ-14）"
       ]
     },
@@ -462,7 +461,7 @@
       "target_path": "eval/gate0/schema/rsia.gate0_authorization.v1.json",
       "status": "candidate",
       "scope": "indexed",
-      "sha256": "3227faf54600cf153857150f4dac9a7ab7d1ef0a59f76e76663ed8de4b4f03ff"
+      "sha256": "4d988ebef93a3409e2c5ca85e8bb1b6dfea6845b06a91b7b3cbf34762a1877c0"
     },
     {
       "id": "N9-gate0-authorization-review-v",
@@ -509,7 +508,7 @@
       "target_path": "conformance-vectors/p0-9/evidence/answer-compare.json",
       "status": "candidate",
       "scope": "indexed",
-      "sha256": "b431190782e452e64effa0334a456615815bef0b75d9c28e339590b5fcb2ea14"
+      "sha256": "48a55c8c7f004f14fc2c1cf025865da7f98d52ad2a0f0ac7aa4b16d097abf3d9"
     }
   ],
   "pending": [
@@ -520,8 +519,8 @@
     },
     {
       "id": "P-07",
-      "reason": "条目数量随元进化段重写待定，暂不编码",
-      "blocked_by": "plan2:D-112"
+      "reason": "billing_scopes 的项数与分项构成规范已写明，本包结构尚未编码",
+      "blocked_by": "本包的授权结构待补编码"
     },
     {
       "id": "P-09",
@@ -914,8 +913,8 @@
         "自定键名",
         "沿用清单惯例"
       ],
-      "handled_as": "不约束",
-      "resolution": "not_frozen"
+      "handled_as": "格式名用 schema 键，删除义务用 deletion 键，对象封闭",
+      "resolution": "determined"
     },
     {
       "id": "OQ-26",
@@ -927,8 +926,8 @@
         "含",
         "不含"
       ],
-      "handled_as": "不约束",
-      "resolution": "not_frozen"
+      "handled_as": "不含 U+000B",
+      "resolution": "determined"
     },
     {
       "id": "OQ-27",

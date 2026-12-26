@@ -29,19 +29,53 @@
       "$ref": "#/$defs/resolvedBundleV4"
     },
     "input": {
-      "type": "object",
-      "x-note": "development type; fields not defined yet (OQ-7)"
+      "$ref": "#/$defs/compilerInput"
     },
     "binding": {
-      "type": "object",
-      "x-note": "type not stated for the development credential (OQ-7)"
+      "$ref": "#/$defs/binding"
     },
     "original_baseline": {
       "$ref": "#/$defs/devCompilerProfile"
     },
     "original_parent": {
-      "type": "object",
-      "x-note": "development type; fields not defined yet (OQ-7)"
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "authority",
+            "root"
+          ],
+          "properties": {
+            "authority": {
+              "const": "dev_root"
+            },
+            "root": {
+              "$ref": "#/$defs/devEmptyRoot"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "authority",
+            "candidate_id",
+            "bundle"
+          ],
+          "properties": {
+            "authority": {
+              "const": "dev_candidate"
+            },
+            "candidate_id": {
+              "$ref": "#/$defs/identifier"
+            },
+            "bundle": {
+              "$ref": "#/$defs/resolvedBundleV4"
+            }
+          }
+        }
+      ]
     }
   },
   "x-constraints": [
@@ -52,7 +86,10 @@
     "Zero-skill credential is written once, in the dev root or formal empty root transaction",
     "Field names are those of rsia.authenticated_bundle.v4",
     "Dev and formal paths reject each other's credential schema",
-    "Redaction clears the body"
+    "Redaction clears the body",
+    "bundle replays exactly from input.profile, original_parent and original_baseline",
+    "replay: input.profile.baseline_digest is canonical_fingerprint(original_baseline)",
+    "replay: input.profile.parent_digest is canonical_fingerprint(original_parent.root) for dev_root, original_parent.bundle.digest for dev_candidate"
   ],
   "$defs": {
     "identifier": {
@@ -656,6 +693,314 @@
             "skill",
             "task"
           ]
+        },
+        "authorized_by": {
+          "$ref": "#/$defs/identifier"
+        }
+      }
+    },
+    "typedContentRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "schema_version",
+        "content_digest"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "schema_version": {
+          "type": "string"
+        },
+        "content_digest": {
+          "type": "string"
+        }
+      }
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "evolution_enabled",
+        "parent_digest",
+        "baseline_digest"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "evolution_enabled": {
+          "type": "boolean"
+        },
+        "parent_digest": {
+          "type": "string"
+        },
+        "baseline_digest": {
+          "type": "string"
+        }
+      }
+    },
+    "purpose": {
+      "enum": [
+        "development",
+        "inspection",
+        "generation"
+      ]
+    },
+    "compilerInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "search_parent",
+        "baseline",
+        "search_parent_strategy",
+        "expected_parent_strategy_digest",
+        "baseline_strategy",
+        "capabilities",
+        "environment_digest",
+        "purpose",
+        "revoke_watermark"
+      ],
+      "properties": {
+        "profile": {
+          "$ref": "#/$defs/profile"
+        },
+        "search_parent": {
+          "$ref": "#/$defs/skillSnapshot"
+        },
+        "baseline": {
+          "$ref": "#/$defs/skillSnapshot"
+        },
+        "search_parent_strategy": {
+          "$ref": "#/$defs/strategy"
+        },
+        "expected_parent_strategy_digest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "baseline_strategy": {
+          "$ref": "#/$defs/strategy"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/capabilities"
+        },
+        "environment_digest": {
+          "type": "string"
+        },
+        "purpose": {
+          "$ref": "#/$defs/purpose"
+        },
+        "revoke_watermark": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      }
+    },
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "namespace",
+        "profile_registration_id",
+        "profile_digest",
+        "parent_digest",
+        "baseline_digest",
+        "parent_skill_digest",
+        "parent_strategy_digest",
+        "search_parent_skill_digest",
+        "search_parent_strategy_digest",
+        "baseline_skill_digest",
+        "baseline_strategy_digest",
+        "environment_digest",
+        "capabilities_digest",
+        "purpose",
+        "application_order",
+        "watermark",
+        "live_profile_pointer_digest",
+        "closure",
+        "binding_digest"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.formal_compiler_input_binding.v3"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "profile_registration_id": {
+          "type": "string"
+        },
+        "profile_digest": {
+          "type": "string"
+        },
+        "parent_digest": {
+          "type": "string"
+        },
+        "baseline_digest": {
+          "type": "string"
+        },
+        "parent_skill_digest": {
+          "type": "string"
+        },
+        "parent_strategy_digest": {
+          "type": "string"
+        },
+        "search_parent_skill_digest": {
+          "type": "string"
+        },
+        "search_parent_strategy_digest": {
+          "type": "string"
+        },
+        "baseline_skill_digest": {
+          "type": "string"
+        },
+        "baseline_strategy_digest": {
+          "type": "string"
+        },
+        "environment_digest": {
+          "type": "string"
+        },
+        "capabilities_digest": {
+          "type": "string"
+        },
+        "purpose": {
+          "$ref": "#/$defs/purpose"
+        },
+        "application_order": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "watermark": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "items": false,
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "live_profile_pointer_digest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "closure": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "nodes",
+            "edges",
+            "digest"
+          ],
+          "properties": {
+            "nodes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/typedContentRef"
+              }
+            },
+            "edges": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "from_kind",
+                  "from_id",
+                  "to_kind",
+                  "to_id"
+                ],
+                "properties": {
+                  "from_kind": {
+                    "type": "string"
+                  },
+                  "from_id": {
+                    "type": "string"
+                  },
+                  "to_kind": {
+                    "type": "string"
+                  },
+                  "to_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "digest": {
+              "type": "string"
+            }
+          }
+        },
+        "binding_digest": {
+          "type": "string"
+        }
+      }
+    },
+    "devEmptyRoot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "id",
+        "namespace",
+        "profile_id",
+        "registration_id",
+        "registration_digest",
+        "skill",
+        "strategy",
+        "authorized_by"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.dev_empty_root.v1"
+        },
+        "id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "profile_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "registration_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "registration_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "skill": {
+          "$ref": "#/$defs/skillSnapshot"
+        },
+        "strategy": {
+          "$ref": "#/$defs/strategy"
         },
         "authorized_by": {
           "$ref": "#/$defs/identifier"

@@ -81,8 +81,9 @@
     "bundle.improver is the built-in default or the fixed empty-root strategy (crates/evo-engine/src/release_store.rs:3250,3294@df5fc78; crates/evo-engine/src/formal_authority.rs:3435-3451@df5fc78)",
     "The v2 record keeps its v3 bundle type unchanged",
     "Step-produced candidates (both instance kinds) take id from rsia.release_candidate_id.v1",
-    "StageCurrent: a cand_ + 32 hex id is accepted only if a step already wrote it, else rejected, no writes; response form open (OQ-8)",
-    "StageCurrent of a step-produced candidate uses that id with identical content"
+    "StageCurrent: a cand_ + 32 hex id is accepted only if a step already wrote it, else refused, no writes",
+    "StageCurrent of a step-produced candidate uses that id with identical content",
+    "StageCurrent: a step-written id with different content is refused, no writes; both answer {\"status\":\"refused\"} without a code"
   ],
   "$defs": {
     "identifier": {

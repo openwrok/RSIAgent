@@ -4,7 +4,7 @@
   "source": {
     "spec_sha256": [
       "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "2beccfd16be96095521d9164591784e84176d670e0c9676cee9aef35ca275d02"
+      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -12,7 +12,7 @@
     {
       "id": "N7-findings-kinds",
       "path": "findings-kinds.json",
-      "sha256": "b2cd8b71f60a07a939a235c5c77caed5cad954a5e7d2131eb81f3fb48142c86c",
+      "sha256": "d0e72131db75e23641c883cb20a7100d8dd4939d70f267119c1aacabe811393c",
       "anchors": [
         "plan2:AM-54",
         "plan2:D-95",
@@ -1215,8 +1215,8 @@
         "仍适用",
         "须重新确认"
       ],
-      "handled_as": "不加约束",
-      "resolution": "not_frozen"
+      "handled_as": "重开沿用同一作业，finding_key 不变，旧确认仍适用",
+      "resolution": "determined"
     }
   ]
 }

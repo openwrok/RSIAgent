@@ -4,7 +4,7 @@
   "source": {
     "spec_sha256": [
       "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "2beccfd16be96095521d9164591784e84176d670e0c9676cee9aef35ca275d02"
+      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -207,7 +207,7 @@
     {
       "id": "n6-operations",
       "path": "operations.json",
-      "sha256": "8ff8d4f455e90592df5f8b965822c6830bda7b84d5969129d6fe9b98b77d0bfd",
+      "sha256": "102e3230cfb0bd448a0fd8fa16883c048833b546968d06ef50b3edebbb2174cc",
       "anchors": [
         "plan2:AM-28",
         "plan2:AM-29",
@@ -703,8 +703,8 @@
         "提交时拒绝",
         "只有作业落点"
       ],
-      "handled_as": "未定，只记作业落点",
-      "resolution": "not_frozen"
+      "handled_as": "提交返回 409 source_revoked；作业落点照旧",
+      "resolution": "determined"
     }
   ]
 }

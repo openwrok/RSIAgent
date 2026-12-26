@@ -542,21 +542,21 @@
   "listed_only": [
     {
       "name": "dev.channel.enable",
-      "status": "pending",
+      "status": "defined_elsewhere",
       "reason": "defined_in_other_package",
       "scope": "indexed",
       "x_see": "n10a-dev-channel/operations.json"
     },
     {
       "name": "dev.channel.disable",
-      "status": "pending",
+      "status": "defined_elsewhere",
       "reason": "defined_in_other_package",
       "scope": "indexed",
       "x_see": "n10a-dev-channel/operations.json"
     },
     {
       "name": "findings.ack",
-      "status": "pending",
+      "status": "defined_elsewhere",
       "reason": "outside_n5",
       "scope": "indexed",
       "x_see": "n7-views-findings/operations.json"
@@ -575,7 +575,7 @@
     },
     {
       "name": "formal.authority.status",
-      "status": "pending",
+      "status": "defined_elsewhere",
       "reason": "defined_in_other_package",
       "scope": "extra",
       "x_see": "n10c-formal-socket/commands.json"

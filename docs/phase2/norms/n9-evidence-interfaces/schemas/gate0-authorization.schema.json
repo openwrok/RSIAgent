@@ -9,15 +9,20 @@
   ],
   "type": "object",
   "required": [
+    "schema",
     "category",
     "registration_sha256",
     "exec_profile_sha256",
     "budget_authorization_sha256",
     "network_allowlist",
     "credential_injection",
-    "review"
+    "review",
+    "deletion"
   ],
   "properties": {
+    "schema": {
+      "const": "rsia.gate0_authorization.v1"
+    },
     "category": {
       "const": "authorized_research_action"
     },
@@ -69,8 +74,25 @@
           "type": "string"
         }
       }
+    },
+    "deletion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "due_days",
+        "receipt_schema"
+      ],
+      "properties": {
+        "due_days": {
+          "type": "integer",
+          "const": 7
+        },
+        "receipt_schema": {
+          "const": "rsia.deletion_receipt.v1"
+        }
+      }
     }
   },
   "x-file": "eval/gate0/<registration_id>/gate0-authorization.json",
-  "x-note": "删除义务与格式名的键名未给，不约束"
+  "additionalProperties": false
 }

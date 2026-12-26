@@ -163,5 +163,15 @@
     "over_budget": "skip_candidate",
     "gap_reason_form": "fragment_budget_skipped:<n>",
     "others": "still_written"
+  },
+  "intra_class_order": {
+    "primary": "event_index_ascending",
+    "event_of": {
+      "fix": "succeeded_execution",
+      "command_failed": "that_execution",
+      "command_succeeded": "that_execution",
+      "path": "last_change_of_path"
+    },
+    "tie_break": "signal_sha256_ascending"
   }
 }

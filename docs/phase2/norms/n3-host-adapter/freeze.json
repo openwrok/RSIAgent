@@ -2,8 +2,8 @@
   "task": "n3-host-adapter",
   "source": {
     "spec_sha256": [
-      "30adae9a948263c5f86773cd4a5b0e35ce96819486636477e7fba85294f65e6c",
-      "5685d41409912ce4bffbeefe109072b21808b88336653c847ca9c6eb1a831431"
+      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
+      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -84,10 +84,7 @@
       ],
       "target_path": "conformance-vectors/host-adapter/schemas/rsia.hook_event.v1.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E34"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "n3-rsia.hook_input.v1",
@@ -101,10 +98,7 @@
       ],
       "target_path": "conformance-vectors/host-adapter/schemas/rsia.hook_input.v1.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E34"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "n3-rsia.host_adapter_manifest.v1",
@@ -132,11 +126,7 @@
       ],
       "target_path": "conformance-vectors/host-adapter/01-bridge-handshake.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E08",
-        "E34"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "n3-02-memory-recall",
@@ -198,10 +188,7 @@
       ],
       "target_path": "conformance-vectors/host-adapter/05-invalid-input.json",
       "status": "candidate",
-      "scope": "indexed",
-      "rulings": [
-        "E34"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "n3-06-never-exit-2",
@@ -287,8 +274,7 @@
         "可空键可省"
       ],
       "handled_as": "示例以 null 写出可空键，按必带；payload 按条件",
-      "resolution": "ruled",
-      "ruling": "E34"
+      "resolution": "determined"
     },
     {
       "id": "n3-Q05",
@@ -407,8 +393,7 @@
         "运行器自行拼装"
       ],
       "handled_as": "mcp 部分只出一行命令数组；输入结构说明归 hooks 部分",
-      "resolution": "ruled",
-      "ruling": "E08"
+      "resolution": "determined"
     },
     {
       "id": "n3-Q14",
@@ -463,6 +448,5 @@
       "resolution": "not_frozen"
     }
   ],
-  "scope_note": "冻结范围口径见 plan2:D-103；逐条看 scope",
-  "ruling_note": "ruled 表示条文未写明，按授权裁决定稿，尚未并入规范"
+  "scope_note": "冻结范围口径见 plan2:D-103；逐条看 scope"
 }

@@ -167,7 +167,10 @@
       "written_by_step": false,
       "expect": {
         "result": "rejected",
-        "writes": 0
+        "writes": 0,
+        "response": {
+          "status": "refused"
+        }
       }
     },
     {
@@ -177,6 +180,19 @@
       "content_equal": true,
       "expect": {
         "result": "accepted"
+      }
+    },
+    {
+      "case": "step-id-different-content",
+      "candidate_id": "cand_ec46712824a3ef59b58d99bd42e028be",
+      "written_by_step": true,
+      "content_equal": false,
+      "expect": {
+        "result": "rejected",
+        "writes": 0,
+        "response": {
+          "status": "refused"
+        }
       }
     },
     {

@@ -3,7 +3,7 @@
   "source": {
     "spec_sha256": [
       "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "2beccfd16be96095521d9164591784e84176d670e0c9676cee9aef35ca275d02"
+      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -11,7 +11,7 @@
     {
       "id": "n1-error-codes-table",
       "path": "error-codes.toml",
-      "sha256": "1efba1523bdf02a72557521554db5304eb2505cb72e0c2c8e8242d032390a50c",
+      "sha256": "dd1b06cea25bc5131213a3d77f67785e531f9b534f688b324452d9264dfbd267",
       "anchors": [
         "plan2:D-107",
         "plan2:D-114",
@@ -36,16 +36,6 @@
       "scope": "dependency",
       "needed_by": [
         "plan2:D-107"
-      ],
-      "rulings": [
-        "E02",
-        "E03",
-        "E05",
-        "E23",
-        "E24",
-        "E25",
-        "E27",
-        "E35"
       ]
     },
     {
@@ -63,9 +53,6 @@
       "scope": "dependency",
       "needed_by": [
         "plan2:D-107"
-      ],
-      "rulings": [
-        "E05"
       ]
     },
     {
@@ -165,8 +152,7 @@
         "作业的 error_code"
       ],
       "handled_as": "两码入表，记 409，提交时拒绝；作业内重核不过时用同名 error_code",
-      "resolution": "ruled",
-      "ruling": "E02"
+      "resolution": "determined"
     },
     {
       "id": "n1-q5",
@@ -193,8 +179,7 @@
         "统一用 invalid_input"
       ],
       "handled_as": "新增 5 个 invalid_memory_* 解析失败码，名字取自路径",
-      "resolution": "ruled",
-      "ruling": "E05"
+      "resolution": "determined"
     },
     {
       "id": "n1-q7",
@@ -235,8 +220,7 @@
         "作业以 service_already_registered 结束"
       ],
       "handled_as": "只收 service_already_registered，含已退役的；service_id_retired 不入表",
-      "resolution": "ruled",
-      "ruling": "E27"
+      "resolution": "determined"
     },
     {
       "id": "n1-q10",
@@ -262,8 +246,7 @@
         "保持未定"
       ],
       "handled_as": "write_deadline_exceeded 入表；development_projection_mismatch 列例外清单",
-      "resolution": "ruled",
-      "ruling": "E03"
+      "resolution": "determined"
     },
     {
       "id": "n1-q12",
@@ -327,8 +310,8 @@
         "同名码",
         "其他形式"
       ],
-      "handled_as": "接口记 evaluation.start，外显形式未定",
-      "resolution": "not_frozen"
+      "handled_as": "外显为作业终态同名码，状态类仍 409",
+      "resolution": "determined"
     },
     {
       "id": "n1-q17",
@@ -340,8 +323,8 @@
         "沿用开发通道的实例码",
         "另有码"
       ],
-      "handled_as": "未定，不为 meta.start 加列任何码",
-      "resolution": "not_frozen"
+      "handled_as": "返回开发通道的实例码",
+      "resolution": "determined"
     },
     {
       "id": "n1-q18",
@@ -357,6 +340,5 @@
       "resolution": "determined"
     }
   ],
-  "scope_note": "冻结范围口径见 plan2:D-103；逐条看 scope",
-  "ruling_note": "ruled 表示条文未写明，按授权裁决定稿，尚未并入规范"
+  "scope_note": "冻结范围口径见 plan2:D-103；逐条看 scope"
 }

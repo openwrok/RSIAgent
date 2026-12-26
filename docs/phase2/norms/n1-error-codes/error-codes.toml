@@ -251,7 +251,7 @@ http_status = 409
 condition = "现行笼统冲突；所列含同键异载荷接口"
 interfaces = ["POST /v1/tools/prepare", "POST /v1/tools/feedback", "POST /v1/tools/propose", "POST /v1/host/trace", "POST /v1/host/snapshot", "POST /v1/host/application", "POST /v1/manage/{operation}", "GET /v1/manage/jobs/{job_id}", "POST /v1/manage/jobs/{job_id}/cancel", "evaluation.start"]
 case_group = "same_key_different_payload"
-note = "jobs：事实不可展示；snapshot：快照校验；签票：来源不全或读不出"
+note = "jobs：事实不可展示；snapshot：快照；签票：来源不全，作业终态"
 
 [codes.details]
 optional = true
@@ -437,7 +437,7 @@ interfaces = ["memory.policy.disable"]
 code = "dev_channel_forbidden_formal_instance"
 http_status = 409
 condition = "该实例类型不允许开发通道"
-interfaces = ["dev.channel.enable", "optimization.step", "exploration.step", "development.edit_template.register"]
+interfaces = ["dev.channel.enable", "optimization.step", "exploration.step", "development.edit_template.register", "meta.start"]
 
 [[codes]]
 code = "dev_channel_capacity_exceeded"
@@ -827,6 +827,7 @@ code = "lineage_limit_exceeded"
 http_status = 409
 condition = "血缘代数或来源个数超限"
 interfaces = ["optimization.step", "exploration.step", "meta.start", "formal-authority-socket"]
+note = "正式套接字上的拒绝不带 details"
 
 [codes.details]
 required = ["limit_name", "limit", "actual"]
@@ -1028,7 +1029,7 @@ code = "delivery_surface_changed"
 http_status = 409
 condition = "送达环境摘要与当前不等"
 interfaces = ["evaluation.start", "formal-authority-socket", "release.canary", "release.activate", "release.rollback"]
-note = "正式套接字命令走退出码 2"
+note = "签票在作业内判为终态码；正式套接字走退出码 2"
 
 [[codes]]
 code = "delivery_environment_mismatch"

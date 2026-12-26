@@ -155,7 +155,7 @@
     }
   },
   "x-scope": "只约束新增字段；其余顶层键见现行校验器",
-  "x-pending": "条目数量与分项细分见 plan2:D-112",
+  "x-pending": "项数与分项构成规范已写明（plan2:D-112），本结构尚未编码",
   "x-limit-caps": {
     "see_rows": [
       "plan2:B-01",

@@ -8,7 +8,8 @@
   "type": "object",
   "required": [
     "source_selection_ref",
-    "revoke_watermark"
+    "revoke_watermark",
+    "replayed"
   ],
   "properties": {
     "source_selection_ref": {
@@ -21,9 +22,8 @@
       "minimum": 0
     },
     "replayed": {
-      "type": "boolean",
-      "x-note": "首次是否必带见 N5-Q05"
+      "type": "boolean"
     }
   },
-  "x-note": "记录与响应的未知键：条文未写"
+  "additionalProperties": false
 }
