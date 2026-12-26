@@ -376,7 +376,26 @@
           },
           "reserve_txn_recheck": [
             "no_stop_trial_record"
-          ]
+          ],
+          "job_errors": [
+            {
+              "when": [
+                "claim_recheck_failed"
+              ],
+              "job_state": "failed",
+              "error_code_rule": "same_as_submit",
+              "writes": 0,
+              "paid": false
+            }
+          ],
+          "claim_quota_full": {
+            "quota": [
+              "concurrent_dispatches",
+              "concurrent_optimization_jobs"
+            ],
+            "job_state": "accepted",
+            "error": null
+          }
         },
         "read_holdout": {
           "order": [

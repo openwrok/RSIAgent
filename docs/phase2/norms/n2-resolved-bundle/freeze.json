@@ -363,28 +363,28 @@
       "id": "authenticated-bundle-v4-replay-vector",
       "reason": "编译凭证序列化与重放向量未生成；归 A-1 验收，不属本包入库要求",
       "blocked_by": [
-        "凭证 v4 实现"
+        "任务 plan2:A-1；验收 plan2:A1-18"
       ]
     },
     {
       "id": "outer-record-vectors",
       "reason": "三种外层记录只给结构，无实例向量",
       "blocked_by": [
-        "外层记录实现"
+        "任务 plan2:A-1；验收 plan2:A1-18"
       ]
     },
     {
       "id": "staging-execution",
       "reason": "g5 的拒绝与 x1 的版本组合未经实现执行；由二期内核改动 PR 补真跑暂存的测试",
       "blocked_by": [
-        "V4 暂存实现"
+        "任务 plan2:A-1；验收 plan2:A1-18"
       ]
     },
     {
       "id": "dev-credential-binding-vector",
       "reason": "开发态下绑定各键的取值与固定向量未定",
       "blocked_by": [
-        "实现开发态编译路径的 PR"
+        "任务 plan2:H-2 或 plan2:A-2（开发态编译路径的 PR）；验收 plan2:LC-06a"
       ]
     }
   ],

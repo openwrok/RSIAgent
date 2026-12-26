@@ -12,7 +12,7 @@
     {
       "id": "N7-findings-kinds",
       "path": "findings-kinds.json",
-      "sha256": "d0e72131db75e23641c883cb20a7100d8dd4939d70f267119c1aacabe811393c",
+      "sha256": "7787613a44a977b5301c65b3236401ba28868c5443cc717151f747ec069fcdfb",
       "anchors": [
         "plan2:AM-54",
         "plan2:D-95",
@@ -25,9 +25,6 @@
       ],
       "target_path": "governance/findings-kinds.json",
       "status": "candidate",
-      "pending_parts": [
-        "summary_templates.others（OQ-17 不冻结）"
-      ],
       "scope": "indexed"
     },
     {
@@ -174,7 +171,7 @@
     {
       "id": "N7-s-view-cursor",
       "path": "schemas/view-cursor.schema.json",
-      "sha256": "d2b128496549fa0014df4f01d2762a7204b95a8b6668b89f4e34887f383d7a20",
+      "sha256": "cef20896bf2a02dd76e6e87f972fbe06bdcf5921d1b4372537f692d2261d3890",
       "anchors": [
         "plan2:D-69",
         "plan2:D-75",
@@ -182,9 +179,6 @@
       ],
       "target_path": "conformance-vectors/phase2/views/schemas/view-cursor.schema.json",
       "status": "candidate",
-      "pending_parts": [
-        "last_key 元素（OQ-10 不冻结）"
-      ],
       "scope": "dependency",
       "needed_by": [
         "plan2:AM-54",
@@ -646,19 +640,19 @@
     {
       "id": "N7-v-view-cursor",
       "path": "vectors/view-cursor.json",
-      "sha256": "d0b3fd85d7a7f801af3ae0f694a66fa5ac8040e0ee10cc871211fd1547551e54",
+      "sha256": "868d5f4f612e0e11f569272e7fb8b178507ff2bf1352992b1478936c038b1bd5",
       "anchors": [
         "plan2:D-69",
         "plan2:D-75",
         "plan2:H1-04"
       ],
       "target_path": "conformance-vectors/phase2/views/vectors/view-cursor.json",
-      "status": "pending",
-      "pending_parts": [
-        "filter_sha256、last_key、填充（OQ-10、OQ-15）"
-      ],
-      "scope": "extra",
-      "blocked_by": "plan2:D-103"
+      "status": "candidate",
+      "scope": "dependency",
+      "needed_by": [
+        "plan2:AM-54",
+        "plan2:D-95"
+      ]
     },
     {
       "id": "N7-views",
@@ -695,22 +689,27 @@
     {
       "id": "N7-P1",
       "reason": "diff 视图各项字段名未给出",
-      "blocked_by": "接线 diff、技能检索、作业视图的 PR（H-1 退出之前）"
+      "blocked_by": "任务 plan2:H-1（接线 PR 的首个提交）；验收 plan2:H1-04"
     },
     {
       "id": "N7-P2",
       "reason": "技能检索视图各项字段未给出",
-      "blocked_by": "接线 diff、技能检索、作业视图的 PR（H-1 退出之前）"
+      "blocked_by": "任务 plan2:H-1（接线 PR 的首个提交）；验收 plan2:H1-10"
     },
     {
       "id": "N7-P3",
       "reason": "作业视图部分键名未给出",
-      "blocked_by": "接线 diff、技能检索、作业视图的 PR（H-1 退出之前）"
+      "blocked_by": "任务 plan2:H-1（接线 PR 的首个提交）；验收 plan2:H1-04"
     },
     {
       "id": "N7-P5",
       "reason": "快照计数字段键名未给出",
-      "blocked_by": "接线记忆库视图的 PR（A-2 退出之前）"
+      "blocked_by": "任务 plan2:A-2（接线 PR 的首个提交）；验收 plan2:A2-17"
+    },
+    {
+      "id": "N7-summary-templates",
+      "reason": "各 kind 的 summary 模板表",
+      "blocked_by": "任务 plan2:H-3；验收 plan2:H3-02"
     }
   ],
   "open_questions": [
@@ -880,8 +879,8 @@
         "补定义",
         "由实现决定"
       ],
-      "handled_as": "不冻结",
-      "resolution": "not_frozen"
+      "handled_as": "原像、末键已定，见 schemas/view-cursor.schema.json；解码不合即 invalid_cursor",
+      "resolution": "determined"
     },
     {
       "id": "OQ-11",
@@ -959,8 +958,8 @@
         "无填充",
         "带填充"
       ],
-      "handled_as": "不冻结",
-      "resolution": "not_frozen"
+      "handled_as": "无填充",
+      "resolution": "determined"
     },
     {
       "id": "OQ-16",
@@ -987,8 +986,8 @@
         "补模板表",
         "由实现常量定"
       ],
-      "handled_as": "不冻结",
-      "resolution": "not_frozen"
+      "handled_as": "实现常量；约束见 findings-kinds.json，模板表随 H-3 PR",
+      "resolution": "determined"
     },
     {
       "id": "OQ-18",

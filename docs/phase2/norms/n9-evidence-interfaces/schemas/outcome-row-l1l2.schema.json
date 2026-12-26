@@ -35,21 +35,21 @@
       "type": "string",
       "minLength": 1,
       "not": {
-        "pattern": "^[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+        "pattern": "^[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000](?![\\s\\S])"
       }
     },
     "cluster_id": {
       "type": "string",
       "minLength": 1,
       "not": {
-        "pattern": "^[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+        "pattern": "^[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000](?![\\s\\S])"
       }
     },
     "arm": {
       "type": "string",
       "minLength": 1,
       "not": {
-        "pattern": "^[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+        "pattern": "^[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[\\t-\\r\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000](?![\\s\\S])"
       },
       "x-note": "取登记的臂字面值"
     },
@@ -104,7 +104,19 @@
       "minimum": 0
     },
     "usage_by_category": {
-      "x-note": "形状与键名见 OQ-06"
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "input",
+        "output"
+      ],
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "x-note": "键为 input、output 与价格快照各 category 名；快照所列类别全部在场"
     },
     "cost_usd_micros": {
       "type": [
@@ -169,13 +181,15 @@
             "type": "string"
           },
           "passed": {
-            "x-note": "类型未写"
+            "type": "boolean"
           },
           "delivered_items": {
-            "x-note": "类型见 OQ-07"
+            "type": "integer",
+            "minimum": 0
           },
           "delivered_bytes": {
-            "x-note": "类型未写"
+            "type": "integer",
+            "minimum": 0
           }
         }
       }
@@ -191,7 +205,7 @@
     },
     "host_config_paths_sha256": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
       "x-note": "同一张表各行相同；无效行同样带",
       "maxLength": 64
     }
@@ -287,10 +301,36 @@
             "not": {
               "const": null
             }
+          },
+          "usage_by_category": {
+            "not": {
+              "const": null
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "invalid_reason"
+        ],
+        "properties": {
+          "invalid_reason": {
+            "not": {
+              "const": ""
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "y": {
+            "const": null
           }
         }
       }
     }
   ],
-  "x-null": "仅无效行；见 OQ-24"
+  "x-null": "无效行：y 为 null；用量与成本列为实际值或 null；身份列与枚举列照常校验"
 }

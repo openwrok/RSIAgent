@@ -11,7 +11,7 @@
     {
       "id": "n8-cli",
       "path": "cli.json",
-      "sha256": "ea64c27856d46c8f8f6d11df4c9b14fb3f96b667c7c0a408e56b86302d073916",
+      "sha256": "b948f4ae2c33ad6050a5032ace65cc725f8ac3f0928353a69196f2340184f9c7",
       "anchors": [
         "plan2:AM-22",
         "plan2:AM-24",
@@ -58,15 +58,14 @@
     {
       "id": "n8-capture-buffer-entry-schema",
       "path": "schemas/capture-buffer-entry.schema.json",
-      "sha256": "51834097d2735acf55c59170fc3fae21bebda29e87c01ab36f8bc100d3e5d52c",
+      "sha256": "5d0cbacddd1e0c3e28545fb7aae142dc18144c4224a96d96be6857823a9f12c5",
       "anchors": [
         "plan2:AM-24",
         "plan2:RV-80"
       ],
       "target_path": "conformance-vectors/client-local-formats/schemas/capture-buffer-entry.schema.json",
-      "status": "pending",
-      "scope": "indexed",
-      "blocked_by": "n8-Q08"
+      "status": "candidate",
+      "scope": "indexed"
     },
     {
       "id": "n8-capture-id-preimage-schema",
@@ -162,7 +161,7 @@
     {
       "id": "n8-trusted-trace-submission-schema",
       "path": "schemas/trusted-trace-submission.schema.json",
-      "sha256": "61d146c35492ef559a2dd4bd720c4ea6da4ac050df144186ef21f8a7489cd5df",
+      "sha256": "1d7c7b9bdf2147a24cecced444769afdff38b819dc8845baa2c37209bef3f4b2",
       "anchors": [
         "plan2:D-97",
         "plan2:D-115",
@@ -177,7 +176,6 @@
       "target_path": "conformance-vectors/client-local-formats/schemas/trusted-trace-submission.schema.json",
       "status": "candidate",
       "pending_parts": [
-        "record.body 事件行的序列化",
         "record.body 脱敏的规则文件尚不存在"
       ],
       "scope": "indexed"
@@ -415,7 +413,7 @@
     {
       "id": "n8-trusted-trace",
       "path": "vectors/trusted-trace.json",
-      "sha256": "4a560791cb0f632684d6c7046f8f8f60720d00d8c964cb7218354be71f667df7",
+      "sha256": "33b5a9789da523836a697749d9e3d64706bab15d4172da97d9529f761d459498",
       "anchors": [
         "plan2:D-97",
         "plan2:D-115",
@@ -429,7 +427,6 @@
       "target_path": "conformance-vectors/client-local-formats/vectors/trusted-trace.json",
       "status": "candidate",
       "pending_parts": [
-        "record.body 事件行的序列化",
         "record.body 脱敏的规则文件尚不存在"
       ],
       "scope": "indexed"
@@ -445,48 +442,93 @@
       "status": "candidate",
       "sha256": "89231cf38fde17f8e06d2b676aa3c405037ebfe951190299b037c21691aaed92",
       "scope": "indexed"
+    },
+    {
+      "id": "n8-rsia.hook_compact_count.v1-schema",
+      "path": "schemas/rsia.hook_compact_count.v1.schema.json",
+      "sha256": "096bfd2cad1b76abeb8520e7f4c7e669d218369d0d2445a489a2c0370d50b3e4",
+      "anchors": [
+        "plan2:RV-76"
+      ],
+      "target_path": "conformance-vectors/client-local-formats/schemas/rsia.hook_compact_count.v1.schema.json",
+      "status": "candidate",
+      "scope": "indexed"
+    },
+    {
+      "id": "n8-rsia.hook_trace_quota.v1-schema",
+      "path": "schemas/rsia.hook_trace_quota.v1.schema.json",
+      "sha256": "7f930c18d08bbae74a16363fbe4016233ae612eaf3cb81a6d163f293ee5d1507",
+      "anchors": [
+        "plan2:RV-58"
+      ],
+      "target_path": "conformance-vectors/client-local-formats/schemas/rsia.hook_trace_quota.v1.schema.json",
+      "status": "candidate",
+      "scope": "indexed"
+    },
+    {
+      "id": "n8-capture-event-line-schema",
+      "path": "schemas/capture-event-line.schema.json",
+      "sha256": "80e46ed5f858cd2cc9d42a8ea0446b065ee37f46576f820a75d8bb37470fb065",
+      "anchors": [
+        "plan2:D-97",
+        "plan2:D-120",
+        "plan2:D-121"
+      ],
+      "target_path": "conformance-vectors/client-local-formats/schemas/capture-event-line.schema.json",
+      "status": "candidate",
+      "scope": "indexed"
+    },
+    {
+      "id": "n8-state-counters",
+      "path": "vectors/state-counters.json",
+      "sha256": "c2a533d841c87c91684cd96a6807d7654959fcf9107c574af950a7dcc1bb46d1",
+      "anchors": [
+        "plan2:RV-58",
+        "plan2:RV-76"
+      ],
+      "target_path": "conformance-vectors/client-local-formats/vectors/state-counters.json",
+      "status": "candidate",
+      "scope": "indexed"
+    },
+    {
+      "id": "n8-capture-lines",
+      "path": "vectors/capture-lines.json",
+      "sha256": "30ae13b4d8415cb2d6ed2f4dd4e962308510f07ec6997567d4e8f17f106e0b2b",
+      "anchors": [
+        "plan2:RV-80",
+        "plan2:D-120"
+      ],
+      "target_path": "conformance-vectors/client-local-formats/vectors/capture-lines.json",
+      "status": "candidate",
+      "scope": "indexed"
     }
   ],
   "pending": [
     {
       "id": "n8-P01",
       "reason": "generic 以外各工具的 mcp-config 输出格式未收录",
-      "blocked_by": "后续任务"
+      "blocked_by": "任务 plan2:P2-8；验收 plan2:A2-27"
     },
     {
       "id": "n8-P02",
       "reason": "mcp-bridge 命令面与 mcp-config 其余部分不在本任务段落内",
-      "blocked_by": "后续任务"
-    },
-    {
-      "id": "n8-P03",
-      "reason": "compact 计数文件的键名未给出",
-      "blocked_by": "n8-Q02"
-    },
-    {
-      "id": "n8-P04",
-      "reason": "轨迹提交限额计数文件的格式未给出",
-      "blocked_by": "n8-Q07"
+      "blocked_by": "任务 plan2:A-2；验收 plan2:A2-22",
+      "scope": "extra"
     },
     {
       "id": "n8-P06",
-      "reason": "轨迹事件行序列化不冻结；脱敏规则文件尚不存在",
-      "blocked_by": "n8-Q08、governance/memory-tripwire.toml"
+      "reason": "脱敏规则文件尚不存在，不冻结脱敏结果",
+      "blocked_by": "任务 plan2:P2-8（规则文件 governance/memory-tripwire.toml 随 plan2:A-1 首个 PR）；验收 plan2:A2-12"
     },
     {
       "id": "n8-P07",
       "reason": "脱敏规则文件在基线不存在，不出脱敏向量",
-      "blocked_by": "governance/memory-tripwire.toml"
+      "blocked_by": "任务 plan2:P2-8（规则文件 governance/memory-tripwire.toml 随 plan2:A-1 首个 PR）；验收 plan2:A2-12"
     },
     {
       "id": "n8-P08",
       "reason": "点名工具的钩子载荷样例未入库",
-      "blocked_by": "plan2:UV-07、plan2:P2-8"
-    },
-    {
-      "id": "n8-P10",
-      "reason": "缓冲行的形状条文未给出",
-      "blocked_by": "n8-Q08"
+      "blocked_by": "任务 plan2:P2-8（另等 plan2:UV-07）；验收 plan2:A2-12、plan2:A2-27"
     }
   ],
   "open_questions": [
@@ -513,8 +555,8 @@
         "JSON 对象",
         "纯整数文本"
       ],
-      "handled_as": "只固定文件名",
-      "resolution": "not_frozen"
+      "handled_as": "JSON 对象 {schema, n}；缺失或读不出按 0",
+      "resolution": "determined"
     },
     {
       "id": "n8-Q03",
@@ -579,8 +621,8 @@
         "实现自定",
         "合同固定"
       ],
-      "handled_as": "只固定限额值",
-      "resolution": "not_frozen"
+      "handled_as": "trace-quota.json 按工具子目录；先加后发，取不到锁不发",
+      "resolution": "determined"
     },
     {
       "id": "n8-Q08",
@@ -593,8 +635,8 @@
         "JCS",
         "固定键序"
       ],
-      "handled_as": "缓冲行 schema 改 pending；body 只用占位行",
-      "resolution": "not_frozen"
+      "handled_as": "事件行十键、缓冲行九键，均为 JCS 加 LF",
+      "resolution": "determined"
     },
     {
       "id": "n8-Q09",
@@ -960,8 +1002,8 @@
         "跳过本次发送，退出码仍为 0",
         "按服务不可用处理"
       ],
-      "handled_as": "不定；两处都不得未经脱敏就发送",
-      "resolution": "not_frozen"
+      "handled_as": "规则编进二进制；初始化失败按服务不可达处理；不得未脱敏发送",
+      "resolution": "determined"
     },
     {
       "id": "n8-Q35",

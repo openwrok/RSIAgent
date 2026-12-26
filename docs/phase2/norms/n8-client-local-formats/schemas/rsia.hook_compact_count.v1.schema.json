@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "rsia.hook_compact_count.v1",
+  "x-anchors": [
+    "plan2:RV-76"
+  ],
+  "x-container": "<session_id>.compact.json",
+  "x-note": "文件不存在或读不出按 0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "n"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.hook_compact_count.v1"
+    },
+    "n": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

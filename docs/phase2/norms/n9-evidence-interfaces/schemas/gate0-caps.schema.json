@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "rsia.gate0_caps.v1",
+  "x-anchors": [
+    "plan2:D-116",
+    "plan2:RV-106"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "registration_id",
+    "cap_in",
+    "cap_out",
+    "c_cap_usd_micros",
+    "pilot_outcomes_sha256"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.gate0_caps.v1"
+    },
+    "registration_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "cap_in": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "cap_out": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "c_cap_usd_micros": {
+      "type": "integer",
+      "minimum": 0,
+      "multipleOf": 100000
+    },
+    "pilot_outcomes_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
+    }
+  }
+}

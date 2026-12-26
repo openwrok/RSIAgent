@@ -24,7 +24,7 @@
     },
     "no_declared_max_out": "exec_profile.max_output_tokens",
     "p_in_max": "输入类单价最大值",
-    "canary": "(probe_in_tokens * p_in + probe_out_tokens * p_out) / 1e6",
+    "canary": "ceil((probe_in_tokens * p_in + probe_out_tokens * p_out) / 1e6)",
     "canary_preconditions": {
       "body_bytes_max": {
         "see": "plan2:RV-98"
@@ -49,7 +49,8 @@
   "actual_cost": "ceil(sum(count * unit_price) / 1e6); subset_fields 不计",
   "per_call_ceiling_smoke": {
     "see": "plan2:B-01",
-    "on_exceed": "refuse_dispatch"
+    "on_exceed": "refuse_dispatch",
+    "http": 429
   },
   "hard_stops": [
     {
@@ -223,5 +224,32 @@
       "escalate"
     ],
     "stop_dispatch_without_response": "先按 u 结算为 reserve 再取数"
-  }
+  },
+  "terminal_reason": [
+    {
+      "value": "completed",
+      "when": "2xx 且 usage 完整",
+      "settled_by": "usage",
+      "amount": "actual"
+    },
+    {
+      "value": "usage_incomplete",
+      "when": "2xx 且 usage 不完整",
+      "settled_by": "reserve",
+      "amount": "u"
+    },
+    {
+      "value": "http_error",
+      "when": "非 2xx",
+      "settled_by": "usage",
+      "amount": "zero"
+    },
+    {
+      "value": "no_response",
+      "when": "没有响应、停派时在途、代理重启后补行",
+      "settled_by": "reserve",
+      "amount": "u"
+    }
+  ],
+  "refused_dispatch_writes_row": false
 }

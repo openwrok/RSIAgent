@@ -10,7 +10,7 @@
   "properties": {
     "arm_run_id": {
       "type": "string",
-      "pattern": "^(cu-)?[0-9a-f]{32}$",
+      "pattern": "^(cu-)?[0-9a-f]{32}(?![\\s\\S])",
       "maxLength": 35,
       "not": {
         "pattern": "\\n"
@@ -48,7 +48,12 @@
       ]
     },
     "terminal_reason": {
-      "x-note": "取值与类型见 OQ-04"
+      "enum": [
+        "completed",
+        "usage_incomplete",
+        "http_error",
+        "no_response"
+      ]
     },
     "authorization_seq": {
       "type": "integer",
@@ -74,5 +79,87 @@
     "settled_by",
     "terminal_reason"
   ],
-  "x-append-only": true
+  "x-append-only": true,
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "terminal_reason"
+        ],
+        "properties": {
+          "terminal_reason": {
+            "const": "completed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "settled_by": {
+            "const": "usage"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "terminal_reason"
+        ],
+        "properties": {
+          "terminal_reason": {
+            "const": "usage_incomplete"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "settled_by": {
+            "const": "reserve"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "terminal_reason"
+        ],
+        "properties": {
+          "terminal_reason": {
+            "const": "http_error"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "settled_by": {
+            "const": "usage"
+          },
+          "settled_usd_micros": {
+            "const": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "terminal_reason"
+        ],
+        "properties": {
+          "terminal_reason": {
+            "const": "no_response"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "settled_by": {
+            "const": "reserve"
+          }
+        }
+      }
+    }
+  ],
+  "x-no-row": "代理拒发（429，未转发）不写派发行"
 }

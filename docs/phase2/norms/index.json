@@ -121,6 +121,16 @@
         "plan2:D-107",
         "plan2:AM-43"
       ]
+    },
+    {
+      "task": "N12",
+      "dir": "n12-promotion-chain",
+      "purpose": "首次正式晋级链的操作、记录、锚点与基线臂定义",
+      "anchors": [
+        "plan2:D-98",
+        "plan2:D-107",
+        "plan2:LC-06b"
+      ]
     }
   ],
   "segments": [
@@ -143,7 +153,8 @@
       ],
       "status": "partial",
       "pending": [
-        "n10a:N10A-P03"
+        "n10a:N10A-P03",
+        "n1:N1-P01"
       ]
     },
     {
@@ -195,10 +206,49 @@
         "n10c-formal-socket/vectors/fixed-digests.json",
         "n6-control-plane/schemas/delivery-surface.v1.schema.json",
         "n6-control-plane/schemas/delivery-surface-selection.v1.schema.json",
-        "n6-control-plane/vectors/delivery-surface.json"
+        "n6-control-plane/vectors/delivery-surface.json",
+        "n12-promotion-chain/anchor-rules.json",
+        "n12-promotion-chain/baseline-arm.json",
+        "n12-promotion-chain/digest-rules.json",
+        "n12-promotion-chain/operations.json",
+        "n12-promotion-chain/principals.json",
+        "n12-promotion-chain/schemas/evaluation-start.request.schema.json",
+        "n12-promotion-chain/schemas/evaluation-ticket.v4.schema.json",
+        "n12-promotion-chain/schemas/experiment-register.request.schema.json",
+        "n12-promotion-chain/schemas/promotion-management-job.schema.json",
+        "n12-promotion-chain/schemas/promotion-precheck.v1.schema.json",
+        "n12-promotion-chain/schemas/promotion-registration.v1.schema.json",
+        "n12-promotion-chain/schemas/protected-holdout-record.v2.schema.json",
+        "n12-promotion-chain/schemas/register-control.command.schema.json",
+        "n12-promotion-chain/schemas/registered-evaluation-control.v3.schema.json",
+        "n12-promotion-chain/vectors/baseline-arm.bundle.json",
+        "n12-promotion-chain/vectors/candidate-arm.bundle.json",
+        "n12-promotion-chain/vectors/cases.json",
+        "n12-promotion-chain/vectors/evaluation-start.job.json",
+        "n12-promotion-chain/vectors/evaluation-start.request.json",
+        "n12-promotion-chain/vectors/evaluation-ticket.v4.json",
+        "n12-promotion-chain/vectors/experiment-register.job.json",
+        "n12-promotion-chain/vectors/experiment-register.request.json",
+        "n12-promotion-chain/vectors/precheck-judgement.json",
+        "n12-promotion-chain/vectors/promotion-precheck.v1.json",
+        "n12-promotion-chain/vectors/promotion-registration.v1.json",
+        "n12-promotion-chain/vectors/register-control.command.json",
+        "n12-promotion-chain/vectors/register-control.resubmit.json",
+        "n12-promotion-chain/vectors/seed-commitment.json"
       ],
-      "status": "candidate",
-      "pending": []
+      "status": "partial",
+      "pending": [
+        "n12:N12-P04",
+        "n12:N12-P05",
+        "n12:N12-P06",
+        "n12:N12-P07",
+        "n12:N12-P08",
+        "n12:N12-P09",
+        "n12:N12-P10",
+        "n12:n12-q07",
+        "n12:n12-q08",
+        "n10c:N10C-P01"
+      ]
     },
     {
       "no": 3,
@@ -256,10 +306,8 @@
         "n4-http-routes/schemas/prepare-v2.response.schema.json",
         "n7-views-findings/findings-kinds.json"
       ],
-      "status": "partial",
-      "pending": [
-        "n7:N7-findings-kinds"
-      ]
+      "status": "candidate",
+      "pending": []
     },
     {
       "no": 5,
@@ -298,14 +346,15 @@
         "n10a-dev-channel/schemas/management-private-input.v2.schema.json",
         "n10a-dev-channel/schemas/optimization-step.v2.request.schema.json",
         "n10a-dev-channel/vectors/derivations.json",
-        "n10a-dev-channel/vectors/schema-cases.json"
+        "n10a-dev-channel/vectors/schema-cases.json",
+        "n10a-dev-channel/schemas/development-control-register.result.schema.json"
       ],
       "status": "partial",
       "pending": [
         "n10a:N10A-P01",
         "n10a:N10A-P04",
         "n10a:N10A-P05",
-        "n10a:N10A-P07"
+        "n10a:N10A-P08"
       ]
     },
     {
@@ -380,7 +429,9 @@
         "n8-client-local-formats/schemas/rsia.identities.v1.schema.json",
         "n8-client-local-formats/vectors/identity.json",
         "n5-memory-manage-ops/schemas/memory-bank-create.request.schema.json",
-        "n5-memory-manage-ops/schemas/memory-bank-configure.request.schema.json"
+        "n5-memory-manage-ops/schemas/memory-bank-configure.request.schema.json",
+        "n5-memory-manage-ops/schemas/memory-bank-create.response.schema.json",
+        "n5-memory-manage-ops/schemas/memory-bank-configure.response.schema.json"
       ],
       "status": "partial",
       "pending": [
@@ -406,15 +457,16 @@
       "files": [
         "n8-client-local-formats/schemas/trusted-trace-submission.schema.json",
         "n8-client-local-formats/schemas/rsia.capture_source_header.v1.schema.json",
-        "n8-client-local-formats/vectors/trusted-trace.json"
+        "n8-client-local-formats/vectors/trusted-trace.json",
+        "n8-client-local-formats/schemas/rsia.hook_trace_quota.v1.schema.json"
       ],
       "status": "partial",
       "pending": [
         "n8:n8-trusted-trace-submission-schema",
         "n8:n8-trusted-trace",
-        "n8:n8-P04",
         "n8:n8-P06",
-        "n8:n8-P07"
+        "n8:n8-P07",
+        "n4:N4-P9"
       ]
     },
     {
@@ -462,10 +514,10 @@
       ],
       "status": "partial",
       "pending": [
-        "n7:N7-findings-kinds",
         "n7:N7-views",
         "n7:N7-operations",
-        "n8:n8-cli"
+        "n8:n8-cli",
+        "n7:N7-summary-templates"
       ]
     },
     {
@@ -519,11 +571,8 @@
         "n9-evidence-interfaces/schemas/f1-variance-output.schema.json",
         "n9-evidence-interfaces/vectors/f1-variance.json"
       ],
-      "status": "partial",
-      "pending": [
-        "n9:N9-f1-variance-output-schema",
-        "n9:N9-f1-variance-v"
-      ]
+      "status": "candidate",
+      "pending": []
     },
     {
       "no": 16,
@@ -540,8 +589,7 @@
       ],
       "status": "partial",
       "pending": [
-        "n9:N9-metering-proxy-dispositions",
-        "n9:N9-metering-v"
+        "n9:N9-metering-proxy-dispositions"
       ]
     },
     {
@@ -629,12 +677,13 @@
         "n4-http-routes/schemas/memory-promote-scope.request.schema.json",
         "n4-http-routes/schemas/memory-promote-scope.response.schema.json",
         "n4-http-routes/schemas/memory-promotion.request.schema.json",
-        "n4-http-routes/schemas/memory-promotion.response.schema.json"
+        "n4-http-routes/schemas/memory-promotion.response.schema.json",
+        "n4-http-routes/vectors/prepare-v2-payload-hash.json",
+        "n4-http-routes/vectors/snapshot-request-digest.json"
       ],
       "status": "partial",
       "pending": [
-        "n4:N4-routes",
-        "n4:N4-P5"
+        "n4:N4-routes"
       ]
     },
     {
@@ -655,7 +704,15 @@
         "n5-memory-manage-ops/schemas/memory-policy-disable.request.schema.json",
         "n5-memory-manage-ops/schemas/memory-policy-enablement.v1.schema.json",
         "n5-memory-manage-ops/vectors/record-archive.json",
-        "n5-memory-manage-ops/vectors/policy-enablement.json"
+        "n5-memory-manage-ops/vectors/policy-enablement.json",
+        "n5-memory-manage-ops/vectors/response-constraints.json",
+        "n5-memory-manage-ops/schemas/memory-bank-archive.response.schema.json",
+        "n5-memory-manage-ops/schemas/memory-cleanup-run.result.schema.json",
+        "n5-memory-manage-ops/schemas/memory-policy-disable.response.schema.json",
+        "n5-memory-manage-ops/schemas/memory-policy-enable.response.schema.json",
+        "n5-memory-manage-ops/schemas/memory-records-archive.result.schema.json",
+        "n5-memory-manage-ops/schemas/memory-records-correct.response.schema.json",
+        "n5-memory-manage-ops/schemas/memory-taint-trace.result.schema.json"
       ],
       "status": "partial",
       "pending": [
@@ -701,12 +758,13 @@
         "n8-client-local-formats/vectors/recall-output.json",
         "n8-client-local-formats/vectors/state-filenames.json",
         "n8-client-local-formats/vectors/session-id.json",
-        "n8-client-local-formats/vectors/session-scope.json"
+        "n8-client-local-formats/vectors/session-scope.json",
+        "n8-client-local-formats/schemas/rsia.hook_compact_count.v1.schema.json",
+        "n8-client-local-formats/vectors/state-counters.json"
       ],
       "status": "partial",
       "pending": [
-        "n8:n8-cli",
-        "n8:n8-P03"
+        "n8:n8-cli"
       ]
     },
     {
@@ -725,14 +783,14 @@
         "n8-client-local-formats/vectors/capture-ids.json",
         "n8-client-local-formats/vectors/claude-code-conversion.json",
         "n8-client-local-formats/vectors/path-normalization.json",
-        "n8-client-local-formats/vectors/state-filenames.json"
+        "n8-client-local-formats/vectors/state-filenames.json",
+        "n8-client-local-formats/schemas/capture-event-line.schema.json",
+        "n8-client-local-formats/vectors/capture-lines.json"
       ],
       "status": "partial",
       "pending": [
         "n8:n8-cli",
-        "n8:n8-capture-buffer-entry-schema",
-        "n8:n8-P08",
-        "n8:n8-P10"
+        "n8:n8-P08"
       ]
     },
     {
@@ -831,7 +889,9 @@
       "files": [
         "n6-control-plane/dev-evaluators.json",
         "n9-evidence-interfaces/schemas/answer-task.schema.json",
-        "n9-evidence-interfaces/vectors/answer-compare.json"
+        "n9-evidence-interfaces/vectors/answer-compare.json",
+        "n10a-dev-channel/schemas/pool-owners-entry.v1.schema.json",
+        "n10a-dev-channel/vectors/pool-owners.example.toml"
       ],
       "status": "candidate",
       "pending": []
@@ -863,12 +923,11 @@
         "plan2:AM-32"
       ],
       "files": [
-        "n5-memory-manage-ops/vectors/echo-stripping.json"
+        "n5-memory-manage-ops/vectors/echo-stripping.json",
+        "n5-memory-manage-ops/schemas/echo-spans.schema.json"
       ],
-      "status": "partial",
-      "pending": [
-        "n5:N5-P05"
-      ]
+      "status": "candidate",
+      "pending": []
     },
     {
       "no": 33,
@@ -883,7 +942,8 @@
         "n9-evidence-interfaces/gate0-registration.delta.json",
         "n9-evidence-interfaces/schemas/registration-delta.schema.json",
         "n9-evidence-interfaces/vectors/canary-probe-set.json",
-        "n9-evidence-interfaces/schemas/canary-probe-set.schema.json"
+        "n9-evidence-interfaces/schemas/canary-probe-set.schema.json",
+        "n9-evidence-interfaces/schemas/gate0-caps.schema.json"
       ],
       "status": "partial",
       "pending": [
@@ -928,7 +988,6 @@
       ],
       "status": "partial",
       "pending": [
-        "n9:P-07",
         "n10a:N10A-P02",
         "n10b:improver-output-contract-text",
         "n10b:a4-task-catalog",
@@ -936,7 +995,9 @@
         "n10b:meta-stream-sampler-vector",
         "n10b:replay-score-recompute",
         "n10b:meta-trial-capacity",
-        "n10b:meta-registration-supplement-budget"
+        "n10b:open-world-parent-order",
+        "n10b:technique-world-input-checks",
+        "n10b:exploration-step-error-details"
       ]
     },
     {
@@ -961,14 +1022,13 @@
         "n9-evidence-interfaces/schemas/call-unit-id-preimage.schema.json",
         "n9-evidence-interfaces/schemas/call-unit-outcome-keys.schema.json",
         "n9-evidence-interfaces/vectors/call-unit-id.json",
-        "n9-evidence-interfaces/vectors/call-unit-outcome.json"
+        "n9-evidence-interfaces/vectors/call-unit-outcome.json",
+        "n9-evidence-interfaces/schemas/cluster-pool-verify.schema.json",
+        "n9-evidence-interfaces/vectors/pool-verify.json"
       ],
       "status": "partial",
       "pending": [
-        "n9:N9-pool-verify-contract",
-        "n9:N9-dispatch-record-schema",
-        "n9:N9-outcome-row-schema",
-        "n9:P-04"
+        "n9:N9-outcome-row-schema"
       ]
     },
     {
@@ -1005,10 +1065,8 @@
         "n9-evidence-interfaces/vectors/gate0-authorization-review.json",
         "n9-evidence-interfaces/vectors/dispatch-prior.json"
       ],
-      "status": "partial",
-      "pending": [
-        "n9:N9-budget-authorization-reauth-schema"
-      ]
+      "status": "candidate",
+      "pending": []
     }
   ],
   "closure": [
@@ -1020,7 +1078,7 @@
         "plan2:D-113"
       ],
       "status": "not_met",
-      "reason": "5 段重写稿的定义已入本包；规范里这 5 段仍标待审定。",
+      "reason": "索引内 5 段仍标待审定。缺：逐段审定记录、写回标记、对改后正文新摘要的批准。",
       "tasks": [
         "N10a",
         "N10b",
@@ -1034,7 +1092,7 @@
         "plan2:D-103"
       ],
       "status": "partial",
-      "reason": "范围只含索引内段落的接口；部分视图与管理响应仍缺。",
+      "reason": "索引内段落的请求与响应结构已入本包；要靠实现才能出的项见移交表。缺：审定未做，open_rulings 所列未定。",
       "tasks": [
         "N4",
         "N5",
@@ -1044,7 +1102,8 @@
         "N9",
         "N10a",
         "N10b",
-        "N10c"
+        "N10c",
+        "N12"
       ]
     },
     {
@@ -1054,7 +1113,7 @@
         "plan2:D-107"
       ],
       "status": "partial",
-      "reason": "候选表已有；个别情形返什么码未定，尚未落到目标路径。",
+      "reason": "候选表已含本轮定下的码。缺：尚未落到目标路径 governance/error-codes.toml；另有几项判定与取值等条文补漏批准（n1:N1-P01）。",
       "tasks": [
         "N1"
       ]
@@ -1067,7 +1126,7 @@
         "plan2:D-113"
       ],
       "status": "partial",
-      "reason": "已有候选命令表与结构；前置与后继状态未逐条写成机器可读项，尚未审定。",
+      "reason": "已有候选命令表与结构。缺：前置与后继状态未逐条写成机器可读项，尚未审定；另有几个取值与一个响应键等条文补漏批准。",
       "tasks": [
         "N10c"
       ]
@@ -1079,8 +1138,8 @@
         "plan2:D-107",
         "plan2:A1-18"
       ],
-      "status": "partial",
-      "reason": "结构与固定向量均为候选；外层记录的实例向量仍缺。",
+      "status": "met",
+      "reason": "结构与固定向量为候选；外层记录等实例向量按移交处理，不属本项。",
       "tasks": [
         "N2"
       ]
@@ -1103,9 +1162,11 @@
         "plan2:D-98",
         "plan2:P0-9"
       ],
-      "status": "not_met",
-      "reason": "本包只列了相关拒绝码，没有这两个操作的请求与响应结构。",
-      "tasks": []
+      "status": "partial",
+      "reason": "暂存之后三个操作的请求、作业结果与调用次序已有候选定义。缺：调用次序的补充等条文补漏批准；实现侧向量见 n12 的 pending。",
+      "tasks": [
+        "N12"
+      ]
     },
     {
       "item": "晋级链缺口二：批准所需的锚点证据",
@@ -1113,9 +1174,11 @@
         "plan2:D-98",
         "plan2:P0-9"
       ],
-      "status": "not_met",
-      "reason": "本包没有相应定义。",
-      "tasks": []
+      "status": "partial",
+      "reason": "锚点规则、预检记录与晋级登记结构已有候选定义和向量。缺：锚点种子是否读取、执行次数两处等条文补漏批准。",
+      "tasks": [
+        "N12"
+      ]
     },
     {
       "item": "晋级链缺口三：正式基线臂",
@@ -1124,9 +1187,11 @@
         "plan2:D-86",
         "plan2:P0-9"
       ],
-      "status": "not_met",
-      "reason": "本包没有相应定义。",
-      "tasks": []
+      "status": "partial",
+      "reason": "已有基线臂定义与两臂向量。缺：基线包摘要改在登记时核对，等条文补漏批准。",
+      "tasks": [
+        "N12"
+      ]
     },
     {
       "item": "晋级链缺口四：提案人身份的对应",
@@ -1135,10 +1200,11 @@
         "plan2:D-58",
         "plan2:P0-9"
       ],
-      "status": "partial",
-      "reason": "已有：开发控制里提案人对应哪个身份（n10a）。缺：正式链上由谁提交、由谁执行并记为提案人，没有机器可读定义。",
+      "status": "met",
+      "reason": "四个 actor 与认证主体的对应、提交者与执行者分离已有候选定义。",
       "tasks": [
-        "N10a"
+        "N10a",
+        "N12"
       ]
     },
     {
@@ -1167,7 +1233,16 @@
         "plan2:P0-9"
       ],
       "status": "other_window",
-      "reason": "不在这十二个任务与本索引的写入范围内。",
+      "reason": "不在本包各任务与本索引的写入范围内。",
+      "tasks": []
+    },
+    {
+      "item": "跨厂商机器复核",
+      "anchors": [
+        "plan2:P0-9"
+      ],
+      "status": "not_met",
+      "reason": "尚未做；它是关闭条件之一。",
       "tasks": []
     }
   ],
@@ -1187,182 +1262,23 @@
   ],
   "open_rulings": [
     {
-      "id": "OR-20",
-      "state": "under_review",
-      "question": "幂等负载与快照请求摘要的原像怎样规范化？",
-      "ids": [
-        "n4:N4-Q09"
-      ],
-      "blocks": [
-        "n4:N4-P5"
-      ]
-    },
-    {
-      "id": "OR-21",
-      "state": "under_review",
-      "question": "归一化正则的边界情形以什么为准？",
-      "ids": [
-        "n5:N5-Q09"
-      ],
-      "blocks": [
-        "n5:N5-P07"
-      ]
-    },
-    {
-      "id": "OR-22",
-      "state": "under_review",
-      "question": "回声偏移记录有哪些字段？",
-      "ids": [
-        "n5:N5-Q13"
-      ],
-      "blocks": [
-        "n5:N5-P05"
-      ]
-    },
-    {
-      "id": "OR-23",
-      "state": "under_review",
-      "question": "视图游标的过滤摘要、末键编码与填充怎么定？",
-      "ids": [
-        "n7:OQ-10",
-        "n7:OQ-15"
-      ],
-      "blocks": [
-        "n7:N7-s-view-cursor"
-      ]
-    },
-    {
-      "id": "OR-24",
-      "state": "under_review",
-      "question": "各类发现的摘要模板与百分比取整是什么？",
-      "ids": [
-        "n7:OQ-17"
-      ],
-      "blocks": [
-        "n7:N7-findings-kinds"
-      ]
-    },
-    {
-      "id": "OR-25",
-      "state": "under_review",
-      "question": "压缩计数文件用什么键名？",
-      "ids": [
-        "n8:n8-Q02"
-      ],
-      "blocks": [
-        "n8:n8-P03"
-      ]
-    },
-    {
-      "id": "OR-26",
-      "state": "under_review",
-      "question": "轨迹提交限额计数文件的名称与格式是什么？",
-      "ids": [
-        "n8:n8-Q07"
-      ],
-      "blocks": [
-        "n8:n8-P04"
-      ]
-    },
-    {
-      "id": "OR-27",
-      "state": "under_review",
-      "question": "事件行与缓冲行怎样序列化？",
-      "ids": [
-        "n8:n8-Q08"
-      ],
-      "blocks": [
-        "n8:n8-P06",
-        "n8:n8-P10",
-        "n8:n8-capture-buffer-entry-schema",
-        "n8:n8-trusted-trace-submission-schema"
-      ]
-    },
-    {
-      "id": "OR-28",
-      "state": "under_review",
-      "question": "脱敏规则文件缺失或读不出时怎样处置？",
-      "ids": [
-        "n8:n8-Q34"
-      ],
-      "blocks": []
-    },
-    {
-      "id": "OR-29",
-      "state": "under_review",
-      "question": "F1 换算的双精度容差、进位精度与常量精度怎么定？",
-      "ids": [
-        "n9:OQ-01",
-        "n9:OQ-02"
-      ],
-      "blocks": [
-        "n9:N9-f1-variance-output-schema",
-        "n9:N9-f1-variance-v"
-      ]
-    },
-    {
-      "id": "OR-30",
-      "state": "under_review",
-      "question": "派发行的终止原因取哪些值，非 2xx 行按什么结算？",
-      "ids": [
-        "n9:OQ-04"
-      ],
-      "blocks": [
-        "n9:P-04",
-        "n9:N9-dispatch-record-schema"
-      ]
-    },
-    {
       "id": "OR-31",
       "state": "under_review",
-      "question": "用量分类、子任务字段、两类异常与无效行的列怎么定？",
+      "question": "两类异常请求在结局行里记不记、用什么列？L1、L2 行随之（等条文补漏批准）",
       "ids": [
-        "n9:OQ-06",
-        "n9:OQ-07",
         "n9:OQ-08",
-        "n9:OQ-24"
+        "n9:N9-outcome-row-l1l2-schema"
       ],
       "blocks": [
-        "n9:N9-outcome-row-schema"
-      ]
-    },
-    {
-      "id": "OR-32",
-      "state": "under_review",
-      "question": "金丝雀预留怎样取整，烟测拒发返什么状态码？",
-      "ids": [
-        "n9:OQ-21"
-      ],
-      "blocks": [
-        "n9:N9-metering-v"
-      ]
-    },
-    {
-      "id": "OR-33",
-      "state": "under_review",
-      "question": "入池验证结果文件是什么结构，失败时是否写出？",
-      "ids": [
-        "n9:OQ-13"
-      ],
-      "blocks": [
-        "n9:N9-pool-verify-contract"
-      ]
-    },
-    {
-      "id": "OR-34",
-      "state": "under_review",
-      "question": "计费范围条目的取值、唯一性与顺序怎么定？",
-      "ids": [
-        "n9:OQ-14"
-      ],
-      "blocks": [
-        "n9:N9-budget-authorization-reauth-schema"
+        "n9:N9-outcome-row-schema",
+        "n9:N9-metering-proxy-dispositions",
+        "n9:N9-outcome-row-l1l2-schema"
       ]
     },
     {
       "id": "OR-35",
       "state": "under_review",
-      "question": "缩小的容量上限用什么作用域与键名？",
+      "question": "缩小容量上限的事件项指哪个键？（等条文补漏批准）",
       "ids": [
         "n9:OQ-16"
       ],
@@ -1372,16 +1288,424 @@
       ]
     },
     {
-      "id": "OR-36",
+      "id": "OR-37",
       "state": "under_review",
-      "question": "钩子摘要的字符集与仓级基线字段的含义是什么？",
+      "question": "作业记录的名额明细放在哪个字段？（等条文补漏批准）",
       "ids": [
-        "n9:OQ-17",
-        "n9:OQ-18b"
+        "n10b:exploration-step-error-details",
+        "n12:N12-P09"
       ],
       "blocks": [
-        "n9:N9-gate0-registration-delta"
+        "n10b:exploration-step-error-details"
       ]
+    },
+    {
+      "id": "OR-38",
+      "state": "under_review",
+      "question": "开发通道实例上的样本拒绝按什么判，装载与服务运行怎样认定？另含两个步骤输入字段值、三个正式状态冲突取值、三个生产者的同键处置（等条文补漏批准）",
+      "ids": [
+        "n1:N1-P01",
+        "n4:N4-P9",
+        "n10a:N10A-P08",
+        "n12:N12-P06"
+      ],
+      "blocks": [
+        "n1:N1-P01",
+        "n4:N4-P9",
+        "n10a:N10A-P08",
+        "n12:N12-P06"
+      ]
+    },
+    {
+      "id": "OR-39",
+      "state": "under_review",
+      "question": "基线包摘要改在登记时核对，评分方从哪里取得？另含三个状态冲突取值与状态查询的返回说明（等条文补漏批准）",
+      "ids": [
+        "n12:N12-P07",
+        "n10c:N10C-P01"
+      ],
+      "blocks": [
+        "n12:N12-P07",
+        "n10c:N10C-P01"
+      ]
+    },
+    {
+      "id": "OR-40",
+      "state": "under_review",
+      "question": "正式命令次序里两个服务操作与烟测计费域怎样排？（等条文补漏批准）",
+      "ids": [
+        "n12:N12-P08"
+      ],
+      "blocks": [
+        "n12:N12-P08"
+      ]
+    },
+    {
+      "id": "OR-41",
+      "state": "under_review",
+      "question": "锚点种子是否读取，锚点执行次数与总次数是什么关系？（等条文补漏批准）",
+      "ids": [
+        "n12:n12-q07",
+        "n12:n12-q08",
+        "n12:N12-P10"
+      ],
+      "blocks": [
+        "n12:N12-P10"
+      ]
+    },
+    {
+      "id": "OR-42",
+      "state": "under_review",
+      "question": "开世界时的父授权名额判在哪一步，技能世界另核哪两项输入？（等条文补漏批准）",
+      "ids": [
+        "n10b:open-world-parent-order",
+        "n10b:technique-world-input-checks"
+      ],
+      "blocks": [
+        "n10b:open-world-parent-order",
+        "n10b:technique-world-input-checks"
+      ]
+    }
+  ],
+  "handover": [
+    {
+      "task": [
+        "A-1"
+      ],
+      "acceptance": [
+        "A1-18"
+      ],
+      "package": "n2-resolved-bundle",
+      "id": "authenticated-bundle-v4-replay-vector"
+    },
+    {
+      "task": [
+        "A-1"
+      ],
+      "acceptance": [
+        "A1-18"
+      ],
+      "package": "n2-resolved-bundle",
+      "id": "outer-record-vectors"
+    },
+    {
+      "task": [
+        "A-1"
+      ],
+      "acceptance": [
+        "A1-18"
+      ],
+      "package": "n2-resolved-bundle",
+      "id": "staging-execution"
+    },
+    {
+      "task": [
+        "H-2",
+        "A-2"
+      ],
+      "acceptance": [
+        "LC-06a"
+      ],
+      "package": "n2-resolved-bundle",
+      "id": "dev-credential-binding-vector"
+    },
+    {
+      "task": [
+        "P2-8"
+      ],
+      "acceptance": [
+        "A2-28"
+      ],
+      "package": "n3-host-adapter",
+      "id": "n3-P01"
+    },
+    {
+      "task": [
+        "P2-8"
+      ],
+      "acceptance": [
+        "A2-28"
+      ],
+      "package": "n3-host-adapter",
+      "id": "n3-P02"
+    },
+    {
+      "task": [
+        "P2-8"
+      ],
+      "acceptance": [
+        "A2-27"
+      ],
+      "package": "n8-client-local-formats",
+      "id": "n8-P01"
+    },
+    {
+      "task": [
+        "A-2"
+      ],
+      "acceptance": [
+        "A2-22"
+      ],
+      "package": "n8-client-local-formats",
+      "id": "n8-P02"
+    },
+    {
+      "task": [
+        "P2-8",
+        "A-1"
+      ],
+      "acceptance": [
+        "A2-12"
+      ],
+      "package": "n8-client-local-formats",
+      "id": "n8-P06"
+    },
+    {
+      "task": [
+        "P2-8",
+        "A-1"
+      ],
+      "acceptance": [
+        "A2-12"
+      ],
+      "package": "n8-client-local-formats",
+      "id": "n8-P07"
+    },
+    {
+      "task": [
+        "P2-8"
+      ],
+      "acceptance": [
+        "A2-12",
+        "A2-27"
+      ],
+      "package": "n8-client-local-formats",
+      "id": "n8-P08"
+    },
+    {
+      "task": [
+        "A-2"
+      ],
+      "acceptance": [
+        "A2-16"
+      ],
+      "package": "n4-http-routes",
+      "id": "N4-P1"
+    },
+    {
+      "task": [
+        "H-2",
+        "A-2"
+      ],
+      "acceptance": [
+        "LC-06a"
+      ],
+      "package": "n10a-dev-channel",
+      "id": "N10A-P01"
+    },
+    {
+      "task": [
+        "P2-10"
+      ],
+      "acceptance": [
+        "A4-11"
+      ],
+      "package": "n10a-dev-channel",
+      "id": "N10A-P02"
+    },
+    {
+      "task": [
+        "H-2",
+        "A-2"
+      ],
+      "acceptance": [
+        "LC-06a"
+      ],
+      "package": "n10a-dev-channel",
+      "id": "N10A-P03"
+    },
+    {
+      "task": [
+        "A-3"
+      ],
+      "acceptance": [
+        "LC-06c"
+      ],
+      "package": "n10a-dev-channel",
+      "id": "N10A-P04"
+    },
+    {
+      "task": [
+        "P2-10"
+      ],
+      "acceptance": [
+        "A4-11"
+      ],
+      "package": "n10b-meta-trial",
+      "id": "compiler-derivation-vectors"
+    },
+    {
+      "task": [
+        "P2-10"
+      ],
+      "acceptance": [
+        "A4-02"
+      ],
+      "package": "n10b-meta-trial",
+      "id": "meta-stream-sampler-vector"
+    },
+    {
+      "task": [
+        "P2-10"
+      ],
+      "acceptance": [
+        "A4-04"
+      ],
+      "package": "n10b-meta-trial",
+      "id": "replay-score-recompute"
+    },
+    {
+      "task": [
+        "P2-10"
+      ],
+      "acceptance": [
+        "A4-02"
+      ],
+      "package": "n10b-meta-trial",
+      "id": "a4-task-catalog"
+    },
+    {
+      "task": [
+        "P2-10"
+      ],
+      "acceptance": [],
+      "package": "n10b-meta-trial",
+      "id": "meta-trial-capacity",
+      "acceptance_note": "A4 机制项阶段退出"
+    },
+    {
+      "task": [
+        "P2-10"
+      ],
+      "acceptance": [
+        "A4-04"
+      ],
+      "package": "n10b-meta-trial",
+      "id": "improver-output-contract-text"
+    },
+    {
+      "task": [
+        "H-2"
+      ],
+      "acceptance": [
+        "H2-13"
+      ],
+      "package": "n6-control-plane",
+      "id": "output-contract-text"
+    },
+    {
+      "task": [
+        "A-1"
+      ],
+      "acceptance": [
+        "A1-07",
+        "A1-08"
+      ],
+      "package": "n5-memory-manage-ops",
+      "id": "N5-P02"
+    },
+    {
+      "task": [
+        "A-1"
+      ],
+      "acceptance": [
+        "A1-07"
+      ],
+      "package": "n5-memory-manage-ops",
+      "id": "N5-P03"
+    },
+    {
+      "task": [
+        "A-1"
+      ],
+      "acceptance": [
+        "A1-07",
+        "A1-08"
+      ],
+      "package": "n5-memory-manage-ops",
+      "id": "N5-P07"
+    },
+    {
+      "task": [
+        "H-1"
+      ],
+      "acceptance": [
+        "H1-04"
+      ],
+      "package": "n7-views-findings",
+      "id": "N7-P1"
+    },
+    {
+      "task": [
+        "H-1"
+      ],
+      "acceptance": [
+        "H1-10"
+      ],
+      "package": "n7-views-findings",
+      "id": "N7-P2"
+    },
+    {
+      "task": [
+        "H-1"
+      ],
+      "acceptance": [
+        "H1-04"
+      ],
+      "package": "n7-views-findings",
+      "id": "N7-P3"
+    },
+    {
+      "task": [
+        "A-2"
+      ],
+      "acceptance": [
+        "A2-17"
+      ],
+      "package": "n7-views-findings",
+      "id": "N7-P5"
+    },
+    {
+      "task": [
+        "H-3"
+      ],
+      "acceptance": [
+        "H3-02"
+      ],
+      "package": "n7-views-findings",
+      "id": "N7-summary-templates"
+    },
+    {
+      "task": [
+        "P2-7"
+      ],
+      "acceptance": [
+        "H2-12",
+        "A3-11"
+      ],
+      "package": "n12-promotion-chain",
+      "id": "N12-P04"
+    },
+    {
+      "task": [
+        "P2-7"
+      ],
+      "acceptance": [
+        "H2-12",
+        "LC-06b"
+      ],
+      "package": "n12-promotion-chain",
+      "id": "N12-P05"
     }
   ]
 }

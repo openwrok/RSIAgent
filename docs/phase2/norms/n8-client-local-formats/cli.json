@@ -188,7 +188,8 @@
           "generic": "post_compact"
         },
         "network": false,
-        "stdout": ""
+        "stdout": "",
+        "file_schema": "schemas/rsia.hook_compact_count.v1.schema.json"
       },
       "no_prompt_host": {
         "memory_mode": "recent",
@@ -240,7 +241,7 @@
         ],
         "persist_before_redaction": false,
         "reason": "goal 会被服务端存库",
-        "rules_file_unavailable": "处置未定（n8-Q34）；不得未经脱敏就发送"
+        "rules_load": "规则在构建时编进二进制；初始化失败按服务不可达处理；任何情况下不得未脱敏发送"
       },
       "single_part_calls": {
         "sequential": true,
@@ -566,7 +567,7 @@
             }
           },
           "lines": "头行之后本批事件，每行一个 JSON 对象",
-          "line_serialization": "未冻结：n8-Q08",
+          "line_serialization": "JCS 加换行，见 schemas/capture-event-line.schema.json；缓冲行见 schemas/capture-buffer-entry.schema.json",
           "control_chars": "按 JSON 转义，不另清除",
           "steps": [
             {
@@ -596,11 +597,16 @@
             "excerpt_end": "body 长度"
           },
           "source_digest_over": "整个 body",
-          "rules_file_unavailable": "处置未定（n8-Q34）；不得未经脱敏就发送"
+          "rules_load": "规则在构建时编进二进制；初始化失败按服务不可达处理；任何情况下不得未脱敏发送"
         },
         "only_outcome": "success",
         "parent_family": "rsia-capture-sessions",
-        "diagnosis": "不带"
+        "diagnosis": "不带",
+        "quota_file": {
+          "path": "<state-dir>/<tool>/trace-quota.json",
+          "schema": "schemas/rsia.hook_trace_quota.v1.schema.json",
+          "vectors": "vectors/state-counters.json"
+        }
       },
       "flush_threshold": {
         "events": 1500,

@@ -5632,6 +5632,133 @@
       ]
     },
     {
+      "schema": "schemas/development-control-register.result.schema.json",
+      "positives": [
+        {
+          "name": "ok",
+          "instance": {
+            "result": "development_control_registered",
+            "control_id": "control-vec",
+            "control_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      ],
+      "negatives": [
+        {
+          "violates": "/type",
+          "base": "ok",
+          "op": "root",
+          "at": "",
+          "value": 1
+        },
+        {
+          "violates": "/additionalProperties",
+          "base": "ok",
+          "op": "add",
+          "at": "/zz_unknown",
+          "value": 1
+        },
+        {
+          "violates": "/required/0",
+          "base": "ok",
+          "op": "delete",
+          "at": "/result"
+        },
+        {
+          "violates": "/required/1",
+          "base": "ok",
+          "op": "delete",
+          "at": "/control_id"
+        },
+        {
+          "violates": "/required/2",
+          "base": "ok",
+          "op": "delete",
+          "at": "/control_digest"
+        },
+        {
+          "violates": "/properties/result/const",
+          "base": "ok",
+          "op": "set",
+          "at": "/result",
+          "value": "control_registered"
+        },
+        {
+          "violates": "/properties/control_id/minLength",
+          "base": "ok",
+          "op": "set",
+          "at": "/control_id",
+          "value": ""
+        },
+        {
+          "violates": "/properties/control_id/maxLength",
+          "base": "ok",
+          "op": "set",
+          "at": "/control_id",
+          "also_remove": "/properties/control_id/x-maxBytes",
+          "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:h:http"
+        },
+        {
+          "violates": "/properties/control_id/x-maxBytes",
+          "base": "ok",
+          "op": "set",
+          "at": "/control_id",
+          "also_remove": "/properties/control_id/maxLength",
+          "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:h:http"
+        },
+        {
+          "violates": "/properties/control_id/not",
+          "base": "ok",
+          "op": "set",
+          "at": "/control_id",
+          "value": "  "
+        },
+        {
+          "violates": "/properties/control_digest/type",
+          "base": "ok",
+          "op": "set",
+          "at": "/control_digest",
+          "value": 65
+        },
+        {
+          "violates": "/properties/control_digest/pattern",
+          "base": "ok",
+          "op": "set",
+          "at": "/control_digest",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      ],
+      "named_negatives": [
+        {
+          "name": "partial_commit_tag",
+          "base": "ok",
+          "op": "set",
+          "at": "/result",
+          "value": "control_registered"
+        },
+        {
+          "name": "uppercase_digest",
+          "base": "ok",
+          "op": "set",
+          "at": "/control_digest",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "name": "missing_digest",
+          "base": "ok",
+          "op": "delete",
+          "at": "/control_digest"
+        },
+        {
+          "name": "trailing_newline",
+          "base": "ok",
+          "op": "set",
+          "at": "/control_digest",
+          "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+        }
+      ]
+    },
+    {
       "schema": "schemas/development-edit-template-register.bind.request.schema.json",
       "positives": [
         {
@@ -11700,6 +11827,132 @@
           "op": "set",
           "at": "/parent/candidate_id",
           "value": "cand_00000000000000000000000000000000\n"
+        }
+      ]
+    },
+    {
+      "schema": "schemas/pool-owners-entry.v1.schema.json",
+      "positives": [
+        {
+          "name": "assisted",
+          "instance": {
+            "author": "example-author",
+            "ai_assisted": true,
+            "ai_tool_vendors": [
+              "example-vendor"
+            ]
+          }
+        },
+        {
+          "name": "not_assisted",
+          "instance": {
+            "ai_assisted": false,
+            "ai_tool_vendors": []
+          }
+        },
+        {
+          "name": "other_pool_without_ai_keys",
+          "instance": {
+            "author": "example-author",
+            "reviewer": "example-reviewer"
+          }
+        }
+      ],
+      "negatives": [
+        {
+          "violates": "/type",
+          "base": "assisted",
+          "op": "root",
+          "at": "",
+          "value": 1
+        },
+        {
+          "violates": "/properties/ai_assisted/type",
+          "base": "assisted",
+          "op": "set",
+          "at": "/ai_assisted",
+          "value": "yes"
+        },
+        {
+          "violates": "/properties/ai_tool_vendors/type",
+          "base": "assisted",
+          "op": "set",
+          "at": "/ai_tool_vendors",
+          "value": "example-vendor"
+        },
+        {
+          "violates": "/properties/ai_tool_vendors/items/type",
+          "base": "assisted",
+          "op": "set",
+          "at": "/ai_tool_vendors/0",
+          "value": 65
+        },
+        {
+          "violates": "/properties/ai_tool_vendors/items/minLength",
+          "base": "assisted",
+          "op": "set",
+          "at": "/ai_tool_vendors/0",
+          "value": ""
+        },
+        {
+          "violates": "/properties/ai_tool_vendors/uniqueItems",
+          "base": "assisted",
+          "op": "set",
+          "at": "/ai_tool_vendors",
+          "value": [
+            "example-vendor",
+            "example-vendor"
+          ]
+        },
+        {
+          "violates": "/dependentRequired",
+          "base": "not_assisted",
+          "op": "delete",
+          "at": "/ai_assisted"
+        },
+        {
+          "violates": "/dependentRequired",
+          "base": "assisted",
+          "op": "delete",
+          "at": "/ai_tool_vendors"
+        },
+        {
+          "violates": "/then/properties/ai_tool_vendors/minItems",
+          "base": "assisted",
+          "op": "set",
+          "at": "/ai_tool_vendors",
+          "value": []
+        },
+        {
+          "violates": "/else/properties/ai_tool_vendors/maxItems",
+          "base": "not_assisted",
+          "op": "set",
+          "at": "/ai_tool_vendors",
+          "value": [
+            "example-vendor"
+          ]
+        }
+      ],
+      "named_negatives": [
+        {
+          "name": "assisted_as_text",
+          "base": "assisted",
+          "op": "set",
+          "at": "/ai_assisted",
+          "value": "yes"
+        },
+        {
+          "name": "vendors_not_list",
+          "base": "assisted",
+          "op": "set",
+          "at": "/ai_tool_vendors",
+          "value": "example-vendor"
+        },
+        {
+          "name": "missing_vendors",
+          "base": "assisted",
+          "op": "delete",
+          "at": "/ai_tool_vendors"
         }
       ]
     }

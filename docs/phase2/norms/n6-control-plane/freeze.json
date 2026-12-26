@@ -350,7 +350,7 @@
     {
       "id": "output-contract-text",
       "reason": "固定文字未给出",
-      "blocked_by": "implementation constant"
+      "blocked_by": "任务 plan2:H-2（常量 OUTPUT_CONTRACT_V1）；验收 plan2:H2-13"
     }
   ],
   "open_questions": [

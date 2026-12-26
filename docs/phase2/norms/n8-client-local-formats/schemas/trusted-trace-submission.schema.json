@@ -21,7 +21,6 @@
   ],
   "x-note": "capture 产出的取值面；不是路由全集",
   "x-pending-parts": [
-    "record.body 事件行的序列化",
     "record.body 脱敏的规则文件尚不存在"
   ],
   "type": "object",
@@ -52,7 +51,7 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^strace-[0-9a-f]{32}$",
+          "pattern": "^strace-[0-9a-f]{32}(?![\\s\\S])",
           "maxLength": 39
         },
         "body": {
@@ -100,7 +99,7 @@
       "properties": {
         "run_id": {
           "type": "string",
-          "pattern": "^strace-[0-9a-f]{32}$",
+          "pattern": "^strace-[0-9a-f]{32}(?![\\s\\S])",
           "maxLength": 39
         },
         "parent_family": {
@@ -108,7 +107,7 @@
         },
         "source_digest": {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
           "maxLength": 64
         },
         "purpose": {

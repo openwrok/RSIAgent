@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "development-control-register.result",
+  "x-anchors": [
+    "plan2:D-123",
+    "plan2:D-58"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "result",
+    "control_id",
+    "control_digest"
+  ],
+  "properties": {
+    "result": {
+      "const": "development_control_registered"
+    },
+    "control_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "not": {
+        "pattern": "[^A-Za-z0-9_.:-]"
+      }
+    },
+    "control_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
+    }
+  }
+}

@@ -173,7 +173,7 @@
     {
       "id": "N4-schema-memory-snapshot.request",
       "path": "schemas/memory-snapshot.request.schema.json",
-      "sha256": "ef2bef888719e366e17534b004940130b3f4066074b3a6fea755d0dfa29a2a63",
+      "sha256": "5f883893f9f540d9184628ac13d19271df1b07e88407d4f2535c83f7c301b140",
       "anchors": [
         "plan2:RV-61",
         "plan2:RV-68"
@@ -197,7 +197,7 @@
     {
       "id": "N4-schema-prepare-v2.request",
       "path": "schemas/prepare-v2.request.schema.json",
-      "sha256": "a4bb5e31ce7b742fba8f6295a7bbf5b0c45451df67382fa5b55c183976a30e7e",
+      "sha256": "13a31841ec4900a768c15673327a4d5bde617a8d859ba374e464dc6ddf238830",
       "anchors": [
         "plan2:AM-12",
         "plan2:AM-17",
@@ -292,23 +292,42 @@
       "target_path": "conformance-vectors/phase2/http/derivations.json",
       "status": "candidate",
       "scope": "indexed"
+    },
+    {
+      "id": "N4-vectors-prepare-v2-payload-hash",
+      "path": "vectors/prepare-v2-payload-hash.json",
+      "sha256": "2b7f5d868d66550641b8ab4ba902bc79af5adf7828450bb9b9810cdc123f479e",
+      "anchors": [
+        "plan2:D-64"
+      ],
+      "target_path": "conformance-vectors/phase2/http/prepare-v2-payload-hash.json",
+      "status": "candidate",
+      "scope": "indexed"
+    },
+    {
+      "id": "N4-vectors-snapshot-request-digest",
+      "path": "vectors/snapshot-request-digest.json",
+      "sha256": "54a2616a4be027bdfac0a0b4ddd15e1aae6ebb558954cea39a64e9d147e049f2",
+      "anchors": [
+        "plan2:D-64",
+        "plan2:RV-61"
+      ],
+      "target_path": "conformance-vectors/phase2/http/snapshot-request-digest.json",
+      "status": "candidate",
+      "scope": "indexed"
     }
   ],
   "pending": [
     {
       "id": "N4-P1",
       "reason": "renew response fields undefined; outside frozen scope",
-      "blocked_by": "N4-Q01"
+      "blocked_by": "任务 plan2:A-2；验收 plan2:A2-16；见 N4-Q01",
+      "scope": "extra"
     },
     {
-      "id": "N4-P2",
-      "reason": "per-operation manage schemas",
-      "blocked_by": "other norm task"
-    },
-    {
-      "id": "N4-P5",
-      "reason": "idempotency payload_hash and snapshot request_digest vectors",
-      "blocked_by": "N4-Q09"
+      "id": "N4-P9",
+      "reason": "开发分支 prepare 的放行前复核；轨迹接收的服务运行集扩展",
+      "blocked_by": "条文补漏尚未批准，批准后改（plan2:AM-53）"
     }
   ],
   "open_questions": [
@@ -428,8 +447,8 @@
         "serde 序列化",
         "JCS"
       ],
-      "handled_as": "不出向量",
-      "resolution": "not_frozen"
+      "handled_as": "键按字典序的紧凑 JSON 取 SHA-256；原像全键在场、缺省归一；向量已出",
+      "resolution": "determined"
     },
     {
       "id": "N4-Q10",

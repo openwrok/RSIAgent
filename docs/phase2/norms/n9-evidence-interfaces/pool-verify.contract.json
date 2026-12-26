@@ -20,13 +20,11 @@
   },
   "on_any_unqualified": {
     "exit": "nonzero",
-    "pool_file": "not_produced"
+    "pool_file": "not_produced",
+    "result_file": "written"
   },
   "reviewer_differs_from_author": {
     "exception": "plan2:D-43"
   },
-  "output_schema": {
-    "status": "pending",
-    "see": "OQ-13"
-  }
+  "output_schema": "schemas/cluster-pool-verify.schema.json"
 }

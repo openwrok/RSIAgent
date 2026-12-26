@@ -247,5 +247,904 @@
         "failed_check": "cumulative_cap"
       }
     }
-  ]
+  ],
+  "billing_scopes": {
+    "note": "标识与金额为合成值；check 为 semantic 的反例只违反语义规则，schema 单独查不出",
+    "cases": [
+      {
+        "name": "twelve",
+        "value": [
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "fixed",
+            "billing_scope": "syn:search:0:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "evolving",
+            "billing_scope": "syn:search:0:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "random",
+            "billing_scope": "syn:search:0:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "fixed",
+            "billing_scope": "syn:search:1:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "evolving",
+            "billing_scope": "syn:search:1:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "random",
+            "billing_scope": "syn:search:1:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "fixed",
+            "billing_scope": "syn:search:2:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "evolving",
+            "billing_scope": "syn:search:2:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "random",
+            "billing_scope": "syn:search:2:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 0,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:0:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 1,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:1:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 2,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:2:none",
+            "limit_usd_micros": 500
+          }
+        ],
+        "valid": true
+      },
+      {
+        "name": "eleven",
+        "value": [
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "fixed",
+            "billing_scope": "syn:search:0:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "evolving",
+            "billing_scope": "syn:search:0:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "random",
+            "billing_scope": "syn:search:0:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "fixed",
+            "billing_scope": "syn:search:1:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "evolving",
+            "billing_scope": "syn:search:1:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "random",
+            "billing_scope": "syn:search:1:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "fixed",
+            "billing_scope": "syn:search:2:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "evolving",
+            "billing_scope": "syn:search:2:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "random",
+            "billing_scope": "syn:search:2:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 0,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:0:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 1,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:1:none",
+            "limit_usd_micros": 500
+          }
+        ],
+        "valid": false
+      },
+      {
+        "name": "wrong_split",
+        "value": [
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "fixed",
+            "billing_scope": "syn:search:0:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "evolving",
+            "billing_scope": "syn:search:0:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "random",
+            "billing_scope": "syn:search:0:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "fixed",
+            "billing_scope": "syn:search:1:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "evolving",
+            "billing_scope": "syn:search:1:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "random",
+            "billing_scope": "syn:search:1:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "fixed",
+            "billing_scope": "syn:search:2:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "evolving",
+            "billing_scope": "syn:search:2:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 9,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:9:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 0,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:0:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 1,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:1:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 2,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:2:none",
+            "limit_usd_micros": 500
+          }
+        ],
+        "valid": false
+      },
+      {
+        "name": "reordered",
+        "value": [
+          {
+            "part": "holdout_meta",
+            "stream": 2,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:2:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 1,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:1:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 0,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:0:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "random",
+            "billing_scope": "syn:search:2:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "evolving",
+            "billing_scope": "syn:search:2:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "fixed",
+            "billing_scope": "syn:search:2:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "random",
+            "billing_scope": "syn:search:1:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "evolving",
+            "billing_scope": "syn:search:1:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "fixed",
+            "billing_scope": "syn:search:1:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "random",
+            "billing_scope": "syn:search:0:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "evolving",
+            "billing_scope": "syn:search:0:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "fixed",
+            "billing_scope": "syn:search:0:fixed",
+            "limit_usd_micros": 1000
+          }
+        ],
+        "valid": true
+      },
+      {
+        "name": "stream_out_of_range",
+        "value": [
+          {
+            "part": "search",
+            "stream": 3,
+            "group": "fixed",
+            "billing_scope": "syn:search:0:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "evolving",
+            "billing_scope": "syn:search:0:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "random",
+            "billing_scope": "syn:search:0:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "fixed",
+            "billing_scope": "syn:search:1:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "evolving",
+            "billing_scope": "syn:search:1:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "random",
+            "billing_scope": "syn:search:1:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "fixed",
+            "billing_scope": "syn:search:2:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "evolving",
+            "billing_scope": "syn:search:2:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "random",
+            "billing_scope": "syn:search:2:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 0,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:0:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 1,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:1:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 2,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:2:none",
+            "limit_usd_micros": 500
+          }
+        ],
+        "valid": false
+      },
+      {
+        "name": "search_null_group",
+        "value": [
+          {
+            "part": "search",
+            "stream": 0,
+            "group": null,
+            "billing_scope": "syn:search:0:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "evolving",
+            "billing_scope": "syn:search:0:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "random",
+            "billing_scope": "syn:search:0:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "fixed",
+            "billing_scope": "syn:search:1:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "evolving",
+            "billing_scope": "syn:search:1:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "random",
+            "billing_scope": "syn:search:1:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "fixed",
+            "billing_scope": "syn:search:2:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "evolving",
+            "billing_scope": "syn:search:2:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "random",
+            "billing_scope": "syn:search:2:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 0,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:0:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 1,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:1:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 2,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:2:none",
+            "limit_usd_micros": 500
+          }
+        ],
+        "valid": false
+      },
+      {
+        "name": "holdout_with_group",
+        "value": [
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "fixed",
+            "billing_scope": "syn:search:0:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "evolving",
+            "billing_scope": "syn:search:0:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "random",
+            "billing_scope": "syn:search:0:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "fixed",
+            "billing_scope": "syn:search:1:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "evolving",
+            "billing_scope": "syn:search:1:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "random",
+            "billing_scope": "syn:search:1:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "fixed",
+            "billing_scope": "syn:search:2:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "evolving",
+            "billing_scope": "syn:search:2:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "random",
+            "billing_scope": "syn:search:2:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 0,
+            "group": "fixed",
+            "billing_scope": "syn:holdout_meta:0:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 1,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:1:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 2,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:2:none",
+            "limit_usd_micros": 500
+          }
+        ],
+        "valid": false
+      },
+      {
+        "name": "duplicate_combination",
+        "value": [
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "fixed",
+            "billing_scope": "syn:search:0:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "fixed",
+            "billing_scope": "syn:search:0:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "random",
+            "billing_scope": "syn:search:0:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "fixed",
+            "billing_scope": "syn:search:1:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "evolving",
+            "billing_scope": "syn:search:1:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "random",
+            "billing_scope": "syn:search:1:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "fixed",
+            "billing_scope": "syn:search:2:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "evolving",
+            "billing_scope": "syn:search:2:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "random",
+            "billing_scope": "syn:search:2:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 0,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:0:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 1,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:1:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 2,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:2:none",
+            "limit_usd_micros": 500
+          }
+        ],
+        "valid": false
+      },
+      {
+        "name": "bad_identifier",
+        "value": [
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "fixed",
+            "billing_scope": "syn/search",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "evolving",
+            "billing_scope": "syn:search:0:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "random",
+            "billing_scope": "syn:search:0:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "fixed",
+            "billing_scope": "syn:search:1:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "evolving",
+            "billing_scope": "syn:search:1:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "random",
+            "billing_scope": "syn:search:1:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "fixed",
+            "billing_scope": "syn:search:2:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "evolving",
+            "billing_scope": "syn:search:2:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "random",
+            "billing_scope": "syn:search:2:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 0,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:0:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 1,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:1:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 2,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:2:none",
+            "limit_usd_micros": 500
+          }
+        ],
+        "valid": false
+      },
+      {
+        "name": "duplicate_billing_scope",
+        "value": [
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "fixed",
+            "billing_scope": "syn:search:0:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "evolving",
+            "billing_scope": "syn:search:0:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 0,
+            "group": "random",
+            "billing_scope": "syn:search:0:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "fixed",
+            "billing_scope": "syn:search:1:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "evolving",
+            "billing_scope": "syn:search:1:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 1,
+            "group": "random",
+            "billing_scope": "syn:search:1:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "fixed",
+            "billing_scope": "syn:search:2:fixed",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "evolving",
+            "billing_scope": "syn:search:2:evolving",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "search",
+            "stream": 2,
+            "group": "random",
+            "billing_scope": "syn:search:2:random",
+            "limit_usd_micros": 1000
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 0,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:0:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 1,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:1:none",
+            "limit_usd_micros": 500
+          },
+          {
+            "part": "holdout_meta",
+            "stream": 2,
+            "group": null,
+            "billing_scope": "syn:holdout_meta:2:none",
+            "limit_usd_micros": 500
+          }
+        ],
+        "valid": false,
+        "check": "semantic"
+      }
+    ]
+  }
 }

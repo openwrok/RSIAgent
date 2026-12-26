@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "memory-taint-trace.result",
+  "x-anchors": [
+    "plan2:RV-71"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "result",
+    "items",
+    "truncated",
+    "next_cursor"
+  ],
+  "properties": {
+    "result": {
+      "const": "memory_taint_traced"
+    },
+    "items": {
+      "type": "array",
+      "maxItems": 10000,
+      "items": {
+        "$ref": "memory-taint-trace.report-item.schema.json"
+      }
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "next_cursor": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "if": {
+    "properties": {
+      "truncated": {
+        "const": true
+      }
+    },
+    "required": [
+      "truncated"
+    ]
+  },
+  "then": {
+    "properties": {
+      "next_cursor": {
+        "type": "string"
+      }
+    }
+  }
+}

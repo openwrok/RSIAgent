@@ -288,7 +288,7 @@
     {
       "id": "N10C-schema-refusal.wire",
       "path": "schemas/refusal.wire.schema.json",
-      "sha256": "46ca96c0399287b4ab6b5abbc205f20b789b344f2d446f45c4fc9a684f021fb9",
+      "sha256": "e63c19797d73ffd938480c3bf3a013ceb1f90cfe0e5d4f73a85e88ddebd8646f",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -504,7 +504,13 @@
       "status": "candidate"
     }
   ],
-  "pending": [],
+  "pending": [
+    {
+      "id": "N10C-P01",
+      "reason": "三个状态冲突取值、按引用暂存响应的基线包摘要键、状态查询的返回说明",
+      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-107）"
+    }
+  ],
   "open_questions": [
     {
       "id": "n10c-q01",

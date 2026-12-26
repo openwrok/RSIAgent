@@ -98,5 +98,34 @@
       }
     }
   },
-  "x-maxBytes": 65536
+  "x-maxBytes": 65536,
+  "x-idempotency-preimage": {
+    "field": "idempotency.payload_hash",
+    "digest": "键按字典序、紧凑序列化的 UTF-8 JSON，SHA-256 小写十六进制（键全为 ASCII、无浮点数，与 JCS 同字节）",
+    "preimage": {
+      "schema_version": "rsia.prepare_operation.v4",
+      "request": "归一后的请求"
+    },
+    "normalize": {
+      "all_keys_present": [
+        "protocol_version",
+        "request_key",
+        "goal",
+        "capabilities",
+        "session_id",
+        "host_model",
+        "memory"
+      ],
+      "defaults": {
+        "capabilities": [],
+        "session_id": null,
+        "host_model": null,
+        "memory": null,
+        "memory.snapshot_id": null,
+        "memory.mode": "relevance"
+      },
+      "arrays": "保持请求次序"
+    },
+    "vectors": "vectors/prepare-v2-payload-hash.json"
+  }
 }

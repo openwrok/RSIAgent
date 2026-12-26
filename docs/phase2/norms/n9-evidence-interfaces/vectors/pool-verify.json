@@ -1,0 +1,134 @@
+{
+  "anchors": [
+    "plan2:D-80"
+  ],
+  "note": "合成数据",
+  "cases": [
+    {
+      "name": "all_qualified",
+      "file": {
+        "schema": "rsia.cluster_pool_verify.v1",
+        "pool_id": "syn-pool",
+        "qualified": true,
+        "tasks": [
+          {
+            "cluster_id": "syn-c1",
+            "subtask_id": "syn-s1",
+            "prompt_sha256": "f64551fcd6f07823cb87971cfb91446425da18286b3ab1ef935e0cbd7a69f68a",
+            "solution_sha256": "e8bc163c82eee18733288c7d4ac636db3a6deb013ef2d37b68322be20edc45cc",
+            "hidden_tests_sha256": "628b49d96dcde97a430dd4f597705899e09a968f793491e4b704cae33a40dc02",
+            "without_solution": [
+              false,
+              false,
+              false
+            ],
+            "with_solution": [
+              true,
+              true,
+              true
+            ],
+            "qualified": true
+          },
+          {
+            "cluster_id": "syn-c2",
+            "subtask_id": "syn-s2",
+            "prompt_sha256": "3946ca64ff78d93ca61090a437cbb6b3d2ca0d488f5f9ccf3059608368b27693",
+            "solution_sha256": "ad328846aa18b32a335816374511cac1063c704b8c57999e51da9f908290a7a4",
+            "hidden_tests_sha256": "c44474038d459e40e4714afefa7bf8dae9f9834b22f5e8ec1dd434ecb62b512e",
+            "without_solution": [
+              false,
+              false,
+              false
+            ],
+            "with_solution": [
+              true,
+              true,
+              true
+            ],
+            "qualified": true
+          }
+        ]
+      },
+      "pool_file_written": true,
+      "exit_zero": true
+    },
+    {
+      "name": "one_flaky_with_solution",
+      "file": {
+        "schema": "rsia.cluster_pool_verify.v1",
+        "pool_id": "syn-pool",
+        "qualified": false,
+        "tasks": [
+          {
+            "cluster_id": "syn-c1",
+            "subtask_id": "syn-s1",
+            "prompt_sha256": "f64551fcd6f07823cb87971cfb91446425da18286b3ab1ef935e0cbd7a69f68a",
+            "solution_sha256": "e8bc163c82eee18733288c7d4ac636db3a6deb013ef2d37b68322be20edc45cc",
+            "hidden_tests_sha256": "628b49d96dcde97a430dd4f597705899e09a968f793491e4b704cae33a40dc02",
+            "without_solution": [
+              false,
+              false,
+              false
+            ],
+            "with_solution": [
+              true,
+              true,
+              true
+            ],
+            "qualified": true
+          },
+          {
+            "cluster_id": "syn-c2",
+            "subtask_id": "syn-s2",
+            "prompt_sha256": "3946ca64ff78d93ca61090a437cbb6b3d2ca0d488f5f9ccf3059608368b27693",
+            "solution_sha256": "ad328846aa18b32a335816374511cac1063c704b8c57999e51da9f908290a7a4",
+            "hidden_tests_sha256": "c44474038d459e40e4714afefa7bf8dae9f9834b22f5e8ec1dd434ecb62b512e",
+            "without_solution": [
+              false,
+              false,
+              false
+            ],
+            "with_solution": [
+              true,
+              false,
+              true
+            ],
+            "qualified": false
+          }
+        ]
+      },
+      "pool_file_written": false,
+      "exit_zero": false
+    },
+    {
+      "name": "passes_without_solution",
+      "file": {
+        "schema": "rsia.cluster_pool_verify.v1",
+        "pool_id": "syn-pool",
+        "qualified": false,
+        "tasks": [
+          {
+            "cluster_id": "syn-c1",
+            "subtask_id": "syn-s1",
+            "prompt_sha256": "f64551fcd6f07823cb87971cfb91446425da18286b3ab1ef935e0cbd7a69f68a",
+            "solution_sha256": "e8bc163c82eee18733288c7d4ac636db3a6deb013ef2d37b68322be20edc45cc",
+            "hidden_tests_sha256": "628b49d96dcde97a430dd4f597705899e09a968f793491e4b704cae33a40dc02",
+            "without_solution": [
+              true,
+              true,
+              true
+            ],
+            "with_solution": [
+              true,
+              true,
+              true
+            ],
+            "qualified": false
+          }
+        ]
+      },
+      "pool_file_written": false,
+      "exit_zero": false
+    }
+  ]
+}

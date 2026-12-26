@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "memory-cleanup-run.result",
+  "x-anchors": [
+    "plan2:AM-16",
+    "plan2:AM-50",
+    "plan2:D-84",
+    "plan2:D-121"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "result",
+    "snapshots_deleted",
+    "receipts_deleted",
+    "postings_deleted",
+    "runs_archived",
+    "records_archived",
+    "export_file"
+  ],
+  "properties": {
+    "result": {
+      "const": "memory_cleanup_completed"
+    },
+    "snapshots_deleted": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "receipts_deleted": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "postings_deleted": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "runs_archived": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "records_archived": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "export_file": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "x-note": "作业 blocked 时同形；runs_archived 记本次已归档数"
+}

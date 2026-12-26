@@ -173,5 +173,21 @@
       "path": "last_change_of_path"
     },
     "tie_break": "signal_sha256_ascending"
+  },
+  "normalization_contract": {
+    "definition": "governance/memory-extractor.toml",
+    "regex": "Rust regex crate 语法，ASCII 语义",
+    "order": "规则按编号依次应用",
+    "replace": "每条全局、不重叠、自左向右",
+    "idempotent": true,
+    "frozen_with": "A-1 首个 PR",
+    "change_after_first_release": "升 v2",
+    "boundary_vectors": [
+      "日期时间：T 或空格分隔、秒、小数秒、时区",
+      "带引号的路径与赋值",
+      "十六进制 11 位与 12 位",
+      "数字 5 位与 6 位",
+      "大写 UUID、0x 前缀"
+    ]
   }
 }

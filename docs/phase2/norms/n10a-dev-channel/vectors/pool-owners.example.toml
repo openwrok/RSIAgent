@@ -1,0 +1,8 @@
+# 示例：eval/pools/OWNERS.toml 的一个池条目，名字全是占位
+# ai_assisted、ai_tool_vendors 是新增键；其余键名只作示意
+
+[pools.example-pool]
+author = "example-author"
+reviewer = "example-reviewer"
+ai_assisted = true
+ai_tool_vendors = ["example-vendor"]

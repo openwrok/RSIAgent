@@ -45,7 +45,7 @@
         },
         {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
           "x-note": "小写十六进制取现行工具惯例",
           "maxLength": 64
         }
@@ -68,7 +68,280 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/scope"
-          }
+          },
+          "minItems": 12,
+          "maxItems": 12,
+          "allOf": [
+            {
+              "contains": {
+                "required": [
+                  "part",
+                  "stream",
+                  "group"
+                ],
+                "properties": {
+                  "part": {
+                    "const": "search"
+                  },
+                  "stream": {
+                    "const": 0
+                  },
+                  "group": {
+                    "const": "fixed"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "required": [
+                  "part",
+                  "stream",
+                  "group"
+                ],
+                "properties": {
+                  "part": {
+                    "const": "search"
+                  },
+                  "stream": {
+                    "const": 0
+                  },
+                  "group": {
+                    "const": "evolving"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "required": [
+                  "part",
+                  "stream",
+                  "group"
+                ],
+                "properties": {
+                  "part": {
+                    "const": "search"
+                  },
+                  "stream": {
+                    "const": 0
+                  },
+                  "group": {
+                    "const": "random"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "required": [
+                  "part",
+                  "stream",
+                  "group"
+                ],
+                "properties": {
+                  "part": {
+                    "const": "search"
+                  },
+                  "stream": {
+                    "const": 1
+                  },
+                  "group": {
+                    "const": "fixed"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "required": [
+                  "part",
+                  "stream",
+                  "group"
+                ],
+                "properties": {
+                  "part": {
+                    "const": "search"
+                  },
+                  "stream": {
+                    "const": 1
+                  },
+                  "group": {
+                    "const": "evolving"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "required": [
+                  "part",
+                  "stream",
+                  "group"
+                ],
+                "properties": {
+                  "part": {
+                    "const": "search"
+                  },
+                  "stream": {
+                    "const": 1
+                  },
+                  "group": {
+                    "const": "random"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "required": [
+                  "part",
+                  "stream",
+                  "group"
+                ],
+                "properties": {
+                  "part": {
+                    "const": "search"
+                  },
+                  "stream": {
+                    "const": 2
+                  },
+                  "group": {
+                    "const": "fixed"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "required": [
+                  "part",
+                  "stream",
+                  "group"
+                ],
+                "properties": {
+                  "part": {
+                    "const": "search"
+                  },
+                  "stream": {
+                    "const": 2
+                  },
+                  "group": {
+                    "const": "evolving"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "required": [
+                  "part",
+                  "stream",
+                  "group"
+                ],
+                "properties": {
+                  "part": {
+                    "const": "search"
+                  },
+                  "stream": {
+                    "const": 2
+                  },
+                  "group": {
+                    "const": "random"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "required": [
+                  "part",
+                  "stream",
+                  "group"
+                ],
+                "properties": {
+                  "part": {
+                    "const": "holdout_meta"
+                  },
+                  "stream": {
+                    "const": 0
+                  },
+                  "group": {
+                    "type": "null"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "required": [
+                  "part",
+                  "stream",
+                  "group"
+                ],
+                "properties": {
+                  "part": {
+                    "const": "holdout_meta"
+                  },
+                  "stream": {
+                    "const": 1
+                  },
+                  "group": {
+                    "type": "null"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "required": [
+                  "part",
+                  "stream",
+                  "group"
+                ],
+                "properties": {
+                  "part": {
+                    "const": "holdout_meta"
+                  },
+                  "stream": {
+                    "const": 2
+                  },
+                  "group": {
+                    "type": "null"
+                  }
+                }
+              },
+              "minContains": 1,
+              "maxContains": 1
+            }
+          ],
+          "x-semantic-rules": [
+            "billing_scope 两两不同，且等于登记文件对应项",
+            "数组次序不约束",
+            "同一分项取同一上限值，不能整除就舍到微美元"
+          ]
         }
       ]
     }
@@ -145,17 +418,71 @@
         "limit_usd_micros"
       ],
       "properties": {
-        "part": {},
-        "stream": {},
-        "group": {},
-        "billing_scope": {},
-        "limit_usd_micros": {}
+        "part": {
+          "enum": [
+            "search",
+            "holdout_meta"
+          ]
+        },
+        "stream": {
+          "type": "integer",
+          "enum": [
+            0,
+            1,
+            2
+          ],
+          "x-note": "取登记的 stream_seq"
+        },
+        "group": {
+          "enum": [
+            "fixed",
+            "evolving",
+            "random",
+            null
+          ]
+        },
+        "billing_scope": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:-]{1,128}(?![\\s\\S])",
+          "maxLength": 128
+        },
+        "limit_usd_micros": {
+          "type": "integer",
+          "minimum": 0
+        }
       },
-      "x-note": "封闭键集取现行条目惯例"
+      "x-note": "封闭键集取现行条目惯例",
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "part"
+            ],
+            "properties": {
+              "part": {
+                "const": "search"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "group": {
+                "type": "string"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "group": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
     }
   },
   "x-scope": "只约束新增字段；其余顶层键见现行校验器",
-  "x-pending": "项数与分项构成规范已写明（plan2:D-112），本结构尚未编码",
   "x-limit-caps": {
     "see_rows": [
       "plan2:B-01",
