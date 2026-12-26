@@ -46,7 +46,7 @@
       "properties": {
         "code": {
           "type": "string",
-          "pattern": "^[a-z][a-z0-9_]*$",
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)?$",
           "maxLength": 64
         },
         "http_status": {
@@ -102,29 +102,261 @@
           "const": "extra"
         },
         "details": {
-          "$ref": "#/$defs/capacityDetails"
+          "type": "object"
         }
       },
-      "if": {
-        "required": [
-          "code"
-        ],
-        "properties": {
-          "code": {
-            "const": "memory_capacity_exceeded"
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "invalid_input"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/invalid_inputDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "memory_capacity_exceeded"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/capacityDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "parent_release_unusable"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/parent_release_unusableDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "step_inputs_mismatch"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/step_inputs_mismatchDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "lineage_limit_exceeded"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/lineage_limit_exceededDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "dev_channel_subject_not_pending"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/dev_channel_subject_not_pendingDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "formal_state_conflict"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/formal_state_conflictDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "delivery_surface_missing"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/delivery_surface_missingDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "delivery_surface_not_current"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/delivery_surface_not_currentDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "delivery_surface_incompatible"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/delivery_surface_incompatibleDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "not": {
+                  "enum": [
+                    "invalid_input",
+                    "memory_capacity_exceeded",
+                    "parent_release_unusable",
+                    "step_inputs_mismatch",
+                    "lineage_limit_exceeded",
+                    "dev_channel_subject_not_pending",
+                    "formal_state_conflict",
+                    "delivery_surface_missing",
+                    "delivery_surface_not_current",
+                    "delivery_surface_incompatible"
+                  ]
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": false
+            }
           }
         }
-      },
-      "then": {
-        "required": [
-          "details"
-        ]
-      },
-      "else": {
-        "properties": {
-          "details": false
-        }
-      }
+      ]
     },
     "capacityDetails": {
       "type": "object",
@@ -169,6 +401,299 @@
               "recall_receipts",
               "acceptances",
               "policy_enablements"
+            ]
+          }
+        }
+      }
+    },
+    "invalid_inputDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "optional",
+        "required",
+        "limit_name"
+      ],
+      "properties": {
+        "optional": {
+          "const": true
+        },
+        "required": {
+          "const": [
+            "limit_name",
+            "limit",
+            "actual"
+          ]
+        },
+        "limit_name": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "step_sources",
+              "reflection_batch_traces"
+            ]
+          }
+        }
+      }
+    },
+    "parent_release_unusableDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "reason"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "release_id",
+            "reason"
+          ]
+        },
+        "reason": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "release_parent_unsupported",
+              "source_revoked",
+              "profile_changed",
+              "repromotion_required"
+            ]
+          }
+        }
+      }
+    },
+    "step_inputs_mismatchDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "field",
+        "reason"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "field"
+          ]
+        },
+        "field": {
+          "type": "array",
+          "minItems": 10,
+          "maxItems": 10,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "control_sources",
+              "control_stage_plan",
+              "development_tasks",
+              "parent",
+              "edit_template.<字段名>",
+              "s0_template.<字段名>",
+              "control_billing_scope",
+              "improver_patch",
+              "policy",
+              "model_digest"
+            ]
+          }
+        },
+        "reason": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "kind_not_allowed",
+              "not_found",
+              "profile_mismatch"
+            ]
+          }
+        }
+      }
+    },
+    "lineage_limit_exceededDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "limit_name"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "limit_name",
+            "limit",
+            "actual"
+          ]
+        },
+        "limit_name": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "lineage_depth",
+              "lineage_sources"
+            ]
+          }
+        }
+      }
+    },
+    "dev_channel_subject_not_pendingDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "unknown_value"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "producer_job_state"
+          ]
+        },
+        "unknown_value": {
+          "const": "unknown"
+        }
+      }
+    },
+    "formal_state_conflictDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "state"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "state"
+          ]
+        },
+        "state": {
+          "type": "array",
+          "minItems": 26,
+          "maxItems": 26,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "reserved",
+              "running",
+              "ready_for_final",
+              "stop_requested",
+              "draining",
+              "early_stopped",
+              "complete_batch",
+              "invalid",
+              "candidate_absent",
+              "candidate_digest_mismatch",
+              "candidate_not_pending",
+              "candidate_foreign_proposer",
+              "stage_content_not_accepted",
+              "root_has_formal_control",
+              "root_call_open",
+              "root_unresolved",
+              "lease_expiring",
+              "call_uncertain",
+              "root_pricing_mismatch",
+              "ticket_unfinishable",
+              "pointer_moved",
+              "profile_version_not_next",
+              "registration_not_latest",
+              "registration_stale",
+              "registration_chain_broken",
+              "source_lineage_unreadable"
+            ]
+          }
+        }
+      }
+    },
+    "delivery_surface_missingDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "cause"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "cause"
+          ]
+        },
+        "cause": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "no_reference",
+              "record_absent",
+              "record_unreadable"
+            ]
+          }
+        }
+      }
+    },
+    "delivery_surface_not_currentDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "cause"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "cause"
+          ]
+        },
+        "cause": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "profile_id_differs",
+              "not_selected"
+            ]
+          }
+        }
+      }
+    },
+    "delivery_surface_incompatibleDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "cause"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "cause"
+          ]
+        },
+        "cause": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "capabilities_differ",
+              "multiple_references",
+              "host_not_v3"
             ]
           }
         }

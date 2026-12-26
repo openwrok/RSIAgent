@@ -1,0 +1,406 @@
+# plan2:D-121 不入错误码表的名字
+
+[[exceptions]]
+name = "identity_file_invalid_permissions"
+kind = "stderr_class"
+reason = "身份文件或凭据来源校验失败"
+
+[[exceptions]]
+name = "identity_file_owner_mismatch"
+kind = "stderr_class"
+reason = "身份文件或凭据来源校验失败"
+
+[[exceptions]]
+name = "identity_file_symlink"
+kind = "stderr_class"
+reason = "身份文件或凭据来源校验失败"
+
+[[exceptions]]
+name = "identity_schema_invalid"
+kind = "stderr_class"
+reason = "身份文件或凭据来源校验失败"
+
+[[exceptions]]
+name = "identity_namespace_mismatch"
+kind = "stderr_class"
+reason = "身份文件或凭据来源校验失败"
+
+[[exceptions]]
+name = "identity_count_out_of_range"
+kind = "stderr_class"
+reason = "身份文件或凭据来源校验失败"
+
+[[exceptions]]
+name = "identity_duplicate_actor"
+kind = "stderr_class"
+reason = "身份文件或凭据来源校验失败"
+
+[[exceptions]]
+name = "identity_reserved_actor"
+kind = "stderr_class"
+reason = "身份文件或凭据来源校验失败"
+
+[[exceptions]]
+name = "identity_host_class_invalid"
+kind = "stderr_class"
+reason = "身份文件或凭据来源校验失败"
+
+[[exceptions]]
+name = "identity_token_invalid"
+kind = "stderr_class"
+reason = "身份文件或凭据来源校验失败"
+
+[[exceptions]]
+name = "identity_token_duplicate"
+kind = "stderr_class"
+reason = "身份文件或凭据来源校验失败"
+
+[[exceptions]]
+name = "identity_source_conflict"
+kind = "stderr_class"
+reason = "身份文件或凭据来源校验失败"
+
+[[exceptions]]
+name = "admin_credential_source_conflict"
+kind = "stderr_class"
+reason = "身份文件或凭据来源校验失败"
+
+[[exceptions]]
+name = "admin_token_digest_invalid"
+kind = "stderr_class"
+reason = "身份文件或凭据来源校验失败"
+
+[[exceptions]]
+name = "reachability_file_unset"
+kind = "stderr_class"
+reason = "可达性测量文件不可用"
+
+[[exceptions]]
+name = "reachability_file_missing"
+kind = "stderr_class"
+reason = "可达性测量文件不可用"
+
+[[exceptions]]
+name = "reachability_file_invalid_permissions"
+kind = "stderr_class"
+reason = "可达性测量文件不可用"
+
+[[exceptions]]
+name = "reachability_file_owner_mismatch"
+kind = "stderr_class"
+reason = "可达性测量文件不可用"
+
+[[exceptions]]
+name = "reachability_file_symlink"
+kind = "stderr_class"
+reason = "可达性测量文件不可用"
+
+[[exceptions]]
+name = "reachability_file_schema_invalid"
+kind = "stderr_class"
+reason = "可达性测量文件不可用"
+
+[[exceptions]]
+name = "reachability_file_stale"
+kind = "stderr_class"
+reason = "可达性测量文件不可用"
+
+[[exceptions]]
+name = "reachability_file_time_in_future"
+kind = "stderr_class"
+reason = "可达性测量文件不可用"
+
+[[exceptions]]
+name = "bank_not_found"
+kind = "stderr_class"
+reason = "客户端或桥的本地提示"
+
+[[exceptions]]
+name = "bank_not_selected"
+kind = "stderr_class"
+reason = "客户端或桥的本地提示"
+
+[[exceptions]]
+name = "skill_exceeds_hook_limit"
+kind = "stderr_class"
+reason = "客户端或桥的本地提示"
+
+[[exceptions]]
+name = "run_id_unavailable"
+kind = "stderr_class"
+reason = "客户端或桥的本地提示"
+
+[[exceptions]]
+name = "payload_schema_changed"
+kind = "stderr_class"
+reason = "客户端或桥的本地提示"
+
+[[exceptions]]
+name = "project_scope_unavailable"
+kind = "stderr_class"
+reason = "客户端或桥的本地提示"
+
+[[exceptions]]
+name = "trace_submit_failed"
+kind = "stderr_class"
+reason = "客户端或桥的本地提示"
+
+[[exceptions]]
+name = "trace_quota_skipped"
+kind = "stderr_class"
+reason = "客户端或桥的本地提示"
+
+[[exceptions]]
+name = "batch_trimmed"
+kind = "stderr_class"
+reason = "客户端或桥的本地提示"
+
+[[exceptions]]
+name = "patch_too_large"
+kind = "stderr_class"
+reason = "客户端或桥的本地提示"
+
+[[exceptions]]
+name = "supersedes_non_parent"
+kind = "stderr_class"
+reason = "客户端或桥的本地提示"
+
+[[exceptions]]
+name = "delivery_surface_capacity_exceeded"
+kind = "stderr_class"
+reason = "到上限时只写一行提示"
+
+[[exceptions]]
+name = "request_digest_mismatch"
+kind = "exit_only"
+reason = "只伴随非零退出码"
+
+[[exceptions]]
+name = "credential_access_denied"
+kind = "exit_only"
+reason = "只伴随非零退出码"
+
+[[exceptions]]
+name = "projection_backfill_mismatch"
+kind = "exit_only"
+reason = "只伴随非零退出码"
+
+[[exceptions]]
+name = "draft_migrations_not_frozen"
+kind = "exit_only"
+reason = "只伴随非零退出码"
+
+[[exceptions]]
+name = "dev_bootstrap_profile_mismatch"
+kind = "exit_only"
+reason = "只伴随非零退出码"
+
+[[exceptions]]
+name = "eval_arm_invalid"
+kind = "exit_only"
+reason = "只伴随非零退出码"
+
+[[exceptions]]
+name = "eval_arm_invalid_args"
+kind = "exit_only"
+reason = "只伴随非零退出码"
+
+[[exceptions]]
+name = "eval_arm_requires_ephemeral_eval"
+kind = "exit_only"
+reason = "只伴随非零退出码"
+
+[[exceptions]]
+name = "eval_arm_skill_too_long"
+kind = "exit_only"
+reason = "只伴随非零退出码"
+
+[[exceptions]]
+name = "init_dir_not_empty"
+kind = "exit_only"
+reason = "只伴随非零退出码"
+
+[[exceptions]]
+name = "bff_forbidden_credential_env"
+kind = "exit_only"
+reason = "只伴随非零退出码"
+
+[[exceptions]]
+name = "hooks_not_available_before_v2"
+kind = "exit_only"
+reason = "只伴随非零退出码"
+
+[[exceptions]]
+name = "projection_backfill_required"
+kind = "exit_only"
+reason = "只伴随非零退出码"
+
+[[exceptions]]
+name = "shallow_clone_not_supported"
+kind = "exit_only"
+reason = "只伴随非零退出码"
+
+[[exceptions]]
+name = "development_projection_mismatch"
+kind = "internal_text"
+reason = "库内部错误文字，不外显为码"
+
+[[exceptions]]
+name = "meta_stream_clusters_insufficient"
+kind = "internal_text"
+reason = "库内部错误文字，不外显为码"
+
+[[exceptions]]
+name = "improver_candidate_won"
+kind = "result_value"
+reason = "成功作业里的步骤结局取值"
+
+[[exceptions]]
+name = "improver_candidate_not_better"
+kind = "result_value"
+reason = "成功作业里的步骤结局取值"
+
+[[exceptions]]
+name = "improver_candidate_unscored"
+kind = "result_value"
+reason = "成功作业里的步骤结局取值"
+
+[[exceptions]]
+name = "improver_content_rejected"
+kind = "result_value"
+reason = "成功作业里的步骤结局取值"
+
+[[exceptions]]
+name = "improver_content_unchanged"
+kind = "result_value"
+reason = "成功作业里的步骤结局取值"
+
+[[exceptions]]
+name = "no_eligible_reflection_batch"
+kind = "result_value"
+reason = "成功作业里的步骤结局取值"
+
+[[exceptions]]
+name = "no_edit_suggestions"
+kind = "result_value"
+reason = "成功作业里的步骤结局取值"
+
+[[exceptions]]
+name = "edit_produced_no_change"
+kind = "result_value"
+reason = "成功作业里的步骤结局取值"
+
+[[exceptions]]
+name = "blocked_feature"
+kind = "step_name"
+reason = "作业步骤名"
+
+[[exceptions]]
+name = "approval_commit_missing"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "approval_digest_mismatch"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "approval_edited"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "approval_file_unavailable"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "approval_git_error"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "approval_malformed"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "approval_missing"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "approval_name_invalid"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "approval_not_on_pull_request"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "approval_revoked"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "approval_source_error"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "approval_tag_invalid"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "approval_tag_missing"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "approval_tag_not_annotated"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "authorized_at_after_approval"
+kind = "governance_script"
+reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "cas_lost"
+kind = "internal_text"
+reason = "内部错误文本，不外显为错误码"
+
+[[exceptions]]
+name = "replay_root_source_unproven"
+kind = "internal_text"
+reason = "内部错误文本，不外显为错误码"
+
+[[exceptions]]
+name = "data_directory_insecure"
+kind = "stderr_class"
+reason = "开库失败时写到标准错误的类名"
+
+[[exceptions]]
+name = "call_id_reused"
+kind = "internal_text"
+reason = "账本拒绝原因名，外显为终态码"
+
+[[exceptions]]
+name = "configuration_mismatch"
+kind = "internal_text"
+reason = "账本拒绝原因名，外显为终态码"
+
+[[exceptions]]
+name = "model_call_uncertain"
+kind = "not_introduced"
+reason = "源码中不存在的名字，不新增"
+
+[[exceptions]]
+name = "dispatch_rejected"
+kind = "not_introduced"
+reason = "源码中不存在的名字，不新增"
