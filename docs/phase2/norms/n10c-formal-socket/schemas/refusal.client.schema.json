@@ -1,0 +1,306 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "refusal.client.schema.json",
+  "title": "refusal.client",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "reason",
+    "details"
+  ],
+  "properties": {
+    "status": {
+      "const": "refused"
+    },
+    "reason": {
+      "const": "conflict"
+    },
+    "details": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "error_code"
+      ],
+      "properties": {
+        "error_code": {
+          "enum": [
+            "formal_peer_role_mismatch",
+            "formal_state_conflict",
+            "formal_idempotency_conflict",
+            "formal_grader_not_independent",
+            "formal_client_mismatch",
+            "dev_channel_active",
+            "eval_arm_mode_forbids_formal",
+            "formal_authority_unavailable",
+            "approval_material_mismatch",
+            "source_revoked",
+            "host_class_not_registered",
+            "host_certification_expired",
+            "environment_signature_missing",
+            "evidence_host_class_mismatch",
+            "evidence_ingress_mismatch",
+            "delivery_surface_missing",
+            "delivery_surface_not_current",
+            "delivery_surface_incompatible",
+            "delivery_surface_changed",
+            "trace_content_in_use",
+            "legacy_profile_not_accepted",
+            "lineage_limit_exceeded"
+          ]
+        },
+        "state": {
+          "enum": [
+            "reserved",
+            "running",
+            "ready_for_final",
+            "stop_requested",
+            "draining",
+            "early_stopped",
+            "complete_batch",
+            "invalid",
+            "candidate_absent",
+            "candidate_digest_mismatch",
+            "candidate_not_pending",
+            "candidate_foreign_proposer",
+            "stage_content_not_accepted",
+            "root_has_formal_control",
+            "root_call_open",
+            "root_unresolved",
+            "lease_expiring",
+            "call_uncertain",
+            "root_pricing_mismatch",
+            "ticket_unfinishable",
+            "pointer_moved",
+            "profile_version_not_next",
+            "registration_not_latest",
+            "registration_stale",
+            "registration_chain_broken",
+            "source_lineage_unreadable"
+          ]
+        },
+        "cause": {
+          "enum": [
+            "no_reference",
+            "record_absent",
+            "record_unreadable",
+            "profile_id_differs",
+            "not_selected",
+            "capabilities_differ",
+            "multiple_references",
+            "host_not_v3"
+          ]
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "details": {
+            "properties": {
+              "error_code": {
+                "not": {
+                  "const": "formal_state_conflict"
+                }
+              }
+            },
+            "required": [
+              "error_code"
+            ]
+          }
+        },
+        "required": [
+          "details"
+        ]
+      },
+      "then": {
+        "properties": {
+          "details": {
+            "not": {
+              "required": [
+                "state"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "details": {
+            "properties": {
+              "error_code": {
+                "const": "formal_state_conflict"
+              }
+            },
+            "required": [
+              "error_code"
+            ]
+          }
+        },
+        "required": [
+          "details"
+        ]
+      },
+      "then": {
+        "properties": {
+          "details": {
+            "required": [
+              "state"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "details": {
+            "properties": {
+              "error_code": {
+                "const": "delivery_surface_missing"
+              }
+            },
+            "required": [
+              "error_code"
+            ]
+          }
+        },
+        "required": [
+          "details"
+        ]
+      },
+      "then": {
+        "properties": {
+          "details": {
+            "required": [
+              "cause"
+            ],
+            "properties": {
+              "cause": {
+                "enum": [
+                  "no_reference",
+                  "record_absent",
+                  "record_unreadable"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "details": {
+            "properties": {
+              "error_code": {
+                "const": "delivery_surface_not_current"
+              }
+            },
+            "required": [
+              "error_code"
+            ]
+          }
+        },
+        "required": [
+          "details"
+        ]
+      },
+      "then": {
+        "properties": {
+          "details": {
+            "required": [
+              "cause"
+            ],
+            "properties": {
+              "cause": {
+                "enum": [
+                  "profile_id_differs",
+                  "not_selected"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "details": {
+            "properties": {
+              "error_code": {
+                "const": "delivery_surface_incompatible"
+              }
+            },
+            "required": [
+              "error_code"
+            ]
+          }
+        },
+        "required": [
+          "details"
+        ]
+      },
+      "then": {
+        "properties": {
+          "details": {
+            "required": [
+              "cause"
+            ],
+            "properties": {
+              "cause": {
+                "enum": [
+                  "capabilities_differ",
+                  "multiple_references",
+                  "host_not_v3"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "details": {
+            "properties": {
+              "error_code": {
+                "not": {
+                  "enum": [
+                    "delivery_surface_missing",
+                    "delivery_surface_not_current",
+                    "delivery_surface_incompatible"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "error_code"
+            ]
+          }
+        },
+        "required": [
+          "details"
+        ]
+      },
+      "then": {
+        "properties": {
+          "details": {
+            "not": {
+              "required": [
+                "cause"
+              ]
+            }
+          }
+        }
+      }
+    }
+  ],
+  "x-note": "不含时钟与容量两类的现行呈现；二者只在线上结构列出"
+}

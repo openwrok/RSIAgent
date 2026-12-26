@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "serving-principal.schema.json",
+  "title": "serving-principal",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "uid",
+    "actor",
+    "code_digest",
+    "workspace",
+    "principal",
+    "credential_environment_key"
+  ],
+  "properties": {
+    "uid": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "actor": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])",
+      "not": {
+        "enum": [
+          "rsia-engine-worker",
+          "rsia-dev-executor",
+          "rsia-dev-grader",
+          "rsia-engine-dev-executor",
+          "rsia-engine-dev-grader",
+          "rsia-restore-scrub"
+        ]
+      }
+    },
+    "code_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "workspace": {
+      "type": "string",
+      "minLength": 1
+    },
+    "principal": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "credential_environment_key": {
+      "type": "string"
+    }
+  },
+  "x-constraints": [
+    "uid_equals_worker_uid",
+    "actor_distinct_from_four_principals",
+    "principal_distinct_from_four_credential_digests",
+    "uid_distinct_from_host_grader_administrator",
+    "workspace_distinct_from_host_grader_administrator"
+  ]
+}

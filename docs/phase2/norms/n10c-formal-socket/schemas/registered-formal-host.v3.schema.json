@@ -1,0 +1,233 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "registered-formal-host.v3.schema.json",
+  "title": "registered-formal-host.v3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "schema_version",
+    "namespace",
+    "host_id",
+    "host_version",
+    "code_digest",
+    "grader_code_digest",
+    "host_uid",
+    "grader_uid",
+    "administrator_uid",
+    "host_workspace",
+    "grader_workspace",
+    "grader_credential_environment_key",
+    "host_principal",
+    "grader_principal",
+    "administrator_principal",
+    "worker_principal",
+    "credential_binding_digest",
+    "isolated_workspace_digest",
+    "grader_workspace_digest",
+    "snapshot",
+    "capabilities",
+    "host_surface_digest",
+    "adapter_digest",
+    "authorized_by",
+    "serving_principal"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "maxLength": 79,
+      "pattern": "^formal-host-v3-[0-9a-f]{64}(?![\\s\\S])"
+    },
+    "schema_version": {
+      "const": "rsia.registered_formal_host.v3"
+    },
+    "namespace": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "host_id": {
+      "type": "string"
+    },
+    "host_version": {
+      "type": "string"
+    },
+    "code_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "grader_code_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "host_uid": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "grader_uid": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "administrator_uid": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "host_workspace": {
+      "type": "string"
+    },
+    "grader_workspace": {
+      "type": "string"
+    },
+    "grader_credential_environment_key": {
+      "type": "string"
+    },
+    "host_principal": {
+      "type": "string"
+    },
+    "grader_principal": {
+      "type": "string"
+    },
+    "administrator_principal": {
+      "type": "string"
+    },
+    "worker_principal": {
+      "type": "string"
+    },
+    "credential_binding_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "isolated_workspace_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "grader_workspace_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "profile_id",
+        "host_id",
+        "host_version",
+        "model_id",
+        "tools",
+        "mandatory_context_digest",
+        "tool_source"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string"
+        },
+        "profile_id": {
+          "type": "string"
+        },
+        "host_id": {
+          "type": "string"
+        },
+        "host_version": {
+          "type": "string"
+        },
+        "model_id": {
+          "type": "string"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "mandatory_context_digest": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "tool_source": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "domain",
+            "producer_id",
+            "producer_version",
+            "definitions"
+          ],
+          "properties": {
+            "schema_version": {
+              "type": "string"
+            },
+            "domain": {
+              "type": "string"
+            },
+            "producer_id": {
+              "type": "string"
+            },
+            "producer_version": {
+              "type": "string"
+            },
+            "definitions": {
+              "type": "array"
+            }
+          }
+        }
+      },
+      "x-source": "crates/evo-core/src/contract.rs:407@df5fc78"
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "available",
+        "granted"
+      ],
+      "properties": {
+        "available": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "granted": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "host_surface_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "adapter_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "authorized_by": {
+      "type": "string"
+    },
+    "serving_principal": {
+      "$ref": "serving-principal.schema.json"
+    }
+  },
+  "x-source": "crates/evo-engine/src/formal_authority.rs:1093@df5fc78",
+  "x-constraints": [
+    "id_recompute",
+    "granted_subset_of_available"
+  ],
+  "x-capacity": "external_services"
+}

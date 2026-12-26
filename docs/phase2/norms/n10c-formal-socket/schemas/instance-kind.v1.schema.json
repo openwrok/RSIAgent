@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "instance-kind.v1.schema.json",
+  "title": "instance-kind.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "instance_kind",
+    "created_at_ms"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.instance_kind.v1"
+    },
+    "instance_kind": {
+      "const": "ephemeral_eval"
+    },
+    "created_at_ms": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "x-record": {
+    "kind": "artifact",
+    "id": "rsia-instance-kind",
+    "write": "once",
+    "owner": "service-admin"
+  }
+}

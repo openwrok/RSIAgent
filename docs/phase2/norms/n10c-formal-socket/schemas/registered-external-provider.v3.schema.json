@@ -1,0 +1,203 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "registered-external-provider.v3.schema.json",
+  "title": "registered-external-provider.v3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "schema_version",
+    "namespace",
+    "host_registration_id",
+    "endpoint",
+    "provider_model",
+    "model_digest",
+    "transport_code_digest",
+    "credential_environment_key",
+    "credential_principal",
+    "currency",
+    "pricing_version",
+    "input_micros_per_million_tokens",
+    "output_micros_per_million_tokens",
+    "max_output_tokens",
+    "authorized_by",
+    "service_category",
+    "protocol_id",
+    "sampling_profile",
+    "sampling_digest",
+    "request_timeout_seconds",
+    "model_identity_material"
+  ],
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "rsia.registered_external_provider.v3"
+    },
+    "namespace": {
+      "type": "string"
+    },
+    "host_registration_id": {
+      "type": "string"
+    },
+    "endpoint": {
+      "type": "string",
+      "pattern": "^https://[^@]*(?![\\s\\S])"
+    },
+    "provider_model": {
+      "type": "string"
+    },
+    "model_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "transport_code_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "credential_environment_key": {
+      "type": "string"
+    },
+    "credential_principal": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "currency": {
+      "type": "string"
+    },
+    "pricing_version": {
+      "type": "string"
+    },
+    "input_micros_per_million_tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "output_micros_per_million_tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "max_output_tokens": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 32768
+    },
+    "authorized_by": {
+      "type": "string"
+    },
+    "service_category": {
+      "const": "model"
+    },
+    "protocol_id": {
+      "const": "chat_completions_nonstream_v1"
+    },
+    "sampling_profile": {
+      "const": "temperature_zero_v1"
+    },
+    "sampling_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "request_timeout_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120
+    },
+    "model_identity_material": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "domain",
+        "schema_version",
+        "namespace",
+        "host_registration_id",
+        "service_category",
+        "endpoint",
+        "provider_model",
+        "currency",
+        "pricing_version",
+        "input_micros_per_million_tokens",
+        "output_micros_per_million_tokens",
+        "max_output_tokens",
+        "request_timeout_seconds",
+        "protocol_id",
+        "sampling_profile",
+        "sampling_digest",
+        "transport_code_digest"
+      ],
+      "properties": {
+        "domain": {
+          "const": "rsia.model_identity"
+        },
+        "schema_version": {
+          "const": "rsia.model_identity_material.v1"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "host_registration_id": {
+          "type": "string"
+        },
+        "service_category": {
+          "const": "model"
+        },
+        "endpoint": {
+          "type": "string",
+          "pattern": "^https://[^@]*(?![\\s\\S])"
+        },
+        "provider_model": {
+          "type": "string"
+        },
+        "currency": {
+          "type": "string"
+        },
+        "pricing_version": {
+          "type": "string"
+        },
+        "input_micros_per_million_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "output_micros_per_million_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max_output_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32768
+        },
+        "request_timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120
+        },
+        "protocol_id": {
+          "const": "chat_completions_nonstream_v1"
+        },
+        "sampling_profile": {
+          "const": "temperature_zero_v1"
+        },
+        "sampling_digest": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "transport_code_digest": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  },
+  "x-source": "crates/evo-engine/src/formal_authority.rs:9587@df5fc78"
+}

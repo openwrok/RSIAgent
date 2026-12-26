@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "finalize.response.schema.json",
+  "title": "finalize.response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "report_id",
+    "report_digest",
+    "environment_signature_id"
+  ],
+  "properties": {
+    "report_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "report_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "environment_signature_id": {
+      "type": "string",
+      "maxLength": 39,
+      "pattern": "^envsig-[0-9a-f]{32}(?![\\s\\S])"
+    }
+  }
+}

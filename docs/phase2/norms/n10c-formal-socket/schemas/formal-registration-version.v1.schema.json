@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "formal-registration-version.v1.schema.json",
+  "title": "formal-registration-version.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "schema_version",
+    "namespace",
+    "profile_id",
+    "version",
+    "profile_registration_id",
+    "profile_registration_digest",
+    "host_registration_id",
+    "host_registration_digest",
+    "previous_version_digest"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "maxLength": 46,
+      "pattern": "^formal-regver-[0-9a-f]{32}(?![\\s\\S])"
+    },
+    "schema_version": {
+      "const": "rsia.formal_registration_version.v1"
+    },
+    "namespace": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "profile_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "profile_registration_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "profile_registration_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "host_registration_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "host_registration_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "previous_version_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "x-record": {
+    "kind": "artifact",
+    "write": "insert-only",
+    "id": "formal-regver- + fingerprint((namespace, profile_id, version)) 前 32 位"
+  },
+  "x-constraints": [
+    "id_recompute",
+    "previous_version_digest_null_only_at_chain_head",
+    "digests_match_referenced_records"
+  ]
+}

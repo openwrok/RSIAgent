@@ -1,0 +1,381 @@
+{
+  "schema": "rsia.norms.formal_socket_commands.v1",
+  "codes_for_all_commands": [
+    "formal_peer_role_mismatch",
+    "eval_arm_mode_forbids_formal",
+    "formal_authority_unavailable"
+  ],
+  "commands": [
+    {
+      "operation": "prepare_execution",
+      "name": "prepare-execution",
+      "callers": [
+        "host"
+      ],
+      "idempotency_key": [
+        "ticket_id",
+        "target_id",
+        "side"
+      ],
+      "request": "schemas/prepare-execution.request.schema.json",
+      "response": "schemas/prepare-execution.response.schema.json",
+      "specific_codes": [
+        "formal_state_conflict",
+        "formal_idempotency_conflict",
+        "formal_client_mismatch"
+      ],
+      "writes": true
+    },
+    {
+      "operation": "commit_execution",
+      "name": "commit-execution",
+      "callers": [
+        "host"
+      ],
+      "idempotency_key": [
+        "dispatch_id"
+      ],
+      "request": "schemas/commit-execution.request.schema.json",
+      "response": "schemas/commit-execution.response.schema.json",
+      "specific_codes": [
+        "formal_state_conflict",
+        "formal_idempotency_conflict",
+        "formal_client_mismatch"
+      ],
+      "writes": true,
+      "non_zero_write_refusal": [
+        "completed_steps_kept"
+      ],
+      "replay_note": "第三组合仅见于转为 uncertain 的首个响应，不重放；再提交得 call_uncertain"
+    },
+    {
+      "operation": "prepare_grade",
+      "name": "prepare-grade",
+      "callers": [
+        "grader"
+      ],
+      "idempotency_key": null,
+      "request": "schemas/prepare-grade.request.schema.json",
+      "response": "schemas/prepare-grade.response.schema.json",
+      "specific_codes": [
+        "formal_state_conflict"
+      ],
+      "writes": false
+    },
+    {
+      "operation": "commit_grade",
+      "name": "commit-grade",
+      "callers": [
+        "grader"
+      ],
+      "idempotency_key": [
+        "ticket_id",
+        "target_id"
+      ],
+      "request": "schemas/commit-grade.request.schema.json",
+      "response": "schemas/commit-grade.response.schema.json",
+      "specific_codes": [
+        "formal_state_conflict",
+        "formal_idempotency_conflict",
+        "formal_grader_not_independent",
+        "formal_client_mismatch"
+      ],
+      "writes": true,
+      "non_zero_write_refusal": [
+        "ticket_invalidated"
+      ],
+      "replay_compares": [
+        "candidate_execution_receipt_id",
+        "baseline_execution_receipt_id"
+      ]
+    },
+    {
+      "operation": "seal_budget",
+      "name": "seal-budget",
+      "callers": [
+        "administrator"
+      ],
+      "idempotency_key": [
+        "ticket_id"
+      ],
+      "request": "schemas/seal-budget.request.schema.json",
+      "response": "schemas/seal-budget.response.schema.json",
+      "specific_codes": [
+        "formal_state_conflict"
+      ],
+      "writes": true
+    },
+    {
+      "operation": "capture_cost",
+      "name": "capture-cost",
+      "callers": [
+        "host"
+      ],
+      "idempotency_key": null,
+      "request": "schemas/capture-cost.request.schema.json",
+      "response": "schemas/capture-cost.response.schema.json",
+      "specific_codes": [
+        "formal_state_conflict",
+        "formal_client_mismatch"
+      ],
+      "writes": false
+    },
+    {
+      "operation": "record_cost",
+      "name": "record-cost",
+      "callers": [
+        "host"
+      ],
+      "idempotency_key": [
+        "ticket_id"
+      ],
+      "request": "schemas/record-cost.request.schema.json",
+      "response": "schemas/record-cost.response.schema.json",
+      "specific_codes": [
+        "formal_state_conflict",
+        "formal_idempotency_conflict",
+        "formal_client_mismatch"
+      ],
+      "writes": true
+    },
+    {
+      "operation": "finalize",
+      "name": "finalize",
+      "callers": [
+        "grader"
+      ],
+      "idempotency_key": [
+        "ticket_id"
+      ],
+      "request": "schemas/finalize.request.schema.json",
+      "response": "schemas/finalize.response.schema.json",
+      "specific_codes": [
+        "formal_state_conflict"
+      ],
+      "writes": true,
+      "non_zero_write_refusal": [
+        "ticket_invalidated"
+      ]
+    },
+    {
+      "operation": "status",
+      "name": "status",
+      "callers": [
+        "host",
+        "grader",
+        "administrator"
+      ],
+      "idempotency_key": null,
+      "request": "schemas/status.request.schema.json",
+      "response": "schemas/status.response.schema.json",
+      "specific_codes": [],
+      "writes": false,
+      "surface_name": "formal.authority.status"
+    },
+    {
+      "operation": "stage",
+      "name": "stage-by-reference",
+      "callers": [
+        "worker"
+      ],
+      "idempotency_key": null,
+      "request": "schemas/stage-by-reference.request.schema.json",
+      "response": "schemas/stage-by-reference.response.schema.json",
+      "specific_codes": [
+        "formal_state_conflict",
+        "trace_content_in_use"
+      ],
+      "writes": true,
+      "rejected_shapes": {
+        "state": "stage_content_not_accepted",
+        "shapes": [
+          "StageBundleRequest",
+          "CurrentStageBundleRequest"
+        ]
+      }
+    }
+  ],
+  "existing_command_codes": {
+    "bootstrap": [
+      "dev_channel_active"
+    ],
+    "approve": [
+      "approval_material_mismatch",
+      "formal_idempotency_conflict",
+      "formal_state_conflict"
+    ],
+    "rollback": [
+      "source_revoked",
+      "formal_state_conflict",
+      "delivery_surface_changed"
+    ],
+    "register_control": [
+      "formal_state_conflict"
+    ],
+    "empty_root": [
+      "formal_state_conflict"
+    ],
+    "freeze_profile": [
+      "formal_state_conflict",
+      "delivery_surface_missing",
+      "delivery_surface_not_current",
+      "delivery_surface_incompatible",
+      "legacy_profile_not_accepted"
+    ],
+    "canary_activate": [
+      "formal_state_conflict",
+      "host_class_not_registered",
+      "host_certification_expired",
+      "environment_signature_missing",
+      "evidence_host_class_mismatch",
+      "evidence_ingress_mismatch",
+      "delivery_surface_changed"
+    ],
+    "stage_full_content_v1_v2_host": [
+      "lineage_limit_exceeded",
+      "trace_content_in_use"
+    ]
+  },
+  "non_socket_codes": {
+    "formal_episode_root_mismatch": {
+      "landing": "job"
+    },
+    "formal_registration_stale": {
+      "landing": "job"
+    },
+    "instance_kind_mismatch": {
+      "exit_code": 2
+    }
+  },
+  "details_required": {
+    "formal_state_conflict": [
+      "state"
+    ],
+    "delivery_surface_missing": [
+      "cause"
+    ],
+    "delivery_surface_not_current": [
+      "cause"
+    ],
+    "delivery_surface_incompatible": [
+      "cause"
+    ]
+  },
+  "cause_values": {
+    "delivery_surface_missing": [
+      "no_reference",
+      "record_absent",
+      "record_unreadable"
+    ],
+    "delivery_surface_not_current": [
+      "profile_id_differs",
+      "not_selected"
+    ],
+    "delivery_surface_incompatible": [
+      "capabilities_differ",
+      "multiple_references",
+      "host_not_v3"
+    ]
+  },
+  "registration_checks": {
+    "host_is_latest": {
+      "state": "registration_not_latest",
+      "commands": [
+        "empty_root",
+        "stage",
+        "prepare_execution",
+        "commit_execution",
+        "prepare_grade",
+        "commit_grade",
+        "seal_budget",
+        "capture_cost",
+        "record_cost",
+        "finalize",
+        "approve",
+        "canary",
+        "activate",
+        "register_control",
+        "rollback"
+      ],
+      "exempt": [
+        "bootstrap",
+        "register_provider",
+        "register_meter",
+        "freeze_profile",
+        "status"
+      ]
+    },
+    "pinned_profile_is_latest": {
+      "state": "registration_stale",
+      "commands": [
+        "empty_root",
+        "stage",
+        "prepare_execution",
+        "commit_execution",
+        "prepare_grade",
+        "commit_grade",
+        "seal_budget",
+        "capture_cost",
+        "record_cost",
+        "finalize",
+        "approve",
+        "canary",
+        "activate"
+      ]
+    },
+    "order": [
+      "authentication",
+      "host_is_latest",
+      "pinned_profile_is_latest",
+      "command_state_checks"
+    ],
+    "writes_on_refusal": 0
+  },
+  "state_values": [
+    "reserved",
+    "running",
+    "ready_for_final",
+    "stop_requested",
+    "draining",
+    "early_stopped",
+    "complete_batch",
+    "invalid",
+    "candidate_absent",
+    "candidate_digest_mismatch",
+    "candidate_not_pending",
+    "candidate_foreign_proposer",
+    "stage_content_not_accepted",
+    "root_has_formal_control",
+    "root_call_open",
+    "root_unresolved",
+    "lease_expiring",
+    "call_uncertain",
+    "root_pricing_mismatch",
+    "ticket_unfinishable",
+    "pointer_moved",
+    "profile_version_not_next",
+    "registration_not_latest",
+    "registration_stale",
+    "registration_chain_broken",
+    "source_lineage_unreadable"
+  ],
+  "existing_command_responses": {
+    "approve": "schemas/approve.response.schema.json"
+  },
+  "operator_command_codes": [
+    "capacity_conflict"
+  ],
+  "existing_command_value_types": {
+    "bootstrap": "schemas/complete-envelope.schema.json#/$defs/object_value",
+    "register_provider": "schemas/complete-envelope.schema.json#/$defs/null_value",
+    "register_meter": "schemas/complete-envelope.schema.json#/$defs/null_value",
+    "freeze_profile": "schemas/complete-envelope.schema.json#/$defs/null_value",
+    "empty_root": "schemas/complete-envelope.schema.json#/$defs/string_value",
+    "register_control": "schemas/complete-envelope.schema.json#/$defs/string_value",
+    "stage_full_content_v1_v2_host": "schemas/complete-envelope.schema.json#/$defs/object_value",
+    "approve": "schemas/complete-envelope.schema.json#/$defs/object_value",
+    "canary": "schemas/complete-envelope.schema.json#/$defs/object_value",
+    "activate": "schemas/complete-envelope.schema.json#/$defs/object_value",
+    "rollback": "schemas/complete-envelope.schema.json#/$defs/object_value"
+  }
+}

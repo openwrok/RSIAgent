@@ -1,0 +1,270 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "refusal.wire.schema.json",
+  "title": "refusal.wire",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "error"
+  ],
+  "properties": {
+    "status": {
+      "const": "refused"
+    },
+    "error": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "code",
+            "details"
+          ],
+          "properties": {
+            "schema_version": {
+              "const": "rsia.formal_operator_refusal.v1"
+            },
+            "code": {
+              "const": "formal_state_conflict"
+            },
+            "details": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state"
+              ],
+              "properties": {
+                "state": {
+                  "enum": [
+                    "reserved",
+                    "running",
+                    "ready_for_final",
+                    "stop_requested",
+                    "draining",
+                    "early_stopped",
+                    "complete_batch",
+                    "invalid",
+                    "candidate_absent",
+                    "candidate_digest_mismatch",
+                    "candidate_not_pending",
+                    "candidate_foreign_proposer",
+                    "stage_content_not_accepted",
+                    "root_has_formal_control",
+                    "root_call_open",
+                    "root_unresolved",
+                    "lease_expiring",
+                    "call_uncertain",
+                    "root_pricing_mismatch",
+                    "ticket_unfinishable",
+                    "pointer_moved",
+                    "profile_version_not_next",
+                    "registration_not_latest",
+                    "registration_stale",
+                    "registration_chain_broken",
+                    "source_lineage_unreadable"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "code"
+          ],
+          "properties": {
+            "schema_version": {
+              "const": "rsia.formal_operator_refusal.v1"
+            },
+            "code": {
+              "enum": [
+                "formal_peer_role_mismatch",
+                "formal_idempotency_conflict",
+                "formal_grader_not_independent",
+                "formal_client_mismatch",
+                "dev_channel_active",
+                "eval_arm_mode_forbids_formal",
+                "approval_material_mismatch",
+                "source_revoked",
+                "host_class_not_registered",
+                "host_certification_expired",
+                "environment_signature_missing",
+                "evidence_host_class_mismatch",
+                "evidence_ingress_mismatch",
+                "delivery_surface_changed",
+                "trace_content_in_use",
+                "legacy_profile_not_accepted",
+                "lineage_limit_exceeded"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "code",
+            "details"
+          ],
+          "properties": {
+            "schema_version": {
+              "const": "rsia.formal_operator_refusal.v1"
+            },
+            "code": {
+              "const": "delivery_surface_missing"
+            },
+            "details": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "cause"
+              ],
+              "properties": {
+                "cause": {
+                  "enum": [
+                    "no_reference",
+                    "record_absent",
+                    "record_unreadable"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "code",
+            "details"
+          ],
+          "properties": {
+            "schema_version": {
+              "const": "rsia.formal_operator_refusal.v1"
+            },
+            "code": {
+              "const": "delivery_surface_not_current"
+            },
+            "details": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "cause"
+              ],
+              "properties": {
+                "cause": {
+                  "enum": [
+                    "profile_id_differs",
+                    "not_selected"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "code",
+            "details"
+          ],
+          "properties": {
+            "schema_version": {
+              "const": "rsia.formal_operator_refusal.v1"
+            },
+            "code": {
+              "const": "delivery_surface_incompatible"
+            },
+            "details": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "cause"
+              ],
+              "properties": {
+                "cause": {
+                  "enum": [
+                    "capabilities_differ",
+                    "multiple_references",
+                    "host_not_v3"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "code"
+          ],
+          "properties": {
+            "schema_version": {
+              "const": "rsia.formal_operator_refusal.v1"
+            },
+            "code": {
+              "const": "clock_regressed"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "code",
+            "details"
+          ],
+          "properties": {
+            "schema_version": {
+              "const": "rsia.formal_operator_refusal.v1"
+            },
+            "code": {
+              "const": "capacity_conflict"
+            },
+            "details": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "item",
+                "used",
+                "limit",
+                "delta"
+              ],
+              "properties": {
+                "item": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "used": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "limit": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "delta": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "x-source-existing": "crates/evo-engine/src/formal_authority.rs:36-99@df5fc78"
+}
