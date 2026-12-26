@@ -31,7 +31,8 @@
   "anchors": [
     "plan2:MT-19",
     "plan2:AM-57",
-    "plan2:D-121"
+    "plan2:D-121",
+    "plan2:D-124"
   ],
   "routes": [
     {
@@ -145,7 +146,8 @@
         "not_found",
         "conflict",
         "invalid_prepare_payload",
-        "write_deadline_exceeded"
+        "write_deadline_exceeded",
+        "delivery_environment_mismatch"
       ],
       "request_body_max_bytes": 65536,
       "anchors": [
@@ -154,7 +156,8 @@
         "plan2:D-05",
         "plan2:RV-60",
         "plan2:RV-65",
-        "crates/evo-http/src/lib.rs:233@df5fc78"
+        "crates/evo-http/src/lib.rs:233@df5fc78",
+        "plan2:UV-42"
       ],
       "change_phase": "A-2",
       "v1_request_and_response": "unchanged",
@@ -253,20 +256,23 @@
         ]
       },
       "phase": "baseline",
-      "phase2_change": "rejects_diagnosis_and_unusable_excerpt",
+      "phase2_change": "diagnosis_excerpt_and_capture_source_rules",
       "request_schema": null,
       "response_schema": null,
       "error_codes": [
         "invalid_input",
         "conflict",
-        "invalid_trace_payload"
+        "invalid_trace_payload",
+        "not_found",
+        "trace_content_in_use"
       ],
       "request_body_max_bytes": 65536,
       "anchors": [
         "plan2:AM-42",
         "crates/evo-http/src/lib.rs:244@df5fc78",
         "plan2:AM-57",
-        "plan2:D-121"
+        "plan2:D-121",
+        "plan2:UV-36"
       ],
       "scope": "dependency",
       "change_phase": "H-2",
@@ -282,7 +288,8 @@
         },
         {
           "step": "parse",
-          "code": "invalid_trace_payload"
+          "code": "invalid_trace_payload",
+          "note": "字段类型不对在此步即拒"
         },
         {
           "step": "role",
@@ -295,9 +302,47 @@
           "code": "invalid_input"
         },
         {
-          "step": "stored_trace_authority"
+          "step": "capture_source_header",
+          "status": 400,
+          "code": "invalid_input",
+          "details_field": "record.body",
+          "when": "capture_family"
+        },
+        {
+          "step": "existing_validate",
+          "status": 403,
+          "code": "forbidden"
+        },
+        {
+          "step": "tombstone_and_replay"
+        },
+        {
+          "step": "header_run",
+          "status": 404,
+          "code": "not_found",
+          "when": "capture_family"
+        },
+        {
+          "step": "service_run_set_limit",
+          "status": 409,
+          "code": "conflict",
+          "when": "capture_family"
+        },
+        {
+          "step": "in_use_content",
+          "status": 409,
+          "code": "trace_content_in_use",
+          "when": "capture_family"
+        },
+        {
+          "step": "write"
         }
-      ]
+      ],
+      "capture_family": {
+        "record_parent_family": "rsia-capture-sessions",
+        "header_schema": "rsia.capture_source_header.v1",
+        "service_run_set_max": 64
+      }
     },
     {
       "method": "POST",
@@ -423,14 +468,16 @@
       "phase2_change": "none",
       "request_schema": null,
       "response_schema": null,
-      "error_codes": [],
+      "error_codes": [
+        "conflict"
+      ],
       "request_body_max_bytes": null,
       "anchors": [
-        "crates/evo-http/src/lib.rs:255@df5fc78"
+        "crates/evo-http/src/lib.rs:255@df5fc78",
+        "plan2:D-124"
       ],
       "source_codes": [
-        "not_found",
-        "conflict"
+        "not_found"
       ],
       "scope": "dependency"
     },
@@ -448,15 +495,16 @@
       "request_schema": null,
       "response_schema": null,
       "error_codes": [
-        "invalid_management_cancel_payload"
+        "invalid_management_cancel_payload",
+        "conflict"
       ],
       "request_body_max_bytes": 65536,
       "anchors": [
-        "crates/evo-http/src/lib.rs:256@df5fc78"
+        "crates/evo-http/src/lib.rs:256@df5fc78",
+        "plan2:D-121"
       ],
       "source_codes": [
-        "not_found",
-        "conflict"
+        "not_found"
       ],
       "scope": "dependency"
     },

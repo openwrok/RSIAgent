@@ -216,7 +216,8 @@
             },
             "policy_digest": {
               "type": "string",
-              "pattern": "^([0-9a-f]{64}|none)$"
+              "pattern": "^([0-9a-f]{64}|none)$",
+              "maxLength": 64
             },
             "offered_ids": {
               "type": "array",
@@ -283,7 +284,8 @@
         "properties": {
           "finding_key": {
             "type": "string",
-            "pattern": "^[0-9a-f]{32}$"
+            "pattern": "^[0-9a-f]{32}$",
+            "maxLength": 32
           },
           "kind": {
             "enum": [

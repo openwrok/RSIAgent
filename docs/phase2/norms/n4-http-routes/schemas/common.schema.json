@@ -16,7 +16,8 @@
     },
     "sha256": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
     },
     "bank_id": {
       "type": "string",
@@ -61,27 +62,33 @@
     },
     "record_id": {
       "type": "string",
-      "pattern": "^rec_[0-9a-f]{32}$"
+      "pattern": "^rec_[0-9a-f]{32}$",
+      "maxLength": 36
     },
     "lineage_id": {
       "type": "string",
-      "pattern": "^lin_[0-9a-f]{32}$"
+      "pattern": "^lin_[0-9a-f]{32}$",
+      "maxLength": 36
     },
     "thread_id": {
       "type": "string",
-      "pattern": "^thr_[0-9a-f]{32}$"
+      "pattern": "^thr_[0-9a-f]{32}$",
+      "maxLength": 36
     },
     "snapshot_id": {
       "type": "string",
-      "pattern": "^snap_[0-9a-f]{32}$"
+      "pattern": "^snap_[0-9a-f]{32}$",
+      "maxLength": 37
     },
     "receipt_id": {
       "type": "string",
-      "pattern": "^rcpt_[0-9a-f]{32}$"
+      "pattern": "^rcpt_[0-9a-f]{32}$",
+      "maxLength": 37
     },
     "host_class": {
       "type": "string",
-      "pattern": "^[a-z0-9-]{1,32}$"
+      "pattern": "^[a-z0-9-]{1,32}$",
+      "maxLength": 32
     },
     "ingress": {
       "enum": [
