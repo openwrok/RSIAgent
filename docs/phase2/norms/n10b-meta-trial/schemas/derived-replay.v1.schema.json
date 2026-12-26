@@ -33,17 +33,17 @@
       "minLength": 1,
       "maxLength": 128,
       "x-maxBytes": 128,
-      "pattern": "^[A-Za-z0-9_.:-]+$"
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
     },
     "world_context_signature": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "approved_parent_digest": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "initial_baseline_quality_micros": {
       "type": "integer",
@@ -147,12 +147,12 @@
           "generation_signature": {
             "type": "string",
             "maxLength": 64,
-            "pattern": "^[0-9a-f]{64}$"
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
           },
           "parent_context_signature": {
             "type": "string",
             "maxLength": 64,
-            "pattern": "^[0-9a-f]{64}$"
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
           },
           "branch_seq": {
             "type": "integer",
@@ -220,7 +220,7 @@
                     "minLength": 1,
                     "maxLength": 128,
                     "x-maxBytes": 128,
-                    "pattern": "^[A-Za-z0-9_.:-]+$"
+                    "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
                   }
                 }
               }
@@ -266,7 +266,7 @@
             "minLength": 1,
             "maxLength": 128,
             "x-maxBytes": 128,
-            "pattern": "^[A-Za-z0-9_.:-]+$"
+            "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
           },
           "record_seq": {
             "type": "integer",
@@ -275,12 +275,12 @@
           "generation_signature": {
             "type": "string",
             "maxLength": 64,
-            "pattern": "^[0-9a-f]{64}$"
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
           },
           "parent_context_signature": {
             "type": "string",
             "maxLength": 64,
-            "pattern": "^[0-9a-f]{64}$"
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
           },
           "action_kind": {
             "oneOf": [
@@ -339,7 +339,7 @@
                     "minLength": 1,
                     "maxLength": 128,
                     "x-maxBytes": 128,
-                    "pattern": "^[A-Za-z0-9_.:-]+$"
+                    "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
                   }
                 }
               }
@@ -348,7 +348,7 @@
           "next_context_signature": {
             "type": "string",
             "maxLength": 64,
-            "pattern": "^[0-9a-f]{64}$"
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
           },
           "outcome": {
             "type": "object",
@@ -486,7 +486,7 @@
             "minLength": 1,
             "maxLength": 128,
             "x-maxBytes": 128,
-            "pattern": "^[A-Za-z0-9_.:-]+$"
+            "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
           }
         }
       }

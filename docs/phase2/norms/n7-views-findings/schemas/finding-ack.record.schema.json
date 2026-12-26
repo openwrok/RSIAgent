@@ -24,12 +24,12 @@
     },
     "id": {
       "type": "string",
-      "pattern": "^fack-[0-9a-f]{32}$",
+      "pattern": "^fack-[0-9a-f]{32}(?![\\s\\S])",
       "maxLength": 37
     },
     "finding_key": {
       "type": "string",
-      "pattern": "^[0-9a-f]{32}$",
+      "pattern": "^[0-9a-f]{32}(?![\\s\\S])",
       "maxLength": 32
     },
     "kind": {
@@ -55,7 +55,7 @@
         "string",
         "null"
       ],
-      "pattern": "^[0-9a-f]{64}$",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
       "x-note": "无 note 为 null；空串取其摘要",
       "maxLength": 64
     },

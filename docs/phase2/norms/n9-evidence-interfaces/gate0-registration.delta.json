@@ -31,7 +31,7 @@
           "hook_config_sha256": {
             "type": "string",
             "x-see": "n9-evidence-interfaces/schemas/host-config-manifest.schema.json",
-            "pattern": "^[0-9a-f]{64}$"
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
           }
         }
       },

@@ -7,7 +7,8 @@
   "required": [
     "candidate_id",
     "candidate_record_digest",
-    "principal_action_id"
+    "principal_action_id",
+    "baseline_bundle_digest"
   ],
   "properties": {
     "candidate_id": {
@@ -19,12 +20,17 @@
     "candidate_record_digest": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "principal_action_id": {
       "type": "string",
       "maxLength": 81,
       "pattern": "^principal-action-[0-9a-f]{64}(?![\\s\\S])"
+    },
+    "baseline_bundle_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     }
   }
 }

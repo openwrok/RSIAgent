@@ -1,0 +1,786 @@
+{
+  "x-anchors": [
+    "plan2:A4-07",
+    "plan2:D-89"
+  ],
+  "note": "分数自造；未能在三个位置比较时的写法按默认，归 owner 可改",
+  "rule": {
+    "name": "rsia.a4.endpoint_comparison.v1",
+    "quantity": "endpoint_round=3 的留出记录 score_micros",
+    "difference": "random - evolving",
+    "pair_counted_when": "两组该题都 scored",
+    "merge": "全部可比位置等权求和",
+    "not_worse_when": "sum >= 0",
+    "fixed_before": "第一次付费调用",
+    "complete": "已走完、10 条留出记录都在（终态口径；其后的 stop_trial 不改变它）",
+    "verified": "事后核对各项与起点模板摘要核对全部通过；见 post-check.json",
+    "below_three_or_none_counted": "只写未能比较的一种，不套好坏两种写法",
+    "replacement": {
+      "per_position": 1,
+      "order": "eval-config 标签版本号数值升序，取第一枚含补充登记的标签",
+      "two_in_one_tag": "都不认",
+      "smaller_version_approved_later": "该位置的补跑都不认",
+      "replaces_a_replacement": "不认",
+      "complete_original": "不得补跑，原记录照用"
+    }
+  },
+  "cases": [
+    {
+      "id": "tie",
+      "positions": [
+        {
+          "stream_seq": 0,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "scored",
+                "score_micros": 500000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 500000
+              }
+            },
+            {
+              "cluster_id": "c2",
+              "random": {
+                "state": "scored",
+                "score_micros": 200000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 200000
+              }
+            }
+          ]
+        },
+        {
+          "stream_seq": 1,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "scored",
+                "score_micros": 500000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 500000
+              }
+            },
+            {
+              "cluster_id": "c2",
+              "random": {
+                "state": "scored",
+                "score_micros": 200000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 200000
+              }
+            }
+          ]
+        },
+        {
+          "stream_seq": 2,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "scored",
+                "score_micros": 500000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 500000
+              }
+            },
+            {
+              "cluster_id": "c2",
+              "random": {
+                "state": "scored",
+                "score_micros": 200000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 200000
+              }
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "comparable_positions": 3,
+        "counted_tasks": 6,
+        "excluded_by_side": {
+          "random": 0,
+          "evolving": 0
+        },
+        "sum_micros": 0,
+        "all_three_compared": true,
+        "random_not_worse": true,
+        "default_method": "random"
+      }
+    },
+    {
+      "id": "evolving_better",
+      "positions": [
+        {
+          "stream_seq": 0,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "scored",
+                "score_micros": 100000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 300000
+              }
+            },
+            {
+              "cluster_id": "c2",
+              "random": {
+                "state": "scored",
+                "score_micros": 200000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 200000
+              }
+            }
+          ]
+        },
+        {
+          "stream_seq": 1,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "scored",
+                "score_micros": 100000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 300000
+              }
+            },
+            {
+              "cluster_id": "c2",
+              "random": {
+                "state": "scored",
+                "score_micros": 200000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 200000
+              }
+            }
+          ]
+        },
+        {
+          "stream_seq": 2,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "scored",
+                "score_micros": 100000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 300000
+              }
+            },
+            {
+              "cluster_id": "c2",
+              "random": {
+                "state": "scored",
+                "score_micros": 200000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 200000
+              }
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "comparable_positions": 3,
+        "counted_tasks": 6,
+        "excluded_by_side": {
+          "random": 0,
+          "evolving": 0
+        },
+        "sum_micros": -600000,
+        "all_three_compared": true,
+        "random_not_worse": false,
+        "default_method": null
+      }
+    },
+    {
+      "id": "failed_pair_excluded",
+      "positions": [
+        {
+          "stream_seq": 0,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "failed"
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 900000
+              }
+            },
+            {
+              "cluster_id": "c2",
+              "random": {
+                "state": "scored",
+                "score_micros": 300000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 200000
+              }
+            }
+          ]
+        },
+        {
+          "stream_seq": 1,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "scored",
+                "score_micros": 400000
+              },
+              "evolving": {
+                "state": "uncertain"
+              }
+            }
+          ]
+        },
+        {
+          "stream_seq": 2,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "scored",
+                "score_micros": 100000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 100000
+              }
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "comparable_positions": 3,
+        "counted_tasks": 2,
+        "excluded_by_side": {
+          "random": 1,
+          "evolving": 1
+        },
+        "sum_micros": 100000,
+        "all_three_compared": true,
+        "random_not_worse": true,
+        "default_method": "random"
+      }
+    },
+    {
+      "id": "one_position_absent",
+      "positions": [
+        {
+          "stream_seq": 0,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "scored",
+                "score_micros": 100000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 300000
+              }
+            }
+          ]
+        },
+        {
+          "stream_seq": 1,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "scored",
+                "score_micros": 100000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 100000
+              }
+            }
+          ]
+        },
+        {
+          "stream_seq": 2,
+          "complete": false,
+          "verified": false,
+          "tasks": []
+        }
+      ],
+      "expected": {
+        "comparable_positions": 2,
+        "counted_tasks": 2,
+        "excluded_by_side": {
+          "random": 0,
+          "evolving": 0
+        },
+        "sum_micros": -200000,
+        "all_three_compared": false,
+        "random_not_worse": null,
+        "default_method": "random"
+      }
+    },
+    {
+      "id": "unverified_position_left_out",
+      "positions": [
+        {
+          "stream_seq": 0,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "scored",
+                "score_micros": 300000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 100000
+              }
+            }
+          ]
+        },
+        {
+          "stream_seq": 1,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "scored",
+                "score_micros": 100000
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 100000
+              }
+            }
+          ]
+        },
+        {
+          "stream_seq": 2,
+          "complete": true,
+          "verified": false,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "scored",
+                "score_micros": 0
+              },
+              "evolving": {
+                "state": "scored",
+                "score_micros": 900000
+              }
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "comparable_positions": 2,
+        "counted_tasks": 2,
+        "excluded_by_side": {
+          "random": 0,
+          "evolving": 0
+        },
+        "sum_micros": 200000,
+        "all_three_compared": false,
+        "random_not_worse": null,
+        "default_method": "random"
+      }
+    },
+    {
+      "id": "nothing_counted",
+      "positions": [
+        {
+          "stream_seq": 0,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "failed"
+              },
+              "evolving": {
+                "state": "failed"
+              }
+            }
+          ]
+        },
+        {
+          "stream_seq": 1,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "failed"
+              },
+              "evolving": {
+                "state": "failed"
+              }
+            }
+          ]
+        },
+        {
+          "stream_seq": 2,
+          "complete": true,
+          "verified": true,
+          "tasks": [
+            {
+              "cluster_id": "c1",
+              "random": {
+                "state": "failed"
+              },
+              "evolving": {
+                "state": "failed"
+              }
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "comparable_positions": 3,
+        "counted_tasks": 0,
+        "excluded_by_side": {
+          "random": 3,
+          "evolving": 3
+        },
+        "sum_micros": 0,
+        "all_three_compared": false,
+        "random_not_worse": null,
+        "default_method": "random"
+      }
+    }
+  ],
+  "position_selection_cases": [
+    {
+      "id": "complete_verified",
+      "original": {
+        "trial_id": "t0",
+        "complete": true,
+        "stop_trial": false,
+        "verified": true
+      },
+      "replacements": [],
+      "expected": {
+        "selected": "t0",
+        "comparable": true
+      }
+    },
+    {
+      "id": "complete_unverified",
+      "original": {
+        "trial_id": "t0",
+        "complete": true,
+        "stop_trial": false,
+        "verified": false
+      },
+      "replacements": [],
+      "expected": {
+        "selected": "t0",
+        "comparable": false
+      }
+    },
+    {
+      "id": "complete_then_stop_trial",
+      "original": {
+        "trial_id": "t0",
+        "complete": true,
+        "stop_trial": true,
+        "verified": true
+      },
+      "replacements": [],
+      "expected": {
+        "selected": "t0",
+        "comparable": true
+      }
+    },
+    {
+      "id": "complete_original_ignores_replacement",
+      "original": {
+        "trial_id": "t0",
+        "complete": true,
+        "stop_trial": false,
+        "verified": true
+      },
+      "replacements": [
+        {
+          "trial_id": "t1",
+          "tag_version": 2,
+          "approval_order": 2,
+          "replaces": "t0",
+          "complete": true,
+          "verified": true
+        }
+      ],
+      "expected": {
+        "selected": "t0",
+        "comparable": true
+      }
+    },
+    {
+      "id": "incomplete_replacement_verified",
+      "original": {
+        "trial_id": "t0",
+        "complete": false,
+        "stop_trial": true,
+        "verified": true
+      },
+      "replacements": [
+        {
+          "trial_id": "t1",
+          "tag_version": 2,
+          "approval_order": 2,
+          "replaces": "t0",
+          "complete": true,
+          "verified": true
+        }
+      ],
+      "expected": {
+        "selected": "t1",
+        "comparable": true
+      }
+    },
+    {
+      "id": "incomplete_replacement_unverified",
+      "original": {
+        "trial_id": "t0",
+        "complete": false,
+        "stop_trial": true,
+        "verified": true
+      },
+      "replacements": [
+        {
+          "trial_id": "t1",
+          "tag_version": 2,
+          "approval_order": 2,
+          "replaces": "t0",
+          "complete": true,
+          "verified": false
+        }
+      ],
+      "expected": {
+        "selected": "t1",
+        "comparable": false
+      }
+    },
+    {
+      "id": "incomplete_no_replacement",
+      "original": {
+        "trial_id": "t0",
+        "complete": false,
+        "stop_trial": true,
+        "verified": true
+      },
+      "replacements": [],
+      "expected": {
+        "selected": null,
+        "comparable": false
+      }
+    },
+    {
+      "id": "incomplete_replacement_incomplete",
+      "original": {
+        "trial_id": "t0",
+        "complete": false,
+        "stop_trial": true,
+        "verified": true
+      },
+      "replacements": [
+        {
+          "trial_id": "t1",
+          "tag_version": 2,
+          "approval_order": 2,
+          "replaces": "t0",
+          "complete": false,
+          "verified": true
+        }
+      ],
+      "expected": {
+        "selected": null,
+        "comparable": false
+      }
+    },
+    {
+      "id": "two_replacements_first_only",
+      "original": {
+        "trial_id": "t0",
+        "complete": false,
+        "stop_trial": true,
+        "verified": true
+      },
+      "replacements": [
+        {
+          "trial_id": "t2",
+          "tag_version": 3,
+          "approval_order": 3,
+          "replaces": "t0",
+          "complete": true,
+          "verified": true
+        },
+        {
+          "trial_id": "t1",
+          "tag_version": 2,
+          "approval_order": 2,
+          "replaces": "t0",
+          "complete": false,
+          "verified": true
+        }
+      ],
+      "expected": {
+        "selected": null,
+        "comparable": false
+      }
+    },
+    {
+      "id": "chained_replacement_ignored",
+      "original": {
+        "trial_id": "t0",
+        "complete": false,
+        "stop_trial": true,
+        "verified": true
+      },
+      "replacements": [
+        {
+          "trial_id": "t1",
+          "tag_version": 2,
+          "approval_order": 2,
+          "replaces": "t0",
+          "complete": false,
+          "verified": true
+        },
+        {
+          "trial_id": "t2",
+          "tag_version": 3,
+          "approval_order": 3,
+          "replaces": "t1",
+          "complete": true,
+          "verified": true
+        }
+      ],
+      "expected": {
+        "selected": null,
+        "comparable": false
+      }
+    },
+    {
+      "id": "two_in_one_tag",
+      "original": {
+        "trial_id": "t0",
+        "complete": false,
+        "stop_trial": true,
+        "verified": true
+      },
+      "replacements": [
+        {
+          "trial_id": "t1",
+          "tag_version": 2,
+          "approval_order": 2,
+          "replaces": "t0",
+          "complete": true,
+          "verified": true
+        },
+        {
+          "trial_id": "t2",
+          "tag_version": 2,
+          "approval_order": 2,
+          "replaces": "t0",
+          "complete": true,
+          "verified": true
+        }
+      ],
+      "expected": {
+        "selected": null,
+        "comparable": false
+      }
+    },
+    {
+      "id": "skipped_version_used_later",
+      "original": {
+        "trial_id": "t0",
+        "complete": false,
+        "stop_trial": true,
+        "verified": true
+      },
+      "replacements": [
+        {
+          "trial_id": "t1",
+          "tag_version": 2,
+          "approval_order": 4,
+          "replaces": "t0",
+          "complete": true,
+          "verified": true
+        },
+        {
+          "trial_id": "t2",
+          "tag_version": 3,
+          "approval_order": 3,
+          "replaces": "t0",
+          "complete": true,
+          "verified": true
+        }
+      ],
+      "expected": {
+        "selected": null,
+        "comparable": false
+      }
+    }
+  ]
+}

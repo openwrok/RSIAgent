@@ -3,8 +3,8 @@
   "scope_note": "标 extra 的文件只是草稿，本次不冻结",
   "source": {
     "spec_sha256": [
-      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
+      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
+      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -74,7 +74,7 @@
     {
       "id": "N7-s-commands-render.response",
       "path": "schemas/commands-render.response.schema.json",
-      "sha256": "ba2cc9b1aec1979fa00551688b3f87c3338661d6956a6b1ed92e3d832d42c883",
+      "sha256": "9f522285c68afaa024e3fa05e0bb1e676338afa99c2dcf20b72a0d3ec142d725",
       "anchors": [
         "plan2:RV-121",
         "plan2:H1-08"
@@ -86,7 +86,7 @@
     {
       "id": "N7-s-finding-ack.record",
       "path": "schemas/finding-ack.record.schema.json",
-      "sha256": "afd86d25e8206a8b9f47548445c2d82d0be512f4f4bbdd554ed25aab107b50a9",
+      "sha256": "ce2a121ad22986d1bee35262540297980e8156501e682f28e279730b12971e55",
       "anchors": [
         "plan2:AM-54",
         "plan2:D-95",
@@ -141,7 +141,7 @@
     {
       "id": "N7-s-operator-envelope",
       "path": "schemas/operator-envelope.schema.json",
-      "sha256": "00cc62e509e187d2f0ad5b1533e2260fa9fd416166a263e22cef0710d984495e",
+      "sha256": "94efa88e17a34d0cc2280bbf3b641fbdd568d551faabbb11990de4c94012fed8",
       "anchors": [
         "plan2:D-75",
         "plan2:RV-116",
@@ -203,7 +203,7 @@
     {
       "id": "N7-s-view.budget.summary.response",
       "path": "schemas/view.budget.summary.response.schema.json",
-      "sha256": "13814e580dbbef5a5ed87cbd51ba695dd144357f3b2e3500963dfb74a444d26f",
+      "sha256": "1449ab2677629c2dc8ce4a414465a16ec3c449717cc0fa9ebfdaba00153efa6f",
       "anchors": [
         "plan2:AM-27",
         "plan2:D-69",
@@ -248,7 +248,7 @@
     {
       "id": "N7-s-view.candidates.list.response",
       "path": "schemas/view.candidates.list.response.schema.json",
-      "sha256": "ec63117cd41a6b7fbf17d52fe8cad1c9a394abfdb536f96a412d3f777c883120",
+      "sha256": "121510d978eb14688ec6aefd966eb67dcd0920856f347a0faf9cf694c6ed6de9",
       "anchors": [
         "plan2:AM-27",
         "plan2:D-69",
@@ -280,7 +280,7 @@
     {
       "id": "N7-s-view.candidates.pending.response",
       "path": "schemas/view.candidates.pending.response.schema.json",
-      "sha256": "498279b1c9c2e0239a623b37d7b67fd8e3d91026ad19bd428e0f5d05b3dbfb45",
+      "sha256": "5215ee6dc770f28248bf956b701e3cd41cdf3fa7de7c9847413d70a1c772551a",
       "anchors": [
         "plan2:AM-27",
         "plan2:D-69",
@@ -319,7 +319,7 @@
     {
       "id": "N7-s-view.findings.list.response",
       "path": "schemas/view.findings.list.response.schema.json",
-      "sha256": "2413e02dc65d41d92e31ae73ac8112e5905b5576c5db29717394502cbaac6b9c",
+      "sha256": "68323e0bfc5fbcbc1562b7e76d9b7ba18f946a966c72075de08ca8714e6675b5",
       "anchors": [
         "plan2:AM-54",
         "plan2:D-95",
@@ -417,7 +417,7 @@
     {
       "id": "N7-s-view.memory.recall.response",
       "path": "schemas/view.memory.recall.response.schema.json",
-      "sha256": "934934c36dad5b2df0cd3a4e5ce4e5fb38e18b56ab667db1784060d53d9c65f7",
+      "sha256": "9b4cdb1f4ec03d0798066c1da42d51647f8ebb0023e9b1db72451da79d5594a1",
       "anchors": [
         "plan2:AM-27",
         "plan2:D-69",
@@ -449,7 +449,7 @@
     {
       "id": "N7-s-view.memory.records.response",
       "path": "schemas/view.memory.records.response.schema.json",
-      "sha256": "00bec59630f9db973cfc7e1f6ff55fed49654ba5b35f42c295bc93392cd24343",
+      "sha256": "5843b993c3865575f219d8b062036efcc64409ed697c53821ff570fc662f835f",
       "anchors": [
         "plan2:AM-27",
         "plan2:D-69",
@@ -480,7 +480,7 @@
     {
       "id": "N7-s-view.releases.chain.response",
       "path": "schemas/view.releases.chain.response.schema.json",
-      "sha256": "5100b7c130ddca86c36230d76533c78eb800cf9e400a77435ff369aa9fb2d591",
+      "sha256": "606ae7e289998d875204c6b6f694b7be83666d0dddc92de348127926cbb5c889",
       "anchors": [
         "plan2:AM-27",
         "plan2:D-69",
@@ -515,7 +515,7 @@
     {
       "id": "N7-s-view.reports.list.response",
       "path": "schemas/view.reports.list.response.schema.json",
-      "sha256": "60e3e15da6a081535bf5cb3208a6e1184898080e0a9f2007ff60eb38b95fe489",
+      "sha256": "64d53d5044388ac21304beb47998d2b6ecd28b5feb887962141980396e26b444",
       "anchors": [
         "plan2:AM-27",
         "plan2:D-69",

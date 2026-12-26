@@ -2,8 +2,8 @@
   "task": "N2",
   "source": {
     "spec_sha256": [
-      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
+      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
+      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -11,7 +11,7 @@
     {
       "id": "authenticated-bundle.v4",
       "path": "schemas/authenticated-bundle.v4.schema.json",
-      "sha256": "28ff6a1c99d9628e137454fd8d24acc6427ed38b54fe2a21a32e1c9642f038c4",
+      "sha256": "d1be0a2d1b2bd6b7195ff804ae06bea2b3d9840084414bbde84b6c8fa5155767",
       "anchors": [
         "plan2:D-81",
         "plan2:RV-45",
@@ -62,7 +62,7 @@
     {
       "id": "release-candidate.v3",
       "path": "schemas/release-candidate.v3.schema.json",
-      "sha256": "9e7c07f1c3ae414550d9b24c892651fca59e22ad2d95f09f05472b2f0cf0993b",
+      "sha256": "cf883b15e37e66425a9e83ce2c307c1e05b74b3625f5b975cd64210246ab673b",
       "anchors": [
         "plan2:D-81",
         "plan2:RV-45",
@@ -79,7 +79,7 @@
     {
       "id": "resolved-bundle.v4",
       "path": "schemas/resolved-bundle.v4.schema.json",
-      "sha256": "3b14dc48f40547662c0372168d6786e9a945f17ad3724c95d64526ef831b2e2b",
+      "sha256": "f19cb6ffc70608db12d48ec7eaf30ee1bda7fe691718d222ee7b15c0806644ae",
       "anchors": [
         "plan2:AM-48",
         "plan2:D-107",
@@ -299,7 +299,7 @@
     {
       "id": "dev-authenticated-bundle.v1",
       "path": "schemas/dev-authenticated-bundle.v1.schema.json",
-      "sha256": "063d7bfed60a35235e5a8c58518a692154793626052fc38ed9aa60e48020d38d",
+      "sha256": "f5371ac6b4e8b838daf61a107cb24256f48a3584c6024a09e1772e0251f49830",
       "anchors": [
         "plan2:D-122",
         "plan2:D-81"
@@ -317,7 +317,7 @@
     {
       "id": "release-candidate-id.v1",
       "path": "schemas/release-candidate-id.v1.schema.json",
-      "sha256": "8d06b5e3cf0a858906f4c0820ab93ca82dd27bf1533d77fe72f29e6191b2a144",
+      "sha256": "cc4b5189e45015fbe1b79d132df97af74aa55d5d6a62b84fa27f9dae8dc60331",
       "anchors": [
         "plan2:D-122"
       ],

@@ -12,11 +12,11 @@
       "maxLength": 128,
       "x-maxBytes": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9._:-]+$"
+      "pattern": "^[A-Za-z0-9._:-]+(?![\\s\\S])"
     },
     "sha256": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
       "maxLength": 64
     },
     "bank_id": {
@@ -44,7 +44,7 @@
       "maxLength": 128,
       "minLength": 1,
       "not": {
-        "pattern": "^(sess:|@session$)"
+        "pattern": "^(sess:|@session(?![\\s\\S]))"
       }
     },
     "scope_id_or_session": {
@@ -62,32 +62,32 @@
     },
     "record_id": {
       "type": "string",
-      "pattern": "^rec_[0-9a-f]{32}$",
+      "pattern": "^rec_[0-9a-f]{32}(?![\\s\\S])",
       "maxLength": 36
     },
     "lineage_id": {
       "type": "string",
-      "pattern": "^lin_[0-9a-f]{32}$",
+      "pattern": "^lin_[0-9a-f]{32}(?![\\s\\S])",
       "maxLength": 36
     },
     "thread_id": {
       "type": "string",
-      "pattern": "^thr_[0-9a-f]{32}$",
+      "pattern": "^thr_[0-9a-f]{32}(?![\\s\\S])",
       "maxLength": 36
     },
     "snapshot_id": {
       "type": "string",
-      "pattern": "^snap_[0-9a-f]{32}$",
+      "pattern": "^snap_[0-9a-f]{32}(?![\\s\\S])",
       "maxLength": 37
     },
     "receipt_id": {
       "type": "string",
-      "pattern": "^rcpt_[0-9a-f]{32}$",
+      "pattern": "^rcpt_[0-9a-f]{32}(?![\\s\\S])",
       "maxLength": 37
     },
     "host_class": {
       "type": "string",
-      "pattern": "^[a-z0-9-]{1,32}$",
+      "pattern": "^[a-z0-9-]{1,32}(?![\\s\\S])",
       "maxLength": 32
     },
     "ingress": {

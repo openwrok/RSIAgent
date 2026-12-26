@@ -1,8 +1,8 @@
 {
   "source": {
     "spec_sha256": [
-      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
+      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
+      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -153,8 +153,7 @@
       ],
       "status": "partial",
       "pending": [
-        "n10a:N10A-P03",
-        "n1:N1-P01"
+        "n10a:N10A-P03"
       ]
     },
     {
@@ -239,15 +238,7 @@
       "status": "partial",
       "pending": [
         "n12:N12-P04",
-        "n12:N12-P05",
-        "n12:N12-P06",
-        "n12:N12-P07",
-        "n12:N12-P08",
-        "n12:N12-P09",
-        "n12:N12-P10",
-        "n12:n12-q07",
-        "n12:n12-q08",
-        "n10c:N10C-P01"
+        "n12:N12-P05"
       ]
     },
     {
@@ -347,14 +338,15 @@
         "n10a-dev-channel/schemas/optimization-step.v2.request.schema.json",
         "n10a-dev-channel/vectors/derivations.json",
         "n10a-dev-channel/vectors/schema-cases.json",
-        "n10a-dev-channel/schemas/development-control-register.result.schema.json"
+        "n10a-dev-channel/schemas/development-control-register.result.schema.json",
+        "n10a-dev-channel/cli/serve-task-pool.json",
+        "n10a-dev-channel/vectors/service-run-set.json"
       ],
       "status": "partial",
       "pending": [
         "n10a:N10A-P01",
         "n10a:N10A-P04",
-        "n10a:N10A-P05",
-        "n10a:N10A-P08"
+        "n10a:N10A-P05"
       ]
     },
     {
@@ -465,8 +457,7 @@
         "n8:n8-trusted-trace-submission-schema",
         "n8:n8-trusted-trace",
         "n8:n8-P06",
-        "n8:n8-P07",
-        "n4:N4-P9"
+        "n8:n8-P07"
       ]
     },
     {
@@ -587,10 +578,8 @@
         "n9-evidence-interfaces/metering-proxy.dispositions.json",
         "n9-evidence-interfaces/vectors/metering.json"
       ],
-      "status": "partial",
-      "pending": [
-        "n9:N9-metering-proxy-dispositions"
-      ]
+      "status": "candidate",
+      "pending": []
     },
     {
       "no": 17,
@@ -984,7 +973,11 @@
         "n10b-meta-trial/vectors/identifiers.json",
         "n10b-meta-trial/vectors/node-quality.json",
         "n10b-meta-trial/vectors/random-policy.json",
-        "n10b-meta-trial/vectors/two-generation-replay.json"
+        "n10b-meta-trial/vectors/two-generation-replay.json",
+        "n10b-meta-trial/schemas/exploration-step-error-details.v1.schema.json",
+        "n10b-meta-trial/post-check.json",
+        "n10b-meta-trial/vectors/endpoint-comparison.json",
+        "n10b-meta-trial/vectors/world-context-signature.json"
       ],
       "status": "partial",
       "pending": [
@@ -994,10 +987,7 @@
         "n10b:compiler-derivation-vectors",
         "n10b:meta-stream-sampler-vector",
         "n10b:replay-score-recompute",
-        "n10b:meta-trial-capacity",
-        "n10b:open-world-parent-order",
-        "n10b:technique-world-input-checks",
-        "n10b:exploration-step-error-details"
+        "n10b:meta-trial-capacity"
       ]
     },
     {
@@ -1026,10 +1016,8 @@
         "n9-evidence-interfaces/schemas/cluster-pool-verify.schema.json",
         "n9-evidence-interfaces/vectors/pool-verify.json"
       ],
-      "status": "partial",
-      "pending": [
-        "n9:N9-outcome-row-schema"
-      ]
+      "status": "candidate",
+      "pending": []
     },
     {
       "no": 36,
@@ -1043,11 +1031,8 @@
         "n9-evidence-interfaces/schemas/dst-capacity-profile.schema.json",
         "n9-evidence-interfaces/vectors/dst-selection.json"
       ],
-      "status": "partial",
-      "pending": [
-        "n9:N9-dst-capacity",
-        "n9:N9-dst-capacity-profile-schema"
-      ]
+      "status": "candidate",
+      "pending": []
     },
     {
       "no": 37,
@@ -1077,8 +1062,8 @@
         "plan2:D-112",
         "plan2:D-113"
       ],
-      "status": "not_met",
-      "reason": "索引内 5 段仍标待审定。缺：逐段审定记录、写回标记、对改后正文新摘要的批准。",
+      "status": "met",
+      "reason": "索引内段落均有审定结论，所涉登记行均已写回，改后正文已获批准。文本冻结另见下列各行。",
       "tasks": [
         "N10a",
         "N10b",
@@ -1092,7 +1077,7 @@
         "plan2:D-103"
       ],
       "status": "partial",
-      "reason": "索引内段落的请求与响应结构已入本包；要靠实现才能出的项见移交表。缺：审定未做，open_rulings 所列未定。",
+      "reason": "索引内段落的请求与响应结构已入本包。缺：少数候选文件仍有 pending_parts 未定；要靠实现才能出的项见移交表。",
       "tasks": [
         "N4",
         "N5",
@@ -1113,7 +1098,7 @@
         "plan2:D-107"
       ],
       "status": "partial",
-      "reason": "候选表已含本轮定下的码。缺：尚未落到目标路径 governance/error-codes.toml；另有几项判定与取值等条文补漏批准（n1:N1-P01）。",
+      "reason": "候选表已含本轮定下的码。缺：尚未落到目标路径 governance/error-codes.toml。",
       "tasks": [
         "N1"
       ]
@@ -1126,7 +1111,7 @@
         "plan2:D-113"
       ],
       "status": "partial",
-      "reason": "已有候选命令表与结构。缺：前置与后继状态未逐条写成机器可读项，尚未审定；另有几个取值与一个响应键等条文补漏批准。",
+      "reason": "已有候选命令表与结构，条文已审定。缺：前置与后继状态未逐条写成机器可读项。",
       "tasks": [
         "N10c"
       ]
@@ -1162,8 +1147,8 @@
         "plan2:D-98",
         "plan2:P0-9"
       ],
-      "status": "partial",
-      "reason": "暂存之后三个操作的请求、作业结果与调用次序已有候选定义。缺：调用次序的补充等条文补漏批准；实现侧向量见 n12 的 pending。",
+      "status": "met",
+      "reason": "暂存之后三个操作的请求、作业结果与调用次序已有候选定义；实现侧向量见 n12 的 pending。",
       "tasks": [
         "N12"
       ]
@@ -1174,8 +1159,8 @@
         "plan2:D-98",
         "plan2:P0-9"
       ],
-      "status": "partial",
-      "reason": "锚点规则、预检记录与晋级登记结构已有候选定义和向量。缺：锚点种子是否读取、执行次数两处等条文补漏批准。",
+      "status": "met",
+      "reason": "锚点规则、预检记录与晋级登记结构已有候选定义和向量。",
       "tasks": [
         "N12"
       ]
@@ -1187,8 +1172,8 @@
         "plan2:D-86",
         "plan2:P0-9"
       ],
-      "status": "partial",
-      "reason": "已有基线臂定义与两臂向量。缺：基线包摘要改在登记时核对，等条文补漏批准。",
+      "status": "met",
+      "reason": "基线臂定义与两臂向量已有候选；记忆策略取值已定，基线包摘要改在登记时核对。",
       "tasks": [
         "N12"
       ]
@@ -1213,8 +1198,8 @@
         "plan2:D-110",
         "plan2:P0-9"
       ],
-      "status": "not_met",
-      "reason": "17 行的重写稿已写入规范，尚未标为已写回。",
+      "status": "met",
+      "reason": "登记行均已标为已写回。",
       "tasks": []
     },
     {
@@ -1242,7 +1227,27 @@
         "plan2:P0-9"
       ],
       "status": "not_met",
-      "reason": "尚未做；它是关闭条件之一。",
+      "reason": "进行中；它是关闭条件之一。",
+      "tasks": []
+    },
+    {
+      "item": "引用原文核对",
+      "anchors": [
+        "plan2:P0-9",
+        "plan2:UV-35"
+      ],
+      "status": "not_met",
+      "reason": "尚未完成；完成前不得冻结。",
+      "tasks": []
+    },
+    {
+      "item": "文本最终冻结评论",
+      "anchors": [
+        "plan2:P0-9",
+        "plan2:D-117"
+      ],
+      "status": "not_met",
+      "reason": "尚未收到。",
       "tasks": []
     }
   ],
@@ -1260,113 +1265,7 @@
       ]
     }
   ],
-  "open_rulings": [
-    {
-      "id": "OR-31",
-      "state": "under_review",
-      "question": "两类异常请求在结局行里记不记、用什么列？L1、L2 行随之（等条文补漏批准）",
-      "ids": [
-        "n9:OQ-08",
-        "n9:N9-outcome-row-l1l2-schema"
-      ],
-      "blocks": [
-        "n9:N9-outcome-row-schema",
-        "n9:N9-metering-proxy-dispositions",
-        "n9:N9-outcome-row-l1l2-schema"
-      ]
-    },
-    {
-      "id": "OR-35",
-      "state": "under_review",
-      "question": "缩小容量上限的事件项指哪个键？（等条文补漏批准）",
-      "ids": [
-        "n9:OQ-16"
-      ],
-      "blocks": [
-        "n9:N9-dst-capacity",
-        "n9:N9-dst-capacity-profile-schema"
-      ]
-    },
-    {
-      "id": "OR-37",
-      "state": "under_review",
-      "question": "作业记录的名额明细放在哪个字段？（等条文补漏批准）",
-      "ids": [
-        "n10b:exploration-step-error-details",
-        "n12:N12-P09"
-      ],
-      "blocks": [
-        "n10b:exploration-step-error-details"
-      ]
-    },
-    {
-      "id": "OR-38",
-      "state": "under_review",
-      "question": "开发通道实例上的样本拒绝按什么判，装载与服务运行怎样认定？另含两个步骤输入字段值、三个正式状态冲突取值、三个生产者的同键处置（等条文补漏批准）",
-      "ids": [
-        "n1:N1-P01",
-        "n4:N4-P9",
-        "n10a:N10A-P08",
-        "n12:N12-P06"
-      ],
-      "blocks": [
-        "n1:N1-P01",
-        "n4:N4-P9",
-        "n10a:N10A-P08",
-        "n12:N12-P06"
-      ]
-    },
-    {
-      "id": "OR-39",
-      "state": "under_review",
-      "question": "基线包摘要改在登记时核对，评分方从哪里取得？另含三个状态冲突取值与状态查询的返回说明（等条文补漏批准）",
-      "ids": [
-        "n12:N12-P07",
-        "n10c:N10C-P01"
-      ],
-      "blocks": [
-        "n12:N12-P07",
-        "n10c:N10C-P01"
-      ]
-    },
-    {
-      "id": "OR-40",
-      "state": "under_review",
-      "question": "正式命令次序里两个服务操作与烟测计费域怎样排？（等条文补漏批准）",
-      "ids": [
-        "n12:N12-P08"
-      ],
-      "blocks": [
-        "n12:N12-P08"
-      ]
-    },
-    {
-      "id": "OR-41",
-      "state": "under_review",
-      "question": "锚点种子是否读取，锚点执行次数与总次数是什么关系？（等条文补漏批准）",
-      "ids": [
-        "n12:n12-q07",
-        "n12:n12-q08",
-        "n12:N12-P10"
-      ],
-      "blocks": [
-        "n12:N12-P10"
-      ]
-    },
-    {
-      "id": "OR-42",
-      "state": "under_review",
-      "question": "开世界时的父授权名额判在哪一步，技能世界另核哪两项输入？（等条文补漏批准）",
-      "ids": [
-        "n10b:open-world-parent-order",
-        "n10b:technique-world-input-checks"
-      ],
-      "blocks": [
-        "n10b:open-world-parent-order",
-        "n10b:technique-world-input-checks"
-      ]
-    }
-  ],
+  "open_rulings": [],
   "handover": [
     {
       "task": [
@@ -1581,7 +1480,8 @@
       "acceptance": [],
       "package": "n10b-meta-trial",
       "id": "meta-trial-capacity",
-      "acceptance_note": "A4 机制项阶段退出"
+      "acceptance_note": "A4 机制项阶段退出",
+      "note": "上限值已定；未定的只剩到顶时的拒绝"
     },
     {
       "task": [

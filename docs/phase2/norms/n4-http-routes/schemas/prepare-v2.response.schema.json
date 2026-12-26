@@ -152,7 +152,7 @@
           "properties": {
             "text": {
               "type": "string",
-              "pattern": "^<rsia_memory_context watermark=\"rsia-derived:[0-9a-f]{64}\">\\n[\\s\\S]*\\n</rsia_memory_context>$"
+              "pattern": "^<rsia_memory_context watermark=\"rsia-derived:[0-9a-f]{64}\">\\n[\\s\\S]*\\n</rsia_memory_context>(?![\\s\\S])"
             },
             "sha256": {
               "$ref": "common.schema.json#/$defs/sha256",
@@ -216,7 +216,7 @@
             },
             "policy_digest": {
               "type": "string",
-              "pattern": "^([0-9a-f]{64}|none)$",
+              "pattern": "^([0-9a-f]{64}|none)(?![\\s\\S])",
               "maxLength": 64
             },
             "offered_ids": {
@@ -284,7 +284,7 @@
         "properties": {
           "finding_key": {
             "type": "string",
-            "pattern": "^[0-9a-f]{32}$",
+            "pattern": "^[0-9a-f]{32}(?![\\s\\S])",
             "maxLength": 32
           },
           "kind": {

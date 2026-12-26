@@ -54,7 +54,8 @@
           "when": [
             "bad_pointer",
             "unregistered_host_class",
-            "bad_ingress"
+            "bad_ingress",
+            "skill_candidate_on_single_identity_process"
           ],
           "details_field": "pointer"
         },
@@ -213,7 +214,8 @@
             "selector_unknown_task",
             "selector_not_development",
             "acceptance_epoch_cluster",
-            "task_pool_mismatch"
+            "task_pool_mismatch",
+            "task_pool_dirs_unconfigured"
           ],
           "details_field": [
             "task_selectors",
@@ -280,7 +282,8 @@
       "same_id_same_content": {
         "writes": 0,
         "returns": "same_control_digest"
-      }
+      },
+      "task_pool_source": "cli/serve-task-pool.json"
     },
     {
       "name": "development.edit_template.register",
@@ -685,39 +688,76 @@
           "job_field": "error_code"
         },
         {
+          "code": "grant_unavailable",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked",
+          "compiled_fact": "before_only"
+        },
+        {
+          "code": "bundle_compile_failed",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked",
+          "compiled_fact": "before_only"
+        },
+        {
           "code": "step_error_invalid",
           "landing": "job",
-          "job_field": "error_code"
+          "job_field": "error_code",
+          "compiled_fact": "before_or_after",
+          "after_compiled_landing": "job_step_terminal_fact"
         },
         {
           "code": "step_error_forbidden",
           "landing": "job",
-          "job_field": "error_code"
+          "job_field": "error_code",
+          "compiled_fact": "before_or_after",
+          "after_compiled_landing": "job_step_terminal_fact"
         },
         {
           "code": "step_error_not_found",
           "landing": "job",
-          "job_field": "error_code"
+          "job_field": "error_code",
+          "compiled_fact": "before_or_after",
+          "after_compiled_landing": "job_step_terminal_fact"
         },
         {
           "code": "step_error_budget",
           "landing": "job",
-          "job_field": "error_code"
+          "job_field": "error_code",
+          "compiled_fact": "before_or_after",
+          "after_compiled_landing": "job_step_terminal_fact"
         },
         {
           "code": "step_error_conflict",
           "landing": "job",
-          "job_field": "error_code"
+          "job_field": "error_code",
+          "compiled_fact": "before_or_after",
+          "after_compiled_landing": "job_step_terminal_fact"
         },
         {
           "code": "step_error_cancelled",
           "landing": "job",
-          "job_field": "error_code"
+          "job_field": "error_code",
+          "compiled_fact": "before_or_after",
+          "after_compiled_landing": "job_step_terminal_fact"
         },
         {
           "code": "step_error_internal",
           "landing": "job",
-          "job_field": "error_code"
+          "job_field": "error_code",
+          "compiled_fact": "before_or_after",
+          "after_compiled_landing": "job_step_terminal_fact"
+        },
+        {
+          "code": "blocked_partial_commit",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked",
+          "compiled_fact": "after_only",
+          "job_step": "optimization_partial_commit",
+          "job_result": null
         },
         {
           "code": "conflict",
@@ -734,8 +774,65 @@
           "when": [
             "step_control_missing_or_damaged"
           ]
+        },
+        {
+          "code": "development_execution_outcome_unknown",
+          "landing": "job_step_terminal_fact",
+          "compiled_fact": "after_only",
+          "fact_status": "uncertain",
+          "job_state": "blocked",
+          "job_step": "optimization_partial_commit",
+          "error_code": "blocked_partial_commit",
+          "job_result": null,
+          "when": [
+            "executor_run_error"
+          ]
+        },
+        {
+          "code": "development_execution_unrecorded",
+          "landing": "job_step_terminal_fact",
+          "compiled_fact": "after_only",
+          "fact_status": "uncertain",
+          "job_state": "blocked",
+          "job_step": "optimization_partial_commit",
+          "error_code": "blocked_partial_commit",
+          "job_result": null,
+          "when": [
+            "dispatch_without_observation"
+          ]
+        },
+        {
+          "code": "development_execution_concurrent",
+          "landing": "job_step_terminal_fact",
+          "compiled_fact": "after_only",
+          "fact_status": "uncertain",
+          "job_state": "blocked",
+          "job_step": "optimization_partial_commit",
+          "error_code": "blocked_partial_commit",
+          "job_result": null,
+          "when": [
+            "claim_not_acquired"
+          ]
         }
       ],
+      "job_state_rule": {
+        "after_compiled_fact": {
+          "job_state": "blocked",
+          "job_step": "optimization_partial_commit",
+          "error_code": "blocked_partial_commit",
+          "job_result": null,
+          "except": [
+            "keep_incumbent_not_improved",
+            "keep_incumbent_retention_broken"
+          ]
+        },
+        "job_step_terminal_fact": {
+          "fact_kind": "step_completed",
+          "fact_field": "payload.reason",
+          "class_field": "payload.class",
+          "read_by": "management_completed_outcome"
+        }
+      },
       "status": "candidate",
       "order_partial": true,
       "terminal_listing": {
@@ -747,5 +844,71 @@
         }
       }
     }
-  ]
+  ],
+  "prepare_dev_channel": {
+    "anchors": [
+      "plan2:AM-53",
+      "plan2:D-94",
+      "plan2:RV-145",
+      "plan2:RV-146"
+    ],
+    "single_identity_mode": "单身份进程不走开发分支；指针 <base> 上的启用记录不生效",
+    "run_object_adds_fields": false,
+    "response_limitations": [
+      "dev_channel_unverified"
+    ],
+    "before_release": [
+      "shared_prefix_checks",
+      "candidate_record_bundle_digest_equals_snapshot",
+      "candidate_and_source_runs_closure_not_revoked",
+      "recomputed_projection_equals_snapshot"
+    ],
+    "recomputed_projection_condition": {
+      "when": "宿主表面现行且原始能力俱在",
+      "otherwise": "两者缺一则不重算、不比指纹，本项不产生拒绝；其余三项照做"
+    },
+    "revoked": {
+      "zero_skill_fallback": false,
+      "cached_response": false,
+      "refused": [
+        "same_request_key_replay",
+        "later_requests_of_the_run"
+      ]
+    },
+    "revocation_check_error": "原样返回",
+    "left_pending_but_not_revoked": "已有 run 不因此被拒",
+    "reverify_on": "每个新键的 prepare；同键重放走快照复核",
+    "not_compared": [
+      "environment_digest",
+      "namespace_revoke_watermark"
+    ],
+    "refusal": {
+      "code": "conflict",
+      "http_status": 409,
+      "routes": [
+        "POST /v1/tools/prepare",
+        "POST /v1/tools/feedback"
+      ],
+      "applies_to": [
+        "candidate_record_bundle_digest_equals_snapshot",
+        "candidate_and_source_runs_closure_not_revoked",
+        "recomputed_projection_equals_snapshot"
+      ]
+    }
+  },
+  "producer_request_key": {
+    "operations": [
+      "development.edit_template.register",
+      "development.improver_patch.register",
+      "optimization.source_selection.grant"
+    ],
+    "format_check_only": true,
+    "idempotency_row": false,
+    "same_key_different_payload": "同键换内容照新内容做，回新引用"
+  },
+  "development_execution_failures": {
+    "executor_run_error": "development_execution_outcome_unknown",
+    "dispatch_without_observation": "development_execution_unrecorded",
+    "claim_not_acquired": "development_execution_concurrent"
+  }
 }

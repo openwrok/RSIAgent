@@ -83,7 +83,8 @@
         "task_count": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 64
+          "maximum": 64,
+          "x-note": "本步基础控制所列题目的个数"
         }
       }
     },

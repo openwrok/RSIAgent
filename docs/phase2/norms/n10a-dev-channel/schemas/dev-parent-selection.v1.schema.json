@@ -108,7 +108,7 @@
         "type": "string"
       },
       "uniqueItems": true,
-      "x-note": "升序；顺序由实现核对"
+      "x-note": "来源：候选记录 sources（去重后升序）；开发根为空数组"
     }
   },
   "x-constraints": [

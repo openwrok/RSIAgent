@@ -63,7 +63,7 @@
         "root_snapshot_digest": {
           "type": "string",
           "maxLength": 64,
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
         },
         "host_registration_id": {
           "type": "string",
@@ -147,7 +147,7 @@
     "request_digest": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "meter": {
       "type": "object",
@@ -179,12 +179,12 @@
         "credential_principal": {
           "type": "string",
           "maxLength": 64,
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
         },
         "instrumentation_code_digest": {
           "type": "string",
           "maxLength": 64,
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
         }
       }
     }

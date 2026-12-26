@@ -9,11 +9,10 @@
     "active_records_session": 20,
     "upstream_closure_nodes_per_record": 30,
     "code_threads": 10,
-    "events": 400,
+    "diff_events": 400,
     "runs": 60
   },
   "key_names": "non_normative",
-  "events_note": "所指上限项待 P1-3 确认",
   "selection": {
     "reduced_when": {
       "seed_mod": 4,
@@ -43,5 +42,9 @@
     "per_step_budget": null,
     "on_exceed": "shard_by_seed_range"
   },
-  "shard_receipts": "seed_range 合并后无重叠无缺口"
+  "shard_receipts": "seed_range 合并后无重叠无缺口",
+  "targets": {
+    "diff_events": "每库 memory_diff_events（limit_name diff_events）",
+    "runs": "实例级 run"
+  }
 }

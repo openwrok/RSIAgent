@@ -28,17 +28,17 @@
     },
     "registration_sha256": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
       "maxLength": 64
     },
     "exec_profile_sha256": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
       "maxLength": 64
     },
     "budget_authorization_sha256": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
       "maxLength": 64
     },
     "network_allowlist": {},
@@ -64,7 +64,7 @@
         },
         "record_sha256": {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
           "maxLength": 64
         },
         "frozen_at_utc": {

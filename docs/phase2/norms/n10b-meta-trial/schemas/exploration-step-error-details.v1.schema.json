@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:rsia:n10b:exploration-step-error-details.v1",
+  "title": "exploration-step-error-details.v1",
+  "x-anchors": [
+    "plan2:RV-34",
+    "plan2:D-123"
+  ],
+  "x-note": "认领事务内名额不足时作业记录的 error_details",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "item",
+    "used",
+    "limit",
+    "delta"
+  ],
+  "properties": {
+    "item": {
+      "enum": [
+        "exploration_nodes",
+        "concurrent_optimization_jobs"
+      ]
+    },
+    "used": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "delta": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

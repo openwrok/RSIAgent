@@ -32,14 +32,14 @@
         "record_id": {
           "type": "string",
           "maxLength": 36,
-          "pattern": "^mho-[0-9a-f]{32}$"
+          "pattern": "^mho-[0-9a-f]{32}(?![\\s\\S])"
         },
         "trial_id": {
           "type": "string",
           "minLength": 1,
           "maxLength": 64,
           "x-maxBytes": 64,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         "group": {
           "enum": [
@@ -80,7 +80,7 @@
           "minLength": 1,
           "maxLength": 64,
           "x-maxBytes": 64,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         "stopped_by": {
           "enum": [

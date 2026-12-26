@@ -2,8 +2,8 @@
   "task": "N12-promotion-chain",
   "source": {
     "spec_sha256": [
-      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
+      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
+      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -11,7 +11,7 @@
     {
       "id": "N12-anchor-rules",
       "path": "anchor-rules.json",
-      "sha256": "e67f6cc912c48570cbaf0b9e82b58b02f6a5db1b0f4af2f4c17bf3fa7100ac73",
+      "sha256": "03f3216c60c554e11c2224db0d4f0b13386796420fa54ac28193d8c03befd08d",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -25,7 +25,7 @@
     {
       "id": "N12-baseline-arm",
       "path": "baseline-arm.json",
-      "sha256": "a93d8c4c68a5e74edf01e75181203e25e7e952b42bdfe2963567832a3acd2b70",
+      "sha256": "421dea5470c5df01b13babeb4cb644db39494be913fd5cd1f7d51d5a9f0a5b30",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -53,7 +53,7 @@
     {
       "id": "N12-operations",
       "path": "operations.json",
-      "sha256": "2c0d4c69e136675b0369b7a7581c8bd44779f1b24a6b3806ff8af271665e1ca9",
+      "sha256": "3353f48a1f45b48057a29d92d8ba4f22d57b24ce4374454944d709207293668a",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -81,7 +81,7 @@
     {
       "id": "N12-schema-evaluation-start.request",
       "path": "schemas/evaluation-start.request.schema.json",
-      "sha256": "6454ec4d1e180ec0b0ffb03e9ef6cf5b76c1341117e764a37c4fe06b922bbfc8",
+      "sha256": "82185d43d6c73f260e4e254f795627cacc4482e358ad89efcf96c321c49a19b4",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -95,7 +95,7 @@
     {
       "id": "N12-schema-evaluation-ticket.v4",
       "path": "schemas/evaluation-ticket.v4.schema.json",
-      "sha256": "d82b2ffe5d1955f190434da65faf7b795bcd08f498604c7d5352b9f9474dbc82",
+      "sha256": "3606ea81eed822551409c4a7f92f638e3e42c672d264c9bfef33c7bc4a83f7ee",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -109,7 +109,7 @@
     {
       "id": "N12-schema-experiment-register.request",
       "path": "schemas/experiment-register.request.schema.json",
-      "sha256": "134afa9297070aaed095a3b857dd4749dd6d447bf410dac3f6014a8df0135533",
+      "sha256": "4286cb6f40b10e0e528291a08c027cef9190f570c3521b415471d271d512cbe8",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -123,7 +123,7 @@
     {
       "id": "N12-schema-promotion-management-job",
       "path": "schemas/promotion-management-job.schema.json",
-      "sha256": "143565f9d2470c99706cc3b7d72dfe25e0bf688268da55e5f2bf0bd63d16a46d",
+      "sha256": "9913da9821e04a91ec0951c8c87562794672b4f129c2dc95516bfc07e016d451",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -137,7 +137,7 @@
     {
       "id": "N12-schema-promotion-precheck.v1",
       "path": "schemas/promotion-precheck.v1.schema.json",
-      "sha256": "95cdf7440e92570774e73111e6242c43dcb949cb578a28fdee8aa4de02a085b3",
+      "sha256": "d5a19a6e88de40385324347eed24b38d5cc5852e46e7cfaee71a7bbd00e3ff6c",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -151,7 +151,7 @@
     {
       "id": "N12-schema-promotion-registration.v1",
       "path": "schemas/promotion-registration.v1.schema.json",
-      "sha256": "277a7fcfd5560c5318f3c61805d8c0cab69c9b5202e8d45641c9e25020ee983e",
+      "sha256": "5db0682f3e9dd00eb06a15b7111bb4359ff3898301f900642f7d138f7065c3ad",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -165,7 +165,7 @@
     {
       "id": "N12-schema-protected-holdout-record.v2",
       "path": "schemas/protected-holdout-record.v2.schema.json",
-      "sha256": "7166809fce3250cbc3bd85d88774f69550316bbdc6c73a0df53489a83a4a708f",
+      "sha256": "b45d840889ef4f7d74e1ac86365de5429b081f74a58d85ad7606d20e74c73aee",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -179,7 +179,7 @@
     {
       "id": "N12-schema-register-control.command",
       "path": "schemas/register-control.command.schema.json",
-      "sha256": "415f66f143b8a87f7718b46fdc5d7e852fafd017cc05b1c5ff0cc06671204587",
+      "sha256": "a3ee0808bfb79b4179d207d99a0d2c4b370ceff6f292693c91e62b3ad8aac797",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -193,7 +193,7 @@
     {
       "id": "N12-schema-registered-evaluation-control.v3",
       "path": "schemas/registered-evaluation-control.v3.schema.json",
-      "sha256": "9bf1446247fb3fa045560b9cb2673bffc462e2188491ec426bb830bcf1a39491",
+      "sha256": "580509b299bbf7d29717726ae1a611d8cb55da424646ac919362299ed97d5017",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -235,7 +235,7 @@
     {
       "id": "N12-vectors-cases",
       "path": "vectors/cases.json",
-      "sha256": "57b57f072d9ea5ac4330a34f77e7bcc12bd9fe8f06f8722977c7aa1d9de084a1",
+      "sha256": "9d46dfd794345c283c8c8a1bbda7c4adc05a6fad72c21ad872d3d3d3ba0073a9",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -411,31 +411,6 @@
       "id": "N12-P05",
       "reason": "registered_external_host 下经真实套接字窗口的请求向量",
       "blocked_by": "任务 plan2:P2-7；验收 plan2:H2-12（须真实多 UID 的部分随 plan2:LC-06b）"
-    },
-    {
-      "id": "N12-P06",
-      "reason": "experiment.register 改按实例拒绝开发通道实例",
-      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-94）"
-    },
-    {
-      "id": "N12-P07",
-      "reason": "基线包摘要改在登记时核对",
-      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-98）"
-    },
-    {
-      "id": "N12-P08",
-      "reason": "命令次序补两个服务操作与烟测计费域例外",
-      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-113）"
-    },
-    {
-      "id": "N12-P09",
-      "reason": "作业记录的名额明细字段 error_details",
-      "blocked_by": "条文补漏尚未批准，批准后加（plan2:D-113）"
-    },
-    {
-      "id": "N12-P10",
-      "reason": "锚点种子是否读取、锚点执行与总次数的关系",
-      "blocked_by": "条文补漏尚未批准，批准后定（plan2:D-98）"
     }
   ],
   "open_questions": [
@@ -529,12 +504,13 @@
         "单独种子生成",
         "现行锚点办法，种子不参与"
       ],
-      "resolution": "not_frozen",
-      "handled_as": "两处条文口径不一，待批；本包只记现行代码的 9 个锚点与规则。登记记录照条文保留锚点种子承诺字段，不写它是否被读取"
+      "resolution": "determined",
+      "handled_as": "照现行锚点办法取；锚点种子照常承诺，生成时不读取（anchor-rules.json 的 seed）"
     },
     {
       "id": "n12-q08",
       "anchors": [
+        "plan2:D-88",
         "plan2:D-98",
         "plan2:LC-06b"
       ],
@@ -543,8 +519,8 @@
         "只计主体题",
         "锚点一并计入"
       ],
-      "resolution": "not_frozen",
-      "handled_as": "待批；anchor-rules.json 的次数是现行代码两臂实际执行的次数"
+      "resolution": "determined",
+      "handled_as": "锚点执行计入总次数；总次数可由题数推出，本包不另写"
     }
   ]
 }

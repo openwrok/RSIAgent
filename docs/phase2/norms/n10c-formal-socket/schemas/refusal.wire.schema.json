@@ -63,7 +63,10 @@
                     "registration_not_latest",
                     "registration_stale",
                     "registration_chain_broken",
-                    "source_lineage_unreadable"
+                    "source_lineage_unreadable",
+                    "seal_missing",
+                    "cost_missing",
+                    "profile_registration_mismatch"
                   ]
                 }
               }

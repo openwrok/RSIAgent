@@ -3,8 +3,8 @@
   "task": "n6-control-plane",
   "source": {
     "spec_sha256": [
-      "57e02cc45351f965dffafe1c2c37432896141295e1d573b9c467054a17a80b88",
-      "14975f315f553bdcd1ad39aac74b36bd23ef1ee5c538d1ca8bc0f08bb93df002"
+      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
+      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -207,7 +207,7 @@
     {
       "id": "n6-operations",
       "path": "operations.json",
-      "sha256": "102e3230cfb0bd448a0fd8fa16883c048833b546968d06ef50b3edebbb2174cc",
+      "sha256": "0b97dc184545ba4c358aacc19bf724bc13b59d1a5808c1cdb8f2895077f82205",
       "anchors": [
         "plan2:AM-28",
         "plan2:AM-29",

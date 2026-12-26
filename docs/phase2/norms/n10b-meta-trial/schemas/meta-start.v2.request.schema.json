@@ -34,7 +34,7 @@
           "minLength": 1,
           "maxLength": 128,
           "x-maxBytes": 128,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         "action": {
           "const": "open_trial"
@@ -44,12 +44,12 @@
           "minLength": 1,
           "maxLength": 64,
           "x-maxBytes": 64,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         "registration_sha256": {
           "type": "string",
           "maxLength": 64,
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
         },
         "preregistration": {
           "$ref": "urn:rsia:n10b:meta-stream-preregistration.v1"
@@ -86,7 +86,7 @@
                 "minLength": 1,
                 "maxLength": 128,
                 "x-maxBytes": 128,
-                "pattern": "^[A-Za-z0-9_.:-]+$"
+                "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
               }
             }
           },
@@ -134,7 +134,7 @@
           "minLength": 1,
           "maxLength": 128,
           "x-maxBytes": 128,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         }
       }
     },
@@ -160,7 +160,7 @@
           "minLength": 1,
           "maxLength": 128,
           "x-maxBytes": 128,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         "action": {
           "const": "open_world"
@@ -170,7 +170,7 @@
           "minLength": 1,
           "maxLength": 64,
           "x-maxBytes": 64,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         "group": {
           "enum": [
@@ -195,7 +195,7 @@
             {
               "type": "string",
               "maxLength": 73,
-              "pattern": "^optgrant-[0-9a-f]{64}$"
+              "pattern": "^optgrant-[0-9a-f]{64}(?![\\s\\S])"
             },
             {
               "type": "null"
@@ -236,7 +236,7 @@
               "source_selection_ref": {
                 "type": "string",
                 "maxLength": 73,
-                "pattern": "^optgrant-[0-9a-f]{64}$"
+                "pattern": "^optgrant-[0-9a-f]{64}(?![\\s\\S])"
               }
             }
           }
@@ -263,7 +263,7 @@
           "minLength": 1,
           "maxLength": 128,
           "x-maxBytes": 128,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         "action": {
           "const": "register_improver"
@@ -273,14 +273,14 @@
           "minLength": 1,
           "maxLength": 64,
           "x-maxBytes": 64,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         "world_id": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
           "x-maxBytes": 128,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         "node_id": {
           "anyOf": [
@@ -289,7 +289,7 @@
               "minLength": 1,
               "maxLength": 128,
               "x-maxBytes": 128,
-              "pattern": "^[A-Za-z0-9_.:-]+$"
+              "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
             },
             {
               "type": "null"
@@ -320,7 +320,7 @@
           "minLength": 1,
           "maxLength": 128,
           "x-maxBytes": 128,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         "action": {
           "const": "stop_trial"
@@ -330,7 +330,7 @@
           "minLength": 1,
           "maxLength": 64,
           "x-maxBytes": 64,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         "reason": {
           "enum": [

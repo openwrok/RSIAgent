@@ -172,6 +172,43 @@
         "mismatch_code": "idempotency_payload_mismatch",
         "operation": "prepare_v2",
         "applies_to": "protocol_version 2"
+      },
+      "dev_channel_branch": {
+        "applies_to": [
+          "protocol_version 1",
+          "protocol_version 2"
+        ],
+        "checks_before_release": [
+          "common_prefix_as_both_branches",
+          "candidate_bundle_digest_equals_snapshot",
+          "candidate_not_revoked_by_closure",
+          "projection_recomputed_equal"
+        ],
+        "projection_check": {
+          "when": "宿主表面现行且原始能力俱在",
+          "otherwise": "两者缺一则不做 projection_recomputed_equal，其余各项照做，本项不产生 409"
+        },
+        "not_compared": [
+          "candidate_environment_digest",
+          "namespace_revocation_watermark"
+        ],
+        "refusal": {
+          "status": 409,
+          "code": "conflict",
+          "for": [
+            "candidate_bundle_digest_equals_snapshot",
+            "candidate_not_revoked_by_closure",
+            "projection_recomputed_equal"
+          ],
+          "writes": "none"
+        },
+        "revoked": "不回退零技能基线，不返回缓存应答；撤权判定自身出错时原样返回",
+        "replay_and_later_requests": "同样拒绝",
+        "left_pending_only": "已有运行不因此被拒",
+        "anchors": [
+          "plan2:AM-53",
+          "plan2:RV-145"
+        ]
       }
     },
     {
@@ -198,7 +235,18 @@
         "plan2:RV-61",
         "crates/evo-http/src/lib.rs:241@df5fc78"
       ],
-      "scope": "dependency"
+      "scope": "dependency",
+      "dev_channel_branch": {
+        "see": "/v1/tools/prepare dev_channel_branch",
+        "refusal": {
+          "status": 409,
+          "code": "conflict"
+        },
+        "anchors": [
+          "plan2:AM-53",
+          "plan2:RV-145"
+        ]
+      }
     },
     {
       "method": "POST",
@@ -341,7 +389,33 @@
       "capture_family": {
         "record_parent_family": "rsia-capture-sessions",
         "header_schema": "rsia.capture_source_header.v1",
-        "service_run_set_max": 64
+        "service_run_set_max": 64,
+        "service_run_set": {
+          "union": [
+            "会话标识相同的取回运行（多身份时另须宿主类相同）",
+            "同命名空间（多身份时另须宿主类相同）、创建不早于下界、不在前一项、应用快照非零技能基线的取回运行"
+          ],
+          "applies": "拒收处置下按在用内容是否非空判：非空即 409 trace_content_in_use、零写入；接收处置下对并集内各运行建依赖边，前提未落地的构建不得改为接收",
+          "in_use_content": {
+            "from": "并集内各运行装载的候选或发布，按其应用快照的引用认定",
+            "zero_skill_baseline": "不计；只含零技能快照的并集照常接收"
+          },
+          "over_max_code": "conflict",
+          "second_part_floor": {
+            "from": "本会话最早一次取回的创建时刻",
+            "lookback_secs": 3600,
+            "initial_value": true,
+            "earlier_delivery": "认不出，列已知限制"
+          },
+          "header_run_without_session_id": {
+            "status": 404,
+            "code": "not_found",
+            "note": "只指头行所指的运行；并集第二部分里没有会话标识的运行照常计入"
+          },
+          "anchors": [
+            "plan2:RV-147"
+          ]
+        }
       }
     },
     {

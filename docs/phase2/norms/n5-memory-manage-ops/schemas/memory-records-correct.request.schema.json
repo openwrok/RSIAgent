@@ -17,7 +17,7 @@
   "properties": {
     "request_key": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])",
       "maxLength": 128,
       "x-maxBytes": 128,
       "not": {
