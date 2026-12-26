@@ -81,7 +81,7 @@
     {
       "id": "N12-schema-evaluation-start.request",
       "path": "schemas/evaluation-start.request.schema.json",
-      "sha256": "6454ec4d1e180ec0b0ffb03e9ef6cf5b76c1341117e764a37c4fe06b922bbfc8",
+      "sha256": "82185d43d6c73f260e4e254f795627cacc4482e358ad89efcf96c321c49a19b4",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -95,7 +95,7 @@
     {
       "id": "N12-schema-evaluation-ticket.v4",
       "path": "schemas/evaluation-ticket.v4.schema.json",
-      "sha256": "d82b2ffe5d1955f190434da65faf7b795bcd08f498604c7d5352b9f9474dbc82",
+      "sha256": "3606ea81eed822551409c4a7f92f638e3e42c672d264c9bfef33c7bc4a83f7ee",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -109,7 +109,7 @@
     {
       "id": "N12-schema-experiment-register.request",
       "path": "schemas/experiment-register.request.schema.json",
-      "sha256": "134afa9297070aaed095a3b857dd4749dd6d447bf410dac3f6014a8df0135533",
+      "sha256": "4286cb6f40b10e0e528291a08c027cef9190f570c3521b415471d271d512cbe8",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -123,7 +123,7 @@
     {
       "id": "N12-schema-promotion-management-job",
       "path": "schemas/promotion-management-job.schema.json",
-      "sha256": "e7430655f71e6b2c0d29fac8b0f31833a41c808789b28df2811361d63f67e49b",
+      "sha256": "9913da9821e04a91ec0951c8c87562794672b4f129c2dc95516bfc07e016d451",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -137,7 +137,7 @@
     {
       "id": "N12-schema-promotion-precheck.v1",
       "path": "schemas/promotion-precheck.v1.schema.json",
-      "sha256": "95cdf7440e92570774e73111e6242c43dcb949cb578a28fdee8aa4de02a085b3",
+      "sha256": "d5a19a6e88de40385324347eed24b38d5cc5852e46e7cfaee71a7bbd00e3ff6c",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -151,7 +151,7 @@
     {
       "id": "N12-schema-promotion-registration.v1",
       "path": "schemas/promotion-registration.v1.schema.json",
-      "sha256": "619a499f9bd88e77df4074419812e89c1353933fec377c04ca18b931bda7c18d",
+      "sha256": "5db0682f3e9dd00eb06a15b7111bb4359ff3898301f900642f7d138f7065c3ad",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -165,7 +165,7 @@
     {
       "id": "N12-schema-protected-holdout-record.v2",
       "path": "schemas/protected-holdout-record.v2.schema.json",
-      "sha256": "7166809fce3250cbc3bd85d88774f69550316bbdc6c73a0df53489a83a4a708f",
+      "sha256": "b45d840889ef4f7d74e1ac86365de5429b081f74a58d85ad7606d20e74c73aee",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -179,7 +179,7 @@
     {
       "id": "N12-schema-register-control.command",
       "path": "schemas/register-control.command.schema.json",
-      "sha256": "415f66f143b8a87f7718b46fdc5d7e852fafd017cc05b1c5ff0cc06671204587",
+      "sha256": "a3ee0808bfb79b4179d207d99a0d2c4b370ceff6f292693c91e62b3ad8aac797",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
@@ -193,7 +193,7 @@
     {
       "id": "N12-schema-registered-evaluation-control.v3",
       "path": "schemas/registered-evaluation-control.v3.schema.json",
-      "sha256": "9bf1446247fb3fa045560b9cb2673bffc462e2188491ec426bb830bcf1a39491",
+      "sha256": "580509b299bbf7d29717726ae1a611d8cb55da424646ac919362299ed97d5017",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",

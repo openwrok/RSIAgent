@@ -73,7 +73,7 @@
     {
       "id": "n1-error-code-exceptions-schema",
       "path": "error-code-exceptions.schema.json",
-      "sha256": "53e9fcbc0512900a6c6094628b61091296e80ae6ef1540e9ce3fcfe2d7ab497e",
+      "sha256": "4bdf2d70ebb0bdd7f1c5fcdc39e4d2c6fe1cdd0490bc7152add5fbc105879bde",
       "anchors": [
         "plan2:D-121"
       ],

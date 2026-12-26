@@ -26,7 +26,7 @@
     {
       "id": "N9-gate0-registration-delta",
       "path": "gate0-registration.delta.json",
-      "sha256": "d148c18237fc1069d7e5dc755f5df3fd4c010910e876f961d0b4d6c7324b1adb",
+      "sha256": "1627e94388b7989e064e12da5c21cf569d6e09c72d3fc7501e49b54233866698",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
@@ -169,7 +169,7 @@
     {
       "id": "N9-host-config-manifest-schema",
       "path": "schemas/host-config-manifest.schema.json",
-      "sha256": "39e67e802d843bad4195ae6453837ec43e476827780598f50e7d664f8e27346e",
+      "sha256": "a436674e169bf3e89c3e9b0e3f226bdc2d500a451c75de0c3495bcff84218be9",
       "anchors": [
         "plan2:D-85",
         "plan2:D-96",
@@ -212,7 +212,7 @@
     {
       "id": "N9-registration-delta-schema",
       "path": "schemas/registration-delta.schema.json",
-      "sha256": "75f1c6d1c67ba3b7d485970c119c69bd14aac1d344d8f488ef7e21f41d3325d5",
+      "sha256": "1aab83657d91f7033129a521e6f78f11f98fd5e3bbc9766519b60fb328312d5a",
       "anchors": [
         "plan2:D-116"
       ],
@@ -366,7 +366,7 @@
       "target_path": "eval/gate0/schema/call-unit-outcome-keys.schema.json",
       "status": "candidate",
       "scope": "indexed",
-      "sha256": "06e9f270d547d727b5c879aa9afb4ad7ea2157888e2327a5e5e2b8d494c8883d",
+      "sha256": "ac3080b9407e8577442a853c97a3116f0fbccd2660d47af8b8afa47f6320f00b",
       "rulings": [
         "E39"
       ]
@@ -421,7 +421,7 @@
       "target_path": "eval/gate0/schema/rsia.gate0_authorization.v1.json",
       "status": "candidate",
       "scope": "indexed",
-      "sha256": "4d988ebef93a3409e2c5ca85e8bb1b6dfea6845b06a91b7b3cbf34762a1877c0"
+      "sha256": "c387967e8be451aaf551744ed643bb531e84ac0d89a472d52db7a6e197f1bdf6"
     },
     {
       "id": "N9-gate0-authorization-review-v",
@@ -457,7 +457,7 @@
       "target_path": "eval/tasks/schema/rsia.answer_task.v1.json",
       "status": "candidate",
       "scope": "indexed",
-      "sha256": "ddff3358a6f48aacc180e2fbbdd407bb902d2e3c60cc5cd94d6a8b5abc6e4d30"
+      "sha256": "c22f7368846ba2eeba14a2917fcf402b67dc95f0ebbaf3d9a854481931c97042"
     },
     {
       "id": "N9-answer-compare-v",

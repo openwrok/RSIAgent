@@ -30,14 +30,14 @@
     "id": {
       "type": "string",
       "maxLength": 36,
-      "pattern": "^mho-[0-9a-f]{32}$"
+      "pattern": "^mho-[0-9a-f]{32}(?![\\s\\S])"
     },
     "trial_id": {
       "type": "string",
       "minLength": 1,
       "maxLength": 64,
       "x-maxBytes": 64,
-      "pattern": "^[A-Za-z0-9_.:-]+$"
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
     },
     "group": {
       "enum": [
@@ -59,7 +59,7 @@
           "minLength": 1,
           "maxLength": 128,
           "x-maxBytes": 128,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         {
           "type": "null"
@@ -73,7 +73,7 @@
           "minLength": 1,
           "maxLength": 128,
           "x-maxBytes": 128,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         {
           "type": "null"
@@ -83,12 +83,12 @@
     "bundle_digest": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "executor_model_digest": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "tasks": {
       "type": "array",
@@ -108,12 +108,12 @@
             "minLength": 1,
             "maxLength": 128,
             "x-maxBytes": 128,
-            "pattern": "^[A-Za-z0-9_.:-]+$"
+            "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
           },
           "call_id": {
             "type": "string",
             "maxLength": 35,
-            "pattern": "^mh-[0-9a-f]{32}$"
+            "pattern": "^mh-[0-9a-f]{32}(?![\\s\\S])"
           },
           "state": {
             "enum": [

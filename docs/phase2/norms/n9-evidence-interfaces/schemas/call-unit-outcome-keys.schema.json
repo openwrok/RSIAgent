@@ -27,7 +27,7 @@
     },
     "call_unit_id": {
       "type": "string",
-      "pattern": "^cu-[0-9a-f]{32}$",
+      "pattern": "^cu-[0-9a-f]{32}(?![\\s\\S])",
       "maxLength": 35
     },
     "part": {

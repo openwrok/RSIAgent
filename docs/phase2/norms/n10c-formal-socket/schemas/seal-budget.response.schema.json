@@ -19,7 +19,7 @@
     "snapshot_digest": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "monetary_complete": {
       "type": "boolean"

@@ -20,7 +20,7 @@
     "candidate_record_digest": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "principal_action_id": {
       "type": "string",

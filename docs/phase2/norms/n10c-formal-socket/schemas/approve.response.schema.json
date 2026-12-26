@@ -119,7 +119,7 @@
         },
         "delivery_environment_digest": {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
           "maxLength": 64
         },
         "lineage_parent": {

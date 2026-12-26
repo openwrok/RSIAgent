@@ -22,7 +22,7 @@
         "properties": {
           "name": {
             "type": "string",
-            "pattern": "^[a-z][a-z0-9_]*$",
+            "pattern": "^[a-z][a-z0-9_]*(?![\\s\\S])",
             "maxLength": 64
           },
           "kind": {

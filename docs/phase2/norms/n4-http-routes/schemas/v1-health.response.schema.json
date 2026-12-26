@@ -25,7 +25,7 @@
     },
     "git_sha": {
       "type": "string",
-      "pattern": "^([0-9a-f]{40}|unknown)$",
+      "pattern": "^([0-9a-f]{40}|unknown)(?![\\s\\S])",
       "maxLength": 40
     },
     "schema_digests": {
@@ -65,7 +65,7 @@
         }
       },
       "patternProperties": {
-        "^[0-9]{4}_[a-z0-9_]+\\.sql$": {
+        "^[0-9]{4}_[a-z0-9_]+\\.sql(?![\\s\\S])": {
           "$ref": "common.schema.json#/$defs/sha256"
         }
       },

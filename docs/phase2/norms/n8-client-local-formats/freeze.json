@@ -70,7 +70,7 @@
     {
       "id": "n8-capture-id-preimage-schema",
       "path": "schemas/capture-id-preimage.schema.json",
-      "sha256": "cfa1c7fbff8419b9b2738e687d0208b2c842edeb7b8d9fdcb12d63cb2fc0324b",
+      "sha256": "42c90a0731fb23cc1733a64adec0fe8fb76073f81c544a36a0eb583da112600b",
       "anchors": [
         "plan2:RV-80",
         "plan2:D-97"
@@ -82,7 +82,7 @@
     {
       "id": "n8-rsia.capture_source_header.v1-schema",
       "path": "schemas/rsia.capture_source_header.v1.schema.json",
-      "sha256": "c6a09c3d58e4976e3a88189364429912ee1326e22cd98204270cbd083232dbaa",
+      "sha256": "1973394879226f8d2308a9a8ae1f345f30ecc7c168d5960a1cba52baf57f52c3",
       "anchors": [
         "plan2:D-120"
       ],
@@ -93,7 +93,7 @@
     {
       "id": "n8-rsia.credential_reachability.v1-schema",
       "path": "schemas/rsia.credential_reachability.v1.schema.json",
-      "sha256": "cd087cdd14e2ecc1a2f9a00bea70ec016f1f57d2de0199e8ab812156df624125",
+      "sha256": "aebb438503db4ac31adaecc94389418c1edaca20e87586606e940abe3beb4a73",
       "anchors": [
         "plan2:AM-34",
         "plan2:RV-115",
@@ -121,7 +121,7 @@
     {
       "id": "n8-rsia.identities.v1-schema",
       "path": "schemas/rsia.identities.v1.schema.json",
-      "sha256": "c11f9c782d09aa242465ab134d904cc21a4a6a43234159092f004f9f3777651d",
+      "sha256": "2f1e4c9b72f9e4898ed8568883c7b26bbadf4a6e2f0c453aa8d09be3ca74d7e2",
       "anchors": [
         "plan2:AM-22",
         "plan2:D-51",

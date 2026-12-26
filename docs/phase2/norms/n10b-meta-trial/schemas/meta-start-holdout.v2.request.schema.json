@@ -34,7 +34,7 @@
           "minLength": 1,
           "maxLength": 128,
           "x-maxBytes": 128,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         "action": {
           "const": "run_holdout"
@@ -44,7 +44,7 @@
           "minLength": 1,
           "maxLength": 64,
           "x-maxBytes": 64,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         "group": {
           "enum": [
@@ -107,7 +107,7 @@
           "minLength": 1,
           "maxLength": 128,
           "x-maxBytes": 128,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         "action": {
           "const": "read_holdout"
@@ -117,7 +117,7 @@
           "minLength": 1,
           "maxLength": 64,
           "x-maxBytes": 64,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         }
       }
     }

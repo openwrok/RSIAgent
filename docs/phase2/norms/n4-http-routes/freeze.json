@@ -33,7 +33,7 @@
     {
       "id": "N4-schema-common",
       "path": "schemas/common.schema.json",
-      "sha256": "f7b726e836ae46d140a4452781ade6bd69e2b63e4b1c018548189ec8d0db03ec",
+      "sha256": "49efc130f826d6a145d33481ea246f92fdd16788c796047a37a8228b5dfaf900",
       "anchors": [
         "plan2:D-51",
         "plan2:D-64",
@@ -51,7 +51,7 @@
     {
       "id": "N4-schema-error-body",
       "path": "schemas/error-body.schema.json",
-      "sha256": "243eedcd3e621d70136e00ea49b4b05ca9bc596520ed67ccb20fab9018fcc04e",
+      "sha256": "6629ca2c5ad3fbb17b418841e84fa83336ec1ee855b0c88e0e872a8167a10f4c",
       "anchors": [
         "plan2:RV-62",
         "plan2:RV-64",
@@ -97,7 +97,7 @@
     {
       "id": "N4-schema-ingest-trace.response",
       "path": "schemas/ingest-trace.response.schema.json",
-      "sha256": "beac89ae990c71a91535904967c012d28c1c9405ca6d27115b81b0a9294a897a",
+      "sha256": "4ffc5607253f009e15a569257b5fc6d6c65ecc6cac91b6dc894a126b5ee1ebfa",
       "anchors": [
         "plan2:RV-43",
         "plan2:RV-66",
@@ -124,7 +124,7 @@
     {
       "id": "N4-schema-memory-promote-scope.response",
       "path": "schemas/memory-promote-scope.response.schema.json",
-      "sha256": "9abc801341132b6a9bb94008e0318bdfc9d665705b31c512f6750dadce4fd54e",
+      "sha256": "846382b8d6fa27a3758b194442f92b5a635d184c4f603e3c65ed89e3a47dfca3",
       "anchors": [
         "plan2:D-83",
         "plan2:RV-43",
@@ -215,7 +215,7 @@
     {
       "id": "N4-schema-prepare-v2.response",
       "path": "schemas/prepare-v2.response.schema.json",
-      "sha256": "91669c0aebf0abed11128ea918e0de64f1168ae581daecc99903cf8fe496f923",
+      "sha256": "93d4001b4364bd24e1563946dfe0b110b43a988101b53449228233bcb387e4b4",
       "anchors": [
         "plan2:AM-12",
         "plan2:AM-54",
@@ -232,7 +232,7 @@
     {
       "id": "N4-schema-v1-health.response",
       "path": "schemas/v1-health.response.schema.json",
-      "sha256": "3d63483aab926898f1826545cab1b1624fb040ebb0de82e08b1c18ab8d88d030",
+      "sha256": "60c85b04e197e7bb1c6d03927bbac9120587e97a0c496811d413a0bd2c21dc2b",
       "anchors": [
         "plan2:AM-34",
         "plan2:D-78",
@@ -246,7 +246,7 @@
     {
       "id": "N4-schema-v2-health.response",
       "path": "schemas/v2-health.response.schema.json",
-      "sha256": "b03419f7bf2f7140c05332f5c4684acd19ac9ae52d92c66dd10085ac183bf677",
+      "sha256": "5e89b70e2c512d41fbc42ad3ef61068144f25d6d73ae45145cfdeca1bf94fbc0",
       "anchors": [
         "plan2:AM-34",
         "plan2:D-49",

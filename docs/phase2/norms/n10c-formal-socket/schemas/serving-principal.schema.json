@@ -37,7 +37,7 @@
     "code_digest": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "workspace": {
       "type": "string",
@@ -46,7 +46,7 @@
     "principal": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "credential_environment_key": {
       "type": "string"

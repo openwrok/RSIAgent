@@ -61,7 +61,7 @@
     {
       "id": "N5-schema-development-edit-template-register.request",
       "path": "schemas/development-edit-template-register.request.schema.json",
-      "sha256": "f867a2348840a789b3e41753389a16af1b4722b360024c6d302c4692966c5af6",
+      "sha256": "687752220d0dba106169a52b42b6b99c721f475ff0001ca95a776f7a2e131d5b",
       "anchors": [
         "plan2:D-107",
         "plan2:RV-26",
@@ -85,7 +85,7 @@
     {
       "id": "N5-schema-development-improver-patch-register.request",
       "path": "schemas/development-improver-patch-register.request.schema.json",
-      "sha256": "59e3681ab8b664a1d0868488ed0e51739e4735c8cb40b87ec8c2c1cf4e5ca146",
+      "sha256": "a62b2018c5271ffa73b27b1afedec60de546618d0e0bffe39dc3e0a4b0441c05",
       "anchors": [
         "plan2:D-107"
       ],
@@ -122,7 +122,7 @@
     {
       "id": "N5-schema-memory-bank-archive.request",
       "path": "schemas/memory-bank-archive.request.schema.json",
-      "sha256": "00b6e8bcb327e8b3b9c80262df94970188658ffe24945933aa80eab9818da771",
+      "sha256": "76262ad552a9b996ccca70dc9cf3719bf6eee33eefff0a6b8620a34b45c9bf6e",
       "anchors": [
         "plan2:AM-16"
       ],
@@ -134,7 +134,7 @@
     {
       "id": "N5-schema-memory-bank-configure.request",
       "path": "schemas/memory-bank-configure.request.schema.json",
-      "sha256": "282e7c212cc31dff356ca8af974b0091a3ee6e54043cfc098858eec59351277a",
+      "sha256": "39efd0f30d41d8be926338abe03c4018ead6e124181e2c9de4a8659b9a05243d",
       "anchors": [
         "plan2:AM-16"
       ],
@@ -152,7 +152,7 @@
     {
       "id": "N5-schema-memory-bank-create.request",
       "path": "schemas/memory-bank-create.request.schema.json",
-      "sha256": "8139cebad3ee69cb053f0238113c91433f55efef4924c895b2a8d1fb911cc023",
+      "sha256": "1ec6dc29501e8c5cf6802e53bb178bc775898749a9bae49c891f50319f73d890",
       "anchors": [
         "plan2:AM-16",
         "plan2:D-91"
@@ -168,7 +168,7 @@
     {
       "id": "N5-schema-memory-cleanup-run.request",
       "path": "schemas/memory-cleanup-run.request.schema.json",
-      "sha256": "94cf19f233ac24cb29db684d084f3c595349e66dea20783939c922bcca8f3c00",
+      "sha256": "3deb7db8a6ce5061cdb8d6154a30035d9faf9241143402f83e7c91956dfa0b3d",
       "anchors": [
         "plan2:AM-16",
         "plan2:AM-50",
@@ -201,7 +201,7 @@
     {
       "id": "N5-schema-memory-policy-disable.request",
       "path": "schemas/memory-policy-disable.request.schema.json",
-      "sha256": "a5afb942bc1a96540c5eabe0c315f700192a13dad440dd1def00081559407e5d",
+      "sha256": "eaac52c0d4f38add6dda448e942121b244d9dd29e52307141a84e61bd372864c",
       "anchors": [
         "plan2:AM-51"
       ],
@@ -216,7 +216,7 @@
     {
       "id": "N5-schema-memory-policy-enable.request",
       "path": "schemas/memory-policy-enable.request.schema.json",
-      "sha256": "72d625cd58e22ce84617b0e204511aa5ee418a08550faea562c362fbd85ecf83",
+      "sha256": "e978fdce4666b5a6f5e31f2bd148319f7434d6d441b8a3ba89ba72dd54d2feac",
       "anchors": [
         "plan2:AM-51",
         "plan2:D-85",
@@ -241,7 +241,7 @@
     {
       "id": "N5-schema-memory-records-archive.request",
       "path": "schemas/memory-records-archive.request.schema.json",
-      "sha256": "4d9a09d7f7252669df509dce83f27f053708fc90d620f6d8bf77dfcff7581ff1",
+      "sha256": "b8f97e4423f74769ce55a22728589ab4df66b06c12ba4f9ff1b3a1d59b534271",
       "anchors": [
         "plan2:AM-16",
         "plan2:D-84"
@@ -254,7 +254,7 @@
     {
       "id": "N5-schema-memory-records-correct.request",
       "path": "schemas/memory-records-correct.request.schema.json",
-      "sha256": "cf5298f73b988eb8915ab204426d7dc89cc3938378a52e3c5aa852e8eb93e0a6",
+      "sha256": "81a9ae11017e3c7a78c51e5b3ada668b81d70a9d116fa8d289c0ed80a8636e08",
       "anchors": [
         "plan2:RV-71",
         "plan2:AM-16"
@@ -291,7 +291,7 @@
     {
       "id": "N5-schema-memory-taint-trace.request",
       "path": "schemas/memory-taint-trace.request.schema.json",
-      "sha256": "2c199e519e60f5188031a557444632aca85b186e491ea548d9bd5c9580ec6d10",
+      "sha256": "1f72ac08f49499167b8348dfae3a0254f144c8cf2496711c7c630ea0a81f41fc",
       "anchors": [
         "plan2:RV-71"
       ],
@@ -315,7 +315,7 @@
     {
       "id": "N5-schema-optimization-source-selection-grant.request",
       "path": "schemas/optimization-source-selection-grant.request.schema.json",
-      "sha256": "587829c558c51144cb7dbe263ea1629de60fe77e875c392d72b16c4de03df54e",
+      "sha256": "909e5a7e9c1a64786cf400995e47aba54db9649c00c43aa581477a7358d68879",
       "anchors": [
         "plan2:D-107",
         "plan2:RV-37",
