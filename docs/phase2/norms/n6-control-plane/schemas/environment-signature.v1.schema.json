@@ -61,6 +61,117 @@
       }
     }
   ],
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "host_class"
+        ],
+        "properties": {
+          "host_class": {
+            "type": "null"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "ingress": {
+            "type": "null"
+          },
+          "host_surface_id": {
+            "type": "null"
+          },
+          "host_surface_digest": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "ingress": {
+            "not": {
+              "type": "null"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "host_surface_id"
+        ],
+        "properties": {
+          "host_surface_id": {
+            "type": "null"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "host_surface_digest": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "host_surface_digest": {
+            "not": {
+              "type": "null"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "subject"
+        ],
+        "properties": {
+          "subject": {
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "const": "formal_report"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "harness": {
+            "type": "object",
+            "properties": {
+              "launch_args_sha256": {
+                "const": "unknown"
+              },
+              "hook_config_sha256": {
+                "type": "null"
+              }
+            }
+          },
+          "delivery": {
+            "type": "null"
+          },
+          "grader_isolation": {
+            "const": "distinct_uid"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "grader_isolation": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ],
   "properties": {
     "schema_version": {
       "const": "rsia.environment_signature.v1"

@@ -151,7 +151,7 @@
     {
       "id": "n6-environment-signature.v1",
       "path": "schemas/environment-signature.v1.schema.json",
-      "sha256": "56af3ea60ddc60b4da4da5afdd1991530b62cdf07de21a2fc722445e0953fce3",
+      "sha256": "0d9050c395273ce333cc01a4403593a62a81b7c65da526afccc68f28fc5f6fbd",
       "anchors": [
         "plan2:AM-52",
         "plan2:D-87",
@@ -281,7 +281,7 @@
     {
       "id": "n6-environment-signature-vectors",
       "path": "vectors/environment-signature.json",
-      "sha256": "02080c2c450961dc132f8f16757f2ff4cde4e0d4028355bb8d2cab45db7317e4",
+      "sha256": "b9f646b97db53737c5ccfe82424bbc75b34fa3c9ae67e47ba2fc8047f1403b82",
       "anchors": [
         "plan2:RV-137",
         "plan2:UV-42"
