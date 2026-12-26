@@ -1,0 +1,102 @@
+{
+  "anchors": [
+    "plan2:RV-58",
+    "plan2:RV-76"
+  ],
+  "input_note": "输入为示例值，仅规则为规范性",
+  "compact_count": [
+    {
+      "name": "absent",
+      "file_utf8": null,
+      "n": 0
+    },
+    {
+      "name": "unreadable",
+      "file_utf8": "not json",
+      "n": 0
+    },
+    {
+      "name": "three",
+      "file_utf8": "{\"n\":3,\"schema\":\"rsia.hook_compact_count.v1\"}",
+      "n": 3,
+      "key_n": 4
+    }
+  ],
+  "trace_quota": {
+    "limit_per_utc_day": 2,
+    "cases": [
+      {
+        "name": "absent",
+        "before": null,
+        "today": "2027-03-02",
+        "lock": true,
+        "send": true,
+        "after": {
+          "schema": "rsia.hook_trace_quota.v1",
+          "utc_date": "2027-03-02",
+          "count": 1
+        }
+      },
+      {
+        "name": "second_of_day",
+        "before": {
+          "schema": "rsia.hook_trace_quota.v1",
+          "utc_date": "2027-03-02",
+          "count": 1
+        },
+        "today": "2027-03-02",
+        "lock": true,
+        "send": true,
+        "after": {
+          "schema": "rsia.hook_trace_quota.v1",
+          "utc_date": "2027-03-02",
+          "count": 2
+        }
+      },
+      {
+        "name": "over_limit",
+        "before": {
+          "schema": "rsia.hook_trace_quota.v1",
+          "utc_date": "2027-03-02",
+          "count": 2
+        },
+        "today": "2027-03-02",
+        "lock": true,
+        "send": false,
+        "after": {
+          "schema": "rsia.hook_trace_quota.v1",
+          "utc_date": "2027-03-02",
+          "count": 2
+        }
+      },
+      {
+        "name": "new_utc_day",
+        "before": {
+          "schema": "rsia.hook_trace_quota.v1",
+          "utc_date": "2027-03-01",
+          "count": 2
+        },
+        "today": "2027-03-02",
+        "lock": true,
+        "send": true,
+        "after": {
+          "schema": "rsia.hook_trace_quota.v1",
+          "utc_date": "2027-03-02",
+          "count": 1
+        }
+      },
+      {
+        "name": "lock_unavailable",
+        "before": {
+          "schema": "rsia.hook_trace_quota.v1",
+          "utc_date": "2027-03-02",
+          "count": 0
+        },
+        "today": "2027-03-02",
+        "lock": false,
+        "send": false
+      }
+    ],
+    "lock_file": "<state-dir>/<tool>/trace-quota.lock"
+  }
+}

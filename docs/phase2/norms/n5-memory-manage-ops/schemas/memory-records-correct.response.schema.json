@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "memory-records-correct.response",
+  "x-anchors": [
+    "plan2:RV-71"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "record",
+    "commit_seq",
+    "replayed"
+  ],
+  "properties": {
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record_id",
+        "lineage_id",
+        "scope_id",
+        "state",
+        "supersedes",
+        "content_sha256"
+      ],
+      "properties": {
+        "record_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-see": "n4-http-routes/schemas/common.schema.json"
+        },
+        "lineage_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-see": "n4-http-routes/schemas/common.schema.json"
+        },
+        "scope_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-see": "n4-http-routes/schemas/common.schema.json"
+        },
+        "state": {
+          "enum": [
+            "active",
+            "superseded",
+            "archived",
+            "revoked"
+          ]
+        },
+        "supersedes": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "x-see": "n4-http-routes/schemas/common.schema.json"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "content_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        }
+      }
+    },
+    "commit_seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "replayed": {
+      "type": "boolean"
+    }
+  }
+}

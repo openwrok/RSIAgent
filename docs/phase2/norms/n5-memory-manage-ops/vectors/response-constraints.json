@@ -1,0 +1,54 @@
+{
+  "anchors": [
+    "plan2:RV-71",
+    "plan2:AM-16"
+  ],
+  "note": "响应结构的正反例；取值为示意",
+  "cases": [
+    {
+      "name": "truncated_with_cursor",
+      "schema": "schemas/memory-taint-trace.result.schema.json",
+      "instance": {
+        "result": "memory_taint_traced",
+        "items": [],
+        "truncated": true,
+        "next_cursor": "cursor-1"
+      },
+      "valid": true
+    },
+    {
+      "name": "truncated_without_cursor",
+      "schema": "schemas/memory-taint-trace.result.schema.json",
+      "instance": {
+        "result": "memory_taint_traced",
+        "items": [],
+        "truncated": true,
+        "next_cursor": null
+      },
+      "valid": false
+    },
+    {
+      "name": "complete_without_cursor",
+      "schema": "schemas/memory-taint-trace.result.schema.json",
+      "instance": {
+        "result": "memory_taint_traced",
+        "items": [],
+        "truncated": false,
+        "next_cursor": null
+      },
+      "valid": true
+    },
+    {
+      "name": "not_active_long_id",
+      "schema": "schemas/memory-records-archive.result.schema.json",
+      "instance": {
+        "result": "memory_records_archived",
+        "archived": 0,
+        "not_active": [
+          "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+        ]
+      },
+      "valid": true
+    }
+  ]
+}

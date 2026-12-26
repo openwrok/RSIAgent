@@ -120,7 +120,7 @@
     {
       "id": "n10b-meta-registration-supplement.v1",
       "path": "schemas/meta-registration-supplement.v1.schema.json",
-      "sha256": "3d1c48ba9614a6cfce1838a3b3a9be840956e835613cbe69118a47dfe2d9afa1",
+      "sha256": "984aa7a0a017f8bcc2a14077fc4bfc12adb2ea0b6642d803c875a66a6b8c8c57",
       "anchors": [
         "plan2:RV-124",
         "plan2:A4-07"
@@ -245,7 +245,7 @@
     {
       "id": "n10b-operations",
       "path": "operations.json",
-      "sha256": "3334c401f415e82de696e501bf8fc552c87829fa10abcbd53b5fcdd375c53af9",
+      "sha256": "ab2345eced94b741800f730a3d7e923e8fcfaa9d681c5a7e83fb6ff5a9393bd5",
       "anchors": [
         "plan2:RV-34",
         "plan2:RV-117",
@@ -276,37 +276,47 @@
     {
       "id": "improver-output-contract-text",
       "reason": "固定提示文字未写",
-      "blocked_by": "plan2:D-112"
+      "blocked_by": "plan2:D-112；任务 plan2:P2-10；验收 plan2:A4-04"
     },
     {
       "id": "a4-task-catalog",
       "reason": "目录簇清单由实现 PR 放源码，不在本包",
-      "blocked_by": "plan2:RV-124"
+      "blocked_by": "plan2:RV-124；任务 plan2:P2-10；验收 plan2:A4-02"
     },
     {
       "id": "compiler-derivation-vectors",
       "reason": "派生向量待补",
-      "blocked_by": "plan2:D-123"
+      "blocked_by": "plan2:D-123；任务 plan2:P2-10；验收 plan2:A4-11"
     },
     {
       "id": "meta-stream-sampler-vector",
       "reason": "仓内只收夹具种子用例，由承接目录的实现 PR 附",
-      "blocked_by": "plan2:RV-124"
+      "blocked_by": "plan2:RV-124；任务 plan2:P2-10；验收 plan2:A4-02"
     },
     {
       "id": "replay-score-recompute",
       "reason": "得分只经自写重放复算，未跑现行代码",
-      "blocked_by": "plan2:UV-24"
+      "blocked_by": "plan2:UV-24；任务 plan2:P2-10；验收 plan2:A4-04"
     },
     {
       "id": "meta-trial-capacity",
       "reason": "元试验记录的容量项未定，由 P2-10 定",
-      "blocked_by": "plan2:P2-10"
+      "blocked_by": "任务 plan2:P2-10；验收：A4 机制项阶段退出"
     },
     {
-      "id": "meta-registration-supplement-budget",
-      "reason": "补充登记 budget 内部字段未写，只限定为对象",
-      "blocked_by": "plan2:RV-124"
+      "id": "open-world-parent-order",
+      "reason": "开世界时父授权名额的判定次序",
+      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-112）"
+    },
+    {
+      "id": "technique-world-input-checks",
+      "reason": "技能世界的评测器与来源选择两项核对",
+      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-112）"
+    },
+    {
+      "id": "exploration-step-error-details",
+      "reason": "作业记录的名额明细字段 error_details",
+      "blocked_by": "条文补漏尚未批准，批准后加（plan2:D-113）"
     }
   ],
   "open_questions": [

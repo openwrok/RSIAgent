@@ -43,7 +43,8 @@
       "needed_by": [
         "plan2:AM-56",
         "plan2:D-99"
-      ]
+      ],
+      "response_schema": "schemas/memory-bank-create.response.schema.json"
     },
     {
       "name": "memory.bank.configure",
@@ -76,7 +77,8 @@
       "needed_by": [
         "plan2:AM-56",
         "plan2:D-99"
-      ]
+      ],
+      "response_schema": "schemas/memory-bank-configure.response.schema.json"
     },
     {
       "name": "memory.bank.archive",
@@ -107,7 +109,8 @@
       ],
       "scope": "extra",
       "status": "pending",
-      "blocked_by": "plan2:D-103"
+      "blocked_by": "plan2:D-103",
+      "response_schema": "schemas/memory-bank-archive.response.schema.json"
     },
     {
       "name": "memory.records.archive",
@@ -132,7 +135,8 @@
       ],
       "scope": "extra",
       "status": "pending",
-      "blocked_by": "plan2:D-103"
+      "blocked_by": "plan2:D-103",
+      "result_schema": "schemas/memory-records-archive.result.schema.json"
     },
     {
       "name": "memory.cleanup.run",
@@ -159,7 +163,7 @@
           "http_status": 409,
           "landing": "job",
           "job_state": "blocked",
-          "result_records": "archived_run_count"
+          "result_records": "runs_archived"
         }
       ],
       "limits": {
@@ -177,7 +181,8 @@
         "idle_archive_after_days"
       ],
       "replay_before_submit_refusal": true,
-      "service_run_archive_page": "min(500, remaining_capacity)"
+      "service_run_archive_page": "min(500, remaining_capacity)",
+      "result_schema": "schemas/memory-cleanup-run.result.schema.json"
     },
     {
       "name": "memory.policy.enable",
@@ -234,7 +239,8 @@
         "finding_kind": "policy_unverified_benefit"
       },
       "scope": "indexed",
-      "status": "candidate"
+      "status": "candidate",
+      "response_schema": "schemas/memory-policy-enable.response.schema.json"
     },
     {
       "name": "memory.policy.disable",
@@ -266,7 +272,8 @@
       "needed_by": [
         "plan2:AM-51",
         "plan2:D-85"
-      ]
+      ],
+      "response_schema": "schemas/memory-policy-disable.response.schema.json"
     },
     {
       "name": "memory.records.correct",
@@ -308,7 +315,8 @@
       "family": 7,
       "scope": "extra",
       "status": "pending",
-      "blocked_by": "plan2:D-103"
+      "blocked_by": "plan2:D-103",
+      "response_schema": "schemas/memory-records-correct.response.schema.json"
     },
     {
       "name": "memory.taint.trace",
@@ -337,7 +345,8 @@
       "family": 8,
       "scope": "extra",
       "status": "pending",
-      "blocked_by": "plan2:D-103"
+      "blocked_by": "plan2:D-103",
+      "result_schema": "schemas/memory-taint-trace.result.schema.json"
     },
     {
       "name": "development.edit_template.register",

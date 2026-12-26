@@ -216,7 +216,8 @@
             "code": {
               "const": "clock_regressed"
             }
-          }
+          },
+          "x-note": "现行封装，表外"
         },
         {
           "type": "object",

@@ -6,7 +6,7 @@
     "plan2:RV-124",
     "plan2:A4-07"
   ],
-  "x-note": "只用于付费小试的补跑；budget 内部字段未写",
+  "x-note": "只用于付费小试的补跑；budget 只记金额",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -24,12 +24,12 @@
     "registration_id": {
       "type": "string",
       "maxLength": 128,
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?![\\s\\S])"
     },
     "supplements": {
       "type": "string",
       "maxLength": 64,
-      "pattern": "^[0-9a-f]{64}$",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
       "x-note": "原登记文件的 registration_sha256"
     },
     "replaces_trial_id": {
@@ -37,7 +37,7 @@
       "minLength": 1,
       "maxLength": 64,
       "x-maxBytes": 64,
-      "pattern": "^[A-Za-z0-9_.:-]+$"
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
     },
     "stream": {
       "type": "object",
@@ -59,12 +59,12 @@
           "minLength": 1,
           "maxLength": 64,
           "x-maxBytes": 64,
-          "pattern": "^[A-Za-z0-9_.:-]+$"
+          "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
         },
         "s0_template_digest": {
           "type": "string",
           "maxLength": 64,
-          "pattern": "^[0-9a-f]{64}$",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
           "x-note": "等于该流程首行同名字段，由仓内脚本事后核对"
         },
         "billing_scopes": {
@@ -82,35 +82,64 @@
               "minLength": 1,
               "maxLength": 128,
               "x-maxBytes": 128,
-              "pattern": "^[A-Za-z0-9_.:-]+$"
+              "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
             },
             "evolving": {
               "type": "string",
               "minLength": 1,
               "maxLength": 128,
               "x-maxBytes": 128,
-              "pattern": "^[A-Za-z0-9_.:-]+$"
+              "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
             },
             "random": {
               "type": "string",
               "minLength": 1,
               "maxLength": 128,
               "x-maxBytes": 128,
-              "pattern": "^[A-Za-z0-9_.:-]+$"
+              "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
             },
             "meta": {
               "type": "string",
               "minLength": 1,
               "maxLength": 128,
               "x-maxBytes": 128,
-              "pattern": "^[A-Za-z0-9_.:-]+$"
+              "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
             }
           }
         }
       }
     },
     "budget": {
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "budget_line",
+        "search_micros",
+        "holdout_meta_micros",
+        "per_group_micros",
+        "per_stream_meta_micros"
+      ],
+      "properties": {
+        "budget_line": {
+          "const": "B-14"
+        },
+        "search_micros": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "holdout_meta_micros": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "per_group_micros": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "per_stream_meta_micros": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
     }
   },
   "x-constraints": [
@@ -118,6 +147,10 @@
     "stream_seq_equals_replaced_stream",
     "billing_scopes_new_and_distinct",
     "other_registration_items_unchanged",
-    "tagged_before_first_paid_call"
+    "tagged_before_first_paid_call",
+    "per_group_micros_equals_original",
+    "per_stream_meta_micros_equals_original",
+    "search_micros_equals_three_times_per_group_micros",
+    "holdout_meta_micros_equals_per_stream_meta_micros"
   ]
 }

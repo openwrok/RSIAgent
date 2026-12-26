@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "rsia.cluster_pool_verify.v1",
+  "x-anchors": [
+    "plan2:D-80"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "pool_id",
+    "qualified",
+    "tasks"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.cluster_pool_verify.v1"
+    },
+    "pool_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "qualified": {
+      "type": "boolean"
+    },
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "cluster_id",
+          "subtask_id",
+          "prompt_sha256",
+          "solution_sha256",
+          "hidden_tests_sha256",
+          "without_solution",
+          "with_solution",
+          "qualified"
+        ],
+        "properties": {
+          "cluster_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "subtask_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "prompt_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+            "maxLength": 64
+          },
+          "solution_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+            "maxLength": 64
+          },
+          "hidden_tests_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+            "maxLength": 64
+          },
+          "without_solution": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "boolean"
+            }
+          },
+          "with_solution": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "boolean"
+            }
+          },
+          "qualified": {
+            "type": "boolean"
+          }
+        },
+        "if": {
+          "required": [
+            "qualified"
+          ],
+          "properties": {
+            "qualified": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "without_solution": {
+              "const": [
+                false,
+                false,
+                false
+              ]
+            },
+            "with_solution": {
+              "const": [
+                true,
+                true,
+                true
+              ]
+            }
+          }
+        },
+        "else": {
+          "not": {
+            "required": [
+              "without_solution",
+              "with_solution"
+            ],
+            "properties": {
+              "without_solution": {
+                "const": [
+                  false,
+                  false,
+                  false
+                ]
+              },
+              "with_solution": {
+                "const": [
+                  true,
+                  true,
+                  true
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "x-semantic-rules": [
+    "qualified 当且仅当各题 qualified 全为 true",
+    "不合格时也写本文件；不产生池文件，命令非零退出"
+  ],
+  "x-result-meaning": "布尔值为隐藏测试是否通过"
+}

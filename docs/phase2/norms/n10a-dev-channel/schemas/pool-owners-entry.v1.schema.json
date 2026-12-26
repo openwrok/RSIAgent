@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "pool-owners-entry.v1",
+  "x-anchors": [
+    "plan2:P0-7",
+    "plan2:D-105"
+  ],
+  "x-note": "两键只对问答式开发题的池必填；条目不记题型，本 schema 不判必填。两键须同时出现并一致",
+  "type": "object",
+  "properties": {
+    "ai_assisted": {
+      "type": "boolean"
+    },
+    "ai_tool_vendors": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    }
+  },
+  "dependentRequired": {
+    "ai_assisted": [
+      "ai_tool_vendors"
+    ],
+    "ai_tool_vendors": [
+      "ai_assisted"
+    ]
+  },
+  "if": {
+    "properties": {
+      "ai_assisted": {
+        "const": true
+      }
+    },
+    "required": [
+      "ai_assisted"
+    ]
+  },
+  "then": {
+    "properties": {
+      "ai_tool_vendors": {
+        "minItems": 1
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "ai_tool_vendors": {
+        "maxItems": 0
+      }
+    }
+  }
+}

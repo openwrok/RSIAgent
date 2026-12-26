@@ -29,7 +29,7 @@
     {
       "id": "N9-gate0-registration-delta",
       "path": "gate0-registration.delta.json",
-      "sha256": "e643f05bb75470d5b97aedd55d599058bf704b1adbcab2d18e68395a4e2efa29",
+      "sha256": "d148c18237fc1069d7e5dc755f5df3fd4c010910e876f961d0b4d6c7324b1adb",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
@@ -43,15 +43,13 @@
       "scope": "mixed",
       "pending_parts": [
         "S-05",
-        "V-06",
-        "钩子摘要字符集（OQ-17）",
-        "仓级基线字段含义（OQ-18b）"
+        "V-06"
       ]
     },
     {
       "id": "N9-metering-proxy-dispositions",
       "path": "metering-proxy.dispositions.json",
-      "sha256": "605fcc9c3591bfbf05ea36cecd4759c64b68706f66b9f7b326b0172edc9a9e21",
+      "sha256": "5aa0d42a3417be1c556919e82defc22be3bde6a67f740303b04660132093be7b",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
@@ -64,25 +62,20 @@
       "status": "candidate",
       "scope": "indexed",
       "pending_parts": [
-        "终止原因与非 2xx 结算来源（OQ-04）",
-        "两类异常的记录列（OQ-08）",
-        "预留取整与烟测拒发状态码（OQ-21）"
+        "两类异常的记录列（OQ-08）"
       ]
     },
     {
       "id": "N9-pool-verify-contract",
       "path": "pool-verify.contract.json",
-      "sha256": "6be2912baaeacf95bb072557c95e9459520fd3c2272c3c5dc2df3bfdf0fbe1c8",
+      "sha256": "fc28b6b9f457e625e039a65213d69abc3ddba13a0dbb7134000d06dda0fefd69",
       "anchors": [
         "plan2:D-80",
         "plan2:AM-44"
       ],
       "target_path": "eval/runner/contract/pool-verify.contract.json",
       "status": "candidate",
-      "scope": "indexed",
-      "pending_parts": [
-        "验证结果文件结构与失败时写出（OQ-13）"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N9-arm-run-id-preimage-schema",
@@ -99,7 +92,7 @@
     {
       "id": "N9-budget-authorization-reauth-schema",
       "path": "schemas/budget-authorization-reauth.schema.json",
-      "sha256": "9ca177940440ea66e9230bd9ce258950f8f581d08701b122bfe1c57da12c51b0",
+      "sha256": "e3242b8b13932df4648acb71585a5b67e507bad4d15b563cc16f173c6fbefb3c",
       "anchors": [
         "plan2:D-79",
         "plan2:D-116",
@@ -109,16 +102,12 @@
       ],
       "target_path": "eval/budget/schema/budget-authorization-reauth.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "pending_parts": [
-        "billing_scopes 项数与分项构成未编码（P-07）",
-        "billing_scopes 取值、唯一性与顺序（OQ-14）"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N9-dispatch-record-schema",
       "path": "schemas/dispatch-record.schema.json",
-      "sha256": "1c65ee5d2226d6e5feebcb15a5cf1d46790c3c545dacb9e633476ac13e9fb8b4",
+      "sha256": "dfccf593f6d556fbe33cd026408c44cd70306f4ce2b5d4ffe382ffd7e18e2c3c",
       "anchors": [
         "plan2:D-116",
         "plan2:RV-101",
@@ -129,9 +118,6 @@
       "scope": "dependency",
       "needed_by": [
         "plan2:RV-101"
-      ],
-      "pending_parts": [
-        "terminal_reason 取值（OQ-04）"
       ]
     },
     {
@@ -164,7 +150,7 @@
     {
       "id": "N9-f1-variance-output-schema",
       "path": "schemas/f1-variance-output.schema.json",
-      "sha256": "ac4f933dc9e9fed436c123d733eaef6ef2a433c6a5824cf701a36114269433da",
+      "sha256": "7e43150f21d2391d7062892eada21552edac6aacf75d2aa17e5d944167204207",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
@@ -172,11 +158,7 @@
       ],
       "target_path": "eval/runner/schema/f1-variance-output.schema.json",
       "status": "candidate",
-      "scope": "indexed",
-      "pending_parts": [
-        "标准差双精度容差与序列化（OQ-01）",
-        "MDE 进位与常量精度（OQ-02）"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N9-gate0-result-schema",
@@ -209,7 +191,7 @@
     {
       "id": "N9-outcome-row-l1l2-schema",
       "path": "schemas/outcome-row-l1l2.schema.json",
-      "sha256": "945c38de118c8e2e5132d8959c42d7ca3cadbab90e978100e90055d181298b8c",
+      "sha256": "9a86b740a54eda76d65a1da0dd2a1a1baa4127806c388a832e4222f059ece2c7",
       "anchors": [
         "plan2:RV-101",
         "plan2:D-105"
@@ -222,7 +204,7 @@
     {
       "id": "N9-outcome-row-schema",
       "path": "schemas/outcome-row.schema.json",
-      "sha256": "4ac5f6cf186e31447ec6447dc616f84b0e59d953d4bd6ffffc9979065600c83a",
+      "sha256": "dab2f2d462ce6cf5792b9c47c371557d6852165dd7d7df89512c1539a5aa32ee",
       "anchors": [
         "plan2:D-116",
         "plan2:D-105",
@@ -236,10 +218,7 @@
         "plan2:RV-101"
       ],
       "pending_parts": [
-        "usage_by_category 形状（OQ-06）",
-        "子任务与移出清单字段类型（OQ-07）",
-        "两类异常的记录列（OQ-08）",
-        "无效行能否为 null（OQ-24）"
+        "两类异常的记录列（OQ-08）"
       ]
     },
     {
@@ -293,7 +272,7 @@
     {
       "id": "N9-budget-authorization-v",
       "path": "vectors/budget-authorization.json",
-      "sha256": "e0c26b18c7c981cb79f6597b824ae03569d4828fd3fd38821bd68d232e319d5e",
+      "sha256": "d48253b4345e514017afc596e5617f1b639f8bb5993e90826eec78eb47c1ab46",
       "anchors": [
         "plan2:D-116",
         "plan2:RV-95"
@@ -328,7 +307,7 @@
     {
       "id": "N9-f1-variance-v",
       "path": "vectors/f1-variance.json",
-      "sha256": "644eac5913bea623724a331ef268a2ecbbfb5d42c1754c559890a128d1579b53",
+      "sha256": "8cf19c0cb8f9583da51b042a43ae91ca579ee61e0db2960a787637380520a810",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
@@ -336,11 +315,7 @@
       ],
       "target_path": "conformance-vectors/p0-9/evidence/f1-variance.json",
       "status": "candidate",
-      "scope": "indexed",
-      "pending_parts": [
-        "标准差双精度容差与序列化（OQ-01）",
-        "MDE 进位与常量精度（OQ-02）"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N9-host-config-digest-v",
@@ -358,7 +333,7 @@
     {
       "id": "N9-metering-v",
       "path": "vectors/metering.json",
-      "sha256": "72212b989a75260066f7c9e02d85641e9ab6f22caaaea71f428cd58c654554b9",
+      "sha256": "b51f887cfecf4d093c82d55c00552574f8391df04807c62406bc8d3568cd6cf9",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
@@ -368,10 +343,7 @@
       ],
       "target_path": "conformance-vectors/p0-9/evidence/metering.json",
       "status": "candidate",
-      "scope": "indexed",
-      "pending_parts": [
-        "预留取整与烟测拒发状态码（OQ-21）"
-      ]
+      "scope": "indexed"
     },
     {
       "id": "N9-sample-unit-cal1-v",
@@ -509,30 +481,43 @@
       "status": "candidate",
       "scope": "indexed",
       "sha256": "48a55c8c7f004f14fc2c1cf025865da7f98d52ad2a0f0ac7aa4b16d097abf3d9"
-    }
-  ],
-  "pending": [
-    {
-      "id": "P-04",
-      "reason": "派发行终止原因取值",
-      "blocked_by": "OQ-04"
     },
     {
-      "id": "P-07",
-      "reason": "billing_scopes 的项数与分项构成规范已写明，本包结构尚未编码",
-      "blocked_by": "本包的授权结构待补编码"
+      "id": "N9-pool-verify-result-schema",
+      "path": "schemas/cluster-pool-verify.schema.json",
+      "sha256": "5ac8598b34d5a2c2f469271700f52b75cde9ca589fe8510c2a0738e66f5d3c59",
+      "anchors": [
+        "plan2:D-80"
+      ],
+      "target_path": "eval/runner/schema/cluster-pool-verify.schema.json",
+      "status": "candidate",
+      "scope": "indexed"
     },
     {
-      "id": "P-09",
-      "reason": "rsia.gate0_caps.v1（caps.json）未写定义",
-      "blocked_by": "plan2:D-103",
-      "scope": "extra",
+      "id": "N9-pool-verify-v",
+      "path": "vectors/pool-verify.json",
+      "sha256": "a879f624234a112e975cb5178e34a84d4818ab53ee1ba974f8d12ad4d586099d",
+      "anchors": [
+        "plan2:D-80"
+      ],
+      "target_path": "conformance-vectors/p0-9/evidence/pool-verify.json",
+      "status": "candidate",
+      "scope": "indexed"
+    },
+    {
+      "id": "N9-gate0-caps-schema",
+      "path": "schemas/gate0-caps.schema.json",
+      "sha256": "605c61394ebbf2613a4992e8245e8bfecf043c3142f3bc573f178dc650c71fbb",
       "anchors": [
         "plan2:D-116",
         "plan2:RV-106"
-      ]
+      ],
+      "target_path": "eval/gate0/schema/rsia.gate0_caps.v1.json",
+      "status": "candidate",
+      "scope": "extra"
     }
   ],
+  "pending": [],
   "open_questions": [
     {
       "id": "OQ-01",
@@ -544,8 +529,8 @@
         "只比有理数",
         "另给容差"
       ],
-      "handled_as": "只冻结有理数",
-      "resolution": "not_frozen"
+      "handled_as": "只比有理数，不设容差；浮点字段只供阅读",
+      "resolution": "determined"
     },
     {
       "id": "OQ-02",
@@ -558,8 +543,8 @@
         "双精度直接进位",
         "指定常量"
       ],
-      "handled_as": "不出 MDE 向量",
-      "resolution": "not_frozen"
+      "handled_as": "常量取 10 位小数向上进位，全程有理数；见输出结构与向量",
+      "resolution": "determined"
     },
     {
       "id": "OQ-03a",
@@ -599,8 +584,8 @@
         "枚举",
         "自由串"
       ],
-      "handled_as": "不约束",
-      "resolution": "not_frozen"
+      "handled_as": "四值，与 settled_by 一一对应；拒发不写行",
+      "resolution": "determined"
     },
     {
       "id": "OQ-05a",
@@ -639,8 +624,8 @@
         "字段路径为键",
         "类别名为键"
       ],
-      "handled_as": "不约束",
-      "resolution": "not_frozen"
+      "handled_as": "类别名为键",
+      "resolution": "determined"
     },
     {
       "id": "OQ-07",
@@ -652,8 +637,8 @@
         "计数",
         "标识数组"
       ],
-      "handled_as": "不约束类型",
-      "resolution": "not_frozen"
+      "handled_as": "passed 布尔，两个送达字段为非负整数",
+      "resolution": "determined"
     },
     {
       "id": "OQ-08",
@@ -733,8 +718,8 @@
         "逐题逐次",
         "汇总"
       ],
-      "handled_as": "只冻结流程",
-      "resolution": "not_frozen"
+      "handled_as": "见 schemas/cluster-pool-verify.schema.json；不合格也写",
+      "resolution": "determined"
     },
     {
       "id": "OQ-14",
@@ -746,8 +731,8 @@
         "沿用现行规则",
         "另定"
       ],
-      "handled_as": "不约束，细分列 pending",
-      "resolution": "not_frozen"
+      "handled_as": "五键；取值见 schema，组合恰 12 种，billing_scope 两两不同",
+      "resolution": "determined"
     },
     {
       "id": "OQ-15",
@@ -786,8 +771,8 @@
         "64 位小写十六进制",
         "不限"
       ],
-      "handled_as": "由 Schema 自定",
-      "resolution": "not_frozen"
+      "handled_as": "64 位小写十六进制",
+      "resolution": "determined"
     },
     {
       "id": "OQ-18a",
@@ -814,8 +799,8 @@
         "保留并忽略",
         "另定"
       ],
-      "handled_as": "不约束",
-      "resolution": "not_frozen"
+      "handled_as": "预案启用时仓级字段保留必填并降义，曝光并集按簇取值；不启用则不变",
+      "resolution": "determined"
     },
     {
       "id": "OQ-19",
@@ -857,8 +842,8 @@
         "不约束",
         "另定"
       ],
-      "handled_as": "只用整除样例，不定状态码",
-      "resolution": "not_frozen"
+      "handled_as": "单次预留向上取整；烟测拒发返 429",
+      "resolution": "determined"
     },
     {
       "id": "OQ-22",
@@ -900,8 +885,8 @@
         "可为 null（现行引擎接受 y 为空）",
         "一律须有值"
       ],
-      "resolution": "not_frozen",
-      "handled_as": "无效行允许 null；身份与枚举列一律校验"
+      "resolution": "determined",
+      "handled_as": "无效行 y 为 null，用量与成本列可为 null"
     },
     {
       "id": "OQ-25",

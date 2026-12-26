@@ -79,5 +79,11 @@
       "maximum": 86400
     }
   },
-  "x-maxBytes": 65536
+  "x-maxBytes": 65536,
+  "x-request-digest-preimage": {
+    "field": "request_digest",
+    "digest": "同 prepare 的幂等负载摘要算法",
+    "preimage": "七键请求对象原样；anchor_run_id 是必带键、值可为 null，缺键返 400；不做缺省归一；数组保持请求次序",
+    "vectors": "vectors/snapshot-request-digest.json"
+  }
 }

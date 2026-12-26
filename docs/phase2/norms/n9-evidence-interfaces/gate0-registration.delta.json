@@ -30,7 +30,8 @@
         "properties_add": {
           "hook_config_sha256": {
             "type": "string",
-            "x-see": "n9-evidence-interfaces/schemas/host-config-manifest.schema.json"
+            "x-see": "n9-evidence-interfaces/schemas/host-config-manifest.schema.json",
+            "pattern": "^[0-9a-f]{64}$"
           }
         }
       },
@@ -40,7 +41,6 @@
         "plan2:RV-113"
       ],
       "source": "eval/gate0/schema/rsia.gate0_registration.v1.json:77@df5fc78",
-      "note": "摘要字符集见 OQ-17",
       "scope": "indexed"
     },
     {
@@ -798,8 +798,9 @@
         "base_commit_comparison": "skip",
         "exposure_union_key": [
           "repo",
-          "base_commit"
-        ]
+          "cluster.base_commit"
+        ],
+        "repo_base_commit": "保留且必填，语义为选仓核对时的提交"
       },
       "status": "conditional",
       "anchors": [
@@ -807,7 +808,7 @@
         "plan2:UV-30"
       ],
       "scope": "indexed",
-      "note": "仅预案启用时适用"
+      "note": "仅预案启用时适用；不启用时现行校验不变"
     },
     {
       "id": "R-01",

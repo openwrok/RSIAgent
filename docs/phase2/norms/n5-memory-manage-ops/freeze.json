@@ -12,7 +12,7 @@
     {
       "id": "N5-def-extraction-rules",
       "path": "extraction-rules.json",
-      "sha256": "b0ef10b1709677add8220e31c586d81ac99c660456f47e55ba962551c31e1d7e",
+      "sha256": "2ff0602107e5b452b31648055dd8a77f181077e878545c869ee96c538ba06a41",
       "anchors": [
         "plan2:AM-11",
         "plan2:D-64",
@@ -27,7 +27,7 @@
     {
       "id": "N5-def-operations",
       "path": "operations.json",
-      "sha256": "8a7c5964cb87e3fcc328d222804a8b728491a0d61c9cb9bb43b316b4b303a06d",
+      "sha256": "02f563e7e0ffe8a18fe97027db9b0b6470bc7eb289160695c11324655936cc87",
       "anchors": [
         "plan2:AM-16",
         "plan2:D-107"
@@ -397,7 +397,7 @@
     {
       "id": "N5-vector-echo-stripping",
       "path": "vectors/echo-stripping.json",
-      "sha256": "3f2a4bba642ca430c5f3fb1aba54aa5154f3b07c8c3dc0d716e65ccb392a5609",
+      "sha256": "5ca28d10e19dd57bf8e36355a558a7dbd24aa11c799746350edee624309acdde",
       "anchors": [
         "plan2:AM-32",
         "plan2:RV-71"
@@ -481,33 +481,153 @@
       "target_path": "conformance-vectors/phase2/memory/vectors/signal-normalization.json",
       "status": "candidate",
       "scope": "indexed"
+    },
+    {
+      "id": "N5-schema-echo-spans",
+      "path": "schemas/echo-spans.schema.json",
+      "sha256": "03ba58413dfba777190623fd3a208936fbe140b8f70a0d55fead8629eb8d9ab5",
+      "anchors": [
+        "plan2:AM-32"
+      ],
+      "target_path": "conformance-vectors/phase2/memory/schemas/echo-spans.schema.json",
+      "status": "candidate",
+      "scope": "indexed"
+    },
+    {
+      "id": "N5-schema-memory-bank-create.response",
+      "path": "schemas/memory-bank-create.response.schema.json",
+      "sha256": "3c3b8916f238b468397efddfea469d7a77dc32492e09629f85689966e085c35d",
+      "anchors": [
+        "plan2:AM-16"
+      ],
+      "target_path": "conformance-vectors/phase2/memory/schemas/memory-bank-create.response.schema.json",
+      "status": "candidate",
+      "scope": "dependency"
+    },
+    {
+      "id": "N5-schema-memory-bank-configure.response",
+      "path": "schemas/memory-bank-configure.response.schema.json",
+      "sha256": "b5dcb9bcfca587e6854e64847b4e506eef75daa91b1c487ae4f2bacfa771ca2e",
+      "anchors": [
+        "plan2:AM-16"
+      ],
+      "target_path": "conformance-vectors/phase2/memory/schemas/memory-bank-configure.response.schema.json",
+      "status": "candidate",
+      "scope": "dependency"
+    },
+    {
+      "id": "N5-schema-memory-bank-archive.response",
+      "path": "schemas/memory-bank-archive.response.schema.json",
+      "sha256": "7e047ce795a3095035dc64684c1c72b547d2e157ca1f4e67d2ea24389785bd1a",
+      "anchors": [
+        "plan2:AM-16"
+      ],
+      "target_path": "conformance-vectors/phase2/memory/schemas/memory-bank-archive.response.schema.json",
+      "status": "pending",
+      "scope": "extra",
+      "blocked_by": "plan2:D-103"
+    },
+    {
+      "id": "N5-schema-memory-policy-enable.response",
+      "path": "schemas/memory-policy-enable.response.schema.json",
+      "sha256": "9dad252bd86987a41e2765f8cb960d96ab8c2624e7dbdded26b0212798ec66df",
+      "anchors": [
+        "plan2:AM-51",
+        "plan2:D-93"
+      ],
+      "target_path": "conformance-vectors/phase2/memory/schemas/memory-policy-enable.response.schema.json",
+      "status": "candidate",
+      "scope": "indexed"
+    },
+    {
+      "id": "N5-schema-memory-policy-disable.response",
+      "path": "schemas/memory-policy-disable.response.schema.json",
+      "sha256": "b8e001b3bfb1279ddcacf7b9780339e820c097daa8bf39f89c715feeb5d24166",
+      "anchors": [
+        "plan2:AM-51"
+      ],
+      "target_path": "conformance-vectors/phase2/memory/schemas/memory-policy-disable.response.schema.json",
+      "status": "candidate",
+      "scope": "dependency"
+    },
+    {
+      "id": "N5-schema-memory-records-correct.response",
+      "path": "schemas/memory-records-correct.response.schema.json",
+      "sha256": "c310f50bf173140a028756264eeeeaa7040627d402ec26c5b225bd87c21893c4",
+      "anchors": [
+        "plan2:RV-71"
+      ],
+      "target_path": "conformance-vectors/phase2/memory/schemas/memory-records-correct.response.schema.json",
+      "status": "pending",
+      "scope": "extra",
+      "blocked_by": "plan2:D-103"
+    },
+    {
+      "id": "N5-schema-memory-records-archive.result",
+      "path": "schemas/memory-records-archive.result.schema.json",
+      "sha256": "07a40d874079d1a637dfa193a31bf07f5c4b7edddbe8a6fda2716789a56cfc75",
+      "anchors": [
+        "plan2:AM-16",
+        "plan2:D-84"
+      ],
+      "target_path": "conformance-vectors/phase2/memory/schemas/memory-records-archive.result.schema.json",
+      "status": "pending",
+      "scope": "extra",
+      "blocked_by": "plan2:D-103"
+    },
+    {
+      "id": "N5-schema-memory-cleanup-run.result",
+      "path": "schemas/memory-cleanup-run.result.schema.json",
+      "sha256": "5dab1a852230d3daf0eb6b8a106685bbe0a93d0bfa22330e25917d1454bc4b0e",
+      "anchors": [
+        "plan2:AM-16",
+        "plan2:AM-50",
+        "plan2:D-84",
+        "plan2:D-121"
+      ],
+      "target_path": "conformance-vectors/phase2/memory/schemas/memory-cleanup-run.result.schema.json",
+      "status": "candidate",
+      "scope": "mixed"
+    },
+    {
+      "id": "N5-schema-memory-taint-trace.result",
+      "path": "schemas/memory-taint-trace.result.schema.json",
+      "sha256": "e609e659ce728b46f455914d37a8442bd5f5d8905c71e96fb1d7cfd8839b3215",
+      "anchors": [
+        "plan2:RV-71"
+      ],
+      "target_path": "conformance-vectors/phase2/memory/schemas/memory-taint-trace.result.schema.json",
+      "status": "pending",
+      "scope": "extra",
+      "blocked_by": "plan2:D-103"
+    },
+    {
+      "id": "N5-vec-response-constraints",
+      "path": "vectors/response-constraints.json",
+      "sha256": "5c910595f596d660e86fc26c1260f8ac5c5dd4021c52e397409da5108f1a48fd",
+      "anchors": [
+        "plan2:RV-71",
+        "plan2:AM-16"
+      ],
+      "target_path": null,
+      "status": "candidate"
     }
   ],
   "pending": [
     {
       "id": "N5-P02",
       "reason": "结构行与归一化正则及其端到端抽取向量",
-      "blocked_by": "governance/memory-extractor.toml 未定稿"
+      "blocked_by": "任务 plan2:A-1（首个 PR 的单独提交，governance/memory-extractor.toml）；验收 plan2:A1-07、plan2:A1-08"
     },
     {
       "id": "N5-P03",
       "reason": "绊线规则正则与门槛取值",
-      "blocked_by": "governance/memory-tripwire.toml 未定稿"
-    },
-    {
-      "id": "N5-P04",
-      "reason": "其余管理响应体与影响报告外层数组键名",
-      "blocked_by": "条文未给字段"
-    },
-    {
-      "id": "N5-P05",
-      "reason": "回声偏移记录结构",
-      "blocked_by": "N5-Q13"
+      "blocked_by": "任务 plan2:A-1（首个 PR 的单独提交，governance/memory-tripwire.toml）；验收 plan2:A1-07"
     },
     {
       "id": "N5-P07",
       "reason": "时间戳归一化向量",
-      "blocked_by": "N5-Q09"
+      "blocked_by": "任务 plan2:A-1（首个 PR，随规则文件冻结）；验收 plan2:A1-07、plan2:A1-08"
     }
   ],
   "open_questions": [
@@ -673,8 +793,8 @@
         "按记录列出",
         "其他结构"
       ],
-      "handled_as": "未编码为约束",
-      "resolution": "not_frozen",
+      "handled_as": "not_active 为 record_id 数组，按请求次序",
+      "resolution": "determined",
       "scope": "extra"
     },
     {
@@ -701,8 +821,8 @@
         "以规则文件定稿为准",
         "按向量读法"
       ],
-      "handled_as": "向量只取边界无歧义的输入",
-      "resolution": "not_frozen"
+      "handled_as": "规则文件即定义，四条约束见 extraction-rules.json；边界向量随 A-1 首个 PR",
+      "resolution": "determined"
     },
     {
       "id": "N5-Q10",
@@ -754,8 +874,8 @@
         "原始字节偏移",
         "补条文"
       ],
-      "handled_as": "未编码为约束",
-      "resolution": "not_frozen"
+      "handled_as": "五键元素数组，原文 UTF-8 字节坐标；见 schemas/echo-spans.schema.json 与向量",
+      "resolution": "determined"
     },
     {
       "id": "N5-Q14",

@@ -29,19 +29,32 @@
   "additionalProperties": false,
   "required": [
     "n_valid",
+    "m",
     "sigma2_t",
     "sigma2_c",
     "s2_d",
     "tau2_untruncated",
     "tau2_truncated_to_zero",
     "tau2",
-    "sigma_d_squared"
+    "sigma_d_squared",
+    "mde_squared",
+    "mde_ceil4",
+    "passed"
   ],
   "properties": {
     "n_valid": {
       "type": "integer",
       "minimum": 2,
       "x-note": "判定所需下限见 plan2:RV-103"
+    },
+    "m": {
+      "type": "integer",
+      "enum": [
+        1,
+        2,
+        3
+      ],
+      "x-note": "取自登记；核对方核它等于登记值"
     },
     "sigma2_t": {
       "$ref": "#/$defs/rational"
@@ -63,7 +76,59 @@
     },
     "sigma_d_squared": {
       "$ref": "#/$defs/rational"
+    },
+    "mde_squared": {
+      "$ref": "#/$defs/rational"
+    },
+    "mde_ceil4": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "passed": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "x-note": "有效簇少于下限时不判，取 null"
     }
   },
-  "x-note": "有理数写法为向量约定"
+  "x-note": "有理数写法为向量约定",
+  "x-mde": {
+    "m": "登记声明的尝试次数上限，取 1、2、3；随输出给出",
+    "z_0.80": "0.8416212336",
+    "z_1_minus_alpha_m": {
+      "1": "1.6448536270",
+      "2": "1.9599639846",
+      "3": "2.1280452342"
+    },
+    "alpha_m": "0.05/M",
+    "formula": "Z = z_1_minus_alpha_m + z_0.80；mde_squared = Z^2 × (23/20)^2 × sigma_d_squared / 80",
+    "passed": "n_valid < 23（初值）时不判，取 null（只报估计值）；否则 mde_squared <= 9/400",
+    "mde_ceil4": "满足 m^2 >= mde_squared × 10^8 的最小整数 m",
+    "arithmetic": "全程有理数，不用浮点，不设容差；浮点字段只供阅读，不参与判定"
+  },
+  "if": {
+    "properties": {
+      "n_valid": {
+        "maximum": 22
+      }
+    },
+    "required": [
+      "n_valid"
+    ]
+  },
+  "then": {
+    "properties": {
+      "passed": {
+        "type": "null"
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "passed": {
+        "type": "boolean"
+      }
+    }
+  }
 }

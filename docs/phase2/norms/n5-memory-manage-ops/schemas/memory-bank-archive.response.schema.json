@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "memory-bank-archive.response",
+  "x-anchors": [
+    "plan2:AM-16"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "bank_id",
+    "state",
+    "replayed"
+  ],
+  "properties": {
+    "bank_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-see": "n4-http-routes/schemas/common.schema.json"
+    },
+    "state": {
+      "const": "archived"
+    },
+    "replayed": {
+      "type": "boolean"
+    }
+  }
+}

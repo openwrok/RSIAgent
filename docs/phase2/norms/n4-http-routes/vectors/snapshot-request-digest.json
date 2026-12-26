@@ -1,0 +1,130 @@
+{
+  "schema": "rsia.norms.derivation_vectors.v1",
+  "canonicalization": "RFC 8785",
+  "groups": [
+    {
+      "id": "snapshot_request_digest",
+      "algorithm": "sha256(JCS(input))",
+      "anchors": [
+        "plan2:RV-61"
+      ],
+      "cases": [
+        {
+          "name": "without_anchor",
+          "input": {
+            "schema_version": "rsia.memory_snapshot_request.v1",
+            "bank_id": "bank_11111111111111111111111111111111",
+            "bank_epoch_id": "bep_22222222222222222222222222222222",
+            "freeze_request_id": "freeze-1",
+            "anchor_run_id": null,
+            "scope_chain": [
+              "repo:demo"
+            ],
+            "lease_secs": 600
+          },
+          "jcs": "{\"anchor_run_id\":null,\"bank_epoch_id\":\"bep_22222222222222222222222222222222\",\"bank_id\":\"bank_11111111111111111111111111111111\",\"freeze_request_id\":\"freeze-1\",\"lease_secs\":600,\"schema_version\":\"rsia.memory_snapshot_request.v1\",\"scope_chain\":[\"repo:demo\"]}",
+          "sha256": "9de3fcda25380a95cf76d328398dd7cf6f94034adf235abb00ffc27a4d92560e",
+          "raw_input": {
+            "schema_version": "rsia.memory_snapshot_request.v1",
+            "bank_id": "bank_11111111111111111111111111111111",
+            "bank_epoch_id": "bep_22222222222222222222222222222222",
+            "freeze_request_id": "freeze-1",
+            "anchor_run_id": null,
+            "scope_chain": [
+              "repo:demo"
+            ],
+            "lease_secs": 600
+          }
+        },
+        {
+          "name": "with_anchor_and_session",
+          "input": {
+            "schema_version": "rsia.memory_snapshot_request.v1",
+            "bank_id": "bank_11111111111111111111111111111111",
+            "bank_epoch_id": "bep_22222222222222222222222222222222",
+            "freeze_request_id": "freeze-1",
+            "anchor_run_id": "run-demo-1",
+            "scope_chain": [
+              "@session",
+              "repo:demo",
+              "user:demo"
+            ],
+            "lease_secs": 600
+          },
+          "jcs": "{\"anchor_run_id\":\"run-demo-1\",\"bank_epoch_id\":\"bep_22222222222222222222222222222222\",\"bank_id\":\"bank_11111111111111111111111111111111\",\"freeze_request_id\":\"freeze-1\",\"lease_secs\":600,\"schema_version\":\"rsia.memory_snapshot_request.v1\",\"scope_chain\":[\"@session\",\"repo:demo\",\"user:demo\"]}",
+          "sha256": "a1948542e17c9e827f78bbcc2c66c968f29de5fef4970d4c4b9cf38345bde107",
+          "raw_input": {
+            "schema_version": "rsia.memory_snapshot_request.v1",
+            "bank_id": "bank_11111111111111111111111111111111",
+            "bank_epoch_id": "bep_22222222222222222222222222222222",
+            "freeze_request_id": "freeze-1",
+            "anchor_run_id": "run-demo-1",
+            "scope_chain": [
+              "@session",
+              "repo:demo",
+              "user:demo"
+            ],
+            "lease_secs": 600
+          }
+        },
+        {
+          "name": "scope_order_matters",
+          "input": {
+            "schema_version": "rsia.memory_snapshot_request.v1",
+            "bank_id": "bank_11111111111111111111111111111111",
+            "bank_epoch_id": "bep_22222222222222222222222222222222",
+            "freeze_request_id": "freeze-1",
+            "anchor_run_id": null,
+            "scope_chain": [
+              "user:demo",
+              "repo:demo"
+            ],
+            "lease_secs": 600
+          },
+          "jcs": "{\"anchor_run_id\":null,\"bank_epoch_id\":\"bep_22222222222222222222222222222222\",\"bank_id\":\"bank_11111111111111111111111111111111\",\"freeze_request_id\":\"freeze-1\",\"lease_secs\":600,\"schema_version\":\"rsia.memory_snapshot_request.v1\",\"scope_chain\":[\"user:demo\",\"repo:demo\"]}",
+          "sha256": "b4132fe76e0e51fd58366adead88e60eecd04a50950848dbd66de1e473b5bc51",
+          "raw_input": {
+            "schema_version": "rsia.memory_snapshot_request.v1",
+            "bank_id": "bank_11111111111111111111111111111111",
+            "bank_epoch_id": "bep_22222222222222222222222222222222",
+            "freeze_request_id": "freeze-1",
+            "anchor_run_id": null,
+            "scope_chain": [
+              "user:demo",
+              "repo:demo"
+            ],
+            "lease_secs": 600
+          }
+        },
+        {
+          "name": "lease_changes_digest",
+          "input": {
+            "schema_version": "rsia.memory_snapshot_request.v1",
+            "bank_id": "bank_11111111111111111111111111111111",
+            "bank_epoch_id": "bep_22222222222222222222222222222222",
+            "freeze_request_id": "freeze-1",
+            "anchor_run_id": null,
+            "scope_chain": [
+              "repo:demo"
+            ],
+            "lease_secs": 86400
+          },
+          "jcs": "{\"anchor_run_id\":null,\"bank_epoch_id\":\"bep_22222222222222222222222222222222\",\"bank_id\":\"bank_11111111111111111111111111111111\",\"freeze_request_id\":\"freeze-1\",\"lease_secs\":86400,\"schema_version\":\"rsia.memory_snapshot_request.v1\",\"scope_chain\":[\"repo:demo\"]}",
+          "sha256": "f36da17b1b7ac6033b50faef14980812a7fc788b8c76b9d0e19f5d9dd6669a61",
+          "raw_input": {
+            "schema_version": "rsia.memory_snapshot_request.v1",
+            "bank_id": "bank_11111111111111111111111111111111",
+            "bank_epoch_id": "bep_22222222222222222222222222222222",
+            "freeze_request_id": "freeze-1",
+            "anchor_run_id": null,
+            "scope_chain": [
+              "repo:demo"
+            ],
+            "lease_secs": 86400
+          }
+        }
+      ]
+    }
+  ],
+  "x-note": "raw_input 为线缆请求；input 为归一后的原像。键全为 ASCII、无浮点数，键排序紧凑序列化与 JCS 同字节"
+}

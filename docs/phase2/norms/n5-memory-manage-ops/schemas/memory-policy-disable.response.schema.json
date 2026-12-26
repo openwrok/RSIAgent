@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "memory-policy-disable.response",
+  "x-anchors": [
+    "plan2:AM-51"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "seq",
+    "replayed"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^mpe-[0-9a-f]{32}(?![\\s\\S])",
+      "maxLength": 36
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "replayed": {
+      "type": "boolean"
+    }
+  }
+}

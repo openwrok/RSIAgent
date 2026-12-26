@@ -35,15 +35,23 @@
     },
     "filter_sha256": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$",
-      "maxLength": 64
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64,
+      "x-preimage": "请求对象去掉 cursor 与 page_size 后取 JCS 再 SHA-256；按请求原样，不补缺省值"
     },
     "last_key": {
       "type": "array",
-      "x-note": "元素编码见 OQ-10"
+      "minItems": 1,
+      "items": {
+        "type": [
+          "integer",
+          "string"
+        ]
+      },
+      "x-note": "该视图排序键在本页末项上的值，按排序键次序；数值列为整数，文本列为字符串；一律取该项响应字段原值：score 不取负，severity 记字符串原值；升降序与等级排序值由视图的 order 定义，不进游标"
     }
   },
-  "x-encoding": "base64url(JCS)",
+  "x-encoding": "base64url(JCS)，无填充",
   "x-maxEncodedBytes": 512,
-  "x-note": "多出键的错误码见 OQ-10"
+  "x-note": "解码后须恰为四键且等于自身的 JCS 重编码，否则 400 invalid_cursor；客户端视为不透明串"
 }

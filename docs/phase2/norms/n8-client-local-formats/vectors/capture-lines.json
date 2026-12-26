@@ -1,0 +1,43 @@
+{
+  "anchors": [
+    "plan2:RV-80",
+    "plan2:D-120"
+  ],
+  "input_note": "输入为示例值（含合成的脱敏标记），仅序列化为规范性",
+  "cases": [
+    {
+      "name": "event_3",
+      "event": {
+        "event_index": 3,
+        "kind": "message",
+        "role": "assistant",
+        "tool_class": null,
+        "call_id": null,
+        "command": null,
+        "path": null,
+        "outcome": null,
+        "exit_code": null,
+        "content": "先跑测试\n\u0001结束 😀"
+      },
+      "event_line_utf8": "{\"call_id\":null,\"command\":null,\"content\":\"先跑测试\\n\\u0001结束 😀\",\"event_index\":3,\"exit_code\":null,\"kind\":\"message\",\"outcome\":null,\"path\":null,\"role\":\"assistant\",\"tool_class\":null}\n",
+      "buffer_line_utf8": "{\"call_id\":null,\"command\":null,\"content\":\"先跑测试\\n\\u0001结束 😀\",\"exit_code\":null,\"kind\":\"message\",\"outcome\":null,\"path\":null,\"role\":\"assistant\",\"tool_class\":null}\n"
+    },
+    {
+      "name": "event_4",
+      "event": {
+        "event_index": 4,
+        "kind": "tool_result",
+        "role": null,
+        "tool_class": "exec",
+        "call_id": "c1",
+        "command": "cargo test",
+        "path": null,
+        "outcome": "ok",
+        "exit_code": 0,
+        "content": "ok [REDACTED:example_rule]"
+      },
+      "event_line_utf8": "{\"call_id\":\"c1\",\"command\":\"cargo test\",\"content\":\"ok [REDACTED:example_rule]\",\"event_index\":4,\"exit_code\":0,\"kind\":\"tool_result\",\"outcome\":\"ok\",\"path\":null,\"role\":null,\"tool_class\":\"exec\"}\n",
+      "buffer_line_utf8": "{\"call_id\":\"c1\",\"command\":\"cargo test\",\"content\":\"ok [REDACTED:example_rule]\",\"exit_code\":0,\"kind\":\"tool_result\",\"outcome\":\"ok\",\"path\":null,\"role\":null,\"tool_class\":\"exec\"}\n"
+    }
+  ]
+}

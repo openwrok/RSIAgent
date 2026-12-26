@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "echo-spans",
+  "x-anchors": [
+    "plan2:AM-32"
+  ],
+  "type": "array",
+  "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "event_index",
+      "field",
+      "offset",
+      "length",
+      "watermark_sha256"
+    ],
+    "properties": {
+      "event_index": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "field": {
+        "enum": [
+          "content",
+          "command",
+          "path"
+        ],
+        "x-note": "被剥离文本所在事件的字符串键名"
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "length": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "watermark_sha256": {
+        "anyOf": [
+          {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    }
+  },
+  "x-semantic-rules": [
+    "按 (event_index, field 字节序, offset) 升序，元素互不重叠",
+    "各字段独立处理；事件末尾指该字段末尾",
+    "剥段后前后字节拼出标签串：残留元素起点取该标签串首字节在原文中的偏移，起点之后的完整段不另列",
+    "offset、length 为剥离前原文的 UTF-8 字节数",
+    "残留与变体的 watermark_sha256 为 null，长度到字段末尾",
+    "键按字典序的紧凑 JSON 超过 16384 字节时从末尾整项丢弃"
+  ]
+}

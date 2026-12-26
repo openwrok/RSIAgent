@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "capture-event-line",
+  "x-anchors": [
+    "plan2:D-97",
+    "plan2:D-120",
+    "plan2:D-121"
+  ],
+  "x-serialization": "JCS(客户端脱敏后的事件对象) 加 LF；event_index 保留本批 ingest_trace 请求中的值",
+  "x-see": "n4-http-routes/schemas/ingest-trace.request.schema.json#/properties/trace_events/items",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "event_index",
+    "kind",
+    "role",
+    "tool_class",
+    "call_id",
+    "command",
+    "path",
+    "outcome",
+    "exit_code",
+    "content"
+  ],
+  "properties": {
+    "event_index": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1999
+    },
+    "kind": {
+      "enum": [
+        "message",
+        "tool_call",
+        "tool_result",
+        "file_change"
+      ]
+    },
+    "role": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "tool_class": {
+      "enum": [
+        "exec",
+        "read",
+        "search",
+        "edit",
+        "other",
+        null
+      ]
+    },
+    "call_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "command": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "path": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "outcome": {
+      "enum": [
+        "ok",
+        "error",
+        null
+      ]
+    },
+    "exit_code": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "content": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "message"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "tool_class": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "enum": [
+              "tool_call",
+              "tool_result"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "tool_class": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "file_change"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "tool_class": {
+            "const": "edit"
+          }
+        }
+      }
+    }
+  ],
+  "x-note": "不适用位置的 command/path/outcome 不拒收"
+}

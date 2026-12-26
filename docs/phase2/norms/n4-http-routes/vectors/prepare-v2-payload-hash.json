@@ -1,0 +1,261 @@
+{
+  "schema": "rsia.norms.derivation_vectors.v1",
+  "canonicalization": "RFC 8785",
+  "groups": [
+    {
+      "id": "prepare_v2_payload_hash",
+      "algorithm": "sha256(JCS(input))",
+      "anchors": [
+        "plan2:D-64"
+      ],
+      "cases": [
+        {
+          "name": "minimal",
+          "input": {
+            "schema_version": "rsia.prepare_operation.v4",
+            "request": {
+              "protocol_version": 2,
+              "request_key": "rk-prepare-1",
+              "goal": "fix the failing login test",
+              "capabilities": [],
+              "session_id": null,
+              "host_model": null,
+              "memory": null
+            }
+          },
+          "jcs": "{\"request\":{\"capabilities\":[],\"goal\":\"fix the failing login test\",\"host_model\":null,\"memory\":null,\"protocol_version\":2,\"request_key\":\"rk-prepare-1\",\"session_id\":null},\"schema_version\":\"rsia.prepare_operation.v4\"}",
+          "sha256": "2e48f3dc4229a7f92b8ac759becbc0b75b97db9b805e374488580312a8350955",
+          "raw_input": {
+            "protocol_version": 2,
+            "request_key": "rk-prepare-1",
+            "goal": "fix the failing login test"
+          }
+        },
+        {
+          "name": "explicit_defaults_same_digest",
+          "input": {
+            "schema_version": "rsia.prepare_operation.v4",
+            "request": {
+              "protocol_version": 2,
+              "request_key": "rk-prepare-1",
+              "goal": "fix the failing login test",
+              "capabilities": [],
+              "session_id": null,
+              "host_model": null,
+              "memory": null
+            }
+          },
+          "jcs": "{\"request\":{\"capabilities\":[],\"goal\":\"fix the failing login test\",\"host_model\":null,\"memory\":null,\"protocol_version\":2,\"request_key\":\"rk-prepare-1\",\"session_id\":null},\"schema_version\":\"rsia.prepare_operation.v4\"}",
+          "sha256": "2e48f3dc4229a7f92b8ac759becbc0b75b97db9b805e374488580312a8350955",
+          "raw_input": {
+            "protocol_version": 2,
+            "request_key": "rk-prepare-1",
+            "goal": "fix the failing login test",
+            "capabilities": [],
+            "host_model": null
+          }
+        },
+        {
+          "name": "memory_defaults",
+          "input": {
+            "schema_version": "rsia.prepare_operation.v4",
+            "request": {
+              "protocol_version": 2,
+              "request_key": "rk-prepare-1",
+              "goal": "fix the failing login test",
+              "capabilities": [],
+              "session_id": null,
+              "host_model": null,
+              "memory": {
+                "bank_id": "bank_11111111111111111111111111111111",
+                "bank_epoch_id": "bep_22222222222222222222222222222222",
+                "scope_chain": [
+                  "repo:demo",
+                  "user:demo"
+                ],
+                "snapshot_id": null,
+                "mode": "relevance"
+              }
+            }
+          },
+          "jcs": "{\"request\":{\"capabilities\":[],\"goal\":\"fix the failing login test\",\"host_model\":null,\"memory\":{\"bank_epoch_id\":\"bep_22222222222222222222222222222222\",\"bank_id\":\"bank_11111111111111111111111111111111\",\"mode\":\"relevance\",\"scope_chain\":[\"repo:demo\",\"user:demo\"],\"snapshot_id\":null},\"protocol_version\":2,\"request_key\":\"rk-prepare-1\",\"session_id\":null},\"schema_version\":\"rsia.prepare_operation.v4\"}",
+          "sha256": "def7b1d5d2ac4b438bc8bdc24428a81be049eeedf344019a5fe08c312194ab17",
+          "raw_input": {
+            "protocol_version": 2,
+            "request_key": "rk-prepare-1",
+            "goal": "fix the failing login test",
+            "memory": {
+              "bank_id": "bank_11111111111111111111111111111111",
+              "bank_epoch_id": "bep_22222222222222222222222222222222",
+              "scope_chain": [
+                "repo:demo",
+                "user:demo"
+              ]
+            }
+          }
+        },
+        {
+          "name": "memory_explicit_mode_same_digest",
+          "input": {
+            "schema_version": "rsia.prepare_operation.v4",
+            "request": {
+              "protocol_version": 2,
+              "request_key": "rk-prepare-1",
+              "goal": "fix the failing login test",
+              "capabilities": [],
+              "session_id": null,
+              "host_model": null,
+              "memory": {
+                "bank_id": "bank_11111111111111111111111111111111",
+                "bank_epoch_id": "bep_22222222222222222222222222222222",
+                "scope_chain": [
+                  "repo:demo",
+                  "user:demo"
+                ],
+                "snapshot_id": null,
+                "mode": "relevance"
+              }
+            }
+          },
+          "jcs": "{\"request\":{\"capabilities\":[],\"goal\":\"fix the failing login test\",\"host_model\":null,\"memory\":{\"bank_epoch_id\":\"bep_22222222222222222222222222222222\",\"bank_id\":\"bank_11111111111111111111111111111111\",\"mode\":\"relevance\",\"scope_chain\":[\"repo:demo\",\"user:demo\"],\"snapshot_id\":null},\"protocol_version\":2,\"request_key\":\"rk-prepare-1\",\"session_id\":null},\"schema_version\":\"rsia.prepare_operation.v4\"}",
+          "sha256": "def7b1d5d2ac4b438bc8bdc24428a81be049eeedf344019a5fe08c312194ab17",
+          "raw_input": {
+            "protocol_version": 2,
+            "request_key": "rk-prepare-1",
+            "goal": "fix the failing login test",
+            "memory": {
+              "bank_id": "bank_11111111111111111111111111111111",
+              "bank_epoch_id": "bep_22222222222222222222222222222222",
+              "scope_chain": [
+                "repo:demo",
+                "user:demo"
+              ],
+              "mode": "relevance"
+            }
+          }
+        },
+        {
+          "name": "all_present",
+          "input": {
+            "schema_version": "rsia.prepare_operation.v4",
+            "request": {
+              "protocol_version": 2,
+              "request_key": "rk-prepare-1",
+              "goal": "fix the failing login test",
+              "capabilities": [
+                "search",
+                "shell"
+              ],
+              "session_id": "sess-1",
+              "host_model": "example-model",
+              "memory": {
+                "bank_id": "bank_11111111111111111111111111111111",
+                "bank_epoch_id": "bep_22222222222222222222222222222222",
+                "scope_chain": [
+                  "repo:demo",
+                  "user:demo"
+                ],
+                "snapshot_id": null,
+                "mode": "recent"
+              }
+            }
+          },
+          "jcs": "{\"request\":{\"capabilities\":[\"search\",\"shell\"],\"goal\":\"fix the failing login test\",\"host_model\":\"example-model\",\"memory\":{\"bank_epoch_id\":\"bep_22222222222222222222222222222222\",\"bank_id\":\"bank_11111111111111111111111111111111\",\"mode\":\"recent\",\"scope_chain\":[\"repo:demo\",\"user:demo\"],\"snapshot_id\":null},\"protocol_version\":2,\"request_key\":\"rk-prepare-1\",\"session_id\":\"sess-1\"},\"schema_version\":\"rsia.prepare_operation.v4\"}",
+          "sha256": "c0c75a0bd29be6d1408d138ff7c7cc7390d95908474acc47701d1a64c2c0cb67",
+          "raw_input": {
+            "protocol_version": 2,
+            "request_key": "rk-prepare-1",
+            "goal": "fix the failing login test",
+            "capabilities": [
+              "search",
+              "shell"
+            ],
+            "session_id": "sess-1",
+            "host_model": "example-model",
+            "memory": {
+              "bank_id": "bank_11111111111111111111111111111111",
+              "bank_epoch_id": "bep_22222222222222222222222222222222",
+              "scope_chain": [
+                "repo:demo",
+                "user:demo"
+              ],
+              "mode": "recent"
+            }
+          }
+        },
+        {
+          "name": "capabilities_order_matters",
+          "input": {
+            "schema_version": "rsia.prepare_operation.v4",
+            "request": {
+              "protocol_version": 2,
+              "request_key": "rk-prepare-1",
+              "goal": "fix the failing login test",
+              "capabilities": [
+                "shell",
+                "search"
+              ],
+              "session_id": "sess-1",
+              "host_model": "example-model",
+              "memory": {
+                "bank_id": "bank_11111111111111111111111111111111",
+                "bank_epoch_id": "bep_22222222222222222222222222222222",
+                "scope_chain": [
+                  "repo:demo",
+                  "user:demo"
+                ],
+                "snapshot_id": null,
+                "mode": "recent"
+              }
+            }
+          },
+          "jcs": "{\"request\":{\"capabilities\":[\"shell\",\"search\"],\"goal\":\"fix the failing login test\",\"host_model\":\"example-model\",\"memory\":{\"bank_epoch_id\":\"bep_22222222222222222222222222222222\",\"bank_id\":\"bank_11111111111111111111111111111111\",\"mode\":\"recent\",\"scope_chain\":[\"repo:demo\",\"user:demo\"],\"snapshot_id\":null},\"protocol_version\":2,\"request_key\":\"rk-prepare-1\",\"session_id\":\"sess-1\"},\"schema_version\":\"rsia.prepare_operation.v4\"}",
+          "sha256": "1cee3d18bb000261663aee93c04e7046e19e153a132fb9123be4d1a4da8eb1e7",
+          "raw_input": {
+            "protocol_version": 2,
+            "request_key": "rk-prepare-1",
+            "goal": "fix the failing login test",
+            "capabilities": [
+              "shell",
+              "search"
+            ],
+            "session_id": "sess-1",
+            "host_model": "example-model",
+            "memory": {
+              "bank_id": "bank_11111111111111111111111111111111",
+              "bank_epoch_id": "bep_22222222222222222222222222222222",
+              "scope_chain": [
+                "repo:demo",
+                "user:demo"
+              ],
+              "mode": "recent"
+            }
+          }
+        },
+        {
+          "name": "non_ascii_goal",
+          "input": {
+            "schema_version": "rsia.prepare_operation.v4",
+            "request": {
+              "protocol_version": 2,
+              "request_key": "rk-prepare-1",
+              "goal": "修复登录测试\n第二行   😀",
+              "capabilities": [],
+              "session_id": null,
+              "host_model": null,
+              "memory": null
+            }
+          },
+          "jcs": "{\"request\":{\"capabilities\":[],\"goal\":\"修复登录测试\\n第二行   😀\",\"host_model\":null,\"memory\":null,\"protocol_version\":2,\"request_key\":\"rk-prepare-1\",\"session_id\":null},\"schema_version\":\"rsia.prepare_operation.v4\"}",
+          "sha256": "e805d5ac441688ada61460e33774dce9454d72263ae08c65b58a48b59edcd7fe",
+          "raw_input": {
+            "protocol_version": 2,
+            "request_key": "rk-prepare-1",
+            "goal": "修复登录测试\n第二行   😀"
+          }
+        }
+      ]
+    }
+  ],
+  "x-note": "raw_input 为线缆请求；input 为归一后的原像。键全为 ASCII、无浮点数，键排序紧凑序列化与 JCS 同字节"
+}

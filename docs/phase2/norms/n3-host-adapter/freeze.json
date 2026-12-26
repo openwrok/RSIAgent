@@ -211,12 +211,12 @@
     {
       "id": "n3-P01",
       "reason": "运行器与反例适配器不在本任务",
-      "blocked_by": "P2-8（plan2:A2-28）"
+      "blocked_by": "任务 plan2:P2-8；验收 plan2:A2-28"
     },
     {
       "id": "n3-P02",
       "reason": "两份样例清单的可执行适配器未制作",
-      "blocked_by": "P2-8"
+      "blocked_by": "任务 plan2:P2-8；验收 plan2:A2-28"
     }
   ],
   "open_questions": [

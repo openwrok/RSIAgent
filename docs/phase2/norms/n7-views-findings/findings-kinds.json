@@ -36,8 +36,14 @@
   },
   "summary_templates": {
     "budget_low": "billing_scope {id} used {percent}% of limit",
-    "budget_low_note": "条文举例，取整不约束",
-    "others": "not_frozen:OQ-17"
+    "budget_low_note": "条文举例；百分比写整数，建议向下取整",
+    "others": "实现常量，模板表随 H-3 PR 入库",
+    "constraints": [
+      "每个 kind 恰一条 ASCII 常量模板",
+      "占位符只填标识符与非负整数",
+      "summary 不进 request_digest、幂等响应与回执（钩子输出的水印除外）",
+      "客户端不解析 summary"
+    ]
   },
   "kinds": [
     {

@@ -230,6 +230,15 @@
           ]
         },
         {
+          "code": "conflict",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "failed",
+          "when": [
+            "control_id_content_differs"
+          ]
+        },
+        {
           "code": "budget_unavailable",
           "landing": "job",
           "job_field": "error_code",
@@ -265,6 +274,12 @@
       "record_capacity": {
         "record": "rsia.model_projection_control.v1",
         "capacity": "management_job_records"
+      },
+      "response_schema": "schemas/development-control-register.result.schema.json",
+      "committed_side_effect": "Control{control_id, control_digest}",
+      "same_id_same_content": {
+        "writes": 0,
+        "returns": "same_control_digest"
       }
     },
     {

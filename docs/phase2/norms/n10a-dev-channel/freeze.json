@@ -26,7 +26,7 @@
     {
       "id": "N10A-def-operations",
       "path": "operations.json",
-      "sha256": "042f9d40243aaae99e669ad1328f36f81d1cc368f3acf215159f9d6747bc3e1a",
+      "sha256": "1ee59f5ed1fe162e269e4dae5c934751afc299f421ddbd914171a65bf9333af1",
       "anchors": [
         "plan2:AM-53",
         "plan2:D-107",
@@ -262,11 +262,44 @@
     {
       "id": "N10A-vec-schema-cases",
       "path": "vectors/schema-cases.json",
-      "sha256": "e15c7e13bb247812c9179f0e64dffb3212cc3688fcd982aaca42cbe4c0ecfc74",
+      "sha256": "fbb314321efc695ab2f523aeabf5f402fd7464e958ebd5eca3e10c2fe8e424ea",
       "anchors": [
         "plan2:AM-53",
         "plan2:AM-56",
         "plan2:D-123"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-development-control-register.result",
+      "path": "schemas/development-control-register.result.schema.json",
+      "sha256": "bde842f4d3b946f3532682c89d535d5f74cb16661189c6d974fbac5fda991b5d",
+      "anchors": [
+        "plan2:D-123",
+        "plan2:D-58"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-def-pool-owners-entry.v1",
+      "path": "schemas/pool-owners-entry.v1.schema.json",
+      "sha256": "d3cd6b89b8e1a3923d3bcf459bdade361751edc52144419ac679a2786b8d62f3",
+      "anchors": [
+        "plan2:P0-7",
+        "plan2:D-105"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-vec-pool-owners",
+      "path": "vectors/pool-owners.example.toml",
+      "sha256": "35f5c9613f66a7240ec4c46625fab504a8bc8f9cc0bc78f4fb8e7874e6407dec",
+      "anchors": [
+        "plan2:P0-7",
+        "plan2:D-105"
       ],
       "target_path": null,
       "status": "candidate"
@@ -276,32 +309,32 @@
     {
       "id": "N10A-P01",
       "reason": "编译派生向量（optimization.step）",
-      "blocked_by": "实现 PR（optimization.step 接入派生）；目录 conformance-vectors/compiler-derivation/"
+      "blocked_by": "任务 plan2:H-2 或 plan2:A-2（装配优化运行时、受理 v2 请求的 PR）；验收 plan2:LC-06a；目录 conformance-vectors/compiler-derivation/"
     },
     {
       "id": "N10A-P02",
       "reason": "编译派生向量（探索两种动作）",
-      "blocked_by": "实现 PR（exploration.step）；同上目录"
+      "blocked_by": "任务 plan2:P2-10（exploration.step 接线 PR）；验收 plan2:A4-11；同上目录"
     },
     {
       "id": "N10A-P03",
       "reason": "开发自举环境摘要向量",
-      "blocked_by": "实现 PR（开发自举）"
+      "blocked_by": "任务 plan2:H-2 或 plan2:A-2（开发根登记与开发自举 PR）；验收 plan2:LC-06a"
     },
     {
       "id": "N10A-P04",
       "reason": "题目池方式的实际受理",
-      "blocked_by": "评分合同已写；实现合入前返回 400"
+      "blocked_by": "任务 plan2:A-3（模型投影评测器 PR）；验收 plan2:LC-06c；实现合入前返回 400"
     },
     {
       "id": "N10A-P05",
       "reason": "预留上限的向量",
-      "blocked_by": "本仓不记金额"
+      "blocked_by": "本仓不记金额，能否公开归 owner；任务 plan2:A-3（rsia evolve cycle）；验收 plan2:A3-10"
     },
     {
-      "id": "N10A-P07",
-      "reason": "控制登记作业结果结构",
-      "blocked_by": "输出格式未给"
+      "id": "N10A-P08",
+      "reason": "开发通道装载判定、服务运行集及其向量",
+      "blocked_by": "条文补漏尚未批准，批准后改（plan2:D-123）"
     }
   ],
   "open_questions": [

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "memory-records-archive.result",
+  "x-anchors": [
+    "plan2:AM-16",
+    "plan2:D-84"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "result",
+    "archived",
+    "not_active"
+  ],
+  "properties": {
+    "result": {
+      "const": "memory_records_archived"
+    },
+    "archived": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "not_active": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "x-note": "回显请求里的值，不另加限制"
+      },
+      "x-note": "按请求次序"
+    }
+  }
+}
