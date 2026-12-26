@@ -39,16 +39,18 @@
     },
     "id": {
       "type": "string",
-      "pattern": "^hostcert-[a-z0-9-]{1,32}-[0-9]+\\.[0-9]+-[0-9]+$",
+      "pattern": "^hostcert-[a-z0-9-]{1,32}-[0-9]+\\.[0-9]+-[0-9]+(?![\\s\\S])",
       "x-note": "序号的十进制写法未写明，不限前导零"
     },
     "host_id": {
       "type": "string",
-      "pattern": "^[a-z0-9-]{1,32}$"
+      "pattern": "^[a-z0-9-]{1,32}(?![\\s\\S])",
+      "maxLength": 32
     },
     "host_class": {
       "type": "string",
-      "pattern": "^[a-z0-9-]{1,32}$"
+      "pattern": "^[a-z0-9-]{1,32}(?![\\s\\S])",
+      "maxLength": 32
     },
     "semver_exact": {
       "type": "string",
@@ -60,7 +62,8 @@
     "mcp_protocol_version": {},
     "capability_surface_digest": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
     },
     "terms_snapshot": {
       "type": "array",
@@ -88,7 +91,8 @@
     "expires_at_utc": {},
     "manifest_digest": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
     },
     "smoke_receipts_sha256": {},
     "approval_presence": {

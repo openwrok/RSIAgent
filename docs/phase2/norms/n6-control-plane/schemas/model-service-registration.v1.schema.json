@@ -30,7 +30,8 @@
     },
     "service_id": {
       "type": "string",
-      "pattern": "^[a-z0-9-]{1,64}$"
+      "pattern": "^[a-z0-9-]{1,64}(?![\\s\\S])",
+      "maxLength": 64
     },
     "protocol": {
       "const": "chat_completions_nonstream_v1"
@@ -41,10 +42,10 @@
       "x-maxBytes": 512,
       "anyOf": [
         {
-          "pattern": "^https://[^/?#@]+(/[^?#]*)?$"
+          "pattern": "^https://[^/?#@]+(/[^?#]*)?(?![\\s\\S])"
         },
         {
-          "pattern": "^http://(127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}(/[^?#]*)?$"
+          "pattern": "^http://(127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}(/[^?#]*)?(?![\\s\\S])"
         }
       ]
     },
@@ -67,7 +68,8 @@
         "string",
         "null"
       ],
-      "pattern": "^[A-Z][A-Z0-9_]{0,63}$"
+      "pattern": "^[A-Z][A-Z0-9_]{0,63}(?![\\s\\S])",
+      "maxLength": 64
     },
     "credential_principal": {
       "type": "string",
@@ -125,19 +127,23 @@
         "string",
         "null"
       ],
-      "pattern": "^[a-z0-9_-]{1,32}$"
+      "pattern": "^[a-z0-9_-]{1,32}(?![\\s\\S])",
+      "maxLength": 32
     },
     "model_digest": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
     },
     "pricing_version": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
     },
     "transport_code_digest": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
     }
   },
   "allOf": [

@@ -6,6 +6,7 @@
   "required": [
     "binding_seq",
     "policy_digest",
+    "pricing_version",
     "replayed"
   ],
   "properties": {
@@ -15,7 +16,14 @@
     },
     "policy_digest": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
+    },
+    "pricing_version": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64,
+      "x-see": "vectors/routing-price-set.json"
     },
     "replayed": {
       "type": "boolean"

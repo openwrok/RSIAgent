@@ -12,13 +12,17 @@
   ],
   "x-maxBytes": 16384,
   "x-maxBytes-of": "JCS",
-  "x-note": "命名空间匹配与越界超长的码待定",
+  "x-note": "namespace 须等于调用者",
   "x-errors": {
     "missing_stage": "routing_stage_missing",
     "not_routable": "stage_not_routable",
     "unknown_key": "invalid_routing_policy",
     "no_slot": "routing_stage_unimplemented",
-    "missing_top_level_key": "invalid_routing_policy"
+    "missing_top_level_key": "invalid_routing_policy",
+    "too_long": "invalid_routing_policy",
+    "namespace_not_caller": "invalid_routing_policy",
+    "value_out_of_range": "invalid_routing_policy",
+    "wrong_type": "invalid_routing_policy"
   },
   "properties": {
     "schema": {
@@ -26,7 +30,7 @@
     },
     "namespace": {
       "type": "string",
-      "x-note": "是否须等于调用者待定，见 n6-q5b"
+      "x-note": "须等于调用者的命名空间"
     },
     "sampling_profile": {
       "enum": [
@@ -151,5 +155,15 @@
         }
       }
     }
-  }
+  },
+  "x-anchors": [
+    "plan2:AM-29",
+    "plan2:RV-140",
+    "plan2:D-121"
+  ],
+  "x-judge-order": [
+    "jcs_length",
+    "structure_and_values",
+    "referenced_services"
+  ]
 }

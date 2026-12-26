@@ -1,0 +1,133 @@
+{
+  "note": "输入为示例",
+  "schema": "rsia.norms.derivation_vectors.v1",
+  "canonicalization": "RFC 8785",
+  "x-source": "crates/evo-core/src/lib.rs:128-138@df5fc78",
+  "groups": [
+    {
+      "id": "delivery_surface_id",
+      "algorithm": "delivery-surface- + sha256(JCS([tag,record]))",
+      "anchors": [
+        "plan2:UV-42"
+      ],
+      "cases": [
+        {
+          "name": "http_surface",
+          "input": {
+            "schema_version": "rsia.delivery_surface.v1",
+            "namespace": "default",
+            "profile_id": "prof",
+            "host_id": "host-a",
+            "host_surface_projection_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "model_id": "model-x",
+            "mandatory_context_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "tool_source": {
+              "schema_version": "rsia.tool_source.v1",
+              "domain": "http_protocol",
+              "producer_id": "evo-http.typed_routes",
+              "producer_version": "rsia.http_typed_routes.v1",
+              "definitions": [
+                {
+                  "name": "evo_prepare",
+                  "input_schema": {
+                    "type": "object"
+                  }
+                },
+                {
+                  "name": "evo_feedback",
+                  "input_schema": {
+                    "type": "object"
+                  }
+                },
+                {
+                  "name": "evo_propose",
+                  "input_schema": {
+                    "type": "object"
+                  }
+                },
+                {
+                  "name": "evo_inspect",
+                  "input_schema": {
+                    "type": "object"
+                  }
+                }
+              ]
+            },
+            "host_capabilities": {
+              "available": [
+                "fs_read",
+                "fs_write"
+              ],
+              "granted": [
+                "fs_read"
+              ]
+            },
+            "capability_level": "tool_only"
+          },
+          "jcs": "[\"rsia.delivery_surface.v1\",{\"capability_level\":\"tool_only\",\"host_capabilities\":{\"available\":[\"fs_read\",\"fs_write\"],\"granted\":[\"fs_read\"]},\"host_id\":\"host-a\",\"host_surface_projection_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"mandatory_context_digest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"model_id\":\"model-x\",\"namespace\":\"default\",\"profile_id\":\"prof\",\"schema_version\":\"rsia.delivery_surface.v1\",\"tool_source\":{\"definitions\":[{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_prepare\"},{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_feedback\"},{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_propose\"},{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_inspect\"}],\"domain\":\"http_protocol\",\"producer_id\":\"evo-http.typed_routes\",\"producer_version\":\"rsia.http_typed_routes.v1\",\"schema_version\":\"rsia.tool_source.v1\"}}]",
+          "jcs_hex": "5b22727369612e64656c69766572795f737572666163652e7631222c7b226361706162696c6974795f6c6576656c223a22746f6f6c5f6f6e6c79222c22686f73745f6361706162696c6974696573223a7b22617661696c61626c65223a5b2266735f72656164222c2266735f7772697465225d2c226772616e746564223a5b2266735f72656164225d7d2c22686f73745f6964223a22686f73742d61222c22686f73745f737572666163655f70726f6a656374696f6e5f646967657374223a2261616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161222c226d616e6461746f72795f636f6e746578745f646967657374223a2262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262222c226d6f64656c5f6964223a226d6f64656c2d78222c226e616d657370616365223a2264656661756c74222c2270726f66696c655f6964223a2270726f66222c22736368656d615f76657273696f6e223a22727369612e64656c69766572795f737572666163652e7631222c22746f6f6c5f736f75726365223a7b22646566696e6974696f6e73223a5b7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f70726570617265227d2c7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f666565646261636b227d2c7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f70726f706f7365227d2c7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f696e7370656374227d5d2c22646f6d61696e223a22687474705f70726f746f636f6c222c2270726f64756365725f6964223a2265766f2d687474702e74797065645f726f75746573222c2270726f64756365725f76657273696f6e223a22727369612e687474705f74797065645f726f757465732e7631222c22736368656d615f76657273696f6e223a22727369612e746f6f6c5f736f757263652e7631227d7d5d",
+          "sha256": "da917195c85b23228a1d7fb6f731cdd8624bcf98a6c3e617fa7d7fa9d6823fc9",
+          "value": "delivery-surface-da917195c85b23228a1d7fb6f731cdd8624bcf98a6c3e617fa7d7fa9d6823fc9"
+        },
+        {
+          "name": "mcp_surface",
+          "input": {
+            "schema_version": "rsia.delivery_surface.v1",
+            "namespace": "default",
+            "profile_id": "prof",
+            "host_id": "host-b",
+            "host_surface_projection_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "model_id": "model-x",
+            "mandatory_context_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "tool_source": {
+              "schema_version": "rsia.tool_source.v1",
+              "domain": "mcp_protocol",
+              "producer_id": "rmcp.ToolRouter.list_all",
+              "producer_version": "rmcp-3.9.0",
+              "definitions": [
+                {
+                  "name": "evo_prepare",
+                  "input_schema": {
+                    "type": "object"
+                  }
+                },
+                {
+                  "name": "evo_feedback",
+                  "input_schema": {
+                    "type": "object"
+                  }
+                },
+                {
+                  "name": "evo_propose",
+                  "input_schema": {
+                    "type": "object"
+                  }
+                },
+                {
+                  "name": "evo_inspect",
+                  "input_schema": {
+                    "type": "object"
+                  }
+                }
+              ]
+            },
+            "host_capabilities": {
+              "available": [
+                "fs_read",
+                "fs_write"
+              ],
+              "granted": [
+                "fs_read"
+              ]
+            },
+            "capability_level": "tool_only"
+          },
+          "jcs": "[\"rsia.delivery_surface.v1\",{\"capability_level\":\"tool_only\",\"host_capabilities\":{\"available\":[\"fs_read\",\"fs_write\"],\"granted\":[\"fs_read\"]},\"host_id\":\"host-b\",\"host_surface_projection_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"mandatory_context_digest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"model_id\":\"model-x\",\"namespace\":\"default\",\"profile_id\":\"prof\",\"schema_version\":\"rsia.delivery_surface.v1\",\"tool_source\":{\"definitions\":[{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_prepare\"},{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_feedback\"},{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_propose\"},{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_inspect\"}],\"domain\":\"mcp_protocol\",\"producer_id\":\"rmcp.ToolRouter.list_all\",\"producer_version\":\"rmcp-3.9.0\",\"schema_version\":\"rsia.tool_source.v1\"}}]",
+          "jcs_hex": "5b22727369612e64656c69766572795f737572666163652e7631222c7b226361706162696c6974795f6c6576656c223a22746f6f6c5f6f6e6c79222c22686f73745f6361706162696c6974696573223a7b22617661696c61626c65223a5b2266735f72656164222c2266735f7772697465225d2c226772616e746564223a5b2266735f72656164225d7d2c22686f73745f6964223a22686f73742d62222c22686f73745f737572666163655f70726f6a656374696f6e5f646967657374223a2261616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161222c226d616e6461746f72795f636f6e746578745f646967657374223a2262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262222c226d6f64656c5f6964223a226d6f64656c2d78222c226e616d657370616365223a2264656661756c74222c2270726f66696c655f6964223a2270726f66222c22736368656d615f76657273696f6e223a22727369612e64656c69766572795f737572666163652e7631222c22746f6f6c5f736f75726365223a7b22646566696e6974696f6e73223a5b7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f70726570617265227d2c7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f666565646261636b227d2c7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f70726f706f7365227d2c7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f696e7370656374227d5d2c22646f6d61696e223a226d63705f70726f746f636f6c222c2270726f64756365725f6964223a22726d63702e546f6f6c526f757465722e6c6973745f616c6c222c2270726f64756365725f76657273696f6e223a22726d63702d332e392e30222c22736368656d615f76657273696f6e223a22727369612e746f6f6c5f736f757263652e7631227d7d5d",
+          "sha256": "731d9966a72b082e8fa7d32c578cd0e9bd107877eb854d02d91ce6ae4ce966ae",
+          "value": "delivery-surface-731d9966a72b082e8fa7d32c578cd0e9bd107877eb854d02d91ce6ae4ce966ae"
+        }
+      ]
+    }
+  ]
+}

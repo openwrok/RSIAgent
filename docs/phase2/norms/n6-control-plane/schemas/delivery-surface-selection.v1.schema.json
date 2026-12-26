@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "delivery-surface-selection.v1.schema.json",
+  "title": "rsia.delivery_surface_selection.v1",
+  "x-anchors": [
+    "plan2:UV-42"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "schema_version",
+    "profile_id",
+    "record_id"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^delivery-current-[A-Za-z0-9_.:-]{1,128}(?![\\s\\S])",
+      "maxLength": 145
+    },
+    "schema_version": {
+      "const": "rsia.delivery_surface_selection.v1"
+    },
+    "profile_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}(?![\\s\\S])"
+    },
+    "record_id": {
+      "type": "string",
+      "pattern": "^delivery-surface-[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 81
+    }
+  },
+  "x-format": "id = delivery-current-<profile_id>",
+  "x-currentPerPointer": 1
+}

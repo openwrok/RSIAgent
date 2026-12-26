@@ -1,0 +1,140 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "delivery-surface.v1.schema.json",
+  "title": "rsia.delivery_surface.v1",
+  "x-anchors": [
+    "plan2:UV-42"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "namespace",
+    "profile_id",
+    "host_id",
+    "host_surface_projection_digest",
+    "model_id",
+    "mandatory_context_digest",
+    "tool_source",
+    "host_capabilities",
+    "capability_level"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "rsia.delivery_surface.v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^delivery-surface-[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 81
+    },
+    "namespace": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}(?![\\s\\S])"
+    },
+    "profile_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}(?![\\s\\S])"
+    },
+    "host_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}(?![\\s\\S])"
+    },
+    "host_surface_projection_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
+    },
+    "model_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}(?![\\s\\S])"
+    },
+    "mandatory_context_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
+    },
+    "tool_source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "domain",
+        "producer_id",
+        "producer_version",
+        "definitions"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "rsia.tool_source.v1"
+        },
+        "domain": {
+          "enum": [
+            "http_protocol",
+            "mcp_protocol"
+          ]
+        },
+        "producer_id": {
+          "type": "string"
+        },
+        "producer_version": {
+          "type": "string"
+        },
+        "definitions": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4
+        }
+      },
+      "x-source": "crates/evo-core/src/contract.rs:303-314@df5fc78"
+    },
+    "host_capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "available",
+        "granted"
+      ],
+      "properties": {
+        "available": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true,
+          "x-note": "按字节序升序"
+        },
+        "granted": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true,
+          "x-note": "按字节序升序"
+        }
+      },
+      "x-source": "crates/evo-core/src/contract.rs:264-267@df5fc78"
+    },
+    "capability_level": {
+      "enum": [
+        "tool_only",
+        "attached"
+      ]
+    }
+  },
+  "x-maxRecordsPerInstance": 10000,
+  "x-id": "见 vectors/delivery-surface.json"
+}

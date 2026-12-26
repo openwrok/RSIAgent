@@ -1,5 +1,5 @@
 {
-  "note": "输入为示例；生效待重写稿",
+  "note": "输入为示例",
   "schema": "rsia.norms.derivation_vectors.v1",
   "canonicalization": "RFC 8785",
   "groups": [

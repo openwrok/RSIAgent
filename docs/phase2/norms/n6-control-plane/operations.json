@@ -15,7 +15,8 @@
       "response_schema": "schemas/service-routing-bind.response.schema.json",
       "anchors": [
         "plan2:AM-29",
-        "plan2:AM-38"
+        "plan2:AM-38",
+        "plan2:D-121"
       ],
       "order": [
         "idempotency_by_bound_by_and_request_key",
@@ -37,12 +38,10 @@
           "http_status": 400,
           "when": [
             "unknown_key",
-            "illegal_null"
+            "illegal_null",
+            "bad_request_field"
           ],
-          "writes": "none",
-          "rulings": [
-            "E01"
-          ]
+          "writes": "none"
         },
         {
           "code": "routing_stage_missing",
@@ -59,12 +58,19 @@
           "landing": "http",
           "http_status": 400,
           "when": [
+            "too_long",
             "missing_top_level_key",
-            "unknown_key"
+            "unknown_key",
+            "namespace_not_caller",
+            "value_out_of_range",
+            "wrong_type"
           ],
-          "rulings": [
-            "E11"
-          ]
+          "judge_order": [
+            "jcs_length",
+            "structure_and_values",
+            "referenced_services"
+          ],
+          "writes": "none"
         },
         {
           "code": "routing_service_invalid",
@@ -95,6 +101,16 @@
           "code": "routing_capacity_exceeded",
           "landing": "http",
           "http_status": 409
+        },
+        {
+          "code": "routing_service_code_changed",
+          "landing": "http",
+          "http_status": 409,
+          "when": [
+            "new_binding_and_any_service_digest_differs"
+          ],
+          "writes": "none",
+          "replay_compares": false
         }
       ],
       "service_requirements": {
@@ -123,7 +139,8 @@
       "anchors": [
         "plan2:AM-28",
         "plan2:AM-37",
-        "plan2:RV-132"
+        "plan2:RV-132",
+        "plan2:D-121"
       ],
       "order": [
         "billing_scope_exists",
@@ -160,9 +177,7 @@
             "illegal_null"
           ],
           "writes": "none",
-          "rulings": [
-            "E01"
-          ]
+          "before": "invalid_budget_amend_payload"
         },
         {
           "code": "invalid_budget_amend_payload",
@@ -214,7 +229,9 @@
         "plan2:RV-133",
         "plan2:RV-134",
         "plan2:RV-135",
-        "plan2:RV-141"
+        "plan2:RV-141",
+        "plan2:D-121",
+        "plan2:D-124"
       ],
       "idempotency": "same_actor_and_request_key_returns_existing_job",
       "sequence": [
@@ -399,7 +416,19 @@
         }
       ],
       "scope": "indexed",
-      "status": "candidate"
+      "status": "candidate",
+      "transport_code_digest": {
+        "algorithm": "sha256(file bytes)",
+        "file": "crates/evo-engine/src/bounded_chat.rs",
+        "compared_at": [
+          "new_binding",
+          "job_create_per_stage",
+          "before_each_dispatch"
+        ],
+        "mismatch": "routing_service_code_changed"
+      },
+      "authorizing_namespace": "current_namespace",
+      "smoke_cost_cap": "见 plan2:D-121"
     },
     {
       "name": "host_surface.register",
@@ -415,7 +444,8 @@
       "anchors": [
         "plan2:D-57",
         "plan2:AM-41",
-        "plan2:H2-10"
+        "plan2:H2-10",
+        "plan2:D-121"
       ],
       "branches": [
         {
@@ -444,9 +474,6 @@
             "illegal_null"
           ],
           "writes": "none",
-          "rulings": [
-            "E01"
-          ],
           "phase": "submit"
         },
         {
@@ -456,9 +483,6 @@
           "phase": "submit",
           "when": [
             "no_certification_and_host_not_registerable"
-          ],
-          "rulings": [
-            "E02"
           ]
         },
         {
@@ -468,9 +492,6 @@
           "phase": "submit",
           "when": [
             "certification_and_any_release_condition_fails"
-          ],
-          "rulings": [
-            "E02"
           ]
         },
         {
@@ -480,9 +501,6 @@
           "job_state": "failed",
           "when": [
             "recheck_in_job_fails"
-          ],
-          "rulings": [
-            "E02"
           ]
         },
         {
@@ -492,9 +510,6 @@
           "job_state": "failed",
           "when": [
             "recheck_in_job_fails"
-          ],
-          "rulings": [
-            "E02"
           ]
         }
       ],
@@ -522,45 +537,112 @@
       "see": "dev-evaluators.json",
       "errors": [],
       "scope": "indexed",
-      "status": "candidate"
+      "status": "candidate",
+      "request_defined_in": "n10a-dev-channel/operations.json",
+      "anchors": [
+        "plan2:D-123",
+        "plan2:D-58"
+      ]
     },
     {
       "name": "optimization.step",
       "plane": "Dispatch",
-      "principals": null,
+      "principals": [
+        "Admin"
+      ],
       "execution": "AsyncJob",
       "registered_in_source": true,
       "source": "crates/evo-core/src/management_registry.rs:229@df5fc78",
       "partial": true,
       "anchors": [
         "plan2:D-97",
-        "plan2:RV-36"
+        "plan2:RV-36",
+        "plan2:D-120",
+        "plan2:D-122"
       ],
       "output_schema": "schemas/edit-suggestions.output.schema.json",
       "errors": [
         {
-          "code": "optimization_backend_unconfigured",
-          "landing": "job",
-          "job_field": "error_code",
-          "job_state": "Blocked",
-          "when": [
-            "no_active_binding",
-            "reflection_none",
-            "no_evaluator_identity",
-            "development_control_missing",
-            "evaluator_needs_model_and_development_execution_none"
-          ],
-          "model_calls": 0,
-          "scope": "extra",
-          "rulings": [
-            "E14"
-          ]
+          "code": "invalid_input",
+          "landing": "http",
+          "http_status": 400
         },
         {
-          "code": "development_runner_identity_only",
+          "code": "dev_channel_forbidden_formal_instance",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "dev_channel_not_enabled",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "dev_parent_revoked",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "zero_skill_bundle_missing",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "parent_ambiguous",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "parent_release_unusable",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "step_inputs_mismatch",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "lineage_limit_exceeded",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "trace_content_in_use",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "development_control_code_changed",
+          "landing": "http",
+          "http_status": 409
+        },
+        {
+          "code": "source_revoked",
           "landing": "job",
           "job_field": "error_code",
-          "job_state": "Blocked"
+          "job_state": "failed"
+        },
+        {
+          "code": "revoke_watermark_changed",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "failed"
+        },
+        {
+          "code": "development_control_code_changed",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "failed"
+        },
+        {
+          "code": "step_inputs_mismatch",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "failed",
+          "details_field": [
+            "development_tasks"
+          ]
         },
         {
           "code": "routing_service_retired",
@@ -569,29 +651,204 @@
           "job_state": "failed"
         },
         {
+          "code": "routing_service_code_changed",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "failed"
+        },
+        {
+          "code": "foreign_ledger_call",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "ledger_call_missing",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "optimization_backend_unconfigured",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked",
+          "model_calls": 0,
+          "when": [
+            "no_active_binding",
+            "reflection_none",
+            "no_evaluator_identity",
+            "development_control_missing",
+            "evaluator_needs_model_and_development_execution_none",
+            "engine_uid_0_with_config_projection_runner",
+            "pre_upgrade_unstarted_v1_job"
+          ]
+        },
+        {
+          "code": "development_runner_identity_only",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
           "code": "suggestion_shape_invalid",
           "landing": "job",
           "job_field": "error_code",
-          "outcome": "rejected",
-          "job_state": "Blocked"
+          "job_state": "blocked",
+          "outcome": "rejected"
         },
         {
           "code": "suggestion_pool_unranked",
           "landing": "job",
           "job_field": "error_code",
-          "job_state": "Blocked",
+          "job_state": "blocked",
           "outcome": "rejected",
-          "when": [
-            "ranking_none_and_suggestions_over_4"
-          ],
-          "scope": "extra",
-          "rulings": [
-            "E14"
-          ]
+          "new_triggers": "none",
+          "kept_for": "history_records"
+        },
+        {
+          "code": "model_usage_unknown",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "model_dispatch_unrecorded",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "model_dispatch_concurrent",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "model_transport_outcome_unknown",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "model_rejected_unauthorized",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "model_rejected_budget_unavailable",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "model_rejected_invalid_request",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "model_rejected_provider_rejected",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "model_rejected_cancelled_before_dispatch",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "model_rejected_cancelled_after_dispatch",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "keep_incumbent_not_improved",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "keep_incumbent_retention_broken",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "edit_compile_failed",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "step_error_invalid",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "step_error_forbidden",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "step_error_not_found",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "step_error_budget",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "step_error_conflict",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "step_error_cancelled",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
+        },
+        {
+          "code": "step_error_internal",
+          "landing": "job",
+          "job_field": "error_code",
+          "job_state": "blocked"
         }
       ],
       "scope": "indexed",
-      "status": "candidate"
+      "status": "candidate",
+      "request_defined_in": "n10a-dev-channel/operations.json",
+      "serve_fixed": {
+        "allow_rank_call_until": "RANKING_CONTRACT_V1 合入",
+        "max_suggestions": 8,
+        "protected_ranges": []
+      },
+      "job_state_rule": {
+        "rejected_or_uncertain_class": "blocked",
+        "no_change_class": "succeeded_without_error_code",
+        "after_compiled_fact": {
+          "job_state": "blocked",
+          "step": "optimization_partial_commit",
+          "error_code": "blocked_partial_commit",
+          "except": [
+            "keep_incumbent_not_improved",
+            "keep_incumbent_retention_broken"
+          ]
+        }
+      },
+      "ranking_output_schema": "schemas/ranking.output.schema.json"
     }
   ],
   "records": [
@@ -599,16 +856,13 @@
       "schema": "rsia.environment_signature.v1",
       "scope": "indexed",
       "definition": "schemas/environment-signature.v1.schema.json",
-      "producer": "formal_report_finalize",
+      "producer": {
+        "complete_batch": "Finalize",
+        "early_stopped_or_invalid": "terminating_command",
+        "same_transaction_as_report": true,
+        "one_shared_function": true
+      },
       "status": "candidate",
-      "effective": "after_plan2:D-113",
-      "pending_parts": [
-        "harness.name",
-        "harness.version",
-        "harness.launch_args_sha256",
-        "effort",
-        "execution_profile_sha256"
-      ],
       "write_once": {
         "same_content": "success_no_write",
         "different_content": "conflict"
@@ -616,8 +870,37 @@
       "anchors": [
         "plan2:D-87",
         "plan2:AM-52",
-        "plan2:RV-143"
+        "plan2:RV-143",
+        "plan2:UV-42"
       ]
+    },
+    {
+      "schema": "rsia.delivery_surface.v1",
+      "scope": "dependency",
+      "definition": "schemas/delivery-surface.v1.schema.json",
+      "status": "candidate",
+      "anchors": [
+        "plan2:UV-42"
+      ],
+      "writer": "rsia serve",
+      "identical_content": "no_write",
+      "max_per_instance": 10000,
+      "at_capacity": {
+        "new_record": "not_written",
+        "pointer": "unchanged",
+        "stderr_class": "delivery_surface_capacity_exceeded"
+      }
+    },
+    {
+      "schema": "rsia.delivery_surface_selection.v1",
+      "scope": "dependency",
+      "definition": "schemas/delivery-surface-selection.v1.schema.json",
+      "status": "candidate",
+      "anchors": [
+        "plan2:UV-42"
+      ],
+      "writer": "rsia serve",
+      "current_per_pointer": 1
     }
   ],
   "output_contract": {
@@ -639,5 +922,35 @@
       "plan2:RV-36",
       "plan2:H2-13"
     ]
-  }
+  },
+  "listed_only": [
+    {
+      "name": "dev.channel.enable",
+      "status": "pending",
+      "reason": "defined_in_other_package",
+      "x_see": "n10a-dev-channel/operations.json",
+      "scope": "indexed"
+    },
+    {
+      "name": "dev.channel.disable",
+      "status": "pending",
+      "reason": "defined_in_other_package",
+      "x_see": "n10a-dev-channel/operations.json",
+      "scope": "indexed"
+    },
+    {
+      "name": "meta.start",
+      "status": "pending",
+      "reason": "defined_in_other_package",
+      "x_see": "n10b-meta-trial/operations.json",
+      "scope": "indexed"
+    },
+    {
+      "name": "exploration.step",
+      "status": "pending",
+      "reason": "defined_in_other_package",
+      "x_see": "n10b-meta-trial/operations.json",
+      "scope": "indexed"
+    }
+  ]
 }
