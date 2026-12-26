@@ -5,7 +5,8 @@
     "plan2:D-75",
     "plan2:RV-116",
     "plan2:RV-121",
-    "plan2:H1-11"
+    "plan2:H1-11",
+    "plan2:UV-37"
   ],
   "type": "object",
   "additionalProperties": false,
@@ -31,11 +32,16 @@
     },
     "credential_keychain_entry": {
       "type": "string",
-      "pattern": "^rsia-formal:[A-Za-z0-9._:-]{1,128}$"
+      "pattern": "^rsia-formal:[A-Za-z0-9._:-]{1,128}$",
+      "maxLength": 140,
+      "not": {
+        "pattern": "\\n"
+      }
     },
     "expected_command_sha256": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
     },
     "command": {
       "oneOf": [
@@ -48,7 +54,9 @@
             "report_id",
             "expected_bundle_digest",
             "expected_edit_manifest_digest",
-            "expected_report_digest"
+            "expected_report_digest",
+            "expected_active_release_id",
+            "expected_pointer_epoch"
           ],
           "properties": {
             "operation": {
@@ -68,6 +76,17 @@
             },
             "expected_report_digest": {
               "type": "string"
+            },
+            "expected_active_release_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "expected_pointer_epoch": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
             }
           }
         },

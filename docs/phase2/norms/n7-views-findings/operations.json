@@ -4,7 +4,8 @@
     "plan2:RV-18",
     "plan2:RV-128",
     "plan2:H1-08",
-    "plan2:H3-04"
+    "plan2:H3-04",
+    "plan2:UV-37"
   ],
   "operations": [
     {
@@ -554,7 +555,17 @@
           "http_status": 400
         }
       ],
-      "scope": "indexed"
+      "scope": "indexed",
+      "approve_required_keys": [
+        "expected_bundle_digest",
+        "expected_edit_manifest_digest",
+        "expected_report_digest",
+        "expected_active_release_id",
+        "expected_pointer_epoch"
+      ],
+      "approve_nullable_keys": [
+        "expected_active_release_id"
+      ]
     },
     {
       "operation": "hub-bff",

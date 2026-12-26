@@ -5,7 +5,9 @@
     "plan2:D-111",
     "plan2:RV-04",
     "plan2:RV-10",
-    "plan2:RV-21"
+    "plan2:RV-21",
+    "plan2:AM-59",
+    "plan2:D-124"
   ],
   "rules": {
     "per_kind_candidate_max": 64,
@@ -197,7 +199,7 @@
       },
       "read_bound": {
         "rows_per_operation_name": 1,
-        "max_reads": 108
+        "max_reads": 109
       },
       "subject_id": "<operation>",
       "occurrence": "<job_id>",
@@ -355,7 +357,12 @@
       },
       "subject_id": "<source_id>",
       "occurrence": "<cleanup_job_id>",
-      "since_ms_from": "created_at*1000"
+      "since_ms_from": "created_at*1000",
+      "reopened_jobs": {
+        "listed": true,
+        "since_ms": "原撤权时刻的 created_at",
+        "condition_changed": false
+      }
     },
     {
       "kind": "backup_stale",

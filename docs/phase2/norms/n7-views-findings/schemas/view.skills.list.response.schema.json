@@ -45,7 +45,8 @@
               },
               "content_prefix": {
                 "type": "string",
-                "x-note": "上限见 OQ-23b"
+                "maxLength": 256,
+                "x-maxBytes": 256
               },
               "applicability_prefix": {
                 "type": "string",
