@@ -128,7 +128,7 @@
     "seed_sha256": "94399ac11b0ab8f647a11a970f3219b18e08d3e1d09c2e79ec3d53f606b3cebf"
   },
   "canary": {
-    "probe_set_sha256": "6991940bd6b759a90ffbaaad37c48ad3d6f1da56c3a885afb8eff03d527460b7",
+    "probe_set_sha256": "088bd4a3ea95cfb3945ef21646fd8a4a352699e45d1f56f4bb4a39abf5b59bc7",
     "probes": 20,
     "k": 3
   },

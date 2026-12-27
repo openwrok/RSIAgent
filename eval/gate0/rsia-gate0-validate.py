@@ -5,15 +5,16 @@ Implements the deterministic 3-layer validation contract (v4.7):
   - Layer 1 (R-1 only; immediate exit if triggered): strict JSON syntax, no
     duplicate keys, no NaN/Infinity, exact closed object keys, required keys,
     basic JSON types (rejecting bool for int), and structural invariants outside
-    R-2..R-19.
+    R-2..R-20.
   - Layer 2 (R-3 only; immediate exit if triggered): ``exec_profile`` basic
     field formats excluding fields owned by R-4, R-6, and R-7.
-  - Layer 3 (R-2, R-4..R-19; evaluate all independently and emit every triggered
+  - Layer 3 (R-2, R-4..R-20; evaluate all independently and emit every triggered
     rejection class in canonical order): semantic, compliance, allowlist,
     pool/exposure, budget authorization, pilot-tag M-consistency, grader
-    tree, executor configuration, and cache category checks bound to a Git commit.
+    tree, executor configuration, cache category, and canary probe checks bound to a Git commit.
 
-Python 3.12 standard library only; read-only and self-contained.
+Python 3.12 standard library only; read-only. The canary probe checks are in
+eval/runner/canary_probes.py, shared with the runner.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import argparse
 from datetime import datetime
 from decimal import Decimal
 import hashlib
+import importlib.util
 import ipaddress
 import json
 import math
@@ -32,6 +34,22 @@ import subprocess
 import sys
 from typing import Any
 import urllib.parse
+
+def _load_canary_probes() -> Any:
+    """Load the probe checks shared with the runner, without writing bytecode."""
+    path = Path(__file__).resolve().parents[1] / "runner" / "canary_probes.py"
+    spec = importlib.util.spec_from_file_location("rsia_canary_probes", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    previous, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
+canary = _load_canary_probes()
 
 SCHEMA_ID = "rsia.gate0_registration.v1"
 VALIDATION_RESULT_SCHEMA = "rsia.gate0_validation_result.v1"
@@ -47,7 +65,7 @@ REQUIRED_K_PILOT = 2
 REQUIRED_PILOT_CLUSTERS = 25
 MIN_DEV_REPOSITORIES = 2
 REQUIRED_HOLDOUT_REPOSITORIES = 4
-REQUIRED_CANARY_PROBES = 20
+REQUIRED_CANARY_PROBES = canary.PROBE_COUNT
 REQUIRED_CANARY_K = 3
 MAX_DELETION_DUE_DAYS = 7
 
@@ -209,7 +227,7 @@ VERSION_FORBIDDEN_CHARS = set("*^~><=|,?[]{}()")
 PILOT_TAG_PREFIX = "eval-config-gate0-"
 PILOT_TAG_SUFFIX = "-pilot"
 
-CANONICAL_CLASS_ORDER = tuple(f"R-{i}" for i in range(1, 20))
+CANONICAL_CLASS_ORDER = tuple(f"R-{i}" for i in range(1, 21))
 CLASS_RANK = {cls: idx for idx, cls in enumerate(CANONICAL_CLASS_ORDER)}
 
 
@@ -827,7 +845,7 @@ def _check_closed_keys(
 def _validate_layer1(
     doc: Any, repo_root: Path, errors: list[dict[str, str]]
 ) -> None:
-    """Layer 1 (R-1): strict closed structure, basic JSON types, and non-R-2..R-19 invariants."""
+    """Layer 1 (R-1): strict closed structure, basic JSON types, and non-R-2..R-20 invariants."""
     if not isinstance(doc, dict):
         _add_error(errors, "R-1", "$", "top-level JSON value must be an object")
         return
@@ -3015,6 +3033,38 @@ def _check_r19(doc: dict[str, Any], errors: list[dict[str, str]]) -> None:
             )
 
 
+def _check_r20(
+    doc: dict[str, Any],
+    git_reader: _GitCommitReader,
+    errors: list[dict[str, str]],
+) -> None:
+    field = "canary.probe_set_sha256"
+    if git_reader.error is not None:
+        _add_error(errors, "R-20", field, git_reader.error)
+        return
+    parts = ["eval", "gate0", doc["registration_id"], canary.PROBE_SET_FILE]
+    shown = "/".join(parts)
+    raw = _read_file_at(git_reader, parts)
+    if raw is None:
+        _add_error(
+            errors,
+            "R-20",
+            field,
+            f"{shown} is not a regular file at the registration commit",
+        )
+        return
+    actual = canary.probe_set_digest(raw)
+    if doc["canary"]["probe_set_sha256"] != actual:
+        _add_error(
+            errors,
+            "R-20",
+            field,
+            f"registered digest differs from that of {shown} ({actual})",
+        )
+    for defect in canary.probe_set_defects(raw):
+        _add_error(errors, "R-20", field, f"{shown}: {defect}")
+
+
 def _finalize_result(
     errors: list[dict[str, str]],
     *,
@@ -3047,7 +3097,7 @@ def validate_registration_bytes(
     commit: str = "HEAD",
     registration_path: str | None = None,
 ) -> dict[str, Any]:
-    """Validate raw registration JSON bytes/str against 3-layer R-1..R-19 contract."""
+    """Validate raw registration JSON bytes/str against 3-layer R-1..R-20 contract."""
     resolved_repo = Path(repo_root).resolve()
     errors: list[dict[str, str]] = []
 
@@ -3101,7 +3151,7 @@ def validate_registration_bytes(
             commit=None,
         )
 
-    # Layer 3 (R-2, R-4..R-19 evaluated independently; report all triggered classes)
+    # Layer 3 (R-2, R-4..R-20 evaluated independently; report all triggered classes)
     git_reader = _GitCommitReader(resolved_repo, commit)
     _check_r2(doc, errors)
     _check_r4(doc, errors)
@@ -3120,6 +3170,7 @@ def validate_registration_bytes(
     _check_r17(doc, git_reader, errors)
     _check_r18(doc, git_reader, errors)
     _check_r19(doc, errors)
+    _check_r20(doc, git_reader, errors)
 
     return _finalize_result(
         errors,
@@ -3168,7 +3219,7 @@ def validate_registration_file(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Validate a Gate 0 registration JSON file (rsia.gate0_registration.v1) against R-1..R-19."
+        description="Validate a Gate 0 registration JSON file (rsia.gate0_registration.v1) against R-1..R-20."
     )
     parser.add_argument(
         "registration",
