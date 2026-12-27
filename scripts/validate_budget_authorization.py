@@ -2499,10 +2499,14 @@ def _entry_record_errors(root: Path, commit: str) -> list[dict[str, Any]]:
         except ValueError as exc:
             errors.append(_error("invalid_dispatch_record", f"{rel}: {exc}", source=rel))
             continue
-        # A wrong correction row could not be taken out again either.
+        # Neither a wrong correction row nor a clash of row keys could be taken out again.
+        arms: dict[str, list[dict[str, Any]]] = {}
+        for record in rows:
+            arms.setdefault(record["arm_run_id"], []).append(record)
+        broken = [message for arm, found in sorted(arms.items()) for message in _row_key_failures(arm, found)]
         errors.extend(
             _error("invalid_dispatch_record", f"{rel}: {message}", source=rel)
-            for message in _correction_target_failures(rows)
+            for message in broken + _correction_target_failures(rows)
         )
         unknown = sorted({r["authorization_seq"] for r in rows} - rows_known.get(directory, set()))
         if unknown:
@@ -2875,15 +2879,35 @@ def _committed_authorization_paths(root: Path, commit: str) -> list[str]:
 
 
 def _correction_target_failures(rows: Sequence[Mapping[str, Any]]) -> list[str]:
-    """A correction row points at an earlier row of its own arm run and attempt."""
-    seen: set[tuple[str, int, int]] = set()
+    """A correction row points at an earlier row of its arm run and attempt and repeats its other keys."""
+    seen: dict[tuple[str, int, int], Mapping[str, Any]] = {}
     failures: list[str] = []
     for record in rows:
         arm, attempt, number = record["arm_run_id"], record["attempt_no"], record["request_seq"]
         target = record.get("corrects_request_seq")
-        if target is not None and not (target < number and (arm, attempt, target) in seen):
+        original = seen.get((arm, attempt, target)) if target is not None and target < number else None
+        if target is not None and original is None:
             failures.append(f"corrects_request_seq {target} of {arm} names no earlier row of that arm run and attempt")
-        seen.add((arm, attempt, number))
+        elif original is not None:
+            # Only an http_error row is made up as a completed one.
+            wanted = (original["settled_by"], original["terminal_reason"])
+            if original["terminal_reason"] == "http_error":
+                wanted = ("usage", "completed")
+            if (record["authorization_seq"], record["part"], record["settled_by"], record["terminal_reason"]) != (
+                original["authorization_seq"], original["part"], *wanted
+            ):
+                failures.append(f"correction row {number} of {arm} does not repeat the other keys of row {target}")
+        seen[(arm, attempt, number)] = record
+    return failures
+
+
+def _row_key_failures(arm: str, found: Sequence[Mapping[str, Any]]) -> list[str]:
+    """What no later row could undo in one arm run; a gap in request_seq can still be filled."""
+    failures: list[str] = []
+    if len({r["request_seq"] for r in found}) != len(found):
+        failures.append(f"(arm_run_id, request_seq) repeats for {arm}")
+    if len({r["attempt_no"] for r in found}) != 1:
+        failures.append(f"rows of {arm} carry different attempt_no")
     return failures
 
 
@@ -2894,13 +2918,10 @@ def dispatch_integrity_failures(rows: Sequence[Mapping[str, Any]], known_seqs: s
     for record in rows:
         arms.setdefault(record["arm_run_id"], []).append(record)
     for arm, found in sorted(arms.items()):
+        failures.extend(_row_key_failures(arm, found))
         numbers = sorted(r["request_seq"] for r in found)
-        if len(set(numbers)) != len(numbers):
-            failures.append(f"(arm_run_id, request_seq) repeats for {arm}")
-        elif numbers != list(range(len(numbers))):
+        if len(set(numbers)) == len(numbers) and numbers != list(range(len(numbers))):
             failures.append(f"request_seq of {arm} does not run 0..{len(numbers) - 1}")
-        if len({r["attempt_no"] for r in found}) != 1:
-            failures.append(f"rows of {arm} carry different attempt_no")
     failures.extend(_correction_target_failures(rows))
     unknown = sorted({r["authorization_seq"] for r in rows} - known_seqs)
     if unknown:
