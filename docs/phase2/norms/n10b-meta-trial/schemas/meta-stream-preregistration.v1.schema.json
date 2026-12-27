@@ -7,7 +7,7 @@
     "plan2:RV-39"
   ],
   "x-source": "crates/evo-engine/src/meta_experiment.rs:111@df5fc78",
-  "x-note": "固定取值写成常量；服务端另整条重算",
+  "x-note": "固定取值一律写为常量，整条记录由服务端另算一遍；本对象带种子和留出簇的标识：读接口、任务结果、导出物一概不给出",
   "type": "object",
   "additionalProperties": false,
   "required": [

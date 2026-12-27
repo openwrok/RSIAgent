@@ -2,8 +2,8 @@
   "task": "N10-formal-socket",
   "source": {
     "spec_sha256": [
-      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
-      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
+      "f8de8e7302562d7f9d9daad51ad0f488c923dfa8f2c45f7091abfc888dab0b24",
+      "37d052c5474615de52d638acb7107a9a3860ae4ae26ea9cf1b4da16173c1d5b8"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -420,13 +420,14 @@
     {
       "id": "N10C-def-commands",
       "path": "commands.json",
-      "sha256": "84cdf4845cdd8cd2759e9df47c22ca5dd8e8ce0537b9036b0998be94d0192137",
+      "sha256": "fcab267762daba255e9ebca2f2086560f4a40a69a97d2406c10e35c030cb3099",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
         "plan2:AM-43",
         "plan2:RV-30",
-        "plan2:RV-33"
+        "plan2:RV-33",
+        "plan2:D-121"
       ],
       "target_path": null,
       "status": "candidate"
@@ -472,11 +473,12 @@
     {
       "id": "N10C-vec-cases",
       "path": "vectors/cases.json",
-      "sha256": "5e99a458e0e3de514d6be2d329b06fb14605a9e985922f16a83e219cc528a732",
+      "sha256": "132cbe22b3ccfbc26b83b68777f67d33258f91ccae87564c44ac3f54cce72b9e",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
-        "plan2:AM-43"
+        "plan2:AM-43",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/formal-socket/cases.json",
       "status": "candidate"

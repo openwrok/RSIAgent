@@ -4,9 +4,10 @@
   "title": "meta-registration-supplement.v1",
   "x-anchors": [
     "plan2:RV-124",
-    "plan2:A4-07"
+    "plan2:A4-07",
+    "plan2:D-121"
   ],
-  "x-note": "只用于付费小试的补跑；budget 只记金额",
+  "x-note": "只用于付费小试的补跑；budget 的金额等于补跑授权的分项与各项上限；价格快照取原登记的",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -151,6 +152,14 @@
     "per_group_micros_equals_original",
     "per_stream_meta_micros_equals_original",
     "search_micros_equals_three_times_per_group_micros",
-    "holdout_meta_micros_equals_per_stream_meta_micros"
+    "holdout_meta_micros_equals_per_stream_meta_micros",
+    "registration_id_differs_from_original_and_other_supplements",
+    "registration_id_equals_file_name",
+    "supplements_targets_meta_registration_v1",
+    "replaces_trial_id_equals_original_stream_trial_id",
+    "at_most_one_rerun_per_stream_position",
+    "billing_scopes_differ_from_all_budget_authorizations",
+    "one_budget_authorization_per_supplement_correction_counts_as_same",
+    "no_root_budget_authorize_before_rerun_authorization_approved_and_file_tagged"
   ]
 }

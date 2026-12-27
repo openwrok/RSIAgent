@@ -3,7 +3,7 @@
     "plan2:RV-34",
     "plan2:A4-04"
   ],
-  "note": "仅供重放与选胜层测试，分值任意",
+  "note": "仅供重放与选胜层测试，分值任意；全程测试（plan2:A4-04、plan2:A4-11）用不了本组，须另搜一组满足 full_run_score_table_conditions 的得分",
   "world_base": {
     "file": "derived-replay-world.json",
     "replaced": [
@@ -302,5 +302,10 @@
         3
       ]
     }
+  ],
+  "full_run_score_table_conditions": [
+    "有得分的节点都须超过其父节点，父节点做对的题一道不丢",
+    "表中次序等于该策略的实际派发次序",
+    "任一次对比：分数不等；分数相等时，两边重放走过的动作集合须一致"
   ]
 }

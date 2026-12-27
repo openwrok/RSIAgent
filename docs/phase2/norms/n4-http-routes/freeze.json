@@ -3,8 +3,8 @@
   "scope_note": "标记为 extra 的文件与条目仅为草稿，未纳入冻结",
   "source": {
     "spec_sha256": [
-      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
-      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
+      "f8de8e7302562d7f9d9daad51ad0f488c923dfa8f2c45f7091abfc888dab0b24",
+      "37d052c5474615de52d638acb7107a9a3860ae4ae26ea9cf1b4da16173c1d5b8"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -12,7 +12,7 @@
     {
       "id": "N4-routes",
       "path": "routes.json",
-      "sha256": "68ffe904589aabeeaa177ae992871bc16fb86115e23beb821c4ad082add46004",
+      "sha256": "740c8de0490dda60355429ce59da2990e8a41dc109e03bee4ac9b7fc7daebb32",
       "anchors": [
         "plan2:MT-19",
         "plan2:AM-34",

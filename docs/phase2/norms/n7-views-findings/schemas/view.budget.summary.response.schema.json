@@ -5,7 +5,8 @@
     "plan2:AM-27",
     "plan2:D-69",
     "plan2:D-75",
-    "plan2:H1-04"
+    "plan2:H1-04",
+    "plan2:D-121"
   ],
   "type": "object",
   "required": [
@@ -66,7 +67,8 @@
                 "type": "boolean"
               },
               "limit_amend_count": {
-                "type": "integer"
+                "type": "integer",
+                "description": "手工与烟测两类收紧事件合计；账本读数据此算烟测上界（plan2:D-121）"
               },
               "stage_plan": {
                 "oneOf": [

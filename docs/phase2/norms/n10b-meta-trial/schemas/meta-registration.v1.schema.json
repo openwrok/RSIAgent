@@ -5,7 +5,8 @@
   "x-anchors": [
     "plan2:RV-124",
     "plan2:D-112",
-    "plan2:A4-07"
+    "plan2:A4-07",
+    "plan2:D-121"
   ],
   "x-note": "跨字段约束由核对脚本判；models.ranking 非 null 即放行排序",
   "type": "object",
@@ -608,7 +609,9 @@
   "x-constraints": [
     "billing_scopes_distinct",
     "prompts_sorted_by_name",
-    "improver_max_nodes_equals_skill_max_nodes"
+    "improver_max_nodes_equals_skill_max_nodes",
+    "budget_amounts_equal_authorization_parts_and_item_limits",
+    "one_budget_authorization_per_registration_correction_counts_as_same"
   ],
   "allOf": [
     {

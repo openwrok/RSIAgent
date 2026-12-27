@@ -2,8 +2,8 @@
   "task": "n10b-meta-trial",
   "source": {
     "spec_sha256": [
-      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
-      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
+      "f8de8e7302562d7f9d9daad51ad0f488c923dfa8f2c45f7091abfc888dab0b24",
+      "37d052c5474615de52d638acb7107a9a3860ae4ae26ea9cf1b4da16173c1d5b8"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -108,11 +108,12 @@
     {
       "id": "n10b-meta-registration.v1",
       "path": "schemas/meta-registration.v1.schema.json",
-      "sha256": "e4f3c811e5e40ee1655212b59107102f16aa5e62fa079580f656a44f17bae573",
+      "sha256": "5cfdb6efd66442ce11a947ea918256b7ae5441ba8d1d507b0c04167f5c2530d9",
       "anchors": [
         "plan2:RV-124",
         "plan2:D-112",
-        "plan2:A4-07"
+        "plan2:A4-07",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/phase2/meta-trial/schemas/meta-registration.v1.schema.json",
       "status": "candidate"
@@ -120,10 +121,11 @@
     {
       "id": "n10b-meta-registration-supplement.v1",
       "path": "schemas/meta-registration-supplement.v1.schema.json",
-      "sha256": "984aa7a0a017f8bcc2a14077fc4bfc12adb2ea0b6642d803c875a66a6b8c8c57",
+      "sha256": "1cbca5502695d09f5e7c97a93bafd4e9cf55ebf1464c720195178b4fab968e80",
       "anchors": [
         "plan2:RV-124",
-        "plan2:A4-07"
+        "plan2:A4-07",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/phase2/meta-trial/schemas/meta-registration-supplement.v1.schema.json",
       "status": "candidate"
@@ -155,7 +157,7 @@
     {
       "id": "n10b-meta-stream-preregistration.v1",
       "path": "schemas/meta-stream-preregistration.v1.schema.json",
-      "sha256": "21bc14c0a31b6b53c3f75e1cf912880de6decfe325344a78ccbd5d1ebb1555fd",
+      "sha256": "ede07d4ee49f65f036c45759a1869a172e615a60ff040087da6479fb46785313",
       "anchors": [
         "plan2:RV-124",
         "plan2:RV-39"
@@ -223,7 +225,7 @@
     {
       "id": "n10b-vec-two-generation",
       "path": "vectors/two-generation-replay.json",
-      "sha256": "f98d61833352e2183381f979d14b998bd4c8a55872f7ed59317de6fc676b0dda",
+      "sha256": "4476b1cc8e12cbb6707e24095a067afd6d64724f1f1c7919e66893951362eeb8",
       "anchors": [
         "plan2:RV-34",
         "plan2:A4-04"
@@ -245,7 +247,7 @@
     {
       "id": "n10b-operations",
       "path": "operations.json",
-      "sha256": "a94072fd3badb3aa1f566f2f8fea6b213014e56a2f4725221565983a5b10451e",
+      "sha256": "e83cf9d7e6ad86c8069f860a6b014bb2c552b7c7dd2502895516e88d764072ec",
       "anchors": [
         "plan2:RV-34",
         "plan2:RV-117",
@@ -285,11 +287,12 @@
     {
       "id": "n10b-endpoint-comparison",
       "path": "vectors/endpoint-comparison.json",
-      "sha256": "befd7b3f38a30b88edb8e7e1e29c7337ab0d1331513335837cbe63b8f649c92a",
+      "sha256": "97ccf7d504720c2072c19eb5af09a002602935677b4700489f0e969ce728cd97",
       "anchors": [
         "plan2:A4-07",
         "plan2:D-89",
-        "plan2:RV-164"
+        "plan2:RV-164",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/phase2/meta-trial/vectors/endpoint-comparison.json",
       "status": "candidate"
@@ -308,11 +311,13 @@
     {
       "id": "n10b-post-check",
       "path": "post-check.json",
-      "sha256": "eb9df3822454c542bd27d50c58dac47705e114b8afae0b8ce5a633eb6d4811ea",
+      "sha256": "0e746190dbfbeef2f9e80b8387b22cb1ed5d16c11df5583aa34cceec44460139",
       "anchors": [
         "plan2:RV-163",
         "plan2:RV-166",
-        "plan2:A4-07"
+        "plan2:A4-07",
+        "plan2:A4-06",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/phase2/meta-trial/post-check.json",
       "status": "candidate"
