@@ -26,11 +26,12 @@
 
 mod private;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
@@ -784,6 +785,7 @@ fn stage_worktree(
     }
     let (everything, left_out) = everything_but_empty_repositories(&git, top)?;
     add("-A", &everything)?;
+    one_name_per_file(&git, top)?;
 
     // A submodule that is not checked out keeps the commit it is recorded at.
     for (object, path) in gitlinks {
@@ -881,6 +883,15 @@ fn everything_but_empty_repositories(
     let others = git.bytes(&["ls-files", "-z", "--others", "--exclude-standard"])?;
     let mut pathspecs = b".\0".to_vec();
     let mut left_out = Vec::new();
+    if let Some(path) = records(&others).find(|p| p.split(|b| *b == b'/').any(reads_as_git)) {
+        return Err(fail(
+            1,
+            format!(
+                "{}: the name reads as .git, which Git refuses to record; remove or rename it",
+                String::from_utf8_lossy(path)
+            ),
+        ));
+    }
     for path in records(&others).filter(|p| p.ends_with(b"/")) {
         let nested = Git::at(&top.join(OsStr::from_bytes(path)));
         if nested
@@ -894,6 +905,68 @@ fn everything_but_empty_repositories(
         }
     }
     Ok((pathspecs, left_out))
+}
+
+/// Whether Git's checks of a path (`core.protectNTFS`) read a name as `.git`.
+/// The directory itself is never listed.
+fn reads_as_git(name: &[u8]) -> bool {
+    let end = name.iter().rposition(|b| !matches!(b, b'.' | b' '));
+    let name = &name[..end.map_or(0, |i| i + 1)];
+    name.eq_ignore_ascii_case(b".git") || name.eq_ignore_ascii_case(b"git~1")
+}
+
+/// Fails when one file is staged twice, once under a spelling its directory
+/// does not list: the file system takes the two for one name, and no tree can
+/// say which of them is there.
+fn one_name_per_file(git: &Git, top: &Path) -> Result<(), Failure> {
+    let listing = git.bytes(&["ls-files", "-z"])?;
+    let mut names: BTreeMap<PathBuf, BTreeSet<OsString>> = BTreeMap::new();
+    let mut entries = Vec::new();
+    for path in records(&listing) {
+        let full = top.join(OsStr::from_bytes(path));
+        let Ok(meta) = fs::symlink_metadata(&full) else {
+            continue;
+        };
+        let mut listed = true;
+        let mut directory = top.to_path_buf();
+        for part in Path::new(OsStr::from_bytes(path)) {
+            if !names.contains_key(&directory) {
+                let mut found = BTreeSet::new();
+                for entry in fs::read_dir(&directory).map_err(io)? {
+                    found.insert(entry.map_err(io)?.file_name());
+                }
+                names.insert(directory.clone(), found);
+            }
+            listed &= names[&directory].contains(part);
+            directory.push(part);
+        }
+        entries.push((path, (meta.dev(), meta.ino()), listed));
+    }
+    match second_spelling(&entries) {
+        Some(path) => Err(fail(
+            1,
+            format!(
+                "{}: recorded under another spelling than the one on disk, \
+                 which the file system takes for the same name",
+                String::from_utf8_lossy(path)
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The first unlisted path that names the same file as another one. Entries are
+/// (path, device and inode, whether the directories list it as spelled): two
+/// listed paths of one file are hard links.
+fn second_spelling<'a>(entries: &[(&'a [u8], (u64, u64), bool)]) -> Option<&'a [u8]> {
+    let mut count = BTreeMap::new();
+    for (_, id, _) in entries {
+        *count.entry(*id).or_insert(0) += 1;
+    }
+    entries
+        .iter()
+        .find(|(_, id, listed)| !listed && count[id] > 1)
+        .map(|(path, ..)| *path)
 }
 
 /// The digest of every tracked and untracked, not ignored, file: path, mode and
@@ -1107,4 +1180,37 @@ fn differing_objects(
         }
     }
     Ok(objects)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reads_as_git, second_spelling};
+
+    #[test]
+    fn a_file_staged_under_two_spellings_is_found() {
+        let (old, new): (&[u8], &[u8]) = (b"Readme", b"README");
+        // A file system that folds case lists only the new spelling.
+        let folded = [(old, (1, 2), false), (new, (1, 2), true)];
+        assert_eq!(second_spelling(&folded), Some(old));
+        // Hard links are both listed.
+        assert_eq!(
+            second_spelling(&[(old, (1, 2), true), (new, (1, 2), true)]),
+            None
+        );
+        // A name the directory lists in other bytes, staged once, is complete.
+        assert_eq!(
+            second_spelling(&[(old, (1, 2), false), (new, (1, 3), true)]),
+            None
+        );
+    }
+
+    #[test]
+    fn names_that_read_as_the_git_directory() {
+        for name in [".git", ".GIT", ".Git. ", "GIT~1"] {
+            assert!(reads_as_git(name.as_bytes()), "{name}");
+        }
+        for name in ["git", ".gitignore", ".github", ""] {
+            assert!(!reads_as_git(name.as_bytes()), "{name}");
+        }
+    }
 }

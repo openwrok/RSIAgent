@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
@@ -563,5 +564,59 @@ fn a_sparse_checkout_keeps_the_files_it_left_out() {
     assert_eq!(
         out["gap_reasons"],
         serde_json::json!(["skip_worktree_files:1"])
+    );
+}
+
+/// A linked worktree (`.git` is a file there) holding `.GIT`, a second link to
+/// that file, which the contained program can make.
+fn linked_with_a_second_git_name(repo: &Repo) -> PathBuf {
+    let linked = repo.base.join("linked");
+    let path = linked.to_str().unwrap();
+    repo.git(&["worktree", "add", "-q", "--detach", path]);
+    fs::write(linked.join("tool.sh"), b"ok\n").unwrap();
+    fs::hard_link(linked.join(".git"), linked.join(".GIT")).unwrap();
+    linked
+}
+
+fn turn_args(phase: &str) -> [&str; 7] {
+    [phase, "--run-id", "r", "--step-key", "s", "--turn", "0"]
+}
+
+#[test]
+fn a_second_name_for_the_git_file_does_not_hide_names_that_differ_in_case() {
+    let repo = Repo::new();
+    let linked = linked_with_a_second_git_name(&repo);
+    repo.write(".git/info/exclude", b".GIT\n");
+    let (code, pre) = run_at(&linked, &turn_args("capture-pre"), &[]);
+    assert_eq!(code, 0, "{pre}");
+    fs::write(linked.join("A.TXT"), b"by the turn\n").unwrap();
+    fs::write(linked.join("Tool.sh"), b"by the turn\n").unwrap();
+    let (code, post) = run_at(&linked, &turn_args("capture-post"), &[]);
+    assert_eq!(code, 0, "{post}");
+    assert_eq!(
+        repo.files(&post["tree_sha"]),
+        "A.TXT\nTool.sh\na.txt\ntool.sh"
+    );
+}
+
+#[test]
+fn a_file_named_like_the_git_directory_is_refused_with_the_reason() {
+    let repo = Repo::new();
+    repo.write(".GIT", b"x\n");
+    let output = Command::new(env!("CARGO_BIN_EXE_rsia-checkpoint"))
+        .args(["capture-pre", "--worktree"])
+        .arg(&repo.root)
+        .args(&turn_args("capture-pre")[1..])
+        .env("RSIA_CHECKPOINT_STATE_DIR", repo.base.join("rsia-state"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        message.contains(".GIT") && message.contains("reads as .git"),
+        "{message}"
     );
 }
