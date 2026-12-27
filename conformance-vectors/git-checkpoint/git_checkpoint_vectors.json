@@ -159,7 +159,7 @@
       }
     },
     {
-      "name": "dirty submodule is recorded and left alone",
+      "name": "a dirty submodule refuses the rollback",
       "class": "submodule",
       "setup": [
         [
@@ -179,11 +179,7 @@
           "by the turn\n"
         ]
       ],
-      "exit": 0,
-      "files": {
-        "a.txt": "one\n",
-        "sub/inner.txt": "dirty\n"
-      }
+      "exit": 20
     },
     {
       "name": "linked worktree",

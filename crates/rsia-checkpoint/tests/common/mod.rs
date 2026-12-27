@@ -170,7 +170,15 @@ pub fn run_at(worktree: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> (i32, V
         .arg("--worktree")
         .arg(worktree)
         .args(&args[1..]);
+    // A killed run leaves its temporary directory behind; keep it with the test.
+    let temporary = worktree.parent().unwrap().join("rsia-tmp");
+    fs::create_dir_all(&temporary).unwrap();
     command
+        .env("TMPDIR", &temporary)
+        .env(
+            "RSIA_CHECKPOINT_STATE_DIR",
+            worktree.parent().unwrap().join("rsia-state"),
+        )
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null");
     command.envs(env.iter().copied()).stdin(Stdio::null());

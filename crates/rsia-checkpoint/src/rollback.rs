@@ -3,16 +3,21 @@
 //! Only files that differ between the `pre` and `post` trees are touched. The
 //! real index, HEAD and refs are never written. The order is:
 //!
-//! 1. check that HEAD, branch, index and worktree are the ones named, and that
-//!    the worktree is the `post` tree;
+//! 1. check that the `pre` ref is the one `capture-pre` recorded, that HEAD,
+//!    branch, index and worktree are the ones named, that the worktree is the
+//!    `post` tree and that no submodule or nested repository holds changes;
 //! 2. plan, and refuse (20, nothing changed) if any step could lose a file the
 //!    two trees do not hold or could write outside the worktree;
-//! 3. write every restored file into the Git directory (a full disk stops here);
-//! 4. record a journal, then delete and rename.
+//! 3. write every restored file into a directory outside the repository and
+//!    hash it (a full disk or a rewritten object stops here);
+//! 4. record a journal, then delete and move into place, looking at each path
+//!    again right before it is replaced.
 //!
 //! A run that stops after step 4 can be repeated with the same arguments: each
 //! planned path is then either still as in `post` or already as in `pre`.
-//! Files the `pre` ignore rules cover are never deleted.
+//! Files that were on disk before the turn without being in its tree, and files
+//! the `pre` ignore rules cover, are never deleted. The journal and the lock are
+//! in the state directory, outside the repository.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -25,15 +30,14 @@ use std::process::Stdio;
 
 use serde_json::{Value, json};
 
+use super::private::{Record, Scratch, outside, state_dir, verify_objects, write_new};
 use super::{
-    Failure, Git, Options, Report, Scratch, Snapshot, Worktree, fail, io, open_worktree, records,
-    snapshot,
+    Failure, Git, Options, Report, Snapshot, Worktree, borrowed, differing_objects, fail, io,
+    open_worktree, records, snapshot,
 };
 
-const JOURNAL: &str = "rsia-rollback.json";
-const LOCK: &str = "rsia-rollback.lock";
-const STAGING: &str = "rsia-rollback-staging";
-const SAVED: &str = "rsia-checkpoint-saved";
+const JOURNAL: &str = "rollback.json";
+const LOCK: &str = "rollback.lock";
 
 /// A tree entry: mode and object id.
 type Entry = (String, String);
@@ -116,28 +120,39 @@ pub(super) fn rollback(options: &Options) -> Result<Report, Failure> {
     let request = Request::parse(options)?;
     let worktree = open_worktree(options.raw("--worktree")?)?;
     let git = &worktree.git;
+    let state = state_dir(&worktree.top, &borrowed(&worktree.contained))?;
 
     // Held until the process ends, however it ends.
     let lock = fs::File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(worktree.git_dir.join(LOCK))
+        .open(state.join(LOCK))
         .map_err(io)?;
     if lock.try_lock().is_err() {
         return Err(refuse("another rollback is running in this worktree"));
     }
 
+    let base = request.pre_ref.trim_end_matches("/pre");
+    let recorded = Record::path(&state, base);
+    let record = Record::load(&recorded)?
+        .ok_or_else(|| refuse(format!("there is no record of {base}/pre")))?;
     let tree_of = |name: &str| -> Result<String, Failure> {
         let peeled = format!("{name}^{{tree}}");
         git.ask(&["rev-parse", "-q", "--verify", &peeled])?
             .ok_or_else(|| refuse(format!("{name} does not name a tree")))
     };
     let pre = tree_of(request.pre_ref)?;
+    if pre != record.tree {
+        return Err(refuse(format!(
+            "{} is not the tree capture-pre recorded",
+            request.pre_ref
+        )));
+    }
     let post = tree_of(request.post_ref)?;
 
-    let journal = worktree.git_dir.join(JOURNAL);
-    let record = json!({
+    let journal = state.join(JOURNAL);
+    let run = json!({
         "pre_tree": pre,
         "post_tree": post,
         "index": request.index,
@@ -145,26 +160,44 @@ pub(super) fn rollback(options: &Options) -> Result<Report, Failure> {
         "branch": request.branch,
         "state": request.state,
     });
-    let resuming = match fs::read(&journal) {
+    let unfinished = match fs::read(&journal) {
         Ok(bytes) => {
-            if serde_json::from_slice::<Value>(&bytes).ok() != Some(record.clone()) {
+            let found: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            if found["run"] != run {
                 return Err(refuse(format!(
                     "another rollback is unfinished; see {}",
                     journal.display()
                 )));
             }
-            true
+            found["staging"].as_str().map(PathBuf::from)
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => return Err(io(error)),
     };
+    let resuming = unfinished.is_some();
+    // What a killed run left behind.
+    if let Some(left) = unfinished {
+        match fs::remove_dir_all(left) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(io(error)),
+            _ => {}
+        }
+    }
 
-    let now = snapshot(&worktree)?;
+    let now = snapshot(&worktree, &record.rules, &record.paths)?;
     check_user_state(&request, &now)?;
-    let changes = diff_trees(git, &pre, &post)?;
+    if now.unclean > 0 {
+        return Err(refuse(
+            "a submodule or nested repository holds changes that cannot be undone",
+        ));
+    }
+    // Git over the tool's own directory, from here on.
+    let own = &now.temporary;
+    let objects = differing_objects(own, &pre, &post)?;
+    verify_objects(own, &objects, &worktree.scratch_root)?;
+    let changes = diff_trees(own, &pre, &post)?;
     if resuming {
         // Everything outside the plan is as in post; inside it, pre or post.
-        for (path, moved) in diff_trees(git, &post, &now.tree)? {
+        for (path, moved) in diff_trees(own, &post, &now.tree)? {
             let planned = changes.get(&path);
             // `moved` compares post with now: absent now, or back to pre.
             if !planned.is_some_and(|c| moved.post.is_none() || moved.post == c.pre) {
@@ -177,8 +210,8 @@ pub(super) fn rollback(options: &Options) -> Result<Report, Failure> {
         // An ignored file is in no tree, so the planned paths are read too.
         for (path, change) in &changes {
             if inside(&worktree.top, path)?.is_some_and(|m| !m.is_dir())
-                && !holds(&worktree, path, change.post.as_ref())?
-                && !holds(&worktree, path, change.pre.as_ref())?
+                && !holds(&worktree, own, path, change.post.as_ref())?
+                && !holds(&worktree, own, path, change.pre.as_ref())?
             {
                 return Err(refuse(format!(
                     "{} changed after the unfinished rollback",
@@ -192,38 +225,32 @@ pub(super) fn rollback(options: &Options) -> Result<Report, Failure> {
         ));
     }
 
-    let plan = Plan::new(&worktree, &now, &pre, changes)?;
-    let staging = worktree.git_dir.join(STAGING);
-    match fs::remove_dir_all(&staging) {
-        Err(error) if error.kind() != ErrorKind::NotFound => return Err(io(error)),
-        _ => {}
-    }
-    fs::create_dir(&staging).map_err(io)?;
-    let applied = plan
-        .stage(&worktree, &now.temporary, &pre, &staging)
-        .and_then(|staged| {
-            plan.save_unstored_bytes(&worktree, &post)?;
-            if !resuming {
-                write_durably(&journal, record.to_string().as_bytes())?;
-            }
-            interrupt_point();
-            plan.apply(&worktree, &staged)
-        });
-    let cleared = fs::remove_dir_all(&staging);
+    let plan = Plan::new(&worktree, &now, &record, &pre, changes)?;
+    let staging = staging_directory(&worktree, &state)?;
+    let applied = plan.stage(&worktree, own, &staging.0).and_then(|staged| {
+        if !resuming {
+            let entry = json!({ "run": run, "staging": staging.0.to_str() });
+            write_durably(&journal, entry.to_string().as_bytes())?;
+        }
+        interrupt_point();
+        plan.apply(&worktree, &staged)
+    });
+    drop(staging);
     applied?;
-    cleared.map_err(io)?;
 
-    let after = snapshot(&worktree)?;
+    let after = snapshot(&worktree, &record.rules, &record.paths)?;
     let unchanged = after.head == now.head
         && after.branch == now.branch
         && after.index_sha256 == now.index_sha256;
-    if !unchanged || after.tree != pre {
+    // What was left on disk on purpose is not part of the comparison.
+    if !unchanged || !plan.restored(&after, &pre)? {
         return Err(fail(
             21,
             format!("the worktree did not verify; {} is kept", journal.display()),
         ));
     }
     fs::remove_file(&journal).map_err(io)?;
+    fs::remove_file(&recorded).map_err(io)?;
     Ok(Report {
         json: json!({
             "schema": "rsia.rollback.v1",
@@ -234,6 +261,29 @@ pub(super) fn rollback(options: &Options) -> Result<Report, Failure> {
         }),
         code: 0,
     })
+}
+
+/// A private directory on the worktree's file system, so that what is in it can
+/// be moved into place: in the state directory, or else beside the worktree.
+fn staging_directory(worktree: &Worktree, state: &Path) -> Result<Scratch, Failure> {
+    let device = |path: &Path| fs::metadata(path).map(|m| m.dev()).map_err(io);
+    let top = device(&worktree.top)?;
+    if device(state)? == top {
+        return Scratch::new(state);
+    }
+    let beside = worktree
+        .top
+        .parent()
+        .ok_or_else(|| fail(1, "the worktree has no parent directory"))?;
+    let beside = outside(beside, &borrowed(&worktree.contained))?;
+    if device(&beside)? != top {
+        return Err(fail(
+            1,
+            "no directory outside the repository is on the worktree's file system; \
+             set RSIA_CHECKPOINT_STATE_DIR to one",
+        ));
+    }
+    Scratch::new(&beside)
 }
 
 fn check_user_state(request: &Request<'_>, now: &Snapshot) -> Result<(), Failure> {
@@ -323,8 +373,14 @@ fn inside(top: &Path, path: &[u8]) -> Result<Option<fs::Metadata>, Failure> {
     metadata(&top.join(OsStr::from_bytes(path)))
 }
 
-/// Whether the file or link at a path is what the tree entry records.
-fn holds(worktree: &Worktree, path: &[u8], entry: Option<&Entry>) -> Result<bool, Failure> {
+/// Whether the file or link at a path is what the tree entry records. `git`
+/// is one over the tool's own directory.
+fn holds(
+    worktree: &Worktree,
+    git: &Git,
+    path: &[u8],
+    entry: Option<&Entry>,
+) -> Result<bool, Failure> {
     let Some((mode, object)) = entry else {
         return Ok(false);
     };
@@ -336,16 +392,64 @@ fn holds(worktree: &Worktree, path: &[u8], entry: Option<&Entry>) -> Result<bool
         return Ok(mode == "120000"
             && meta.is_symlink()
             && fs::read_link(&file).map_err(io)?.as_os_str().as_bytes()
-                == worktree.git.bytes(&["cat-file", "blob", object])?);
+                == git.bytes(&["cat-file", "blob", object])?);
     }
-    Ok(hash_file(&worktree.git, path, &file, false)? == *object
-        || hash_file(&worktree.git, path, &file, true)? == *object)
+    Ok(hash_files(git, std::slice::from_ref(&file))?[0] == *object)
+}
+
+/// The blob id of each file's bytes.
+fn hash_files(git: &Git, files: &[PathBuf]) -> Result<Vec<String>, Failure> {
+    let mut ids = Vec::new();
+    for batch in files.chunks(500) {
+        let mut args = ["hash-object", "--no-filters", "--"]
+            .map(std::ffi::OsString::from)
+            .to_vec();
+        args.extend(batch.iter().map(|f| f.clone().into_os_string()));
+        let output = git.command(args).output().map_err(io)?;
+        if !output.status.success() {
+            return Err(fail(1, "git hash-object failed"));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        ids.extend(text.lines().map(str::to_string));
+    }
+    if ids.len() != files.len() {
+        return Err(fail(1, "git hash-object answered too little"));
+    }
+    Ok(ids)
+}
+
+/// What a path holds: whether it is a link, whether it can be executed, and its
+/// bytes or target.
+fn content(path: &Path) -> Result<Option<(bool, bool, Vec<u8>)>, Failure> {
+    let Some(meta) = metadata(path)? else {
+        return Ok(None);
+    };
+    if meta.is_symlink() {
+        let target = fs::read_link(path).map_err(io)?;
+        return Ok(Some((
+            true,
+            false,
+            target.into_os_string().into_encoded_bytes(),
+        )));
+    }
+    let executable = meta.permissions().mode() & 0o100 != 0;
+    Ok(Some((false, executable, fs::read(path).map_err(io)?)))
+}
+
+/// Copies of one planned path, in the staging directory.
+struct Staged {
+    /// What goes there.
+    pre: Option<PathBuf>,
+    /// What has to be there now for it to be replaced.
+    post: Option<PathBuf>,
 }
 
 /// What to delete and what to write, checked against the files on disk.
 struct Plan {
     deletes: Vec<Vec<u8>>,
     writes: Vec<(Vec<u8>, Entry)>,
+    /// Paths that stay on disk although `pre` does not hold them.
+    kept: Vec<Vec<u8>>,
     changes: Changes,
 }
 
@@ -353,6 +457,7 @@ impl Plan {
     fn new(
         worktree: &Worktree,
         now: &Snapshot,
+        record: &Record,
         pre: &str,
         changes: Changes,
     ) -> Result<Plan, Failure> {
@@ -397,7 +502,15 @@ impl Plan {
             .filter(|(_, c)| c.pre.is_none())
             .map(|(p, _)| p)
             .collect();
-        let ignored = ignored_under(worktree, pre, &added)?;
+        let mut ignored = ignored_under(worktree, &now.temporary, pre, &added)?;
+        // There before the turn, so not the turn's to take away.
+        let before = |path: &[u8]| {
+            record
+                .untracked
+                .iter()
+                .any(|u| u == path || (u.ends_with(b"/") && path.starts_with(u)))
+        };
+        ignored.extend(added.iter().filter(|p| before(p)).map(|p| (*p).clone()));
         // Kept on disk and, unless staged, outside the tree once pre is back.
         let staged: BTreeSet<Vec<u8>> = records(&worktree.git.bytes(&["ls-files", "-z"])?)
             .map(<[u8]>::to_vec)
@@ -416,18 +529,35 @@ impl Plan {
         let plan = Plan {
             deletes,
             writes,
+            kept,
             changes,
         };
-        plan.predict(&now.temporary, pre, &kept)?;
-        plan.check_disk(worktree)?;
+        plan.predict(&now.temporary, pre)?;
+        plan.check_disk(worktree, &now.temporary)?;
         Ok(plan)
+    }
+
+    /// Whether the worktree, without the paths left on purpose, is `pre`.
+    fn restored(&self, after: &Snapshot, pre: &str) -> Result<bool, Failure> {
+        let listed = after.temporary.bytes(&["ls-files", "-z"])?;
+        let listed: BTreeSet<&[u8]> = records(&listed).collect();
+        let mut input = Vec::new();
+        for path in self.kept.iter().filter(|p| listed.contains(p.as_slice())) {
+            input.extend_from_slice(format!("0 {}\t", "0".repeat(pre.len())).as_bytes());
+            input.extend_from_slice(path);
+            input.push(0);
+        }
+        Ok(after
+            .temporary
+            .feed(&["update-index", "-z", "--index-info"], &input)?
+            && after.temporary.text(&["write-tree"])? == pre)
     }
 
     /// The staged worktree with the plan applied must be the `pre` tree. It is
     /// not when the index holds a file the old rules ignore.
-    fn predict(&self, temporary: &Git, pre: &str, kept: &[Vec<u8>]) -> Result<(), Failure> {
+    fn predict(&self, temporary: &Git, pre: &str) -> Result<(), Failure> {
         let mut input = Vec::new();
-        for path in self.deletes.iter().chain(kept) {
+        for path in self.deletes.iter().chain(&self.kept) {
             input.extend_from_slice(format!("0 {}\t", "0".repeat(pre.len())).as_bytes());
             input.extend_from_slice(path);
             input.push(0);
@@ -449,10 +579,10 @@ impl Plan {
 
     /// Nothing may be written through a link, over a file neither tree holds,
     /// or beside a name that differs only in case.
-    fn check_disk(&self, worktree: &Worktree) -> Result<(), Failure> {
+    fn check_disk(&self, worktree: &Worktree, git: &Git) -> Result<(), Failure> {
         let deleted: BTreeSet<&[u8]> = self.deletes.iter().map(Vec::as_slice).collect();
         let at = |path: &[u8]| worktree.top.join(OsStr::from_bytes(path));
-        let device = fs::metadata(&worktree.git_dir).map_err(io)?.dev();
+        let device = fs::metadata(&worktree.top).map_err(io)?.dev();
 
         for path in &self.deletes {
             for directory in ancestors(path) {
@@ -521,7 +651,12 @@ impl Plan {
                     Some(_)
                         if !directory
                             && self.changes[path.as_slice()].post.is_none()
-                            && !self.holds_pre(worktree, path)? =>
+                            && !holds(
+                                worktree,
+                                git,
+                                path,
+                                self.changes[path.as_slice()].pre.as_ref(),
+                            )? =>
                     {
                         return Err(refuse(format!("{} holds an ignored file", show(path))));
                     }
@@ -564,102 +699,97 @@ impl Plan {
         Ok(any || self.deletes.iter().any(|p| p.starts_with(&prefix)))
     }
 
-    /// Whether the file on disk is already what `pre` holds, as after a kill.
-    fn holds_pre(&self, worktree: &Worktree, path: &[u8]) -> Result<bool, Failure> {
-        holds(worktree, path, self.changes[path].pre.as_ref())
-    }
-
-    /// Writes every restored file into the staging directory, in checkout form.
+    /// Writes what each path is to hold, and what it has to hold until then,
+    /// into the staging directory; every file is hashed against its object.
     fn stage(
         &self,
         worktree: &Worktree,
-        isolated: &Git,
-        pre: &str,
+        git: &Git,
         staging: &Path,
-    ) -> Result<Vec<PathBuf>, Failure> {
-        let source = format!("--attr-source={pre}");
-        let mut staged = Vec::new();
-        for (number, (path, (mode, object))) in self.writes.iter().enumerate() {
+    ) -> Result<BTreeMap<Vec<u8>, Staged>, Failure> {
+        let mut files = Vec::new();
+        let mut ids = Vec::new();
+        let mut number = 0;
+        let mut copy = |path: &[u8], entry: &Entry| -> Result<PathBuf, Failure> {
+            let (mode, object) = entry;
+            number += 1;
             let target = staging.join(number.to_string());
+            let bytes = git.bytes(&["cat-file", "blob", object])?;
             if mode == "120000" {
-                let link = worktree.git.bytes(&["cat-file", "blob", object])?;
-                symlink(OsStr::from_bytes(&link), &target).map_err(io)?;
-            } else {
-                let mut name = std::ffi::OsString::from("--path=");
-                name.push(OsStr::from_bytes(path));
-                // Conversion as capture applied it: the repository's
-                // configuration is not read, so no filter is defined.
-                let mut command = isolated.command([
-                    OsStr::new(&source),
-                    OsStr::new("cat-file"),
-                    OsStr::new("--filters"),
-                    &name,
-                    OsStr::new(object),
-                ]);
-                let output = command.stdout(Stdio::piped()).output().map_err(io)?;
-                if !output.status.success() {
-                    return Err(fail(
-                        1,
-                        format!("cannot read {} from the pre tree", show(path)),
-                    ));
-                }
-                // An existing file keeps its permissions, apart from the
-                // executable bits the tree records.
-                let existing = inside(&worktree.top, path)?
-                    .filter(fs::Metadata::is_file)
-                    .map(|m| m.permissions().mode() & 0o777);
-                let executable = mode == "100755";
-                let mut file = fs::File::options()
-                    .write(true)
-                    .create_new(true)
-                    .mode(if executable { 0o777 } else { 0o666 })
-                    .open(&target)
-                    .map_err(io)?;
-                file.write_all(&output.stdout).map_err(io)?;
-                if let Some(mut bits) = existing {
-                    bits = if executable {
-                        bits | ((bits & 0o444) >> 2)
-                    } else {
-                        bits & !0o111
-                    };
-                    file.set_permissions(fs::Permissions::from_mode(bits))
-                        .map_err(io)?;
-                }
-                file.sync_all().map_err(io)?;
+                symlink(OsStr::from_bytes(&bytes), &target).map_err(io)?;
+                return Ok(target);
             }
-            staged.push(target);
+            // An existing file keeps its permissions, apart from the
+            // executable bits the tree records.
+            let existing = inside(&worktree.top, path)?
+                .filter(fs::Metadata::is_file)
+                .map(|m| m.permissions().mode() & 0o777);
+            let executable = mode == "100755";
+            let mut file = fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(if executable { 0o777 } else { 0o666 })
+                .open(&target)
+                .map_err(io)?;
+            file.write_all(&bytes).map_err(io)?;
+            if let Some(mut bits) = existing {
+                bits = if executable {
+                    bits | ((bits & 0o444) >> 2)
+                } else {
+                    bits & !0o111
+                };
+                file.set_permissions(fs::Permissions::from_mode(bits))
+                    .map_err(io)?;
+            }
+            file.sync_all().map_err(io)?;
+            files.push(target.clone());
+            ids.push(object.clone());
+            Ok(target)
+        };
+        let mut staged = BTreeMap::new();
+        for (path, change) in &self.changes {
+            let written = self.writes.iter().any(|(p, _)| p == path);
+            if !written && !self.deletes.contains(path) {
+                continue;
+            }
+            let mut side = |entry: &Option<Entry>| entry.as_ref().map(|e| copy(path, e));
+            let pre = side(&change.pre).transpose()?;
+            let post = side(&change.post).transpose()?;
+            staged.insert(path.clone(), Staged { pre, post });
+        }
+        if hash_files(git, &files)? != ids {
+            return Err(fail(
+                14,
+                "an object of the repository is not what its id names",
+            ));
         }
         Ok(staged)
     }
 
-    /// Filters and line-ending conversion can leave bytes in the worktree that
-    /// the `post` tree does not hold; those are copied aside before they go.
-    fn save_unstored_bytes(&self, worktree: &Worktree, post: &str) -> Result<(), Failure> {
-        let directory = worktree.git_dir.join(SAVED).join(post);
-        for (path, change) in &self.changes {
-            let Some((mode, object)) = &change.post else {
-                continue;
-            };
-            let file = worktree.top.join(OsStr::from_bytes(path));
-            if mode == "120000" || !inside(&worktree.top, path)?.is_some_and(|m| m.is_file()) {
-                continue;
-            }
-            let raw = hash_file(&worktree.git, path, &file, false)?;
-            let restored = change.pre.as_ref().is_some_and(|(_, pre)| *pre == raw);
-            if raw != *object && !restored {
-                fs::create_dir_all(&directory).map_err(io)?;
-                write_durably(&directory.join(raw), &fs::read(&file).map_err(io)?)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn apply(&self, worktree: &Worktree, staged: &[PathBuf]) -> Result<(), Failure> {
+    fn apply(
+        &self,
+        worktree: &Worktree,
+        staged: &BTreeMap<Vec<u8>, Staged>,
+    ) -> Result<(), Failure> {
         let at = |path: &[u8]| worktree.top.join(OsStr::from_bytes(path));
+        // Someone saved over a path after it was checked: theirs stays.
+        let moved = |path: &[u8]| {
+            fail(
+                21,
+                format!("{} changed while rollback was running", show(path)),
+            )
+        };
+        let expected = |copy: &Option<PathBuf>| match copy {
+            Some(copy) => content(copy),
+            None => Ok(None),
+        };
         for path in self.deletes.iter().rev() {
             // It may be gone already, or its place taken back by the pre tree;
             // the directories it emptied may still be there after a kill.
             if inside(&worktree.top, path)?.is_some_and(|m| !m.is_dir()) {
+                if content(&at(path))? != expected(&staged[path].post)? {
+                    return Err(moved(path));
+                }
                 fs::remove_file(at(path)).map_err(io)?;
                 interrupt_point();
             }
@@ -675,7 +805,7 @@ impl Plan {
                 }
             }
         }
-        for ((path, _), source) in self.writes.iter().zip(staged) {
+        for (path, _) in &self.writes {
             for directory in ancestors(path) {
                 match fs::create_dir(at(directory)) {
                     Err(error) if error.kind() != ErrorKind::AlreadyExists => {
@@ -696,7 +826,28 @@ impl Plan {
             if metadata(&target)?.is_some_and(|m| m.is_dir()) {
                 remove_empty_tree(&target)?;
             }
-            fs::rename(source, &target).map_err(io)?;
+            let copies = &staged[path];
+            let Some(source) = &copies.pre else {
+                return Err(fail(1, "nothing was staged"));
+            };
+            let found = content(&target)?;
+            if found.is_some() && found == content(source)? {
+                continue;
+            }
+            if found != expected(&copies.post)? {
+                return Err(moved(path));
+            }
+            if found.is_some() {
+                fs::rename(source, &target).map_err(io)?;
+            } else {
+                // A link, unlike a rename, does not replace what has appeared.
+                match fs::hard_link(source, &target) {
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                        return Err(moved(path));
+                    }
+                    other => other.map_err(io)?,
+                }
+            }
             if let Some(parent) = target.parent() {
                 fs::File::open(parent)
                     .and_then(|d| d.sync_all())
@@ -716,30 +867,14 @@ fn remove_empty_tree(directory: &Path) -> Result<(), Failure> {
     fs::remove_dir(directory).map_err(io)
 }
 
-fn hash_file(git: &Git, path: &[u8], file: &Path, filtered: bool) -> Result<String, Failure> {
-    let mut args = vec![std::ffi::OsString::from("hash-object")];
-    if filtered {
-        let mut name = std::ffi::OsString::from("--path=");
-        name.push(OsStr::from_bytes(path));
-        args.push(name);
-    } else {
-        args.push("--no-filters".into());
-    }
-    args.push("--".into());
-    args.push(file.into());
-    let output = git.command(args).output().map_err(io)?;
-    if !output.status.success() {
-        return Err(fail(1, format!("cannot hash {}", show(path))));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
+/// Replaces a file in the state directory.
 fn write_durably(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     let partial = path.with_extension("partial");
-    let mut file = fs::File::create(&partial).map_err(io)?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(io)?;
+    match fs::remove_file(&partial) {
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(io(error)),
+        _ => {}
+    }
+    write_new(&partial, bytes)?;
     fs::rename(&partial, path).map_err(io)?;
     if let Some(parent) = path.parent() {
         fs::File::open(parent)
@@ -752,6 +887,7 @@ fn write_durably(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
 /// Which of the paths the ignore rules of the `pre` tree cover.
 fn ignored_under(
     worktree: &Worktree,
+    git: &Git,
     pre: &str,
     paths: &[&Vec<u8>],
 ) -> Result<BTreeSet<Vec<u8>>, Failure> {
@@ -759,10 +895,8 @@ fn ignored_under(
         return Ok(BTreeSet::new());
     }
     // A stand-in worktree that holds only the .gitignore files of pre.
-    let stand_in = Scratch::new(&worktree.git_dir)?;
-    let listing = worktree
-        .git
-        .bytes(&["ls-tree", "-r", "-z", "--full-tree", pre])?;
+    let stand_in = Scratch::new(&worktree.scratch_root)?;
+    let listing = git.bytes(&["ls-tree", "-r", "-z", "--full-tree", pre])?;
     for record in records(&listing) {
         let Some(tab) = record.iter().position(|b| *b == b'\t') else {
             continue;
@@ -776,7 +910,7 @@ fn ignored_under(
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(io)?;
             }
-            fs::write(target, worktree.git.bytes(&["cat-file", "blob", object])?).map_err(io)?;
+            fs::write(target, git.bytes(&["cat-file", "blob", object])?).map_err(io)?;
         }
     }
     let mut input = Vec::new();
@@ -784,19 +918,10 @@ fn ignored_under(
         input.extend_from_slice(path);
         input.push(0);
     }
-    let mut git_dir = std::ffi::OsString::from("--git-dir=");
-    git_dir.push(&worktree.git_dir);
-    let mut work_tree = std::ffi::OsString::from("--work-tree=");
-    work_tree.push(&stand_in.0);
-    let mut child = Git::at(&stand_in.0)
-        .command([
-            git_dir.as_os_str(),
-            work_tree.as_os_str(),
-            OsStr::new("check-ignore"),
-            OsStr::new("--no-index"),
-            OsStr::new("-z"),
-            OsStr::new("--stdin"),
-        ])
+    let mut rules = git.clone();
+    rules.dir = stand_in.0.clone();
+    let mut child = rules
+        .command(["check-ignore", "--no-index", "-z", "--stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

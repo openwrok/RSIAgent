@@ -159,6 +159,8 @@ fn a_file_the_turn_stopped_ignoring_is_not_deleted() {
 
 #[test]
 fn refuses_to_write_over_an_ignored_file() {
+    // Ignored by the turn, a file of the `pre` tree is still captured, so what
+    // the turn wrote is in `post` and can be replaced.
     let repo = Repo::new();
     repo.write("data", b"tracked\n");
     repo.write("conf", b"tracked\n");
@@ -167,9 +169,13 @@ fn refuses_to_write_over_an_ignored_file() {
     let turn = repo.turn(|r| {
         r.write(".gitignore", b"data\n");
         r.git(&["rm", "-q", "--cached", "data"]);
-        r.write("data", b"now ignored and only here\n");
+        r.write("data", b"now ignored\n");
     });
-    assert_refused(&repo, &turn);
+    let (code, out) = repo.rollback(&turn);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(repo.read("data").as_deref(), Some("tracked\n"));
+    let kept = format!("{}:data", turn.post["tree_sha"].as_str().unwrap());
+    assert_eq!(repo.git(&["cat-file", "blob", &kept]), "now ignored");
 
     let repo = Repo::new();
     repo.write("x", b"a file\n");
@@ -319,6 +325,7 @@ fn a_failed_disk_write_changes_nothing() {
         .arg(env!("CARGO_BIN_EXE_rsia-checkpoint"))
         .arg("rollback");
     command.arg("--worktree").arg(&repo.root).args(turn.args());
+    command.env("RSIA_CHECKPOINT_STATE_DIR", repo.base.join("rsia-state"));
     let output = command.output().unwrap();
     assert_eq!(
         output.status.code(),
@@ -382,26 +389,21 @@ fn an_unfinished_rollback_does_not_overwrite_a_later_edit_or_change_course() {
     assert_refused(&repo, &turn);
 }
 
+/// Attributes convert nothing, so what comes back is what was there.
 #[test]
-fn bytes_git_does_not_store_are_saved_before_they_are_replaced() {
+fn line_endings_come_back_as_they_were() {
     let repo = Repo::new();
-    repo.write(".gitattributes", b"c.txt text eol=crlf\n");
-    repo.write("c.txt", b"old\r\n");
-    let turn = repo.turn(|r| r.write("c.txt", b"new\r\n"));
+    repo.write(".gitattributes", b"*.txt text ident\n");
+    repo.write("c.txt", b"old\r\nmixed\n$Id: mine $\r\n");
+    let start = repo.untouched();
+    let turn = repo.turn(|r| r.write("c.txt", b"new\n"));
     let (code, out) = repo.rollback(&turn);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(repo.read("c.txt").as_deref(), Some("old\r\n"));
-    let saved = repo.root.join(".git/rsia-checkpoint-saved");
-    let kept: Vec<Vec<u8>> = fs::read_dir(saved)
-        .unwrap()
-        .flat_map(|d| fs::read_dir(d.unwrap().path()).unwrap())
-        .map(|f| fs::read(f.unwrap().path()).unwrap())
-        .collect();
-    assert!(kept.contains(&b"new\r\n".to_vec()), "{kept:?}");
+    assert_eq!(repo.untouched(), start);
 }
 
 #[test]
-fn a_submodule_is_left_alone_and_a_moved_one_is_refused() {
+fn a_dirty_or_moved_submodule_is_refused() {
     let other = Repo::new();
     let repo = Repo::new();
     let url = other.root.to_str().unwrap().to_string();
@@ -411,12 +413,13 @@ fn a_submodule_is_left_alone_and_a_moved_one_is_refused() {
         r.write("a.txt", b"two\n");
         r.write("sub/a.txt", b"dirty\n");
     });
-    let (code, out) = repo.rollback(&turn);
-    assert_eq!(code, 0, "{out}");
-    assert_eq!(repo.read("a.txt").as_deref(), Some("one\n"));
-    assert_eq!(repo.read("sub/a.txt").as_deref(), Some("dirty\n"));
+    // What was done inside cannot be undone, so nothing is.
+    assert_refused(&repo, &turn);
 
+    git_in(&repo.root.join("sub"), &["checkout", "-q", "a.txt"]);
+    repo.write("a.txt", b"one\n");
     let pre = repo.captured("capture-pre", "1");
+    fs::write(repo.root.join("sub/a.txt"), "moved\n").unwrap();
     git_in(&repo.root.join("sub"), &["commit", "-qam", "moved"]);
     repo.write("a.txt", b"three\n");
     let post = repo.captured("capture-post", "1");
@@ -427,7 +430,12 @@ fn a_submodule_is_left_alone_and_a_moved_one_is_refused() {
 fn a_concurrent_rollback_is_refused() {
     let repo = busy_repo();
     let turn = busy_turn(&repo);
-    let lock = fs::File::create(repo.root.join(".git/rsia-rollback.lock")).unwrap();
+    let top = fs::canonicalize(&repo.root).unwrap();
+    let state = repo
+        .base
+        .join("rsia-state")
+        .join(sha(top.as_os_str().as_encoded_bytes()));
+    let lock = fs::File::create(state.join("rollback.lock")).unwrap();
     lock.lock().unwrap();
     let before = repo.untouched();
     let (code, out) = repo.rollback(&turn);
@@ -489,4 +497,163 @@ fn a_changed_path_outside_a_sparse_checkout_is_refused() {
     let (code, out) = repo.rollback(&turn);
     assert_eq!(code, 20, "{out}");
     assert!(!repo.root.join("away/w").exists());
+}
+
+/// Rolls back and expects the named files to be what they were.
+fn assert_kept(repo: &Repo, turn: &Turn, names: &[&str]) {
+    let (code, out) = repo.rollback(turn);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["restored_tree_sha"], turn.pre["tree_sha"]);
+    for name in names {
+        assert_eq!(repo.read(name).as_deref(), Some("mine\n"), "{name}");
+    }
+}
+
+#[test]
+fn a_file_the_turn_stopped_excluding_is_not_deleted() {
+    let repo = Repo::new();
+    repo.write(".git/info/exclude", b"secret.env\n");
+    repo.write("secret.env", b"mine\n");
+    let turn = repo.turn(|r| r.write(".git/info/exclude", b""));
+    assert_kept(&repo, &turn, &["secret.env"]);
+}
+
+#[test]
+fn a_file_the_turn_stopped_excluding_by_configuration_is_not_deleted() {
+    let repo = Repo::new();
+    let rules = repo.base.join("ignore");
+    fs::write(&rules, "secret.env\n").unwrap();
+    repo.git(&["config", "core.excludesFile", rules.to_str().unwrap()]);
+    repo.write("secret.env", b"mine\n");
+    let turn = repo.turn(|r| drop(r.git(&["config", "--unset", "core.excludesFile"])));
+    assert_kept(&repo, &turn, &["secret.env"]);
+}
+
+#[test]
+fn a_project_without_a_commit_is_not_deleted_with_its_git_directory() {
+    let repo = Repo::new();
+    repo.write("proj/work", b"mine\n");
+    repo.write("proj/src/more", b"mine\n");
+    git_in(&repo.root.join("proj"), &["init", "-q"]);
+    let turn = repo.turn(|r| fs::remove_dir_all(r.root.join("proj/.git")).unwrap());
+    assert_kept(&repo, &turn, &["proj/work", "proj/src/more"]);
+}
+
+#[test]
+fn nothing_the_tool_writes_follows_a_link_in_the_git_directory() {
+    let repo = busy_repo();
+    let outside = repo.base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("victim"), "untouched").unwrap();
+    let turn = busy_turn(&repo);
+    let git = repo.root.join(".git");
+    symlink(outside.join("victim"), git.join("rsia-rollback.partial")).unwrap();
+    symlink(outside.join("lock"), git.join("rsia-rollback.lock")).unwrap();
+    symlink(&outside, git.join("rsia-checkpoint-saved")).unwrap();
+    symlink(&outside, git.join("rsia-rollback-staging")).unwrap();
+    let (code, out) = repo.rollback(&turn);
+    assert_eq!(code, 0, "{out}");
+    let names: Vec<_> = fs::read_dir(&outside)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["victim"]);
+    assert_eq!(
+        fs::read_to_string(outside.join("victim")).unwrap(),
+        "untouched"
+    );
+}
+
+#[test]
+fn changes_inside_a_nested_repository_are_not_reported_as_undone() {
+    for commit in [true, false] {
+        let repo = Repo::new();
+        repo.write("inner/work", b"mine\n");
+        let inner = repo.root.join("inner");
+        git_in(&inner, &["init", "-q"]);
+        if commit {
+            git_in(&inner, &["add", "-A"]);
+            git_in(&inner, &["commit", "-qm", "inner"]);
+        }
+        let turn = repo.turn(|r| {
+            r.write("a.txt", b"two\n");
+            r.write("inner/work", b"by the turn\n");
+        });
+        assert_refused(&repo, &turn);
+    }
+}
+
+/// Saves `name` as soon as the rollback has begun to restore files.
+fn save_during_rollback(repo: &Repo, name: &str) -> (i32, Value) {
+    for n in 0..3000 {
+        repo.write(&format!("f{n:04}"), b"before\n");
+    }
+    let turn = repo.turn(|r| {
+        for n in 0..3000 {
+            r.write(&format!("f{n:04}"), b"turn\n");
+        }
+        fs::remove_file(r.root.join("a.txt")).unwrap();
+        r.write("zz", b"turn\n");
+        fs::remove_file(r.root.join("zz")).unwrap();
+    });
+    let first = repo.root.join("f0000");
+    let target = repo.root.join(name);
+    let watcher = std::thread::spawn(move || {
+        for _ in 0..2_000_000 {
+            if fs::read(&first).is_ok_and(|b| b == b"before\n") {
+                fs::write(&target, "the user\n").unwrap();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        panic!("nothing was restored");
+    });
+    let result = repo.rollback(&turn);
+    watcher.join().unwrap();
+    result
+}
+
+#[test]
+fn a_save_made_while_rollback_runs_is_not_overwritten() {
+    let repo = Repo::new();
+    let (code, out) = save_during_rollback(&repo, "f2999");
+    assert_eq!(code, 21, "{out}");
+    assert_eq!(repo.read("f2999").as_deref(), Some("the user\n"));
+}
+
+#[test]
+fn a_file_made_while_rollback_runs_is_not_replaced() {
+    let repo = Repo::new();
+    repo.write("zz", b"before\n");
+    let (code, out) = save_during_rollback(&repo, "zz");
+    assert_eq!(code, 21, "{out}");
+    assert_eq!(repo.read("zz").as_deref(), Some("the user\n"));
+}
+
+#[test]
+fn a_rewritten_pre_ref_is_refused() {
+    let repo = busy_repo();
+    let turn = busy_turn(&repo);
+    let post = turn.post["tree_sha"].as_str().unwrap();
+    let name = turn.pre["ref"].as_str().unwrap();
+    repo.git(&["update-ref", name, post]);
+    assert_refused(&repo, &turn);
+}
+
+#[test]
+fn a_rewritten_object_is_not_written_back() {
+    let repo = Repo::new();
+    let turn = repo.turn(|r| r.write("a.txt", b"two\n"));
+    let object = |content: &[u8]| {
+        fs::write(repo.base.join("other"), content).unwrap();
+        let id = repo.git(&["hash-object", "-w", "../other"]);
+        repo.root.join(".git/objects").join(&id[..2]).join(&id[2..])
+    };
+    let (old, forged) = (object(b"one\n"), object(b"planted\n"));
+    fs::remove_file(&old).unwrap();
+    fs::copy(forged, &old).unwrap();
+    let before = repo.untouched();
+    let (code, out) = repo.rollback(&turn);
+    assert_eq!(code, 14, "{out}");
+    assert_eq!(repo.untouched(), before);
 }

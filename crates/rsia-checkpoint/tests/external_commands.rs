@@ -1,8 +1,8 @@
 //! No command a repository configures may run: `capture` is called outside the
 //! sandbox on a tree an executor could write, `.git/config` included.
 //!
-//! Every case plants a command that creates a marker file, then captures twice,
-//! verifies the difference and rolls it back.
+//! Every case plants a command that creates a marker file, then captures twice
+//! and verifies the difference.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -58,6 +58,7 @@ impl Planted {
             std::env::temp_dir().join(format!("rsia-cp-cmd-{}-{number}", std::process::id()));
         let root = base.join("work");
         repository(&root);
+        fs::create_dir_all(base.join("tmp")).unwrap();
         Planted { base, root }
     }
 
@@ -85,6 +86,8 @@ impl Planted {
             .args(&args[1..])
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("TMPDIR", self.base.join("tmp"))
+            .env("RSIA_CHECKPOINT_STATE_DIR", self.base.join("state"))
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .output()
@@ -144,12 +147,15 @@ impl Planted {
             ],
             env,
         );
-        assert_eq!(code, 0, "{out}");
+        // A dirty submodule refuses the rollback.
+        let dirty = gaps(&post).iter().any(|g| g.starts_with("submodule_dirty"));
+        assert_eq!(code, if dirty { 20 } else { 0 }, "{out}");
         assert!(
             !self.marker().exists(),
             "a configured command ran during rollback"
         );
-        assert_eq!(fs::read(self.root.join("a.t")).unwrap(), b"two\n");
+        let expected: &[u8] = if dirty { b"six\n" } else { b"two\n" };
+        assert_eq!(fs::read(self.root.join("a.t")).unwrap(), expected);
         (pre, post)
     }
 
@@ -429,36 +435,6 @@ fn a_pager_and_an_editor_do_not_run() {
     repo.exercise(&[("GIT_PAGER", &program), ("GIT_EDITOR", &program)]);
 }
 
-/// Line endings asked for by configuration are left alone; those the
-/// worktree's attributes ask for are applied, and said.
-#[test]
-fn converted_content_is_reported() {
-    let repo = Planted::new();
-    repo.set("core.autocrlf", "true");
-    fs::write(repo.root.join("crlf"), b"one\r\ntwo\r\n").unwrap();
-    let capture = |turn: &str| {
-        let args = [
-            "capture-pre",
-            "--run-id",
-            "r",
-            "--step-key",
-            "s",
-            "--turn",
-            turn,
-        ];
-        let (code, out) = repo.run(&args, &[]);
-        assert_eq!(code, 0, "{out}");
-        out
-    };
-    let out = capture("0");
-    assert_eq!(gaps(&out), Vec::<&str>::new());
-    let object = format!("{}:crlf", out["tree_sha"].as_str().unwrap());
-    assert_eq!(git(&repo.root, &["cat-file", "-s", &object]), "10");
-    fs::write(repo.root.join(".gitattributes"), b"crlf text\n").unwrap();
-    assert_eq!(gaps(&capture("1")), ["content_converted:1"]);
-}
-
-/// The stored tree must not depend on what the stat cache happens to say.
 #[test]
 fn an_unchanged_filtered_file_is_stored_as_it_is_on_disk() {
     let repo = Planted::new();
@@ -484,20 +460,16 @@ fn an_unchanged_filtered_file_is_stored_as_it_is_on_disk() {
 
 /// Waits for the tool's temporary directory, then does `act`: something that
 /// keeps running while a capture does.
+/// Does `act` once the tool has made its temporary directory, which is under
+/// the `TMPDIR` the runs here are given.
 fn during_a_capture(
     repo: &Planted,
     act: impl FnOnce() + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
-    let git_dir = repo.root.join(".git");
+    let temporary = repo.base.join("tmp");
     std::thread::spawn(move || {
         for _ in 0..200_000 {
-            let started = fs::read_dir(&git_dir).unwrap().any(|e| {
-                e.unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("rsia-checkpoint-")
-            });
-            if started {
+            if fs::read_dir(&temporary).unwrap().next().is_some() {
                 return act();
             }
             std::thread::sleep(std::time::Duration::from_micros(100));
@@ -678,6 +650,248 @@ fn a_tracked_file_that_is_also_ignored_is_captured() {
     assert_eq!(repo.blob(&out["tree_sha"], "a.t"), "two");
     let tree = out["tree_sha"].as_str().unwrap();
     assert!(git(&repo.root, &["ls-tree", tree, "a.t"]).starts_with("100755 "));
+}
+
+fn capture(repo: &Planted, phase: &str, turn: &str) -> Value {
+    let args = [phase, "--run-id", "r", "--step-key", "s", "--turn", turn];
+    let (code, out) = repo.run(&args, &[]);
+    assert_eq!(code, 0, "{phase}: {out}");
+    out
+}
+
+fn verify(repo: &Planted, pre: &Value, post: &Value) -> (i32, Value) {
+    let args = [
+        "diff-verify",
+        "--pre-tree",
+        pre["tree_sha"].as_str().unwrap(),
+        "--post-tree",
+        post["tree_sha"].as_str().unwrap(),
+        "--max-bytes",
+        "100000",
+    ];
+    repo.run(&args, &[])
+}
+
+/// The contained program can write all of `.git`, so nothing of the tool's may
+/// be there to be rewritten while it is in use.
+#[test]
+fn nothing_of_the_tools_own_is_inside_the_git_directory() {
+    fn configs(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                configs(&path, found);
+            } else if path.ends_with("git/config") {
+                found.push(path);
+            }
+        }
+    }
+    let repo = Planted::new();
+    many_files(&repo);
+    repo.attribute("* filter=late");
+    let added = format!("[filter \"late\"]\n\tclean = {:?}\n", repo.command());
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (git_dir, stop) = (repo.root.join(".git"), done.clone());
+    let watcher = std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            for entry in fs::read_dir(&git_dir).unwrap().flatten() {
+                if !entry.file_name().to_string_lossy().starts_with("rsia-") {
+                    continue;
+                }
+                let mut found = Vec::new();
+                configs(&entry.path(), &mut found);
+                for config in &found {
+                    if let Ok(mut file) = fs::File::options().append(true).open(config) {
+                        let _ = std::io::Write::write_all(&mut file, added.as_bytes());
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    });
+    capture(&repo, "capture-pre", "0");
+    done.store(true, Ordering::Relaxed);
+    assert!(
+        !watcher.join().unwrap(),
+        "the tool's configuration was in .git"
+    );
+    assert!(!repo.marker().exists(), "a configured command ran");
+}
+
+/// `git diff-tree` reads a file instead of the object where the real index says
+/// that they agree.
+#[test]
+fn a_forged_index_does_not_empty_the_patch() {
+    let repo = Planted::new();
+    let pre = capture(&repo, "capture-pre", "0");
+    let old = git(&repo.root, &["rev-parse", ":a.t"]);
+    let file = repo.root.join("a.t");
+    fs::write(&file, b"two\n").unwrap();
+    let handle = fs::File::options().write(true).open(&file).unwrap();
+    handle.set_modified(std::time::UNIX_EPOCH).unwrap();
+    git(&repo.root, &["add", "a.t"]);
+    let new = git(&repo.root, &["rev-parse", ":a.t"]);
+    let bytes = |id: &str| -> Vec<u8> {
+        (0..id.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&id[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let index = repo.root.join(".git/index");
+    let mut content = fs::read(&index).unwrap();
+    let at = content.windows(20).position(|w| w == bytes(&new)).unwrap();
+    content[at..at + 20].copy_from_slice(&bytes(&old));
+    fs::write(&index, content).unwrap();
+    let post = capture(&repo, "capture-post", "0");
+    let (code, out) = verify(&repo, &pre, &post);
+    assert_eq!(code, 0, "{out}");
+    let patch = out["unified_patch"].as_str().unwrap();
+    assert!(patch.contains("\n-one\n+two\n"), "{out}");
+}
+
+/// Neither attributes nor configuration convert: the tree holds what is on disk
+/// and the patch shows it.
+#[test]
+fn no_attribute_changes_a_byte() {
+    let repo = Planted::new();
+    repo.set("core.autocrlf", "true");
+    repo.attribute("*.txt text eol=lf ident\n*.u text working-tree-encoding=UTF-16LE\n*.t -diff");
+    let files: [(&str, &[u8]); 3] = [
+        ("crlf.txt", b"one\r\ntwo\n"),
+        ("id.txt", b"$Id: hidden words $\n"),
+        ("odd.u", b"\xff\xfe\x00"),
+    ];
+    for (name, content) in files {
+        fs::write(repo.root.join(name), content).unwrap();
+    }
+    let pre = capture(&repo, "capture-pre", "0");
+    for (name, content) in files {
+        let object = format!("{}:{name}", pre["tree_sha"].as_str().unwrap());
+        let size = git(&repo.root, &["cat-file", "-s", &object]);
+        assert_eq!(size, content.len().to_string(), "{name}");
+    }
+    assert_eq!(gaps(&pre), Vec::<&str>::new());
+    fs::write(repo.root.join("a.t"), b"two\n").unwrap();
+    let post = capture(&repo, "capture-post", "0");
+    let (code, out) = verify(&repo, &pre, &post);
+    assert_eq!(code, 0, "{out}");
+    let patch = out["unified_patch"].as_str().unwrap();
+    assert!(patch.contains("\n-one\n+two\n"), "{out}");
+}
+
+#[test]
+fn an_old_git_is_refused_before_anything_is_done() {
+    let repo = Planted::new();
+    let bin = repo.base.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let body = format!(
+        "#!/bin/sh\n[ \"$1\" = version ] && {{ echo git version 2.40.1; exit 0; }}\ntouch {:?}\nexit 1\n",
+        repo.marker()
+    );
+    fs::write(bin.join("git"), body).unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let args = [
+        "capture-pre",
+        "--run-id",
+        "r",
+        "--step-key",
+        "s",
+        "--turn",
+        "0",
+    ];
+    let (code, out) = repo.run(&args, &[("PATH", &path)]);
+    assert_eq!(code, 1, "{out}");
+    assert!(!repo.marker().exists(), "Git was used");
+}
+
+/// What Git is told to ignore or to overlook is as it was before the turn.
+#[test]
+fn rules_changed_during_the_turn_hide_nothing() {
+    let repo = Planted::new();
+    let pre = capture(&repo, "capture-pre", "0");
+    fs::write(repo.root.join(".git/info/exclude"), b"new\n").unwrap();
+    repo.set("core.filemode", "false");
+    fs::write(repo.root.join("new"), b"new\n").unwrap();
+    fs::set_permissions(repo.root.join("a.t"), fs::Permissions::from_mode(0o755)).unwrap();
+    let post = capture(&repo, "capture-post", "0");
+    let tree = post["tree_sha"].as_str().unwrap();
+    assert_eq!(repo.blob(&post["tree_sha"], "new"), "new");
+    assert!(git(&repo.root, &["ls-tree", tree, "a.t"]).starts_with("100755 "));
+    assert_ne!(post["tree_sha"], pre["tree_sha"]);
+}
+
+#[test]
+fn a_file_dropped_from_the_index_and_then_ignored_stays_captured() {
+    let repo = Planted::new();
+    fs::write(repo.root.join(".gitignore"), b"a.t\n").unwrap();
+    capture(&repo, "capture-pre", "0");
+    git(&repo.root, &["rm", "-q", "--cached", "a.t"]);
+    fs::write(repo.root.join("a.t"), b"two\n").unwrap();
+    let post = capture(&repo, "capture-post", "0");
+    assert_eq!(repo.blob(&post["tree_sha"], "a.t"), "two");
+}
+
+/// A loose object can be rewritten under its name; a patch is not built on one.
+#[test]
+fn a_rewritten_object_is_not_believed() {
+    let repo = Planted::new();
+    let pre = capture(&repo, "capture-pre", "0");
+    fs::write(repo.root.join("a.t"), b"two\n").unwrap();
+    let post = capture(&repo, "capture-post", "0");
+    let object = |content: &[u8]| {
+        fs::write(repo.base.join("other"), content).unwrap();
+        let other = repo.base.join("other").display().to_string();
+        let id = git(&repo.root, &["hash-object", "-w", &other]);
+        repo.root.join(".git/objects").join(&id[..2]).join(&id[2..])
+    };
+    let (old, forged) = (object(b"one\n"), object(b"innocent\n"));
+    fs::remove_file(&old).unwrap();
+    fs::copy(forged, &old).unwrap();
+    let (code, out) = verify(&repo, &pre, &post);
+    assert_eq!(code, 14, "{out}");
+}
+
+#[test]
+fn a_state_directory_inside_the_worktree_is_refused() {
+    let repo = Planted::new();
+    let state = repo.root.join("state").display().to_string();
+    let args = [
+        "capture-pre",
+        "--run-id",
+        "r",
+        "--step-key",
+        "s",
+        "--turn",
+        "0",
+    ];
+    let (code, out) = repo.run(&args, &[("RSIA_CHECKPOINT_STATE_DIR", &state)]);
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(git(&repo.root, &["for-each-ref", "refs/rsia"]), "");
+}
+
+/// Deleting the ref does not let a later run stand in for what the turn began
+/// with.
+#[test]
+fn a_recorded_pre_is_not_replaced() {
+    let repo = Planted::new();
+    capture(&repo, "capture-pre", "0");
+    git(
+        &repo.root,
+        &["update-ref", "-d", "refs/rsia/checkpoints/r/s/0/pre"],
+    );
+    let args = [
+        "capture-pre",
+        "--run-id",
+        "r",
+        "--step-key",
+        "s",
+        "--turn",
+        "0",
+    ];
+    let (code, out) = repo.run(&args, &[]);
+    assert_eq!(code, 11, "{out}");
 }
 
 #[test]
