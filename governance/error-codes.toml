@@ -250,7 +250,7 @@ interfaces = ["POST /v1/tools/prepare", "POST /v1/tools/feedback", "POST /v1/too
 code = "conflict"
 http_status = 409
 condition = "笼统冲突，含义随接口不同，见 by_interface"
-interfaces = ["POST /v1/tools/prepare", "POST /v1/tools/feedback", "POST /v1/tools/propose", "POST /v1/host/trace", "POST /v1/host/snapshot", "POST /v1/host/application", "POST /v1/manage/{operation}", "GET /v1/manage/jobs/{job_id}", "POST /v1/manage/jobs/{job_id}/cancel", "evaluation.start"]
+interfaces = ["POST /v1/tools/prepare", "POST /v1/tools/feedback", "POST /v1/tools/propose", "POST /v1/host/trace", "POST /v1/host/snapshot", "POST /v1/host/application", "POST /v1/manage/{operation}", "POST /v1/manage/view.*", "GET /v1/manage/jobs/{job_id}", "POST /v1/manage/jobs/{job_id}/cancel", "evaluation.start"]
 case_group = "same_key_different_payload"
 note = "容量类明细见 details"
 
@@ -262,6 +262,10 @@ integer_fields = ["used", "limit", "delta"]
 [[codes.by_interface]]
 interfaces = ["POST /v1/manage/{operation}"]
 meaning = "新请求：键相同而载荷不同（三个冷启动生产者没有这一种），或业务上冲突。重发与取消拿到的应答由作业现状拼出，这时 409 还可能是说库里存着的事实不能给看"
+
+[[codes.by_interface]]
+interfaces = ["POST /v1/manage/view.*"]
+meaning = "不含同键异载荷，只说明库里存着的事实不能给看：所引记录缺失、解析不了、对不上，或撤权判定无结论、水位已变。目前有两个技能视图、候选差异视图与发布链视图会返"
 
 [[codes.by_interface]]
 interfaces = ["GET /v1/manage/jobs/{job_id}"]

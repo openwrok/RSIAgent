@@ -165,7 +165,16 @@
         "capabilities": [
           "fs_read"
         ],
-        "skill_text_max_utf16_units": 9500,
+        "skill_text_max_utf16_units": 4400,
+        "part_all_max_utf16_units": 10000,
+        "part_all_budget": {
+          "notices_max_bytes": 1024,
+          "skills_max_utf16_units": 4400,
+          "memory_max_bytes": 4096,
+          "counted": "算上三段的标签和段与段间的换行；最外层那个 JSON 不算",
+          "full_total_utf16_units": 9907,
+          "cut_or_drop_by_remaining": false
+        },
         "finding_keys_max": 200,
         "prepare_per_n_max": 3,
         "consecutive_failures_disable": 2,
@@ -840,7 +849,13 @@
         }
       ],
       "writes_files": false,
-      "x-note": "仅 generic；其余见 n8-P01、n8-P02",
+      "named_tool_settings": {
+        "codex": {
+          "additionalContextLimit": 7500
+        }
+      },
+      "named_tool_settings_note": "additionalContextLimit 以 token 计，写在 hooks 片段里",
+      "x-note": "仅 generic 与上列固定取值；其余见 n8-P01、n8-P02",
       "scope": "indexed",
       "prints_host_config_format": false,
       "endpoint_check": {

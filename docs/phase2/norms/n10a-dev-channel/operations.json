@@ -107,7 +107,7 @@
           "code": "dev_channel_skill_too_long",
           "landing": "http",
           "http_status": 409,
-          "limit_utf16": 9500
+          "limit_utf16": 4400
         },
         {
           "code": "dev_channel_capacity_exceeded",

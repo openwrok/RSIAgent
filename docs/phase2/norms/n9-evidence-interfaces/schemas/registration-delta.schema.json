@@ -54,6 +54,10 @@
           "type": "string",
           "maxLength": 40
         },
+        "current_note": {
+          "type": "string",
+          "maxLength": 200
+        },
         "scope": {
           "enum": [
             "indexed",
