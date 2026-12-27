@@ -69,14 +69,8 @@ fn copy_fixture_repo(dst: &Path) {
         dst.join("docs/implementation-ledger.md"),
     )
     .unwrap();
-    for member in [
-        "apps/rsia",
-        "crates/evo-core",
-        "crates/evo-engine",
-        "crates/evo-http",
-        "crates/evo-mcp",
-        "crates/evo-storage",
-    ] {
+    for member in workspace_members(&src) {
+        let member = member.as_str();
         std::fs::create_dir_all(dst.join(member)).unwrap();
         std::fs::copy(
             src.join(member).join("Cargo.toml"),
@@ -84,6 +78,19 @@ fn copy_fixture_repo(dst: &Path) {
         )
         .unwrap();
     }
+}
+
+fn workspace_members(root: &Path) -> Vec<String> {
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let (_, rest) = manifest.split_once("\nmembers = [").unwrap();
+    let (list, _) = rest.split_once(']').unwrap();
+    let members: Vec<String> = list
+        .split(',')
+        .map(|entry| entry.trim().trim_matches('"').to_owned())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    assert!(!members.is_empty());
+    members
 }
 
 fn run_v123_script(root: &Path, extra_args: &[&str]) -> std::process::Output {

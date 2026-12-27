@@ -99,7 +99,7 @@ class FixtureRepo:
                 except css.CheckerError:
                     continue
                 _write(root / path)
-        members = ["crates/evo-core", "crates/evo-storage", "crates/evo-engine", "crates/evo-http", "crates/evo-mcp", "apps/rsia"]
+        members = list(css.PROJECT_LICENSE_MEMBERS)
         _write(root / "Cargo.toml", "[workspace]\nmembers = [" + ",".join(json.dumps(x) for x in members) + ']\n[workspace.package]\npublish = false\nlicense-file = "LICENSE"\n')
         _write(root / "LICENSE", (REAL_ROOT / "LICENSE").read_text())
         _write(root / "README.md", "## License\n\n" + css.PROJECT_LICENSE_README + "\n")

@@ -45,14 +45,16 @@ EXPECTED_HSF: dict[str, tuple[str, str]] = {
 }
 
 EXPECTED_HS_IDS = [f"HS{i:02d}" for i in range(1, 9)]
-EXPECTED_WORKSPACE_MEMBERS = [
-    "apps/rsia",
-    "crates/evo-core",
-    "crates/evo-engine",
-    "crates/evo-http",
-    "crates/evo-mcp",
-    "crates/evo-storage",
-]
+
+
+def workspace_members(repo_root: Path) -> list[str]:
+    """Members as the workspace manifest declares them; none is an error."""
+    manifest = tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
+    members = manifest.get("workspace", {}).get("members")
+    if not isinstance(members, list) or not members or not all(isinstance(m, str) for m in members):
+        raise ValueError("Cargo.toml [workspace] members must be a non-empty list of paths")
+    return members
+
 
 # Patterns that must NEVER appear inside evidence refs, thresholds, plan
 # parameters, or effect reports (V123.c: paper, README numbers, or unauthorized
@@ -242,7 +244,12 @@ def check_v123b(
         if ws_pkg.get("license-file") != "LICENSE":
             errors.append("V123.b: root Cargo.toml [workspace.package] license-file must be 'LICENSE'")
 
-    for member in EXPECTED_WORKSPACE_MEMBERS:
+    try:
+        members = workspace_members(repo_root) if root_cargo.is_file() else []
+    except ValueError as exc:
+        errors.append(f"V123.b: {exc}")
+        members = []
+    for member in members:
         toml_path = repo_root / member / "Cargo.toml"
         if not toml_path.is_file():
             errors.append(f"V123.b: workspace member Cargo.toml missing: {member}")
