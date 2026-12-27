@@ -1,0 +1,294 @@
+{
+  "version": 1,
+  "vectors": [
+    {
+      "name": "partially staged file",
+      "class": "partial_staging",
+      "setup": [
+        [
+          "write",
+          "a.txt",
+          "staged\n"
+        ],
+        [
+          "git",
+          "add",
+          "a.txt"
+        ],
+        [
+          "write",
+          "a.txt",
+          "staged\nand unstaged\n"
+        ]
+      ],
+      "turn": [
+        [
+          "write",
+          "a.txt",
+          "by the turn\n"
+        ]
+      ],
+      "exit": 0,
+      "files": {
+        "a.txt": "staged\nand unstaged\n"
+      },
+      "staged": {
+        "a.txt": "staged\n"
+      }
+    },
+    {
+      "name": "unstaged modification and deletion",
+      "class": "unstaged_changes",
+      "setup": [
+        [
+          "write",
+          "a.txt",
+          "edited before the turn\n"
+        ]
+      ],
+      "turn": [
+        [
+          "delete",
+          "a.txt"
+        ]
+      ],
+      "exit": 0,
+      "files": {
+        "a.txt": "edited before the turn\n"
+      }
+    },
+    {
+      "name": "untracked files survive and new ones go",
+      "class": "untracked_files",
+      "setup": [
+        [
+          "write",
+          "notes/mine",
+          "mine\n"
+        ]
+      ],
+      "turn": [
+        [
+          "write",
+          "notes/theirs",
+          "new\n"
+        ],
+        [
+          "write",
+          "other/new",
+          "new\n"
+        ]
+      ],
+      "exit": 0,
+      "files": {
+        "notes/mine": "mine\n",
+        "notes/theirs": null,
+        "other/new": null
+      }
+    },
+    {
+      "name": "ignored files are never touched",
+      "class": "ignored_files",
+      "setup": [
+        [
+          "write",
+          ".gitignore",
+          "*.secret\n"
+        ],
+        [
+          "write",
+          "k.secret",
+          "before\n"
+        ]
+      ],
+      "turn": [
+        [
+          "write",
+          "k.secret",
+          "after\n"
+        ],
+        [
+          "write",
+          "new.secret",
+          "new\n"
+        ],
+        [
+          "write",
+          ".gitignore",
+          "# gone\n"
+        ]
+      ],
+      "exit": 0,
+      "files": {
+        "k.secret": "after\n",
+        "new.secret": "new\n",
+        ".gitignore": "*.secret\n"
+      },
+      "capture_gaps": [
+        "ignored_files:1"
+      ]
+    },
+    {
+      "name": "binary file",
+      "class": "binary_files",
+      "setup": [
+        [
+          "write_hex",
+          "blob.bin",
+          "000102ff00"
+        ]
+      ],
+      "turn": [
+        [
+          "write_hex",
+          "blob.bin",
+          "ff0000fe"
+        ],
+        [
+          "write_hex",
+          "more.bin",
+          "00ff"
+        ]
+      ],
+      "exit": 0,
+      "files_hex": {
+        "blob.bin": "000102ff00"
+      },
+      "files": {
+        "more.bin": null
+      }
+    },
+    {
+      "name": "dirty submodule is recorded and left alone",
+      "class": "submodule",
+      "setup": [
+        [
+          "submodule",
+          "sub"
+        ]
+      ],
+      "turn": [
+        [
+          "write",
+          "sub/inner.txt",
+          "dirty\n"
+        ],
+        [
+          "write",
+          "a.txt",
+          "by the turn\n"
+        ]
+      ],
+      "exit": 0,
+      "files": {
+        "a.txt": "one\n",
+        "sub/inner.txt": "dirty\n"
+      }
+    },
+    {
+      "name": "linked worktree",
+      "class": "linked_worktree",
+      "worktree": "linked",
+      "setup": [
+        [
+          "write",
+          "only-here",
+          "before\n"
+        ]
+      ],
+      "turn": [
+        [
+          "write",
+          "only-here",
+          "after\n"
+        ],
+        [
+          "write",
+          "a.txt",
+          "after\n"
+        ]
+      ],
+      "exit": 0,
+      "files": {
+        "only-here": "before\n",
+        "a.txt": "one\n"
+      }
+    },
+    {
+      "name": "mode bit and symbolic link",
+      "class": "modes_and_symlinks",
+      "setup": [
+        [
+          "symlink",
+          "link",
+          "a.txt"
+        ],
+        [
+          "write",
+          "run.sh",
+          "#!/bin/sh\n"
+        ]
+      ],
+      "turn": [
+        [
+          "chmod",
+          "run.sh",
+          "755"
+        ],
+        [
+          "delete",
+          "link"
+        ],
+        [
+          "symlink",
+          "link",
+          "run.sh"
+        ]
+      ],
+      "exit": 0,
+      "links": {
+        "link": "a.txt"
+      },
+      "executable": {
+        "run.sh": false
+      }
+    },
+    {
+      "name": "step key a:b",
+      "class": "invalid_ref_name",
+      "step_key": "a:b",
+      "exit": 2
+    },
+    {
+      "name": "step key a..b",
+      "class": "invalid_ref_name",
+      "step_key": "a..b",
+      "exit": 2
+    },
+    {
+      "name": "step key x.lock",
+      "class": "invalid_ref_name",
+      "step_key": "x.lock",
+      "exit": 2
+    },
+    {
+      "name": "step key .x",
+      "class": "invalid_ref_name",
+      "step_key": ".x",
+      "exit": 2
+    },
+    {
+      "name": "another branch than expected",
+      "class": "branch_mismatch",
+      "turn": [
+        [
+          "write",
+          "a.txt",
+          "by the turn\n"
+        ]
+      ],
+      "expected_branch": "refs/heads/elsewhere",
+      "exit": 20
+    }
+  ]
+}
