@@ -8,7 +8,7 @@ plan_version：`v4.7`；plan_sha256：`6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6
 
 ## 编号映射：`pull/271`～`pull/275`（plan2:A0A-09）
 
-`reports/support-scope.json` 里有 24 条记录的 PR 链接写的是 `pull/271`～`pull/275`。这 5 个号指一期收尾时在本地做的合并，同 GitHub 上现在这 5 个号的 PR 无关。这些记录已冻结，保持原样。回退动作以 SHA 为准，不以编号为准。
+`reports/support-scope.json` 里有 24 条记录的 PR 链接写的是 `pull/271`～`pull/275`。这 5 个号指一期收尾时在本地做的合并，同 GitHub 上现在这 5 个号的 PR 无关。这些记录已冻结，保持原样。回退时认 SHA，不认编号。
 
 | 旧编号 | `source_sha` | `merged_sha` |
 | --- | --- | --- |
@@ -4808,4 +4808,4 @@ GPT/Claude 二次验收；完整 V071/V080/V116；E16.6 关闭；任何效果；
 本段只追加。二期规范正文不在仓库中，由 `governance/plan2-manifest.json` 按摘要固定；条款索引见 `docs/generated-ledger.md`。
 
 - 绑定 PR 的内容：plan2:A0A-08、plan2:A0A-09、plan2:A0A-10、plan2:A0A-14。34 个新管理操作名只登记，未接线。
-- 绑定时被替代的一期记录：无。以后有一期记录的行为被二期改变时，在本段追加记录 id 与替代它的二期验收编号。
+- 本次绑定没有替代任何一期记录。已有的替代记录见上一节，以后新增的也写在上一节。
