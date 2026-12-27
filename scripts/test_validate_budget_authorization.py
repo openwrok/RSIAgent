@@ -4997,5 +4997,178 @@ class VectorCoverageTests(unittest.TestCase):
             "full_limit_now_readable": "不符上报", "instance_gone": "未能复核"})
 
 
+# ----------------------------------------------------------------------
+# Refusals added after review: junk files, records that could never be
+# completed, and cases no other test would have missed.
+# ----------------------------------------------------------------------
+class RefusedOnEntryTests(_LedgerCase):
+    VERIFY = "--verify-git-commit"
+    ROWS = "reports/budget/B-05"
+
+    def test_a_file_that_is_not_an_object_is_refused_without_a_traceback(self) -> None:
+        self.git_repo(None)
+        good = self.put(make_valid_doc("B-05"))
+        junk = self.root / "eval/budget/junk.json"
+        for text in ("[]", "[{}]", "-1", '""', "true", "null"):
+            junk.write_text(text, encoding="utf-8")
+            self.commit()
+            for args in ((), (self.VERIFY,), (str(junk),), (self.VERIFY, str(junk))):
+                with self.subTest(text=text, args=args[:1]):
+                    self.assert_rejected("top_level_not_object", *args)
+            with self.subTest(text=text, named="the other file"):
+                self.assert_rejected("unreadable_series_context", self.VERIFY, str(good))
+
+    def test_a_records_file_ends_with_a_newline_when_it_arrives(self) -> None:
+        self.put(make_valid_doc("B-05"))
+        path = self.records(self.ROWS, [row(1, 7)])
+        self.assert_accepted()
+        path.write_bytes(path.read_bytes().rstrip(b"\n"))
+        self.assert_rejected("invalid_dispatch_record")
+        path.write_bytes(b"")
+        self.assert_accepted()
+
+    def test_a_reading_is_not_dated_after_the_commit_that_adds_it(self) -> None:
+        later, code_name = "2027-06-01T00:00:01Z", "ledger_readout_after_commit"
+        for read_at, when, refused in ((DEFAULT_TS, DEFAULT_TS, False), (later, DEFAULT_TS, True)):
+            with self.subTest(refused=refused):
+                self.fresh_git()
+                first = self.put(make_valid_doc("B-10", billing_scope="a3:e1", limit_usd_micros=100))
+                self.commit()
+                self.reading(first, [ledger_root("a3:e1", 100)], settled=0, open_reserve=0, read_at_utc=read_at)
+                self.commit(when)
+                for args in (("--check-history", "HEAD"), (self.VERIFY, str(first))):
+                    self.assertEqual(code_name in self.codes(self.scan(*args)[1]), refused, args)
+                # A later commit does not change which commit added the reading.
+                write_json(self.root / "note.json", {})
+                self.commit("2027-07-01T00:00:00Z")
+                codes = self.codes(self.scan("--check-history", "HEAD")[1])
+                self.assertEqual(code_name in codes, refused)
+
+    def fresh_git(self) -> None:
+        self.setUp()
+        self.git_repo(None)
+
+    def test_records_no_authorization_answers_for_are_refused_by_the_full_scan(self) -> None:
+        code_name = "record_without_authorization"
+        other = self.put(make_valid_doc("B-02"))
+        for directory in (self.ROWS, "reports/gate0/g0-none", "reports/experiments/nobody"):
+            with self.subTest(directory=directory):
+                path = self.records(directory, [])
+                self.assert_accepted()
+                self.records(directory, [row(1, 7)])
+                self.assert_rejected(code_name)
+                self.assert_accepted(str(other))  # a full-scan rule
+                path.unlink()
+        for rel in ("reports/budget/B-10/ledger-readout-s1.json",
+                    "reports/experiments/nobody/ledger-readout-s1.json"):
+            with self.subTest(rel=rel):
+                path = write_json(self.root / rel, {})
+                self.assert_rejected(code_name)
+                path.unlink()
+
+    def test_records_answered_for_by_their_authorization_pass(self) -> None:
+        self.put(make_valid_doc("B-05"))
+        self.records(self.ROWS, [row(1, 7)])
+        self.assert_accepted()
+
+    def test_a_part_name_on_a_line_without_parts_is_refused_on_entry(self) -> None:
+        self.put(make_valid_doc("B-05"))
+        self.records(self.ROWS, [row(1, 7, part="main")])
+        self.assert_rejected("part_not_in_authorization")
+
+    def test_the_reading_of_a_correction_is_checked_on_entry(self) -> None:
+        self.register("a4-20270801-a")
+        first = self.put(b14_doc())
+        second = self.put(self.renew(first, "B-14", 2, settled=0), renewal=True)
+        roots = [ledger_root(i["billing_scope"], i["limit_usd_micros"])
+                 for i in scope_items(216_000_000, 34_000_000)]
+        self.reading(second, roots, settled=0, open_reserve=0)
+        self.assert_accepted()
+        self.reading(second, [dict(roots[0], stopped=False), *roots[1:]], settled=0, open_reserve=0)
+        self.assert_rejected("ledger_root_not_stopped")
+
+    def register(self, registration_id: str) -> None:
+        write_jcs(self.root / f"eval/registrations/{registration_id}.json", meta_registration(registration_id))
+
+    def test_a_record_turned_into_a_link_and_back_is_a_rewrite(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        path = self.records(self.ROWS, [row(1, 7)])
+        self.commit()
+        path.unlink()
+        path.symlink_to("elsewhere")
+        self.commit()
+        path.unlink()
+        self.records(self.ROWS, [row(1, 6)])
+        self.commit()
+        self.assert_rejected("spend_record_rewritten", "--check-history", "HEAD")
+
+    def test_a_reading_that_only_grows_is_a_rewrite(self) -> None:
+        self.git_repo(None)
+        first = self.put(make_valid_doc("B-10", billing_scope="a3:e1", limit_usd_micros=100))
+        path = self.reading(first, [ledger_root("a3:e1", 100)], settled=0, open_reserve=0)
+        self.commit()
+        self.assertTrue(path.read_bytes().endswith(b"\n"))  # so whole lines can be added
+        path.write_bytes(path.read_bytes() + b"\n")
+        self.commit()
+        self.assert_rejected("spend_record_rewritten", "--check-history", "HEAD")
+
+    def test_a_record_that_becomes_a_link_is_a_rewrite(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        path = self.records(self.ROWS, [row(1, 7)])
+        self.commit()
+        rows = path.read_text(encoding="utf-8")
+        path.unlink()
+        path.symlink_to(rows + "x")  # the link's blob starts with every earlier row
+        self.commit()
+        self.assert_rejected("spend_record_rewritten", "--check-history", "HEAD")
+
+    def test_every_records_directory_of_a_series_is_checked_on_entry(self) -> None:
+        parts = parts_of(smoke=15_000_000, pilot=120_000_000, canary=6_720_000, main=578_280_000)
+        first = self.put(make_valid_doc("B-01", price_snapshot_sha256=BAL_SHA, parts=parts))
+        self.put(self.renew(first, "B-01", 2, settled=0, registration_id="g0-20270301-b",
+                            price_snapshot_sha256=BAL_SHA, parts=parts), renewal=False)
+        self.records("reports/gate0/g0-20270115-a", [])
+        self.records("reports/gate0/g0-20270301-b", [row(2, 1, part="smoke")])
+        self.assert_accepted()
+        self.records("reports/gate0/g0-20270301-b", [row(2, 1, part="arms")])
+        self.assert_rejected("part_not_in_authorization")
+
+    def test_a_rewritten_gate0_record_also_stops_b12(self) -> None:
+        self.git_repo(None)
+        retry = self.put(make_valid_doc("B-12"))
+        path = self.records("reports/gate0/g0-other", [row(1, 7)])
+        self.commit()
+        path.unlink()
+        self.commit()
+        self.assert_rejected("spend_record_rewritten", self.VERIFY, str(retry))
+
+    def test_record_history_that_cannot_be_read_refuses(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.commit()
+        real = vba._run_git
+        for marker in ("--diff-filter=DMT", "--diff-filter=A"):
+            def fail(cwd, args, **kwargs):
+                if marker in args:
+                    return subprocess.CompletedProcess(args, 1, b"", b"")
+                return real(cwd, args, **kwargs)
+
+            with self.subTest(marker=marker), patch.object(vba, "_run_git", fail):
+                self.assert_rejected("git_history_error", "--check-history", "HEAD")
+
+    def test_no_approval_on_an_older_commit_does_not_say_t0_is_unset(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-01"))
+        self.records("reports/gate0/g0-20270115-a", [])
+        self.commit()
+        self.assertEqual(self.scan(self.VERIFY)[1]["gate0_t0"]["status"], "not_set")
+        write_json(self.root / "note.json", {})
+        self.commit()
+        report = self.scan(self.VERIFY, "--commit", "HEAD~1")[1]
+        self.assertEqual(report["gate0_t0"]["status"], "undetermined")
+
+
 if __name__ == "__main__":
     unittest.main()

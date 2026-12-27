@@ -1756,8 +1756,8 @@ def prior_dispatch_failures(
 def parse_dispatch_records(raw: bytes) -> list[dict[str, Any]]:
     """Strict reader of dispatches.jsonl (plan2:D-121). Unknown keys are allowed."""
     lines = raw.split(b"\n")
-    if lines[-1] == b"":
-        lines.pop()
+    if lines.pop() != b"":
+        raise ValueError("the last row does not end with a newline, so no row could be added after it")
     records: list[dict[str, Any]] = []
     for number, line in enumerate(lines, 1):
         try:
@@ -2313,6 +2313,8 @@ def authorization_history(
         elif _is_authorization_path(token.casefold()):
             violations.append({"path": token, "commit": changed_in, "lines": sorted(authorization_lines(token))})
     found = _record_violations(root, git, commit)
+    early = _early_reading_violations(root, git, commit)
+    found = None if found is None or early is None else found + early
     if found is None:
         return info, errors + unreadable, violations
     return info, errors, violations + found
@@ -2375,7 +2377,53 @@ def _record_violations(root: Path, git: Any, commit: str) -> list[dict[str, Any]
     return found
 
 
+def _early_reading_violations(root: Path, git: Any, commit: str) -> list[dict[str, Any]] | None:
+    """A ledger reading may not be dated after the first-parent commit that added it.
+
+    It is written once, and the next authorization may be neither dated before it nor
+    after its own commit, so a reading from the future would stop its budget line.
+    """
+    log = git(
+        root,
+        "-c", "i18n.logOutputEncoding=UTF-8",
+        "log", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--no-relative",
+        "--no-show-signature", "--diff-filter=A", "--name-only", "--format=%x01%H %ct", "-z",
+        commit, "--", ":(icase)reports",
+    )
+    if log is None:
+        return None
+    found: list[dict[str, Any]] = []
+    added_in, added_at = None, 0
+    for token in log.split("\0"):
+        token = token.lstrip("\n")
+        if token.startswith("\x01"):
+            added_in, stamp = token[1:].split()
+            added_at = int(stamp)
+            continue
+        match = RECORD_PATH_RE.fullmatch(token)
+        if match is None or not token.endswith(".json"):
+            continue
+        raw = _git_blob(root, added_in, token)
+        try:
+            data = None if raw is None else parse_strict_json(raw)
+        except (UnicodeDecodeError, ValueError, TypeError):
+            continue  # the reading check refuses it
+        read_at = parse_iso_utc(data.get("read_at_utc")) if isinstance(data, dict) else None
+        if read_at is not None and read_at > datetime.fromtimestamp(added_at, tz=timezone.utc):
+            found.append({
+                "path": token, "commit": added_in, "lines": _record_lines(root, commit, match),
+                "rule": "read_after_commit",
+            })
+    return found
+
+
 def _history_error(violation: Mapping[str, Any], *, source: str) -> dict[str, Any]:
+    if violation.get("rule") == "read_after_commit":
+        return _error(
+            "ledger_readout_after_commit",
+            f"{violation['path']} has a read_at_utc later than commit {violation['commit']} that added it",
+            source=source,
+        )
     if violation["path"].casefold().startswith("reports/"):
         return _error(
             "spend_record_rewritten",
@@ -2896,6 +2944,51 @@ def _series_record_errors(
         if not failures:
             recomputed.add(label)
     return errors, recomputed, bool(files)
+
+
+def _unauthorized_record_errors(
+    root: Path, commit: str | None, documents: Sequence[Any]
+) -> list[dict[str, Any]]:
+    """Spending records that no authorization file of the repository answers for.
+
+    A row names the authorization that released its request and a reading the one
+    it reads (section 4.4). Once on main neither can be removed, so one that has no
+    such file is refused when it arrives. A records file without rows says nothing.
+    """
+    directories: set[str] = set()
+    lines: set[str] = set()
+    for doc in documents:
+        line = doc.get("budget_line") if isinstance(doc, dict) else None
+        if type(line) is not str or line not in BUDGET_LINE_RULES:
+            continue
+        lines.add(line)
+        try:
+            directories.add(dispatch_directory(line, doc.get("registration_id")))
+        except ValueError:
+            continue  # an engine-plane line, or a registration_id the document check reports
+    found = []
+    for dirpath, _, filenames in os.walk(root / "reports", followlinks=False):
+        for name in filenames:
+            rel = (Path(dirpath) / name).relative_to(root).as_posix()
+            match = RECORD_PATH_RE.fullmatch(rel)
+            if match is None:
+                continue
+            if rel.rsplit("/", 1)[0] in directories:
+                continue
+            if name == DISPATCH_FILE_NAME:
+                try:
+                    if _read_source(root, rel, commit) in (None, b""):
+                        continue
+                except (_SourceError, _UnsafePathError, OSError, ValueError):
+                    pass  # records that cannot be read are not known to be empty
+            elif match["line"] in lines:
+                continue  # a reading is matched to its authorization with that line's files
+            found.append(_error(
+                "record_without_authorization",
+                f"{rel} holds spending records that no authorization file of this repository answers for",
+                source=rel,
+            ))
+    return sorted(found, key=lambda item: item["source"])
 
 
 def _quiet_json(root: Path, rel: str, commit: str | None) -> tuple[bytes | None, Any]:
@@ -3780,6 +3873,7 @@ def validate_files(
         raw_bytes: bytes | None = None
         sha256_hex: str | None = None
         doc: Any = None
+        parsed = False  # JSON null parses to None and must still be checked
 
         try:
             if check_paths or repo_root is not None:
@@ -3802,11 +3896,12 @@ def validate_files(
         if raw_bytes is not None:
             try:
                 doc = parse_strict_json(raw_bytes)
+                parsed = True
             except (UnicodeDecodeError, ValueError, TypeError) as exc:
                 errors.append(_error("invalid_json", str(exc), source=label))
         targets.append(
             {"fpath": fpath, "label": label, "rel": rel_posix, "errors": errors,
-             "raw": raw_bytes, "sha": sha256_hex, "doc": doc}
+             "raw": raw_bytes, "sha": sha256_hex, "doc": doc, "parsed": parsed}
         )
 
     # Every other authorization file in the repository: it decides which file is effective.
@@ -3900,7 +3995,7 @@ def validate_files(
             raw = _read_regular_file(base_root / rel)
             targets.append(
                 {"fpath": base_root / rel, "label": rel, "rel": rel, "errors": [],
-                 "raw": raw, "sha": digests[rel], "doc": doc}
+                 "raw": raw, "sha": digests[rel], "doc": doc, "parsed": True}
             )
 
     file_results: list[dict[str, Any]] = []
@@ -3950,7 +4045,7 @@ def validate_files(
                         ledgers[label] = recomputation
                         errors.extend(_error(code, message, source=label) for code, message in recomputation.failures)
 
-        if doc is not None:
+        if target["parsed"]:
             flagship_lines: frozenset[str] = frozenset()
             registrations: dict[str, Any] = {}
             prices: Mapping[str, tuple[int, int]] = supplied
@@ -4186,6 +4281,11 @@ def validate_files(
         if have_repository and (t["rel"] is None or not _is_authorization_path(t["rel"]))
     }
 
+    if full_scan and have_repository:
+        collection_errors += _unauthorized_record_errors(
+            base_root, commit, [*(doc for _, doc in parsed_entries), *(doc for _, doc in repository)]
+        )
+
     history: dict[str, Any] | None = None
     if verify_git_commit:
         history = _apply_history(
@@ -4322,7 +4422,8 @@ def validate_files(
     t0: dict[str, Any] | None = None
     first_line = [
         (label, doc) for label, doc in parsed_entries
-        if doc.get("budget_line") == "B-01" and _seq_of(doc) is not None and label not in outsiders
+        if isinstance(doc, dict) and doc.get("budget_line") == "B-01" and _seq_of(doc) is not None
+        and label not in outsiders
     ] if verify_git_commit and have_repository else []
     if first_line:
         trusted = history is not None and not any(
