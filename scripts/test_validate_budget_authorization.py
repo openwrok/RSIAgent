@@ -4565,6 +4565,32 @@ class SupersededToleranceTests(_LedgerCase):
         report = cases.assert_rejected("registration_late", self.VERIFY, str(third))
         self.assertEqual(report["superseded_faults"], [])
 
+    def test_a_corrected_file_written_low_refuses_though_revoked(self) -> None:
+        cases = CorrectionAndRerunTests("test_correction_faults")
+        cases.setUp()
+        self.addCleanup(cases.doCleanups)
+        github = cases.git_repo(None)
+        items = scope_items(216_000_000, 34_000_000)
+        items[0]["limit_usd_micros"] -= 1
+        low = dict(billing_scopes=items, limit_usd_micros=249_999_999,
+                   parts=parts_of(search=215_999_999, holdout_meta=34_000_000))
+        first = cases.first(**low)
+        second = cases.correction(first, **low)
+        cases.register("a4-b", "a4b")
+        third = cases.put(cases.renew(second, "B-14", 3, settled=0, registration_id="a4-b",
+                                      billing_scopes=scope_items(216_000_000, 34_000_000, "a4b")), renewal=True)
+        cases.reading(second, [ledger_root(i["billing_scope"], i["limit_usd_micros"]) for i in items],
+                      settled=0, open_reserve=0)
+        cases.commit()
+        rels = [path.relative_to(cases.root).as_posix() for path in (first, second, third)]
+        self.say.__func__(cases, github, ("revoke", rels[0]), ("revoke", rels[1]), ("approve", rels[2]))
+        report = cases.assert_rejected("part_formula_mismatch", self.VERIFY)
+        # The correction's own reading covers it; the file it corrects has none and is not set aside.
+        self.assertEqual([found["path"] for found in report["superseded_faults"]], [rels[1]])
+        entry = self.entry(report, rels[0])
+        self.assertFalse(entry["valid"])
+        self.assertIn("billing_scope_split_mismatch", [error["code"] for error in entry["errors"]])
+
     def test_a_faulty_original_is_not_copied_by_a_rerun(self) -> None:
         cases = CorrectionAndRerunTests("test_correction_faults")
         cases.setUp()
