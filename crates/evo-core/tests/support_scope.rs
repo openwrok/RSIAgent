@@ -1650,6 +1650,75 @@ const V47_ADDED_DIGESTS: &[(&str, &str)] = &[
         "E07.stage_a0a_pr5_health_endpoints_v47",
         "92b86218739d6642e90c67c1df3671e7e3cbd483e4b2e0fc5a00a63968df6488",
     ),
+    // v1.0.1 rerun records, pinned with the backfill of openwrok pull 67.
+    (
+        "E02.ag135b_required_improver_baselines_v47_rerun_v101",
+        "945b4794d4e442b4342e4544f13c8e5322f30e84692434f34171f1d65374ae6d",
+    ),
+    (
+        "E04.ag119_broker_close_before_refuse_v47_rerun_v101",
+        "e4c1e2658549a9424304d980f6c6ba82c6427e2b179a791824bd717f4c273670",
+    ),
+    (
+        "E04.ag119_broker_bound_recovery_close_v47_rerun_v101",
+        "7e2b2efdb375ebd42946ca303a9c151fe1c1475139164b72356b2ae62e952f48",
+    ),
+    (
+        "E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101",
+        "f600ca066b116fff026a9d3b66a1ead5b0e3b2d9f2fbdb19daafc21d92aebb4d",
+    ),
+    (
+        "E05.ag192_streaming_verdicts_v47_rerun_v101",
+        "aacf2a475fa43a628540753b0f9a6da5f877984d433302084a88576752688913",
+    ),
+    (
+        "E05.ag192_evaluator_plan_binding_v47_rerun_v101",
+        "e0938d0ab8e2f4a2ad529da59fd3974c67beec3f5a7571e884d30d06a0ff9760",
+    ),
+    (
+        "E06.ag169_local_fail_closed_boundary_v47_rerun_v101",
+        "b9e0ae3f19cdda68bb2c986a9df4419cd7d1add9a6bdc07d64d8bfac5d888a4f",
+    ),
+    (
+        "E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101",
+        "1317ae7d78a6dde72e08b3f0a74137ed2326ff3ad9017b84b27a007d63081194",
+    ),
+    (
+        "E09.ag171_recovery_counting_v47_rerun_v101",
+        "5d853f15ba6da430956fc4c26d88d8e1b037125ef61484a84d05934e83325399",
+    ),
+    (
+        "E09.ag187_run_next_trusted_gate_v47_rerun_v101",
+        "6e0a514469dc00aa3f85345542c7f0da65916f218b790b9945ff594b770b2eee",
+    ),
+    (
+        "E13.ag169_monitoring_current_boundary_v47_rerun_v101",
+        "111f7d44adbdab581df045574bcbf24dfd8a3ee6028595a469e284312b5ed1bf",
+    ),
+    (
+        "E13.ag139_consolidation_trigger_v47_rerun_v101",
+        "4a67524ab5930aa5c0fdb92ce27deaaaab42b548346478f519f9d3cbf3b98f26",
+    ),
+    (
+        "E16.1.ag148_durable_import_v47_rerun_v101",
+        "62d44c011b1268e86216975cb80fcfe0b0f7371b074bd9bc26245cf35fe4aec1",
+    ),
+    (
+        "E16.3.ag214_seed_install_management_v47_rerun_v101",
+        "96e33e1fa472e2d5fd404997c250e5105149a7586c256e555bb8cd3762bd44fd",
+    ),
+    (
+        "E16.3.ag214_seed_install_recovery_v47_rerun_v101",
+        "8587219d694bc0464e918ef600a6b6b9cfb10a0f7ef1950ade2eace48072a82b",
+    ),
+    (
+        "E16.3.ag214_seed_install_compat_v47_rerun_v101",
+        "ce290df658aa3ddfbd13187e4a0cf63869ae5f10e9546e43da6e3fd7b449103e",
+    ),
+    (
+        "E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101",
+        "b3d921c5717de22d450fd03aaabef5b1589454f5c91bbafaf8a78171175c82cc",
+    ),
 ];
 
 // A newly pinned Q-63 backfill must not be mistaken for a pre-v4.7 record.
@@ -3638,7 +3707,7 @@ fn expected_merge_for_pr(pr: u64) -> Result<Option<&'static str>, String> {
 /// above. `None` is a pull request that adds records and is not merged yet.
 fn expected_merge_for_openwrok_pr(pr: u64) -> Result<Option<&'static str>, String> {
     Ok(match pr {
-        67 => None,
+        67 => Some("163bea953443df6662f93f5dfb6f80ebd0d48475"),
         _ => return Err(format!("no reviewed merge status for openwrok PR {pr}")),
     })
 }
@@ -7759,7 +7828,7 @@ fn withdrawn_tuples_relation_pairs_and_historical_records_are_pinned() {
     // by AG-182 (12 backfills and the 33 PR #200 records carrying the backfilled merge 02a135aa);
     // AG-210 adds the 82 records folded in from the index requests of 42 pull requests (#201-#251).
     assert_eq!(V45_RECORD_DIGESTS.len(), 220);
-    assert_eq!(pins.records.len(), 251);
+    assert_eq!(pins.records.len(), 268);
     let expected: BTreeSet<&str> = pins
         .records
         .keys()
@@ -10010,8 +10079,11 @@ fn pull_request_urls_name_one_of_the_two_reviewed_repositories() {
     assert!(expected_merge_for(PrRef::historical(70)).is_ok());
     let error = expected_merge_for(PrRef::canonical(70)).expect_err("an unreviewed pull request");
     assert_eq!(error, "no reviewed merge status for openwrok PR 70");
-    // The reviewed canonical pull request that adds the v1.0.1 rerun records is unmerged.
-    assert_eq!(expected_merge_for(PrRef::canonical(67)), Ok(None));
+    // The reviewed canonical pull request that added the v1.0.1 rerun records.
+    assert_eq!(
+        expected_merge_for(PrRef::canonical(67)),
+        Ok(Some("163bea953443df6662f93f5dfb6f80ebd0d48475"))
+    );
     pull_request_number(&Value::String(canonical.into()), "pr")
         .expect_err("a canonical pull request taken for a historical number");
 }

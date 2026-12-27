@@ -15,7 +15,7 @@
 | `review_independence` | `ci_isolated_single_author` |
 | `license_sha256` | `164d42969d38c372e7cd85fe0daf749b6e8409fbd28afd36d1d2b098c5e9debb` |
 | `decisions_toml_sha256` | `83250da4404def6f8ecc1a435605727d24f43b0ce4cb1b6a6ad276ce27dfe884` |
-| `support_scope_json_sha256` | `a5c80ec3435f624d0ec8e0a80dc6bf487b21ae1b228de1d2f9773ef4b6532d68` |
+| `support_scope_json_sha256` | `dc76ccd03b9e725e98d9b4841127dc4e0073cfe89d5ccc058d28be00f4d7a88a` |
 
 ## 2. Stage A-0a Hard Exit Gate Counters
 
@@ -23,7 +23,7 @@
 | --- | --- |
 | Frozen migrations (`0001..0008`, no `0003`, no `0009`) | `7` |
 | `pending_recheck_count` | `0` |
-| `open_pr_record_count` | `17` |
+| `open_pr_record_count` | `0` |
 | `active_evidence_record_count` | `264` |
 | `withdrawn_record_count` | `28` |
 | `V123` machine state | `partial_local` |

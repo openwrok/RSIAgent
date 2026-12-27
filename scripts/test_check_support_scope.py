@@ -1457,7 +1457,7 @@ class V45RebindTests(unittest.TestCase):
         self.assertEqual(len(css.V45_RECORD_DIGESTS), 220)
         retained = set(css.EXPECTED_RECORD_DIGESTS) - set(css.EXPECTED_WITHDRAWN)
         self.assertEqual(len(css.V46_REGISTERED_IDS), 220)
-        self.assertEqual(len(css.EXPECTED_RECORD_DIGESTS), 251)
+        self.assertEqual(len(css.EXPECTED_RECORD_DIGESTS), 268)
         self.assertNotIn("E16.1.ag166a_import_format_and_coverage", css.V46_REGISTERED_IDS)
         self.assertIn("E10.ag211_replay_terminal_semantics", retained)
         self.assertTrue(retained.issubset(records))
@@ -2483,8 +2483,8 @@ class IndexOwnershipAndMergeFactsTests(unittest.TestCase):
         self.assertEqual(facts[("acosmi", 273)], "b88367b6a6e4c7fe8ab3feb05f27c0b7835c8207")
         self.assertEqual(facts[("acosmi", 274)], "dd5907f2d824e132c4348ec388bf47a87b69050a")
         self.assertEqual(facts[("acosmi", 275)], "1d3e466051f8524b0cf8fcaebed6dd1c74d27a70")
-        # The pull request that adds the v1.0.1 rerun records is unmerged; a later index pull request backfills it.
-        self.assertEqual({number for number, merged in facts.items() if merged is None}, {("openwrok", 67)})
+        self.assertEqual({number for number, merged in facts.items() if merged is None}, set())
+        self.assertEqual(facts[("openwrok", 67)], "163bea953443df6662f93f5dfb6f80ebd0d48475")
         records = [record for scope in _valid_manifest_dict()["e_scopes"].values() for record in scope["verified_subscopes"]]
         for record in records:
             self.assertEqual(record["merged_sha"], facts[css.pr_ref(css.PR_RE.fullmatch(record["pr"]))])
