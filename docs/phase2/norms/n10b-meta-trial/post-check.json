@@ -3,7 +3,9 @@
   "x-anchors": [
     "plan2:RV-163",
     "plan2:RV-166",
-    "plan2:A4-07"
+    "plan2:A4-07",
+    "plan2:A4-06",
+    "plan2:D-121"
   ],
   "run_by": "仓内脚本，报告入库之前逐流程执行",
   "reads": {
@@ -14,7 +16,8 @@
   "result": {
     "any_item_fails": "未按登记执行",
     "backup_or_record_unreadable": "未能核对",
-    "either_counts_as": "不通过，该位置不可比"
+    "either_counts_as": "不通过，该位置不可比",
+    "backup_taken_before_read_holdout": "未能核对"
   },
   "items": [
     {
@@ -51,7 +54,7 @@
         {
           "id": "rows_all_own",
           "scope": "四个计费域，不限时段",
-          "rule": "账本行分组键是本流程世界 id，或 call_id 为本流程留出调用"
+          "rule": "账本行分组键是本流程世界 id，或 call_id 为本流程留出调用；另查行记在哪个计费域：各技能世界归其组别的域，改进器世界与留出类调用归 meta；归错的按不符论"
         },
         {
           "id": "same_currency_and_pricing",
@@ -136,11 +139,11 @@
     },
     {
       "id": "stop_and_rerun_timing",
-      "list": "停止时各组得分与原因、对账、补跑申请与批复时刻"
+      "list": "停止时各组得分与原因、对账、补跑申请与批复时刻；批复时刻取补跑预算授权文件的批准时刻"
     },
     {
       "id": "read_order",
-      "list": "各位置读取时刻与其余位置进度"
+      "list": "各位置读取时刻与其余位置进度；在预算行上限之内补跑时，其余两个位置先于补跑读取"
     },
     {
       "id": "step_order_and_interval",
@@ -150,5 +153,38 @@
   "also_report": [
     "起点轨迹的 run id、条数、宿主",
     "打标签前是否重抽种子无法事后查证"
-  ]
+  ],
+  "registration_check": {
+    "counts_as_item": false,
+    "same_script_and_backup_as_items": true,
+    "row": "本流程的 open_trial 行",
+    "checks": [
+      {
+        "n": 1,
+        "check": "字段 registration_sha256 与登记文件字节算出的摘要相同"
+      },
+      {
+        "n": 2,
+        "check": "preregistration.seed 的 SHA-256 等于登记的 sampler_commitment.seed_sha256；sampler_version、profile_digest 等于登记值"
+      },
+      {
+        "n": 3,
+        "check": "按 trial_id 在登记的 streams 里找到本流程，trial_id、stream_seq、billing_scopes、s0_template_digest 与之逐一相同"
+      }
+    ],
+    "rerun_stream": {
+      "checks_1_and_3": "补充登记文件",
+      "check_2": "取补充登记 supplements 指向的原文件（两处摘要要一致）"
+    },
+    "compare": "每条流程只与登记比，流程之间不互比",
+    "failure": "不符与读不出的写法同各项",
+    "output": {
+      "says_only": "各点是否相符",
+      "never_contains": [
+        "seed",
+        "cluster_id"
+      ]
+    },
+    "backup": "含三条流程的全部切片；种子公开之前不入库、不附在报告里"
+  }
 }

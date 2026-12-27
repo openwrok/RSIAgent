@@ -19,6 +19,7 @@
         "plan2:D-121"
       ],
       "order": [
+        "role_and_strict_parse",
         "idempotency_by_bound_by_and_request_key",
         "validate_policy_and_services",
         "compare_binding_seq",
@@ -143,6 +144,7 @@
         "plan2:D-121"
       ],
       "order": [
+        "role_and_strict_parse",
         "billing_scope_exists",
         "idempotency_by_actor_and_request_key",
         "reject_if_stopped",
@@ -517,6 +519,7 @@
       "status": "pending",
       "blocked_by": "plan2:D-103",
       "order": [
+        "role_and_strict_parse",
         "idempotent_replay",
         "check",
         "reserve_capacity_and_create_job",

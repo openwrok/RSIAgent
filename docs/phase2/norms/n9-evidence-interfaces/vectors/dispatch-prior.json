@@ -3,7 +3,7 @@
     "plan2:D-79",
     "plan2:D-121"
   ],
-  "note": "金额与序号全为合成值；只覆盖执行器平面",
+  "note": "只覆盖执行器平面；未给 arm_run_id 与 request_seq 的旧用例行不核行键",
   "cases": [
     {
       "name": "first_zero",
@@ -539,6 +539,135 @@
       "expected": {
         "accepted": false,
         "failed_check": "series_mismatch"
+      }
+    },
+    {
+      "name": "duplicate_request_key",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 2,
+        "declared_open_reserve": 0,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": [
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "arm_run_id": "11111111111111111111111111111111",
+            "attempt_no": 0,
+            "request_seq": 0,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 1,
+            "settled_by": "usage"
+          },
+          {
+            "arm_run_id": "11111111111111111111111111111111",
+            "attempt_no": 0,
+            "request_seq": 0,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 1,
+            "settled_by": "usage"
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": false,
+        "failed_check": "duplicate_request_key"
+      }
+    },
+    {
+      "name": "request_seq_gap",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 2,
+        "declared_open_reserve": 0,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": [
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "arm_run_id": "11111111111111111111111111111111",
+            "attempt_no": 0,
+            "request_seq": 0,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 1,
+            "settled_by": "usage"
+          },
+          {
+            "arm_run_id": "11111111111111111111111111111111",
+            "attempt_no": 0,
+            "request_seq": 2,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 1,
+            "settled_by": "usage"
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": false,
+        "failed_check": "request_seq_gap"
+      }
+    },
+    {
+      "name": "authorization_file_missing",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 1,
+        "declared_open_reserve": 0,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": [
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "arm_run_id": "11111111111111111111111111111111",
+            "attempt_no": 0,
+            "request_seq": 0,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 1,
+            "settled_by": "usage"
+          },
+          {
+            "arm_run_id": "22222222222222222222222222222222",
+            "attempt_no": 0,
+            "request_seq": 0,
+            "authorization_seq": 7,
+            "part": "canary",
+            "settled_usd_micros": 1,
+            "settled_by": "usage"
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": false,
+        "failed_check": "authorization_file_missing"
       }
     }
   ]

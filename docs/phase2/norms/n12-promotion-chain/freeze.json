@@ -2,8 +2,8 @@
   "task": "N12-promotion-chain",
   "source": {
     "spec_sha256": [
-      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
-      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
+      "f8de8e7302562d7f9d9daad51ad0f488c923dfa8f2c45f7091abfc888dab0b24",
+      "37d052c5474615de52d638acb7107a9a3860ae4ae26ea9cf1b4da16173c1d5b8"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -39,13 +39,14 @@
     {
       "id": "N12-digest-rules",
       "path": "digest-rules.json",
-      "sha256": "bdf02d4605e2b8d25925a9527b386d5613cb889a106ec08746ca846b9b7ec877",
+      "sha256": "9fab077e0e0250e2ab0e39efc93b0e3de7591aca75fe23fe0c6cdfa7c9741231",
       "anchors": [
         "plan2:D-98",
         "plan2:D-107",
         "plan2:D-113",
         "plan2:AM-43",
-        "plan2:LC-06b"
+        "plan2:LC-06b",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/promotion-chain/digest-rules.json",
       "status": "candidate"
