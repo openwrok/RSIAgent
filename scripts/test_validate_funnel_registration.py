@@ -596,12 +596,13 @@ class FunnelValidatorTest(unittest.TestCase):
         fx = self.fixture()
         fx.exposed += ["holdout-r2-c01", "holdout-r2-c02"]
         fx.files[f"eval/exposure/{L1_ID}.json"] = [{"cluster_id": c} for c in fx.exposed]
-        while True:  # 18 are left there, so the draw must not need 19 of them
+        while True:  # 18 are left there, so no L2 draw may need 19 of them
             try:
                 fx.commit_to_pools()
                 break
-            except ValueError:
-                fx.seeds["sampler_seed"] = str(secrets.randbits(64))
+            except ValueError:  # every draw is redone, so every seed is redrawn
+                for seeds in fx.all_seeds.values():
+                    seeds["sampler_seed"] = str(secrets.randbits(64))
         self.only("FR-6", fx)
 
     def test_fr6_seed_file_must_be_readable(self) -> None:
@@ -1049,12 +1050,7 @@ class FunnelValidatorTest(unittest.TestCase):
             fx = self.fixture()
             seed = "1" if field.startswith("sampler") else "2"
             fx.seeds["sampler_seed" if seed == "1" else "signflip_seed"] = seed
-            while True:
-                try:
-                    fx.commit_to_pools()
-                    break
-                except ValueError:
-                    fx.seeds["sampler_seed"] = str(secrets.randbits(64))
+            fx.commit_to_pools()
             commit = fx.write()
             result = validator.validate_registration_bytes(
                 json.dumps(fx.doc).encode(), repo_root=fx.root, commit=commit)
