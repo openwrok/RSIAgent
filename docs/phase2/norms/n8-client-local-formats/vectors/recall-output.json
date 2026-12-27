@@ -99,5 +99,28 @@
       ],
       "joined": "<rsia_skill_context watermark=\"rsia-derived:47e8b9898b9c80da0ede4292ef00d6122d582055a59f2b2c61c3141475ae5afc\">\nfake skill body\n</rsia_skill_context>"
     }
-  ]
+  ],
+  "full_length_case": {
+    "note": "三段取满时的长度核算。通知与技能的标签长度含紧邻的两个换行；记忆的两个换行算在它的正文上限里",
+    "parts": [
+      {
+        "part": "notices",
+        "tag_utf16_units": 119,
+        "body_max": 1024
+      },
+      {
+        "part": "skills",
+        "tag_utf16_units": 133,
+        "body_max": 4400
+      },
+      {
+        "part": "memory",
+        "tag_utf16_units": 133,
+        "body_max": 4096
+      }
+    ],
+    "separator_count": 2,
+    "total_utf16_units": 9907,
+    "max_utf16_units": 10000
+  }
 }

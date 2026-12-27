@@ -15,18 +15,9 @@ FILES = (
     "error-code-exceptions.toml",
     "error-code-exceptions.schema.json",
 )
-# Codes the current source returns that the registry leaves out on purpose
-# (open question n1-q5 in the pack's freeze.json). The registry is not a closed set.
-OUTSIDE_REGISTRY = {
-    "authentication_not_configured",
-    "bearer_token_required",
-    "clock_regressed",
-    "internal_error",
-    "occurrence_time_column_invalid",
-    "review_internal_error",
-    "review_unavailable",
-    "shutting_down",
-}
+# Codes the current source returns that the registry leaves out on purpose: none at present.
+# The registry is not a closed set; a new entry here needs its reason.
+OUTSIDE_REGISTRY = frozenset()
 
 
 def _toml(name, key):

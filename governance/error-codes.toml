@@ -249,15 +249,43 @@ interfaces = ["POST /v1/tools/prepare", "POST /v1/tools/feedback", "POST /v1/too
 [[codes]]
 code = "conflict"
 http_status = 409
-condition = "现行笼统冲突；含同键异载荷（三个生产者除外）"
-interfaces = ["POST /v1/tools/prepare", "POST /v1/tools/feedback", "POST /v1/tools/propose", "POST /v1/host/trace", "POST /v1/host/snapshot", "POST /v1/host/application", "POST /v1/manage/{operation}", "GET /v1/manage/jobs/{job_id}", "POST /v1/manage/jobs/{job_id}/cancel", "evaluation.start"]
+condition = "笼统冲突，含义随接口不同，见 by_interface"
+interfaces = ["POST /v1/tools/prepare", "POST /v1/tools/feedback", "POST /v1/tools/propose", "POST /v1/host/trace", "POST /v1/host/snapshot", "POST /v1/host/application", "POST /v1/manage/{operation}", "POST /v1/manage/view.*", "GET /v1/manage/jobs/{job_id}", "POST /v1/manage/jobs/{job_id}/cancel", "evaluation.start"]
 case_group = "same_key_different_payload"
-note = "jobs 不可展示；快照；签票来源不全；明细见 error_details"
+note = "容量类明细见 details"
 
 [codes.details]
 optional = true
 required = ["item", "used", "limit", "delta"]
 integer_fields = ["used", "limit", "delta"]
+
+[[codes.by_interface]]
+interfaces = ["POST /v1/manage/{operation}"]
+meaning = "新请求：键相同而载荷不同（三个冷启动生产者没有这一种），或业务上冲突。重发与取消拿到的应答由作业现状拼出，这时 409 还可能是说库里存着的事实不能给看"
+
+[[codes.by_interface]]
+interfaces = ["POST /v1/manage/view.*"]
+meaning = "不含同键异载荷，只说明库里存着的事实不能给看：所引记录缺失、解析不了、对不上，或撤权判定无结论、水位已变。目前有两个技能视图、候选差异视图与发布链视图会返"
+
+[[codes.by_interface]]
+interfaces = ["GET /v1/manage/jobs/{job_id}"]
+meaning = "只有一个意思：库中记着的东西按规矩不许展示（例如来源权限被撤、非公开的输入遭抹除、前后引用不吻合），并非叫调用方过会儿再查。作业排队时来源遭撤，先答 409，待它自记失败后改答 200 failed"
+
+[[codes.by_interface]]
+interfaces = ["POST /v1/manage/jobs/{job_id}/cancel"]
+meaning = "应答同样按作业现状拼出，409 可以是存着的事实不能给看"
+
+[[codes.by_interface]]
+interfaces = ["POST /v1/tools/prepare", "POST /v1/tools/feedback", "POST /v1/tools/propose", "POST /v1/host/trace", "POST /v1/host/application"]
+meaning = "沿用现行含义：键相同而载荷不同，或业务上冲突"
+
+[[codes.by_interface]]
+interfaces = ["POST /v1/host/snapshot"]
+meaning = "业务上冲突；键相同而载荷不同另用 snapshot_request_mismatch"
+
+[[codes.by_interface]]
+interfaces = ["evaluation.start"]
+meaning = "签发正式评测票时撞上业务冲突，来源链不完整也在内"
 
 [[codes]]
 code = "idempotency_payload_mismatch"
@@ -657,6 +685,81 @@ condition = "编辑结果编不成包"
 interfaces = ["optimization.step"]
 
 [[codes]]
+code = "development_report_rejected"
+http_status = "none"
+condition = "开发执行器交回的报告过不了结构与对应核对"
+interfaces = ["optimization.step"]
+note = "只记在步骤终态事实，作业记部分提交"
+
+[[codes]]
+code = "management_worker_exited"
+http_status = "none"
+condition = "管理作业的工作任务异常退出，且没有已提交的结果"
+interfaces = ["all-async-jobs"]
+note = "已请求取消的改记 cancelled"
+
+[[codes]]
+code = "internal_error"
+http_status = 500
+condition = "内核内部错误，细节不外带"
+interfaces = ["all-authenticated-routes", "all-async-jobs"]
+
+[[codes]]
+code = "clock_regressed"
+http_status = 409
+condition = "可信时钟读数倒退，不再往下做"
+interfaces = ["all-authenticated-routes", "all-async-jobs", "formal-authority-socket"]
+note = "作业里只经工作任务出错写入"
+
+[[codes]]
+code = "occurrence_time_column_invalid"
+http_status = 409
+condition = "发生时刻那一列的取值不可用"
+interfaces = ["all-authenticated-routes", "all-async-jobs"]
+
+[[codes]]
+code = "cost_accounting_overflow"
+http_status = "none"
+condition = "对账记账溢出，作业停在 blocked"
+interfaces = ["budget.call.reconcile"]
+
+[[codes]]
+code = "backup_publication_unverified"
+http_status = "none"
+condition = "备份发布的结果无法核实"
+interfaces = ["backup.create"]
+
+[[codes]]
+code = "authentication_not_configured"
+http_status = 503
+condition = "服务端一个认证身份都没有配置"
+interfaces = ["all-authenticated-routes"]
+
+[[codes]]
+code = "bearer_token_required"
+http_status = 401
+condition = "没带可用的 Bearer 令牌"
+interfaces = ["all-authenticated-routes"]
+
+[[codes]]
+code = "shutting_down"
+http_status = 503
+condition = "进程正在停机，存活探针不再报正常"
+interfaces = ["GET /healthz"]
+
+[[codes]]
+code = "review_unavailable"
+http_status = 404
+condition = "复核视图对该调用者不开放或对象不可见"
+interfaces = ["POST /v1/manage/control.review"]
+
+[[codes]]
+code = "review_internal_error"
+http_status = 500
+condition = "复核视图内部出错，细节不外带"
+interfaces = ["POST /v1/manage/control.review"]
+
+[[codes]]
 code = "model_transport_outcome_unknown"
 http_status = "none"
 condition = "派发后传输结果不明"
@@ -916,7 +1019,7 @@ interfaces = ["optimization.step", "exploration.step"]
 code = "budget_unavailable"
 http_status = 429
 condition = "预算未授权或余额不足"
-interfaces = ["meta.start", "development.control.register", "evaluation.start"]
+interfaces = ["meta.start", "development.control.register", "evaluation.start", "experiment.register", "budget.stage_plan.bind", "optimization.step", "consolidation.trigger"]
 
 [[codes]]
 code = "dev_channel_digest_mismatch"

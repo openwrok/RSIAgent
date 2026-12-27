@@ -3,8 +3,8 @@
   "scope_note": "标 extra 的文件只是草稿，本次不冻结",
   "source": {
     "spec_sha256": [
-      "f8de8e7302562d7f9d9daad51ad0f488c923dfa8f2c45f7091abfc888dab0b24",
-      "37d052c5474615de52d638acb7107a9a3860ae4ae26ea9cf1b4da16173c1d5b8"
+      "21616345bede5a9bf3cd8189efd348c0fe17c645e84853bd3a9cc6be8122650f",
+      "8c2f52ff6c61dea925fc2a14c075bd55add90323346b3e812d6c4ec4bc31aa52"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -12,7 +12,7 @@
     {
       "id": "N7-findings-kinds",
       "path": "findings-kinds.json",
-      "sha256": "7787613a44a977b5301c65b3236401ba28868c5443cc717151f747ec069fcdfb",
+      "sha256": "3b34bc78135cb05c53cd19e761a7e57f57b574a99ec3c7b3adc59577824d751c",
       "anchors": [
         "plan2:AM-54",
         "plan2:D-95",
@@ -30,7 +30,7 @@
     {
       "id": "N7-operations",
       "path": "operations.json",
-      "sha256": "3599337af7318d46bf0aac2555e8107bbde5f306607a9ae4290f22c2a8273e12",
+      "sha256": "a9bea3cd6657bb27aa8dc848e208b6746f7b848f19a05e70a530bb73a8f08e85",
       "anchors": [
         "plan2:AM-54",
         "plan2:RV-18",
@@ -482,7 +482,7 @@
     {
       "id": "N7-s-view.releases.chain.response",
       "path": "schemas/view.releases.chain.response.schema.json",
-      "sha256": "606ae7e289998d875204c6b6f694b7be83666d0dddc92de348127926cbb5c889",
+      "sha256": "8709cb3953395af70115c67cafc802495d202c368ee60a418bb527391bf7542a",
       "anchors": [
         "plan2:AM-27",
         "plan2:D-69",
@@ -659,7 +659,7 @@
     {
       "id": "N7-views",
       "path": "views.json",
-      "sha256": "4d1c3ffd4e8733a9dcf403d42c92f441568ab3e25078f9afb0d75899e880f7b7",
+      "sha256": "0f5ae48a4d6de1eff02a7b57f2f9d751f22db1905325a068cc6a3aad7906e3bd",
       "anchors": [
         "plan2:AM-27",
         "plan2:AM-54",
@@ -695,7 +695,7 @@
     },
     {
       "id": "N7-P2",
-      "reason": "技能检索视图各项字段未给出",
+      "reason": "技能检索视图各项字段未给出（score 已定，见 views.json）",
       "blocked_by": "任务 plan2:H-1（接线 PR 的首个提交）；验收 plan2:H1-10"
     },
     {
@@ -946,8 +946,8 @@
         "两个技能视图均空页",
         "仅列表空页"
       ],
-      "handled_as": "两个技能视图均不列 not_found（中等把握）",
-      "resolution": "not_frozen",
+      "handled_as": "两个技能视图均返回空页；没有现任发布同此",
+      "resolution": "determined",
       "scope": "extra"
     },
     {
@@ -1134,7 +1134,7 @@
         "按 state 取值",
         "另有判定"
       ],
-      "handled_as": "state=revoked 的完整项不接受；其余认定方式不约束",
+      "handled_as": "两个技能视图，以及 view.candidate.diff、view.releases.chain 这两个不分页视图，都从候选起判撤权；其余视图不约束；state=revoked 的完整项一律不接受",
       "resolution": "not_frozen"
     },
     {

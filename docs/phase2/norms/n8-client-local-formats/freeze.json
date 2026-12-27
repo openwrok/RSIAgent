@@ -2,8 +2,8 @@
   "task": "n8-client-local-formats",
   "source": {
     "spec_sha256": [
-      "f8de8e7302562d7f9d9daad51ad0f488c923dfa8f2c45f7091abfc888dab0b24",
-      "37d052c5474615de52d638acb7107a9a3860ae4ae26ea9cf1b4da16173c1d5b8"
+      "21616345bede5a9bf3cd8189efd348c0fe17c645e84853bd3a9cc6be8122650f",
+      "8c2f52ff6c61dea925fc2a14c075bd55add90323346b3e812d6c4ec4bc31aa52"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -11,7 +11,7 @@
     {
       "id": "n8-cli",
       "path": "cli.json",
-      "sha256": "5a2560accd36cc115e6b55acc0fab9c45c2dd73105cb966d2f7edcd72eee29a2",
+      "sha256": "4b39484aee2820ad79595dfc375687b8231d5cd0f2f982b25359dd43f79cf953",
       "anchors": [
         "plan2:AM-22",
         "plan2:AM-24",
@@ -315,7 +315,7 @@
     {
       "id": "n8-recall-gate",
       "path": "vectors/recall-gate.json",
-      "sha256": "bcf7b2e0d436c968b8e9eace0544d0a2d498462cd81d29c6f361a969958a2dc3",
+      "sha256": "634b3e8a426a32cec7f78741467f440990cd5b3be3930c47a79e5b95a0506de6",
       "anchors": [
         "plan2:RV-81",
         "plan2:RV-86",
@@ -340,7 +340,7 @@
     {
       "id": "n8-recall-output",
       "path": "vectors/recall-output.json",
-      "sha256": "71ca6067657ba430281c542cab524607c6699dad292fc70e38e9a13cf557d8f7",
+      "sha256": "29eb6120cb25c053a5b3c50a550da80baf6ef5e36d2bfa003fb0811841e149d0",
       "anchors": [
         "plan2:ER-15",
         "plan2:AM-54",
@@ -506,7 +506,7 @@
   "pending": [
     {
       "id": "n8-P01",
-      "reason": "generic 以外各工具的 mcp-config 输出格式未收录",
+      "reason": "generic 以外各工具的 mcp-config 输出格式未收录；codex 已定的一项设置值见 cli.json 的 named_tool_settings",
       "blocked_by": "任务 plan2:P2-8；验收 plan2:A2-27"
     },
     {

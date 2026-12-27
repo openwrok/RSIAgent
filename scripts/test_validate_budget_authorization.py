@@ -4392,10 +4392,12 @@ VECTOR_NAMES = {
         "cases": """
             first_zero second_sums third_sums_later_rows_ignored mismatch_settled mismatch_reserve
             records_missing lower_than_previous_file part_not_in_releasing_file unpartitioned_null
-            unpartitioned_with_part partitioned_with_null other_series_file
+            unpartitioned_with_part partitioned_with_null other_series_file correction_of_reserve_row
+            correction_of_http_error_row correction_of_completed_row
         """,
         "integrity_cases": """
             duplicate_request_key request_seq_gap attempt_no_mixed authorization_file_missing
+            correction_row_zero_amount correction_row_http_error correction_row_http_error_nonzero
         """,
     },
     "ledger-readout-prior.json": {
@@ -4433,6 +4435,8 @@ VECTOR_NAMES = {
 VECTOR_CHECKS = {
     "arms_capacity": {"renewal_arms_capacity"},
     "authorization_file_missing": {"no authorization file"},
+    "correction_amount_zero": {"correction_amount_zero"},
+    "correction_terminal_http_error": {"correction_terminal_http_error"},
     "authorization_mismatch": {"ledger_readout_mismatch"},
     "attempt_no_mixed": {"different attempt_no"},
     "billing_scope_reused": {"duplicate_billing_scope"},
@@ -5052,12 +5056,50 @@ class VectorCoverageTests(unittest.TestCase):
             with self.subTest(case=case["name"]):
                 data, expected = case["input"], case["expected"]
                 known = {int(seq) for seq in data["parts_by_seq"]}
-                failures = vba.dispatch_integrity_failures(data["prior_dispatches"], known)
+                rows = data["prior_dispatches"]
+                try:
+                    # Older rows leave out keys a file must carry; correction rows are whole.
+                    if expected["failed_check"] in (None, "correction_amount_zero", "correction_terminal_http_error") \
+                            and any("corrects_request_seq" in r for r in rows):
+                        rows = vba.parse_dispatch_records("".join(json.dumps(r) + "\n" for r in rows).encode())
+                    failures = vba.dispatch_integrity_failures(rows, known)
+                except ValueError as exc:
+                    failures = [str(exc)]
                 self.assertEqual(not failures, expected["accepted"], failures)
                 if failures:
                     self.assertEqual(len(failures), 1, failures)
                     fragment, = VECTOR_CHECKS[expected["failed_check"]]
                     self.assertIn(fragment, failures[0])
+
+    def test_vector_correction_rows_are_read_from_a_file(self) -> None:
+        found = [c for c in read_vectors("dispatch-prior.json")["cases"] if c["name"].startswith("correction_of")]
+        self.assertEqual(len(found), 3)
+        for case in found:
+            with self.subTest(case=case["name"]):
+                raw = "".join(json.dumps(r) + "\n" for r in case["input"]["prior_dispatches"]).encode()
+                self.assertEqual(vba.dispatch_integrity_failures(vba.parse_dispatch_records(raw), {1}), [])
+
+    def test_a_correction_row_points_at_an_earlier_row_of_its_arm_run(self) -> None:
+        def failures(*rows: dict) -> list:
+            return vba.dispatch_integrity_failures(list(rows), {1})
+
+        def one(number: int, arm: str = "a", attempt: int = 0, **more) -> dict:
+            return row(1, 5, request_seq=number, arm_run_id=arm * 32, attempt_no=attempt, **more)
+
+        self.assertEqual(failures(one(0), one(1, corrects_request_seq=0)), [])
+        for name, rows in (
+            ("itself", (one(0), one(1, corrects_request_seq=1))),
+            ("a later row", (one(0, corrects_request_seq=1), one(1))),
+            ("a row further down the file", (one(1, corrects_request_seq=0), one(0))),
+            ("another arm run", (one(0), one(0, "b"), one(1, "b"), one(2, "a"), one(3, "a", corrects_request_seq=1),
+                                 one(1, "a"))),
+        ):
+            with self.subTest(name):
+                self.assertTrue(any("names no earlier row" in f for f in failures(*rows)), failures(*rows))
+        for value in (-1, "0", True, None):
+            with self.subTest(value=value):
+                line = json.dumps(one(1, corrects_request_seq=value)).encode() + b"\n"
+                self.assertRaises(ValueError, vba.parse_dispatch_records, line)
 
     def test_vector_recheck_is_not_the_validators(self) -> None:
         # The pack's note gives the re-read comparison to the reviewer's tool, not to
