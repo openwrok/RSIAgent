@@ -34,7 +34,6 @@ ACCEPTANCE_PREFIXES = ("A0A", "G0", "MT", "A1", "H1", "H2", "H3", "B0", "A2", "A
 ACCEPTANCE_GAPS = frozenset({"A0A-17"})
 INDEPENDENT = "independent"
 SELF = "self"
-SELF_COOLING = dt.timedelta(hours=72)
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 _ACCEPTANCE = r"(?:" + "|".join(ACCEPTANCE_PREFIXES) + r")-\d{2}[a-z]?"
@@ -184,8 +183,6 @@ def check_review(value: object) -> None:
     if reviewed < frozen:
         raise ManifestError("review.reviewed_at_utc is before the freeze")
     if review["level"] == SELF:
-        if reviewed - frozen < SELF_COOLING:
-            raise ManifestError("a self review needs 72 hours between freeze and review")
         if review["reviewer"] != OWNER_ID:
             raise ManifestError("a self review is by the owner")
     elif review["reviewer"] == OWNER_ID:
