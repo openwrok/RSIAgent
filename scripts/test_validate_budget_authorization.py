@@ -1640,7 +1640,10 @@ class ReauthorizationTests(_RepoCase):
         second = self.put(self.renew(first, "B-05", 2, settled=7, limit_usd_micros=5))
         self.put(self.renew(second, "B-05", 3, settled=6, limit_usd_micros=5))
         self.records("reports/budget/B-05", [row(1, 6)])
-        self.assert_rejected("settled_below_previous")
+        # The third file is right; the second declared too much and is superseded.
+        self.assert_accepted()
+        self.records("reports/budget/B-05", [row(1, 8)])
+        self.assert_rejected("prior_totals")
 
     def test_cumulative_amount_over_line_cap(self) -> None:
         cap = vba.BUDGET_LINE_CAPS["B-05"]
@@ -3604,7 +3607,7 @@ class CorrectionAndRerunTests(_LedgerCase):
         body = {
             "schema": "rsia.meta_registration_supplement.v1",
             "registration_id": registration_id,
-            "supplements": hashlib.sha256(original).hexdigest(),
+            "supplements": digest_of(json.loads(original)),
             "replaces_trial_id": f"a4-trial-{stream_seq}",
             "stream": {
                 "stream_seq": stream_seq, "trial_id": f"{prefix}-trial", "s0_template_digest": HEX_A,
@@ -4099,17 +4102,38 @@ class RegistrationDigestTests(CorrectionAndRerunTests):
         self.reading(first, self.roots(), settled=0, open_reserve=0)
         return first
 
-    def test_both_named_digests_must_match(self) -> None:
-        for name, digest in (
-            ("canonical", lambda raw: digest_of(json.loads(raw))),
-            ("file bytes", lambda raw: hashlib.sha256(raw).hexdigest()),
+    def test_the_canonical_digest_names_the_original(self) -> None:
+        for name, digest, expected in (
+            ("canonical", lambda raw: digest_of(json.loads(raw)), True),
+            ("file bytes", lambda raw: hashlib.sha256(raw).hexdigest(), False),
         ):
             with self.subTest(name):
                 first = self.indented_original()
                 raw = (self.root / f"eval/registrations/{self.REG}.json").read_bytes()
                 self.supplement(supplements=digest(raw))
                 self.rerun(first)
-                self.assert_rejected("supplement_registration_not_authorizable")
+                if expected:
+                    self.assert_accepted()
+                else:
+                    self.assert_rejected("supplement_registration_not_authorizable")
+
+    def test_an_original_changed_in_one_value_is_not_the_named_one(self) -> None:
+        first = self.indented_original()
+        path = self.root / f"eval/registrations/{self.REG}.json"
+        self.supplement(supplements=digest_of(json.loads(path.read_text())))
+        changed = json.loads(path.read_text())
+        changed["streams"][0]["trial_id"] += "x"
+        write_jcs(path, changed)
+        self.rerun(first)
+        self.assert_rejected("supplement_registration_not_authorizable")
+
+    def test_an_original_without_a_canonical_digest_is_never_named(self) -> None:
+        first = self.indented_original()
+        path = self.root / f"eval/registrations/{self.REG}.json"
+        self.supplement(supplements=None)
+        write_json(path, dict(json.loads(path.read_text()), note=1.5))
+        self.rerun(first)
+        self.assert_rejected("supplement_registration_not_authorizable")
 
 
 # Only the digest tests above; the inherited ones already run in their own class.
@@ -4148,12 +4172,18 @@ class CorrectionLimitTests(_LedgerCase):
                 self.pair(**overrides)
                 self.assert_rejected("b14_correction_mismatch")
 
-    def test_a_wrong_price_digest_still_fails_the_run(self) -> None:
+    def test_a_wrong_price_digest_of_an_unused_file_is_corrected(self) -> None:
         write_jcs(self.root / "eval/registrations/a4-20270801-a.json", meta_registration("a4-20270801-a"))
         first = self.put(b14_doc(price_snapshot_sha256=HEX_A), seed=False)
         self.put(self.renew(first, "B-14", 2, settled=0, price_snapshot_sha256=BAL_SHA), renewal=True)
-        report = self.assert_rejected("price_snapshot_sha256_mismatch")
-        self.assertNotIn("b14_correction_mismatch", self.codes(report))
+        report = self.assert_accepted()
+        self.assertEqual(report["superseded_faults"], [
+            {"path": "eval/budget/budget-auth-a4.json", "codes": ["price_snapshot_sha256_mismatch"],
+             "spent_usd_micros": 0, "not_checked": ["corrected_file_usage"]}
+        ])
+        first = next(e for e in report["files"] if e["authorization_seq"] == 1)
+        self.assertIn("corrected_file_usage", first["not_checked"])
+        self.assertIn("superseded_faults_revocation", report["not_checked"])
 
 
 class BoundaryInputTests(_LedgerCase):
@@ -4253,6 +4283,369 @@ class MutationGapTests(_LedgerCase):
         newest = next(e for e in report["files"] if e["authorization_seq"] == 2)
         self.assertEqual(newest["c_cap_check"], "exceeds_main")
         cases.doCleanups()
+
+
+# ----------------------------------------------------------------------
+# What no longer matters about a revoked, superseded file.
+# ----------------------------------------------------------------------
+class SupersededToleranceTests(_LedgerCase):
+    VERIFY = "--verify-git-commit"
+    F1 = "eval/budget/budget-auth-a1-gold.json"
+    F2 = "eval/budget/budget-auth-a1-gold-s2.json"
+    F3 = "eval/budget/budget-auth-a1-gold-s3.json"
+    T1, T2 = "2027-06-02T00:00:00Z", "2027-06-03T00:00:00Z"
+    ROWS = "reports/budget/B-05"
+    say = SupersededFileRepairTests.say
+
+    def entry(self, report: dict, rel: str) -> dict:
+        return next(e for e in report["files"] if e["path"] == rel)
+
+    def listed(self, report: dict) -> list:
+        return [(f["path"], f["codes"], f["spent_usd_micros"]) for f in report["superseded_faults"]]
+
+    def over_cap(self) -> FakeGitHub:
+        github = self.git_repo(None)
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=vba.BUDGET_LINE_CAPS["B-05"] + 1))
+        self.commit()
+        self.put(self.renew(first, "B-05", 2, settled=0, limit_usd_micros=100))
+        self.records(self.ROWS, [])
+        self.commit(self.T1)
+        return github
+
+    def test_a_revoked_over_cap_file_is_repaired_by_the_next(self) -> None:
+        github = self.over_cap()
+        offline = self.assert_accepted()
+        self.assertEqual(self.listed(offline), [(self.F1, ["limit_exceeds_line_cap"], 0)])
+        self.assertIn("superseded_faults_revocation", offline["not_checked"])
+        self.assertIn("superseded_faults_revocation", self.entry(offline, self.F1)["not_checked"])
+        self.say(github, ("revoke", self.F1), ("approve", self.F2))
+        report = self.assert_accepted(self.VERIFY)
+        self.assertEqual(self.listed(report), [(self.F1, ["limit_exceeds_line_cap"], 0)])
+        self.assertNotIn("superseded_faults_revocation", report["not_checked"])
+        # Naming the newest file gives the verdict of the whole series.
+        named = self.assert_accepted(self.VERIFY, str(self.root / self.F2))
+        self.assertEqual(self.listed(named), self.listed(report))
+        self.assert_rejected("limit_exceeds_line_cap", self.VERIFY, str(self.root / self.F1))
+
+    def test_without_the_revocation_the_fault_refuses(self) -> None:
+        github = self.over_cap()
+        self.say(github, ("approve", self.F1), ("approve", self.F2))
+        report = self.assert_rejected("limit_exceeds_line_cap", self.VERIFY)
+        self.assertEqual(report["superseded_faults"], [])
+
+    def test_a_revocation_without_a_next_file_refuses(self) -> None:
+        github = self.git_repo(None)
+        self.put(make_valid_doc("B-05", limit_usd_micros=vba.BUDGET_LINE_CAPS["B-05"] + 1))
+        self.commit()
+        self.say(github, ("revoke", self.F1))
+        self.assert_rejected("limit_exceeds_line_cap", self.VERIFY)
+        self.assert_rejected("limit_exceeds_line_cap")
+
+    def test_the_next_file_must_itself_be_faultless(self) -> None:
+        cap = vba.BUDGET_LINE_CAPS["B-05"]
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=cap + 10))
+        self.records(self.ROWS, [row(1, cap - 1)])
+        second = self.renew(first, "B-05", 2, settled=cap - 1, limit_usd_micros=1)
+        path = self.put(second)
+        self.assert_accepted()
+        write_json(path, dict(second, limit_usd_micros=2))
+        report = self.assert_rejected("cumulative_cap")
+        self.assertIn("limit_exceeds_line_cap", self.codes(report))
+        self.assertEqual(report["superseded_faults"], [])
+
+    def test_the_next_file_must_recompute_the_totals(self) -> None:
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=vba.BUDGET_LINE_CAPS["B-05"] + 1))
+        self.put(self.renew(first, "B-05", 2, settled=0, limit_usd_micros=100))
+        report = self.assert_rejected("dispatch_records_missing")
+        self.assertIn("limit_exceeds_line_cap", self.codes(report))
+
+    def overdeclared(self, spent: int) -> None:
+        github = self.git_repo(None)
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=1000))
+        self.records(self.ROWS, [row(1, spent)])
+        self.commit()
+        second = self.put(self.renew(first, "B-05", 2, settled=10, limit_usd_micros=100))
+        self.commit(self.T1)
+        self.put(self.renew(second, "B-05", 3, settled=7, limit_usd_micros=100))
+        self.commit(self.T2)
+        self.say(github, ("approve", self.F1), ("revoke", self.F2), ("approve", self.F3))
+
+    def test_an_overstated_total_does_not_hold_the_next_file_down(self) -> None:
+        self.overdeclared(7)
+        report = self.assert_accepted(self.VERIFY)
+        self.assertEqual(self.listed(report), [(self.F2, ["prior_totals"], 0)])
+        self.assertEqual(self.entry(report, self.F3)["prior_totals_source"], "dispatch_records")
+
+    def test_the_next_file_may_not_understate_what_was_spent(self) -> None:
+        self.overdeclared(8)
+        report = self.assert_rejected("prior_totals", self.VERIFY)
+        self.assertIn("settled_below_previous", self.codes(report))
+        self.assertEqual(report["superseded_faults"], [])
+
+    def test_a_total_below_a_file_that_was_not_revoked_stays_refused(self) -> None:
+        github = self.git_repo(None)
+        previous = self.put(make_valid_doc("B-05", limit_usd_micros=1000))
+        self.records(self.ROWS, [row(1, 7)])
+        self.commit()
+        for seq, total in ((2, 20), (3, 30), (4, 7)):
+            previous = self.put(self.renew(previous, "B-05", seq, settled=total, limit_usd_micros=100))
+            self.commit()
+        rels = [self.F1, self.F2, self.F3, "eval/budget/budget-auth-a1-gold-s4.json"]
+        self.say(github, ("approve", rels[0]), ("approve", rels[1]), ("revoke", rels[2]), ("approve", rels[3]))
+        report = self.assert_rejected("settled_below_previous", self.VERIFY)
+        self.assertEqual(report["superseded_faults"], [])
+
+    def test_a_row_that_arrives_late_can_be_told(self) -> None:
+        github = self.git_repo(None)
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=1000))
+        self.records(self.ROWS, [row(1, 7)])
+        self.commit()
+        second = self.put(self.renew(first, "B-05", 2, settled=7, limit_usd_micros=100))
+        self.commit(self.T1)
+        self.records(self.ROWS, [row(1, 7), row(1, 5)])
+        self.put(self.renew(second, "B-05", 3, settled=12, limit_usd_micros=100))
+        self.commit(self.T2)
+        self.assert_accepted()
+        self.say(github, ("approve", self.F1), ("revoke", self.F2), ("approve", self.F3))
+        report = self.assert_accepted(self.VERIFY)
+        self.assertEqual([f[0] for f in self.listed(report)], [self.F2])
+        self.assertIn("dispatch_records_late", self.listed(report)[0][1])
+
+    def test_a_removed_row_is_not_tolerated(self) -> None:
+        self.git_repo(None)
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=1000))
+        self.records(self.ROWS, [row(1, 7), row(1, 5)])
+        self.commit()
+        second = self.put(self.renew(first, "B-05", 2, settled=12, limit_usd_micros=100))
+        self.commit(self.T1)
+        self.records(self.ROWS, [row(1, 7)])
+        self.put(self.renew(second, "B-05", 3, settled=7, limit_usd_micros=100))
+        self.commit(self.T2)
+        self.assert_rejected("spend_record_rewritten", "--check-history", "HEAD")
+
+    def late_reading(self, third_declares: int) -> list:
+        github = self.git_repo(None)
+        engine = {"limit_usd_micros": 100_000_000}
+        first = self.put(make_valid_doc("B-10", billing_scope="a3:e1", **engine))
+        self.commit()
+        second = self.put(self.renew(first, "B-10", 2, settled=0, billing_scope="a3:e2", **engine))
+        self.commit(self.T1)
+        self.reading(first, [ledger_root("a3:e1", 100_000_000, spent=7)], settled=7, open_reserve=0,
+                     read_at_utc=self.T2)
+        self.reading(second, [ledger_root("a3:e2", 1)], settled=0, open_reserve=0, read_at_utc=self.T2)
+        third = self.put(self.renew(second, "B-10", 3, settled=third_declares, billing_scope="a3:e3",
+                                    authorized_at_utc=self.T2, **engine))
+        self.commit(self.T2)
+        rels = [p.relative_to(self.root).as_posix() for p in (first, second, third)]
+        self.say(github, ("approve", rels[0]), ("revoke", rels[1]), ("approve", rels[2]))
+        return rels
+
+    def test_a_reading_that_arrives_late_can_be_told(self) -> None:
+        rels = self.late_reading(7)
+        report = self.assert_accepted(self.VERIFY)
+        self.assertEqual([(f[0], f[2]) for f in self.listed(report)], [(rels[1], 0)])
+        self.assertEqual(self.entry(report, rels[2])["prior_totals_source"], "ledger_readouts")
+
+    def test_a_late_reading_still_has_to_be_counted(self) -> None:
+        self.late_reading(0)
+        self.assert_rejected("ledger_prior_totals", self.VERIFY)
+
+    def test_a_wrong_price_is_refused_once_anything_was_spent(self) -> None:
+        # plan2:D-121 B-14: the registration names the price its authorization must cite.
+        cases = CorrectionAndRerunTests("test_correction_faults")
+        cases.setUp()
+        first = cases.first(price_snapshot_sha256=HEX_A)
+        cases.reading(first, cases.roots(5), settled=5, open_reserve=0)
+        cases.supplement()
+        cases.rerun(first, settled=5)
+        report = cases.scan()[1]
+        self.assertIn("price_snapshot_sha256_mismatch", self.codes(report))
+        self.assertEqual(report["superseded_faults"], [])
+        cases.doCleanups()
+
+    def test_a_faulty_original_is_not_copied_by_a_rerun(self) -> None:
+        cases = CorrectionAndRerunTests("test_correction_faults")
+        cases.setUp()
+        first = cases.first(limit_usd_micros=250_000_001)
+        cases.reading(first, cases.roots(), settled=0, open_reserve=0)
+        cases.supplement()
+        cases.rerun(first)
+        report = cases.scan()[1]
+        self.assertIn("supplement_registration_not_authorizable", self.codes(report))
+        self.assertFalse(report["valid"])
+        cases.doCleanups()
+
+    def test_only_the_listed_faults_are_set_aside(self) -> None:
+        price = sorted(vba.SUPERSEDED_PRICE_FAULTS)
+        refused = [
+            "price_snapshot_missing", "dispatch_records_missing", "ledger_readout_missing",
+            "flagship_manifest_unavailable", "flagship_manifest_approval", "invalid_flagship_manifest",
+            "renewal_used_amounts_unavailable", "renewal_capacity_unavailable", "approval_missing",
+            "approval_edited", "approval_malformed", "invalid_json", "unknown_budget_line",
+            "invalid_registration_id", "non_canonical_path", "seq_contiguous", "single_effective",
+            "supersedes_digest", "series_mismatch", "billing_scope_registration_mismatch",
+            "duplicate_billing_scope", "invalid_billing_scopes", "invalid_dispatch_record",
+            "part_not_in_authorization", "ledger_readout_totals", "ledger_root_not_stopped",
+            "ledger_scope_mismatch", "invalid_ledger_readout", "ledger_readout_of_corrected_file",
+            "b14_registration_reused", "b14_correction_mismatch", "invalid_supplement_registration",
+            "supplement_registration_not_authorizable", "supplement_stream_reused", "spend_record_rewritten",
+            "authorization_history_rewritten", "a_code_nobody_listed_yet",
+        ]
+        for code_name, unused, tolerated in (
+            [(c, unused, True) for c in sorted(vba.SUPERSEDED_VALUE_FAULTS) for unused in (True, False)]
+            + [(c, True, True) for c in price]
+            + [(c, False, False) for c in price]
+            + [(c, True, False) for c in refused]
+        ):
+            with self.subTest(code_name, unused=unused):
+                found, old = self.judge(code_name, unused=unused)
+                self.assertEqual((bool(found), old["valid"]), (tolerated, tolerated))
+        # Each tolerated code is refused again when one condition fails.
+        for code_name in sorted(vba.SUPERSEDED_VALUE_FAULTS) + price:
+            for name, how in (
+                ("not revoked", {"approvals_read": True}),
+                ("checked file at fault", {"top_errors": [{"code": code_name, "message": "x"}]}),
+                ("totals not recomputed", {"top_source": "unverified"}),
+                ("low limit that counts", {"low_limits": {"old"}}),
+            ):
+                with self.subTest(code_name, why=name):
+                    found, old = self.judge(code_name, **how)
+                    self.assertEqual((found, old["valid"]), ([], False))
+
+    def judge(self, code_name: str, *, unused: bool = True, approvals_read: bool = False,
+              top_errors: list | None = None, top_source: str = "dispatch_records",
+              low_limits: set | None = None) -> tuple:
+        docs = {
+            "old": make_valid_doc("B-05"),
+            "new": make_valid_doc("B-05", authorization_seq=2, supersedes_authorization_sha256=HEX_A,
+                                  prior_settled_usd_micros=0, prior_open_reserve_usd_micros=0),
+        }
+        results = [
+            {"path": "old", "effective": False, "valid": False,
+             "errors": [{"code": code_name, "message": "x", "source": "old"}],
+             "superseded_faults": [], "superseded_approval": None, "prior_totals_source": "first"},
+            {"path": "new", "effective": True, "valid": not top_errors, "errors": list(top_errors or []),
+             "superseded_faults": [], "superseded_approval": None, "prior_totals_source": top_source},
+        ]
+        found = vba._apply_superseded_approval(
+            results, list(docs.items()), {}, {"old", "new"}, [], approvals_read=approvals_read,
+            usage={"old": vba._Usage(0 if unused else 1, unused)}, low_limits=low_limits or set(), supplemented={})
+        return found, results[0]
+
+    def test_a_row_or_a_reading_total_means_the_file_was_used(self) -> None:
+        docs = [("a", make_valid_doc("B-05"))]
+        for rows, unused in (([], True), ([row(2, 5)], True), ([row(1, 0)], False), ([row(1, 1)], False)):
+            with self.subTest(rows=len(rows), unused=unused):
+                self.records(self.ROWS, rows)
+                found = vba._file_usage(vba._series_groups(docs), root=self.root, commit=None)
+                self.assertIs(found["a"].unused, unused)
+        first = self.put(make_valid_doc("B-10", billing_scope="a3:e1", limit_usd_micros=100))
+        engine = [("b", json.loads(first.read_text()))]
+        for settled, open_reserve, unused in ((0, 0, True), (1, 0, False), (0, 1, False)):
+            with self.subTest(settled=settled, open_reserve=open_reserve):
+                self.reading(first, [ledger_root("a3:e1", 100)], settled=settled, open_reserve=open_reserve)
+                found = vba._file_usage(vba._series_groups(engine), root=self.root, commit=None)
+                self.assertIs(found["b"].unused, unused)
+
+    def test_a_low_limit_is_below_one_or_below_the_registration(self) -> None:
+        def low(doc: dict) -> bool:
+            return vba._limit_written_low(doc, root=self.root, commit=None)
+
+        for total, expected in ((0, True), (1, False)):
+            self.assertIs(low(make_valid_doc("B-10", billing_scope="s", limit_usd_micros=total)), expected)
+        write_jcs(self.root / "eval/registrations/a4-20270801-a.json", meta_registration())
+        good = b14_doc()
+        self.assertFalse(low(good))
+        for delta, expected in ((-1, True), (1, False)):
+            with self.subTest(delta=delta):
+                self.assertIs(low(dict(good, limit_usd_micros=good["limit_usd_micros"] + delta)), expected)
+                items = [dict(item) for item in good["billing_scopes"]]
+                items[0]["limit_usd_micros"] += delta
+                self.assertIs(low(dict(good, billing_scopes=items)), expected)
+                part = [dict(item) for item in good["parts"]]
+                part[0]["limit_usd_micros"] += delta
+                self.assertIs(low(dict(good, parts=part)), expected)
+
+    def test_a_rerun_is_held_to_the_limits_of_its_original_not_its_totals(self) -> None:
+        for code_name, copied in (("prior_totals", True), ("ledger_prior_totals", True),
+                                  ("authorized_at_after_commit", True), ("registration_budget_mismatch", False),
+                                  ("billing_scope_split_mismatch", False), ("limit_exceeds_line_cap", False)):
+            with self.subTest(code_name):
+                docs = {
+                    "old": make_valid_doc("B-14"),
+                    "new": make_valid_doc("B-14", authorization_seq=2, registration_id="a4-rerun",
+                                          supersedes_authorization_sha256=HEX_A,
+                                          prior_settled_usd_micros=0, prior_open_reserve_usd_micros=0),
+                }
+                results = [
+                    {"path": "old", "effective": False, "valid": False,
+                     "errors": [{"code": code_name, "message": "x", "source": "old"}],
+                     "superseded_faults": [], "superseded_approval": None, "prior_totals_source": "first"},
+                    {"path": "new", "effective": True, "valid": True, "errors": [],
+                     "superseded_faults": [], "superseded_approval": None,
+                     "prior_totals_source": "ledger_readouts"},
+                ]
+                vba._apply_superseded_approval(
+                    results, list(docs.items()), {}, {"old", "new"}, [], approvals_read=False, usage={},
+                    low_limits=set(), supplemented={"new": docs["old"]["registration_id"]})
+                self.assertEqual(results[1]["valid"], copied)
+
+    def test_a_row_recorded_too_low_and_made_up_can_be_told(self) -> None:
+        github = self.git_repo(None)
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=1000))
+        self.records(self.ROWS, [row(1, 30)])
+        self.commit()
+        second = self.put(self.renew(first, "B-05", 2, settled=30, limit_usd_micros=100))
+        self.commit(self.T1)
+        self.records(self.ROWS, [row(1, 30), row(1, 270, corrects_request_seq=0)])
+        third = self.renew(second, "B-05", 3, settled=300, limit_usd_micros=100)
+        path = self.put(third)
+        self.commit(self.T2)
+        self.say(github, ("approve", self.F1), ("revoke", self.F2), ("approve", self.F3))
+        self.assert_accepted(self.VERIFY)
+        write_json(path, dict(third, prior_settled_usd_micros=30))
+        self.assert_rejected("prior_totals")
+
+    def test_offline_the_newest_file_stays_red(self) -> None:
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=100))
+        self.records(self.ROWS, [])
+        self.put(self.renew(first, "B-05", 2, settled=0, limit_usd_micros=vba.BUDGET_LINE_CAPS["B-05"] + 1))
+        report = self.assert_rejected("limit_exceeds_line_cap")
+        self.assertEqual(report["superseded_faults"], [])
+
+    def low_b14(self, **root_changes) -> dict:
+        """A first B-14 file below its registration, read, then another registration."""
+        cases = CorrectionAndRerunTests("test_correction_faults")
+        cases.setUp()
+        self.addCleanup(cases.doCleanups)
+        items = scope_items(216_000_000, 34_000_000)
+        for item in items[-3:]:
+            item["limit_usd_micros"] -= 1
+        holdout = sum(item["limit_usd_micros"] for item in items[-3:])
+        first = cases.first(limit_usd_micros=216_000_000 + holdout, billing_scopes=items,
+                            parts=parts_of(search=216_000_000, holdout_meta=holdout))
+        roots = [ledger_root(i["billing_scope"], i["limit_usd_micros"]) for i in items]
+        if root_changes.get("basis") == "full_limit":
+            roots[0] = full_root(items[0]["billing_scope"], items[0]["limit_usd_micros"])
+        else:
+            roots[0].update(root_changes)
+        spent = roots[0]["full_limit_counted_micros"] or 0
+        cases.reading(first, roots, settled=0, open_reserve=spent)
+        cases.register("a4-b", "a4b")
+        cases.put(cases.renew(first, "B-14", 2, settled=0, reserve=spent, registration_id="a4-b",
+                              limit_usd_micros=250_000_000 - spent,
+                              billing_scopes=scope_items(216_000_000, 34_000_000, "a4b")), renewal=True)
+        return cases.scan()[1]
+
+    def test_a_low_b14_limit_needs_a_reading_taken_from_the_ledger(self) -> None:
+        report = self.low_b14()
+        self.assertIn("registration_budget_mismatch",
+                      {c for f in report["superseded_faults"] for c in f["codes"]})
+        for name, changes in (("amended", {"limit_amend_count": 1}), ("full limit", {"basis": "full_limit"})):
+            with self.subTest(name):
+                refused = self.low_b14(**changes)
+                self.assertEqual(refused["superseded_faults"], [])
+                self.assertIn("registration_budget_mismatch", self.codes(refused))
 
 
 if __name__ == "__main__":
