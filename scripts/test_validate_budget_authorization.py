@@ -3990,6 +3990,22 @@ class RecordHistoryTests(_LedgerCase):
                 self.commit()
                 self.assertEqual(self.history(), {self.CODE})
 
+    def test_rows_may_not_be_replaced_by_deleting_or_renaming_first(self) -> None:
+        for name, take_away in (("deleted", lambda p: p.unlink()),
+                                ("renamed", lambda p: p.rename(p.with_name("old.jsonl")))):
+            for commits in (2, 3):
+                with self.subTest(name, commits=commits):
+                    self.setUp()
+                    path = self.committed_rows()
+                    take_away(path)
+                    self.commit()
+                    if commits == 3:
+                        write_json(self.root / "note.json", {})
+                        self.commit()
+                    self.records("reports/budget/B-05", [row(1, 6)])
+                    self.commit()
+                    self.assertEqual(self.history(), {self.CODE})
+
     def test_a_row_without_its_newline_may_not_be_extended(self) -> None:
         path = self.committed_rows()
         path.write_bytes(path.read_bytes() + b'{"a":1}')
