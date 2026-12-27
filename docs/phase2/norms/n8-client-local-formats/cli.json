@@ -171,7 +171,7 @@
           "notices_max_bytes": 1024,
           "skills_max_utf16_units": 4400,
           "memory_max_bytes": 4096,
-          "counted": "三段标签与段间换行，不含外层 JSON",
+          "counted": "算上三段的标签和段与段间的换行；最外层那个 JSON 不算",
           "full_total_utf16_units": 9907,
           "cut_or_drop_by_remaining": false
         },
