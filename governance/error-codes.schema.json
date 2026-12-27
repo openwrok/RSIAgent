@@ -1,0 +1,839 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "rsia error code registry",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "codes"
+  ],
+  "properties": {
+    "codes": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/row"
+      },
+      "allOf": [
+        {
+          "contains": {
+            "type": "object",
+            "required": [
+              "case_group"
+            ],
+            "properties": {
+              "case_group": {
+                "const": "same_key_different_payload"
+              }
+            }
+          },
+          "minContains": 7,
+          "maxContains": 7
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "http_status",
+        "condition",
+        "interfaces"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)?(?![\\s\\S])",
+          "maxLength": 64
+        },
+        "http_status": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "enum": [
+                400,
+                401,
+                403,
+                404,
+                409,
+                410,
+                413,
+                429,
+                502,
+                503,
+                504
+              ]
+            },
+            {
+              "type": "string",
+              "enum": [
+                "none"
+              ]
+            }
+          ]
+        },
+        "condition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "interfaces": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "case_group": {
+          "const": "same_key_different_payload"
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "scope": {
+          "const": "extra"
+        },
+        "details": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "invalid_input"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/invalid_inputDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "memory_capacity_exceeded"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/capacityDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "parent_release_unusable"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/parent_release_unusableDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "step_inputs_mismatch"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/step_inputs_mismatchDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "lineage_limit_exceeded"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/lineage_limit_exceededDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "dev_channel_subject_not_pending"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/dev_channel_subject_not_pendingDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "formal_state_conflict"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/formal_state_conflictDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "delivery_surface_missing"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/delivery_surface_missingDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "delivery_surface_not_current"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/delivery_surface_not_currentDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "delivery_surface_incompatible"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/delivery_surface_incompatibleDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "conflict"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/conflictDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "capacity_conflict"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": {
+                "$ref": "#/$defs/capacity_conflictDetails"
+              }
+            },
+            "required": [
+              "details"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "not": {
+                  "enum": [
+                    "invalid_input",
+                    "memory_capacity_exceeded",
+                    "parent_release_unusable",
+                    "step_inputs_mismatch",
+                    "lineage_limit_exceeded",
+                    "dev_channel_subject_not_pending",
+                    "formal_state_conflict",
+                    "delivery_surface_missing",
+                    "delivery_surface_not_current",
+                    "delivery_surface_incompatible",
+                    "conflict",
+                    "capacity_conflict"
+                  ]
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "details": false
+            }
+          }
+        }
+      ]
+    },
+    "capacityDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "integer_fields",
+        "limit_name"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "limit_name",
+            "used",
+            "limit",
+            "delta"
+          ]
+        },
+        "integer_fields": {
+          "const": [
+            "used",
+            "limit",
+            "delta"
+          ]
+        },
+        "limit_name": {
+          "type": "array",
+          "minItems": 12,
+          "maxItems": 12,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "bank_count",
+              "active_records_shared",
+              "active_records_session",
+              "records_total",
+              "diff_events",
+              "snapshots_live",
+              "snapshots_total",
+              "promotions",
+              "ingests",
+              "recall_receipts",
+              "acceptances",
+              "policy_enablements"
+            ]
+          }
+        }
+      }
+    },
+    "invalid_inputDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "optional",
+        "shapes"
+      ],
+      "properties": {
+        "optional": {
+          "const": true
+        },
+        "shapes": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "required",
+                "limit_name"
+              ],
+              "properties": {
+                "required": {
+                  "const": [
+                    "limit_name",
+                    "limit",
+                    "actual"
+                  ]
+                },
+                "limit_name": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "uniqueItems": true,
+                  "items": {
+                    "enum": [
+                      "step_sources",
+                      "reflection_batch_traces"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "required"
+              ],
+              "properties": {
+                "required": {
+                  "const": [
+                    "field"
+                  ]
+                }
+              }
+            }
+          ],
+          "items": false
+        }
+      }
+    },
+    "parent_release_unusableDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "reason"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "release_id",
+            "reason"
+          ]
+        },
+        "reason": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "release_parent_unsupported",
+              "source_revoked",
+              "profile_changed",
+              "repromotion_required"
+            ]
+          }
+        }
+      }
+    },
+    "step_inputs_mismatchDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "field",
+        "reason"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "field"
+          ]
+        },
+        "field": {
+          "type": "array",
+          "minItems": 12,
+          "maxItems": 12,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "control_sources",
+              "control_stage_plan",
+              "development_tasks",
+              "parent",
+              "edit_template.<字段名>",
+              "s0_template.<字段名>",
+              "control_billing_scope",
+              "improver_patch",
+              "policy",
+              "model_digest",
+              "control_evaluator",
+              "source_selection"
+            ]
+          }
+        },
+        "reason": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "kind_not_allowed",
+              "not_found",
+              "profile_mismatch"
+            ]
+          }
+        }
+      }
+    },
+    "lineage_limit_exceededDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "limit_name"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "limit_name",
+            "limit",
+            "actual"
+          ]
+        },
+        "limit_name": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "lineage_depth",
+              "lineage_sources"
+            ]
+          }
+        }
+      }
+    },
+    "dev_channel_subject_not_pendingDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "unknown_value"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "producer_job_state"
+          ]
+        },
+        "unknown_value": {
+          "const": "unknown"
+        }
+      }
+    },
+    "formal_state_conflictDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "state"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "state"
+          ]
+        },
+        "state": {
+          "type": "array",
+          "minItems": 29,
+          "maxItems": 29,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "reserved",
+              "running",
+              "ready_for_final",
+              "stop_requested",
+              "draining",
+              "early_stopped",
+              "complete_batch",
+              "invalid",
+              "candidate_absent",
+              "candidate_digest_mismatch",
+              "candidate_not_pending",
+              "candidate_foreign_proposer",
+              "stage_content_not_accepted",
+              "root_has_formal_control",
+              "root_call_open",
+              "root_unresolved",
+              "lease_expiring",
+              "call_uncertain",
+              "root_pricing_mismatch",
+              "ticket_unfinishable",
+              "pointer_moved",
+              "profile_version_not_next",
+              "registration_not_latest",
+              "registration_stale",
+              "registration_chain_broken",
+              "source_lineage_unreadable",
+              "seal_missing",
+              "cost_missing",
+              "profile_registration_mismatch"
+            ]
+          }
+        }
+      }
+    },
+    "delivery_surface_missingDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "cause"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "cause"
+          ]
+        },
+        "cause": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "no_reference",
+              "record_absent",
+              "record_unreadable"
+            ]
+          }
+        }
+      }
+    },
+    "delivery_surface_not_currentDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "cause"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "cause"
+          ]
+        },
+        "cause": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "profile_id_differs",
+              "not_selected"
+            ]
+          }
+        }
+      }
+    },
+    "delivery_surface_incompatibleDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "cause"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "cause"
+          ]
+        },
+        "cause": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "capabilities_differ",
+              "multiple_references",
+              "host_not_v3"
+            ]
+          }
+        }
+      }
+    },
+    "conflictDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "optional",
+        "required",
+        "integer_fields"
+      ],
+      "properties": {
+        "optional": {
+          "const": true
+        },
+        "required": {
+          "const": [
+            "item",
+            "used",
+            "limit",
+            "delta"
+          ]
+        },
+        "integer_fields": {
+          "const": [
+            "used",
+            "limit",
+            "delta"
+          ]
+        }
+      }
+    },
+    "capacity_conflictDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "integer_fields"
+      ],
+      "properties": {
+        "required": {
+          "const": [
+            "item",
+            "used",
+            "limit",
+            "delta"
+          ]
+        },
+        "integer_fields": {
+          "const": [
+            "used",
+            "limit",
+            "delta"
+          ]
+        }
+      }
+    }
+  }
+}

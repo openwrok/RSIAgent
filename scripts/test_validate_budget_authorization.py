@@ -4009,7 +4009,8 @@ class RecordHistoryTests(_LedgerCase):
         self.commit()
         path.write_bytes(path.read_bytes() + b"2\n")
         self.commit()
-        self.assertEqual(self.history(), {self.CODE})
+        # The row so completed is not a record either.
+        self.assertEqual(self.history(), {self.CODE, "invalid_dispatch_record"})
 
     def test_changes_on_a_branch_before_its_merge_do_not_count(self) -> None:
         self.git_repo(None)
@@ -5126,6 +5127,59 @@ class RefusedOnEntryTests(_LedgerCase):
         self.put(make_valid_doc("B-05"))
         self.records(self.ROWS, [row(1, 7)])
         self.assert_accepted()
+
+    def history_of(self) -> set:
+        self.commit()
+        return self.codes(self.scan("--check-history", "HEAD")[1])
+
+    def test_the_history_check_refuses_a_last_row_without_its_newline(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        path = self.records(self.ROWS, [row(1, 7)])
+        self.assertEqual(self.history_of(), set())
+        path.write_bytes(path.read_bytes().rstrip(b"\n"))
+        # Only the last commit counts here, so the history rule itself has nothing to say.
+        self.git("checkout", "-q", "--orphan", "other")
+        self.assertIn("invalid_dispatch_record", self.history_of())
+
+    def test_the_history_check_refuses_records_without_authorization(self) -> None:
+        code_name = "record_without_authorization"
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.put(make_valid_doc("B-10", billing_scope="a3:e1", limit_usd_micros=100))
+        self.records(self.ROWS, [row(1, 7)])
+        empty = self.records("reports/experiments/nobody", [])
+        write_json(self.root / "reports/budget/B-10/ledger-readout-s1.json", {})
+        self.assertEqual(self.history_of(), set())
+        for number, (rel, content) in enumerate((
+            ("reports/experiments/nobody/dispatches.jsonl", [row(1, 7)]),
+            ("reports/gate0/g0-none/dispatches.jsonl", [row(1, 7)]),
+            (f"{self.ROWS}/dispatches.jsonl", [row(1, 7), row(2, 1)]),  # no second file
+            ("reports/budget/B-10/ledger-readout-s2.json", {}),
+            ("reports/budget/B-13/ledger-readout-s1.json", {}),
+            ("reports/experiments/nobody/ledger-readout-s1.json", {}),
+        )):
+            with self.subTest(rel=rel, number=number):
+                self.git("checkout", "-q", "--orphan", f"case{number}")
+                path = self.root / rel
+                held = path.read_bytes() if path.exists() else None
+                if rel.endswith(".jsonl"):
+                    self.records(rel.rsplit("/", 1)[0], content)
+                else:
+                    write_json(path, content)
+                self.assertEqual(self.history_of(), {code_name})
+                if held is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(held)
+        self.assertEqual(empty.read_bytes(), b"")
+
+    def test_the_history_check_reads_the_commit_not_the_working_tree(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.commit()
+        self.records("reports/experiments/nobody", [row(1, 7)])
+        self.assertEqual(self.codes(self.scan("--check-history", "HEAD")[1]), set())
 
     def test_a_part_name_on_a_line_without_parts_is_refused_on_entry(self) -> None:
         self.put(make_valid_doc("B-05"))
