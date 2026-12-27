@@ -9,6 +9,16 @@
   ],
   "node_version": "26.10.0",
   "python_version": "3.12",
+  "zsh_job": {
+    "job": "zsh-round-trip",
+    "runs_on": "macos-15",
+    "command": [
+      "node",
+      "--test",
+      "frontend/hub/tests/render.test.mjs"
+    ],
+    "evidence": "that job's own log, with the zsh version; not part of the frontend receipt"
+  },
   "groups": {
     "frontend": {
       "paths": [

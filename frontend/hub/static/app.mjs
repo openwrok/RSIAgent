@@ -123,6 +123,33 @@ export function start({ document, fetch }) {
     };
   });
 
+  // Why a superseded release cannot be rolled back to from this read, if it
+  // cannot. Nothing is filled in by guess.
+  function rollbackRefusal(item, pointer) {
+    if (!filled(item.environment_digest)) return 'the environment_digest is not in the view';
+    if (!filled(item.profile_id)) return 'the profile_id is not in the view';
+    if (pointer?.active_release_id === null) return 'there is no active release';
+    if (!filled(pointer?.active_release_id) || !Number.isSafeInteger(pointer.epoch)) return 'the release pointer could not be read';
+    return pointer.active_release_id === item.id ? 'it is already the active release' : null;
+  }
+
+  // Target, digest and pointer epoch all come from the listing on screen.
+  function rollback(item, pointer) {
+    const reason = rollbackRefusal(item, pointer);
+    if (reason) return element('p', `No rollback command: ${reason}.`);
+    return button('Show rollback command', () => showCommand(async () => ({
+      operation: 'release.rollback',
+      payload: {
+        profile_id: item.profile_id,
+        target_release_id: item.id,
+        expected_pointer_epoch: pointer.epoch,
+        environment_digest: item.environment_digest,
+      },
+      context: `Rolls ${item.profile_id} back from ${pointer.active_release_id} to target release ${item.id} `
+        + `(pointer epoch ${pointer.epoch}, environment ${item.environment_digest}).`,
+    })));
+  }
+
   function actions(view, item, data) {
     if (view === 'view.candidates.pending') {
       const complete = ['candidate_id', 'report_id', 'bundle_digest', 'edit_manifest_digest', 'report_digest', 'profile_id']
@@ -132,6 +159,7 @@ export function start({ document, fetch }) {
     if (view !== 'view.releases.chain' || !filled(item.id)) return [];
     const show = (operation, payload) => () => showCommand(async () => ({ operation, payload }));
     if (item.state === 'approved') return [button('Show canary command', show('release.canary', { release_id: item.id }))];
+    if (item.state === 'superseded') return [rollback(item, data.pointer)];
     const epoch = data.pointer?.epoch;
     if (item.state === 'canary' && Number.isSafeInteger(epoch)) {
       return [button('Show activation command', show('release.activate', { release_id: item.id, expected_pointer_epoch: epoch }))];

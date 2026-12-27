@@ -189,13 +189,15 @@ function shellHarness(t) {
   return dir;
 }
 
+// A job that sets RSIA_REQUIRE_ZSH fails without zsh instead of skipping.
+const needsZsh = process.env.RSIA_REQUIRE_ZSH === '1';
 const hasZsh = spawnSync('zsh', ['-f', '-c', 'true']).status === 0;
 
 for (const [shell, flags, skip] of [
   ['/bin/sh', [], false],
   ['bash', ['--norc', '--noprofile'], false],
-  // The hosted Linux runner has no zsh; see the pull request.
-  ['zsh', ['-f'], !hasZsh && 'zsh is not installed'],
+  // The hosted Linux runner has no zsh; the workflow's macOS job requires it.
+  ['zsh', ['-f'], !hasZsh && !needsZsh && 'zsh is not installed'],
 ]) {
   test(`the rendered command reaches the program byte for byte under ${shell}`, { skip }, (t) => {
     const dir = shellHarness(t);

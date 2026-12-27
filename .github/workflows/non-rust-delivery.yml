@@ -26,3 +26,18 @@ jobs:
           package-manager-cache: false
       - name: Non-Rust commands and complete console receipt
         run: python3 -B scripts/non_rust_delivery.py
+  zsh-round-trip:
+    runs-on: macos-15
+    timeout-minutes: 10
+    env:
+      RSIA_REQUIRE_ZSH: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '26.10.0'
+          package-manager-cache: false
+      - name: zsh version
+        run: zsh --version
+      - name: Rendered commands under the system shells
+        run: node --test frontend/hub/tests/render.test.mjs
