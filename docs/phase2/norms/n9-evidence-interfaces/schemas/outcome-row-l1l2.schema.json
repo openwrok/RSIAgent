@@ -179,6 +179,12 @@
       ],
       "items": {
         "type": "object",
+        "required": [
+          "subtask_id",
+          "passed",
+          "delivered_items",
+          "delivered_bytes"
+        ],
         "properties": {
           "subtask_id": {
             "type": "string"
@@ -233,7 +239,7 @@
     "run_index",
     "candidate_id"
   ],
-  "x-note": "未知键不拒收",
+  "x-note": "未知键不拒收；B-14 也有分项，但它的花费读自账本，没有这类记录，故不在必带 part 之列",
   "x-candidate-id": {
     "l1": "required_string",
     "l2": null
@@ -354,6 +360,43 @@
         "properties": {
           "y": {
             "const": null
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "budget_line"
+        ],
+        "properties": {
+          "budget_line": {
+            "enum": [
+              "B-01",
+              "B-02",
+              "B-07",
+              "B-09",
+              "B-12"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "part"
+        ],
+        "properties": {
+          "part": {
+            "not": {
+              "type": "null"
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "part": {
+            "type": "null"
           }
         }
       }

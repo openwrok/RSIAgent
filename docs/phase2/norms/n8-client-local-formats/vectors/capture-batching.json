@@ -50,5 +50,36 @@
       ],
       "diff_on_batch": 3
     }
+  ],
+  "pi_note": "--tool pi 处理 tool_result：追加缓冲之后判；达到任一阈值即联网写一批，回合末检查点不更新",
+  "pi_tool_result_cases": [
+    {
+      "name": "pi_below_both",
+      "tool": "pi",
+      "buffered_events": 1499,
+      "buffered_bytes": 1048575,
+      "network": false
+    },
+    {
+      "name": "pi_events_reached",
+      "tool": "pi",
+      "buffered_events": 1500,
+      "buffered_bytes": 4096,
+      "network": true
+    },
+    {
+      "name": "pi_bytes_reached",
+      "tool": "pi",
+      "buffered_events": 10,
+      "buffered_bytes": 1048576,
+      "network": true
+    },
+    {
+      "name": "other_tool_event_phase",
+      "tool": "claude-code",
+      "buffered_events": 1500,
+      "buffered_bytes": 4096,
+      "network": false
+    }
   ]
 }
