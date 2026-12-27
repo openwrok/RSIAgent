@@ -1,8 +1,8 @@
 //! No command a repository configures may run: `capture` is called outside the
 //! sandbox on a tree an executor could write, `.git/config` included.
 //!
-//! Every case plants a command that creates a marker file, then captures twice
-//! and verifies the difference.
+//! Every case plants a command that creates a marker file, then captures twice,
+//! verifies the difference and rolls it back.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -124,6 +124,32 @@ impl Planted {
         );
         assert_eq!(code, 0, "{out}");
         assert!(!self.marker().exists(), "a configured command ran");
+        // Restoring writes files, which is where a smudge filter would run.
+        let field = |value: &Value| value.as_str().unwrap().to_string();
+        let (code, out) = self.run(
+            &[
+                "rollback",
+                "--pre-ref",
+                &field(&pre["ref"]),
+                "--expected-post-ref",
+                &field(&post["ref"]),
+                "--expected-index-sha256",
+                &field(&post["real_index_sha256"]),
+                "--expected-head",
+                &field(&post["head_sha"]),
+                "--expected-branch",
+                &field(&post["branch_ref"]),
+                "--expected-worktree-state-sha256",
+                &field(&post["worktree_state_sha256"]),
+            ],
+            env,
+        );
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            !self.marker().exists(),
+            "a configured command ran during rollback"
+        );
+        assert_eq!(fs::read(self.root.join("a.t")).unwrap(), b"two\n");
         (pre, post)
     }
 

@@ -11,9 +11,12 @@
 //! hooks are emptied, hooks, monitors and transports are off, so the tree holds
 //! the bytes on disk apart from Git's own line-ending and encoding conversions.
 //!
+//! `rollback` puts the worktree back to the `pre` tree of a turn.
+//!
 //! Exit codes: 0 done; 2 arguments or path; 10 not a worktree; 11 the ref
 //! exists; 12 no `pre` ref; 13 the patch does not replay; 14 an object is
-//! missing; 21 the real index changed during a capture; 1 anything else.
+//! missing; 20 the state is not the one `rollback` was told to undo; 21 the real
+//! index changed during a capture, or a rollback did not verify; 1 anything else.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -25,6 +28,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+mod rollback;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -448,6 +453,18 @@ pub fn run(args: Vec<OsString>) -> Result<Report, Failure> {
                 "--redact-rules",
             ],
         )?),
+        Some("rollback") => rollback::rollback(&Options::parse(
+            rest,
+            &[
+                "--worktree",
+                "--pre-ref",
+                "--expected-post-ref",
+                "--expected-index-sha256",
+                "--expected-head",
+                "--expected-branch",
+                "--expected-worktree-state-sha256",
+            ],
+        )?),
         _ => Err(fail(2, "unknown subcommand")),
     }
 }
@@ -474,6 +491,53 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
         return Err(fail(12, format!("{base}/pre does not exist")));
     }
 
+    let snapshot = snapshot(&worktree)?;
+    let tree = &snapshot.tree;
+    // An empty old value: create only, never overwrite.
+    if !git
+        .output(&["update-ref", &name, tree, ""])?
+        .status
+        .success()
+    {
+        return Err(if exists(&name)? {
+            fail(11, format!("{name} already exists"))
+        } else {
+            fail(1, format!("cannot write {name}"))
+        });
+    }
+
+    Ok(Report {
+        json: json!({
+            "schema": "rsia.checkpoint.v1",
+            "ref": name,
+            "tree_sha": tree,
+            "head_sha": snapshot.head,
+            "branch_ref": snapshot.branch,
+            "real_index_sha256": snapshot.index_sha256,
+            "staged_state_sha256": snapshot.staged_sha256,
+            "worktree_state_sha256": snapshot.state_sha256,
+            "gap_reasons": snapshot.gaps,
+        }),
+        code: 0,
+    })
+}
+
+/// The worktree as it is now, read without writing anything the user has.
+struct Snapshot {
+    head: Option<String>,
+    branch: String,
+    index_sha256: String,
+    staged_sha256: String,
+    state_sha256: String,
+    tree: String,
+    gaps: Vec<String>,
+    /// A copy of the real index with the whole worktree staged.
+    temporary: Git,
+    _scratch: Scratch,
+}
+
+fn snapshot(worktree: &Worktree) -> Result<Snapshot, Failure> {
+    let git = &worktree.git;
     let index = worktree.top.join(OsString::from_vec(git.line(&[
         "rev-parse",
         "--git-path",
@@ -527,19 +591,6 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
     if sha256(now.as_deref().unwrap_or_default()) != index_sha256 {
         return Err(fail(21, "the real index changed during the capture"));
     }
-    // An empty old value: create only, never overwrite.
-    if !git
-        .output(&["update-ref", &name, &tree, ""])?
-        .status
-        .success()
-    {
-        return Err(if exists(&name)? {
-            fail(11, format!("{name} already exists"))
-        } else {
-            fail(1, format!("cannot write {name}"))
-        });
-    }
-
     let gaps: Vec<String> = [
         ("ignored_files", ignored),
         ("submodule_dirty", dirty_submodules),
@@ -553,19 +604,16 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
     .filter(|(_, count)| *count > 0)
     .map(|(kind, count)| format!("{kind}:{count}"))
     .collect();
-    Ok(Report {
-        json: json!({
-            "schema": "rsia.checkpoint.v1",
-            "ref": name,
-            "tree_sha": tree,
-            "head_sha": head,
-            "branch_ref": branch,
-            "real_index_sha256": index_sha256,
-            "staged_state_sha256": staged,
-            "worktree_state_sha256": state,
-            "gap_reasons": gaps,
-        }),
-        code: 0,
+    Ok(Snapshot {
+        head,
+        branch,
+        index_sha256,
+        staged_sha256: staged,
+        state_sha256: state,
+        tree,
+        gaps,
+        temporary,
+        _scratch: scratch,
     })
 }
 
