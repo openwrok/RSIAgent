@@ -52,7 +52,7 @@ REQUIRED_CANARY_K = 3
 MAX_DELETION_DUE_DAYS = 7
 
 MAX_PILOT_SPEND_USD_MICROS = 120_000_000
-MAX_PILOT_INPUT_TOKENS = 400_000
+MAX_PILOT_INPUT_TOKENS = 3_000_000
 MAX_PILOT_OUTPUT_TOKENS = 80_000
 
 MIN_GRADER_TIMEOUT_SECS = 1
@@ -122,7 +122,7 @@ EXEC_PROFILE_KEYS = frozenset(
         "loopback",
     }
 )
-HARNESS_KEYS = frozenset({"name", "version_exact"})
+HARNESS_KEYS = frozenset({"name", "version_exact", "hook_config_sha256"})
 SAMPLING_ALLOWED_KEYS = frozenset({"mode", "params"})
 LOOPBACK_KEYS = frozenset(
     {
@@ -148,7 +148,12 @@ PRICE_SNAPSHOT_KEYS = frozenset(
     }
 )
 USAGE_FIELDS_KEYS = frozenset({"input", "output"})
-OTHER_CATEGORY_KEYS = frozenset({"usage_field", "kind", "micros_per_mtok"})
+OTHER_CATEGORY_KEYS = frozenset(
+    {"usage_field", "kind", "category", "micros_per_mtok"}
+)
+ALLOWED_USAGE_CATEGORIES = frozenset(
+    {"cache_write_5m", "cache_write_1h", "cache_read", "other"}
+)
 TERMS_ENTRY_KEYS = frozenset(
     {"vendor", "url", "retrieved_at_utc", "sha256", "source_grade"}
 )
@@ -919,6 +924,13 @@ def _validate_layer1(
                     "exec_profile.harness.version_exact",
                     "must be a string",
                 )
+            if not isinstance(harness["hook_config_sha256"], str):
+                _add_error(
+                    errors,
+                    "R-1",
+                    "exec_profile.harness.hook_config_sha256",
+                    "must be a string",
+                )
 
         for str_key in (
             "host_class",
@@ -1115,6 +1127,17 @@ def _validate_layer1(
                                     "R-1",
                                     f"{loc}.kind",
                                     "must be a string",
+                                )
+                            if (
+                                not isinstance(item["category"], str)
+                                or item["category"]
+                                not in ALLOWED_USAGE_CATEGORIES
+                            ):
+                                _add_error(
+                                    errors,
+                                    "R-1",
+                                    f"{loc}.category",
+                                    f"must be one of {sorted(ALLOWED_USAGE_CATEGORIES)}",
                                 )
                             if not is_exact_int(item["micros_per_mtok"]):
                                 _add_error(
@@ -1333,6 +1356,14 @@ def _validate_layer2_r3(
             "R-3",
             "exec_profile.harness.version_exact",
             f"must be an exact pinned version (ranges/wildcards/'latest' forbidden): {h_ver!r}",
+        )
+
+    if not RE_HEX64.fullmatch(harness["hook_config_sha256"]):
+        _add_error(
+            errors,
+            "R-3",
+            "exec_profile.harness.hook_config_sha256",
+            "must be 64-character lowercase hex",
         )
 
     if not RE_HOST_CLASS.fullmatch(ep["host_class"]):

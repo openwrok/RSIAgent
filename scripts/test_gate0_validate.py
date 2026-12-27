@@ -27,6 +27,10 @@ SCHEMA_PATH = (
 TEMPLATE_PATH = (
     REPO_ROOT / "eval" / "gate0" / "schema" / "template.registration.json"
 )
+DELTA_PATH = (
+    REPO_ROOT
+    / "docs/phase2/norms/n9-evidence-interfaces/gate0-registration.delta.json"
+)
 
 
 def _load_validator():
@@ -173,8 +177,8 @@ def _build_template_budget_auth(exec_profile: dict[str, Any]) -> bytes:
         "parts": [
             {"part": "smoke", "limit_usd_micros": 15000000},
             {"part": "pilot", "limit_usd_micros": 120000000},
-            {"part": "canary", "limit_usd_micros": 13440000},
-            {"part": "main", "limit_usd_micros": 571560000},
+            {"part": "canary", "limit_usd_micros": 6720000},
+            {"part": "main", "limit_usd_micros": 578280000},
         ],
         "exec_profile_sha256": gv.jcs_sha256(exec_profile),
         "price_snapshot_sha256": "2" * 64,
@@ -353,6 +357,112 @@ class Gate0ValidatorTests(unittest.TestCase):
         self.assertEqual(
             schema["properties"]["schema"]["const"], "rsia.gate0_registration.v1"
         )
+
+    def test_template_carries_the_current_values(self) -> None:
+        delta = gv.loads_strict_json(DELTA_PATH.read_bytes())
+        changes = {entry["id"]: entry for entry in delta["template_changes"]}
+        model = "claude-sonnet-5-6"
+        self.assertEqual(self.template["exec_profile"]["model_version_string"], model)
+        self.assertEqual(
+            self.template["decision_config"]["model_version_string"], model
+        )
+        price = self.template["cost_metric"]["price_snapshot"]
+        self.assertEqual(price["input_micros_per_mtok"], 2_000_000)
+        self.assertEqual(price["output_micros_per_mtok"], 10_000_000)
+        want = [
+            {k: v for k, v in entry.items() if k != "micros_per_mtok"}
+            for entry in changes["T-05"]["required"]
+        ]
+        got = price["other_categories"]
+        self.assertEqual(
+            [{k: v for k, v in e.items() if k != "micros_per_mtok"} for e in got],
+            want,
+        )
+        self.assertEqual(
+            [e["micros_per_mtok"] for e in got], [2_500_000, 4_000_000, 100_000]
+        )
+        self.assertEqual(price["subset_fields"], changes["T-06"]["required"])
+        self.assertIn("hook_config_sha256", self.template["exec_profile"]["harness"])
+        self.assertEqual(self.template["pilot_caps"]["input_tokens"], 3_000_000)
+
+    def test_schema_matches_validator_for_harness_category_and_input_cap(
+        self,
+    ) -> None:
+        delta = gv.loads_strict_json(DELTA_PATH.read_bytes())
+        changes = {entry["id"]: entry for entry in delta["schema_changes"]}
+        props = gv.loads_strict_json(SCHEMA_PATH.read_bytes())["properties"]
+
+        harness = props["exec_profile"]["properties"]["harness"]
+        self.assertEqual(set(harness["required"]), set(gv.HARNESS_KEYS))
+        self.assertEqual(set(harness["properties"]), set(gv.HARNESS_KEYS))
+        self.assertEqual(
+            harness["properties"]["hook_config_sha256"]["pattern"],
+            changes["S-01"]["required"]["properties_add"]["hook_config_sha256"][
+                "pattern"
+            ],
+        )
+
+        price = props["cost_metric"]["properties"]["price_snapshot"]["oneOf"][1]
+        item = price["properties"]["other_categories"]["items"]
+        self.assertEqual(set(item["required"]), set(gv.OTHER_CATEGORY_KEYS))
+        enum = changes["S-02"]["required"]["properties_add"]["category"]["enum"]
+        self.assertEqual(item["properties"]["category"]["enum"], enum)
+        self.assertEqual(gv.ALLOWED_USAGE_CATEGORIES, frozenset(enum))
+
+        cap = props["pilot_caps"]["properties"]["input_tokens"]["maximum"]
+        self.assertEqual(cap, gv.MAX_PILOT_INPUT_TOKENS)
+        self.assertEqual(cap, 3_000_000)
+
+    def test_harness_hook_config_digest(self) -> None:
+        doc = copy.deepcopy(self.template)
+        del doc["exec_profile"]["harness"]["hook_config_sha256"]
+        self._assert_single_class_hit("R-1", doc, check_cli=True)
+        doc = copy.deepcopy(self.template)
+        doc["exec_profile"]["harness"]["hook_config_sha256"] = 5
+        self._assert_single_class_hit("R-1", doc)
+        for bad in ("", "5" * 63, "A" * 64, "5" * 64 + "\n"):
+            with self.subTest(value=bad):
+                doc = copy.deepcopy(self.template)
+                doc["exec_profile"]["harness"]["hook_config_sha256"] = bad
+                self._assert_single_class_hit("R-3", doc)
+
+    def test_other_category_field(self) -> None:
+        def with_category(value: Any) -> dict[str, Any]:
+            doc = copy.deepcopy(self.template)
+            entry = doc["cost_metric"]["price_snapshot"]["other_categories"][0]
+            if value is None:
+                del entry["category"]
+            else:
+                entry["category"] = value
+            return doc
+
+        self._assert_single_class_hit("R-1", with_category(None), check_cli=True)
+        for bad in (5, "", "cache_write", "Cache_read"):
+            with self.subTest(value=bad):
+                self._assert_single_class_hit("R-1", with_category(bad))
+
+        doc = copy.deepcopy(self.template)
+        doc["cost_metric"]["price_snapshot"]["other_categories"].append(
+            {
+                "usage_field": "server_tool_tokens",
+                "kind": "input",
+                "category": "other",
+                "micros_per_mtok": 1,
+            }
+        )
+        result = self._validate(doc)
+        self.assertTrue(result["valid"], result["errors"])
+
+    def test_pilot_input_cap_boundary(self) -> None:
+        for allowed in (400_000, 400_001, 3_000_000):
+            with self.subTest(value=allowed):
+                doc = copy.deepcopy(self.template)
+                doc["pilot_caps"]["input_tokens"] = allowed
+                result = self._validate(doc)
+                self.assertTrue(result["valid"], result["errors"])
+        doc = copy.deepcopy(self.template)
+        doc["pilot_caps"]["input_tokens"] = 3_000_001
+        self._assert_single_class_hit("R-13", doc, check_cli=True)
 
     def test_cloud_usd_and_explicit_sampling_and_dual_same_vendor_terms_pass(
         self,
@@ -1017,7 +1127,7 @@ class Gate0ValidatorTests(unittest.TestCase):
 
     def test_r13_r14_r15_r16_r17_edge_cases(self) -> None:
         # R-13: input_tokens and output_tokens exceeding caps
-        for key, bad_val in (("input_tokens", 400_001), ("output_tokens", 80_001)):
+        for key, bad_val in (("input_tokens", 3_000_001), ("output_tokens", 80_001)):
             doc = copy.deepcopy(self.template)
             doc["pilot_caps"][key] = bad_val
             self._assert_single_class_hit("R-13", doc)
