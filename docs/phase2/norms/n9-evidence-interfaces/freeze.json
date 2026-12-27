@@ -26,7 +26,7 @@
     {
       "id": "N9-gate0-registration-delta",
       "path": "gate0-registration.delta.json",
-      "sha256": "57b066c5d27a63bca1cd62fd9c429e414cba36cce0797364e487086b0be98144",
+      "sha256": "8f2a9162711022db488a942a2cc4136505063161084387fe973c716d3a137e85",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
@@ -113,7 +113,7 @@
     {
       "id": "N9-dispatch-record-schema",
       "path": "schemas/dispatch-record.schema.json",
-      "sha256": "a151047cd9753e37769823ca670e85161cd76937790134b21a49726a82df2452",
+      "sha256": "435e1782cb1883ae8be17b7cff34b59831d81ec69b033ae8a4fe7917a057e725",
       "anchors": [
         "plan2:D-116",
         "plan2:RV-101",
@@ -224,7 +224,7 @@
     {
       "id": "N9-registration-delta-schema",
       "path": "schemas/registration-delta.schema.json",
-      "sha256": "1aab83657d91f7033129a521e6f78f11f98fd5e3bbc9766519b60fb328312d5a",
+      "sha256": "a6027c323104bba54d422015394146b513b378e074796b471d48a910c3dad3ab",
       "anchors": [
         "plan2:D-116"
       ],
@@ -421,7 +421,7 @@
       "target_path": "conformance-vectors/p0-9/evidence/dispatch-prior.json",
       "status": "candidate",
       "scope": "indexed",
-      "sha256": "ca0c71b29faf02485c29dc242b37ef3f8d2a716026f567a69f1d3dba59cf02a6"
+      "sha256": "5671cc2750daff24791ce37cb00ae3f49fea893e5dfe555d72d57ce0d42c1d1a"
     },
     {
       "id": "N9-ledger-readout-prior-v",
@@ -530,7 +530,13 @@
       "scope": "extra"
     }
   ],
-  "pending": [],
+  "pending": [
+    {
+      "id": "N9-P1",
+      "reason": "授权份被取代后其错误如何处置，通过与拒绝两边的用例未入本包，由实现校验器的 PR 以单元测试补齐",
+      "blocked_by": "任务 plan2:P0-5（预算授权校验器的实现 PR）"
+    }
+  ],
   "open_questions": [
     {
       "id": "OQ-01",
@@ -584,7 +590,7 @@
         "封闭且全必带",
         "开放"
       ],
-      "handled_as": "列出的键必带，未知键不拒收",
+      "handled_as": "除 corrects_request_seq 外，列出的键必带；未知键不拒收",
       "resolution": "determined"
     },
     {

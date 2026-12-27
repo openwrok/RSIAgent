@@ -11,7 +11,7 @@
     {
       "id": "n8-cli",
       "path": "cli.json",
-      "sha256": "914018861f477f261d408d30029b9ca1f1a1b6eba74cb1a0673429c58df90446",
+      "sha256": "798e2f3d7a6a3f5c482b4b51dc8dcf3239395b2484347548c4ff6939b52b1b9c",
       "anchors": [
         "plan2:AM-22",
         "plan2:AM-24",
@@ -506,7 +506,7 @@
   "pending": [
     {
       "id": "n8-P01",
-      "reason": "generic 以外各工具的 mcp-config 输出格式未收录",
+      "reason": "generic 以外各工具的 mcp-config 输出格式未收录；codex 已定的一项设置值见 cli.json 的 named_tool_settings",
       "blocked_by": "任务 plan2:P2-8；验收 plan2:A2-27"
     },
     {

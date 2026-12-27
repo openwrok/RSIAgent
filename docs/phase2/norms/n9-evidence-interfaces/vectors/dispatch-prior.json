@@ -650,6 +650,52 @@
         "accepted": true,
         "failed_check": null
       }
+    },
+    {
+      "name": "correction_of_completed_row",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 12,
+        "declared_open_reserve": 0,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": [
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "arm_run_id": "33333333333333333333333333333333",
+            "attempt_no": 0,
+            "request_seq": 0,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 10,
+            "settled_by": "usage",
+            "terminal_reason": "completed"
+          },
+          {
+            "arm_run_id": "33333333333333333333333333333333",
+            "attempt_no": 0,
+            "request_seq": 1,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 2,
+            "settled_by": "usage",
+            "terminal_reason": "completed",
+            "corrects_request_seq": 0
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": true,
+        "failed_check": null
+      }
     }
   ],
   "integrity_cases": [
@@ -823,6 +869,144 @@
       "expected": {
         "accepted": false,
         "failed_check": "authorization_file_missing"
+      }
+    },
+    {
+      "name": "correction_row_zero_amount",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 10,
+        "declared_open_reserve": 0,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": [
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "arm_run_id": "33333333333333333333333333333333",
+            "attempt_no": 0,
+            "request_seq": 0,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 10,
+            "settled_by": "usage",
+            "terminal_reason": "completed"
+          },
+          {
+            "arm_run_id": "33333333333333333333333333333333",
+            "attempt_no": 0,
+            "request_seq": 1,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 0,
+            "settled_by": "usage",
+            "terminal_reason": "completed",
+            "corrects_request_seq": 0
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": false,
+        "failed_check": "correction_amount_zero"
+      }
+    },
+    {
+      "name": "correction_row_http_error",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 0,
+        "declared_open_reserve": 0,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": [
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "arm_run_id": "33333333333333333333333333333333",
+            "attempt_no": 0,
+            "request_seq": 0,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 0,
+            "settled_by": "usage",
+            "terminal_reason": "http_error"
+          },
+          {
+            "arm_run_id": "33333333333333333333333333333333",
+            "attempt_no": 0,
+            "request_seq": 1,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 0,
+            "settled_by": "usage",
+            "terminal_reason": "http_error",
+            "corrects_request_seq": 0
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": false,
+        "failed_check": "correction_terminal_http_error"
+      }
+    },
+    {
+      "name": "correction_row_http_error_nonzero",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 5,
+        "declared_open_reserve": 0,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": [
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "arm_run_id": "33333333333333333333333333333333",
+            "attempt_no": 0,
+            "request_seq": 0,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 0,
+            "settled_by": "usage",
+            "terminal_reason": "http_error"
+          },
+          {
+            "arm_run_id": "33333333333333333333333333333333",
+            "attempt_no": 0,
+            "request_seq": 1,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 5,
+            "settled_by": "usage",
+            "terminal_reason": "http_error",
+            "corrects_request_seq": 0
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": false,
+        "failed_check": "correction_terminal_http_error"
       }
     }
   ]

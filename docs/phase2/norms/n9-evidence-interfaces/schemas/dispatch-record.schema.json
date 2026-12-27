@@ -65,7 +65,7 @@
     "corrects_request_seq": {
       "type": "integer",
       "minimum": 0,
-      "x-note": "只有补记差额的行带它，值为被补那一行的 request_seq"
+      "x-note": "只有补记差额的行带它，值为被补那一行的 request_seq；指向本行之前、同一臂次的行，settled_usd_micros 填差额"
     }
   },
   "x-file": "dispatches.jsonl",
@@ -74,7 +74,7 @@
     "reports/experiments/<registration_id>/",
     "reports/budget/<budget_line>/"
   ],
-  "x-note": "列出的键必带，未知键不拒收",
+  "x-note": "除 corrects_request_seq 外，列出的键必带；未知键不拒收",
   "x-coverage": "含烟测与金丝雀在内的全部派发",
   "required": [
     "arm_run_id",
@@ -163,6 +163,25 @@
         "properties": {
           "settled_by": {
             "const": "reserve"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "corrects_request_seq"
+        ]
+      },
+      "then": {
+        "properties": {
+          "settled_usd_micros": {
+            "minimum": 1
+          },
+          "terminal_reason": {
+            "not": {
+              "const": "http_error"
+            }
           }
         }
       }

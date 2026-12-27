@@ -854,6 +854,7 @@
           "additionalContextLimit": 7500
         }
       },
+      "named_tool_settings_note": "additionalContextLimit 以 token 计，写在 hooks 片段里",
       "x-note": "仅 generic 与上列固定取值；其余见 n8-P01、n8-P02",
       "scope": "indexed",
       "prints_host_config_format": false,

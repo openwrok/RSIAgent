@@ -828,7 +828,7 @@
       "file": "scripts/validate_budget_authorization.py",
       "source": [],
       "current": "不核已提交授权文件是否变动",
-      "current_note": "所记为 code_baseline 时的状态。main 现行代码已沿第一父链拒绝改、删、改名与类型变化，并要求被核提交在 main 第一父链上；被取代各份的批准或撤销状态未见实现（批准只核被点名的文件）",
+      "current_note": "所记为 code_baseline 时的状态。main 现行代码已沿第一父链拒绝改、删、改名与类型变化，并要求被核提交在 main 第一父链上；同序列被取代各份的批准或撤销状态也已核；if_revoked 所列各条是否全部实现，未逐条核对",
       "required": {
         "walk": "被核提交的第一父链，逐提交对第一父比较",
         "reject_when": [

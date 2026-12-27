@@ -12,7 +12,7 @@
     {
       "id": "N7-findings-kinds",
       "path": "findings-kinds.json",
-      "sha256": "248db2caea74846314ce5eb52a0b759dcfe2113843286dbc5cf2a1b87ffc0c9f",
+      "sha256": "3b34bc78135cb05c53cd19e761a7e57f57b574a99ec3c7b3adc59577824d751c",
       "anchors": [
         "plan2:AM-54",
         "plan2:D-95",
@@ -30,7 +30,7 @@
     {
       "id": "N7-operations",
       "path": "operations.json",
-      "sha256": "1bc1685a3a4fe1c7a665caca84d52225c00f579fc38a7ca22c6a4c8dc1efb687",
+      "sha256": "2ff1302113bff3aaaedf4d2a71f67358a8dd58d2919952f44a825d81436bb354",
       "anchors": [
         "plan2:AM-54",
         "plan2:RV-18",
@@ -695,7 +695,7 @@
     },
     {
       "id": "N7-P2",
-      "reason": "技能检索视图各项字段未给出",
+      "reason": "技能检索视图各项字段未给出（score 已定，见 views.json）",
       "blocked_by": "任务 plan2:H-1（接线 PR 的首个提交）；验收 plan2:H1-10"
     },
     {
