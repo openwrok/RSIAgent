@@ -57,7 +57,13 @@ UINT64_MAX = MASK64
 _CANONICAL_UINT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 
 VALID_TRUNCATION_REASONS = frozenset(
-    ("none", "truncated_pilot", "truncated_main", "truncated_cost_cap")
+    (
+        "none",
+        "truncated_pilot",
+        "truncated_main",
+        "truncated_cost_cap",
+        "truncated_wall_clock",
+    )
 )
 
 SYMMETRY_NULL_HYPOTHESIS = (
@@ -94,6 +100,7 @@ class OutcomeRow:
     cost: Fraction | None
     latency: Fraction | None
     invalid_reason: str | None
+    candidate_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -966,6 +973,13 @@ def compute_p95_latency_ratio(
     }
 
 
+def _optional_candidate_id(value: Any, *, field_name: str) -> str | None:
+    """A candidate id is absent or ``None``, else a non-empty trimmed string."""
+    if value is None:
+        return None
+    return _validate_nonempty_str(value, field_name=field_name)
+
+
 def _parse_outcome_rows(
     outcomes: Sequence[OutcomeRow | Mapping[str, Any]],
 ) -> list[OutcomeRow]:
@@ -973,7 +987,7 @@ def _parse_outcome_rows(
         raise ValueError("outcomes must be a non-empty sequence")
 
     rows: list[OutcomeRow] = []
-    seen_keys: set[tuple[str, str, int]] = set()
+    seen_keys: set[tuple[str, str, int, str | None]] = set()
     cluster_repo_map: dict[str, str] = {}
 
     for idx, item in enumerate(outcomes):
@@ -1039,6 +1053,9 @@ def _parse_outcome_rows(
                 cost=cost_val,
                 latency=latency_val,
                 invalid_reason=invalid_reason,
+                candidate_id=_optional_candidate_id(
+                    item.candidate_id, field_name=f"outcomes[{idx}].candidate_id"
+                ),
             )
         elif isinstance(item, Mapping):
             repo = _validate_nonempty_str(item.get("repo"), field_name=f"outcomes[{idx}].repo")
@@ -1117,11 +1134,15 @@ def _parse_outcome_rows(
                 cost=cost_val,
                 latency=latency_val,
                 invalid_reason=invalid_reason,
+                candidate_id=_optional_candidate_id(
+                    item.get("candidate_id"),
+                    field_name=f"outcomes[{idx}].candidate_id",
+                ),
             )
         else:
             raise ValueError(f"outcomes[{idx}] must be OutcomeRow or mapping")
 
-        key = (row.cluster_id, row.arm, row.run_index)
+        key = (row.cluster_id, row.arm, row.run_index, row.candidate_id)
         if key in seen_keys:
             raise ValueError(f"duplicate outcome row key: {key!r}")
         seen_keys.add(key)
@@ -1145,8 +1166,14 @@ def recompute_from_outcomes(
     seed: int | str = 0,
     mc_replicates: int = DEFAULT_MC_REPLICATES,
     bootstrap_replicates: int = DEFAULT_BOOTSTRAP_REPLICATES,
+    candidate_id: str | None = None,
 ) -> dict[str, Any]:
-    """Recompute T, p, bootstrap CI, R_c, and R_l from a per-arm-run outcome table."""
+    """Recompute T, p, bootstrap CI, R_c, and R_l from a per-arm-run outcome table.
+
+    With ``candidate_id`` only that candidate's rows (its own control runs
+    included) are read. Rows of different candidates are never pooled: a table
+    holding several must be read one candidate at a time.
+    """
     treat_name = _validate_nonempty_str(treatment_arm, field_name="treatment_arm")
     ctrl_name = _validate_nonempty_str(control_arm, field_name="control_arm")
     if treat_name == ctrl_name:
@@ -1157,7 +1184,17 @@ def recompute_from_outcomes(
     boot_b = _validate_positive_int(
         bootstrap_replicates, field_name="bootstrap_replicates"
     )
+    wanted = _optional_candidate_id(candidate_id, field_name="candidate_id")
     all_rows = _parse_outcome_rows(outcomes)
+    if wanted is not None:
+        all_rows = [row for row in all_rows if row.candidate_id == wanted]
+        if not all_rows:
+            raise ValueError(f"no outcome rows carry candidate_id {wanted!r}")
+    elif len({row.candidate_id for row in all_rows}) > 1:
+        raise ValueError(
+            "outcome table holds rows of different candidates; "
+            "pass candidate_id to read one candidate at a time"
+        )
 
     # Propagate cluster-level invalidation across all arms in the table so a
     # cluster invalidated in any arm is excluded consistently across every arm.
@@ -1271,6 +1308,7 @@ def recompute_from_outcomes(
         "formal_evaluation": False,
         "treatment_arm": treat_name,
         "control_arm": ctrl_name,
+        "candidate_id": wanted,
         "total_clusters": total_clusters,
         "valid_clusters": signflip_report["valid_clusters"],
         "invalid_clusters": len(invalid_clusters),
@@ -1573,6 +1611,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_outcomes.add_argument("--treatment", required=True, help="Treatment arm name.")
     p_outcomes.add_argument("--control", required=True, help="Control arm name.")
     p_outcomes.add_argument("--seed", default=None, help="Optional uint64 seed override.")
+    p_outcomes.add_argument(
+        "--candidate-id",
+        default=None,
+        help="Read only this candidate's rows, including its own control runs.",
+    )
     p_outcomes.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
 
     p_ce = sub.add_parser(
@@ -1651,6 +1694,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seed=seed_val,
                 mc_replicates=mc_b,
                 bootstrap_replicates=boot_b,
+                candidate_id=args.candidate_id,
             )
             _emit_json(report, pretty=args.pretty)
             return 0
