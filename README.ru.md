@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="#быстрая-установка-и-начало-работы"><img src="https://img.shields.io/badge/%D1%83%D1%81%D1%82%D0%B0%D0%BD%D0%BE%D0%B2%D0%BA%D0%B0-One--URL%20Agent%20Skill-f28c45?style=flat-square" alt="One-URL Agent Install Skill"></a>
-  <a href="#дорожная-карта-релизов-и-поэтапные-шлюзы"><img src="https://img.shields.io/badge/%D1%80%D0%B5%D0%BB%D0%B8%D0%B7-rsia--v1.0--kernel-149954?style=flat-square" alt="Релиз"></a>
+  <a href="#дорожная-карта-релизов-и-поэтапные-шлюзы"><img src="https://img.shields.io/badge/%D1%80%D0%B5%D0%BB%D0%B8%D0%B7-rsia--v1.0.1--kernel-149954?style=flat-square" alt="Релиз"></a>
   <a href="#базовая-архитектура-двухконтурное-познание-и-управляемая-эволюция"><img src="https://img.shields.io/badge/%D0%B0%D1%80%D1%85%D0%B8%D1%82%D0%B5%D0%BA%D1%82%D1%83%D1%80%D0%B0-%D0%B4%D0%B2%D1%83%D1%85%D0%BA%D0%BE%D0%BD%D1%82%D1%83%D1%80%D0%BD%D0%B0%D1%8F%20RSI-007ec6?style=flat-square" alt="Архитектура"></a>
   <a href="#двухуровневый-конвейер-факты--активы-и-цепочка-эволюции-версий"><img src="https://img.shields.io/badge/%D0%B4%D0%B0%D0%BD%D0%BD%D1%8B%D0%B5-%D1%84%D0%B0%D0%BA%D1%82%D1%8B%20%E2%86%94%20%D0%B0%D0%BA%D1%82%D0%B8%D0%B2%D1%8B-00897b?style=flat-square" alt="Двухуровневый конвейер"></a>
   <a href="#шкала-автономности-b0l5"><img src="https://img.shields.io/badge/%D0%B0%D0%B2%D1%82%D0%BE%D0%BD%D0%BE%D0%BC%D0%BD%D0%BE%D1%81%D1%82%D1%8C-%D1%88%D0%BA%D0%B0%D0%BB%D0%B0%20B0--L5-2e7d32?style=flat-square" alt="Шкала автономности B0-L5"></a>
@@ -35,7 +35,7 @@
 
 **RSIAgent** — независимая среда выполнения на **Rust** для управляемого рекурсивного самоулучшения (Controlled Recursive Self-Improvement Runtime). Она строго разделяет **онлайн-выполнение задач** и **офлайн-управление самоэволюцией**: ИИ-ассистенты для разработки, универсальные агенты и доверенные хосты (такие как Claude Code, Cursor, Codex, Antigravity, OpenCode и собственные бизнес-агенты) подключаются по **stdio MCP, локальному HTTP и CLI** к единой локальной среде с единственным писателем (`Prepare → Feedback → Proposal → Evaluation → Release → Application`). При строгих границах ролей, корневых бюджетах и независимых шлюзах приёмки опыт превращается в устойчивые, наследуемые улучшения как **прикладных навыков (`Skill`)**, так и **самой мета-стратегии улучшения (`Improver`)**. **Сосредоточьтесь на бизнес-логике — без повторной сборки инфраструктуры самоулучшения под каждый сценарий.**
 
-> **Текущий релиз (2026-12-18):** тег Stage A-0a [`rsia-v1.0-kernel`](https://github.com/acosmi/RSIAgent/releases/tag/rsia-v1.0-kernel) (`97d4c050`) выпущен с **4/4 зелёными удалёнными пайплайнами GitHub Actions CI** (`Rust CI`, `Dependency audit`, `Non-Rust delivery`, `Offline build kit`) по нормативному плану **v4.7** (`6e0ef9e3...`). Машинно проверяемые реестры: [docs/generated-ledger.md](docs/generated-ledger.md) · [reports/generated-ledger.json](reports/generated-ledger.json).  
+> **Текущий релиз (2026-12-26):** выпущен тег Stage A-0a [`rsia-v1.0.1-kernel`](https://github.com/openwrok/RSIAgent/releases/tag/rsia-v1.0.1-kernel) (`e96a11bf`). Он исправляет `rsia-v1.0-kernel`; пайплайн `Rust CI` на релизном коммите прошёл успешно. Нормативный план: **v4.7** (`6e0ef9e3...`). Машинно проверяемые реестры: [docs/generated-ledger.md](docs/generated-ledger.md) · [reports/generated-ledger.json](reports/generated-ledger.json). Предыдущий релиз: [`rsia-v1.0-kernel`](https://github.com/acosmi/RSIAgent/releases/tag/rsia-v1.0-kernel) (`97d4c050`); не возвращайтесь к нему для выпуска релизов (см. [docs/known-limits.md](docs/known-limits.md)).  
 > **Явные границы:** `guarantee_tier: default_local_single_tenant` · `host_claims: none (reference_host_structural_only)` · `review_independence: ci_isolated_single_author` · `effect: not_claimed`. Закрытие ядра не означает сертификацию реальных внешних хостов (Stage A-0b), измеренный выигрыш на платных моделях (Gate 0 / E14–E15) или динамическую память Фазы 2 (`v2.0-memory`).
 
 ---
@@ -44,7 +44,7 @@
 
 ### 1. Установка агентом по одному URL (Рекомендуется — полная настройка «под ключ»)
 
-Передайте вашему coding-агенту (**Antigravity, Claude Code, Cursor, Codex, OpenCode**) этот единственный URL для полностью автоматической настройки (предпроверка, зафиксированный тулчейн `1.98.1`, сборка `--locked` из `rsia-v1.0-kernel`, каталог данных `0700`, конфигурация stdio MCP или локального HTTP-демона и живая проверка):
+Передайте вашему coding-агенту (**Antigravity, Claude Code, Cursor, Codex, OpenCode**) этот единственный URL для полностью автоматической настройки (предпроверка, зафиксированный тулчейн `1.98.1`, сборка `--locked` из `rsia-v1.0.1-kernel`, каталог данных `0700`, конфигурация stdio MCP или локального HTTP-демона и живая проверка):
 
 ```text
 https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
@@ -56,7 +56,7 @@ https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent
 
 ```bash
 git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
-git checkout --detach rsia-v1.0-kernel
+git checkout --detach rsia-v1.0.1-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
 install -d -m 0700 ~/.local/share/rsiagent
@@ -213,6 +213,7 @@ RSIAgent следует строгим, подкреплённым доказа�
 | Веха / Тег | Этап | Статус | Состав и жёсткий шлюз |
 | --- | --- | --- | --- |
 | **`rsia-v1.0-kernel`** | **A-0a** | **Выпущен (`97d4c050`, 4/4 удалённых CI зелёные)** | Ядро управляемой эволюции Фазы 1, замороженные миграции `0001..0008`, `pending_recheck = 0`, закрыты 5 позиций ёмкости, `HS01–HS04 / HS07 / HS08`, `V121–V123.a/b/c`, `/healthz` и `/v1/health`, машинно сгенерированный реестр + CI-шлюзы дрейфа и исключений RustSec (`host_claims: none`, `R1: ci_isolated_single_author`). |
+| **`rsia-v1.0.1-kernel`** | **A-0a** | **Выпущен (`e96a11bf`, CI зелёный)** | Исправления ядра v1.0; проверка Фазы 1 повторно выполнена в CI на релизном коммите. См. [docs/known-limits.md](docs/known-limits.md) (`host_claims: none`, `effect: not_claimed`). |
 | **Сертификация внешних хостов** | **A-0b** | Далее (2-недельный трек, неблокирующий) | Живая проверка внешних хостов (например, Codex / Claude Code) с фиксацией версии/бинарника/возможностей и сроком устаревания при дрейфе (`60d stale / 90d blocked`). |
 | **Фальсификация ценности** | **Gate 0** | Далее (жёсткий Go/No-Go перед Фазой 2) | Контролируемый тест на реальных моделях с равным бюджетом (`Mem-Min` vs `No-Mem-Matched`, жёсткий лимит `$450`) с заранее зарегистрированными групповыми последовательными правилами остановки перед запуском Фазы 2. |
 | **`rsia-v2.0-memory`** | **A-1 / A-2** | Зависит от Gate 0 | Подсистема динамической памяти базового уровня (`0009`), `PrepareV2`, слот памяти среды выполнения, повышение области по естественному ключу, `rsia-checkpoint` и детерминированная симуляция на 10 тыс. сидов (DST). |
@@ -249,7 +250,7 @@ RSIAgent следует строгим, подкреплённым доказа�
 
 Данный репозиторий представляет собой **среду выполнения и контрактную поверхность**, а не кодовую базу обучения весов моделей и не официальное воспроизведение цитируемых статей или эталонных репозиториев. Мы благодарим соответствующих исследователей и участников сообщества.
 
-**Присутствует в текущем дереве (Stage A-0a / закрытие ядра `rsia-v1.0-kernel`):**
+**Присутствует в текущем дереве (Stage A-0a / закрытие ядра `rsia-v1.0.1-kernel`):**
 
 - Workspace-крейты `evo-core`, `evo-storage`, `evo-engine`, `evo-mcp`, `evo-http` и CLI `rsia` (`serve` / `mcp` / `manage` / `review`)
 - Замороженная схема SQLite Фазы 1 (`0001, 0002, 0004, 0005, 0006, 0007, 0008`; без `0003`, без Фазы 2 `0009`), персистентность с единственным писателем, безопасная инспекция SQLite только для чтения, единый реестр управления, fail-closed шлюзы часов и происхождения исправлений (`§7.2.3`) и закрытый учёт ёмкости по всем областям `CapacityItem` (ноль фиктивных производителей)

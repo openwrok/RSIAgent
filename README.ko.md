@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="#빠른-설치-및-시작하기"><img src="https://img.shields.io/badge/%EC%84%A4%EC%B9%98-One--URL%20Agent%20Skill-f28c45?style=flat-square" alt="One-URL Agent Install Skill"></a>
-  <a href="#릴리스-로드맵-및-단계별-게이트"><img src="https://img.shields.io/badge/%EB%A6%B4%EB%A6%AC%EC%8A%A4-rsia--v1.0--kernel-149954?style=flat-square" alt="릴리스"></a>
+  <a href="#릴리스-로드맵-및-단계별-게이트"><img src="https://img.shields.io/badge/%EB%A6%B4%EB%A6%AC%EC%8A%A4-rsia--v1.0.1--kernel-149954?style=flat-square" alt="릴리스"></a>
   <a href="#핵심-아키텍처-듀얼-루프-인지와-제어된-진화"><img src="https://img.shields.io/badge/%EC%95%84%ED%82%A4%ED%85%8D%EC%B2%98-%EB%93%80%EC%96%BC%20%EB%A3%A8%ED%94%84%20RSI-007ec6?style=flat-square" alt="아키텍처"></a>
   <a href="#2계층-팩트--에셋-파이프라인과-버전-진화-체인"><img src="https://img.shields.io/badge/%EB%8D%B0%EC%9D%B4%ED%84%B0%20%ED%94%8C%EB%A0%88%EC%9D%B8-%ED%8C%A9%ED%8A%B8%20%E2%86%94%20%EC%97%90%EC%85%8B-00897b?style=flat-square" alt="2계층 파이프라인"></a>
   <a href="#자율성-단계-b0l5"><img src="https://img.shields.io/badge/%EC%9E%90%EC%9C%A8%EC%84%B1-B0--L5%20%EB%8B%A8%EA%B3%84-2e7d32?style=flat-square" alt="B0-L5 자율성 단계"></a>
@@ -35,7 +35,7 @@
 
 **RSIAgent**는 **Rust**로 구축된 독립적인 제어형 재귀적 자기개선 런타임(Controlled Recursive Self-Improvement Runtime)입니다. **온라인 작업 실행**과 **오프라인 자기진화 거버넌스**를 명확히 분리하며, 코딩 어시스턴트, 범용 에이전트, 신뢰할 수 있는 호스트(Claude Code, Cursor, Codex, Antigravity, OpenCode 및 자체 업무용 에이전트)가 **stdio MCP, 로컬 HTTP, CLI**를 통해 하나의 로컬 우선 단일 라이터(single-writer) 런타임(`Prepare → Feedback → Proposal → Evaluation → Release → Application`)에 연결됩니다. 엄격한 역할 경계, 루트 예산, 독립 승인 게이트 아래에서 실행 경험이 세대를 거쳐 계승 가능한 **작업 스킬(`Skill`)**과 **메타 개선 전략 자체(`Improver`)**의 지속적 개선으로 전환됩니다. **시나리오마다 자기개선 인프라를 새로 구축하지 않고 핵심 비즈니스 로직에만 집중하세요.**
 
-> **현재 릴리스 (2026-12-18):** Stage A-0a 태그 [`rsia-v1.0-kernel`](https://github.com/acosmi/RSIAgent/releases/tag/rsia-v1.0-kernel) (`97d4c050`)가 **원격 GitHub Actions CI 워크플로 4/4 전체 통과**(`Rust CI`, `Dependency audit`, `Non-Rust delivery`, `Offline build kit`)와 함께 릴리스되었으며, 규범 설계서 **v4.7** (`6e0ef9e3...`)을 기준으로 합니다. 기계 검증 원장: [docs/generated-ledger.md](docs/generated-ledger.md) · [reports/generated-ledger.json](reports/generated-ledger.json).  
+> **현재 릴리스 (2026-12-26):** Stage A-0a 태그 [`rsia-v1.0.1-kernel`](https://github.com/openwrok/RSIAgent/releases/tag/rsia-v1.0.1-kernel) (`e96a11bf`)가 릴리스되었습니다. `rsia-v1.0-kernel`의 수정판이며, 릴리스 커밋에서 `Rust CI` 워크플로가 통과했습니다. 규범 설계서 **v4.7** (`6e0ef9e3...`). 기계 검증 원장: [docs/generated-ledger.md](docs/generated-ledger.md) · [reports/generated-ledger.json](reports/generated-ledger.json). 이전 릴리스: [`rsia-v1.0-kernel`](https://github.com/acosmi/RSIAgent/releases/tag/rsia-v1.0-kernel) (`97d4c050`). 릴리스 작업을 위해 이 버전으로 되돌아가지 마십시오([docs/known-limits.md](docs/known-limits.md) 참조).  
 > **명시적 경계 선언:** `guarantee_tier: default_local_single_tenant` · `host_claims: none (reference_host_structural_only)` · `review_independence: ci_isolated_single_author` · `effect: not_claimed`. 커널 완료는 실제 외부 호스트 인증(Stage A-0b), 유료 모델 실측 성능 향상(Gate 0 / E14–E15), 또는 Phase-2 동적 메모리(`v2.0-memory`)를 의미하지 않습니다.
 
 ---
@@ -44,7 +44,7 @@
 
 ### 1. One-URL 에이전트 자동 설치 (권장 — 전체 엔드투엔드 설정)
 
-사용 중인 코딩 에이전트(**Antigravity, Claude Code, Cursor, Codex, OpenCode**)에 아래 URL 하나만 전달하면 사전 점검, 고정 `1.98.1` 툴체인, `rsia-v1.0-kernel` 기반 `--locked` 빌드, `0700` 데이터 디렉터리 생성, stdio MCP 또는 로컬 HTTP 데몬 구성 및 라이브 검증까지 자동으로 완료합니다:
+사용 중인 코딩 에이전트(**Antigravity, Claude Code, Cursor, Codex, OpenCode**)에 아래 URL 하나만 전달하면 사전 점검, 고정 `1.98.1` 툴체인, `rsia-v1.0.1-kernel` 기반 `--locked` 빌드, `0700` 데이터 디렉터리 생성, stdio MCP 또는 로컬 HTTP 데몬 구성 및 라이브 검증까지 자동으로 완료합니다:
 
 ```text
 https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
@@ -56,7 +56,7 @@ https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent
 
 ```bash
 git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
-git checkout --detach rsia-v1.0-kernel
+git checkout --detach rsia-v1.0.1-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
 install -d -m 0700 ~/.local/share/rsiagent
@@ -213,6 +213,7 @@ RSIAgent는 `default_local_single_tenant` 보장 티어 아래에서 엄격한 �
 | 마일스톤 / 태그 | 단계 | 상태 | 범위 및 하드 게이트 |
 | --- | --- | --- | --- |
 | **`rsia-v1.0-kernel`** | **A-0a** | **릴리스됨 (`97d4c050`, 원격 CI 4/4 통과)** | Phase-1 제어형 진화 커널, 동결 마이그레이션 `0001..0008`, `pending_recheck = 0`, 5개 용량 항목 종료, `HS01–HS04 / HS07 / HS08`, `V121–V123.a/b/c`, `/healthz` & `/v1/health`, 기계 생성 원장 + CI 드리프트 및 RustSec 예외 게이트(`host_claims: none`, `R1: ci_isolated_single_author`). |
+| **`rsia-v1.0.1-kernel`** | **A-0a** | **릴리스됨 (`e96a11bf`, CI 통과)** | v1.0 커널의 수정판. 릴리스 커밋에서 CI로 Phase-1 검증을 다시 실행. [docs/known-limits.md](docs/known-limits.md) 참조(`host_claims: none`, `effect: not_claimed`). |
 | **외부 호스트 인증** | **A-0b** | 다음 단계 (2주 트랙, 비차단) | 실제 외부 호스트(예: Codex / Claude Code) 라이브 검증, 버전/바이너리/기능 핀 고정 및 드리프트 만료(`60d stale / 90d blocked`). |
 | **가치 반증 시험** | **Gate 0** | 다음 단계 (Phase-2 전 하드 Go/No-Go) | 실제 모델 동일 예산 대조 시험(`Mem-Min` vs `No-Mem-Matched`, 상한 `$450`), Phase-2 착수 전 사전 등록 그룹 순차 손절 규칙 적용. |
 | **`rsia-v2.0-memory`** | **A-1 / A-2** | Gate 0 통과 필요 | 기본 티어 동적 메모리 기반(`0009`), `PrepareV2`, 런타임 메모리 슬롯, 자연 키 범위 승격, `rsia-checkpoint`, 1만 시드 결정론적 시뮬레이션(DST). |
@@ -249,7 +250,7 @@ RSIAgent는 `default_local_single_tenant` 보장 티어 아래에서 엄격한 �
 
 본 저장소는 **런타임 및 계약 표면**이며, 모델 가중치 학습 코드베이스나 인용 논문·참고 저장소의 공식 재현물이 아닙니다. 관련 연구자들과 커뮤니티 기여자분들께 감사드립니다.
 
-**현재 트리에 구현된 항목 (Stage A-0a / `rsia-v1.0-kernel` 커널 완료):**
+**현재 트리에 구현된 항목 (Stage A-0a / `rsia-v1.0.1-kernel` 커널 완료):**
 
 - Workspace 크레이트 `evo-core`, `evo-storage`, `evo-engine`, `evo-mcp`, `evo-http` 및 `rsia` CLI(`serve` / `mcp` / `manage` / `review`)
 - 동결된 Phase-1 SQLite 스키마(`0001, 0002, 0004, 0005, 0006, 0007, 0008`; `0003` 없음, Phase-2 `0009` 없음), 단일 라이터 영속성, 안전한 읽기 전용 SQLite 검사, 단일 출처 관리 레지스트리, fail-closed 클록 및 복구 출처 게이트(`§7.2.3`), 전체 `CapacityItem` 범위 용량 계상 마감(가짜 프로듀서 0건)
