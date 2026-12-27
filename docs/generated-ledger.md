@@ -15,7 +15,7 @@
 | `review_independence` | `ci_isolated_single_author` |
 | `license_sha256` | `164d42969d38c372e7cd85fe0daf749b6e8409fbd28afd36d1d2b098c5e9debb` |
 | `decisions_toml_sha256` | `83250da4404def6f8ecc1a435605727d24f43b0ce4cb1b6a6ad276ce27dfe884` |
-| `support_scope_json_sha256` | `df5f1050088c142429a881b0a4445a8704ed73571b0d8d4f79216990144a1844` |
+| `support_scope_json_sha256` | `a5c80ec3435f624d0ec8e0a80dc6bf487b21ae1b228de1d2f9773ef4b6532d68` |
 
 ## 2. Stage A-0a Hard Exit Gate Counters
 
@@ -23,8 +23,8 @@
 | --- | --- |
 | Frozen migrations (`0001..0008`, no `0003`, no `0009`) | `7` |
 | `pending_recheck_count` | `0` |
-| `open_pr_record_count` | `0` |
-| `active_evidence_record_count` | `247` |
+| `open_pr_record_count` | `17` |
+| `active_evidence_record_count` | `264` |
 | `withdrawn_record_count` | `28` |
 | `V123` machine state | `partial_local` |
 
@@ -91,25 +91,25 @@
 | --- | --- | --- | ---: |
 | `E00` | `partial_local` | `implemented_not_verified` | 3 |
 | `E01` | `blocked_or_waived` | `blocked` | 8 |
-| `E02` | `partial_local` | `in_progress` | 21 |
+| `E02` | `partial_local` | `in_progress` | 22 |
 | `E03` | `partial_local` | `in_progress` | 7 |
-| `E04` | `partial_local` | `in_progress` | 16 |
-| `E05` | `blocked_or_waived` | `blocked` | 27 |
-| `E06` | `blocked_or_waived` | `blocked` | 8 |
+| `E04` | `partial_local` | `in_progress` | 19 |
+| `E05` | `blocked_or_waived` | `blocked` | 29 |
+| `E06` | `blocked_or_waived` | `blocked` | 9 |
 | `E07` | `partial_local` | `in_progress` | 10 |
-| `E08` | `partial_local` | `in_progress` | 24 |
-| `E09` | `partial_local` | `in_progress` | 15 |
+| `E08` | `partial_local` | `in_progress` | 25 |
+| `E09` | `partial_local` | `in_progress` | 17 |
 | `E10` | `partial_local` | `in_progress` | 7 |
 | `E11` | `partial_local` | `in_progress` | 5 |
 | `E12` | `partial_local` | `in_progress` | 8 |
-| `E13` | `partial_local` | `in_progress` | 13 |
+| `E13` | `partial_local` | `in_progress` | 15 |
 | `E14` | `partial_local` | `in_progress` | 3 |
 | `E15` | `unimplemented` | `planned` | 0 |
 | `E16` | `implemented_unverified` | `in_progress` | 0 |
-| `E16.1` | `partial_local` | `in_progress` | 16 |
+| `E16.1` | `partial_local` | `in_progress` | 17 |
 | `E16.2` | `partial_local` | `in_progress` | 10 |
-| `E16.3` | `partial_local` | `in_progress` | 10 |
-| `E16.4` | `blocked_or_waived` | `blocked` | 5 |
+| `E16.3` | `partial_local` | `in_progress` | 13 |
+| `E16.4` | `blocked_or_waived` | `blocked` | 6 |
 | `E16.5` | `partial_local` | `in_progress` | 23 |
 | `E16.6` | `partial_local` | `in_progress` | 6 |
 | `E17` | `partial_local` | `in_progress` | 1 |
