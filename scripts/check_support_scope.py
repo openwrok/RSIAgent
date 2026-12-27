@@ -194,7 +194,9 @@ FIELD_SEMANTICS = {
         "fact of the pull request in the Rust table expected_merge_for_pr (which the Python checker reads), differ from the record's own "
         "source_sha, agree across every record of the same pull request, and be neither the merge commit of another pull request nor the "
         "source_sha of a record of another pull request; a record added by an index pull request carries null until the next index pull request "
-        "backfills that merge (with pr_state merged); it remains a manifest assertion whose git ancestry neither checker verifies"
+        "backfills that merge (with pr_state merged); it is a manifest assertion about git history: the Python checker verifies its ancestry only in its --verify-git-ancestry mode, which "
+        "the CI step ancestry_check runs on a full clone, where a failing record must be registered in reports/support-scope-ancestry-exceptions.json, "
+        "a file whose SHA-256 both checkers pin; the Python checker's default mode and the Rust test do not read Git"
     ),
 }
 EXECUTION_KEYS = {"runner", "command", "scope", "exit_code", "evidence"}
@@ -273,8 +275,25 @@ EXPECTED_WITHDRAWN = {
     "E05.ag101_streaming_verdicts_v42": (200, "§3.4", "AG-192", "superseded"),
 }
 EXPECTED_WITHDRAWN_IDS = frozenset(EXPECTED_WITHDRAWN)
-# Reviewed relation pairs (kind, new record id, old record id) of plan §18.10 / V080.d: 27 supersedes and 25 completes.
+# Reviewed relation pairs (kind, new record id, old record id) of plan §18.10 / V080.d: 27 supersedes and 42 completes.
 EXPECTED_RELATIONS = {
+    ("completes", "E02.ag135b_required_improver_baselines_v47_rerun_v101", "E02.ag135b_required_improver_baselines_v47"),
+    ("completes", "E04.ag119_broker_close_before_refuse_v47_rerun_v101", "E04.ag119_broker_close_before_refuse_v47"),
+    ("completes", "E04.ag119_broker_bound_recovery_close_v47_rerun_v101", "E04.ag119_broker_bound_recovery_close_v47"),
+    ("completes", "E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101", "E04.ag132_typed_predispatch_clock_floor_v47"),
+    ("completes", "E05.ag192_streaming_verdicts_v47_rerun_v101", "E05.ag192_streaming_verdicts_v47"),
+    ("completes", "E05.ag192_evaluator_plan_binding_v47_rerun_v101", "E05.ag192_evaluator_plan_binding_v47"),
+    ("completes", "E06.ag169_local_fail_closed_boundary_v47_rerun_v101", "E06.ag169_local_fail_closed_boundary_v47"),
+    ("completes", "E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101", "E08.ag119_write_side_revocation_and_manifest_gate_v47"),
+    ("completes", "E09.ag171_recovery_counting_v47_rerun_v101", "E09.ag171_recovery_counting_v47"),
+    ("completes", "E09.ag187_run_next_trusted_gate_v47_rerun_v101", "E09.ag187_run_next_trusted_gate_v47"),
+    ("completes", "E13.ag169_monitoring_current_boundary_v47_rerun_v101", "E13.ag169_monitoring_current_boundary_v47"),
+    ("completes", "E13.ag139_consolidation_trigger_v47_rerun_v101", "E13.ag139_consolidation_trigger_v47"),
+    ("completes", "E16.1.ag148_durable_import_v47_rerun_v101", "E16.1.ag148_durable_import_v47"),
+    ("completes", "E16.3.ag214_seed_install_management_v47_rerun_v101", "E16.3.ag214_seed_install_management_v47"),
+    ("completes", "E16.3.ag214_seed_install_recovery_v47_rerun_v101", "E16.3.ag214_seed_install_recovery_v47"),
+    ("completes", "E16.3.ag214_seed_install_compat_v47_rerun_v101", "E16.3.ag214_seed_install_compat_v47"),
+    ("completes", "E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101", "E16.4.ag169_local_store_rejection_boundary_v47"),
     ("supersedes", "E08.ag182_replay_v3_economic_cleanup", "E08.ag037_economic_replay_cleanup"),
     ("supersedes", "E09.ag182_replay_v3_legal_prefix", "E09.ag074_local_scoped_acceptance"),
     ("supersedes", "E10.ag182_replay_v3_controller_acceptance", "E10.controller_acceptance"),
@@ -607,10 +626,61 @@ V47_ADDED_DIGESTS = {
 V46_REGISTERED_IDS = (frozenset(V45_RECORD_DIGESTS) - {"E16.1.ag166a_import_format_and_coverage"}) | frozenset(V46_ADDED_DIGESTS)
 EXPECTED_RECORD_DIGESTS = V45_RECORD_DIGESTS | V46_ADDED_DIGESTS | V47_ADDED_DIGESTS
 
-EXPECTED_MISSING_REGISTER_SHA256 = "00432ec92ab2c5cfd221b513a5073d1b7280d95bb8a969cfa2820a1184d9aa4f"
-# Reviewed (record_id, field, path) entries of the register (132), pinned here and in the Rust test so that removing one entry
+EXPECTED_MISSING_REGISTER_SHA256 = "dd4ec57bddf63aac8c8ac81679ef01d858835fc6af26797e02a419531b238fc6"
+# Reviewed (record_id, field, path) entries of the register (183), pinned here and in the Rust test so that removing one entry
 # and registering another (same count, re-pinned SHA-256) fails in both checkers.
 EXPECTED_MISSING_TRIPLES = {
+    ("E02.ag135b_required_improver_baselines_v47_rerun_v101", "log_path", "out/a0a-v101/E02.ag135b_required_improver_baselines_v47_rerun_v101.log"),
+    ("E02.ag135b_required_improver_baselines_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E02.ag135b_required_improver_baselines_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E04.ag119_broker_close_before_refuse_v47_rerun_v101", "log_path", "out/a0a-v101/E04.ag119_broker_close_before_refuse_v47_rerun_v101.log"),
+    ("E04.ag119_broker_close_before_refuse_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E04.ag119_broker_close_before_refuse_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E04.ag119_broker_bound_recovery_close_v47_rerun_v101", "log_path", "out/a0a-v101/E04.ag119_broker_bound_recovery_close_v47_rerun_v101.log"),
+    ("E04.ag119_broker_bound_recovery_close_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E04.ag119_broker_bound_recovery_close_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101", "log_path", "out/a0a-v101/E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101.log"),
+    ("E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E05.ag192_streaming_verdicts_v47_rerun_v101", "log_path", "out/a0a-v101/E05.ag192_streaming_verdicts_v47_rerun_v101.log"),
+    ("E05.ag192_streaming_verdicts_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E05.ag192_streaming_verdicts_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E05.ag192_evaluator_plan_binding_v47_rerun_v101", "log_path", "out/a0a-v101/E05.ag192_evaluator_plan_binding_v47_rerun_v101.log"),
+    ("E05.ag192_evaluator_plan_binding_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E05.ag192_evaluator_plan_binding_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E06.ag169_local_fail_closed_boundary_v47_rerun_v101", "log_path", "out/a0a-v101/E06.ag169_local_fail_closed_boundary_v47_rerun_v101.log"),
+    ("E06.ag169_local_fail_closed_boundary_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E06.ag169_local_fail_closed_boundary_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101", "log_path", "out/a0a-v101/E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101.log"),
+    ("E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E09.ag171_recovery_counting_v47_rerun_v101", "log_path", "out/a0a-v101/E09.ag171_recovery_counting_v47_rerun_v101.log"),
+    ("E09.ag171_recovery_counting_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E09.ag171_recovery_counting_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E09.ag187_run_next_trusted_gate_v47_rerun_v101", "log_path", "out/a0a-v101/E09.ag187_run_next_trusted_gate_v47_rerun_v101.log"),
+    ("E09.ag187_run_next_trusted_gate_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E09.ag187_run_next_trusted_gate_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E13.ag169_monitoring_current_boundary_v47_rerun_v101", "log_path", "out/a0a-v101/E13.ag169_monitoring_current_boundary_v47_rerun_v101.log"),
+    ("E13.ag169_monitoring_current_boundary_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E13.ag169_monitoring_current_boundary_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E13.ag139_consolidation_trigger_v47_rerun_v101", "log_path", "out/a0a-v101/E13.ag139_consolidation_trigger_v47_rerun_v101.log"),
+    ("E13.ag139_consolidation_trigger_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E13.ag139_consolidation_trigger_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E16.1.ag148_durable_import_v47_rerun_v101", "log_path", "out/a0a-v101/E16.1.ag148_durable_import_v47_rerun_v101.log"),
+    ("E16.1.ag148_durable_import_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E16.1.ag148_durable_import_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E16.3.ag214_seed_install_management_v47_rerun_v101", "log_path", "out/a0a-v101/E16.3.ag214_seed_install_management_v47_rerun_v101.log"),
+    ("E16.3.ag214_seed_install_management_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E16.3.ag214_seed_install_management_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E16.3.ag214_seed_install_recovery_v47_rerun_v101", "log_path", "out/a0a-v101/E16.3.ag214_seed_install_recovery_v47_rerun_v101.log"),
+    ("E16.3.ag214_seed_install_recovery_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E16.3.ag214_seed_install_recovery_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E16.3.ag214_seed_install_compat_v47_rerun_v101", "log_path", "out/a0a-v101/E16.3.ag214_seed_install_compat_v47_rerun_v101.log"),
+    ("E16.3.ag214_seed_install_compat_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E16.3.ag214_seed_install_compat_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
+    ("E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101", "log_path", "out/a0a-v101/E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101.log"),
+    ("E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101", "input_ref", "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz"),
+    ("E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101", "record_source", "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json"),
     ("E00.controller_acceptance", "log_path", "out/implementation-v4.1-20260919/controller-e00-directed-test.log"),
     ("E00.controller_acceptance", "input_ref", "out/implementation-v4.1-20260919/controller-e00.json"),
     ("E01.controller_acceptance", "log_path", "out/implementation-v4.1-20260919/controller-e01-tests.log"),

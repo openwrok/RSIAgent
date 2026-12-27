@@ -285,8 +285,93 @@ const EXPECTED_WITHDRAWN: &[(&str, u64, &str, &str, &str)] = &[
         "superseded",
     ),
 ];
-/// Reviewed relation pairs (kind, new record id, old record id): 27 supersedes and 25 completes.
+/// Reviewed relation pairs (kind, new record id, old record id): 27 supersedes and 42 completes.
 const EXPECTED_RELATIONS: &[(&str, &str, &str)] = &[
+    (
+        "completes",
+        "E02.ag135b_required_improver_baselines_v47_rerun_v101",
+        "E02.ag135b_required_improver_baselines_v47",
+    ),
+    (
+        "completes",
+        "E04.ag119_broker_close_before_refuse_v47_rerun_v101",
+        "E04.ag119_broker_close_before_refuse_v47",
+    ),
+    (
+        "completes",
+        "E04.ag119_broker_bound_recovery_close_v47_rerun_v101",
+        "E04.ag119_broker_bound_recovery_close_v47",
+    ),
+    (
+        "completes",
+        "E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101",
+        "E04.ag132_typed_predispatch_clock_floor_v47",
+    ),
+    (
+        "completes",
+        "E05.ag192_streaming_verdicts_v47_rerun_v101",
+        "E05.ag192_streaming_verdicts_v47",
+    ),
+    (
+        "completes",
+        "E05.ag192_evaluator_plan_binding_v47_rerun_v101",
+        "E05.ag192_evaluator_plan_binding_v47",
+    ),
+    (
+        "completes",
+        "E06.ag169_local_fail_closed_boundary_v47_rerun_v101",
+        "E06.ag169_local_fail_closed_boundary_v47",
+    ),
+    (
+        "completes",
+        "E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101",
+        "E08.ag119_write_side_revocation_and_manifest_gate_v47",
+    ),
+    (
+        "completes",
+        "E09.ag171_recovery_counting_v47_rerun_v101",
+        "E09.ag171_recovery_counting_v47",
+    ),
+    (
+        "completes",
+        "E09.ag187_run_next_trusted_gate_v47_rerun_v101",
+        "E09.ag187_run_next_trusted_gate_v47",
+    ),
+    (
+        "completes",
+        "E13.ag169_monitoring_current_boundary_v47_rerun_v101",
+        "E13.ag169_monitoring_current_boundary_v47",
+    ),
+    (
+        "completes",
+        "E13.ag139_consolidation_trigger_v47_rerun_v101",
+        "E13.ag139_consolidation_trigger_v47",
+    ),
+    (
+        "completes",
+        "E16.1.ag148_durable_import_v47_rerun_v101",
+        "E16.1.ag148_durable_import_v47",
+    ),
+    (
+        "completes",
+        "E16.3.ag214_seed_install_management_v47_rerun_v101",
+        "E16.3.ag214_seed_install_management_v47",
+    ),
+    (
+        "completes",
+        "E16.3.ag214_seed_install_recovery_v47_rerun_v101",
+        "E16.3.ag214_seed_install_recovery_v47",
+    ),
+    (
+        "completes",
+        "E16.3.ag214_seed_install_compat_v47_rerun_v101",
+        "E16.3.ag214_seed_install_compat_v47",
+    ),
+    (
+        "completes",
+        "E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101",
+        "E16.4.ag169_local_store_rejection_boundary_v47",
+    ),
     (
         "supersedes",
         "E08.ag182_replay_v3_economic_cleanup",
@@ -1576,8 +1661,263 @@ fn registered_before_v47(id: &str) -> bool {
             .any(|(known, _)| *known == id)
 }
 
-/// Reviewed (record_id, field, path) entries of the missing-evidence register (132).
+/// Reviewed (record_id, field, path) entries of the missing-evidence register (183).
 const EXPECTED_MISSING_TRIPLES: &[(&str, &str, &str)] = &[
+    (
+        "E02.ag135b_required_improver_baselines_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E02.ag135b_required_improver_baselines_v47_rerun_v101.log",
+    ),
+    (
+        "E02.ag135b_required_improver_baselines_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E02.ag135b_required_improver_baselines_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E04.ag119_broker_close_before_refuse_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E04.ag119_broker_close_before_refuse_v47_rerun_v101.log",
+    ),
+    (
+        "E04.ag119_broker_close_before_refuse_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E04.ag119_broker_close_before_refuse_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E04.ag119_broker_bound_recovery_close_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E04.ag119_broker_bound_recovery_close_v47_rerun_v101.log",
+    ),
+    (
+        "E04.ag119_broker_bound_recovery_close_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E04.ag119_broker_bound_recovery_close_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101.log",
+    ),
+    (
+        "E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E05.ag192_streaming_verdicts_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E05.ag192_streaming_verdicts_v47_rerun_v101.log",
+    ),
+    (
+        "E05.ag192_streaming_verdicts_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E05.ag192_streaming_verdicts_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E05.ag192_evaluator_plan_binding_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E05.ag192_evaluator_plan_binding_v47_rerun_v101.log",
+    ),
+    (
+        "E05.ag192_evaluator_plan_binding_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E05.ag192_evaluator_plan_binding_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E06.ag169_local_fail_closed_boundary_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E06.ag169_local_fail_closed_boundary_v47_rerun_v101.log",
+    ),
+    (
+        "E06.ag169_local_fail_closed_boundary_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E06.ag169_local_fail_closed_boundary_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101.log",
+    ),
+    (
+        "E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E09.ag171_recovery_counting_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E09.ag171_recovery_counting_v47_rerun_v101.log",
+    ),
+    (
+        "E09.ag171_recovery_counting_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E09.ag171_recovery_counting_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E09.ag187_run_next_trusted_gate_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E09.ag187_run_next_trusted_gate_v47_rerun_v101.log",
+    ),
+    (
+        "E09.ag187_run_next_trusted_gate_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E09.ag187_run_next_trusted_gate_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E13.ag169_monitoring_current_boundary_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E13.ag169_monitoring_current_boundary_v47_rerun_v101.log",
+    ),
+    (
+        "E13.ag169_monitoring_current_boundary_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E13.ag169_monitoring_current_boundary_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E13.ag139_consolidation_trigger_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E13.ag139_consolidation_trigger_v47_rerun_v101.log",
+    ),
+    (
+        "E13.ag139_consolidation_trigger_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E13.ag139_consolidation_trigger_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E16.1.ag148_durable_import_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E16.1.ag148_durable_import_v47_rerun_v101.log",
+    ),
+    (
+        "E16.1.ag148_durable_import_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E16.1.ag148_durable_import_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E16.3.ag214_seed_install_management_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E16.3.ag214_seed_install_management_v47_rerun_v101.log",
+    ),
+    (
+        "E16.3.ag214_seed_install_management_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E16.3.ag214_seed_install_management_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E16.3.ag214_seed_install_recovery_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E16.3.ag214_seed_install_recovery_v47_rerun_v101.log",
+    ),
+    (
+        "E16.3.ag214_seed_install_recovery_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E16.3.ag214_seed_install_recovery_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E16.3.ag214_seed_install_compat_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E16.3.ag214_seed_install_compat_v47_rerun_v101.log",
+    ),
+    (
+        "E16.3.ag214_seed_install_compat_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E16.3.ag214_seed_install_compat_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
+    (
+        "E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101",
+        "log_path",
+        "out/a0a-v101/E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101.log",
+    ),
+    (
+        "E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101",
+        "input_ref",
+        "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+    ),
+    (
+        "E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101",
+        "record_source",
+        "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+    ),
     (
         "E00.controller_acceptance",
         "log_path",
@@ -2247,7 +2587,7 @@ const MISSING_REGISTER_PATH: &str = "reports/evidence-missing.json";
 /// checker: the manifest pointer, this constant and the file must agree, so an edited entry (an
 /// expected identity included) cannot pass by refreshing the pointer alone. Kept on one line.
 #[rustfmt::skip]
-const EXPECTED_MISSING_REGISTER_SHA256: &str = "00432ec92ab2c5cfd221b513a5073d1b7280d95bb8a969cfa2820a1184d9aa4f";
+const EXPECTED_MISSING_REGISTER_SHA256: &str = "dd4ec57bddf63aac8c8ac81679ef01d858835fc6af26797e02a419531b238fc6";
 /// The local evidence store (the absolute directory holding out/, normally the primary checkout)
 /// for the test of the real manifest; without it out/ evidence paths are not judged (AG-200).
 const EVIDENCE_ROOT_ENV: &str = "RSIA_SUPPORT_SCOPE_EVIDENCE_ROOT";
@@ -3295,10 +3635,12 @@ fn expected_merge_for_pr(pr: u64) -> Result<Option<&'static str>, String> {
 }
 
 /// Reviewed merge facts of the canonical repository, read by the Python checker like the table
-/// above. No canonical pull request has a reviewed record yet; the first one turns this body into
-/// the same `Ok(match pr { ... })` form as the historical table.
+/// above. `None` is a pull request that adds records and is not merged yet.
 fn expected_merge_for_openwrok_pr(pr: u64) -> Result<Option<&'static str>, String> {
-    Err(format!("no reviewed merge status for openwrok PR {pr}"))
+    Ok(match pr {
+        67 => None,
+        _ => return Err(format!("no reviewed merge status for openwrok PR {pr}")),
+    })
 }
 
 /// Record-level `execution` states what was literally run, apart from the declared single target
@@ -4673,7 +5015,7 @@ fn expected_field_semantics() -> Vec<(&'static str, String)> {
         ),
         (
             "merged_sha",
-            "record-level merge commit of the record's pull request, null only while that pull request is unmerged: it must equal the reviewed merge fact of the pull request in the Rust table expected_merge_for_pr (which the Python checker reads), differ from the record's own source_sha, agree across every record of the same pull request, and be neither the merge commit of another pull request nor the source_sha of a record of another pull request; a record added by an index pull request carries null until the next index pull request backfills that merge (with pr_state merged); it remains a manifest assertion whose git ancestry neither checker verifies".to_string(),
+            "record-level merge commit of the record's pull request, null only while that pull request is unmerged: it must equal the reviewed merge fact of the pull request in the Rust table expected_merge_for_pr (which the Python checker reads), differ from the record's own source_sha, agree across every record of the same pull request, and be neither the merge commit of another pull request nor the source_sha of a record of another pull request; a record added by an index pull request carries null until the next index pull request backfills that merge (with pr_state merged); it is a manifest assertion about git history: the Python checker verifies its ancestry only in its --verify-git-ancestry mode, which the CI step ancestry_check runs on a full clone, where a failing record must be registered in reports/support-scope-ancestry-exceptions.json, a file whose SHA-256 both checkers pin; the Python checker's default mode and the Rust test do not read Git".to_string(),
         ),
     ]
 }
@@ -7403,7 +7745,7 @@ fn withdrawn_tuples_relation_pairs_and_historical_records_are_pinned() {
             .iter()
             .filter(|(kind, _, _)| kind == "completes")
             .count(),
-        25
+        42
     );
     assert_eq!(
         pins.withdrawn
@@ -8013,7 +8355,7 @@ fn missing_evidence_register_is_pinned_and_decides_local_outcomes() {
     let original = register_bytes(&root);
     let register: Value = load_json_strict(std::str::from_utf8(&original).unwrap()).unwrap();
     let entries = register["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 132);
+    assert_eq!(entries.len(), 183);
     assert!(
         entries[..42]
             .iter()
@@ -8030,6 +8372,17 @@ fn missing_evidence_register_is_pinned_and_decides_local_outcomes() {
         })
         .collect();
     assert_eq!(stage_a0a_entries.len(), 90);
+    let release_entries = &entries[132..];
+    assert!(release_entries.iter().all(|entry| {
+        entry["path"].as_str().unwrap().starts_with("out/a0a-v101/")
+            && entry["availability"] == "release_asset:rsia-v1.0.1-kernel"
+            && entry["group"] == "v101_release_assets"
+            && entry["missing_window"] == "unknown"
+            && entry["expected_bytes"].as_u64().is_some()
+            && entry["expected_sha256"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64 && s != "unknown")
+    }));
     assert!(stage_a0a_entries.iter().all(|entry| {
         entry["availability"] == "author_local_only"
             && entry["group"] == "stage_a0a_author_local_only"
@@ -8083,7 +8436,7 @@ fn missing_evidence_register_is_pinned_and_decides_local_outcomes() {
             && error.contains("extra=[]"),
         "{error}"
     );
-    // Probe c3: drop one entry and register another real path; the count stays 132.
+    // Probe c3: drop one entry and register another real path; the count stays 183.
     let mut swapped: Value = register.clone();
     swapped["entries"].as_array_mut().unwrap().remove(0);
     let (task, index) = record_position(&baseline, "E01.ag182_rerun_controller_acceptance");
@@ -8101,7 +8454,7 @@ fn missing_evidence_register_is_pinned_and_decides_local_outcomes() {
             "missing_window": "unknown",
             "group": "probe_c3",
         }));
-    assert_eq!(swapped["entries"].as_array().unwrap().len(), 132);
+    assert_eq!(swapped["entries"].as_array().unwrap().len(), 183);
     let swapped_bytes = serde_json::to_vec_pretty(&swapped).unwrap();
     let fixture = RegisterFixture::new(&swapped_bytes);
     let error = validate_missing_register(
@@ -8502,7 +8855,7 @@ fn missing_evidence_register_judges_out_paths_against_an_evidence_store() {
     let (records, written) =
         complete_store(&collect_records(&baseline["e_scopes"]), &register, &store);
     assert!(!written.is_empty());
-    // A complete store: every unregistered out/ path present, the 132 registered paths absent.
+    // A complete store: every unregistered out/ path present, the 183 registered paths absent.
     validate_missing_register(
         &baseline,
         &checkout.root,
@@ -8624,7 +8977,7 @@ fn missing_evidence_register_judges_out_paths_against_an_evidence_store() {
             "missing_window": "unknown",
             "group": "store_probe",
         }));
-    assert_eq!(swapped["entries"].as_array().unwrap().len(), 132);
+    assert_eq!(swapped["entries"].as_array().unwrap().len(), 183);
     let swapped_bytes = serde_json::to_vec_pretty(&swapped).unwrap();
     let swapped_checkout = RegisterFixture::new(&swapped_bytes);
     let manifest = pinned(&baseline, &swapped_bytes);
@@ -9657,6 +10010,8 @@ fn pull_request_urls_name_one_of_the_two_reviewed_repositories() {
     assert!(expected_merge_for(PrRef::historical(70)).is_ok());
     let error = expected_merge_for(PrRef::canonical(70)).expect_err("an unreviewed pull request");
     assert_eq!(error, "no reviewed merge status for openwrok PR 70");
+    // The reviewed canonical pull request that adds the v1.0.1 rerun records is unmerged.
+    assert_eq!(expected_merge_for(PrRef::canonical(67)), Ok(None));
     pull_request_number(&Value::String(canonical.into()), "pr")
         .expect_err("a canonical pull request taken for a historical number");
 }
