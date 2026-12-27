@@ -3,34 +3,38 @@
 //! `capture-pre` and `capture-post` store the worktree as a Git tree under
 //! `refs/rsia/checkpoints/<run_id>/<step_key>/<turn>/{pre,post}`; `diff-verify`
 //! emits the patch between two such trees and checks that it replays. The
-//! worktree, the real index, HEAD and existing refs are never written: all
-//! staging happens in a temporary index inside the Git directory.
+//! worktree, the real index, HEAD and existing refs are never written.
 //!
-//! Nothing a repository configures is run: the tree being captured may have
-//! been written by the program that is being contained. Files are staged under
-//! a Git directory made here, so the repository's configuration is not read for
-//! it, into an empty index, so nothing of the real index stands for a file. The
-//! tree holds the bytes on disk apart from the line-ending, encoding and ident
-//! conversions the worktree's `.gitattributes` asks for. Every process able to
-//! write the worktree or its Git directory should have ended before a capture.
+//! The contained program can write the worktree and everything in `.git`, so
+//! neither is believed, and neither holds anything of the tool's. Files are
+//! staged under a Git directory made in a private temporary directory, into an
+//! empty index, with no attribute applied: the tree holds the bytes on disk and
+//! nothing the repository configures runs. What the later steps go by (the
+//! `pre` tree id, ignore rules, file system settings) is recorded by
+//! `capture-pre` in a state directory outside the repository. Every process
+//! able to write the worktree should have ended before a capture. Git 2.41 or
+//! later is required.
 //!
-//! Exit codes: 0 done; 2 arguments or path; 10 not a worktree; 11 the ref
-//! exists; 12 no `pre` ref; 13 the patch does not replay; 14 an object is
-//! missing; 21 the real index changed during a capture; 1 anything else.
+//! Exit codes: 0 done; 2 arguments or path; 10 not a worktree; 11 the ref or
+//! record exists; 12 no `pre`; 13 the patch does not replay; 14 an object is
+//! missing or is not what its id names; 21 the real index changed during a
+//! capture; 1 anything else.
+
+mod private;
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+use private::{Record, Rules, Scratch, outside, require_git, state_dir, verify_objects};
 
 const MAX_PATCH_BYTES: usize = 1_048_576;
 
@@ -50,11 +54,12 @@ const REMOVED: [&str; 9] = [
 
 /// No object is fetched, over no transport: a fetch runs what the repository's
 /// remote, SSH and credential settings say.
-const FIXED: [(&str, &str); 4] = [
+const FIXED: [(&str, &str); 5] = [
     ("GIT_NO_LAZY_FETCH", "1"),
     ("GIT_ALLOW_PROTOCOL", "none"),
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_PAGER", "cat"),
+    ("GIT_ATTR_NOSYSTEM", "1"),
 ];
 
 /// Settings that keep Git from running hooks, monitors or helpers, or from
@@ -129,7 +134,9 @@ struct Isolated {
     objects: PathBuf,
     /// Objects that may be read but not added to.
     alternate: Option<PathBuf>,
-    excludes: Option<OsString>,
+    excludes: PathBuf,
+    /// The tree attributes are read from: the empty one.
+    attributes: &'static str,
 }
 
 impl Git {
@@ -145,6 +152,9 @@ impl Git {
         let mut command = Command::new("git");
         command.arg("-C").arg(&self.dir);
         command.args(["--no-optional-locks", "--no-replace-objects"]);
+        if let Some(isolated) = &self.isolated {
+            command.arg(format!("--attr-source={}", isolated.attributes));
+        }
         command.args(args);
         for name in REMOVED {
             command.env_remove(name);
@@ -167,9 +177,10 @@ impl Git {
             command.env("GIT_CONFIG_NOSYSTEM", "1");
             command.env("GIT_CONFIG_GLOBAL", "/dev/null");
             own.push((OsStr::new("core.attributesFile"), OsStr::new("/dev/null")));
-            if let Some(excludes) = &isolated.excludes {
-                own.push((OsStr::new("core.excludesFile"), excludes));
-            }
+            own.push((
+                OsStr::new("core.excludesFile"),
+                isolated.excludes.as_os_str(),
+            ));
         }
         let settings = SETTINGS
             .iter()
@@ -272,39 +283,12 @@ impl Git {
     }
 }
 
-/// A directory for a temporary index, inside the Git directory so that
-/// `git add` cannot pick it up.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(git_dir: &Path) -> Result<Scratch, Failure> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let path = git_dir.join(format!("rsia-checkpoint-{}-{nanos}", std::process::id()));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .map_err(io)?;
-        Ok(Scratch(path))
-    }
-
-    /// Left for the enclosing scratch directory to remove.
-    fn keep(mut self) -> PathBuf {
-        std::mem::take(&mut self.0)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 struct Worktree {
     git: Git,
     top: PathBuf,
-    git_dir: PathBuf,
+    /// Directories the contained program writes.
+    contained: Vec<PathBuf>,
+    scratch_root: PathBuf,
     filters_disabled: usize,
 }
 
@@ -326,13 +310,21 @@ fn open_worktree(dir: &OsStr) -> Result<Worktree, Failure> {
     };
     let top = path(&["rev-parse", "--show-toplevel"])?;
     let git_dir = path(&["rev-parse", "--absolute-git-dir"])?;
+    let common = top.join(path(&["rev-parse", "--git-common-dir"])?);
+    let contained = vec![top.clone(), git_dir, common];
+    let scratch_root = outside(&std::env::temp_dir(), &borrowed(&contained))?;
     let filters_disabled = empty_repository_commands(&top)?;
     Ok(Worktree {
         filters_disabled,
         git: Git::at(&top),
         top,
-        git_dir,
+        contained,
+        scratch_root,
     })
+}
+
+fn borrowed(paths: &[PathBuf]) -> Vec<&Path> {
+    paths.iter().map(PathBuf::as_path).collect()
 }
 
 /// Reads the configuration of the worktree and of every repository inside it,
@@ -472,6 +464,7 @@ pub fn run(args: Vec<OsString>) -> Result<Report, Failure> {
     let (command, rest) = args
         .split_first()
         .ok_or_else(|| fail(2, "a subcommand is required"))?;
+    require_git()?;
     let capture_names = ["--worktree", "--run-id", "--step-key", "--turn"];
     match command.to_str() {
         Some("capture-pre") => capture(&Options::parse(rest, &capture_names)?, "pre"),
@@ -511,6 +504,19 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
     if phase == "post" && !exists(&format!("{base}/pre"))? {
         return Err(fail(12, format!("{base}/pre does not exist")));
     }
+    let state = state_dir(&worktree.top, &borrowed(&worktree.contained))?;
+    let recorded = Record::path(&state, &base);
+    let before = match phase {
+        "pre" => None,
+        _ => Some(
+            Record::load(&recorded)?
+                .ok_or_else(|| fail(12, format!("there is no record of {base}/pre")))?,
+        ),
+    };
+    let (rules, known) = match before {
+        Some(record) => (record.rules, record.paths),
+        None => (Rules::read(&worktree.top)?, Vec::new()),
+    };
 
     let index = worktree.top.join(OsString::from_vec(git.line(&[
         "rev-parse",
@@ -535,7 +541,18 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
         .filter(|r| r.starts_with(b"160000 "))
         .filter_map(|r| r.splitn(2, |b| *b == b'\t').nth(1))
         .collect();
-    let ignored = records(&git.bytes(&[
+
+    let skipped = records(&git.bytes(&["ls-files", "-v", "-z"])?)
+        .filter(|r| r[0].eq_ignore_ascii_case(&b'S'))
+        .count();
+
+    let scratch = Scratch::new(&worktree.scratch_root)?;
+    let (temporary, empty_nested) =
+        stage_worktree(&worktree.top, &scratch.0, false, &rules, &known)?;
+    let tree = temporary.text(&["write-tree"])?;
+    let (state_digest, dirty_submodules, nested) =
+        worktree_state(&temporary, &worktree.top, &submodules, &scratch.0, &rules)?;
+    let ignored = records(&temporary.bytes(&[
         "ls-files",
         "-z",
         "--others",
@@ -544,21 +561,24 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
     ])?)
     .count();
 
-    let skipped = records(&git.bytes(&["ls-files", "-v", "-z"])?)
-        .filter(|r| r[0].eq_ignore_ascii_case(&b'S'))
-        .count();
-
-    let scratch = Scratch::new(&worktree.git_dir)?;
-    let (temporary, empty_nested) = stage_worktree(&worktree.top, &scratch.0, false)?;
-    let tree = temporary.text(&["write-tree"])?;
-    let (state, dirty_submodules, nested) =
-        worktree_state(&temporary, &worktree.top, &submodules, &scratch.0)?;
-
-    let converted = converted_files(&temporary, &worktree.top)?;
+    if converted_files(&temporary, &worktree.top)? > 0 {
+        return Err(fail(1, "git stored something else than the bytes on disk"));
+    }
 
     let now = read_index()?;
     if sha256(now.as_deref().unwrap_or_default()) != index_sha256 {
         return Err(fail(21, "the real index changed during the capture"));
+    }
+    if phase == "pre" {
+        let listing = temporary.bytes(&["ls-files", "-z"])?;
+        let record = Record {
+            tree: tree.clone(),
+            rules,
+            paths: records(&listing).map(<[u8]>::to_vec).collect(),
+        };
+        if !record.create(&recorded)? {
+            return Err(fail(11, format!("{base}/pre is already recorded")));
+        }
     }
     // An empty old value: create only, never overwrite.
     if !git
@@ -566,6 +586,9 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
         .status
         .success()
     {
+        if phase == "pre" {
+            fs::remove_file(&recorded).map_err(io)?;
+        }
         return Err(if exists(&name)? {
             fail(11, format!("{name} already exists"))
         } else {
@@ -580,7 +603,6 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
         ("empty_nested_repositories", empty_nested),
         ("skip_worktree_files", skipped),
         ("filters_disabled", worktree.filters_disabled),
-        ("content_converted", converted),
     ]
     .iter()
     .filter(|(_, count)| *count > 0)
@@ -595,15 +617,15 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
             "branch_ref": branch,
             "real_index_sha256": index_sha256,
             "staged_state_sha256": staged,
-            "worktree_state_sha256": state,
+            "worktree_state_sha256": state_digest,
             "gap_reasons": gaps,
         }),
         code: 0,
     })
 }
 
-/// The number of files whose stored blob is not the bytes on disk: line-ending,
-/// encoding or ident conversion.
+/// The number of files whose stored blob is not the bytes on disk. No attribute
+/// is applied, so any is a fault.
 fn converted_files(git: &Git, top: &Path) -> Result<usize, Failure> {
     let listing = git.bytes(&["ls-files", "--stage", "-z"])?;
     let mut files = Vec::new();
@@ -647,60 +669,18 @@ fn records(out: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// An empty index under a Git directory of its own, with every file of the
 /// worktree at `top` staged in it from disk; also the number of nested
-/// repositories left out. With `apart`, new objects stay under `scratch`.
-fn stage_worktree(top: &Path, scratch: &Path, apart: bool) -> Result<(Git, usize), Failure> {
+/// repositories left out. `known` names paths to stage even where a rule
+/// ignores them, besides those the real index tracks. With `apart`, new objects
+/// stay under `scratch`.
+fn stage_worktree(
+    top: &Path,
+    scratch: &Path,
+    apart: bool,
+    rules: &Rules,
+    known: &[Vec<u8>],
+) -> Result<(Git, usize), Failure> {
     let real = Git::at(top);
-    let path = |name: &str| -> Result<PathBuf, Failure> {
-        let found = real.line(&["rev-parse", "--git-path", name])?;
-        Ok(top.join(OsString::from_vec(found)))
-    };
-    // Read, never run.
-    let value = |kind: &str, key: &str| -> Result<Option<OsString>, Failure> {
-        let output = real.output(&["config", kind, "-z", "--get", key])?;
-        let found = output.status.success().then_some(output.stdout);
-        Ok(found.map(|mut v| {
-            v.pop();
-            OsString::from_vec(v)
-        }))
-    };
-
-    let own = Scratch::new(scratch)?.keep();
-    let git_dir = own.join("git");
-    for dir in ["refs", "info", "objects"] {
-        fs::create_dir_all(git_dir.join(dir)).map_err(io)?;
-    }
-    fs::write(git_dir.join("HEAD"), "ref: refs/heads/none\n").map_err(io)?;
-    let format = real.text(&["rev-parse", "--show-object-format"])?;
-    let mut config = String::from("[core]\n\trepositoryformatversion = ");
-    config.push_str(if format == "sha1" { "0\n" } else { "1\n" });
-    for key in ["filemode", "symlinks", "ignorecase", "precomposeunicode"] {
-        if let Some(value) = value("--type=bool", &format!("core.{key}"))? {
-            config.push_str(&format!("\t{key} = {}\n", value.to_string_lossy()));
-        }
-    }
-    if format != "sha1" {
-        config.push_str(&format!("[extensions]\n\tobjectformat = {format}\n"));
-    }
-    fs::write(git_dir.join("config"), config).map_err(io)?;
-    match fs::read(path("info/exclude")?) {
-        Ok(rules) => fs::write(git_dir.join("info/exclude"), rules).map_err(io)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(io(error)),
-    }
-
-    let objects = path("objects")?;
-    let mut git = Git::at(top);
-    git.index = Some(own.join("index"));
-    git.isolated = Some(Isolated {
-        objects: if apart {
-            git_dir.join("objects")
-        } else {
-            objects.clone()
-        },
-        alternate: apart.then_some(objects),
-        excludes: value("--type=path", "core.excludesFile")?,
-        git_dir,
-    });
+    let git = isolated(top, scratch, apart, rules)?;
 
     // What the real index tracks is staged even where a rule ignores it.
     let listing = real.bytes(&["ls-files", "--stage", "-z"])?;
@@ -712,7 +692,12 @@ fn stage_worktree(top: &Path, scratch: &Path, apart: bool) -> Result<(Git, usize
         let head = head.unwrap_or_default();
         if head.starts_with(b"160000 ") {
             gitlinks.push((head.split(|b| *b == b' ').nth(1), path));
-        } else if is_file_in(top, path) {
+        }
+    }
+    let listed = records(&listing).filter_map(|r| r.splitn(2, |b| *b == b'\t').nth(1));
+    let paths: BTreeSet<&[u8]> = listed.chain(known.iter().map(Vec::as_slice)).collect();
+    for path in paths {
+        if is_file_in(top, path) {
             tracked.extend_from_slice(b":(literal)");
             tracked.extend_from_slice(path);
             tracked.push(0);
@@ -753,6 +738,37 @@ fn stage_worktree(top: &Path, scratch: &Path, apart: bool) -> Result<(Git, usize
     Ok((git, left_out))
 }
 
+/// Git over `top` and its objects, but under a Git directory written here:
+/// none of the repository's configuration, attributes or index is read.
+fn isolated(top: &Path, scratch: &Path, apart: bool, rules: &Rules) -> Result<Git, Failure> {
+    let found = Git::at(top).line(&["rev-parse", "--git-path", "objects"])?;
+    let objects = top.join(OsString::from_vec(found));
+    let own = Scratch::new(scratch)?.keep();
+    let git_dir = own.join("git");
+    for dir in ["refs", "info", "objects"] {
+        fs::create_dir_all(git_dir.join(dir)).map_err(io)?;
+    }
+    fs::write(git_dir.join("HEAD"), "ref: refs/heads/none\n").map_err(io)?;
+    fs::write(git_dir.join("config"), rules.config()).map_err(io)?;
+    fs::write(git_dir.join("info/exclude"), &rules.exclude).map_err(io)?;
+    let excludes = own.join("excludes");
+    fs::write(&excludes, &rules.global).map_err(io)?;
+    let mut git = Git::at(top);
+    git.index = Some(own.join("index"));
+    git.isolated = Some(Isolated {
+        objects: if apart {
+            git_dir.join("objects")
+        } else {
+            objects.clone()
+        },
+        alternate: apart.then_some(objects),
+        excludes,
+        attributes: rules.empty_tree(),
+        git_dir,
+    });
+    Ok(git)
+}
+
 /// Whether `path` is a file or link reached through real directories only.
 fn is_file_in(top: &Path, path: &[u8]) -> bool {
     let path = Path::new(OsStr::from_bytes(path));
@@ -763,9 +779,16 @@ fn is_file_in(top: &Path, path: &[u8]) -> bool {
 
 /// Whether the worktree of a submodule differs from the commit it is at, going
 /// by what is on disk, its own submodules included.
-fn is_dirty(top: &Path, scratch: &Path) -> Result<bool, Failure> {
+fn is_dirty(top: &Path, scratch: &Path, rules: &Rules) -> Result<bool, Failure> {
     let real = Git::at(top);
-    let (git, left_out) = stage_worktree(top, scratch, true)?;
+    // Its own `info/exclude` could hide what is in it.
+    let rules = Rules {
+        exclude: Vec::new(),
+        ..rules.clone()
+    };
+    let head = real.output(&["ls-tree", "-r", "-z", "--name-only", "--full-tree", "HEAD"])?;
+    let known: Vec<Vec<u8>> = records(&head.stdout).map(<[u8]>::to_vec).collect();
+    let (git, left_out) = stage_worktree(top, scratch, true, &rules, &known)?;
     let commit = real.ask(&["rev-parse", "-q", "--verify", "HEAD^{tree}"])?;
     if left_out > 0 || commit != Some(git.text(&["write-tree"])?) {
         return Ok(true);
@@ -774,7 +797,7 @@ fn is_dirty(top: &Path, scratch: &Path) -> Result<bool, Failure> {
     for record in records(&listing).filter(|r| r.starts_with(b"160000 ")) {
         let path = record.splitn(2, |b| *b == b'\t').nth(1).unwrap_or_default();
         let inner = top.join(OsStr::from_bytes(path));
-        if inner.join(".git").exists() && is_dirty(&inner, scratch)? {
+        if inner.join(".git").exists() && is_dirty(&inner, scratch, &rules)? {
             return Ok(true);
         }
     }
@@ -810,6 +833,7 @@ fn worktree_state(
     top: &Path,
     submodules: &[&[u8]],
     scratch: &Path,
+    rules: &Rules,
 ) -> Result<(String, usize, usize), Failure> {
     let listing = git.bytes(&["ls-files", "--stage", "-z"])?;
     let mut digest = Sha256::new();
@@ -836,7 +860,7 @@ fn worktree_state(
                     if let Some(head) = inner.ask(&["rev-parse", "-q", "--verify", "HEAD"])? {
                         content = head.into_bytes();
                     }
-                    if registered && is_dirty(&file, scratch)? {
+                    if registered && is_dirty(&file, scratch, rules)? {
                         content.extend_from_slice(b"+dirty");
                         dirty += 1;
                     }
@@ -889,12 +913,17 @@ fn diff_verify(options: &Options) -> Result<Report, Failure> {
     let post = options.object_id("--post-tree")?;
     let max = options.number("--max-bytes", 1, MAX_PATCH_BYTES as u64)? as usize;
     let worktree = open_worktree(options.raw("--worktree")?)?;
-    let git = &worktree.git;
+    let scratch = Scratch::new(&worktree.scratch_root)?;
+    let rules = Rules::read(&worktree.top)?;
+    // Its index is never written: with the real one, `diff-tree` would read a
+    // worktree file in place of an object the index says it matches.
+    let git = isolated(&worktree.top, &scratch.0, false, &rules)?;
     for tree in [pre, post] {
         if git.ask(&["cat-file", "-t", tree])?.as_deref() != Some("tree") {
             return Err(fail(14, format!("there is no tree {tree}")));
         }
     }
+    verify_objects(&git, &differing_objects(&git, pre, post)?, &scratch.0)?;
     let numstat = git.output(&[
         "diff-tree",
         "-r",
@@ -950,9 +979,8 @@ fn diff_verify(options: &Options) -> Result<Report, Failure> {
         return Ok(report(None, Some("patch_not_utf8"), 0));
     };
 
-    let scratch = Scratch::new(&worktree.git_dir)?;
-    let mut replay = Git::at(&worktree.top);
-    replay.index = Some(scratch.0.join("index"));
+    let mut replay = isolated(&worktree.top, &scratch.0, false, &rules)?;
+    replay.index = Some(scratch.0.join("replay-index"));
     replay.bytes(&["read-tree", pre])?;
     let applied = patch.is_empty()
         || replay.feed(
@@ -964,4 +992,46 @@ fn diff_verify(options: &Options) -> Result<Report, Failure> {
     } else {
         Ok(report(Some(&patch), Some("replay_mismatch"), 13))
     }
+}
+
+/// The trees and blobs a difference between two trees is made from.
+fn differing_objects(
+    git: &Git,
+    pre: &str,
+    post: &str,
+) -> Result<BTreeSet<(&'static str, String)>, Failure> {
+    let output = git.output(&[
+        "diff-tree",
+        "-r",
+        "-t",
+        "-z",
+        "--raw",
+        "--no-renames",
+        "--full-index",
+        "--ignore-submodules=none",
+        pre,
+        post,
+    ])?;
+    if !output.status.success() {
+        return Err(fail(14, "git could not read every object of the two trees"));
+    }
+    let mut objects = BTreeSet::from([("tree", pre.to_string()), ("tree", post.to_string())]);
+    let mut fields = records(&output.stdout);
+    while let Some(meta) = fields.next() {
+        fields.next();
+        let text = String::from_utf8_lossy(meta);
+        let parts: Vec<&str> = text.trim_start_matches(':').split(' ').collect();
+        let [old_mode, new_mode, old, new, ..] = parts[..] else {
+            return Err(fail(1, "unreadable tree difference"));
+        };
+        for (mode, id) in [(old_mode, old), (new_mode, new)] {
+            let kind = match mode {
+                "000000" | "160000" => continue,
+                "040000" => "tree",
+                _ => "blob",
+            };
+            objects.insert((kind, id.to_string()));
+        }
+    }
+    Ok(objects)
 }

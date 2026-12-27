@@ -172,6 +172,7 @@ fn run_at(worktree: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> (i32, Value
         .arg(worktree)
         .args(&args[1..]);
     command
+        .env("RSIA_CHECKPOINT_STATE_DIR", worktree.join("../rsia-state"))
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null");
     command.envs(env.iter().copied()).stdin(Stdio::null());
