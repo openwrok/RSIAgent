@@ -1449,7 +1449,7 @@ class V45RebindTests(unittest.TestCase):
         pairs = {(kind, r["id"], old) for r in records.values() for kind in ("supersedes", "completes") for old in r.get(kind, [])}
         self.assertEqual(pairs, css.EXPECTED_RELATIONS)
         self.assertEqual(sorted(kind for kind, _, _ in css.EXPECTED_RELATIONS).count("supersedes"), 27)
-        self.assertEqual(sorted(kind for kind, _, _ in css.EXPECTED_RELATIONS).count("completes"), 25)
+        self.assertEqual(sorted(kind for kind, _, _ in css.EXPECTED_RELATIONS).count("completes"), 42)
         self.assertEqual(sum(1 for entry in manifest["withdrawn_records"] if entry["status"] == "pending_recheck"), 0)
         # AG-200 pins every current record: the 93 retained historical records and the 45 records added by AG-182 (12 backfills
         # and the 33 PR #200 records, which carry the backfilled merge 02a135aa); AG-210 adds the 82 records folded in from the
@@ -1616,14 +1616,14 @@ class V45RebindTests(unittest.TestCase):
 
     def test_missing_evidence_outside_the_register_fails_when_the_store_is_checked(self):
         register = self._register()
-        self.assertEqual(len(register["entries"]), 132)
-        # Complete store: every unregistered path present, registered paths absent -> valid and all 132 reported.
+        self.assertEqual(len(register["entries"]), 183)
+        # Complete store: every unregistered path present, registered paths absent -> valid and all 183 reported.
         manifest = _valid_manifest_dict()
         store = self._complete_store(manifest, register)
         report = self._valid(manifest, evidence=store, store=True, repin=True)
         self.assertTrue(report.evidence_store_checked)
         self.assertEqual((report.evidence_judgment, report.evidence_unjudged), ("judged", 0))
-        self.assertEqual(len(report.evidence_missing), 132)
+        self.assertEqual(len(report.evidence_missing), 183)
         self.assertEqual(report.evidence_registered_not_checked, [])
         self.assertIn("E00.controller_acceptance log_path out/implementation-v4.1-20260919/controller-e00-directed-test.log", report.evidence_missing)
         # One unregistered path removed from the store -> failure naming it.
@@ -1638,9 +1638,9 @@ class V45RebindTests(unittest.TestCase):
         self.assertEqual((report.evidence_judgment, report.evidence_unjudged), ("not_performed_structure_only", unjudged))
         errors = self._errors(_valid_manifest_dict(), default_mode=True)
         self.assertEqual(errors, [f"evidence store not supplied: {unjudged} out/ evidence paths unjudged; pass --evidence-root <primary checkout> or --structure-only"])
-        self.assertTrue(any("local evidence store not supplied (--evidence-root)" in item and "132 registered path(s) are listed as registered, not checked" in item for item in report.needs_verification))
+        self.assertTrue(any("local evidence store not supplied (--evidence-root)" in item and "183 registered path(s) are listed as registered, not checked" in item for item in report.needs_verification))
         self.assertEqual(report.evidence_missing, [])
-        self.assertEqual(len(report.evidence_registered_not_checked), 132)
+        self.assertEqual(len(report.evidence_registered_not_checked), 183)
         self.assertIn("E00.controller_acceptance log_path out/implementation-v4.1-20260919/controller-e00-directed-test.log", report.evidence_registered_not_checked)
         self.assertEqual(report.to_dict()["evidence_registered_not_checked"], report.evidence_registered_not_checked)
         # A tracked (non out/) evidence path is always checked, and in the default mode before the fail-closed verdict. The record is
@@ -1689,7 +1689,7 @@ class V45RebindTests(unittest.TestCase):
         self.assertTrue(any("has reappeared with its registered identity" in item for item in report.needs_verification))
         self.assertNotIn(f"{known['record_id']} log_path {known['path']}", report.evidence_registered_not_checked)
         self.assertEqual(report.evidence_missing, [])
-        self.assertEqual(len(report.evidence_registered_not_checked), 131)
+        self.assertEqual(len(report.evidence_registered_not_checked), 182)
 
     def test_early_exit_reports_the_unjudged_paths_counted_so_far(self):
         """AG-200 rework R8-1 (review F-04): a reappearance raised inside the per-path loop leaves evidence_unjudged at the count
@@ -1714,7 +1714,7 @@ class V45RebindTests(unittest.TestCase):
         register = self._register()
         triples = {(entry["record_id"], entry["field"], entry["path"]) for entry in register["entries"]}
         self.assertEqual(triples, css.EXPECTED_MISSING_TRIPLES)
-        self.assertEqual(len(css.EXPECTED_MISSING_TRIPLES), 132)
+        self.assertEqual(len(css.EXPECTED_MISSING_TRIPLES), 183)
         # Probe c2: drop one entry and re-pin the register SHA-256.
         manifest = _valid_manifest_dict()
         dropped = copy.deepcopy(register)
@@ -1722,13 +1722,13 @@ class V45RebindTests(unittest.TestCase):
         raw = self._pin(manifest, dropped)
         self.assertIn("is not the reviewed register SHA-256 pinned in both checkers", self._errors(manifest, register=raw)[0])
         self.assertIn(f"missing-evidence register entries differ from the reviewed register: missing=[{(gone['record_id'], gone['field'], gone['path'])!r}] extra=[]", self._errors(manifest, register=raw, repin_register=True)[0])
-        # Probe c3: drop one entry and register another real path, keeping 132 entries and a re-pinned SHA-256.
+        # Probe c3: drop one entry and register another real path, keeping 183 entries and a re-pinned SHA-256.
         manifest = _valid_manifest_dict()
         swapped = copy.deepcopy(register)
         gone = swapped["entries"].pop(0)
         other = self._record(manifest, "E01.ag182_rerun_controller_acceptance")
         swapped["entries"].append({"path": other["log_path"], "record_id": other["id"], "field": "log_path", "expected_bytes": "unknown", "expected_sha256": "unknown", "unknown_reason": "probe c3", "missing_window": "unknown", "group": "probe_c3"})
-        self.assertEqual(len(swapped["entries"]), 132)
+        self.assertEqual(len(swapped["entries"]), 183)
         raw = self._pin(manifest, swapped)
         for store in (False, True):
             with self.subTest(store=store):
@@ -1787,7 +1787,7 @@ class V45RebindTests(unittest.TestCase):
         identity with a refreshed pointer fails; the register path is pinned as in the Rust checker."""
         raw = (REAL_ROOT / css.DEFAULT_KNOWN_MISSING).read_bytes()
         self.assertEqual(hashlib.sha256(raw).hexdigest(), css.EXPECTED_MISSING_REGISTER_SHA256)
-        self.assertEqual(css.EXPECTED_MISSING_REGISTER_SHA256, "00432ec92ab2c5cfd221b513a5073d1b7280d95bb8a969cfa2820a1184d9aa4f")
+        self.assertEqual(css.EXPECTED_MISSING_REGISTER_SHA256, "dd4ec57bddf63aac8c8ac81679ef01d858835fc6af26797e02a419531b238fc6")
         self.assertEqual(_valid_manifest_dict()["evidence_missing_register"], {"path": css.DEFAULT_KNOWN_MISSING, "sha256": css.EXPECTED_MISSING_REGISTER_SHA256})
         register = self._register()
         expected = "is not the reviewed register SHA-256 pinned in both checkers"
@@ -1828,7 +1828,7 @@ class V45RebindTests(unittest.TestCase):
         manifest = _valid_manifest_dict()
         register = self._register()
         entries = register["entries"]
-        self.assertEqual(len(entries), 132)
+        self.assertEqual(len(entries), 183)
         self.assertTrue(all("availability" not in e for e in entries[:42]))
         expected_stage_a0a = {
             (rec["id"], field, rec[field])
@@ -1844,7 +1844,15 @@ class V45RebindTests(unittest.TestCase):
         }
         self.assertEqual(len(expected_stage_a0a), 90)
         self.assertEqual(registered_stage_a0a, expected_stage_a0a)
-        for entry in entries[42:]:
+        for entry in entries[132:]:
+            self.assertTrue(entry["path"].startswith("out/a0a-v101/"))
+            self.assertEqual(entry["availability"], "release_asset:rsia-v1.0.1-kernel")
+            self.assertEqual(entry["group"], "v101_release_assets")
+            self.assertEqual(entry["missing_window"], "unknown")
+            self.assertIsInstance(entry["expected_bytes"], int)
+            self.assertIsNotNone(css.HEX64.fullmatch(entry["expected_sha256"]))
+            self.assertNotIn("unknown_reason", entry)
+        for entry in entries[42:132]:
             self.assertTrue(entry["path"].startswith("out/stage-a0a/"))
             self.assertEqual(entry["availability"], "author_local_only")
             self.assertEqual(entry["group"], "stage_a0a_author_local_only")
@@ -2041,7 +2049,7 @@ class FailClosedEvidenceJudgmentTests(unittest.TestCase):
     def test_default_mode_fails_closed_on_unjudged_out_paths(self):
         manifest = _valid_manifest_dict()
         unjudged = _out_path_count(manifest)
-        self.assertGreater(unjudged, 132)
+        self.assertGreater(unjudged, 183)
         expected = f"evidence store not supplied: {unjudged} out/ evidence paths unjudged; pass --evidence-root <primary checkout> or --structure-only"
         with tempfile.TemporaryDirectory() as tmp:
             repo = FixtureRepo(Path(tmp), manifest)
@@ -2050,7 +2058,7 @@ class FailClosedEvidenceJudgmentTests(unittest.TestCase):
         self.assertFalse(report.structure_valid)
         self.assertEqual(report.errors, [expected])
         self.assertEqual((report.evidence_judgment, report.evidence_unjudged, report.evidence_store_checked), ("not_performed", unjudged, False))
-        self.assertEqual(len(report.evidence_registered_not_checked), 132, "registered paths count as unjudged without the store")
+        self.assertEqual(len(report.evidence_registered_not_checked), 183, "registered paths count as unjudged without the store")
         self.assertEqual(code, 1)
         self.assertEqual(payload["errors"], [expected])
         self.assertEqual(set(payload), self.REPORT_KEYS)
@@ -2077,7 +2085,7 @@ class FailClosedEvidenceJudgmentTests(unittest.TestCase):
         self.assertEqual(payload["evidence_judgment"], "not_performed_structure_only")
         self.assertEqual(payload["evidence_unjudged"], _out_path_count(manifest))
         self.assertFalse(payload["evidence_store_checked"])
-        self.assertEqual(len(payload["evidence_registered_not_checked"]), 132)
+        self.assertEqual(len(payload["evidence_registered_not_checked"]), 183)
         self.assertEqual(payload["evidence_missing"], [])
         self.assertEqual(set(payload), self.REPORT_KEYS)
 
@@ -2107,7 +2115,7 @@ class FailClosedEvidenceJudgmentTests(unittest.TestCase):
         self.assertEqual(code, 0, payload["errors"])
         self.assertEqual(payload["errors"], [])
         self.assertEqual((payload["evidence_judgment"], payload["evidence_unjudged"], payload["evidence_store_checked"]), ("judged", 0, True))
-        self.assertEqual(len(payload["evidence_missing"]), 132)
+        self.assertEqual(len(payload["evidence_missing"]), 183)
         self.assertEqual(payload["evidence_registered_not_checked"], [])
         self.assertEqual(set(payload), self.REPORT_KEYS)
 
@@ -2462,7 +2470,7 @@ class IndexOwnershipAndMergeFactsTests(unittest.TestCase):
 
     def test_runtime_reads_the_single_reviewed_rust_table(self):
         facts = css.reviewed_merge_facts(REAL_ROOT)
-        self.assertEqual(len(facts), 184)
+        self.assertEqual(len(facts), 185)
         # The AG-182 rebind PR, unmerged when its records were registered; AG-200 backfilled its merge.
         self.assertEqual(facts[("acosmi", 200)], "02a135aa918fce5dd2ea0c1c8eafc287318f10d2")
         # AG-223 must backfill PR #263 before first pinning the AG-211 record.
@@ -2475,10 +2483,11 @@ class IndexOwnershipAndMergeFactsTests(unittest.TestCase):
         self.assertEqual(facts[("acosmi", 273)], "b88367b6a6e4c7fe8ab3feb05f27c0b7835c8207")
         self.assertEqual(facts[("acosmi", 274)], "dd5907f2d824e132c4348ec388bf47a87b69050a")
         self.assertEqual(facts[("acosmi", 275)], "1d3e466051f8524b0cf8fcaebed6dd1c74d27a70")
-        self.assertEqual({number for number, merged in facts.items() if merged is None}, set())
+        # The pull request that adds the v1.0.1 rerun records is unmerged; a later index pull request backfills it.
+        self.assertEqual({number for number, merged in facts.items() if merged is None}, {("openwrok", 67)})
         records = [record for scope in _valid_manifest_dict()["e_scopes"].values() for record in scope["verified_subscopes"]]
         for record in records:
-            self.assertEqual(record["merged_sha"], facts[("acosmi", int(record["pr"].rsplit("/", 1)[1]))])
+            self.assertEqual(record["merged_sha"], facts[css.pr_ref(css.PR_RE.fullmatch(record["pr"]))])
             self.assertNotEqual(record["source_sha"], record["merged_sha"])
 
     def test_pr1_ag212_ag213_ag214_rebound_and_hs07_linked(self):
@@ -2551,11 +2560,10 @@ class IndexOwnershipAndMergeFactsTests(unittest.TestCase):
     def _review_canonical(self, repo: FixtureRepo, *numbers: int) -> None:
         path = repo.root / "crates/evo-core/tests/support_scope.rs"
         source = path.read_text(encoding="utf-8")
-        empty = '    Err(format!("no reviewed merge status for openwrok PR {pr}"))\n'
-        self.assertEqual(source.count(empty), 1)
+        fallback = '        _ => return Err(format!("no reviewed merge status for openwrok PR {pr}")),\n'
+        self.assertEqual(source.count(fallback), 1)
         arms = "".join(f"        {number} => None,\n" for number in numbers)
-        filled = f'    Ok(match pr {{\n{arms}        _ => return Err(format!("no reviewed merge status for openwrok PR {{pr}}")),\n    }})\n'
-        path.write_text(source.replace(empty, filled), encoding="utf-8")
+        path.write_text(source.replace(fallback, arms + fallback), encoding="utf-8")
 
     def _canonical_report(self, manifest: dict, *numbers: int) -> css.CheckReport:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2590,6 +2598,17 @@ class IndexOwnershipAndMergeFactsTests(unittest.TestCase):
         report = self._canonical_report(manifest)
         self.assertFalse(report.structure_valid)
         self.assertIn("no reviewed merge status for openwrok PR 70", report.errors[0])
+        # A canonical table that reviews nothing (one bare Err) stays a supported form.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = FixtureRepo(Path(tmp))
+            path = repo.root / "crates/evo-core/tests/support_scope.rs"
+            source = path.read_text(encoding="utf-8")
+            head = "fn expected_merge_for_openwrok_pr(pr: u64) -> Result<Option<&'static str>, String> {\n"
+            start = source.index("\n" + head) + 1
+            end = source.index("\n}\n", start) + 3
+            empty = head + '    Err(format!("no reviewed merge status for openwrok PR {pr}"))\n}\n'
+            path.write_text(source[:start] + empty + source[end:], encoding="utf-8")
+            self.assertEqual({owner for owner, _ in css.reviewed_merge_facts(repo.root)}, {"acosmi"})
         manifest, _ = self._canonical_record(merged_sha=css.reviewed_merge_facts(REAL_ROOT)[("acosmi", 70)], pr_state="merged")
         report = self._canonical_report(manifest, 70)
         self.assertFalse(report.structure_valid)

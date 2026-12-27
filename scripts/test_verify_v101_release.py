@@ -97,6 +97,22 @@ class VerifyV101ReleaseTests(unittest.TestCase):
         (cls.template_repo / "reports").mkdir(parents=True, exist_ok=True)
         shutil.copyfile(REPO_ROOT / v101.SUPPORT_SCOPE_REL, cls.template_repo / v101.SUPPORT_SCOPE_REL)
         shutil.copyfile(REPO_ROOT / v101.EVIDENCE_MISSING_REL, cls.template_repo / v101.EVIDENCE_MISSING_REL)
+        # The checkout already carries its own v1.0.1 rerun records; commit S is the state before them.
+        manifest_path = cls.template_repo / v101.SUPPORT_SCOPE_REL
+        register_path = cls.template_repo / v101.EVIDENCE_MISSING_REL
+        manifest_base = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for scope in manifest_base["e_scopes"].values():
+            scope["verified_subscopes"] = [
+                r for r in scope["verified_subscopes"] if not r["id"].endswith(v101.RERUN_ID_SUFFIX)
+            ]
+        register_base = json.loads(register_path.read_text(encoding="utf-8"))
+        register_base["entries"] = [
+            e for e in register_base["entries"] if not e["record_id"].endswith(v101.RERUN_ID_SUFFIX)
+        ]
+        raw_register_base = _write_json(register_path, register_base)
+        manifest_base["evidence_missing_register"]["sha256"] = _sha256_bytes(raw_register_base)
+        _write_json(manifest_path, manifest_base)
+
         (cls.template_repo / "docs").mkdir(parents=True, exist_ok=True)
         (cls.template_repo / "docs" / "v101-record-source.md").write_text("release record source\n", encoding="utf-8")
 

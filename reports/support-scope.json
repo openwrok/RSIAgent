@@ -62,7 +62,7 @@
     "evidence_judgment": "top-level key of the Python checker report, with evidence_unjudged: judged when every evidence path was judged and none failed (with --evidence-root, out/ paths are judged in the local evidence store it names, the directory holding out/, normally the primary checkout); not_performed_structure_only when --structure-only is given, which counts the absent out/ evidence paths, registered or not, in evidence_unjudged without judging them; not_performed when the check stopped before every path was judged, in particular when neither option is given and an out/ evidence path is unjudged, which fails the check (fail closed); evidence_unjudged counts the unjudged paths as they are met, so a check that stops early reports the count reached; --structure-only and --evidence-root are mutually exclusive; the Rust test judges out/ evidence paths only when the environment variable RSIA_SUPPORT_SCOPE_EVIDENCE_ROOT names that store and otherwise reports that the evidence judgment was not performed",
     "evidence_missing_register_pin": "both checkers pin the missing-evidence register file itself: evidence_missing_register.path must be reports/evidence-missing.json and evidence_missing_register.sha256 must equal both the reviewed register SHA-256 constant of each checker and the SHA-256 of the file, so no register entry (including an expected identity, an unknown marker or a missing window) changes without changing both checkers; the reviewed (record_id, field, path) triples stay pinned as well",
     "pr_state": "optional record-level pull request state: draft, open, closed or merged; merged requires a merged_sha and every other state requires merged_sha to be null; an absent pr_state asserts no state",
-    "merged_sha": "record-level merge commit of the record's pull request, null only while that pull request is unmerged: it must equal the reviewed merge fact of the pull request in the Rust table expected_merge_for_pr (which the Python checker reads), differ from the record's own source_sha, agree across every record of the same pull request, and be neither the merge commit of another pull request nor the source_sha of a record of another pull request; a record added by an index pull request carries null until the next index pull request backfills that merge (with pr_state merged); it remains a manifest assertion whose git ancestry neither checker verifies"
+    "merged_sha": "record-level merge commit of the record's pull request, null only while that pull request is unmerged: it must equal the reviewed merge fact of the pull request in the Rust table expected_merge_for_pr (which the Python checker reads), differ from the record's own source_sha, agree across every record of the same pull request, and be neither the merge commit of another pull request nor the source_sha of a record of another pull request; a record added by an index pull request carries null until the next index pull request backfills that merge (with pr_state merged); it is a manifest assertion about git history: the Python checker verifies its ancestry only in its --verify-git-ancestry mode, which the CI step ancestry_check runs on a full clone, where a failing record must be registered in reports/support-scope-ancestry-exceptions.json, a file whose SHA-256 both checkers pin; the Python checker's default mode and the Rust test do not read Git"
   },
   "declaration": "subset_only",
   "not_full_route_complete": true,
@@ -1122,6 +1122,39 @@
           "supersedes": [
             "E02.ag062_required_improver_baselines"
           ]
+        },
+        {
+          "id": "E02.ag135b_required_improver_baselines_v47_rerun_v101",
+          "description": "Re-run of E02.ag135b_required_improver_baselines_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-core/tests/improver_required_baselines_v42.rs",
+          "command": "cargo test --locked --offline -p evo-core --test improver_required_baselines_v42",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E02.ag135b_required_improver_baselines_v47_rerun_v101.log",
+          "actual_result": "ok. 13 passed; 0 failed; 0 ignored",
+          "scope": "核心类型层验证 §5.1.2 必需基线与摘要通则拒绝边界。",
+          "risk": "纯类型/契约测试，不证明端到端模型改进效果。",
+          "rollback": "必要时独立 revert PR #272，保留原始撤回记录与全部验收日志。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E02.ag135b_required_improver_baselines_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E02.ag135b_required_improver_baselines_v47"
+          ],
+          "production_consumer": "wired"
         }
       ],
       "remaining": [
@@ -1863,6 +1896,105 @@
           "supersedes": [
             "E04.ag054_typed_predispatch"
           ]
+        },
+        {
+          "id": "E04.ag119_broker_close_before_refuse_v47_rerun_v101",
+          "description": "Re-run of E04.ag119_broker_close_before_refuse_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/broker_cache_revoke_v42.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test broker_cache_revoke_v42",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E04.ag119_broker_close_before_refuse_v47_rerun_v101.log",
+          "actual_result": "ok. 24 passed; 0 failed; 0 ignored",
+          "scope": "本地引擎/存储集成测试验证 §11.3.1/§11.6 缓存撤销关闭写集与零内容放出边界。",
+          "risk": "仅本地受控 broker 夹具，不声明外部模型提供商线上对账。",
+          "rollback": "必要时独立 revert PR #272，保留原始撤回记录与全部验收日志。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E04.ag119_broker_close_before_refuse_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E04.ag119_broker_close_before_refuse_v47"
+          ],
+          "production_consumer": "wired"
+        },
+        {
+          "id": "E04.ag119_broker_bound_recovery_close_v47_rerun_v101",
+          "description": "Re-run of E04.ag119_broker_bound_recovery_close_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/broker_bound_recovery_close_v42.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test broker_bound_recovery_close_v42",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E04.ag119_broker_bound_recovery_close_v47_rerun_v101.log",
+          "actual_result": "ok. 9 passed; 0 failed; 0 ignored",
+          "scope": "本地引擎/存储集成测试验证 bound 重放关闭与撤销边界。",
+          "risk": "仅本地受控测试，不替代真实外部模型服务调用。",
+          "rollback": "必要时独立 revert PR #272，保留原始撤回记录与全部验收日志。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E04.ag119_broker_bound_recovery_close_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E04.ag119_broker_bound_recovery_close_v47"
+          ],
+          "production_consumer": "wired"
+        },
+        {
+          "id": "E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101",
+          "description": "Re-run of E04.ag132_typed_predispatch_clock_floor_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/broker.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test broker",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101.log",
+          "actual_result": "ok. 23 passed; 0 failed; 0 ignored",
+          "scope": "本地引擎/存储验证派发前拒绝、Reserved 释放与时钟下界不变式。",
+          "risk": "仅本地进程单写者时钟验证，不声明跨节点 NTP 漂移。",
+          "rollback": "必要时独立 revert PR #272，保留原始撤回记录与全部验收日志。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E04.ag132_typed_predispatch_clock_floor_v47"
+          ],
+          "production_consumer": "wired"
         }
       ],
       "remaining": [
@@ -2675,6 +2807,72 @@
           "supersedes": [
             "E05.ag080_local_scoped_acceptance"
           ]
+        },
+        {
+          "id": "E05.ag192_streaming_verdicts_v47_rerun_v101",
+          "description": "Re-run of E05.ag192_streaming_verdicts_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/streaming_verdicts_v42.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test streaming_verdicts_v42",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E05.ag192_streaming_verdicts_v47_rerun_v101.log",
+          "actual_result": "ok. 20 passed; 0 failed; 0 ignored",
+          "scope": "本地评测引擎验证 §3.4 Q-57 完整批统计判定与版本化后处理边界。",
+          "risk": "不含真实外部留出集大模型评测收益；E05 保持 blocked。",
+          "rollback": "必要时独立 revert PR #272，保留原始撤回记录与全部验收日志。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E05.ag192_streaming_verdicts_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E05.ag192_streaming_verdicts_v47"
+          ],
+          "production_consumer": "wired"
+        },
+        {
+          "id": "E05.ag192_evaluator_plan_binding_v47_rerun_v101",
+          "description": "Re-run of E05.ag192_evaluator_plan_binding_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/evaluator_plan_binding_v42.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test evaluator_plan_binding_v42",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E05.ag192_evaluator_plan_binding_v47_rerun_v101.log",
+          "actual_result": "ok. 16 passed; 0 failed; 0 ignored",
+          "scope": "本地评测绑定测试验证冻结计划与版本化阈值拒写边界。",
+          "risk": "不含真实模型评测结论；E05 保持 blocked。",
+          "rollback": "必要时独立 revert PR #272，保留原始撤回记录与全部验收日志。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E05.ag192_evaluator_plan_binding_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E05.ag192_evaluator_plan_binding_v47"
+          ],
+          "production_consumer": "wired"
         }
       ],
       "remaining": [
@@ -2955,6 +3153,39 @@
           "supersedes": [
             "E06.controller_acceptance"
           ]
+        },
+        {
+          "id": "E06.ag169_local_fail_closed_boundary_v47_rerun_v101",
+          "description": "Re-run of E06.ag169_local_fail_closed_boundary_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/release_store.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test release_store",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E06.ag169_local_fail_closed_boundary_v47_rerun_v101.log",
+          "actual_result": "ok. 14 passed; 0 failed; 0 ignored",
+          "scope": "仅覆盖本地软件失败关闭与 ToolOnly 能力上限拒存边界；明确不宣称真实外部宿主（host_claims: none）或真实 Claude Code 集成（真实外部宿主切片在 governance/decisions.toml 记为 blocked_or_waived）。",
+          "risk": "外部真实宿主行为与应用回执未实测；E06 保持 blocked。",
+          "rollback": "必要时独立 revert PR #272，保留原始撤回记录与全部验收日志。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E06.ag169_local_fail_closed_boundary_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E06.ag169_local_fail_closed_boundary_v47"
+          ],
+          "production_consumer": "wired"
         }
       ],
       "remaining": [
@@ -3942,6 +4173,39 @@
             "E08.ag046_write_side_revocation",
             "E08.ag059_manifest_prewrite_gate"
           ]
+        },
+        {
+          "id": "E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101",
+          "description": "Re-run of E08.ag119_write_side_revocation_and_manifest_gate_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/write_side_revocation_gate_v42.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test write_side_revocation_gate_v42",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101.log",
+          "actual_result": "ok. 24 passed; 0 failed; 0 ignored",
+          "scope": "本地引擎/存储集成测试验证写侧撤销门与清单依赖预写门（精确 kind 与首写前零写入）。",
+          "risk": "仅本地 SQLite/blob 集成验证，不声明跨主机分布清理。",
+          "rollback": "必要时独立 revert PR #272，保留原始撤回记录与全部验收日志。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E08.ag119_write_side_revocation_and_manifest_gate_v47"
+          ],
+          "production_consumer": "wired"
         }
       ],
       "remaining": [
@@ -4382,6 +4646,72 @@
             "exit_code": 0,
             "evidence": "out/stage-a0a/pr4/exploration_cleanup_v42.log: exploration_cleanup_v42 15 passed / 0 failed"
           },
+          "production_consumer": "wired"
+        },
+        {
+          "id": "E09.ag171_recovery_counting_v47_rerun_v101",
+          "description": "Re-run of E09.ag171_recovery_counting_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/exploration_recovery_counting_v42.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test exploration_recovery_counting_v42",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E09.ag171_recovery_counting_v47_rerun_v101.log",
+          "actual_result": "ok. 17 passed; 0 failed; 0 ignored",
+          "scope": "覆盖纯引擎恢复计数/重放一致 + 生产协调器 §7.2.3/V106.b/c 只读三重门禁失败关闭 + 受控测试夹具复验；明确不宣称存在已接线的 RepairTemplate/ResetReceipt 生产写入者（no_wired_producer）或生产端到端 Recover 铸造派发（在 governance/decisions.toml 记为 blocked_or_waived）。",
+          "risk": "生产写入入口 repair_template.register 仍为 400 management_operation_not_wired，settlement_for 永不铸造 RepairableFailure。",
+          "rollback": "必要时独立 revert PR #272，保留原始撤回记录与全部验收日志。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E09.ag171_recovery_counting_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E09.ag171_recovery_counting_v47"
+          ],
+          "production_consumer": "wired"
+        },
+        {
+          "id": "E09.ag187_run_next_trusted_gate_v47_rerun_v101",
+          "description": "Re-run of E09.ag187_run_next_trusted_gate_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/exploration_trust_v42.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test exploration_trust_v42",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E09.ag187_run_next_trusted_gate_v47_rerun_v101.log",
+          "actual_result": "ok. 16 passed; 0 failed; 0 ignored",
+          "scope": "本地引擎验证 E09 Trusted 门、candidate_consumption 隔离与配置投影消费。",
+          "risk": "不含真实外部宿主/大模型推理验证。",
+          "rollback": "必要时独立 revert PR #272，保留原始撤回记录与全部验收日志。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E09.ag187_run_next_trusted_gate_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E09.ag187_run_next_trusted_gate_v47"
+          ],
           "production_consumer": "wired"
         }
       ],
@@ -5457,6 +5787,72 @@
             "evidence": "out/stage-a0a/pr4/monitoring_trusted_cycle_v42.log: monitoring_trusted_cycle_v42 17 passed / 0 failed"
           },
           "production_consumer": "wired"
+        },
+        {
+          "id": "E13.ag169_monitoring_current_boundary_v47_rerun_v101",
+          "description": "Re-run of E13.ag169_monitoring_current_boundary_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/monitoring.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test monitoring",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E13.ag169_monitoring_current_boundary_v47_rerun_v101.log",
+          "actual_result": "ok. 7 passed; 0 failed; 0 ignored",
+          "scope": "本地引擎监控集成测试验证 §5.5.2 能力上限与 Current 表面边界。",
+          "risk": "仅本地受控测试，不代表真实外部宿主运行时监测。",
+          "rollback": "必要时独立 revert PR #272，保留原始撤回记录与全部验收日志。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E13.ag169_monitoring_current_boundary_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E13.ag169_monitoring_current_boundary_v47"
+          ],
+          "production_consumer": "wired"
+        },
+        {
+          "id": "E13.ag139_consolidation_trigger_v47_rerun_v101",
+          "description": "Re-run of E13.ag139_consolidation_trigger_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/monitoring_trusted_cycle_v42.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test monitoring_trusted_cycle_v42",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E13.ag139_consolidation_trigger_v47_rerun_v101.log",
+          "actual_result": "ok. 17 passed; 0 failed; 0 ignored",
+          "scope": "本地引擎/存储验证巩固周期显式终结与受管触发契约，不静默跳过 generation。",
+          "risk": "仅本地受控测试，不声明外部模型巩固效果收益。",
+          "rollback": "必要时独立 revert PR #272，保留原始撤回记录与全部验收日志。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E13.ag139_consolidation_trigger_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E13.ag139_consolidation_trigger_v47"
+          ],
+          "production_consumer": "wired"
         }
       ],
       "remaining": [
@@ -6097,6 +6493,39 @@
           "supersedes": [
             "E16.1.durable_import_controller_acceptance"
           ]
+        },
+        {
+          "id": "E16.1.ag148_durable_import_v47_rerun_v101",
+          "description": "Re-run of E16.1.ag148_durable_import_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/import_v41.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test import_v41",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E16.1.ag148_durable_import_v47_rerun_v101.log",
+          "actual_result": "ok. 41 passed; 0 failed; 0 ignored",
+          "scope": "本地引擎导入集成测试验证 §11.2.1 交换合同与失败关闭边界。",
+          "risk": "仅本地受控夹具导入，不含真实外部宿主日志采集。",
+          "rollback": "必要时独立 revert PR #272，保留原始撤回记录与全部验收日志。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E16.1.ag148_durable_import_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E16.1.ag148_durable_import_v47"
+          ],
+          "production_consumer": "wired"
         }
       ],
       "remaining": [
@@ -6741,6 +7170,105 @@
           "supersedes": [
             "E16.3.ag166c_seed_install_compat"
           ]
+        },
+        {
+          "id": "E16.3.ag214_seed_install_management_v47_rerun_v101",
+          "description": "Re-run of E16.3.ag214_seed_install_management_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/seed_management_v45.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test seed_management_v45",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E16.3.ag214_seed_install_management_v47_rerun_v101.log",
+          "actual_result": "ok. 11 passed; 0 failed; 0 ignored",
+          "scope": "本地 Rust 集成测试验证受管首装 v2 原像校验、blob 依赖边复核、角色与幂等/冲突边界（§11.1.2 / V115.e / V120.d）。",
+          "risk": "不声明真实外部宿主现场快照采集或用户目录演练。",
+          "rollback": "必要时 revert PR #271 合并提交，保留原始撤出历史。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E16.3.ag214_seed_install_management_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E16.3.ag214_seed_install_management_v47"
+          ],
+          "production_consumer": "wired"
+        },
+        {
+          "id": "E16.3.ag214_seed_install_recovery_v47_rerun_v101",
+          "description": "Re-run of E16.3.ag214_seed_install_recovery_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/seed_job_recovery_v45.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test seed_job_recovery_v45",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E16.3.ag214_seed_install_recovery_v47_rerun_v101.log",
+          "actual_result": "ok. 5 passed; 0 failed; 0 ignored",
+          "scope": "本地 Rust 恢复测试验证 v2 首装作业重启恢复、撤销竞态与取消边界（§11.1.2 / V102.e / V120.d）。",
+          "risk": "仅本地受控恢复测试，不声明外部宿主实测。",
+          "rollback": "必要时 revert PR #271 合并提交。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E16.3.ag214_seed_install_recovery_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E16.3.ag214_seed_install_recovery_v47"
+          ],
+          "production_consumer": "wired"
+        },
+        {
+          "id": "E16.3.ag214_seed_install_compat_v47_rerun_v101",
+          "description": "Re-run of E16.3.ag214_seed_install_compat_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/seeds_v41.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test seeds_v41",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E16.3.ag214_seed_install_compat_v47_rerun_v101.log",
+          "actual_result": "ok. 13 passed; 0 failed; 0 ignored",
+          "scope": "本地 Rust 兼容测试验证 v2 首装容量共享、幂等与历史 v1 只读边界（§11.1.2 / V115.e / V120.d）。",
+          "risk": "仅本地引擎兼容测试，不声明真实用户目录演练。",
+          "rollback": "必要时 revert PR #271 合并提交。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E16.3.ag214_seed_install_compat_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E16.3.ag214_seed_install_compat_v47"
+          ],
+          "production_consumer": "wired"
         }
       ],
       "remaining": [
@@ -6920,6 +7448,39 @@
           "supersedes": [
             "E16.4.real_store_rejection_controller_acceptance"
           ]
+        },
+        {
+          "id": "E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101",
+          "description": "Re-run of E16.4.ag169_local_store_rejection_boundary_v47 at the v1.0.1 release commit. The result is taken from the whole-workspace run of CI run 51988708588; the declared single-target command was not executed on its own. The original record is a single-target run on the author's machine.",
+          "plan_version": "v4.7",
+          "plan_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+          "plan_recheck": "not_affected",
+          "source_sha": "e96a11bf66333f7a8c9c839571ef38033e375813",
+          "pr": "https://github.com/openwrok/RSIAgent/pull/67",
+          "merged_sha": null,
+          "pr_state": "open",
+          "test_entry": "crates/evo-engine/tests/hosts_v41.rs",
+          "command": "cargo test --locked --offline -p evo-engine --test hosts_v41",
+          "input_digest": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+          "exit_code": 0,
+          "log_path": "out/a0a-v101/E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101.log",
+          "actual_result": "ok. 7 passed; 0 failed; 0 ignored",
+          "scope": "仅覆盖本地存储拒存与结构性参考宿主失败关闭边界；明确不宣称真实外部宿主（host_claims: none (reference_host_structural_only)），外部实测切片在 governance/decisions.toml 记为 blocked_or_waived。",
+          "risk": "未在真实外部宿主（如 Claude Code）实测；E16.4 保持 blocked。",
+          "rollback": "必要时独立 revert PR #272，保留原始撤回记录与全部验收日志。",
+          "record_source": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+          "input_ref": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+          "execution": {
+            "runner": "other",
+            "command": "cargo test --workspace --locked --no-fail-fast",
+            "scope": "workspace",
+            "exit_code": 0,
+            "evidence": "out/a0a-v101/E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101.log"
+          },
+          "completes": [
+            "E16.4.ag169_local_store_rejection_boundary_v47"
+          ],
+          "production_consumer": "wired"
         }
       ],
       "remaining": [
@@ -12649,6 +13210,6 @@
   ],
   "evidence_missing_register": {
     "path": "reports/evidence-missing.json",
-    "sha256": "00432ec92ab2c5cfd221b513a5073d1b7280d95bb8a969cfa2820a1184d9aa4f"
+    "sha256": "dd4ec57bddf63aac8c8ac81679ef01d858835fc6af26797e02a419531b238fc6"
   }
 }

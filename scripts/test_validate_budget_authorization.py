@@ -5095,7 +5095,7 @@ class VectorCoverageTests(unittest.TestCase):
                                  one(1, "a"))),
         ):
             with self.subTest(name):
-                self.assertTrue(any("names no earlier row" in f for f in failures(*rows)), failures(*rows))
+                self.assertTrue(any(f.startswith("correction_target_invalid: ") for f in failures(*rows)), failures(*rows))
         for value in (-1, "0", True, None):
             with self.subTest(value=value):
                 line = json.dumps(one(1, corrects_request_seq=value)).encode() + b"\n"
@@ -5120,7 +5120,7 @@ class VectorCoverageTests(unittest.TestCase):
         ):
             with self.subTest(name):
                 found = failures(original, correction)
-                self.assertTrue(any("does not repeat the other keys" in f for f in found), found)
+                self.assertTrue(any(f.startswith("correction_key_mismatch: ") for f in found), found)
 
     def test_vector_recheck_is_not_the_validators(self) -> None:
         # The pack's note gives the re-read comparison to the reviewer's tool, not to
