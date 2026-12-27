@@ -103,9 +103,9 @@ class NonRustDeliveryTests(unittest.TestCase):
     def test_exact_declaration_covers_eight_modules_and_separate_evidence(self):
         self.assertEqual(delivery.inspect_contract(self.root), [])
         self.assertEqual(sum(path.startswith("frontend/status-character/") for path in delivery.NODE_SOURCES), 8)
-        self.assertEqual(sum(path.startswith("frontend/hub/") for path in delivery.NODE_SOURCES), 6)
-        self.assertEqual(len(delivery.NODE_SOURCES), 14)
-        self.assertEqual(sum("--check" in argv for _, argv in delivery.commands()), 14)
+        self.assertEqual(sum(path.startswith("frontend/hub/") for path in delivery.NODE_SOURCES), 9)
+        self.assertEqual(len(delivery.NODE_SOURCES), 17)
+        self.assertEqual(sum("--check" in argv for _, argv in delivery.commands()), 17)
         declared = json.loads((self.root / delivery.REGISTER).read_bytes())
         self.assertIs(declared["evidence"]["declaration_only"], True)
         self.assertEqual(declared["evidence"]["new_verified_subscopes"], [])
