@@ -1,0 +1,607 @@
+{
+  "schema": "rsia.cluster_pool.v1",
+  "pool_id": "pool-dev",
+  "kind": "dev",
+  "clusters": [
+    {
+      "cluster_id": "dev-r1-c01",
+      "repo_url": "https://example.org/dev-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "e5b7387fe643e1d5018ba534a569c17addcb1e89bf485915bd38ee57624ba973",
+      "dedup_group": "dev-r1-c01",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r1-c02",
+      "repo_url": "https://example.org/dev-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "db8d66cd957bc385eee0b727471527077681a2d2ca6cb7a4ca26396a4d43c75c",
+      "dedup_group": "dev-r1-c02",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r1-c03",
+      "repo_url": "https://example.org/dev-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "90a9b257467fbc835d6ddbb4ec27386576bdbe6cdae85498b3388518ad188c00",
+      "dedup_group": "dev-r1-c03",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r1-c04",
+      "repo_url": "https://example.org/dev-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "9ed229209bef6358388eeb724f5dc6558c10266987e90817bb13327706704770",
+      "dedup_group": "dev-r1-c04",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r1-c05",
+      "repo_url": "https://example.org/dev-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "79f4179509b3a685a8e67feda90d9f4f2465d34b93719943a2fd71a21e03ac61",
+      "dedup_group": "dev-r1-c05",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r1-c06",
+      "repo_url": "https://example.org/dev-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "99f078dfdf552c43f3aa98e36e34761ee188b892eec1b41b0410f7b3869237c3",
+      "dedup_group": "dev-r1-c06",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r1-c07",
+      "repo_url": "https://example.org/dev-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "6ac0008511a162e77718012763b1bb80f232649b19a9b3b0d8a53eab7771dece",
+      "dedup_group": "dev-r1-c07",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r1-c08",
+      "repo_url": "https://example.org/dev-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "06796f4e36e2d4e40ffbedeae4ddb52378a3e4dc368cd0f05a43c05d0200cf5d",
+      "dedup_group": "dev-r1-c08",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r2-c01",
+      "repo_url": "https://example.org/dev-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "c780c749ceb7d4d6a621e261c731a937caf3444c3b218d02d8d0409f6ce6ebe8",
+      "dedup_group": "dev-r2-c01",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r2-c02",
+      "repo_url": "https://example.org/dev-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "4f7e1ece359ea37aa7e39039a5278dcb27011bbf567c57b9e154741a54c5979f",
+      "dedup_group": "dev-r2-c02",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r2-c03",
+      "repo_url": "https://example.org/dev-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "b18a57efc92b6fe7c468a64ae4b2b65c251ba9021c01bb2b62a7042e9782443a",
+      "dedup_group": "dev-r2-c03",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r2-c04",
+      "repo_url": "https://example.org/dev-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "498251a066bc00ce194b539a2e93ad0334e2e78b82957014ee0563683062dc66",
+      "dedup_group": "dev-r2-c04",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r2-c05",
+      "repo_url": "https://example.org/dev-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "c46ca08e27c87a9ef0ad858d2726211d738ce8381bad7bf1c2dae44b0532d9d1",
+      "dedup_group": "dev-r2-c05",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r2-c06",
+      "repo_url": "https://example.org/dev-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "814e1e82406d714c9acecf50b085ea24bcae86966fdd7a49e90bf6f85c723999",
+      "dedup_group": "dev-r2-c06",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r2-c07",
+      "repo_url": "https://example.org/dev-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "8413fe5148c84b62808f17170e4f4ef994c34b7d18ab71614f069576e2eadafa",
+      "dedup_group": "dev-r2-c07",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r2-c08",
+      "repo_url": "https://example.org/dev-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "7452351b07762f411c4c7f5b7f9d651cfd2d06ee2ef4c8a5368135416138d3dc",
+      "dedup_group": "dev-r2-c08",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r3-c01",
+      "repo_url": "https://example.org/dev-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "1abf037a7b8a1f65bcbd92708c784dfde5c3fff2f0b16e5b3b20ad94a301da71",
+      "dedup_group": "dev-r3-c01",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r3-c02",
+      "repo_url": "https://example.org/dev-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "f4a3ae0ddba6da5b95a09f14095588943abda5191729decd8a08754eb0f75266",
+      "dedup_group": "dev-r3-c02",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r3-c03",
+      "repo_url": "https://example.org/dev-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "9798b62445f2aa741395a9583cde025c4d87a6c1d012086892d1f596f9df0727",
+      "dedup_group": "dev-r3-c03",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r3-c04",
+      "repo_url": "https://example.org/dev-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "0200c38939cf006d1aab24bb0400b7eb02f52648f77b10e5c3e4e281ffd14b12",
+      "dedup_group": "dev-r3-c04",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r3-c05",
+      "repo_url": "https://example.org/dev-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "cdff1d8d5addab409e45d65180f6f4148109614d7f100157afe4081c2079fe84",
+      "dedup_group": "dev-r3-c05",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r3-c06",
+      "repo_url": "https://example.org/dev-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "a0f141c746235214829098f38de59f0d5bc60b73bed2ad2f91622c5e3423b0fd",
+      "dedup_group": "dev-r3-c06",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r3-c07",
+      "repo_url": "https://example.org/dev-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "2539b93eab14087fa2e4e7fedd39c299594afaa2ed8383786eb1ba011a145366",
+      "dedup_group": "dev-r3-c07",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r3-c08",
+      "repo_url": "https://example.org/dev-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "f62fa0e4243e3c0f74db74fdc352e8aec68baee1ecf58dfb211d455f50328d36",
+      "dedup_group": "dev-r3-c08",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r4-c01",
+      "repo_url": "https://example.org/dev-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "44936ccbae2246cb1e919739a5bae787be535d7eab32612a36fcf63a92177718",
+      "dedup_group": "dev-r4-c01",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r4-c02",
+      "repo_url": "https://example.org/dev-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "89558db3a10453c7e7c26fdea6e48acb8e79b7f76739e1ca8a11b81c20644133",
+      "dedup_group": "dev-r4-c02",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r4-c03",
+      "repo_url": "https://example.org/dev-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "4332843994be99fb9131872c58b1efd27c7f5eb415f9c669f7559e791f71ef7f",
+      "dedup_group": "dev-r4-c03",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r4-c04",
+      "repo_url": "https://example.org/dev-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "3bec6f1c0a38cb5f211fb5b553ba378833e4b5292d591e3c12d4895d729e3313",
+      "dedup_group": "dev-r4-c04",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r4-c05",
+      "repo_url": "https://example.org/dev-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "57b0446c3e0e7d118a990aca428e1bebd79b8ab04febb5bac42cad00ddd12715",
+      "dedup_group": "dev-r4-c05",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r4-c06",
+      "repo_url": "https://example.org/dev-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "fb504c7670851673e0b841c0f94306046249703a5e59a4d89f9455d86053db9e",
+      "dedup_group": "dev-r4-c06",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r4-c07",
+      "repo_url": "https://example.org/dev-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "c9fe9889b688d1472ceeeba256dcb6828301d6a102fc26d15477b6adc95c3d11",
+      "dedup_group": "dev-r4-c07",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r4-c08",
+      "repo_url": "https://example.org/dev-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "4741c4cc661a2cc515b445ab28679237561563e6c19999eb2e6da4eda38dcd81",
+      "dedup_group": "dev-r4-c08",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r5-c01",
+      "repo_url": "https://example.org/dev-r5.git",
+      "base_commit": "0000000000000000000000000000000000000005",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "d0a8275d01d3a23120827274708de4808dedbb09a5aba9ee11bb7bdf24039a62",
+      "dedup_group": "dev-r5-c01",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r5-c02",
+      "repo_url": "https://example.org/dev-r5.git",
+      "base_commit": "0000000000000000000000000000000000000005",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "32453ca7be4689a2c4f7c2f85a8c2fe277f0ca1b011c01ad39da6e67b338d724",
+      "dedup_group": "dev-r5-c02",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r5-c03",
+      "repo_url": "https://example.org/dev-r5.git",
+      "base_commit": "0000000000000000000000000000000000000005",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "cf3608ec98a1da8365b37ffd8870fe0a362527a729f1850facc894b5bd14bc61",
+      "dedup_group": "dev-r5-c03",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r5-c04",
+      "repo_url": "https://example.org/dev-r5.git",
+      "base_commit": "0000000000000000000000000000000000000005",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "5d47b32020a80c81b829e176955586c9663bb686a660462fdc2cb2df43dc33a3",
+      "dedup_group": "dev-r5-c04",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r5-c05",
+      "repo_url": "https://example.org/dev-r5.git",
+      "base_commit": "0000000000000000000000000000000000000005",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "bedb340667455a67e138f1cf65c42b0a39ea38973f056b32d70b3a110bdc1cf1",
+      "dedup_group": "dev-r5-c05",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r5-c06",
+      "repo_url": "https://example.org/dev-r5.git",
+      "base_commit": "0000000000000000000000000000000000000005",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "9ab773f3580a6c8883093545d8cfd976fa2326490df236dca972b7290c46b8d3",
+      "dedup_group": "dev-r5-c06",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r5-c07",
+      "repo_url": "https://example.org/dev-r5.git",
+      "base_commit": "0000000000000000000000000000000000000005",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "bd9094d18359141cb3390e263b3221316a627310c59388f17a5250c75010bf2f",
+      "dedup_group": "dev-r5-c07",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "dev-r5-c08",
+      "repo_url": "https://example.org/dev-r5.git",
+      "base_commit": "0000000000000000000000000000000000000005",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "40972788a652968540b1dcebf7df340915bcb8ea0d93539a740c96e2059f5401",
+      "dedup_group": "dev-r5-c08",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    }
+  ]
+}

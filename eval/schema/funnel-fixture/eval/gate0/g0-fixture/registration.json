@@ -1,0 +1,7 @@
+{
+  "registration_id": "g0-fixture",
+  "decision_config": {
+    "host_class": "claude-code",
+    "model_version_string": "claude-sonnet-5-6"
+  }
+}
