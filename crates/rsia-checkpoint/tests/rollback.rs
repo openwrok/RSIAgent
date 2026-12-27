@@ -672,3 +672,38 @@ fn a_turn_is_undone_whatever_the_repository_says_about_names_and_modes() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(repo.untouched(), start);
 }
+
+#[test]
+fn emptying_a_directory_does_not_follow_a_link_put_in_it() {
+    let repo = Repo::new();
+    repo.write("d", b"a file\n");
+    let turn = repo.turn(|r| {
+        fs::remove_file(r.root.join("d")).unwrap();
+        r.write("d/x", b"by the turn\n");
+    });
+    let outside = repo.base.join("outside");
+    fs::create_dir_all(outside.join("empty/deeper")).unwrap();
+    // A `git` that puts the link there once rollback is past its checks.
+    let found = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let git = String::from_utf8(found.stdout).unwrap();
+    let bin = repo.base.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *'cat-file blob'*) [ -d '{d}' ] && ln -sfn '{to}' '{d}/link';; esac\nexec '{git}' \"$@\"\n",
+        d = repo.root.join("d").display(),
+        to = outside.display(),
+        git = git.trim(),
+    );
+    fs::write(bin.join("git"), script).unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+    let (code, out) = turn.rollback_at(&repo.root, &[("PATH", &path)]);
+    assert!(repo.root.join("d/link").is_symlink(), "not reached: {out}");
+    assert!(outside.join("empty/deeper").is_dir(), "{code} {out}");
+    assert_eq!(code, 21, "{out}");
+}

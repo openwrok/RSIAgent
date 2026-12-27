@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -799,7 +800,9 @@ impl Plan {
                 match inside(&worktree.top, directory)? {
                     // Removed before a kill; its parent may still be left.
                     None => continue,
-                    Some(meta) if meta.is_dir() && fs::remove_dir(at(directory)).is_ok() => {
+                    Some(meta)
+                        if meta.is_dir() && remove_empty_parent(&worktree.top, directory)? =>
+                    {
                         interrupt_point();
                     }
                     Some(_) => break,
@@ -825,7 +828,7 @@ impl Plan {
             }
             let target = at(path);
             if metadata(&target)?.is_some_and(|m| m.is_dir()) {
-                remove_empty_tree(&target)?;
+                remove_empty_directories(&worktree.top, path)?;
             }
             let copies = &staged[path];
             let Some(source) = &copies.pre else {
@@ -861,12 +864,77 @@ impl Plan {
     }
 }
 
-/// Removes a directory that holds only directories; fails on any file.
-fn remove_empty_tree(directory: &Path) -> Result<(), Failure> {
-    for entry in fs::read_dir(directory).map_err(io)? {
-        remove_empty_tree(&entry.map_err(io)?.path())?;
+/// A directory of the worktree, held open. A name under `at` is looked up in
+/// that very directory, whatever has since become of the path that led to it.
+struct Held(fs::File);
+
+impl Held {
+    fn top(top: &Path) -> Result<Held, Failure> {
+        fs::File::open(top).map(Held).map_err(io)
     }
-    fs::remove_dir(directory).map_err(io)
+
+    fn at(&self, name: &OsStr) -> PathBuf {
+        Path::new("/proc/self/fd")
+            .join(self.0.as_raw_fd().to_string())
+            .join(name)
+    }
+
+    /// Opens `name` here; `None` when it is not a real directory.
+    fn open(&self, name: &OsStr) -> Result<Option<Held>, Failure> {
+        let path = self.at(name);
+        let Some(seen) = metadata(&path)?.filter(|m| m.is_dir()) else {
+            return Ok(None);
+        };
+        // Not to wait on a pipe put there in between (`O_NONBLOCK`).
+        let file = fs::File::options()
+            .read(true)
+            .custom_flags(0o4000)
+            .open(&path)
+            .map_err(io)?;
+        // Opening follows a link put there in between: the inode tells.
+        let held = file.metadata().map_err(io)?;
+        Ok(((held.dev(), held.ino()) == (seen.dev(), seen.ino())).then_some(Held(file)))
+    }
+
+    /// The directory that holds `path`, reached through real directories only,
+    /// and the last name of `path`.
+    fn parent<'a>(top: &Path, path: &'a [u8]) -> Result<Option<(Held, &'a OsStr)>, Failure> {
+        let mut held = Held::top(top)?;
+        let mut names = path.split(|b| *b == b'/').map(OsStr::from_bytes);
+        let mut name = names.next().unwrap_or_default();
+        for next in names {
+            let Some(inner) = held.open(name)? else {
+                return Ok(None);
+            };
+            held = inner;
+            name = next;
+        }
+        Ok(Some((held, name)))
+    }
+}
+
+/// Removes the directory at `path` if it is empty.
+fn remove_empty_parent(top: &Path, path: &[u8]) -> Result<bool, Failure> {
+    let parent = Held::parent(top, path)?;
+    Ok(parent.is_some_and(|(held, name)| fs::remove_dir(held.at(name)).is_ok()))
+}
+
+/// Removes the directory at `path` that holds only directories, following no
+/// link. Files have changed by now, so whatever stands in the way is exit 21.
+fn remove_empty_directories(top: &Path, path: &[u8]) -> Result<(), Failure> {
+    fn empty(parent: &Held, name: &OsStr) -> Option<()> {
+        let held = parent.open(name).ok()??;
+        for entry in fs::read_dir(held.at(OsStr::new("."))).ok()? {
+            empty(&held, &entry.ok()?.file_name())?;
+        }
+        fs::remove_dir(parent.at(name)).ok()
+    }
+    Held::parent(top, path)?
+        .and_then(|(parent, name)| empty(&parent, name))
+        .ok_or_else(|| {
+            let message = format!("{} changed while rollback was running", show(path));
+            fail(21, message)
+        })
 }
 
 /// Replaces a file in the state directory.
