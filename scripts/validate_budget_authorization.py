@@ -3881,12 +3881,12 @@ def _apply_superseded_approval(
             drop(path, found)
             by_path[path]["superseded_faults"] = found
             used = usage.get(path, _Usage())
-            priced = SUPERSEDED_PRICE_FAULTS & {e["code"] for e in found}
             summary.append({
                 "path": path,
                 "codes": sorted({e["code"] for e in found}),
-                "spent_usd_micros": used.spent_usd_micros,
-                "not_checked": ["corrected_file_usage"] if priced and not used.checked else [],
+                # Null where no record can say, a corrected file among them: never a claimed 0.
+                "spent_usd_micros": used.spent_usd_micros if used.checked else None,
+                "not_checked": ["corrected_file_usage"] if not used.checked else [],
             })
 
         # A rerun repeats its original's item limits, so it may not copy a wrong one.

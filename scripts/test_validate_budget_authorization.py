@@ -4252,7 +4252,7 @@ class CorrectionLimitTests(_LedgerCase):
         report = self.assert_accepted()
         self.assertEqual(report["superseded_faults"], [
             {"path": "eval/budget/budget-auth-a4.json", "codes": ["price_snapshot_sha256_mismatch"],
-             "spent_usd_micros": 0, "not_checked": ["corrected_file_usage"]}
+             "spent_usd_micros": None, "not_checked": ["corrected_file_usage"]}
         ])
         first = next(e for e in report["files"] if e["authorization_seq"] == 1)
         self.assertIn("corrected_file_usage", first["not_checked"])
