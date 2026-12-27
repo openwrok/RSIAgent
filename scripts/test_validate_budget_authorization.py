@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
 import copy
+import dataclasses
 import hashlib
 import importlib.util
 import io
@@ -12,6 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import MappingProxyType
 import unittest
 from unittest.mock import patch
 
@@ -1369,14 +1371,21 @@ def read_vectors(name: str) -> dict:
     return json.loads((VECTOR_DIR / name).read_text(encoding="utf-8"))
 
 
+def meta_budget(search: int, holdout: int) -> dict:
+    return {"budget_line": "B-14", "search_micros": search, "holdout_meta_micros": holdout,
+            "per_group_micros": search // 9, "per_stream_meta_micros": holdout // 3}
+
+
 def meta_registration(registration_id: str = "a4-20270801-a", prefix: str = "a4") -> dict:
     return {
         "schema": "rsia.meta_registration.v1",
         "registration_id": registration_id,
         "price_snapshot": price_object(*BALANCED),
+        "budget": meta_budget(216_000_000, 34_000_000),
         "streams": [
             {
                 "stream_seq": seq,
+                "trial_id": f"{prefix}-trial-{seq}",
                 "billing_scopes": {
                     name: f"{prefix}:{seq}:{name}" for name in ("fixed", "evolving", "random", "meta")
                 },
@@ -1661,18 +1670,21 @@ class ReauthorizationTests(_RepoCase):
         self.assert_rejected("non_canonical_path")
 
     def gate0_series(self, second_registration: str) -> None:
+        # A renewal of the same registration takes what is left of smoke; a new registration does not.
+        same = second_registration == "g0-20270115-a"
+        smoke = 15_000_000 - (11 if same else 0)
         first = self.put(make_valid_doc("B-01"))
         renewed = self.renew(
             first, "B-01", 2, settled=11, reserve=0,
             registration_id=second_registration, limit_usd_micros=700_000_000,
             parts=[
-                {"part": "smoke", "limit_usd_micros": 15_000_000},
+                {"part": "smoke", "limit_usd_micros": smoke},
                 {"part": "pilot", "limit_usd_micros": 120_000_000},
                 {"part": "canary", "limit_usd_micros": 13_440_000},
-                {"part": "main", "limit_usd_micros": 551_560_000},
+                {"part": "main", "limit_usd_micros": 566_560_000 - smoke},
             ],
         )
-        self.put(renewed, renewal=second_registration == "g0-20270115-a")
+        self.put(renewed, renewal=same)
         self.records("reports/gate0/g0-20270115-a", [row(1, 11, part="smoke")])
 
     def test_gate0_renewal_of_the_same_registration(self) -> None:
@@ -2099,18 +2111,17 @@ class RulingPointTests(_RepoCase):
             write_json(self.root / f"eval/registrations/{registration_id}.json",
                        meta_registration(registration_id, prefix))
 
-    def test_b14_second_file_under_the_same_registration_is_refused(self) -> None:
-        for prefix in ("a4", "a4b"):
-            with self.subTest(prefix=prefix):
-                self.b14_renewal("a4-20270801-a", prefix)
-                report = self.assert_rejected("b14_registration_reused")
-                self.assertNotIn("billing_scope_registration_mismatch", self.codes(report))
-                self.assertNotIn("engine_plane_renewal_unsupported", self.codes(report))
+    def test_b14_second_file_under_the_same_registration_may_only_correct_the_first(self) -> None:
+        self.b14_renewal("a4-20270801-a", "a4")
+        self.assert_accepted()
+        self.b14_renewal("a4-20270801-a", "a4b")
+        report = self.assert_rejected("b14_correction_mismatch")
+        self.assertNotIn("ledger_totals_unverified", self.codes(report))
 
-    def test_b14_second_file_under_a_new_registration_is_refused_as_a_renewal(self) -> None:
+    def test_b14_second_file_under_a_new_registration_needs_a_reading(self) -> None:
         self.b14_renewal("a4-20270901-b", "a4b")
-        report = self.assert_rejected("engine_plane_renewal_unsupported")
-        self.assertEqual(self.codes(report), {"engine_plane_renewal_unsupported"})
+        report = self.assert_rejected("ledger_readout_missing")
+        self.assertEqual(self.codes(report), {"ledger_readout_missing"})
         self.assertIn("eval/budget/budget-auth-a4-s2.json", [e["path"] for e in report["files"]])
 
     def test_b10_renewal_needs_a_new_billing_scope(self) -> None:
@@ -2119,7 +2130,7 @@ class RulingPointTests(_RepoCase):
         self.put(second)
         self.assert_rejected("duplicate_billing_scope")
         self.put(dict(second, billing_scope="a3:e2"))
-        self.assertNotIn("duplicate_billing_scope", self.codes(self.assert_rejected("engine_plane_renewal_unsupported")))
+        self.assertNotIn("duplicate_billing_scope", self.codes(self.assert_rejected("ledger_readout_missing")))
 
     def test_one_registration_cannot_serve_b01_and_b12(self) -> None:
         first = self.put(make_valid_doc("B-01", registration_id="g0-x"))
@@ -2369,16 +2380,15 @@ class RepositoryWideTests(_RepoCase):
         self.assertIn("eval/registrations/a2-l2-20270601-a.json", messages[0])
         self.assertNotIn("supplied", messages[0])
 
-    def test_engine_plane_renewals_are_refused(self) -> None:
+    def test_engine_plane_renewals_need_a_ledger_reading(self) -> None:
         for line, extra in (("B-10", {"billing_scope": "a3:e2"}), ("B-13", {"billing_scope": "a3:p2"})):
             with self.subTest(line=line):
                 first = self.put(make_valid_doc(line, limit_usd_micros=100))
                 self.assert_accepted()
                 second = self.put(self.renew(first, line, 2, settled=0, limit_usd_micros=100, **extra))
-                report = self.assert_rejected("engine_plane_renewal_unsupported", str(second))
-                self.assertIn("not implemented", json.dumps(report))
-                self.assertEqual(self.codes(report), {"engine_plane_renewal_unsupported"})
-                self.assertNotIn("unverified_prior_totals", report)
+                report = self.assert_rejected("ledger_readout_missing", str(second))
+                self.assertEqual(self.codes(report), {"ledger_readout_missing"})
+                self.assertIn("prior_totals", report["files"][0]["not_checked"])
                 second.unlink()
                 first.unlink()
 
@@ -3170,6 +3180,2087 @@ class SupersededFileRepairTests(_RepoCase):
     def test_help_says_what_a_revocation_covers(self) -> None:
         text = " ".join(vba.build_arg_parser().format_help().split())
         self.assertIn("names the path only", text)
+
+
+# ----------------------------------------------------------------------
+# plan2:D-121: remaining values of a renewal, ledger readings, B-14
+# corrections and reruns; plan2:D-79: which file is effective.
+# ----------------------------------------------------------------------
+def write_jcs(path: Path, value: object) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(jcs_bytes(value))
+    return path
+
+
+def parts_of(**amounts: int) -> list:
+    return [{"part": name, "limit_usd_micros": value} for name, value in amounts.items()]
+
+
+class RemainingValueTests(_RepoCase):
+    """A later file of one registration carries what is left of each part."""
+
+    B02_DIR = "reports/budget/B-02"
+    GATE0_DIR = "reports/gate0/g0-20270115-a"
+
+    def b02(self, spent: dict, limit: int | None = None, *, rows: bool = True, **parts: int) -> Path:
+        first = self.put(make_valid_doc("B-02"))
+        total = sum(spent.values())
+        second = self.renew(
+            first, "B-02", 2, settled=total, parts=parts_of(**parts),
+            limit_usd_micros=sum(parts.values()) if limit is None else limit)
+        path = self.put(second)
+        if rows:
+            self.records(self.B02_DIR, [row(1, v, part=k) for k, v in spent.items()])
+        return path
+
+    def test_b02_second_file_takes_what_is_left(self) -> None:
+        self.b02({"a0b": 30_000_000}, a0b=70_000_000, m2=50_000_000)
+        self.assert_accepted()
+        for delta in (1, -1):
+            with self.subTest(delta=delta):
+                self.b02({"a0b": 30_000_000}, a0b=70_000_000 + delta, m2=50_000_000)
+                self.assert_rejected("part_formula_mismatch")
+        self.b02({"a0b": 30_000_000}, a0b=100_000_000, m2=50_000_000)
+        self.assert_rejected("cumulative_cap")
+
+    def test_b02_overspent_part_bounds_the_other_by_the_room_left(self) -> None:
+        self.b02({"a0b": 120_000_000}, a0b=0, m2=30_000_000)
+        self.assert_accepted()
+        self.b02({"a0b": 120_000_000}, a0b=0, m2=50_000_000)
+        self.assert_rejected("part_formula_mismatch")
+        self.b02({"a0b": 120_000_000}, a0b=0, m2=30_000_001)
+        self.assert_rejected("cumulative_cap")
+
+    def test_b02_without_room_is_refused(self) -> None:
+        self.b02({"a0b": 100_000_000, "m2": 49_999_999}, a0b=0, m2=1)
+        self.assert_accepted()
+        self.b02({"a0b": 100_000_000, "m2": 50_000_000}, a0b=0, m2=1)
+        self.assert_rejected("renewal_no_room")
+
+    def test_b02_pure_document_has_no_used_amounts(self) -> None:
+        doc = make_valid_doc("B-02", authorization_seq=2, supersedes_authorization_sha256=HEX_A)
+        found = vba.validate_authorization_document(doc, price_snapshots=dict([(FLAG_SHA, FLAGSHIP)]))
+        self.assertIn("renewal_used_amounts_unavailable", error_codes(found))
+
+    GATE0_USED = (("smoke", 15_000_000), ("pilot", 120_000_000), ("canary", 3_360_000))
+
+    def b01(self, parts: dict | None = None, *, rows: list | None = None, registration: str | None = None,
+            limit: int = 581_640_000, **first_overrides) -> Path:
+        base = {"price_snapshot_sha256": BAL_SHA}
+        first_parts = parts_of(smoke=15_000_000, pilot=120_000_000, canary=6_720_000, main=578_280_000)
+        first = self.put(make_valid_doc("B-01", parts=first_parts, **base, **first_overrides))
+        values = {"smoke": 0, "pilot": 0, "canary": 3_360_000, "main": 578_280_000, **(parts or {})}
+        second = self.renew(
+            first, "B-01", 2, settled=138_360_000, parts=parts_of(**values), limit_usd_micros=limit,
+            registration_id=registration or "g0-20270115-a", **base)
+        path = self.put(second, renewal=registration is None)
+        if rows is None:
+            rows = [row(1, v, part=k) for k, v in self.GATE0_USED]
+        self.records(self.GATE0_DIR, rows)
+        return path
+
+    def test_gate0_example_of_a_renewal(self) -> None:
+        self.b01()
+        self.assert_accepted()
+
+    def test_gate0_fixed_parts_are_exact_to_one_micro_dollar(self) -> None:
+        cases = (("smoke", 1), ("pilot", 1), ("canary", 1), ("canary", -1))
+        for name, delta in cases:
+            with self.subTest(part=name, delta=delta):
+                base = {"smoke": 0, "pilot": 0, "canary": 3_360_000, "main": 578_280_000}
+                base[name] += delta
+                base["main"] -= delta
+                self.b01(base)
+                self.assert_rejected("part_formula_mismatch")
+
+    def test_reserve_rows_count_as_used(self) -> None:
+        rows = [row(1, v, part=k) for k, v in self.GATE0_USED[:2]]
+        rows.append(row(1, 3_360_000, part="canary", by="reserve"))
+        first = self.b01(rows=rows)
+        write_json(first, dict(json.loads(first.read_text()), prior_settled_usd_micros=135_000_000,
+                               prior_open_reserve_usd_micros=3_360_000))
+        self.assert_accepted()
+        write_json(first, dict(json.loads(first.read_text()),
+                               parts=parts_of(smoke=0, pilot=0, canary=6_720_000, main=574_920_000)))
+        self.assert_rejected("part_formula_mismatch")
+
+    def test_missing_records_never_fall_back_to_the_formula(self) -> None:
+        path = self.b01()
+        write_json(path, dict(json.loads(path.read_text()), limit_usd_micros=581_640_000,
+                              parts=parts_of(smoke=15_000_000, pilot=120_000_000, canary=6_720_000, main=439_920_000)))
+        (self.root / self.GATE0_DIR / "dispatches.jsonl").unlink()
+        report = self.assert_rejected("renewal_used_amounts_unavailable")
+        self.assertIn("dispatch_records_missing", self.codes(report))
+
+    def test_new_registration_takes_formula_values_and_no_zero_part(self) -> None:
+        formula = {"smoke": 15_000_000, "pilot": 120_000_000, "canary": 6_720_000, "main": 439_920_000}
+        self.b01(formula, registration="g0-20270301-b")
+        self.assert_accepted()
+        self.b01(registration="g0-20270301-b")
+        report = self.assert_rejected("part_limit_non_positive")
+        self.assertIn("part_formula_mismatch", self.codes(report))
+
+    def test_first_file_may_not_carry_a_zero_part(self) -> None:
+        self.put(make_valid_doc("B-02", parts=parts_of(a0b=150_000_000, m2=0)))
+        self.assert_rejected("part_limit_non_positive")
+
+    def test_remainder_may_not_be_negative(self) -> None:
+        self.b01({"main": 0}, rows=[], limit=3_360_000)
+        self.assert_rejected("renewal_remainder_negative")
+
+    def test_expected_canary_argument_counts_what_was_used(self) -> None:
+        self.b01()
+        self.assert_accepted("--expected-canary-micros", "6720000")
+        self.assert_rejected("canary_part_mismatch", "--expected-canary-micros", "6720001")
+
+    # plan2:D-121 item 43 (b): the arms part of an L2 renewal --------------
+    L2_REG = "a2-l2-20270601-a"
+
+    def l2_registration(self, **overrides) -> dict:
+        body = {
+            "registration_id": self.L2_REG,
+            "cost_metric": {"price_snapshot": SNAPSHOT_OBJECTS[BAL_SHA]},
+            "arms": [{}] * 4, "clusters": ["c"] * 75, "n": 75, "k": 3,
+            "caps": {"c_cap_usd_micros": 600_000},
+        }
+        return dict(body, **overrides)
+
+    def b07(self, arms: int, *, used_arms: int = 500_000_000, registration: dict | None = None) -> Path:
+        base = {"price_snapshot_sha256": BAL_SHA}
+        write_json(self.root / f"eval/registrations/{self.L2_REG}.json", registration or self.l2_registration())
+        first = self.put(make_valid_doc(
+            "B-07", parts=parts_of(canary=6_720_000, arms=1_073_280_000), **base))
+        second = self.renew(
+            first, "B-07", 2, settled=used_arms + 3_360_000, parts=parts_of(canary=3_360_000, arms=arms),
+            limit_usd_micros=3_360_000 + arms, **base)
+        path = self.put(second)
+        self.records(f"reports/experiments/{self.L2_REG}",
+                     [row(1, 3_360_000, part="canary"), row(1, used_arms, part="arms")])
+        return path
+
+    def test_l2_renewal_must_still_pay_for_every_arm_run(self) -> None:
+        for arms in (573_280_000, 100_000_000, 40_000_000, 40_000_001):
+            with self.subTest(arms=arms):
+                self.b07(arms)
+                self.assert_accepted()
+        for arms in (39_999_999,):
+            self.b07(arms)
+            self.assert_rejected("renewal_arms_capacity")
+
+    def test_l2_renewal_needs_a_registration_that_gives_the_cost(self) -> None:
+        cases = (
+            {"caps": None}, {"caps": {"c_cap_usd_micros": 0}}, {"n": 74}, {"k": 2}, {"arms": [{}] * 3},
+        )
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                self.b07(100_000_000, registration=self.l2_registration(**overrides))
+                self.assert_rejected("renewal_capacity_unavailable")
+
+    def test_l2_registration_values_are_those_committed_with_the_renewal(self) -> None:
+        github = self.git_repo(None)
+        self.b07(100_000_000)
+        self.commit()
+        self.approve_all(github, "eval/budget/budget-auth-a2-l2.json", "eval/budget/budget-auth-a2-l2-s2.json")
+        self.assert_accepted("--verify-git-commit")
+        write_json(self.root / f"eval/registrations/{self.L2_REG}.json",
+                   self.l2_registration(caps={"c_cap_usd_micros": 500_000}))
+        self.commit()
+        self.assert_rejected("registration_late", "--verify-git-commit")
+
+    def test_c_cap_is_not_applied_once_the_main_run_started(self) -> None:
+        caps = {"schema": "rsia.gate0_caps.v1", "registration_id": "g0-20270115-a", "cap_in": 1, "cap_out": 1,
+                "c_cap_usd_micros": 600_000, "pilot_outcomes_sha256": HEX_A}
+        required = ("--require-caps", "g0-20270115-a")
+        for started, main_used in ((False, 0), (True, 400_000_000)):
+            with self.subTest(started=started):
+                used = list(self.GATE0_USED) + ([("main", main_used)] if started else [])
+                total = sum(v for _, v in used)
+                main = 100_000_000
+                path = self.b01(
+                    {"main": main}, rows=[row(1, v, part=k) for k, v in used], limit=3_360_000 + main)
+                write_json(path, dict(json.loads(path.read_text()), prior_settled_usd_micros=total))
+                write_json(self.root / self.GATE0_DIR / "caps.json", caps)
+                if started:
+                    report = self.assert_accepted(*required)
+                    newest = next(e for e in report["files"] if e["authorization_seq"] == 2)
+                    self.assertEqual(newest["c_cap_check"], "not_checked_main_started")
+                    self.assertIn("c_cap", newest["not_checked"])
+                else:
+                    self.assert_rejected("c_cap_exceeds_main", *required)
+        (self.root / self.GATE0_DIR / "caps.json").unlink()
+        self.assert_rejected("caps_missing", *required)
+
+
+def ledger_root(scope: str, total: int, *, spent: int = 0, calls: tuple = (), amends: int = 0, **overrides) -> dict:
+    found = {
+        "billing_scope": scope, "basis": "ledger", "unreadable_reason": None, "full_limit_counted_micros": None,
+        "ledger": {"namespace": "ns", "engine_git_sha": "c" * 40, "audit_genesis_digest": None},
+        "as_of_ms": 1, "root_budget_id": f"root-{scope}", "currency": "USD", "pricing_version": "p1",
+        "total_limit_micros": total, "per_call_cap_micros": 1, "spent_micros": spent,
+        "reserved_micros": sum(c["reserved_micros"] for c in calls if c["state"] != "finalized"),
+        "stopped": True, "limit_amend_count": amends, "open_calls_anchor": "d" * 64, "open_calls": list(calls),
+    }
+    return dict(found, **overrides)
+
+
+def full_root(scope: str, counted: int, **overrides) -> dict:
+    found = dict.fromkeys(vba.ROOT_LEDGER_KEYS)
+    found.update(billing_scope=scope, basis="full_limit", unreadable_reason="D-000 volume lost",
+                 full_limit_counted_micros=counted, open_calls=[])
+    return dict(found, **overrides)
+
+
+def call(call_id, reserved: int, actual: int | None = None, state: str = "uncertain") -> dict:
+    return {"call_id": call_id, "state": state, "reserved_micros": reserved, "actual_cost_micros": actual}
+
+
+class _LedgerCase(_RepoCase):
+    def reading(self, path: Path, roots: list, *, settled: int, open_reserve: int, **overrides) -> Path:
+        doc = json.loads(path.read_text())
+        body = {
+            "schema": "rsia.budget_ledger_readout.v1", "budget_line": doc["budget_line"],
+            "authorization_seq": doc["authorization_seq"],
+            "authorization_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "read_at_utc": DEFAULT_TS, "roots": roots,
+            "settled_usd_micros": settled, "open_reserve_usd_micros": open_reserve,
+        }
+        rel = vba.readout_path(doc["budget_line"], doc["authorization_seq"])
+        return write_json(self.root / rel, dict(body, **overrides))
+
+
+class LedgerReadingTests(_LedgerCase):
+    LIMIT = 100_000_000
+    SCOPE = "a3:e1"
+
+    def series(self, roots: list | None = None, *, settled: int = 7, open_reserve: int = 0,
+               prior: tuple | None = None, **reading) -> Path:
+        first = self.put(make_valid_doc("B-10", billing_scope=self.SCOPE, limit_usd_micros=self.LIMIT))
+        if roots is None:
+            roots = [ledger_root(self.SCOPE, self.LIMIT, spent=settled)]
+        read = self.reading(first, roots, settled=settled, open_reserve=open_reserve, **reading)
+        declared = prior or (settled, open_reserve)
+        self.put(self.renew(first, "B-10", 2, settled=declared[0], reserve=declared[1],
+                            billing_scope="a3:e2", limit_usd_micros=self.LIMIT))
+        return read
+
+    def test_reading_gives_the_prior_totals_exactly(self) -> None:
+        self.series()
+        report = self.assert_accepted()
+        newest = next(e for e in report["files"] if e["authorization_seq"] == 2)
+        self.assertEqual(newest["prior_totals_source"], "ledger_readouts")
+        self.assertIn("ledger_readout_authenticity", newest["not_checked"])
+        for prior in ((8, 0), (6, 0), (7, 1)):
+            with self.subTest(prior=prior):
+                self.series(prior=prior)
+                self.assert_rejected("ledger_prior_totals")
+
+    def test_cap_counts_the_reading(self) -> None:
+        room = 300_000_000 - self.LIMIT
+        self.series(settled=room)
+        self.assert_accepted()
+        self.series(settled=room + 1)
+        self.assert_rejected("cumulative_cap")
+
+    def test_unsettled_calls_and_smoke_bound(self) -> None:
+        calls = (call("a", 10, None, "reserved"), call("b", 20, 25, "dispatched"), call("c", 30, 1),
+                 call("d", 40, 40, "finalized"))
+        # settled 7; unsettled 10 + 25 + 30; smoke min(100M - 90M, 3 x 5M)
+        root = ledger_root(self.SCOPE, 90_000_000, spent=7, calls=calls, amends=3)
+        self.series([root], open_reserve=10_000_065)
+        self.assert_accepted()
+        for wrong in (10_000_064, 10_000_066):
+            self.series([root], open_reserve=wrong)
+            self.assert_rejected("ledger_readout_totals")
+        one = ledger_root(self.SCOPE, 90_000_000, spent=7, amends=1)
+        self.series([one], open_reserve=5_000_000)
+        self.assert_accepted()
+
+    def test_placeholder_root_counts_nothing(self) -> None:
+        placeholder = ledger_root(self.SCOPE, 1)
+        self.series([placeholder], settled=0)
+        self.assert_accepted()
+        self.series([dict(placeholder, stopped=False)], settled=0)
+        self.assert_rejected("ledger_root_not_stopped")
+
+    def test_unreadable_root_counts_at_least_its_full_limit(self) -> None:
+        self.series([full_root(self.SCOPE, self.LIMIT)], settled=0, open_reserve=self.LIMIT)
+        report = self.assert_accepted()
+        self.assertEqual(report["full_limit_roots"],
+                         [{"billing_scope": self.SCOPE, "unreadable_reason": "D-000 volume lost"}])
+        low = self.LIMIT - 1
+        self.series([full_root(self.SCOPE, low)], settled=0, open_reserve=low)
+        self.assert_rejected("ledger_full_limit_too_low")
+
+    def test_reading_faults(self) -> None:
+        good = ledger_root(self.SCOPE, self.LIMIT, spent=7)
+        two = (call("a", 1), call("a", 1))
+        cases = [
+            ([dict(good, stopped=False)], {}, "ledger_root_not_stopped"),
+            ([dict(good, currency="EUR")], {}, "ledger_currency"),
+            ([dict(good, reserved_micros=1)], {}, "ledger_open_calls"),
+            ([ledger_root(self.SCOPE, self.LIMIT, spent=7, calls=two)], {"open_reserve": 2}, "ledger_open_calls"),
+            ([ledger_root(self.SCOPE, self.LIMIT, spent=7, calls=(call(None, 1),))], {"open_reserve": 1},
+             "ledger_open_calls"),
+            ([dict(good, total_limit_micros=self.LIMIT + 1)], {}, "ledger_limit_above_authorization"),
+            ([good, ledger_root("smoke:s:h", 1)], {}, "invalid_ledger_readout"),
+            ([good, ledger_root("a3:other", 1)], {}, "ledger_scope_mismatch"),
+            ([], {}, "ledger_scope_mismatch"),
+            ([good, good], {}, "ledger_scope_mismatch"),
+            ([dict(good, extra=1)], {}, "invalid_ledger_readout"),
+            ([dict(good, basis="guess")], {}, "invalid_ledger_readout"),
+            ([dict(good, spent_micros=True)], {}, "invalid_ledger_readout"),
+            ([full_root(self.SCOPE, self.LIMIT, unreadable_reason="")], {}, "invalid_ledger_readout"),
+            ([full_root(self.SCOPE, self.LIMIT, stopped=True)], {}, "invalid_ledger_readout"),
+            ([good], {"authorization_sha256": HEX_A}, "ledger_readout_mismatch"),
+            ([good], {"budget_line": "B-13"}, "ledger_readout_mismatch"),
+            ([good], {"read_at_utc": "2027-06-01T00:00:01Z"}, "ledger_readout_after_authorization"),
+            ([good], {"note": "x"}, "invalid_ledger_readout"),
+        ]
+        for roots, overrides, code_name in cases:
+            with self.subTest(code=code_name, keys=list(overrides)):
+                open_reserve = overrides.pop("open_reserve", 0)
+                self.series(roots, open_reserve=open_reserve, **overrides)
+                self.assert_rejected(code_name)
+
+    def test_spend_above_the_root_limit_counts_in_full(self) -> None:
+        over = self.LIMIT + 1
+        self.series([ledger_root(self.SCOPE, self.LIMIT, spent=over)], settled=over)
+        self.assert_accepted()
+
+    def test_reading_is_committed_no_later_than_the_next_file_and_stays(self) -> None:
+        github = self.git_repo(None)
+        read = self.series()
+        self.commit()
+        rels = ("eval/budget/budget-auth-a3-engine.json", "eval/budget/budget-auth-a3-engine-s2.json")
+        self.approve_all(github, *rels)
+        self.assert_accepted("--verify-git-commit")
+        read.write_text(read.read_text() + "\n", encoding="utf-8")
+        self.commit()
+        self.assert_rejected("ledger_readout_late", "--verify-git-commit")
+
+
+class CorrectionAndRerunTests(_LedgerCase):
+    FIRST = "eval/budget/budget-auth-a4.json"
+    REG = "a4-20270801-a"
+    RERUN = "a4-20270901-r"
+    ITEM = 24_000_000
+    HOLDOUT = 11_333_333
+
+    def register(self, registration_id: str, prefix: str) -> Path:
+        return write_jcs(self.root / f"eval/registrations/{registration_id}.json",
+                         meta_registration(registration_id, prefix))
+
+    def first(self, **overrides) -> Path:
+        self.register(self.REG, "a4")
+        return self.put(b14_doc(**overrides))
+
+    def roots(self, spent: int = 0, prefix: str = "a4") -> list:
+        found = [
+            ledger_root(i["billing_scope"], i["limit_usd_micros"])
+            for i in scope_items(216_000_000, 34_000_000, prefix)
+        ]
+        found[0]["spent_micros"] = spent
+        return found
+
+    def correction(self, previous: Path, seq: int = 2, *, settled: int = 0, **overrides) -> Path:
+        return self.put(self.renew(previous, "B-14", seq, settled=settled, **overrides), renewal=True)
+
+    def test_correction_needs_no_reading_of_the_corrected_file(self) -> None:
+        first = self.first()
+        second = self.correction(first)
+        self.assert_accepted()
+        self.correction(second, 3)
+        self.assert_accepted()
+
+    def test_correction_faults(self) -> None:
+        first = self.first()
+        self.correction(first, settled=1)
+        self.assert_rejected("ledger_prior_totals")
+        self.correction(first)
+        self.reading(first, self.roots(), settled=0, open_reserve=0)
+        self.assert_rejected("ledger_readout_of_corrected_file")
+
+    def test_correction_may_not_skip_over_another_registration(self) -> None:
+        first = self.first()
+        self.register("a4-b", "a4b")
+        second = self.put(self.renew(first, "B-14", 2, settled=0, registration_id="a4-b",
+                                     billing_scopes=scope_items(216_000_000, 34_000_000, "a4b")), renewal=True)
+        third = self.put(self.renew(second, "B-14", 3, settled=0), renewal=True)
+        self.assertTrue(third.exists())
+        self.assert_rejected("b14_registration_reused")
+
+    def test_original_registration_budget_must_equal_the_authorization(self) -> None:
+        self.first()
+        path = self.root / f"eval/registrations/{self.REG}.json"
+        good = meta_registration(self.REG)
+        self.assert_accepted()
+        for key in ("search_micros", "holdout_meta_micros", "per_group_micros", "per_stream_meta_micros"):
+            for delta in (1, -1):
+                with self.subTest(key=key, delta=delta):
+                    write_json(path, dict(good, budget=dict(good["budget"], **{key: good["budget"][key] + delta})))
+                    self.assert_rejected("registration_budget_mismatch")
+
+    def supplement(self, registration_id: str = RERUN, *, stream_seq: int = 1, prefix: str = "r",
+                   **overrides) -> Path:
+        original = (self.root / f"eval/registrations/{self.REG}.json").read_bytes()
+        body = {
+            "schema": "rsia.meta_registration_supplement.v1",
+            "registration_id": registration_id,
+            "supplements": hashlib.sha256(original).hexdigest(),
+            "replaces_trial_id": f"a4-trial-{stream_seq}",
+            "stream": {
+                "stream_seq": stream_seq, "trial_id": f"{prefix}-trial", "s0_template_digest": HEX_A,
+                "billing_scopes": {n: f"{prefix}:{n}" for n in ("fixed", "evolving", "random", "meta")},
+            },
+            "budget": {"budget_line": "B-14", "search_micros": 3 * self.ITEM, "holdout_meta_micros": self.HOLDOUT,
+                       "per_group_micros": self.ITEM, "per_stream_meta_micros": self.HOLDOUT},
+        }
+        return write_jcs(self.root / f"eval/registrations/{registration_id}.json", dict(body, **overrides))
+
+    def rerun_scopes(self, stream_seq: int = 1, prefix: str = "r") -> list:
+        items = [{"part": "search", "stream": stream_seq, "group": g, "billing_scope": f"{prefix}:{g}",
+                  "limit_usd_micros": self.ITEM} for g in ("fixed", "evolving", "random")]
+        items.append({"part": "holdout_meta", "stream": stream_seq, "group": None,
+                      "billing_scope": f"{prefix}:meta", "limit_usd_micros": self.HOLDOUT})
+        return items
+
+    def rerun(self, previous: Path, seq: int = 2, *, settled: int = 0, registration_id: str = RERUN,
+              stream_seq: int = 1, prefix: str = "r", **overrides) -> Path:
+        fields = dict(
+            registration_id=registration_id,
+            limit_usd_micros=3 * self.ITEM + self.HOLDOUT,
+            parts=parts_of(search=3 * self.ITEM, holdout_meta=self.HOLDOUT),
+            billing_scopes=self.rerun_scopes(stream_seq, prefix),
+        )
+        fields.update(overrides)
+        return self.put(self.renew(previous, "B-14", seq, settled=settled, **fields),
+                        renewal=True, seed=False)
+
+    def rerun_series(self, *, spent: int = 0, **overrides) -> Path:
+        first = self.first()
+        self.reading(first, self.roots(spent), settled=spent, open_reserve=0)
+        self.supplement()
+        return self.rerun(first, settled=spent, **overrides)
+
+    def test_rerun_fits_in_what_is_left_of_the_line(self) -> None:
+        room = 250_000_000 - 83_333_333
+        self.rerun_series(spent=room)
+        report = self.assert_accepted()
+        newest = next(e for e in report["files"] if e["authorization_seq"] == 2)
+        self.assertIs(newest["effective"], True)
+        self.rerun_series(spent=room + 1)
+        self.assert_rejected("cumulative_cap")
+
+    def test_rerun_amounts_are_the_original_item_limits(self) -> None:
+        for delta in (1, -1):
+            with self.subTest(delta=delta):
+                scopes = self.rerun_scopes()
+                scopes[0]["limit_usd_micros"] += delta
+                self.rerun_series(billing_scopes=scopes)
+                self.assert_rejected("billing_scope_split_mismatch")
+                for item in scopes[1:3]:  # equal shares that add up to the declared part
+                    item["limit_usd_micros"] += delta
+                search = 3 * (self.ITEM + delta)
+                self.rerun_series(billing_scopes=scopes, limit_usd_micros=search + self.HOLDOUT,
+                                  parts=parts_of(search=search, holdout_meta=self.HOLDOUT))
+                self.assert_rejected("supplement_limit_mismatch")
+                self.rerun_series(parts=parts_of(search=3 * self.ITEM + delta, holdout_meta=self.HOLDOUT),
+                                  limit_usd_micros=3 * self.ITEM + self.HOLDOUT + delta)
+                self.assert_rejected("part_formula_mismatch")
+        self.rerun_series(parts=parts_of(search=216_000_000, holdout_meta=34_000_000), limit_usd_micros=250_000_000)
+        self.assert_rejected("part_formula_mismatch")
+
+    def test_rerun_faults(self) -> None:
+        swapped = self.rerun_scopes()
+        swapped[0]["billing_scope"], swapped[1]["billing_scope"] = swapped[1]["billing_scope"], swapped[0]["billing_scope"]
+        self.rerun_series(billing_scopes=swapped)
+        self.assert_rejected("billing_scope_registration_mismatch")
+        self.rerun_series(billing_scopes=self.rerun_scopes(2))
+        self.assert_rejected("invalid_billing_scopes")
+        self.rerun_series(price_snapshot_sha256=FLAG_SHA)
+        self.assert_rejected("price_snapshot_sha256_mismatch")
+        cases = (
+            ({"supplements": HEX_A}, "supplement_registration_not_authorizable"),
+            ({"replaces_trial_id": "a4-trial-0"}, "invalid_supplement_registration"),
+            ({"budget": {"budget_line": "B-14"}}, "invalid_supplement_registration"),
+            ({"note": "x"}, "invalid_supplement_registration"),
+            ({"budget": {"budget_line": "B-14", "search_micros": 3 * self.ITEM + 1,
+                         "holdout_meta_micros": self.HOLDOUT, "per_group_micros": self.ITEM,
+                         "per_stream_meta_micros": self.HOLDOUT}}, "registration_budget_mismatch"),
+        )
+        for overrides, code_name in cases:
+            with self.subTest(code=code_name, keys=list(overrides)):
+                self.rerun_series()
+                self.supplement(**overrides)
+                self.assert_rejected(code_name)
+
+    def test_rerun_scopes_are_new(self) -> None:
+        self.rerun_series()
+        self.supplement(prefix="r", stream=dict(
+            json.loads((self.root / f"eval/registrations/{self.RERUN}.json").read_text())["stream"],
+            billing_scopes={"fixed": "a4:0:fixed", "evolving": "r:evolving", "random": "r:random", "meta": "r:meta"}))
+        scopes = self.rerun_scopes()
+        scopes[0]["billing_scope"] = "a4:0:fixed"
+        first = self.root / self.FIRST
+        self.rerun(first, billing_scopes=scopes)
+        self.assert_rejected("duplicate_billing_scope")
+
+    def second_rerun(self, stream_seq: int) -> None:
+        second = self.rerun_series()
+        roots = [ledger_root(i["billing_scope"], i["limit_usd_micros"]) for i in self.rerun_scopes()]
+        self.reading(second, roots, settled=0, open_reserve=0)
+        self.supplement("a4-r2", stream_seq=stream_seq, prefix="s")
+        self.rerun(second, 3, registration_id="a4-r2", stream_seq=stream_seq, prefix="s")
+
+    def test_each_stream_position_is_rerun_once(self) -> None:
+        self.second_rerun(2)
+        self.assert_accepted()
+        self.second_rerun(1)
+        self.assert_rejected("supplement_stream_reused")
+
+    def test_rerun_of_a_rerun_is_refused(self) -> None:
+        self.second_rerun(2)
+        raw = (self.root / f"eval/registrations/{self.RERUN}.json").read_bytes()
+        self.supplement("a4-r2", stream_seq=2, prefix="s", supplements=hashlib.sha256(raw).hexdigest())
+        self.assert_rejected("invalid_supplement_registration")
+
+    def test_corrected_rerun_counts_only_earlier_authorizations(self) -> None:
+        second = self.rerun_series(spent=5)
+        self.rerun(second, 3, settled=5)
+        self.assert_accepted()
+        self.rerun(second, 3, settled=6)
+        self.assert_rejected("ledger_prior_totals")
+
+    def test_rerun_registration_is_committed_no_later_than_the_rerun(self) -> None:
+        github = self.git_repo(None)
+        self.rerun_series()
+        self.commit()
+        self.approve_all(github, self.FIRST, "eval/budget/budget-auth-a4-s2.json")
+        self.assert_accepted("--verify-git-commit")
+        path = self.root / f"eval/registrations/{self.RERUN}.json"
+        path.write_text(path.read_text() + "\n", encoding="utf-8")
+        self.commit()
+        self.assert_rejected("registration_late", "--verify-git-commit")
+
+    def test_holdout_call_ids_are_not_written(self) -> None:
+        first = self.first()
+        self.register("a4-b", "a4b")
+        for call_id, accepted in ((None, True), ("mh-1", False)):
+            with self.subTest(call_id=call_id):
+                roots = self.roots()
+                roots[0] = ledger_root("a4:0:fixed", self.ITEM, calls=(call(call_id, 3),))
+                self.reading(first, roots, settled=0, open_reserve=3)
+                self.put(self.renew(first, "B-14", 2, settled=0, reserve=3, registration_id="a4-b",
+                                    billing_scopes=scope_items(216_000_000, 34_000_000, "a4b"),
+                                    limit_usd_micros=250_000_000 - 3,
+                                    parts=parts_of(search=216_000_000, holdout_meta=34_000_000 - 3)), renewal=True)
+                body = meta_registration("a4-b", "a4b")
+                body["budget"] = meta_budget(216_000_000, 34_000_000 - 3)
+                write_json(self.root / "eval/registrations/a4-b.json", body)
+                items = scope_items(216_000_000, 34_000_000 - 3, "a4b")
+                path = self.root / "eval/budget/budget-auth-a4-s2.json"
+                write_json(path, dict(json.loads(path.read_text()), billing_scopes=items))
+                if accepted:
+                    self.assert_accepted()
+                else:
+                    self.assert_rejected("ledger_open_calls")
+
+
+class EffectiveFileTests(_RepoCase):
+    """Which file releases money, and which one dates T0 (plan2:D-79, plan2:D-121)."""
+
+    FIRST = "eval/budget/budget-auth-a1-gold.json"
+    SECOND = "eval/budget/budget-auth-a1-gold-s2.json"
+    VERIFY = "--verify-git-commit"
+
+    def say(self, github: FakeGitHub, *verbs: tuple) -> None:
+        head = self.git("rev-parse", "HEAD")
+        found = []
+        for number, (verb, rel) in enumerate(verbs, 1):
+            body = f"RSIA {verb} file {rel}"
+            if verb == "approve":
+                body += f" commit {head} sha256 {hashlib.sha256((self.root / rel).read_bytes()).hexdigest()}"
+            found.append(comment(body, number, f"2027-07-{number:02d}T00:00:00Z"))
+        github.comments = found
+
+    def b05(self) -> FakeGitHub:
+        github = self.git_repo(None)
+        self.b05_series([])
+        first = self.root / self.FIRST
+        write_json(self.root / self.SECOND, self.renew(first, "B-05", 2, settled=0, limit_usd_micros=1_000_000))
+        self.commit()
+        return github
+
+    def test_a_silent_newer_file_still_supersedes(self) -> None:
+        github = self.b05()
+        self.say(github, ("approve", self.FIRST))
+        self.assert_rejected("superseded_authorization", self.VERIFY, str(self.root / self.FIRST))
+
+    def test_revoked_newest_does_not_bring_the_older_back(self) -> None:
+        github = self.b05()
+        for statements in (
+            (("approve", self.FIRST), ("approve", self.SECOND), ("revoke", self.SECOND)),
+            (("approve", self.FIRST), ("revoke", self.SECOND)),
+        ):
+            with self.subTest(count=len(statements)):
+                self.say(github, *statements)
+                self.assert_rejected("superseded_authorization", self.VERIFY, str(self.root / self.FIRST))
+        self.say(github, ("approve", self.FIRST))
+        github.comments.append(comment(f"please cancel {self.SECOND}", 9, "2027-07-09T00:00:00Z"))
+        self.assert_rejected("superseded_authorization", self.VERIFY, str(self.root / self.FIRST))
+
+    # T0 ----------------------------------------------------------------
+    G1 = "eval/gate0/g0-20270115-a/budget-auth-gate0-g0-20270115-a.json"
+    G2 = "eval/gate0/g0-20270301-b/budget-auth-gate0-g0-20270301-b.json"
+
+    def gate0(self) -> FakeGitHub:
+        github = self.git_repo(None)
+        first = self.put(make_valid_doc("B-01", authorized_at_utc="2027-05-01T00:00:00Z"))
+        self.put(self.renew(first, "B-01", 2, settled=0, registration_id="g0-20270301-b",
+                            limit_usd_micros=720_000_000), renewal=False)
+        self.records("reports/gate0/g0-20270115-a", [])
+        self.commit()
+        return github
+
+    def t0(self, github: FakeGitHub, *statements: tuple) -> dict:
+        self.say(github, *statements)
+        return self.scan(self.VERIFY)[1]["gate0_t0"]
+
+    def test_t0_is_the_first_file_ever_approved(self) -> None:
+        github = self.gate0()
+        first = {"status": "set", "path": self.G1, "authorized_at_utc": "2027-05-01T00:00:00Z"}
+        second = {"status": "set", "path": self.G2, "authorized_at_utc": DEFAULT_TS}
+        self.assertEqual(self.t0(github, ("approve", self.G1)), first)
+        self.assertEqual(self.t0(github, ("approve", self.G1), ("approve", self.G2)), first)
+        self.assertEqual(self.t0(github, ("approve", self.G1), ("revoke", self.G1), ("approve", self.G2)), first)
+        self.assertEqual(self.t0(github, ("approve", self.G2)), second)
+        self.assertEqual(self.t0(github, ("revoke", self.G1), ("approve", self.G2)), second)
+        self.assertEqual(self.t0(github)["status"], "not_set")
+
+    def test_t0_is_not_guessed(self) -> None:
+        github = self.gate0()
+        (self.root / self.G1).write_text((self.root / self.G1).read_text() + "\n", encoding="utf-8")
+        self.commit()
+        self.assertEqual(self.t0(github, ("approve", self.G1))["status"], "undetermined")
+
+
+# ----------------------------------------------------------------------
+# plan2:D-121: what reached main is not rewritten, and is checked on entry.
+# ----------------------------------------------------------------------
+class RecordHistoryTests(_LedgerCase):
+    ROWS = "reports/budget/B-05/dispatches.jsonl"
+    CODE = "spend_record_rewritten"
+
+    def history(self) -> set:
+        return self.codes(self.scan("--check-history", "HEAD")[1])
+
+    def committed_rows(self) -> Path:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05", limit_usd_micros=1000))
+        path = self.records("reports/budget/B-05", [row(1, 7), row(1, 5)])
+        self.commit()
+        return path
+
+    def test_appending_rows_is_accepted(self) -> None:
+        self.committed_rows()
+        self.records("reports/budget/B-05", [row(1, 7), row(1, 5), row(1, 3)])
+        self.commit()
+        self.assertEqual(self.history(), set())
+
+    def test_rows_may_not_be_removed_changed_or_deleted(self) -> None:
+        for name, change in (
+            ("removed", lambda p: self.records("reports/budget/B-05", [row(1, 7)])),
+            ("lowered", lambda p: self.records("reports/budget/B-05", [row(1, 7), row(1, 4)])),
+            ("reordered", lambda p: self.records("reports/budget/B-05", [row(1, 5), row(1, 7)])),
+            ("deleted", lambda p: p.unlink()),
+            ("renamed", lambda p: p.rename(p.with_name("old.jsonl"))),
+        ):
+            with self.subTest(name):
+                self.setUp()
+                change(self.committed_rows())
+                self.commit()
+                self.assertEqual(self.history(), {self.CODE})
+
+    def test_rows_may_not_be_replaced_by_deleting_or_renaming_first(self) -> None:
+        for name, take_away in (("deleted", lambda p: p.unlink()),
+                                ("renamed", lambda p: p.rename(p.with_name("old.jsonl")))):
+            for commits in (2, 3):
+                with self.subTest(name, commits=commits):
+                    self.setUp()
+                    path = self.committed_rows()
+                    take_away(path)
+                    self.commit()
+                    if commits == 3:
+                        write_json(self.root / "note.json", {})
+                        self.commit()
+                    self.records("reports/budget/B-05", [row(1, 6)])
+                    self.commit()
+                    self.assertEqual(self.history(), {self.CODE})
+
+    def test_a_row_without_its_newline_may_not_be_extended(self) -> None:
+        path = self.committed_rows()
+        path.write_bytes(path.read_bytes() + b'{"a":1}')
+        self.commit()
+        path.write_bytes(path.read_bytes() + b"2\n")
+        self.commit()
+        # The row so completed is not a record either.
+        self.assertEqual(self.history(), {self.CODE, "invalid_dispatch_record"})
+
+    def test_changes_on_a_branch_before_its_merge_do_not_count(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05", limit_usd_micros=1000))
+        self.commit()
+        self.git("checkout", "-q", "-b", "work")
+        self.records("reports/budget/B-05", [row(1, 7)])
+        self.commit()
+        self.records("reports/budget/B-05", [row(1, 6)])
+        self.commit()
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge", "work")
+        self.assertEqual(self.history(), set())
+
+    def test_the_violation_belongs_to_the_line_of_the_record(self) -> None:
+        self.git_repo(None)
+        arm = self.put(make_valid_doc("B-07"))
+        other = self.put(make_valid_doc("B-05"))
+        reg = json.loads(arm.read_text())["registration_id"]
+        rows = self.records(f"reports/experiments/{reg}", [row(1, 7, part="canary")])
+        self.commit()
+        rows.unlink()
+        self.commit()
+        self.assertIn(self.CODE, self.codes(self.scan("--verify-git-commit", str(arm))[1]))
+        self.assertNotIn(self.CODE, self.codes(self.scan("--verify-git-commit", str(other))[1]))
+
+    def test_a_record_of_an_unknown_registration_belongs_to_every_line(self) -> None:
+        self.git_repo(None)
+        other = self.put(make_valid_doc("B-05"))
+        rows = self.records("reports/experiments/nobody", [row(1, 7)])
+        self.commit()
+        rows.unlink()
+        self.commit()
+        self.assertIn(self.CODE, self.codes(self.scan("--verify-git-commit", str(other))[1]))
+
+    def test_a_row_lowered_on_main_refuses_the_run_that_releases_money(self) -> None:
+        # 300 was spent; the row is then rewritten to 100 and later files carry 100.
+        github = self.git_repo(None)
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=1000))
+        self.records("reports/budget/B-05", [row(1, 300)])
+        self.commit()
+        self.records("reports/budget/B-05", [row(1, 100)])
+        self.commit()
+        second = self.put(self.renew(first, "B-05", 2, settled=100, limit_usd_micros=100))
+        self.commit()
+        third = self.put(self.renew(second, "B-05", 3, settled=100, limit_usd_micros=100))
+        self.commit()
+        # A later commit that leaves the file alone does not hide the earlier rewrite.
+        rels = [p.relative_to(self.root).as_posix() for p in (first, second, third)]
+        SupersededFileRepairTests.say(
+            self, github, ("approve", rels[0]), ("revoke", rels[1]), ("approve", rels[2]))
+        for names in ((), (str(third),)):
+            with self.subTest(named=bool(names)):
+                report = self.assert_rejected(self.CODE, "--verify-git-commit", *names)
+                newest = next(e for e in report["files"] if e["authorization_seq"] == 3)
+                self.assertIn(self.CODE, {e["code"] for e in newest["errors"]})
+
+    def test_a_row_recorded_too_low_is_made_up_by_a_further_row(self) -> None:
+        # plan2:D-121: the old row stays. The further row copies it, takes the next
+        # request_seq and names the request it corrects; an http_error row is made
+        # up as a completed one.
+        for name, original in (
+            ("usage", row(1, 30, request_seq=0)),
+            ("reserve", row(1, 30, by="reserve", request_seq=0)),
+            ("http_error", row(1, 0, request_seq=0, terminal_reason="http_error")),
+        ):
+            with self.subTest(name):
+                self.setUp()
+                self.git_repo(None)
+                first = self.put(make_valid_doc("B-05", limit_usd_micros=1000))
+                self.records("reports/budget/B-05", [original])
+                self.commit()
+                further = dict(original, request_seq=1, settled_usd_micros=270, corrects_request_seq=0)
+                if original["terminal_reason"] == "http_error":
+                    further.update(settled_by="usage", terminal_reason="completed")
+                self.records("reports/budget/B-05", [original, further])
+                before = original["settled_usd_micros"]
+                reserved = original["settled_by"] == "reserve"
+                totals = dict(settled=0, reserve=before + 270) if reserved else dict(settled=before + 270, reserve=0)
+                second = self.renew(first, "B-05", 2, limit_usd_micros=100, **totals)
+                path = self.put(second)
+                self.commit()
+                self.assert_accepted("--check-history", "HEAD")
+                self.assert_accepted()
+                short = "prior_open_reserve_usd_micros" if reserved else "prior_settled_usd_micros"
+                write_json(path, dict(second, **{short: before}))
+                self.assert_rejected("prior_totals")
+
+    def test_a_reading_is_written_once(self) -> None:
+        for name in ("edited", "removed"):
+            with self.subTest(name):
+                self.setUp()
+                self.git_repo(None)
+                first = self.put(make_valid_doc("B-10", billing_scope="a3:e1", limit_usd_micros=100_000_000))
+                self.commit()
+                read = self.reading(first, [ledger_root("a3:e1", 100_000_000, spent=90)], settled=90, open_reserve=0)
+                self.commit()
+                self.assertEqual(self.history(), set())
+                if name == "edited":
+                    self.reading(first, [ledger_root("a3:e1", 100_000_000, spent=7)], settled=7, open_reserve=0)
+                else:
+                    read.unlink()
+                self.commit()
+                self.assertEqual(self.history(), {self.CODE})
+
+
+class EnteredRecordTests(_LedgerCase):
+    def test_a_row_names_a_part_of_its_own_file_at_once(self) -> None:
+        self.put(make_valid_doc("B-02"))
+        self.records("reports/budget/B-02", [row(1, 5, part="a0b")])
+        self.assert_accepted()
+        for part in ("main", None):
+            with self.subTest(part=part):
+                self.records("reports/budget/B-02", [row(1, 5, part=part)])
+                self.assert_rejected("part_not_in_authorization")
+
+    def test_a_reading_is_checked_before_any_file_uses_it(self) -> None:
+        first = self.put(make_valid_doc("B-10", billing_scope="a3:e1", limit_usd_micros=100_000_000))
+        root = ledger_root("a3:e1", 100_000_000, spent=7)
+        self.reading(first, [root], settled=7, open_reserve=0)
+        self.assert_accepted()
+        for roots, settled, code_name in (
+            ([root], 6, "ledger_readout_totals"),
+            ([dict(root, stopped=False)], 7, "ledger_root_not_stopped"),
+            ([ledger_root("a3:e9", 100_000_000, spent=7)], 7, "ledger_scope_mismatch"),
+        ):
+            with self.subTest(code_name):
+                self.reading(first, roots, settled=settled, open_reserve=0)
+                self.assert_rejected(code_name)
+        self.reading(first, [root], settled=7, open_reserve=0, extra=1)
+        self.assert_rejected("invalid_ledger_readout")
+
+    def test_a_reading_without_its_authorization_is_refused(self) -> None:
+        first = self.put(make_valid_doc("B-10", billing_scope="a3:e1", limit_usd_micros=100_000_000))
+        write_json(self.root / "reports/budget/B-10/ledger-readout-s7.json", {})
+        self.assertTrue(first.exists())
+        self.assert_rejected("ledger_readout_mismatch")
+
+
+class RegistrationDigestTests(CorrectionAndRerunTests):
+    def indented_original(self) -> Path:
+        first = self.first()
+        path = self.root / f"eval/registrations/{self.REG}.json"
+        path.write_text(json.dumps(json.loads(path.read_text()), indent=2) + "\n", encoding="utf-8")
+        self.reading(first, self.roots(), settled=0, open_reserve=0)
+        return first
+
+    def test_both_named_digests_must_match(self) -> None:
+        for name, digest in (
+            ("canonical", lambda raw: digest_of(json.loads(raw))),
+            ("file bytes", lambda raw: hashlib.sha256(raw).hexdigest()),
+        ):
+            with self.subTest(name):
+                first = self.indented_original()
+                raw = (self.root / f"eval/registrations/{self.REG}.json").read_bytes()
+                self.supplement(supplements=digest(raw))
+                self.rerun(first)
+                self.assert_rejected("supplement_registration_not_authorizable")
+
+
+# Only the digest tests above; the inherited ones already run in their own class.
+for _name in [n for n in dir(CorrectionAndRerunTests) if n.startswith("test_")]:
+    setattr(RegistrationDigestTests, _name, None)
+
+
+class CorrectionLimitTests(_LedgerCase):
+    FIRST = "eval/budget/budget-auth-a4.json"
+
+    def pair(self, **changed) -> Path:
+        write_jcs(self.root / "eval/registrations/a4-20270801-a.json", meta_registration("a4-20270801-a"))
+        first = self.put(b14_doc(approval_presence="enforced"))
+        return self.put(self.renew(first, "B-14", 2, settled=0, **changed), renewal=True)
+
+    def test_a_correction_may_differ_in_date_and_presence(self) -> None:
+        self.pair(approval_presence="unenforced", authorized_at_utc="2027-07-01T00:00:00Z")
+        report = self.assert_accepted()
+        notes = {e["authorization_seq"]: e["not_checked"] for e in report["files"]}
+        self.assertIn("corrected_scopes_never_authorized", notes[2])
+        self.assertNotIn("corrected_scopes_never_authorized", notes[1])
+
+    def test_a_correction_may_not_move_scopes_parts_or_items(self) -> None:
+        items = scope_items(216_000_000, 34_000_000)
+        moved = [dict(item) for item in items]
+        moved[0]["billing_scope"] = "a4:other"
+        changed = [dict(item) for item in items]
+        changed[0]["limit_usd_micros"] += 1
+        for name, overrides in (
+            ("scope", {"billing_scopes": moved}),
+            ("item", {"billing_scopes": changed}),
+            ("part", {"parts": parts_of(search=216_000_000, holdout_meta=33_999_999),
+                      "limit_usd_micros": 249_999_999}),
+        ):
+            with self.subTest(name):
+                self.pair(**overrides)
+                self.assert_rejected("b14_correction_mismatch")
+
+    def test_a_wrong_price_digest_still_fails_the_run(self) -> None:
+        write_jcs(self.root / "eval/registrations/a4-20270801-a.json", meta_registration("a4-20270801-a"))
+        first = self.put(b14_doc(price_snapshot_sha256=HEX_A), seed=False)
+        self.put(self.renew(first, "B-14", 2, settled=0, price_snapshot_sha256=BAL_SHA), renewal=True)
+        report = self.assert_rejected("price_snapshot_sha256_mismatch")
+        self.assertNotIn("b14_correction_mismatch", self.codes(report))
+
+
+class BoundaryInputTests(_LedgerCase):
+    def test_a_huge_authorization_seq_is_refused_without_building_a_range(self) -> None:
+        for line, overrides in (("B-10", {"billing_scope": "s2"}), ("B-05", {})):
+            with self.subTest(line):
+                self.setUp()
+                first = self.put(make_valid_doc(line, **({"billing_scope": "s1"} if overrides else {})))
+                self.assertTrue(first.exists())
+                self.put(make_valid_doc(
+                    line, authorization_seq=10**18, supersedes_authorization_sha256=HEX_A,
+                    prior_settled_usd_micros=0, prior_open_reserve_usd_micros=0, **overrides))
+                self.assert_rejected("seq_contiguous")
+
+    def test_wrong_types_are_refused_not_raised(self) -> None:
+        cases = CorrectionAndRerunTests("test_correction_faults")
+        for name, where, key, value in (
+            ("streams number", "eval/registrations/a4-20270801-a.json", "streams", 5),
+            ("streams boolean", "eval/registrations/a4-20270801-a.json", "streams", True),
+            ("scopes number", "eval/budget/budget-auth-a4.json", "billing_scopes", 5),
+            ("part list", "eval/budget/budget-auth-a4.json", "billing_scopes", [{"part": [], "limit_usd_micros": []}]),
+            ("line list", "eval/budget/budget-auth-a4.json", "budget_line", []),
+            ("registration list", "eval/budget/budget-auth-a4.json", "registration_id", []),
+        ):
+            with self.subTest(name):
+                cases.setUp()
+                cases.rerun_series()
+                path = cases.root / where
+                write_jcs(path, dict(json.loads(path.read_text()), **{key: value}))
+                self.assertFalse(cases.scan()[1]["valid"])
+                cases.doCleanups()
+
+
+class MutationGapTests(_LedgerCase):
+    def test_an_engine_renewal_without_a_repository_is_never_accepted(self) -> None:
+        first = make_valid_doc("B-10", billing_scope="s1", limit_usd_micros=100)
+        second = make_valid_doc(
+            "B-10", billing_scope="s2", limit_usd_micros=100, authorization_seq=2,
+            supersedes_authorization_sha256=HEX_A, prior_settled_usd_micros=0, prior_open_reserve_usd_micros=0)
+        report = vba.validate_authorization_collection([("a", first), ("b", second)])
+        self.assertFalse(report["valid"])
+        self.assertIn("ledger_totals_unverified", self.codes(report))
+        one = self.put(first)
+        two = self.put(dict(second, supersedes_authorization_sha256=hashlib.sha256(one.read_bytes()).hexdigest()))
+        self.assertIn("ledger_totals_unverified", self.codes(vba.validate_files([one, two])))
+
+    def b02_second(self, a0b: int, m2: int, spent: int, rows: list) -> None:
+        first = self.put(make_valid_doc("B-02"))
+        self.put(self.renew(first, "B-02", 2, settled=spent, limit_usd_micros=a0b + m2,
+                            parts=parts_of(a0b=a0b, m2=m2)))
+        self.records("reports/budget/B-02", rows)
+
+    def test_rows_of_the_file_itself_are_not_spent_amounts(self) -> None:
+        self.b02_second(70_000_000, 50_000_000, 30_000_000,
+                        [row(1, 30_000_000, part="a0b"), row(2, 5_000_000, part="a0b", arm_run_id="e" * 32)])
+        self.assert_accepted()
+
+    def test_an_overspent_fixed_part_is_zero_not_negative(self) -> None:
+        self.b02_second(0, 49_999_999, 100_000_001, [row(1, 100_000_001, part="a0b")])
+        self.assert_accepted()
+
+    def test_an_overspent_smoke_part_is_zero_not_negative(self) -> None:
+        cases = RemainingValueTests("test_gate0_example_of_a_renewal")
+        cases.setUp()
+        used = [("smoke", 15_000_001), ("pilot", 120_000_000), ("canary", 3_360_000)]
+        total = sum(v for _, v in used)
+        path = cases.b01(rows=[row(1, v, part=k) for k, v in used], limit=581_639_999,
+                         parts={"main": 578_279_999})
+        write_json(path, dict(json.loads(path.read_text()), prior_settled_usd_micros=total))
+        cases.assert_accepted()
+        cases.doCleanups()
+
+    def test_a_rerun_budget_repeats_the_original_item_limits(self) -> None:
+        cases = CorrectionAndRerunTests("test_correction_faults")
+        for key, item in (("per_group_micros", 1), ("per_stream_meta_micros", 1)):
+            with self.subTest(key):
+                cases.setUp()
+                cases.rerun_series()
+                group = cases.ITEM + (item if key == "per_group_micros" else 0)
+                meta = cases.HOLDOUT + (item if key == "per_stream_meta_micros" else 0)
+                cases.supplement(budget={
+                    "budget_line": "B-14", "search_micros": 3 * group, "holdout_meta_micros": meta,
+                    "per_group_micros": group, "per_stream_meta_micros": meta})
+                self.assertIn("registration_budget_mismatch", self.codes(cases.scan()[1]))
+                cases.doCleanups()
+
+    def test_c_cap_stays_checked_until_the_records_recompute(self) -> None:
+        cases = RemainingValueTests("test_gate0_example_of_a_renewal")
+        cases.setUp()
+        used = list(cases.GATE0_USED) + [("main", 1)]
+        cases.b01({"main": 100_000_000}, rows=[row(1, v, part=k) for k, v in used], limit=103_360_000)
+        write_json(cases.root / cases.GATE0_DIR / "caps.json", {
+            "schema": "rsia.gate0_caps.v1", "registration_id": "g0-20270115-a", "cap_in": 1, "cap_out": 1,
+            "c_cap_usd_micros": 600_000, "pilot_outcomes_sha256": HEX_A})
+        report = cases.scan()[1]  # prior_settled leaves out the main row
+        self.assertIn("prior_totals", self.codes(report))
+        newest = next(e for e in report["files"] if e["authorization_seq"] == 2)
+        self.assertEqual(newest["c_cap_check"], "exceeds_main")
+        cases.doCleanups()
+
+
+# ----------------------------------------------------------------------
+# The interface pack's vectors that the classes above do not run.
+#
+# The vectors keep only the keys their case is about and use small stand-in
+# amounts.  Each case is turned into a temporary repository: the missing keys
+# come from make_valid_doc, the file digests are recomputed, and the line caps,
+# formula values and multipliers are set to the stand-ins.
+# ----------------------------------------------------------------------
+VECTOR_NAMES = {
+    "budget-authorization.json": {
+        "filename": """
+            first renewal_2 renewal_3 reregistration_no_suffix fixed_first fixed_renewal_2
+            fixed_reregistration_2 fixed_third fixed_no_registration_id_2 rerun_fixed_name_line
+        """,
+        "series": """
+            first second third_at_cap prior_files_missing seq_gap two_effective
+            superseded_not_effective wrong_previous_digest first_with_digest first_with_prior_amount
+            cumulative_over_cap
+        """,
+        "series_e_plane": """
+            eval_plane_with_readout eval_plane_without_readout
+        """,
+        "billing_scopes": """
+            twelve eleven wrong_split reordered stream_out_of_range search_null_group
+            holdout_with_group duplicate_combination bad_identifier duplicate_billing_scope
+        """,
+        "billing_scopes_rerun": """
+            rerun_four rerun_stream_mixed rerun_group_repeated rerun_five
+        """,
+        "documents": """
+            correction_of_first_twelve rerun_four_second four_as_first
+        """,
+        "renewal_parts": """
+            renewal_takes_remainder renewal_part_zero_allowed fixed_part_one_more
+            fixed_part_one_less used_misses_reserve_rows remainder_negative records_missing
+            new_registration_keeps_formula new_registration_uses_remainder first_part_zero
+            new_registration_part_zero arms_line_remainder b02_second b02_second_still_formula
+            b02_capped_by_room b02_ignores_room b02_no_room
+        """,
+        "c_cap_main": """
+            enough short unsigned_no_caps tag_run_no_caps after_main_started superseded_not_checked
+        """,
+        "arms_capacity_renewal": """
+            unused_full_room used_plus_this_short used_plus_this_enough
+        """,
+        "price_snapshot_digest": """
+            digest standalone_file
+        """,
+        "rerun": """
+            rerun_fits rerun_over_line_cap original_root_not_stopped original_root_missing
+            rerun_with_twelve_items original_with_four_items stream_mismatch groups_incomplete
+            search_item_reduced meta_item_differs search_part_uses_formula limit_not_sum
+            price_digest_differs supplements_unknown supplement_of_supplement original_file_absent
+            same_position_twice billing_scope_reused replaces_other_trial trial_id_reused
+            original_registration_again second_position second_position_missing_first_rerun_readout
+            rerun_as_first supplement_budget_differs original_matches_registration
+            original_item_below_registration original_search_part_differs original_meta_item_differs
+            four_full_limit_no_room
+        """,
+    },
+    "dispatch-prior.json": {
+        "cases": """
+            first_zero second_sums third_sums_later_rows_ignored mismatch_settled mismatch_reserve
+            records_missing lower_than_previous_file part_not_in_releasing_file unpartitioned_null
+            unpartitioned_with_part partitioned_with_null other_series_file correction_of_reserve_row
+            correction_of_http_error_row correction_of_completed_row
+        """,
+        "integrity_cases": """
+            duplicate_request_key request_seq_gap attempt_no_mixed authorization_file_missing
+            correction_row_zero_amount correction_row_http_error correction_row_http_error_nonzero
+        """,
+    },
+    "ledger-readout-prior.json": {
+        "cases": """
+            no_readouts_zero_totals single_authorization_needs_none declared_zero_with_spend
+            at_line_cap over_line_cap authorization_digest_mismatch root_not_stopped
+            reserved_sum_mismatch uncertain_counted_as_zero actual_above_reserved_undercounted
+            actual_above_reserved finalized_call_not_added_twice root_limit_above_authorization
+            smoke_bound_omitted smoke_bound_takes_gap smoke_bound_takes_count_omitted
+            smoke_bound_takes_count no_amend_no_smoke_bound authorized_lower_in_kernel
+            spent_above_authorization_kept spent_capped_to_authorization full_limit_root
+            full_limit_declared_zero full_limit_bill_higher full_limit_below_authorization
+            full_limit_null_amount full_limit_zero_amount full_limit_empty_reason
+            full_limit_null_reason full_limit_with_ledger_key full_limit_with_open_calls
+            ledger_with_reason ledger_with_full_amount ledger_null_key basis_third_value
+            state_unknown currency_not_usd unknown_key missing_key negative_amount
+            non_integer_amount duplicate_call_id read_after_next_authorization committed_after_next
+            committed_with_next modified_after_commit path_seq_mismatch dispatch_records_instead
+            readout_for_dispatch_plane last_effective_readout_only third_sums_two third_drops_first
+            scope_in_two_readouts meta_twelve_roots meta_eleven_roots meta_extra_root
+            meta_repeated_root meta_smoke_root meta_holdout_call_id meta_holdout_call_id_null
+            meta_four_full_eight_ledger correction_first correction_price_digest_only
+            wrong_one_neither_corrected_nor_read corrected_after_readout correction_not_adjacent
+            correction_of_rerun correction_totals_count_corrected_one
+            abandoned_rerun_placeholder_then_next placeholder_b10_then_new_scope
+            placeholder_not_stopped
+        """,
+        "recheck": """
+            reread_above_original reread_within_original full_limit_now_readable instance_gone
+        """,
+    },
+}
+
+# The vectors' names of a check, and the validator codes that report it.
+VECTOR_CHECKS = {
+    "arms_capacity": {"renewal_arms_capacity"},
+    "authorization_file_missing": {"no authorization file"},
+    "correction_amount_zero": {"correction_amount_zero"},
+    "correction_terminal_http_error": {"correction_terminal_http_error"},
+    "authorization_mismatch": {"ledger_readout_mismatch"},
+    "attempt_no_mixed": {"different attempt_no"},
+    "billing_scope_reused": {"duplicate_billing_scope"},
+    "billing_scopes_count": {"invalid_billing_scopes"},
+    "billing_scopes_shape": {"invalid_billing_scopes"},
+    "commit_order": {"ledger_readout_late"},
+    "correction_after_readout": {"ledger_readout_of_corrected_file"},
+    "correction_not_adjacent": {"b14_registration_reused"},
+    "cumulative_cap": {"cumulative_cap"},
+    "currency": {"ledger_currency"},
+    "dispatch_records_missing": {"dispatch_records_missing"},
+    "duplicate_call_id": {"ledger_open_calls"},
+    "duplicate_position": {"supplement_stream_reused"},
+    "duplicate_request_key": {"repeats for"},
+    "file_modified": {"ledger_readout_late"},
+    "full_below_limit": {"ledger_full_limit_too_low"},
+    "holdout_call_id": {"ledger_open_calls"},
+    "item_limit": {"supplement_limit_mismatch", "billing_scope_split_mismatch"},
+    "missing_readout": {"ledger_readout_missing"},
+    "negative_g": {"ledger_limit_above_authorization"},
+    "no_room": {"renewal_no_room"},
+    "not_stopped": {"ledger_root_not_stopped"},
+    "part_not_formula": {"part_formula_mismatch"},
+    "part_not_positive": {"part_limit_non_positive"},
+    "part_not_remainder": {"part_formula_mismatch"},
+    "parts": {"part_formula_mismatch", "parts_sum_mismatch"},
+    "price_snapshot": {"price_snapshot_sha256_mismatch"},
+    "prior_totals": {"ledger_prior_totals"},
+    "read_after_authorized": {"ledger_readout_after_authorization"},
+    "readout_incomplete": {"ledger_root_not_stopped", "ledger_scope_mismatch", "ledger_readout_missing"},
+    "registration_budget": {"registration_budget_mismatch"},
+    "remainder_negative": {"renewal_remainder_negative"},
+    "replaces_trial": {"invalid_supplement_registration"},
+    "request_seq_gap": {"does not run"},
+    "rerun_needs_prior": {"supplement_registration_not_authorizable"},
+    "reserved_sum": {"ledger_open_calls"},
+    "scope_set": {"ledger_scope_mismatch", "invalid_ledger_readout", "duplicate_billing_scope"},
+    "shape": {"invalid_ledger_readout"},
+    "stream_mismatch": {"invalid_billing_scopes"},
+    "supplements": {"supplement_registration_not_authorizable", "invalid_supplement_registration"},
+    "totals_recompute": {"ledger_readout_totals"},
+}
+
+# Where the pack's vector and the validator differ.  c_cap_main "short" says
+# "refused" without saying which run.  The rule refuses in the run before the
+# main tag (--require-caps); any other run reports exceeds_main and passes.
+# The pack's wording is to be corrected later; the test asserts both runs.
+C_CAP_REFUSED_ONLY_IN_TAG_RUN = ("short",)
+
+# Cases both refuse, under another check: case name -> the validator's exact codes.
+# The vector breaks a second rule too, and the validator stops at that one (items
+# that are not the ninth or third of their part are not compared with the
+# registration), or reads a zero full-limit amount as too low rather than as a
+# malformed file.
+REFUSED_UNDER_ANOTHER_CHECK = {
+    "full_limit_zero_amount": {"ledger_full_limit_too_low", "ledger_readout_totals"},
+    "original_item_below_registration": {"billing_scope_split_mismatch"},
+    "original_search_part_differs": {"billing_scope_split_mismatch", "part_formula_mismatch"},
+    "original_meta_item_differs": {"billing_scope_split_mismatch"},
+}
+
+# The pack accepts a second rerun of stream position 0 after the first one was
+# given up on a placeholder reading.  Each position is rerun at most once, and the
+# rule's own passing example is a rerun of another position: the pack is to be
+# corrected later.  The test asserts the refusal and runs the case on position 1.
+RERUN_OF_A_GIVEN_UP_POSITION = "abandoned_rerun_placeholder_then_next"
+
+# KNOWN GAP of the validator, not of the pack: a correction may fix a wrong price
+# snapshot digest, but the corrected file still fails its own price check, so the
+# series cannot pass.  Accepting it would loosen a check, which is not done here.
+CORRECTED_PRICE_DIGEST = "correction_price_digest_only"
+
+
+class _VectorCase(_LedgerCase):
+    def fresh(self) -> None:
+        self.root = Path(tempfile.mkdtemp(dir=self.temp.name)).resolve()
+
+    def stand_in(self, **values) -> None:
+        """Replace module constants of the validator for the rest of the test case."""
+        patcher = patch.multiple(vba, **values)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def stand_in_line_cap(self, line: str, cap: int) -> None:
+        rule = dataclasses.replace(vba.BUDGET_LINE_RULES[line], cap_usd_micros=cap, flagship_cap_usd_micros=None)
+        self.stand_in(
+            BUDGET_LINE_RULES=MappingProxyType(dict(vba.BUDGET_LINE_RULES, **{line: rule})),
+            BUDGET_LINE_CAPS=MappingProxyType(dict(vba.BUDGET_LINE_CAPS, **{line: cap})),
+        )
+
+    def stand_in_formula(self, line: str, formula) -> None:
+        real = vba.part_formula
+        self.stand_in(part_formula=lambda name, prices, limit: (
+            formula(limit) if name == line else real(name, prices, limit)))
+
+    def outcome(self, *extra: str) -> tuple[set, dict]:
+        code, report = self.scan(*extra)
+        codes = self.codes(report)
+        self.assertEqual(code, 1 if codes else 0, report)
+        return codes, report
+
+    def assert_vector(self, expected: dict, codes: set) -> None:
+        self.assertEqual(not codes, expected["accepted"], sorted(codes))
+        if expected["failed_check"] is not None:
+            self.assertTrue(codes & VECTOR_CHECKS[expected["failed_check"]], sorted(codes))
+
+    def cases(self, name: str, key: str) -> list:
+        found = read_vectors(name)[key]
+        found = found["cases"] if isinstance(found, dict) else found
+        self.assertEqual([c["name"] for c in found], VECTOR_NAMES[name][key].split())
+        return found
+
+    def vector_doc(self, fields: dict) -> dict:
+        """A whole authorization file around the keys a vector gives."""
+        doc = make_valid_doc(fields["budget_line"])
+        doc.update(fields)
+        if doc["budget_line"] == "B-14":
+            doc["price_snapshot_sha256"] = fields.get("price_snapshot_sha256", BAL_SHA).replace("a" * 64, BAL_SHA)
+            doc["registration_id"] = fields["registration_id"]
+            if "parts" not in fields:
+                amounts: dict = {}
+                for item in doc["billing_scopes"]:
+                    amounts[item["part"]] = amounts.get(item["part"], 0) + item["limit_usd_micros"]
+                doc["parts"] = parts_of(**amounts)
+                doc["limit_usd_micros"] = sum(amounts.values())
+        return doc
+
+    def write_authorization(self, doc: dict, *, same_registration: bool = True) -> Path:
+        seq = doc["authorization_seq"]
+        rel = vba.canonical_relative_path(
+            doc["budget_line"], doc["registration_id"], seq,
+            same_registration_renewal=seq > 1 and same_registration)
+        return write_json(self.root / rel, doc)
+
+    # B-14 registrations ------------------------------------------------
+    def original_registration(self, doc: dict, budget: dict | None = None) -> None:
+        items = doc["billing_scopes"]
+        streams = [
+            {"stream_seq": seq, "trial_id": f"syn-trial-{seq}",
+             "billing_scopes": {(i["group"] or "meta"): i["billing_scope"] for i in items if i["stream"] == seq}}
+            for seq in range(3)
+        ]
+        search, holdout = (sum(i["limit_usd_micros"] for i in items if i["part"] == p)
+                           for p in ("search", "holdout_meta"))
+        write_jcs(self.root / f"eval/registrations/{doc['registration_id']}.json", {
+            "schema": "rsia.meta_registration.v1", "registration_id": doc["registration_id"],
+            "price_snapshot": price_object(*BALANCED),
+            "budget": budget or meta_budget(search, holdout), "streams": streams})
+
+    def rerun_registration(self, doc: dict, original_id: str) -> None:
+        items = doc["billing_scopes"]
+        stream = items[0]["stream"]
+        search, holdout = items[0]["limit_usd_micros"], items[-1]["limit_usd_micros"]
+        write_jcs(self.root / f"eval/registrations/{doc['registration_id']}.json", {
+            "schema": "rsia.meta_registration_supplement.v1", "registration_id": doc["registration_id"],
+            "supplements": hashlib.sha256(
+                (self.root / f"eval/registrations/{original_id}.json").read_bytes()).hexdigest(),
+            "replaces_trial_id": f"syn-trial-{stream}",
+            "stream": {"stream_seq": stream, "trial_id": f"{doc['registration_id']}-trial",
+                       "s0_template_digest": HEX_A,
+                       "billing_scopes": {(i["group"] or "meta"): i["billing_scope"] for i in items}},
+            "budget": {"budget_line": "B-14", "search_micros": 3 * search, "holdout_meta_micros": holdout,
+                       "per_group_micros": search, "per_stream_meta_micros": holdout}})
+
+
+class EngineSeriesVectorTests(_VectorCase):
+    def build(self, authorizations: list, readouts: list, *, line_cap: int, records: bool = False) -> dict:
+        """Write one series from the vector's file texts; readings keyed to the new file digests."""
+        self.fresh()
+        digests: dict = {}
+        files, earlier, original = [], [], None
+        for text in authorizations:
+            fields = json.loads(text.replace("2000-", "2027-"))
+            line = fields["budget_line"]
+            if fields["supersedes_authorization_sha256"] in digests:
+                fields["supersedes_authorization_sha256"] = digests[fields["supersedes_authorization_sha256"]]
+            if line == "B-01":
+                fields.pop("billing_scope")
+                fields.pop("billing_scopes")
+                limit = fields["limit_usd_micros"]
+                fields["parts"] = parts_of(smoke=1, pilot=1, canary=1, main=limit - 3)
+            doc = self.vector_doc(fields)
+            path = self.write_authorization(doc, same_registration=doc["registration_id"] in earlier)
+            if line == "B-14" and doc["registration_id"] not in earlier:
+                if len(doc["billing_scopes"]) == 12:
+                    original = doc["registration_id"]
+                    self.original_registration(doc)
+                else:
+                    self.rerun_registration(doc, original)
+            elif line == "B-01":
+                seed_price_source(self.root, doc)
+            earlier.append(doc["registration_id"])
+            digests[hashlib.sha256(text.encode()).hexdigest()] = hashlib.sha256(path.read_bytes()).hexdigest()
+            files.append(path)
+        readings = {}
+        for name, value in readouts:
+            value = json.loads(json.dumps(value).replace("2000-", "2027-"))
+            value["authorization_sha256"] = digests.get(value["authorization_sha256"], value["authorization_sha256"])
+            readings[name] = value
+        if records:
+            self.records(f"reports/budget/{line}", [row(1, 0)])
+        self.stand_in_line_cap(line, line_cap)
+        return {"files": files, "readings": readings}
+
+    def run_series(self, built: dict, history: dict) -> tuple[set, dict]:
+        """history: reading path -> (committed, modified_after_commit)."""
+        files, readings = built["files"], built["readings"]
+        if all(when == ("before_next", False) for when in history.values()):
+            for name, value in readings.items():
+                write_json(self.root / name, value)
+            return self.outcome()
+        github = self.git_repo(None)
+        (name, (committed, modified)), = history.items()
+        last = files[-1]
+        held = last.read_bytes()
+        if committed == "before_next":
+            last.unlink()
+            write_json(self.root / name, readings[name])
+            self.commit()
+            last.write_bytes(held)
+        elif committed == "with_next":
+            write_json(self.root / name, readings[name])
+        else:
+            self.assertEqual(committed, "after_next")
+        self.commit()
+        if committed == "after_next":
+            write_json(self.root / name, readings[name])
+            self.commit()
+        if modified:
+            path = self.root / name
+            path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+            self.commit()
+        self.approve_all(github, *(p.relative_to(self.root).as_posix() for p in files))
+        return self.outcome("--verify-git-commit")
+
+    def stand_ins_for_engine_cases(self, smoke_cap: int) -> None:
+        self.stand_in(SMOKE_ROOT_BOUND_USD_MICROS=smoke_cap)
+        self.stand_in_formula("B-14", lambda limit: {"search": 72, "holdout_meta": limit - 72})
+        self.stand_in_formula("B-01", lambda limit: {"smoke": 1, "pilot": 1, "canary": 1, "main": limit - 3})
+
+    def ledger_case(self, case: dict) -> tuple[set, dict]:
+        data = case["input"]
+        self.stand_ins_for_engine_cases(data["smoke_cap_usd_micros"])
+        built = self.build(
+            data["authorizations_utf8"], [(r["path"], r["value"]) for r in data["readouts"]],
+            line_cap=data["line_cap_usd_micros"], records=data["dispatch_records_given"])
+        history = {r["path"]: (r["committed"], r["modified_after_commit"]) for r in data["readouts"]}
+        return self.run_series(built, history)
+
+    def test_vector_ledger_readout_prior(self) -> None:
+        for case in self.cases("ledger-readout-prior.json", "cases"):
+            with self.subTest(case=case["name"]):
+                expected = case["expected"]
+                if case["name"] == RERUN_OF_A_GIVEN_UP_POSITION:
+                    self.assertTrue(expected["accepted"])
+                    self.assertEqual(self.ledger_case(case)[0], {"supplement_stream_reused"})
+                    moved = json.loads(json.dumps(case))
+                    texts = moved["input"]["authorizations_utf8"]
+                    third = json.loads(texts[2])
+                    for item in third["billing_scopes"]:
+                        item["stream"] = 1
+                    texts[2] = json.dumps(third)
+                    self.assertEqual(self.ledger_case(moved)[0], set())
+                    continue
+                codes, report = self.ledger_case(case)
+                if case["name"] == CORRECTED_PRICE_DIGEST:
+                    self.assertTrue(expected["accepted"])
+                    self.assert_corrected_price_digest(codes, report)
+                    continue
+                self.assertEqual(not codes, expected["accepted"], sorted(codes))
+                if case["name"] in REFUSED_UNDER_ANOTHER_CHECK:
+                    self.assertEqual(codes, REFUSED_UNDER_ANOTHER_CHECK[case["name"]])
+                    self.assertEqual(expected["failed_check"], "shape")
+                    continue
+                if codes:
+                    allowed = set(VECTOR_CHECKS[expected["failed_check"]])
+                    for also in case.get("also_accepted", ()):
+                        allowed |= VECTOR_CHECKS[also]
+                    self.assertTrue(codes & allowed, sorted(codes))
+                    continue
+                self.assertIsNone(expected["failed_check"])
+                full = report.get("full_limit_roots", [])
+                self.assertEqual(
+                    sorted(r["billing_scope"] for r in full), sorted(expected.get("full_limit_scopes", [])))
+                self.assertTrue(all(r["unreadable_reason"] for r in full))
+                self.assertEqual(bool(full), expected.get("rulings_listed", False))
+
+    def assert_corrected_price_digest(self, codes: set, report: dict) -> None:
+        """Only the corrected file's own price check refuses; the chain itself passes."""
+        self.assertEqual(codes, {"price_snapshot_sha256_mismatch"})
+        self.assertEqual(report["collection_errors"], [])
+        files = {e["authorization_seq"]: e["errors"] for e in report["files"]}
+        self.assertEqual([len(files[1]), len(files[2])], [1, 1])
+        # The correction carries the corrected file's fault and has none of its own.
+        self.assertTrue(files[2][0]["message"].startswith("eval/budget/budget-auth-a4.json:"))
+
+    def test_vector_series_e_plane(self) -> None:
+        for case in self.cases("budget-authorization.json", "series_e_plane"):
+            with self.subTest(case=case["name"]):
+                data = case["input"]
+                self.stand_ins_for_engine_cases(5_000_000)
+                readouts = [json.loads(t) for t in data["readout_files_utf8"]]
+                readouts = [
+                    (vba.readout_path(v["budget_line"], v["authorization_seq"]), v) for v in readouts]
+                built = self.build(
+                    data["prior_files_utf8"] + [data["target_file_utf8"]], readouts,
+                    line_cap=data["line_cap_usd_micros"])
+                codes, _ = self.run_series(built, {name: ("before_next", False) for name, _ in readouts})
+                self.assert_vector(case["expected"], codes)
+
+    def test_vector_rerun(self) -> None:
+        for case in self.cases("budget-authorization.json", "rerun"):
+            with self.subTest(case=case["name"]):
+                codes = self.rerun_case(case["input"])
+                if case["name"] in REFUSED_UNDER_ANOTHER_CHECK:
+                    self.assertEqual(case["expected"], {"accepted": False, "failed_check": "registration_budget"})
+                    self.assertEqual(codes, REFUSED_UNDER_ANOTHER_CHECK[case["name"]])
+                    continue
+                self.assert_vector(case["expected"], codes)
+
+    def rerun_case(self, data: dict) -> set:
+        self.fresh()
+        self.stand_in_line_cap("B-14", data["line_cap_usd_micros"])
+        self.stand_in_formula("B-14", lambda limit: {"search": 72, "holdout_meta": limit - 72})
+        digests = {"a" * 64: BAL_SHA}
+
+        def renamed(text: str) -> str:
+            for old, new in digests.items():
+                text = text.replace(old, new)
+            return text
+
+        for text in data["registration_files_utf8"]:
+            body = json.loads(renamed(text))
+            if body["schema"] == "rsia.meta_registration.v1":
+                del body["price_snapshot_sha256"]
+                body["price_snapshot"] = price_object(*BALANCED)
+                body["budget"].setdefault("budget_line", "B-14")
+            else:  # the vector keeps only the keys its case is about
+                budget = body["budget"]
+                budget.setdefault("budget_line", "B-14")
+                budget.setdefault("search_micros", 3 * budget["per_group_micros"])
+                budget.setdefault("holdout_meta_micros", budget["per_stream_meta_micros"])
+                body["stream"].setdefault("s0_template_digest", HEX_A)
+            path = write_jcs(self.root / f"eval/registrations/{body['registration_id']}.json", body)
+            digests[hashlib.sha256(text.encode()).hexdigest()] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+        previous, total = None, 0
+
+        def put(fields: dict) -> tuple[Path, dict]:
+            doc = self.vector_doc(dict(
+                json.loads(renamed(json.dumps(fields))), budget_line="B-14",
+                supersedes_authorization_sha256=previous,
+                prior_settled_usd_micros=total, prior_open_reserve_usd_micros=0))
+            if isinstance(doc.get("parts"), dict):
+                doc["parts"] = parts_of(**doc["parts"])
+            return self.write_authorization(doc), doc
+
+        for entry in data["prior"]:
+            path, doc = put(entry["authorization"])
+            previous = hashlib.sha256(path.read_bytes()).hexdigest()
+            if entry.get("readout_roots") is None:
+                continue
+            limits = {i["billing_scope"]: i["limit_usd_micros"] for i in doc["billing_scopes"]}
+            roots = []
+            for given in entry["readout_roots"]:
+                scope, counted = given["billing_scope"], given["counted_usd_micros"]
+                if given.get("basis") == "full_limit":
+                    roots.append(full_root(scope, counted))
+                else:
+                    roots.append(ledger_root(scope, limits.get(scope, 8), spent=counted, stopped=given["stopped"]))
+            settled = sum(r["spent_micros"] or 0 for r in roots)
+            reserve = sum(r["full_limit_counted_micros"] or 0 for r in roots)
+            self.reading(path, roots, settled=settled, open_reserve=reserve)
+            total += settled + reserve
+        put(data["target"])
+        return self.outcome()[0]
+
+
+class ExecutorPlaneVectorTests(_VectorCase):
+    def test_vector_renewal_parts(self) -> None:
+        for case in self.cases("budget-authorization.json", "renewal_parts"):
+            with self.subTest(case=case["name"]):
+                self.assert_vector(case["expected"], self.renewal_case(case["input"]))
+
+    def renewal_case(self, data: dict) -> set:
+        self.fresh()
+        line, seq, reg = data["budget_line"], data["authorization_seq"], data["registration_id"]
+        formula, rows = data["formula"], data["prior_dispatches"]
+        if line == "B-02":
+            self.stand_in(A0B_PART_USD_MICROS=formula["a0b"], M2_PART_USD_MICROS=formula["m2"])
+            self.stand_in_line_cap(line, data["line_cap_usd_micros"])
+        else:
+            rest = "arms" if line == "B-07" else "main"
+            self.stand_in_formula(line, lambda limit: dict(formula, **{rest: limit - sum(formula.values())}))
+        earlier_reg = reg if data["same_registration_as_earlier"] else "syn-r1"
+        if line == "B-07":  # capacity is not this vector's subject: one arm run at a cost of 1
+            self.stand_in(L2_ARM_RUNS=MappingProxyType({"B-07": 1, "B-09": 1}), C_CAP_STEP_USD_MICROS=1)
+        previous, settled = None, 0
+        for n in range(1, seq + 1):
+            last = n == seq
+            fields = dict(
+                registration_id=None if line == "B-02" else reg if last else earlier_reg,
+                authorization_seq=n, supersedes_authorization_sha256=previous,
+                price_snapshot_sha256=BAL_SHA,
+            )
+            reserve = 0
+            if last and n > 1:
+                if rows is None:
+                    settled = data.get("prior_totals_usd_micros", 0)
+                else:
+                    reserve = sum(r["settled_usd_micros"] for r in rows if r["settled_by"] == "reserve")
+                    settled = sum(r["settled_usd_micros"] for r in rows) - reserve
+                if "prior_totals_usd_micros" in data:
+                    self.assertEqual(settled + reserve, data["prior_totals_usd_micros"])
+            parts = data["declared_parts"]
+            if not last:  # an earlier first file of the line: the formula values
+                parts = dict(formula) if line == "B-02" else dict(formula, **{rest: 1})
+            fields.update(
+                parts=parts_of(**parts),
+                limit_usd_micros=data["limit_usd_micros"] if last else sum(parts.values()),
+                prior_settled_usd_micros=settled, prior_open_reserve_usd_micros=reserve)
+            doc = make_valid_doc(line, **fields)
+            path = self.write_authorization(doc, same_registration=fields["registration_id"] == (
+                None if line == "B-02" else earlier_reg))
+            previous = hashlib.sha256(path.read_bytes()).hexdigest()
+            if line == "B-07":
+                write_json(self.root / f"eval/registrations/{reg}.json", {
+                    "registration_id": reg, "cost_metric": {"price_snapshot": price_object(*BALANCED)},
+                    "arms": [{}], "clusters": ["c"], "n": 1, "k": 1, "caps": {"c_cap_usd_micros": 1}})
+            else:
+                seed_price_source(self.root, doc)
+        for directory, found in self.row_directories(line, reg, earlier_reg, rows):
+            self.records(directory, found)
+        codes, report = self.outcome()
+        for entry in report["files"]:  # the stand-in earlier files must not be what is refused
+            if entry["authorization_seq"] < seq:
+                self.assertEqual(entry["errors"], [])
+        return codes
+
+    def row_directories(self, line: str, reg: str, earlier_reg: str, rows: list | None) -> list:
+        if not rows:
+            return []
+        found: dict = {}
+        for r in rows:
+            directory = vba.dispatch_directory(line, None if line == "B-02" else r["registration_id"])
+            found.setdefault(directory, []).append(
+                row(r["authorization_seq"], r["settled_usd_micros"], part=r["part"], by=r["settled_by"]))
+        return list(found.items())
+
+    def test_vector_arms_capacity_renewal(self) -> None:
+        unit = 1_000_000
+        for case in self.cases("budget-authorization.json", "arms_capacity_renewal"):
+            with self.subTest(case=case["name"]):
+                self.fresh()
+                required, used, this = (case["input"][f"{n}_arms_usd_micros"] * unit
+                                        for n in ("required", "used", "this"))
+                runs = required // unit
+                self.stand_in(L2_ARM_RUNS=MappingProxyType({"B-07": runs, "B-09": runs}))
+                reg = RemainingValueTests.L2_REG
+                write_json(self.root / f"eval/registrations/{reg}.json", {
+                    "registration_id": reg, "cost_metric": {"price_snapshot": price_object(*BALANCED)},
+                    "arms": [{}], "clusters": ["c"] * runs, "n": runs, "k": 1,
+                    "caps": {"c_cap_usd_micros": unit}})
+                first = self.put(make_valid_doc(
+                    "B-07", price_snapshot_sha256=BAL_SHA,
+                    parts=parts_of(canary=6_720_000, arms=1_073_280_000)))
+                self.put(self.renew(
+                    first, "B-07", 2, settled=used + 3_360_000, price_snapshot_sha256=BAL_SHA,
+                    parts=parts_of(canary=3_360_000, arms=this), limit_usd_micros=3_360_000 + this))
+                self.records(f"reports/experiments/{reg}",
+                             [row(1, 3_360_000, part="canary"), row(1, used, part="arms")])
+                self.assert_vector(case["expected"], self.outcome()[0])
+
+    def c_cap_case(self, data: dict) -> str:
+        """Write one Gate 0 series as the vector describes it; returns its registration id."""
+        self.fresh()
+        self.stand_in(C_CAP_ARM_RUNS=data["required_multiple"], C_CAP_STEP_USD_MICROS=1)
+        reg, main = "g0-20270115-a", data["main_usd_micros"]
+        started = data["main_dispatch_rows_exist"]
+        fixed = {"smoke": 1, "pilot": 1, "canary": 1}
+        self.stand_in_formula("B-01", lambda limit: dict(fixed, main=limit - 3))
+
+        def put(seq: int, previous: str | None, parts: dict, settled: int) -> str:
+            doc = make_valid_doc(
+                "B-01", authorization_seq=seq, supersedes_authorization_sha256=previous,
+                parts=parts_of(**parts), limit_usd_micros=sum(parts.values()),
+                price_snapshot_sha256=BAL_SHA, prior_settled_usd_micros=settled)
+            path = self.write_authorization(doc)
+            seed_price_source(self.root, doc)
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        if started or data["superseded"]:
+            used = dict(fixed, main=5) if started else fixed
+            previous = put(1, None, dict(fixed, main=main), 0)
+            put(2, previous, {"smoke": 0, "pilot": 0, "canary": 0, "main": main}, sum(used.values()))
+            self.records(f"reports/gate0/{reg}", [row(1, v, part=k) for k, v in used.items()])
+        else:
+            put(1, None, dict(fixed, main=main), 0)
+        if data["caps_file_present"]:
+            write_json(self.root / f"reports/gate0/{reg}/caps.json", {
+                "schema": "rsia.gate0_caps.v1", "registration_id": reg, "cap_in": 1, "cap_out": 1,
+                "c_cap_usd_micros": data["c_cap_usd_micros"], "pilot_outcomes_sha256": HEX_A})
+        return reg
+
+    def test_vector_c_cap_main(self) -> None:
+        for case in self.cases("budget-authorization.json", "c_cap_main"):
+            with self.subTest(case=case["name"]):
+                data = case["input"]
+                reg = self.c_cap_case(data)
+                tag_run = data["before_main_tag_run"]
+                codes, report = self.outcome(*(("--require-caps", reg) if tag_run else ()))
+                files = sorted(report["files"], key=lambda e: e["authorization_seq"])
+                checked = (files[0] if data["superseded"] else files[-1])["c_cap_check"]
+                expected = case["expected"]
+                if case["name"] in C_CAP_REFUSED_ONLY_IN_TAG_RUN:
+                    self.assertEqual((expected, codes, checked), ("拒绝", set(), "exceeds_main"))
+                    self.assertEqual(self.outcome("--require-caps", reg)[0], {"c_cap_exceeds_main"})
+                    continue
+                if expected == "拒绝":
+                    self.assertTrue(codes & {"c_cap_exceeds_main", "caps_missing"}, sorted(codes))
+                    continue
+                self.assertEqual(codes, set())
+                self.assertIn(checked, {
+                    "通过": {"passed"},
+                    "未核": {"not_checked_no_caps", "not_checked_main_started"},
+                    "不核": {"superseded_not_checked"},
+                }[expected])
+
+    def test_vector_price_snapshot_digest(self) -> None:
+        for case in self.cases("budget-authorization.json", "price_snapshot_digest"):
+            with self.subTest(case=case["name"]):
+                snapshot = case["input"]
+                if "canonical_utf8" in case:
+                    self.assertEqual(vba.price_snapshot_digest(snapshot), case["expected"])
+                    self.assertEqual(
+                        hashlib.sha256(case["canonical_utf8"].encode()).hexdigest(), case["expected"])
+                    continue
+                self.fresh()
+                raw = case["file_utf8"].encode()
+                self.assertEqual(json.loads(raw), snapshot)
+                path = self.root / case["expected_path"]
+                path.parent.mkdir(parents=True)
+                path.write_bytes(raw)
+                self.put(make_valid_doc("B-05", price_snapshot_sha256=path.stem), seed=False)
+                self.assertEqual(self.outcome()[0], set())
+
+    def test_vector_billing_scopes_rerun(self) -> None:
+        for case in self.cases("budget-authorization.json", "billing_scopes_rerun"):
+            with self.subTest(case=case["name"]):
+                stream = case["value"][0]["stream"]
+                slots = [("search", stream, group) for group in vba.SEARCH_GROUPS]
+                failures = vba.billing_scope_failures(
+                    case["value"], slot_set=slots + [("holdout_meta", stream, None)],
+                    part_counts=vba.RERUN_SCOPE_COUNTS)
+                self.assertEqual(not failures, case["valid"], failures)
+
+    def test_vector_documents(self) -> None:
+        for case in self.cases("budget-authorization.json", "documents"):
+            with self.subTest(case=case["name"]):
+                self.fresh()
+                self.stand_in_formula("B-14", lambda limit: {"search": limit - holdout, "holdout_meta": holdout})
+                value = case["value"]
+                items = value["billing_scopes"]
+                holdout = sum(i["limit_usd_micros"] for i in items if i["part"] == "holdout_meta")
+                fields = dict(value, registration_id="syn-meta", price_snapshot_sha256=BAL_SHA)
+                if value["authorization_seq"] == 1:
+                    doc = self.vector_doc(fields)
+                    self.write_authorization(doc)
+                    twelve = scope_items(216_000_000, 34_000_000)
+                    self.original_registration(dict(doc, billing_scopes=twelve))
+                else:
+                    # The first file this one supersedes: twelve items of the same amounts.
+                    rerun = len(items) == 4
+                    each = {i["part"]: i["limit_usd_micros"] for i in items}
+                    first_items = scope_items(9 * each["search"], 3 * each["holdout_meta"], "syn") if rerun else items
+                    holdout = 3 * each["holdout_meta"]
+                    first = self.vector_doc(dict(
+                        budget_line="B-14", registration_id="syn-meta", billing_scopes=first_items,
+                        authorization_seq=1, supersedes_authorization_sha256=None,
+                        prior_settled_usd_micros=0, prior_open_reserve_usd_micros=0))
+                    path = self.write_authorization(first)
+                    self.original_registration(first)
+                    fields["supersedes_authorization_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                    if rerun:
+                        holdout = each["holdout_meta"]
+                        fields["registration_id"] = "syn-supp"
+                        self.reading(path, [ledger_root(i["billing_scope"], i["limit_usd_micros"])
+                                            for i in first_items], settled=0, open_reserve=0)
+                    doc = self.vector_doc(fields)
+                    self.write_authorization(doc)
+                    if rerun:
+                        self.rerun_registration(doc, "syn-meta")
+                        # The first file keeps its own formula values.
+                        self.stand_in_formula("B-14", lambda limit: {
+                            "search": limit - (holdout if limit == doc["limit_usd_micros"] else 3 * holdout),
+                            "holdout_meta": holdout if limit == doc["limit_usd_micros"] else 3 * holdout})
+                codes = self.outcome()[0]
+                self.assertEqual(not codes, case["valid"], sorted(codes))
+                if codes:
+                    self.assertEqual(codes, {"invalid_billing_scopes"})
+
+
+class VectorCoverageTests(unittest.TestCase):
+    """Every key and case of the three vector files is named above."""
+
+    def test_no_vector_is_dropped_or_left_unnamed(self) -> None:
+        for name, keys in VECTOR_NAMES.items():
+            with self.subTest(file=name):
+                data = read_vectors(name)
+                self.assertEqual(set(data) - {"anchors", "note"}, set(keys))
+                for key, names in keys.items():
+                    found = data[key]["cases"] if isinstance(data[key], dict) else data[key]
+                    self.assertEqual([c["name"] for c in found], names.split(), key)
+
+    def test_vector_dispatch_integrity(self) -> None:
+        for case in read_vectors("dispatch-prior.json")["integrity_cases"]:
+            with self.subTest(case=case["name"]):
+                data, expected = case["input"], case["expected"]
+                known = {int(seq) for seq in data["parts_by_seq"]}
+                rows = data["prior_dispatches"]
+                try:
+                    # Older rows leave out keys a file must carry; correction rows are whole.
+                    if expected["failed_check"] in (None, "correction_amount_zero", "correction_terminal_http_error") \
+                            and any("corrects_request_seq" in r for r in rows):
+                        rows = vba.parse_dispatch_records("".join(json.dumps(r) + "\n" for r in rows).encode())
+                    failures = vba.dispatch_integrity_failures(rows, known)
+                except ValueError as exc:
+                    failures = [str(exc)]
+                self.assertEqual(not failures, expected["accepted"], failures)
+                if failures:
+                    self.assertEqual(len(failures), 1, failures)
+                    fragment, = VECTOR_CHECKS[expected["failed_check"]]
+                    self.assertIn(fragment, failures[0])
+
+    def test_vector_correction_rows_are_read_from_a_file(self) -> None:
+        found = [c for c in read_vectors("dispatch-prior.json")["cases"] if c["name"].startswith("correction_of")]
+        self.assertEqual(len(found), 3)
+        for case in found:
+            with self.subTest(case=case["name"]):
+                raw = "".join(json.dumps(r) + "\n" for r in case["input"]["prior_dispatches"]).encode()
+                self.assertEqual(vba.dispatch_integrity_failures(vba.parse_dispatch_records(raw), {1}), [])
+
+    def test_a_correction_row_points_at_an_earlier_row_of_its_arm_run(self) -> None:
+        def failures(*rows: dict) -> list:
+            return vba.dispatch_integrity_failures(list(rows), {1})
+
+        def one(number: int, arm: str = "a", attempt: int = 0, **more) -> dict:
+            return row(1, 5, request_seq=number, arm_run_id=arm * 32, attempt_no=attempt, **more)
+
+        self.assertEqual(failures(one(0), one(1, corrects_request_seq=0)), [])
+        for name, rows in (
+            ("itself", (one(0), one(1, corrects_request_seq=1))),
+            ("a later row", (one(0, corrects_request_seq=1), one(1))),
+            ("a row further down the file", (one(1, corrects_request_seq=0), one(0))),
+            ("another arm run", (one(0), one(0, "b"), one(1, "b"), one(2, "a"), one(3, "a", corrects_request_seq=1),
+                                 one(1, "a"))),
+        ):
+            with self.subTest(name):
+                self.assertTrue(any(f.startswith("correction_target_invalid: ") for f in failures(*rows)), failures(*rows))
+        for value in (-1, "0", True, None):
+            with self.subTest(value=value):
+                line = json.dumps(one(1, corrects_request_seq=value)).encode() + b"\n"
+                self.assertRaises(ValueError, vba.parse_dispatch_records, line)
+
+    def test_a_correction_row_repeats_the_other_keys_of_the_row_it_corrects(self) -> None:
+        def failures(original: dict, correction: dict) -> list:
+            rows = [dict(original, request_seq=0), dict(correction, request_seq=1, corrects_request_seq=0)]
+            return vba.dispatch_integrity_failures(rows, {1, 2})
+
+        plain = row(1, 5, part="main")
+        self.assertEqual(failures(plain, row(1, 7, part="main")), [])
+        reserve = row(1, 5, by="reserve", part="main")
+        self.assertEqual(failures(reserve, row(1, 7, by="reserve", part="main")), [])
+        refused = row(1, 0, part="main", terminal_reason="http_error")
+        self.assertEqual(failures(refused, row(1, 7, part="main")), [])
+        for name, original, correction in (
+            ("authorization_seq", plain, row(2, 7, part="main")),
+            ("part", plain, row(1, 7, part="canary")),
+            ("settled_by", plain, row(1, 7, by="reserve", part="main")),
+            ("made up as reserve", refused, row(1, 7, by="reserve", part="main")),
+        ):
+            with self.subTest(name):
+                found = failures(original, correction)
+                self.assertTrue(any(f.startswith("correction_key_mismatch: ") for f in found), found)
+
+    def test_vector_recheck_is_not_the_validators(self) -> None:
+        # The pack's note gives the re-read comparison to the reviewer's tool, not to
+        # this validator. Only the expectations are held here, so none goes missing.
+        found = {c["name"]: c["expected"] for c in read_vectors("ledger-readout-prior.json")["recheck"]}
+        self.assertEqual(found, {
+            "reread_above_original": "超出上报", "reread_within_original": "无超出",
+            "full_limit_now_readable": "不符上报", "instance_gone": "未能复核"})
+
+
+# ----------------------------------------------------------------------
+# Refusals added after review: junk files, records that could never be
+# completed, and cases no other test would have missed.
+# ----------------------------------------------------------------------
+class RefusedOnEntryTests(_LedgerCase):
+    VERIFY = "--verify-git-commit"
+    ROWS = "reports/budget/B-05"
+
+    def test_a_file_that_is_not_an_object_is_refused_without_a_traceback(self) -> None:
+        self.git_repo(None)
+        good = self.put(make_valid_doc("B-05"))
+        junk = self.root / "eval/budget/junk.json"
+        for text in ("[]", "[{}]", "-1", '""', "true", "null"):
+            junk.write_text(text, encoding="utf-8")
+            self.commit()
+            for args in ((), (self.VERIFY,), (str(junk),), (self.VERIFY, str(junk))):
+                with self.subTest(text=text, args=args[:1]):
+                    self.assert_rejected("top_level_not_object", *args)
+            with self.subTest(text=text, named="the other file"):
+                self.assert_rejected("unreadable_series_context", self.VERIFY, str(good))
+
+    def test_a_records_file_ends_with_a_newline_when_it_arrives(self) -> None:
+        self.put(make_valid_doc("B-05"))
+        path = self.records(self.ROWS, [row(1, 7)])
+        self.assert_accepted()
+        path.write_bytes(path.read_bytes().rstrip(b"\n"))
+        self.assert_rejected("invalid_dispatch_record")
+        path.write_bytes(b"")
+        self.assert_accepted()
+
+    def test_a_reading_is_not_dated_after_the_commit_that_adds_it(self) -> None:
+        later, code_name = "2027-06-01T00:00:01Z", "ledger_readout_after_commit"
+        for read_at, when, refused in ((DEFAULT_TS, DEFAULT_TS, False), (later, DEFAULT_TS, True)):
+            with self.subTest(refused=refused):
+                self.fresh_git()
+                first = self.put(make_valid_doc("B-10", billing_scope="a3:e1", limit_usd_micros=100))
+                self.commit()
+                self.reading(first, [ledger_root("a3:e1", 100)], settled=0, open_reserve=0, read_at_utc=read_at)
+                self.commit(when)
+                for args in (("--check-history", "HEAD"), (self.VERIFY, str(first))):
+                    self.assertEqual(code_name in self.codes(self.scan(*args)[1]), refused, args)
+                # A later commit does not change which commit added the reading.
+                write_json(self.root / "note.json", {})
+                self.commit("2027-07-01T00:00:00Z")
+                codes = self.codes(self.scan("--check-history", "HEAD")[1])
+                self.assertEqual(code_name in codes, refused)
+
+    def fresh_git(self) -> None:
+        self.setUp()
+        self.git_repo(None)
+
+    def test_records_no_authorization_answers_for_are_refused_by_the_full_scan(self) -> None:
+        code_name = "record_without_authorization"
+        other = self.put(make_valid_doc("B-02"))
+        for directory in (self.ROWS, "reports/gate0/g0-none", "reports/experiments/nobody"):
+            with self.subTest(directory=directory):
+                path = self.records(directory, [])
+                self.assert_accepted()
+                self.records(directory, [row(1, 7)])
+                self.assert_rejected(code_name)
+                self.assert_accepted(str(other))  # a full-scan rule
+                path.unlink()
+        for rel in ("reports/budget/B-10/ledger-readout-s1.json",
+                    "reports/experiments/nobody/ledger-readout-s1.json"):
+            with self.subTest(rel=rel):
+                path = write_json(self.root / rel, {})
+                self.assert_rejected(code_name)
+                path.unlink()
+
+    def test_records_answered_for_by_their_authorization_pass(self) -> None:
+        self.put(make_valid_doc("B-05"))
+        self.records(self.ROWS, [row(1, 7)])
+        self.assert_accepted()
+
+    def history_of(self) -> set:
+        self.commit()
+        return self.codes(self.scan("--check-history", "HEAD")[1])
+
+    def test_the_history_check_refuses_a_last_row_without_its_newline(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        path = self.records(self.ROWS, [row(1, 7)])
+        self.assertEqual(self.history_of(), set())
+        path.write_bytes(path.read_bytes().rstrip(b"\n"))
+        # Only the last commit counts here, so the history rule itself has nothing to say.
+        self.git("checkout", "-q", "--orphan", "other")
+        self.assertIn("invalid_dispatch_record", self.history_of())
+
+    def test_the_history_check_refuses_records_without_authorization(self) -> None:
+        code_name = "record_without_authorization"
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.put(make_valid_doc("B-10", billing_scope="a3:e1", limit_usd_micros=100))
+        self.records(self.ROWS, [row(1, 7)])
+        empty = self.records("reports/experiments/nobody", [])
+        write_json(self.root / "reports/budget/B-10/ledger-readout-s1.json", {})
+        self.assertEqual(self.history_of(), set())
+        for number, (rel, content) in enumerate((
+            ("reports/experiments/nobody/dispatches.jsonl", [row(1, 7)]),
+            ("reports/gate0/g0-none/dispatches.jsonl", [row(1, 7)]),
+            (f"{self.ROWS}/dispatches.jsonl", [row(1, 7), row(2, 1)]),  # no second file
+            ("reports/budget/B-10/ledger-readout-s2.json", {}),
+            ("reports/budget/B-13/ledger-readout-s1.json", {}),
+            ("reports/experiments/nobody/ledger-readout-s1.json", {}),
+        )):
+            with self.subTest(rel=rel, number=number):
+                self.git("checkout", "-q", "--orphan", f"case{number}")
+                path = self.root / rel
+                held = path.read_bytes() if path.exists() else None
+                if rel.endswith(".jsonl"):
+                    self.records(rel.rsplit("/", 1)[0], content)
+                else:
+                    write_json(path, content)
+                self.assertEqual(self.history_of(), {code_name})
+                if held is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(held)
+        self.assertEqual(empty.read_bytes(), b"")
+
+    def test_the_history_check_reads_the_commit_not_the_working_tree(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.commit()
+        self.records("reports/experiments/nobody", [row(1, 7)])
+        self.assertEqual(self.codes(self.scan("--check-history", "HEAD")[1]), set())
+
+    def test_an_amount_made_up_may_not_move_to_a_newer_authorization(self) -> None:
+        # 7 recorded too low under the first file; booked on the second it would leave
+        # the totals the second file states untouched.
+        self.git_repo(None)
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=1000))
+        self.put(self.renew(first, "B-05", 2, settled=30, limit_usd_micros=100))
+        self.records(self.ROWS, [row(1, 30)])
+        self.assertEqual(self.history_of(), set())
+        self.records(self.ROWS, [row(1, 30), row(2, 7, corrects_request_seq=0)])
+        self.assert_rejected("invalid_dispatch_record")
+        self.assertEqual(self.history_of(), {"invalid_dispatch_record"})
+
+    def test_the_history_check_refuses_a_repeated_row_key(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.records(self.ROWS, [row(1, 7, request_seq=0), row(1, 5, request_seq=0)])
+        self.assertEqual(self.history_of(), {"invalid_dispatch_record"})
+
+    def test_the_history_check_refuses_two_attempts_in_one_arm_run(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.records(self.ROWS, [row(1, 7, request_seq=0), row(1, 5, request_seq=1, attempt_no=1)])
+        self.assertEqual(self.history_of(), {"invalid_dispatch_record"})
+
+    def test_a_part_name_on_a_line_without_parts_is_refused_on_entry(self) -> None:
+        self.put(make_valid_doc("B-05"))
+        self.records(self.ROWS, [row(1, 7, part="main")])
+        self.assert_rejected("part_not_in_authorization")
+
+    def test_the_reading_of_a_correction_is_checked_on_entry(self) -> None:
+        self.register("a4-20270801-a")
+        first = self.put(b14_doc())
+        second = self.put(self.renew(first, "B-14", 2, settled=0), renewal=True)
+        roots = [ledger_root(i["billing_scope"], i["limit_usd_micros"])
+                 for i in scope_items(216_000_000, 34_000_000)]
+        self.reading(second, roots, settled=0, open_reserve=0)
+        self.assert_accepted()
+        self.reading(second, [dict(roots[0], stopped=False), *roots[1:]], settled=0, open_reserve=0)
+        self.assert_rejected("ledger_root_not_stopped")
+
+    def register(self, registration_id: str) -> None:
+        write_jcs(self.root / f"eval/registrations/{registration_id}.json", meta_registration(registration_id))
+
+    def test_a_record_turned_into_a_link_and_back_is_a_rewrite(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        path = self.records(self.ROWS, [row(1, 7)])
+        self.commit()
+        path.unlink()
+        path.symlink_to("elsewhere")
+        self.commit()
+        path.unlink()
+        self.records(self.ROWS, [row(1, 6)])
+        self.commit()
+        self.assert_rejected("spend_record_rewritten", "--check-history", "HEAD")
+
+    def test_a_reading_that_only_grows_is_a_rewrite(self) -> None:
+        self.git_repo(None)
+        first = self.put(make_valid_doc("B-10", billing_scope="a3:e1", limit_usd_micros=100))
+        path = self.reading(first, [ledger_root("a3:e1", 100)], settled=0, open_reserve=0)
+        self.commit()
+        self.assertTrue(path.read_bytes().endswith(b"\n"))  # so whole lines can be added
+        path.write_bytes(path.read_bytes() + b"\n")
+        self.commit()
+        self.assert_rejected("spend_record_rewritten", "--check-history", "HEAD")
+
+    def test_a_record_that_becomes_a_link_is_a_rewrite(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        path = self.records(self.ROWS, [row(1, 7)])
+        self.commit()
+        rows = path.read_text(encoding="utf-8")
+        path.unlink()
+        path.symlink_to(rows + "x")  # the link's blob starts with every earlier row
+        self.commit()
+        self.assert_rejected("spend_record_rewritten", "--check-history", "HEAD")
+
+    def test_every_records_directory_of_a_series_is_checked_on_entry(self) -> None:
+        parts = parts_of(smoke=15_000_000, pilot=120_000_000, canary=6_720_000, main=578_280_000)
+        first = self.put(make_valid_doc("B-01", price_snapshot_sha256=BAL_SHA, parts=parts))
+        self.put(self.renew(first, "B-01", 2, settled=0, registration_id="g0-20270301-b",
+                            price_snapshot_sha256=BAL_SHA, parts=parts), renewal=False)
+        self.records("reports/gate0/g0-20270115-a", [])
+        self.records("reports/gate0/g0-20270301-b", [row(2, 1, part="smoke")])
+        self.assert_accepted()
+        self.records("reports/gate0/g0-20270301-b", [row(2, 1, part="arms")])
+        self.assert_rejected("part_not_in_authorization")
+
+    def test_a_rewritten_gate0_record_also_stops_b12(self) -> None:
+        self.git_repo(None)
+        retry = self.put(make_valid_doc("B-12"))
+        path = self.records("reports/gate0/g0-other", [row(1, 7)])
+        self.commit()
+        path.unlink()
+        self.commit()
+        self.assert_rejected("spend_record_rewritten", self.VERIFY, str(retry))
+        found = self.scan("--check-history", "HEAD")[1]["history"]["violations"]
+        self.assertEqual([v["lines"] for v in found], [["B-01", "B-12"]])
+
+    def test_record_history_that_cannot_be_read_refuses(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.commit()
+        real = vba._run_git
+        for marker in ("--diff-filter=DMT", "--diff-filter=A"):
+            def fail(cwd, args, **kwargs):
+                if marker in args:
+                    return subprocess.CompletedProcess(args, 1, b"", b"")
+                return real(cwd, args, **kwargs)
+
+            with self.subTest(marker=marker), patch.object(vba, "_run_git", fail):
+                self.assert_rejected("git_history_error", "--check-history", "HEAD")
+
+    def test_no_approval_on_an_older_commit_does_not_say_t0_is_unset(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-01"))
+        self.records("reports/gate0/g0-20270115-a", [])
+        self.commit()
+        self.assertEqual(self.scan(self.VERIFY)[1]["gate0_t0"]["status"], "not_set")
+        write_json(self.root / "note.json", {})
+        self.commit()
+        report = self.scan(self.VERIFY, "--commit", "HEAD~1")[1]
+        self.assertEqual(report["gate0_t0"]["status"], "undetermined")
 
 
 if __name__ == "__main__":

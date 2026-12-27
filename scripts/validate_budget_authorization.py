@@ -9,16 +9,31 @@ the Python standard library.
 
 With --repo-root the repository is the source of the series, the price
 snapshots, the Gate 0 attempt bound and caps.json. Every result lists what was
-not checked. Engine-plane lines (B-10, B-13, B-14) keep their spend in the root
-budget ledger. Recomputing earlier totals from ledger readings is not implemented,
-so their renewals are refused.
+not checked.
+
+A later file of a series under the same registration (every later B-02 file)
+carries remaining values, recomputed from the dispatch records (plan2:D-121).
+Engine-plane lines (B-10, B-13, B-14) keep their spend in the root budget ledger;
+their earlier totals are recomputed from one rsia.budget_ledger_readout.v1 file
+per earlier authorization. A B-14 authorization may be followed at once by a
+correction of itself, or by the authorization of a supplementary (rerun)
+registration.
+
+The effective file of a series is the one with the highest authorization_seq; an
+earlier one releases nothing. Only a run with --verify-git-commit also reads the
+owner approval, so only such a run may release money.
 
 An authorization file that reached main is written once. Along the first-parent
 chain of the checked commit it may only appear; any other change refuses the
 budget line it belongs to (B-01 and B-12 together; every line where the path does
 not name one). Git verification also asks for the commit to be on the first-parent
 chain of main. The rule relies on main taking changes through pull requests only,
-without force pushes. --check-history runs the history part alone, offline.
+without force pushes. --check-history runs the history part offline, and refuses
+the records at the commit that could never be put right once on main.
+
+The same chain holds the spending records under reports/: rows of a
+dispatches.jsonl are only added at the end and a ledger reading is never changed,
+renamed or removed (spend_record_rewritten).
 """
 from __future__ import annotations
 
@@ -107,6 +122,49 @@ SCOPE_SLOTS = tuple(("search", stream, group) for stream in STREAMS for group in
 SCOPE_PART_COUNTS = MappingProxyType({"search": 9, "holdout_meta": 3})
 
 ENGINE_PLANE_LINES = frozenset({"B-10", "B-13", "B-14"})
+# plan2:D-121: parted lines whose later files of one registration carry remaining values.
+REMAINING_VALUE_LINES = frozenset({"B-01", "B-02", "B-07", "B-09", "B-12"})
+# plan2:D-79 F2(b) (iv): the arm runs whose cost the arms part of B-07 and B-09 must still cover.
+L2_ARM_RUNS = MappingProxyType({"B-07": 900, "B-09": 1_125})
+
+# plan2:D-121: ledger readings of engine-plane authorizations.
+READOUT_SCHEMA = "rsia.budget_ledger_readout.v1"
+READOUT_KEYS = frozenset(
+    {
+        "schema", "budget_line", "authorization_seq", "authorization_sha256", "read_at_utc", "roots",
+        "settled_usd_micros", "open_reserve_usd_micros",
+    }
+)
+ROOT_LEDGER_KEYS = (
+    "ledger", "as_of_ms", "root_budget_id", "currency", "pricing_version", "total_limit_micros",
+    "per_call_cap_micros", "spent_micros", "reserved_micros", "stopped", "limit_amend_count",
+    "open_calls_anchor",
+)
+ROOT_KEYS = frozenset(
+    {"billing_scope", "basis", "unreadable_reason", "full_limit_counted_micros", "open_calls", *ROOT_LEDGER_KEYS}
+)
+LEDGER_ID_KEYS = frozenset({"namespace", "engine_git_sha", "audit_genesis_digest"})
+OPEN_CALL_KEYS = frozenset({"call_id", "state", "reserved_micros", "actual_cost_micros"})
+UNSETTLED_CALL_STATES = frozenset({"reserved", "dispatched", "uncertain"})
+CALL_STATES = UNSETTLED_CALL_STATES | {"finalized"}
+SMOKE_ROOT_BOUND_USD_MICROS = 5_000_000
+# Spending records under reports/: what reached main may not be rewritten.
+RECORD_PATH_RE = re.compile(
+    r"reports/(?:budget/(?P<line>B-[0-9]{2})|gate0/(?P<gate0>[^/]+)|experiments/(?P<experiment>[^/]+))/"
+    r"(?:dispatches\.jsonl|ledger-readout-s[0-9]+\.json)"
+)
+READOUT_NAME_RE = re.compile(r"ledger-readout-s([1-9][0-9]*)\.json")
+HOLDOUT_CALL_PREFIX = "mh-"
+
+SUPPLEMENT_KEYS = frozenset(
+    {"schema", "registration_id", "supplements", "replaces_trial_id", "stream", "budget"}
+)
+SUPPLEMENT_STREAM_KEYS = frozenset({"stream_seq", "trial_id", "s0_template_digest", "billing_scopes"})
+META_BUDGET_KEYS = frozenset(
+    {"budget_line", "search_micros", "holdout_meta_micros", "per_group_micros", "per_stream_meta_micros"}
+)
+RERUN_SCOPE_COUNTS = MappingProxyType({"search": 3, "holdout_meta": 1})
+
 DISPATCH_FILE_NAME = "dispatches.jsonl"
 DISPATCH_REQUIRED_KEYS = frozenset(
     {
@@ -456,6 +514,14 @@ def compute_canary_limit_usd_micros(
     return (numerator + MICROS_PER_MTOK_DIVISOR - 1) // MICROS_PER_MTOK_DIVISOR
 
 
+def _digest_of_json(value: Any) -> str | None:
+    """SHA-256 of the JCS bytes of a parsed document, None when it has none."""
+    try:
+        return hashlib.sha256(_jcs(value).encode("utf-8")).hexdigest()
+    except (ValueError, TypeError, UnicodeEncodeError):
+        return None
+
+
 def _jcs(value: Any) -> str:
     """RFC 8785 text for price snapshot values; floats and unsafe integers are refused."""
     if value is None or type(value) is bool:
@@ -581,13 +647,96 @@ def part_formula(line: str, prices: tuple[int, int], limit_usd_micros: int) -> d
     raise ValueError(f"{line} has no part formula")
 
 
+def renewal_part_formula(
+    line: str,
+    prices: tuple[int, int],
+    limit_usd_micros: int,
+    used: Mapping[str, int],
+    prior_total_usd_micros: int,
+) -> dict[str, int]:
+    """Remaining values of a later file under the same registration (plan2:D-121).
+
+    used holds what the earlier files of the registration spent, by part. The
+    remainder part of a line may come out negative; the caller refuses that.
+    """
+    full = part_formula(line, prices, limit_usd_micros)
+    if line == "B-02":
+        room = BUDGET_LINE_CAPS["B-02"] - prior_total_usd_micros
+        return {name: max(0, min(max(0, value - used.get(name, 0)), room)) for name, value in full.items()}
+    remainder = "arms" if line in L2_ARM_RUNS else "main"
+    found = {name: max(0, value - used.get(name, 0)) for name, value in full.items() if name != remainder}
+    found[remainder] = limit_usd_micros - sum(found.values())
+    return found
+
+
+def same_registration_renewal(doc: Mapping[str, Any], others: Sequence[Mapping[str, Any]]) -> bool:
+    """True when an earlier file of the series serves the same registration (every later B-02 file)."""
+    line, seq = doc.get("budget_line"), _seq_of(doc)
+    if type(line) is not str or line not in REMAINING_VALUE_LINES or seq is None or seq == 1:
+        return False
+    if line == "B-02":
+        return True
+    reg_id = doc.get("registration_id")
+    return any(
+        _series_key(other) == _series_key(doc)
+        and (_seq_of(other) or seq) < seq
+        and other.get("registration_id") == reg_id
+        for other in others
+    )
+
+
+def authorization_groups(
+    members: Sequence[tuple[str, Mapping[str, Any]]],
+) -> list[list[tuple[str, Mapping[str, Any]]]]:
+    """The files of one series in order, a B-14 file and its corrections together (plan2:D-121).
+
+    A correction is the next file under the same registration_id.
+    """
+    groups: list[list[tuple[str, Mapping[str, Any]]]] = []
+    for label, doc in sorted(members, key=lambda item: item[1]["authorization_seq"]):
+        last = groups[-1][-1][1] if groups else None
+        if (
+            last is not None
+            and doc.get("budget_line") == "B-14"
+            and doc.get("registration_id") == last.get("registration_id")
+            and doc["authorization_seq"] == last["authorization_seq"] + 1
+        ):
+            groups[-1].append((label, doc))
+        else:
+            groups.append([(label, doc)])
+    return groups
+
+
+@dataclass(frozen=True)
+class Supplement:
+    """What the registrations say a rerun authorization must hold (plan2:D-121)."""
+
+    scopes: Mapping[tuple[str, int, str | None], str]
+    item_limits: Mapping[str, int]
+    original_registration_id: str
+    price_snapshot_sha256: Any
+
+
+@dataclass(frozen=True)
+class Renewal:
+    """What the repository says about a later file of one registration."""
+
+    used: Mapping[str, int] | None
+    main_started: bool
+    arms_needed: int | None
+
+
 def billing_scope_failures(
-    value: Any, part_limits: Mapping[str, int] | None = None
+    value: Any,
+    part_limits: Mapping[str, int] | None = None,
+    *,
+    slot_set: Sequence[tuple[str, int, str | None]] = SCOPE_SLOTS,
+    part_counts: Mapping[str, int] = SCOPE_PART_COUNTS,
 ) -> list[tuple[str, str]]:
     """Check the B-14 billing_scopes array; order of the items does not matter."""
     bad = "invalid_billing_scopes"
-    if not isinstance(value, list) or len(value) != len(SCOPE_SLOTS):
-        return [(bad, f"billing_scopes must be an array of exactly {len(SCOPE_SLOTS)} items")]
+    if not isinstance(value, list) or len(value) != len(slot_set):
+        return [(bad, f"billing_scopes must be an array of exactly {len(slot_set)} items")]
     slots: set[tuple[str, int, str | None]] = set()
     scopes: set[str] = set()
     amounts: dict[str, set[int]] = {}
@@ -600,7 +749,7 @@ def billing_scope_failures(
             type(part) is not str
             or not is_exact_int(stream)
             or not (group is None or type(group) is str)
-            or (part, stream, group) not in SCOPE_SLOTS
+            or (part, stream, group) not in slot_set
         ):
             return [(bad, f"{where} names no search or holdout_meta slot")]
         if (part, stream, group) in slots:
@@ -618,7 +767,7 @@ def billing_scope_failures(
     for part, found in sorted(amounts.items()):
         expected = None
         if part_limits is not None and part in part_limits:
-            expected = part_limits[part] // SCOPE_PART_COUNTS[part]
+            expected = part_limits[part] // part_counts[part]
         if len(found) != 1 or (expected is not None and found != {expected}):
             return [
                 (
@@ -634,7 +783,8 @@ def registration_scopes(doc: Any, registration_id: str) -> dict[tuple[str, int, 
     if isinstance(doc, dict) and doc.get("schema") == META_SUPPLEMENT_SCHEMA:
         raise _RegistrationError(
             "supplement_registration_not_authorizable",
-            "a supplementary (rerun) registration may not have an authorization (plan2:RV-124)",
+            "a supplementary (rerun) registration is authorized only under --repo-root, after an "
+            "authorization of the registration it supplements",
         )
     broken = _RegistrationError(
         "invalid_registration_file",
@@ -728,10 +878,16 @@ def validate_authorization_document(
     flagship_lines: frozenset[str] = frozenset(),
     registrations: Mapping[str, Any] | None = None,
     price_source: str | None = None,
+    renewal: Renewal | None = None,
+    supplement: Supplement | None = None,
+    ledger_recomputed: bool = False,
 ) -> list[dict[str, Any]]:
     """Validate a single parsed rsia.budget_authorization.v1 document.
 
     Rules that need other files (the series, the dispatch records and the caps) are not here.
+    renewal is given for a later file of one registration, supplement for a rerun
+    authorization, and ledger_recomputed once the earlier totals of an engine-plane
+    renewal have been recomputed from ledger readings.
     """
     _validate_max_attempts_m(max_attempts_m)
     if expected_canary_micros is not None and (
@@ -844,16 +1000,20 @@ def validate_authorization_document(
         return errors
 
     _validate_reauthorization_fields(doc, errors=errors, source=source)
-    if budget_line in ENGINE_PLANE_LINES and (_seq_of(doc) or 1) > 1:
+    if budget_line in ENGINE_PLANE_LINES and (_seq_of(doc) or 1) > 1 and not ledger_recomputed:
         errors.append(
             _error(
-                "engine_plane_renewal_unsupported",
-                f"{budget_line} renewals are refused: recomputing earlier totals from ledger readings "
-                "is not implemented",
+                "ledger_totals_unverified",
+                f"a later {budget_line} file needs its earlier totals recomputed from the ledger readings "
+                "of the earlier authorizations",
                 field="authorization_seq",
                 source=source,
             )
         )
+    if budget_line == "B-02" and (_seq_of(doc) or 1) > 1 and renewal is None:
+        renewal = Renewal(used=None, main_started=False, arms_needed=None)
+    if renewal is not None and budget_line not in REMAINING_VALUE_LINES:
+        renewal = None
 
     prices: tuple[int, int] | None = None
     snapshot_sha = doc.get("price_snapshot_sha256")
@@ -1070,37 +1230,71 @@ def validate_authorization_document(
                     )
                 )
 
+    if renewal is not None and expected_canary_micros is not None:
+        expected_canary_micros = (
+            None if renewal.used is None else max(0, expected_canary_micros - renewal.used.get("canary", 0))
+        )
     if "parts" in doc:
         _validate_parts(
             doc["parts"],
             rule=rule,
             limit_value=limit_value,
             expected_canary_micros=expected_canary_micros,
+            allow_zero=renewal is not None,
             errors=errors,
             source=source,
         )
 
     amounts = _part_amounts(doc.get("parts"))
+
+    def refuse(code: str, message: str) -> None:
+        errors.append(_error(code, message, field="parts", source=source))
+
+    prior_total = None
+    if all(is_exact_int(v) and v >= 0 for v in (settled, reserve)):
+        prior_total = settled + reserve
+    if renewal is not None:
+        if renewal.used is None:
+            refuse(
+                "renewal_used_amounts_unavailable",
+                "the parts of a later file under one registration are what is left after the dispatch "
+                "records of the earlier files, which are not available",
+            )
+        if budget_line == "B-02" and prior_total is not None and rule.cap_usd_micros - prior_total <= 0:
+            refuse("renewal_no_room", f"earlier files already used the whole {rule.line} cap")
+        if budget_line in L2_ARM_RUNS:
+            if renewal.arms_needed is None:
+                refuse(
+                    "renewal_capacity_unavailable",
+                    "the registration file must give arms, n, clusters, k and caps.c_cap_usd_micros",
+                )
+            elif renewal.used is not None and renewal.used.get("arms", 0) + amounts.get("arms", 0) < renewal.arms_needed:
+                refuse(
+                    "renewal_arms_capacity",
+                    f"arms already spent ({renewal.used.get('arms', 0)}) plus this arms part "
+                    f"({amounts.get('arms', 0)}) is below {renewal.arms_needed}",
+                )
+
     if rule.parted and prices is not None and limit_value is not None:
-        formula = part_formula(rule.line, prices, limit_value)
+        formula: dict[str, int] = {}
+        if supplement is not None:
+            formula = {name: count * supplement.item_limits[name] for name, count in RERUN_SCOPE_COUNTS.items()}
+        elif renewal is None:
+            formula = part_formula(rule.line, prices, limit_value)
+        elif renewal.used is not None and prior_total is not None:
+            formula = renewal_part_formula(rule.line, prices, limit_value, renewal.used, prior_total)
+            if any(value < 0 for value in formula.values()):
+                refuse("renewal_remainder_negative", "the limit does not cover the fixed parts that are left")
         for name, expected in formula.items():
             if name in amounts and amounts[name] != expected:
-                errors.append(
-                    _error(
-                        "part_formula_mismatch",
-                        f"part {name!r} must equal {expected}, got {amounts[name]}",
-                        field="parts",
-                        source=source,
-                    )
-                )
+                refuse("part_formula_mismatch", f"part {name!r} must equal {expected}, got {amounts[name]}")
         if "canary" in amounts and amounts["canary"] != formula.get("canary", amounts["canary"]):
-            errors.append(
-                _error("canary_part_mismatch", "canary part differs from its formula", field="parts", source=source)
-            )
+            refuse("canary_part_mismatch", "canary part differs from its formula")
 
     if "billing_scopes" in doc:
         _validate_billing_scopes_field(
-            doc, rule=rule, amounts=amounts, registrations=registrations, errors=errors, source=source
+            doc, rule=rule, amounts=amounts, registrations=registrations, supplement=supplement,
+            errors=errors, source=source,
         )
 
     return errors
@@ -1166,6 +1360,7 @@ def _validate_billing_scopes_field(
     rule: BudgetLineRule,
     amounts: Mapping[str, int],
     registrations: Mapping[str, Any] | None,
+    supplement: Supplement | None,
     errors: list[dict[str, Any]],
     source: str | None,
 ) -> None:
@@ -1178,11 +1373,24 @@ def _validate_billing_scopes_field(
         if value is not None:
             add("invalid_billing_scopes", f"{rule.line} requires billing_scopes to be null")
         return
-    failures = billing_scope_failures(value, amounts)
+    if supplement is None:
+        failures = billing_scope_failures(value, amounts)
+    else:
+        failures = billing_scope_failures(
+            value, amounts, slot_set=tuple(supplement.scopes), part_counts=RERUN_SCOPE_COUNTS
+        )
     for code, message in failures:
         add(code, message)
     reg_id = doc.get("registration_id")
     if failures or not is_valid_registration_id(reg_id):
+        return
+    if supplement is not None:
+        if any(supplement.scopes[(i["part"], i["stream"], i["group"])] != i["billing_scope"] for i in value):
+            add("billing_scope_registration_mismatch", "billing_scopes differ from the supplementary registration")
+        if any(i["limit_usd_micros"] != supplement.item_limits[i["part"]] for i in value):
+            add("supplement_limit_mismatch", "a rerun carries the item limits of the original authorization")
+        if doc.get("price_snapshot_sha256") != supplement.price_snapshot_sha256:
+            add("price_snapshot_sha256_mismatch", "a rerun cites the price snapshot of the original authorization")
         return
     if registrations is None or reg_id not in registrations:
         add("registration_unavailable", f"eval/registrations/{reg_id}.json is needed under --repo-root")
@@ -1194,6 +1402,17 @@ def _validate_billing_scopes_field(
         return
     if any(expected[(i["part"], i["stream"], i["group"])] != i["billing_scope"] for i in value):
         add("billing_scope_registration_mismatch", "billing_scopes differ from the registration file")
+    budget = registrations[reg_id].get("budget")
+    items = {i["part"]: i["limit_usd_micros"] for i in value}
+    if (
+        not isinstance(budget, dict)
+        or set(budget) != META_BUDGET_KEYS
+        or budget["budget_line"] != "B-14"
+        or not all(is_exact_int(budget[key]) for key in META_BUDGET_KEYS - {"budget_line"})
+        or (budget["search_micros"], budget["holdout_meta_micros"]) != (amounts.get("search"), amounts.get("holdout_meta"))
+        or (budget["per_group_micros"], budget["per_stream_meta_micros"]) != (items["search"], items["holdout_meta"])
+    ):
+        add("registration_budget_mismatch", "budget of the registration file differs from the parts and item limits")
 
 
 def _validate_parts(
@@ -1202,6 +1421,7 @@ def _validate_parts(
     rule: BudgetLineRule,
     limit_value: int | None,
     expected_canary_micros: int | None,
+    allow_zero: bool,
     errors: list[dict[str, Any]],
     source: str | None,
 ) -> None:
@@ -1321,12 +1541,12 @@ def _validate_parts(
                         source=source,
                     )
                 )
-            elif part_limit <= 0:
+            elif part_limit < (0 if allow_zero else 1):
                 all_part_limits_valid = False
                 errors.append(
                     _error(
                         "part_limit_non_positive",
-                        f"{entry_field}.limit_usd_micros must be >= 1",
+                        f"{entry_field}.limit_usd_micros must be >= {0 if allow_zero else 1}",
                         field=f"{entry_field}.limit_usd_micros",
                         source=source,
                     )
@@ -1377,7 +1597,7 @@ def _validate_parts(
         expected_canary_micros is not None
         and "canary" in rule.required_parts
         and "canary" in seen_parts
-        and seen_parts["canary"] > 0
+        and seen_parts["canary"] >= 0
         and seen_parts["canary"] != expected_canary_micros
     ):
         errors.append(
@@ -1395,13 +1615,23 @@ def _series_key(doc: Mapping[str, Any]) -> tuple[str, int | None]:
     attempt = doc.get("attempt")
     return (
         line if type(line) is str else "",
-        attempt if line in GATE0_BUDGET_LINES and is_exact_int(attempt) else None,
+        attempt if type(line) is str and line in GATE0_BUDGET_LINES and is_exact_int(attempt) else None,
     )
 
 
 def _seq_of(doc: Any) -> int | None:
     value = doc.get("authorization_seq") if isinstance(doc, dict) else None
     return value if is_exact_int(value) and value >= 1 else None
+
+
+def _correction_items(doc: Mapping[str, Any]) -> str:
+    scopes = doc.get("billing_scopes")
+    if isinstance(scopes, list):
+        scopes = sorted(json.dumps(item, sort_keys=True) for item in scopes)
+    return json.dumps(
+        [_part_amounts(doc.get("parts")), scopes, doc.get("limit_usd_micros")],
+        sort_keys=True,
+    )
 
 
 def series_failures(
@@ -1429,17 +1659,28 @@ def series_failures(
         return [("seq_contiguous", f"authorization_seq must run 1..{seq} without a gap")]
 
     failures: list[tuple[str, str]] = []
-    if target.get("budget_line") == "B-14" and any(
-        doc.get("registration_id") == target.get("registration_id") for doc, _ in priors
-    ):
-        failures.append(
-            (
-                "b14_registration_reused",
-                "a registration carries one B-14 authorization; reauthorizing needs a new registration "
-                "with new billing scopes, not edited scopes",
-            )
-        )
     previous = max(priors, key=lambda item: item[0]["authorization_seq"], default=None)
+    if target.get("budget_line") == "B-14" and previous is not None:
+        same = sorted(
+            doc["authorization_seq"]
+            for doc, _ in priors
+            if doc.get("registration_id") == target.get("registration_id")
+        )
+        if same and same != list(range(seq - len(same), seq)):
+            failures.append(
+                (
+                    "b14_registration_reused",
+                    "a registration carries one B-14 authorization and only its immediate corrections; "
+                    "reauthorizing needs a new registration with new billing scopes",
+                )
+            )
+        elif same and _correction_items(target) != _correction_items(previous[0]):
+            failures.append(
+                (
+                    "b14_correction_mismatch",
+                    "a correction keeps the billing scopes, parts and limits of the file it corrects",
+                )
+            )
     digest = target.get("supersedes_authorization_sha256")
     if previous is None:
         if digest is not None:
@@ -1514,8 +1755,8 @@ def prior_dispatch_failures(
 def parse_dispatch_records(raw: bytes) -> list[dict[str, Any]]:
     """Strict reader of dispatches.jsonl (plan2:D-121). Unknown keys are allowed."""
     lines = raw.split(b"\n")
-    if lines[-1] == b"":
-        lines.pop()
+    if lines.pop() != b"":
+        raise ValueError("the last row does not end with a newline, so no row could be added after it")
     records: list[dict[str, Any]] = []
     for number, line in enumerate(lines, 1):
         try:
@@ -1546,6 +1787,16 @@ def _check_dispatch_record(record: Any) -> None:
     reason, settled_by = record["terminal_reason"], record["settled_by"]
     if type(reason) is not str or reason not in TERMINAL_SETTLEMENT:
         raise ValueError("unknown terminal_reason")
+    # A row that makes up an amount recorded too low (plan2:D-121). http_error is named
+    # first where a row is wrong both ways.
+    if "corrects_request_seq" in record:
+        target = record["corrects_request_seq"]
+        if not is_exact_int(target) or target < 0:
+            raise ValueError("corrects_request_seq must be an integer >= 0")
+        if reason == "http_error":
+            raise ValueError("correction_terminal_http_error: a correction row may not be an http_error row")
+        if record["settled_usd_micros"] == 0:
+            raise ValueError("correction_amount_zero: a correction row states the missing amount")
     if settled_by != TERMINAL_SETTLEMENT[reason]:
         raise ValueError(f"terminal_reason {reason} requires settled_by {TERMINAL_SETTLEMENT[reason]}")
     if reason == "http_error" and record["settled_usd_micros"] != 0:
@@ -1562,6 +1813,12 @@ def dispatch_directory(budget_line: str, registration_id: str | None) -> str:
         raise ValueError("a path-safe registration_id is required")
     kind = "gate0" if budget_line in GATE0_BUDGET_LINES else "experiments"
     return f"reports/{kind}/{registration_id}"
+
+
+def _one_b14_group(users: Sequence[tuple[str, Mapping[str, Any]]]) -> bool:
+    if any(doc.get("budget_line") != "B-14" or _seq_of(doc) is None for _, doc in users):
+        return False
+    return len(authorization_groups(users)) == 1
 
 
 def validate_collection_conservation(
@@ -1586,7 +1843,7 @@ def validate_collection_conservation(
 
     by_slot: dict[tuple[str, int | None, int | None], list[str]] = {}
     by_registration_id: dict[str, list[tuple[str, tuple[str, int | None], int | None]]] = {}
-    by_billing_scope: dict[str, list[str]] = {}
+    by_billing_scope: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     gate0_by_attempt: dict[int, list[str]] = {}
     gate0_slots: dict[tuple[int, int | None], list[str]] = {}
 
@@ -1610,9 +1867,9 @@ def validate_collection_conservation(
                 if isinstance(item, dict) and type(item.get("billing_scope")) is str
             }
         for name in used:
-            by_billing_scope.setdefault(name, []).append(source)
+            by_billing_scope.setdefault(name, []).append((source, doc))
 
-        if budget_line in GATE0_BUDGET_LINES:
+        if type(budget_line) is str and budget_line in GATE0_BUDGET_LINES:
             attempt = doc.get("attempt")
             if is_exact_int(attempt):
                 gate0_by_attempt.setdefault(attempt, []).append(source)
@@ -1654,10 +1911,11 @@ def validate_collection_conservation(
                 )
             )
 
-    # 3. billing_scope uniqueness across B-10 / B-13.
+    # 3. billing_scope uniqueness across all files; a B-14 file and its corrections are one.
     for scope in sorted(by_billing_scope):
-        sources = by_billing_scope[scope]
-        if len(sources) > 1 and focus.intersection(sources):
+        users = by_billing_scope[scope]
+        sources = [source for source, _ in users]
+        if len(sources) > 1 and focus.intersection(sources) and not _one_b14_group(users):
             errors.append(
                 _error(
                     "duplicate_billing_scope",
@@ -1745,7 +2003,7 @@ def _drop_implied_errors(
 ) -> None:
     """A reused B-14 registration is the fault to name, not what follows from it."""
     reused = {e["source"] for e in collection_errors if e["code"] == "b14_registration_reused"}
-    implied = ("billing_scope_registration_mismatch", "engine_plane_renewal_unsupported")
+    implied = ("billing_scope_registration_mismatch", "ledger_totals_unverified")
     for result in file_results:
         if result["path"] in reused:
             result["errors"] = [e for e in result["errors"] if e["code"] not in implied]
@@ -1781,6 +2039,12 @@ def validate_authorization_collection(
             expected_price_snapshot_sha256=expected_price_snapshot_sha256,
             price_snapshots=price_snapshots,
             registrations=registrations,
+            renewal=(
+                Renewal(used=None, main_started=False, arms_needed=None)
+                if isinstance(doc, dict)
+                and same_registration_renewal(doc, [d for _, d in labeled if isinstance(d, dict)])
+                else None
+            ),
         )
         if (_seq_of(doc) or 1) > 1 and _series_key(doc)[0] not in ENGINE_PLANE_LINES:
             doc_errors.append(
@@ -2057,10 +2321,125 @@ def authorization_history(
             changed_in = token[1:].strip()
         elif _is_authorization_path(token.casefold()):
             violations.append({"path": token, "commit": changed_in, "lines": sorted(authorization_lines(token))})
-    return info, errors, violations
+    found = _record_violations(root, git, commit)
+    early = _early_reading_violations(root, git, commit)
+    found = None if found is None or early is None else found + early
+    if found is None:
+        return info, errors + unreadable, violations
+    return info, errors, violations + found
+
+
+def _record_lines(root: Path, commit: str, match: re.Match[str]) -> list[str]:
+    """The budget lines whose spend a record file holds; every line where that is unknown."""
+    if match["line"] in BUDGET_LINE_RULES:
+        return [match["line"]]
+    if match["gate0"] is not None:
+        return sorted(GATE0_BUDGET_LINES)
+    lines = set()
+    for rel in _committed_authorization_paths(root, commit):
+        raw = _git_blob(root, commit, rel)
+        try:
+            doc = None if raw is None else parse_strict_json(raw)
+        except (UnicodeDecodeError, ValueError, TypeError):
+            doc = None
+        if isinstance(doc, dict) and doc.get("registration_id") == match["experiment"]:
+            line = doc.get("budget_line")
+            if type(line) is str and line in BUDGET_LINE_RULES:
+                lines.add(line)
+    return sorted(lines or BUDGET_LINE_RULES)
+
+
+def _record_violations(root: Path, git: Any, commit: str) -> list[dict[str, Any]] | None:
+    """Spending records on main are append-only and ledger readings are written once.
+
+    One violation per record file and first-parent commit that removed it, changed
+    its type, or did anything but add whole rows at the end. None when unreadable.
+    """
+    log = git(
+        root,
+        "-c", "i18n.logOutputEncoding=UTF-8",
+        "log", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--no-relative",
+        "--no-show-signature", "--diff-filter=DMT", "--name-status", "--format=%x01%H", "-z",
+        commit, "--", ":(icase)reports",
+    )
+    if log is None:
+        return None
+    found: list[dict[str, Any]] = []
+    changed_in, status = None, None
+    for token in log.split("\0"):
+        token = token.lstrip("\n")
+        if token.startswith("\x01"):
+            changed_in = token[1:].strip()
+            continue
+        if token in ("D", "M", "T"):
+            status = token
+            continue
+        match = RECORD_PATH_RE.fullmatch(token)
+        if match is None:
+            continue
+        if status == "M" and token.endswith(".jsonl"):
+            before, after = _git_blob(root, f"{changed_in}^1", token), _git_blob(root, changed_in, token)
+            whole = before is not None and (before == b"" or before.endswith(b"\n"))
+            if whole and after is not None and after.startswith(before):
+                continue
+        found.append({"path": token, "commit": changed_in, "lines": _record_lines(root, commit, match)})
+    return found
+
+
+def _early_reading_violations(root: Path, git: Any, commit: str) -> list[dict[str, Any]] | None:
+    """A ledger reading may not be dated after the first-parent commit that added it.
+
+    It is written once, and the next authorization may be neither dated before it nor
+    after its own commit, so a reading from the future would stop its budget line.
+    """
+    log = git(
+        root,
+        "-c", "i18n.logOutputEncoding=UTF-8",
+        "log", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--no-relative",
+        "--no-show-signature", "--diff-filter=A", "--name-only", "--format=%x01%H %ct", "-z",
+        commit, "--", ":(icase)reports",
+    )
+    if log is None:
+        return None
+    found: list[dict[str, Any]] = []
+    added_in, added_at = None, 0
+    for token in log.split("\0"):
+        token = token.lstrip("\n")
+        if token.startswith("\x01"):
+            added_in, stamp = token[1:].split()
+            added_at = int(stamp)
+            continue
+        match = RECORD_PATH_RE.fullmatch(token)
+        if match is None or not token.endswith(".json"):
+            continue
+        raw = _git_blob(root, added_in, token)
+        try:
+            data = None if raw is None else parse_strict_json(raw)
+        except (UnicodeDecodeError, ValueError, TypeError):
+            continue  # the reading check refuses it
+        read_at = parse_iso_utc(data.get("read_at_utc")) if isinstance(data, dict) else None
+        if read_at is not None and read_at > datetime.fromtimestamp(added_at, tz=timezone.utc):
+            found.append({
+                "path": token, "commit": added_in, "lines": _record_lines(root, commit, match),
+                "rule": "read_after_commit",
+            })
+    return found
 
 
 def _history_error(violation: Mapping[str, Any], *, source: str) -> dict[str, Any]:
+    if violation.get("rule") == "read_after_commit":
+        return _error(
+            "ledger_readout_after_commit",
+            f"{violation['path']} has a read_at_utc later than commit {violation['commit']} that added it",
+            source=source,
+        )
+    if violation["path"].casefold().startswith("reports/"):
+        return _error(
+            "spend_record_rewritten",
+            f"{violation['path']} was rewritten or removed by commit {violation['commit']}; dispatch records "
+            "on main only grow at the end and a ledger reading is written once",
+            source=source,
+        )
     return _error(
         "authorization_history_rewritten",
         f"{violation['path']} was changed or removed by commit {violation['commit']}; an authorization "
@@ -2069,10 +2448,82 @@ def _history_error(violation: Mapping[str, Any], *, source: str) -> dict[str, An
     )
 
 
+def _entry_record_errors(root: Path, commit: str) -> list[dict[str, Any]]:
+    """Records the commit holds that could never be put right once on main.
+
+    A row cannot be added after a last row without its newline, and neither a row
+    nor a reading can be removed, so each needs its authorization file when it
+    arrives. Read from the commit, not from the working tree.
+    """
+    top = _run_git(root, ["rev-parse", "--show-toplevel"])
+    if top.returncode == 0:
+        root = Path(top.stdout.decode("utf-8", errors="replace").rstrip("\n"))
+    listed = _run_git(root, ["ls-tree", "-r", "-z", "--full-tree", "--name-only", commit])
+    if top.returncode != 0 or listed.returncode != 0:
+        return [_error("git_history_error", "cannot list the files of the commit")]
+    rows_known: dict[str, set[int]] = {}
+    readings_known: set[str] = set()
+    for rel in _committed_authorization_paths(root, commit):
+        raw = _git_blob(root, commit, rel)
+        try:
+            doc = None if raw is None else parse_strict_json(raw)
+        except (UnicodeDecodeError, ValueError, TypeError):
+            continue  # the scan refuses the file
+        line = doc.get("budget_line") if isinstance(doc, dict) else None
+        seq = _seq_of(doc)
+        if seq is None or type(line) is not str or line not in BUDGET_LINE_RULES:
+            continue
+        if line in ENGINE_PLANE_LINES:
+            readings_known.add(readout_path(line, seq))
+            continue
+        try:
+            rows_known.setdefault(dispatch_directory(line, doc.get("registration_id")), set()).add(seq)
+        except ValueError:
+            continue  # the scan refuses the registration_id
+    errors: list[dict[str, Any]] = []
+    for rel in listed.stdout.decode("utf-8", errors="replace").split("\0"):
+        if RECORD_PATH_RE.fullmatch(rel) is None:
+            continue
+        directory, name = rel.rsplit("/", 1)
+        if name != DISPATCH_FILE_NAME:
+            if rel not in readings_known:
+                errors.append(_error(
+                    "record_without_authorization", f"no authorization file answers for {rel}", source=rel
+                ))
+            continue
+        raw = _git_blob(root, commit, rel)
+        try:
+            if raw is None:
+                raise ValueError("cannot be read")
+            rows = parse_dispatch_records(raw)
+        except ValueError as exc:
+            errors.append(_error("invalid_dispatch_record", f"{rel}: {exc}", source=rel))
+            continue
+        # Neither a wrong correction row nor a clash of row keys could be taken out again.
+        arms: dict[str, list[dict[str, Any]]] = {}
+        for record in rows:
+            arms.setdefault(record["arm_run_id"], []).append(record)
+        broken = [message for arm, found in sorted(arms.items()) for message in _row_key_failures(arm, found)]
+        errors.extend(
+            _error("invalid_dispatch_record", f"{rel}: {message}", source=rel)
+            for message in broken + _correction_target_failures(rows)
+        )
+        unknown = sorted({r["authorization_seq"] for r in rows} - rows_known.get(directory, set()))
+        if unknown:
+            errors.append(_error(
+                "record_without_authorization",
+                f"no authorization file answers for authorization_seq {unknown} in {rel}",
+                source=rel,
+            ))
+    return errors
+
+
 def check_history(repo_root: Path | str, commit_ref: str = "HEAD") -> dict[str, Any]:
-    """The history rule for the whole repository: Git only, offline, on any branch."""
+    """The history rule and the records at the commit: Git only, offline, on any branch."""
     info, errors, violations = authorization_history(Path(repo_root), commit_ref)
     errors = errors + [_history_error(v, source=v["path"]) for v in violations]
+    if info is not None:
+        errors += _entry_record_errors(Path(repo_root), info["commit"])
     return {
         "schema_version": RESULT_SCHEMA_VERSION,
         "valid": not errors,
@@ -2389,11 +2840,14 @@ def _registered_attempt_bound(
     root: Path, commit: str | None, entries: Sequence[tuple[str, Any]]
 ) -> int | None:
     """max_attempts_M of the registration the first B-01 authorization serves."""
-    ids = {
+    found = [
         doc.get("registration_id")
         for _, doc in entries
         if isinstance(doc, dict) and doc.get("budget_line") == "B-01" and _seq_of(doc) == 1
-    }
+    ]
+    if not all(type(value) is str for value in found):
+        return None  # the document check refuses such a file
+    ids = set(found)
     if len(ids) != 1:
         return None
     reg_id = ids.pop()
@@ -2424,6 +2878,39 @@ def _committed_authorization_paths(root: Path, commit: str) -> list[str]:
     return found
 
 
+def _correction_target_failures(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    """A correction row points at an earlier row of its arm run and attempt and repeats its other keys."""
+    seen: dict[tuple[str, int, int], Mapping[str, Any]] = {}
+    failures: list[str] = []
+    for record in rows:
+        arm, attempt, number = record["arm_run_id"], record["attempt_no"], record["request_seq"]
+        target = record.get("corrects_request_seq")
+        original = seen.get((arm, attempt, target)) if target is not None and target < number else None
+        if target is not None and original is None:
+            failures.append(f"correction_target_invalid: corrects_request_seq {target} of {arm} names no earlier row of that arm run and attempt")
+        elif original is not None:
+            # Only an http_error row is made up as a completed one.
+            wanted = (original["settled_by"], original["terminal_reason"])
+            if original["terminal_reason"] == "http_error":
+                wanted = ("usage", "completed")
+            if (record["authorization_seq"], record["part"], record["settled_by"], record["terminal_reason"]) != (
+                original["authorization_seq"], original["part"], *wanted
+            ):
+                failures.append(f"correction_key_mismatch: correction row {number} of {arm} does not repeat the other keys of row {target}")
+        seen[(arm, attempt, number)] = record
+    return failures
+
+
+def _row_key_failures(arm: str, found: Sequence[Mapping[str, Any]]) -> list[str]:
+    """What no later row could undo in one arm run; a gap in request_seq can still be filled."""
+    failures: list[str] = []
+    if len({r["request_seq"] for r in found}) != len(found):
+        failures.append(f"(arm_run_id, request_seq) repeats for {arm}")
+    if len({r["attempt_no"] for r in found}) != 1:
+        failures.append(f"rows of {arm} carry different attempt_no")
+    return failures
+
+
 def dispatch_integrity_failures(rows: Sequence[Mapping[str, Any]], known_seqs: set[int]) -> list[str]:
     """What a whole dispatches.jsonl must satisfy, whatever authorization is checked."""
     failures: list[str] = []
@@ -2431,13 +2918,11 @@ def dispatch_integrity_failures(rows: Sequence[Mapping[str, Any]], known_seqs: s
     for record in rows:
         arms.setdefault(record["arm_run_id"], []).append(record)
     for arm, found in sorted(arms.items()):
+        failures.extend(_row_key_failures(arm, found))
         numbers = sorted(r["request_seq"] for r in found)
-        if len(set(numbers)) != len(numbers):
-            failures.append(f"(arm_run_id, request_seq) repeats for {arm}")
-        elif numbers != list(range(len(numbers))):
+        if len(set(numbers)) == len(numbers) and numbers != list(range(len(numbers))):
             failures.append(f"request_seq of {arm} does not run 0..{len(numbers) - 1}")
-        if len({r["attempt_no"] for r in found}) != 1:
-            failures.append(f"rows of {arm} carry different attempt_no")
+    failures.extend(_correction_target_failures(rows))
     unknown = sorted({r["authorization_seq"] for r in rows} - known_seqs)
     if unknown:
         failures.append(f"authorization_seq {unknown} has no authorization file for this directory")
@@ -2508,6 +2993,25 @@ def _series_record_errors(
             fail(label, code, message)
     if broken:
         return errors, recomputed, True
+    # A row may not be rewritten once on main: its part name is checked when it enters.
+    for rows in files.values():
+        for record in rows:
+            owner = by_seq.get(record["authorization_seq"])
+            if owner is None:
+                continue
+            names = _part_amounts(owner.get("parts"))
+            if record["part"] not in names if names else record["part"] is not None:
+                broken.append((
+                    "part_not_in_authorization",
+                    f"a row of authorization_seq {record['authorization_seq']} names part "
+                    f"{record['part']!r}, which that file does not have",
+                ))
+                break
+    for label in errors:
+        for code, message in broken:
+            fail(label, code, message)
+    if broken:
+        return errors, recomputed, True
 
     for label, doc in members:
         seq = doc["authorization_seq"]
@@ -2552,6 +3056,528 @@ def _series_record_errors(
         if not failures:
             recomputed.add(label)
     return errors, recomputed, bool(files)
+
+
+def _unauthorized_record_errors(
+    root: Path, commit: str | None, documents: Sequence[Any]
+) -> list[dict[str, Any]]:
+    """Spending records that no authorization file of the repository answers for.
+
+    A row names the authorization that released its request and a reading the one
+    it reads (section 4.4). Once on main neither can be removed, so one that has no
+    such file is refused when it arrives. A records file without rows says nothing.
+    """
+    directories: set[str] = set()
+    lines: set[str] = set()
+    for doc in documents:
+        line = doc.get("budget_line") if isinstance(doc, dict) else None
+        if type(line) is not str or line not in BUDGET_LINE_RULES:
+            continue
+        lines.add(line)
+        try:
+            directories.add(dispatch_directory(line, doc.get("registration_id")))
+        except ValueError:
+            continue  # an engine-plane line, or a registration_id the document check reports
+    found = []
+    for dirpath, _, filenames in os.walk(root / "reports", followlinks=False):
+        for name in filenames:
+            rel = (Path(dirpath) / name).relative_to(root).as_posix()
+            match = RECORD_PATH_RE.fullmatch(rel)
+            if match is None:
+                continue
+            if rel.rsplit("/", 1)[0] in directories:
+                continue
+            if name == DISPATCH_FILE_NAME:
+                try:
+                    if _read_source(root, rel, commit) in (None, b""):
+                        continue
+                except (_SourceError, _UnsafePathError, OSError, ValueError):
+                    pass  # records that cannot be read are not known to be empty
+            elif match["line"] in lines:
+                continue  # a reading is matched to its authorization with that line's files
+            found.append(_error(
+                "record_without_authorization",
+                f"{rel} holds spending records that no authorization file of this repository answers for",
+                source=rel,
+            ))
+    return sorted(found, key=lambda item: item["source"])
+
+
+def _quiet_json(root: Path, rel: str, commit: str | None) -> tuple[bytes | None, Any]:
+    """A repository JSON file for context; (None, None) when unusable. Its own checks report why."""
+    try:
+        raw = _read_source(root, rel, commit)
+        return raw, None if raw is None else parse_strict_json(raw)
+    except (_SourceError, OSError, UnicodeDecodeError, ValueError, TypeError):
+        return None, None
+
+
+def _arms_needed(data: Any, reg_id: str, line: str) -> int | None:
+    """arms x clusters x k x c_cap of an L2 registration, None when it does not say so consistently."""
+    if not isinstance(data, dict) or data.get("registration_id") != reg_id:
+        return None
+    arms, clusters, n, k, caps = (data.get(key) for key in ("arms", "clusters", "n", "k", "caps"))
+    c_cap = caps.get("c_cap_usd_micros") if isinstance(caps, dict) else None
+    if (
+        not isinstance(arms, list)
+        or not isinstance(clusters, list)
+        or not all(is_exact_int(v) and v > 0 for v in (n, k, c_cap))
+        or n != len(clusters)
+        or c_cap % C_CAP_STEP_USD_MICROS
+        or len(arms) * len(clusters) * k != L2_ARM_RUNS[line]
+    ):
+        return None
+    return L2_ARM_RUNS[line] * c_cap
+
+
+def _renewal_context(
+    doc: Mapping[str, Any], others: Sequence[Mapping[str, Any]], *, root: Path | None, commit: str | None
+) -> Renewal | None:
+    """What a later file of one registration may hold, from the dispatch records and the registration."""
+    if not same_registration_renewal(doc, others):
+        return None
+    line, reg_id, seq = doc["budget_line"], doc.get("registration_id"), doc["authorization_seq"]
+    used: dict[str, int] | None = None
+    main_started = False
+    needed = None
+    if root is not None:
+        seqs = {
+            other["authorization_seq"]
+            for other in others
+            if _series_key(other) == _series_key(doc)
+            and (_seq_of(other) or seq) < seq
+            and other.get("registration_id") == reg_id
+        }
+        try:
+            raw = _read_source(root, f"{dispatch_directory(line, reg_id)}/{DISPATCH_FILE_NAME}", commit)
+            if raw is not None:
+                used = {}
+                for record in parse_dispatch_records(raw):
+                    if record["authorization_seq"] in seqs and record["part"] is not None:
+                        used[record["part"]] = used.get(record["part"], 0) + record["settled_usd_micros"]
+                        main_started = main_started or record["part"] == "main"
+        except (_SourceError, OSError, ValueError):
+            used, main_started = None, False  # the record check reports it
+        if line in L2_ARM_RUNS and is_valid_registration_id(reg_id):
+            needed = _arms_needed(_quiet_json(root, f"eval/registrations/{reg_id}.json", commit)[1], reg_id, line)
+    return Renewal(used=used, main_started=main_started, arms_needed=needed)
+
+
+def _supplement_context(
+    doc: Mapping[str, Any], others: Sequence[Mapping[str, Any]], *, root: Path, commit: str | None
+) -> tuple[Supplement | None, list[tuple[str, str]]]:
+    """Read a B-14 authorization whose registration is a supplementary (rerun) one (plan2:D-121)."""
+    reg_id, seq = doc.get("registration_id"), _seq_of(doc)
+    if doc.get("budget_line") != "B-14" or seq is None or not is_valid_registration_id(reg_id):
+        return None, []
+    data = _quiet_json(root, f"eval/registrations/{reg_id}.json", commit)[1]
+    if not isinstance(data, dict) or data.get("schema") != META_SUPPLEMENT_SCHEMA:
+        return None, []
+
+    def registration_of(other: Mapping[str, Any]) -> tuple[bytes | None, Any]:
+        name = other.get("registration_id")
+        if not is_valid_registration_id(name):
+            return None, None
+        return _quiet_json(root, f"eval/registrations/{name}.json", commit)
+
+    earlier = sorted(
+        (
+            other for other in others
+            if other.get("budget_line") == "B-14"
+            and (_seq_of(other) or seq) < seq
+            and other.get("registration_id") != reg_id
+        ),
+        key=lambda other: other["authorization_seq"],
+    )
+    original: Mapping[str, Any] | None = None
+    registration: Any = None
+    for other in earlier:
+        raw, parsed = registration_of(other)
+        # plan2:D-121 names the registration by two digests; both must match, so the
+        # registration file holds its canonical (JCS) bytes.
+        if raw is not None and data.get("supplements") == hashlib.sha256(raw).hexdigest() == _digest_of_json(parsed):
+            original, registration = other, parsed  # the last of a file and its corrections
+    if original is None:
+        return None, [(
+            "supplement_registration_not_authorizable",
+            "no earlier authorization of this series cites the registration file it supplements",
+        )]
+
+    failures: list[tuple[str, str]] = []
+    invalid = "invalid_supplement_registration"
+    stream, budget = data.get("stream"), data.get("budget")
+    if (
+        set(data) != SUPPLEMENT_KEYS
+        or data["registration_id"] != reg_id
+        or not isinstance(stream, dict)
+        or set(stream) != SUPPLEMENT_STREAM_KEYS
+        or not is_exact_int(stream["stream_seq"])
+        or stream["stream_seq"] not in STREAMS
+        or not isinstance(stream["billing_scopes"], dict)
+        or set(stream["billing_scopes"]) != {*SEARCH_GROUPS, "meta"}
+        or not all(is_valid_billing_scope(v) for v in stream["billing_scopes"].values())
+        or not isinstance(budget, dict)
+        or set(budget) != META_BUDGET_KEYS
+        or budget["budget_line"] != "B-14"
+        or not all(is_exact_int(budget[key]) and budget[key] >= 0 for key in META_BUDGET_KEYS - {"budget_line"})
+    ):
+        return None, [(invalid, f"eval/registrations/{reg_id}.json is not a complete supplementary registration")]
+    if not isinstance(registration, dict) or registration.get("schema") != META_REGISTRATION_SCHEMA:
+        return None, [(invalid, "only an original registration can be supplemented, not a rerun")]
+
+    stream_seq = stream["stream_seq"]
+    streams = registration.get("streams")
+    replaced = [
+        entry for entry in (streams if isinstance(streams, list) else ())
+        if isinstance(entry, dict) and entry.get("stream_seq") == stream_seq
+    ]
+    old_trial = replaced[0].get("trial_id") if len(replaced) == 1 else None
+    if type(old_trial) is not str or data["replaces_trial_id"] != old_trial or stream["trial_id"] == old_trial:
+        failures.append((invalid, "replaces_trial_id must name the replaced stream's trial, with a new trial_id"))
+
+    items: dict[str, set[Any]] = {"search": set(), "holdout_meta": set()}
+    scoped = original.get("billing_scopes")
+    for item in scoped if isinstance(scoped, list) else ():
+        if isinstance(item, dict) and type(item.get("part")) is str and item["part"] in items:
+            amount = item.get("limit_usd_micros")
+            items[item["part"]].add(amount if is_exact_int(amount) else None)
+    if not all(len(found) == 1 and None not in found for found in items.values()):
+        return None, [(invalid, "the original authorization has no single item limit per part")]
+    limits = {part: found.pop() for part, found in items.items()}
+    if (
+        budget["per_group_micros"] != limits["search"]
+        or budget["per_stream_meta_micros"] != limits["holdout_meta"]
+        or budget["search_micros"] != 3 * budget["per_group_micros"]
+        or budget["holdout_meta_micros"] != budget["per_stream_meta_micros"]
+    ):
+        failures.append(("registration_budget_mismatch", "a rerun budget repeats the original item limits"))
+
+    for other in earlier:
+        parsed = registration_of(other)[1]
+        if (
+            isinstance(parsed, dict)
+            and parsed.get("schema") == META_SUPPLEMENT_SCHEMA
+            and parsed.get("supplements") == data["supplements"]
+            and isinstance(parsed.get("stream"), dict)
+            and parsed["stream"].get("stream_seq") == stream_seq
+        ):
+            failures.append(("supplement_stream_reused", "each stream position may be rerun once"))
+            break
+
+    names = stream["billing_scopes"]
+    scopes = {("search", stream_seq, group): names[group] for group in SEARCH_GROUPS}
+    scopes[("holdout_meta", stream_seq, None)] = names["meta"]
+    return (
+        Supplement(
+            scopes=scopes,
+            item_limits=limits,
+            original_registration_id=original["registration_id"],
+            price_snapshot_sha256=original.get("price_snapshot_sha256"),
+        ),
+        failures,
+    )
+
+
+def parse_ledger_readout(raw: bytes) -> dict[str, Any]:
+    """Strict shape of one rsia.budget_ledger_readout.v1 file (plan2:D-121)."""
+    data = parse_strict_json(raw)
+
+    def amount(value: Any) -> bool:
+        return is_exact_int(value) and value >= 0
+
+    def text(value: Any) -> bool:
+        return type(value) is str and value != ""
+
+    def need(ok: bool, what: str) -> None:
+        if not ok:
+            raise ValueError(what)
+
+    need(isinstance(data, dict) and set(data) == READOUT_KEYS, f"exactly the keys {sorted(READOUT_KEYS)}")
+    need(data["schema"] == READOUT_SCHEMA, f"schema must equal {READOUT_SCHEMA!r}")
+    need(text(data["budget_line"]), "budget_line")
+    need(is_exact_int(data["authorization_seq"]) and data["authorization_seq"] >= 1, "authorization_seq")
+    need(is_valid_sha256(data["authorization_sha256"]), "authorization_sha256")
+    need(parse_iso_utc(data["read_at_utc"]) is not None, "read_at_utc")
+    need(amount(data["settled_usd_micros"]) and amount(data["open_reserve_usd_micros"]), "totals")
+    need(isinstance(data["roots"], list), "roots must be an array")
+    for root in data["roots"]:
+        need(isinstance(root, dict) and set(root) == ROOT_KEYS, f"each root has exactly {sorted(ROOT_KEYS)}")
+        need(is_valid_billing_scope(root["billing_scope"]), "billing_scope")
+        need(isinstance(root["open_calls"], list), "open_calls must be an array")
+        if root["basis"] == "full_limit":
+            need(text(root["unreadable_reason"]), "full_limit needs unreadable_reason")
+            need(amount(root["full_limit_counted_micros"]), "full_limit_counted_micros")
+            need(all(root[key] is None for key in ROOT_LEDGER_KEYS) and not root["open_calls"],
+                 "a full_limit root carries no ledger values")
+            continue
+        need(root["basis"] == "ledger", "basis is ledger or full_limit")
+        need(root["unreadable_reason"] is None and root["full_limit_counted_micros"] is None,
+             "a ledger root has null unreadable_reason and full_limit_counted_micros")
+        identity = root["ledger"]
+        need(isinstance(identity, dict) and set(identity) == LEDGER_ID_KEYS, "ledger identity keys")
+        need(text(identity["namespace"]) and text(identity["engine_git_sha"]), "ledger identity")
+        need(identity["audit_genesis_digest"] is None or is_valid_sha256(identity["audit_genesis_digest"]),
+             "audit_genesis_digest")
+        for key in ("as_of_ms", "total_limit_micros", "per_call_cap_micros", "spent_micros",
+                    "reserved_micros", "limit_amend_count"):
+            need(amount(root[key]), f"{key} must be a non-negative integer")
+        for key in ("root_budget_id", "currency", "pricing_version", "open_calls_anchor"):
+            need(text(root[key]), f"{key} must be a non-empty string")
+        need(type(root["stopped"]) is bool, "stopped must be a boolean")
+        for call in root["open_calls"]:
+            need(isinstance(call, dict) and set(call) == OPEN_CALL_KEYS, f"each call has exactly {sorted(OPEN_CALL_KEYS)}")
+            need(call["call_id"] is None or text(call["call_id"]), "call_id")
+            need(type(call["state"]) is str and call["state"] in CALL_STATES, "call state")
+            need(amount(call["reserved_micros"]), "call reserved_micros")
+            need(call["actual_cost_micros"] is None or amount(call["actual_cost_micros"]), "actual_cost_micros")
+    return data
+
+
+def _authorized_scopes(doc: Mapping[str, Any]) -> dict[str, int] | None:
+    """billing_scope -> limit of one engine-plane authorization."""
+    if doc.get("budget_line") == "B-14":
+        items = doc.get("billing_scopes")
+        if not isinstance(items, list) or not all(
+            isinstance(i, dict) and type(i.get("billing_scope")) is str and is_exact_int(i.get("limit_usd_micros"))
+            for i in items
+        ):
+            return None
+        found = {i["billing_scope"]: i["limit_usd_micros"] for i in items}
+        return found if len(found) == len(items) else None
+    scope, limit = doc.get("billing_scope"), doc.get("limit_usd_micros")
+    return {scope: limit} if type(scope) is str and is_exact_int(limit) else None
+
+
+def ledger_readout_failures(
+    readout: Mapping[str, Any], doc: Mapping[str, Any], sha256_hex: str | None
+) -> tuple[list[tuple[str, str]], int, int, list[dict[str, str]]]:
+    """Check a parsed reading against the authorization it reads and recompute its two totals.
+
+    Returns the failures, settled, open reserve and the roots counted at their full limit.
+    """
+    failures: list[tuple[str, str]] = []
+
+    def fail(code: str, message: str) -> None:
+        failures.append((code, message))
+
+    line, seq = doc.get("budget_line"), doc.get("authorization_seq")
+    if (readout["budget_line"], readout["authorization_seq"]) != (line, seq) or readout["authorization_sha256"] != sha256_hex:
+        fail("ledger_readout_mismatch", f"the reading does not name {line} authorization_seq {seq} and its bytes")
+    limits = _authorized_scopes(doc)
+    names = [root["billing_scope"] for root in readout["roots"]]
+    if limits is None or sorted(names) != sorted(limits):
+        fail("ledger_scope_mismatch", "roots must be exactly the billing scopes of that authorization, once each")
+        return failures, 0, 0, []
+    settled = open_reserve = 0
+    full: list[dict[str, str]] = []
+    call_ids: set[str] = set()
+    for root in readout["roots"]:
+        scope, limit = root["billing_scope"], limits[root["billing_scope"]]
+        if root["basis"] == "full_limit":
+            if root["full_limit_counted_micros"] < limit:
+                fail("ledger_full_limit_too_low", f"{scope}: an unreadable root counts at least its full limit {limit}")
+            open_reserve += root["full_limit_counted_micros"]
+            full.append({"billing_scope": scope, "unreadable_reason": root["unreadable_reason"]})
+            continue
+        if root["stopped"] is not True:
+            fail("ledger_root_not_stopped", f"{scope}: a root is read only after it stopped")
+        if root["currency"] != "USD":
+            fail("ledger_currency", f"{scope}: currency must be USD")
+        unsettled = [c for c in root["open_calls"] if c["state"] in UNSETTLED_CALL_STATES]
+        if sum(c["reserved_micros"] for c in unsettled) != root["reserved_micros"]:
+            fail("ledger_open_calls", f"{scope}: unsettled calls do not add up to reserved_micros")
+        for call in root["open_calls"]:
+            call_id = call["call_id"]
+            if call_id is None:
+                if line != "B-14":
+                    fail("ledger_open_calls", f"{scope}: only B-14 readings may leave call_id null")
+                continue
+            if call_id in call_ids:
+                fail("ledger_open_calls", f"{scope}: a call_id repeats")
+            call_ids.add(call_id)
+            if line == "B-14" and call_id.startswith(HOLDOUT_CALL_PREFIX):
+                fail("ledger_open_calls", f"{scope}: a B-14 reading writes null for holdout call ids")
+        gap = limit - root["total_limit_micros"]
+        if gap < 0:
+            fail("ledger_limit_above_authorization", f"{scope}: the root limit exceeds the authorized {limit}")
+        settled += root["spent_micros"]
+        open_reserve += sum(
+            max(c["reserved_micros"], c["actual_cost_micros"] or 0) for c in unsettled
+        ) + max(0, min(gap, root["limit_amend_count"] * SMOKE_ROOT_BOUND_USD_MICROS))
+    if (readout["settled_usd_micros"], readout["open_reserve_usd_micros"]) != (settled, open_reserve):
+        fail("ledger_readout_totals", f"the reading adds up to settled {settled} and open reserve {open_reserve}")
+    return failures, settled, open_reserve, full
+
+
+@dataclass
+class _LedgerResult:
+    failures: list[tuple[str, str]]
+    full_limit_roots: list[dict[str, str]]
+    # (reading path, its bytes, label of the authorization committed next after the one it reads)
+    readings: list[tuple[str, bytes, str]]
+
+
+def readout_path(budget_line: str, authorization_seq: int) -> str:
+    return f"reports/budget/{budget_line}/ledger-readout-s{authorization_seq}.json"
+
+
+def _ledger_recompute(
+    label: str,
+    members: Sequence[tuple[str, Mapping[str, Any]]],
+    digests: Mapping[str, str | None],
+    *,
+    root: Path,
+    commit: str | None,
+) -> _LedgerResult | None:
+    """Recompute the earlier totals of one engine-plane file from the ledger readings.
+
+    None when the series is not whole; the series check refuses that.
+    """
+    target = dict(members)[label]
+    seq, line = target["authorization_seq"], target["budget_line"]
+    chain = [(name, doc) for name, doc in members if doc["authorization_seq"] <= seq]
+    # The length first: authorization_seq is the file's own claim and may be huge.
+    if len(chain) != seq or sorted(doc["authorization_seq"] for _, doc in chain) != list(range(1, seq + 1)):
+        return None
+    result = _LedgerResult([], [], [])
+    by_seq = {doc["authorization_seq"]: (name, doc) for name, doc in chain}
+    settled = open_reserve = 0
+    seen: set[str] = set()
+
+    def fail(code: str, message: str) -> None:
+        result.failures.append((code, message))
+
+    groups = authorization_groups(chain)
+    for index, group in enumerate(groups):
+        # A file and its corrections are one; only the last of them is read.
+        for _, doc in group[:-1]:
+            rel = readout_path(line, doc["authorization_seq"])
+            if os.path.lexists(root / rel):
+                fail("ledger_readout_of_corrected_file", f"{rel}: a file that was read may not be corrected")
+        if index == len(groups) - 1:
+            continue  # the target's own group is not an earlier authorization
+        name, doc = group[-1]
+        k = doc["authorization_seq"]
+        rel = readout_path(line, k)
+        try:
+            raw = _read_source(root, rel, commit)
+            if raw is None:
+                fail("ledger_readout_missing", f"{rel} is missing")
+                continue
+            readout = parse_ledger_readout(raw)
+        except _SourceError as exc:
+            fail(exc.code, str(exc))
+            continue
+        except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+            fail("invalid_ledger_readout", f"{rel}: {exc}")
+            continue
+        found, part_settled, part_open, full = ledger_readout_failures(readout, doc, digests.get(name))
+        for code, message in found:
+            fail(code, f"{rel}: {message}")
+        scopes = {r["billing_scope"] for r in readout["roots"]}
+        if scopes & seen:
+            fail("duplicate_billing_scope", f"{rel}: a billing scope appears in two readings")
+        seen |= scopes
+        settled += part_settled
+        open_reserve += part_open
+        result.full_limit_roots += full
+        successor, following = by_seq[k + 1]
+        read_at, authorized = parse_iso_utc(readout["read_at_utc"]), parse_iso_utc(following.get("authorized_at_utc"))
+        if authorized is None or read_at > authorized:
+            fail("ledger_readout_after_authorization", f"{rel} was read after the next authorization was dated")
+        result.readings.append((rel, raw, successor))
+    declared = (target.get("prior_settled_usd_micros"), target.get("prior_open_reserve_usd_micros"))
+    if not result.failures and declared != (settled, open_reserve):
+        fail("ledger_prior_totals", f"the ledger readings add up to settled {settled} and open reserve {open_reserve}")
+    return result
+
+
+def _entered_reading_failures(
+    label: str,
+    members: Sequence[tuple[str, Mapping[str, Any]]],
+    digests: Mapping[str, str | None],
+    *,
+    root: Path,
+    commit: str | None,
+) -> list[tuple[str, str]]:
+    """Check the reading of one engine-plane file, and that no reading lacks its file.
+
+    A reading may not be changed once on main, so it is checked as soon as it is
+    there, whether or not a later authorization uses it yet.
+    """
+    target = dict(members)[label]
+    seq, line = target["authorization_seq"], target["budget_line"]
+    failures: list[tuple[str, str]] = []
+    directory = root / "reports/budget" / line
+    names = sorted(os.listdir(directory)) if directory.is_dir() else []
+    known = {str(doc["authorization_seq"]) for _, doc in members}
+    for name in names:
+        match = READOUT_NAME_RE.fullmatch(name)
+        if match and match[1] not in known:
+            failures.append(("ledger_readout_mismatch", f"reports/budget/{line}/{name} reads no authorization file"))
+    for group in authorization_groups(members):
+        if group[-1][0] != label:
+            continue  # a corrected file has no reading of its own; that is checked with the series
+        rel = readout_path(line, seq)
+        try:
+            raw = _read_source(root, rel, commit)
+            if raw is None:
+                continue
+            readout = parse_ledger_readout(raw)
+        except _SourceError as exc:
+            failures.append((exc.code, str(exc)))
+            continue
+        except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+            failures.append(("invalid_ledger_readout", f"{rel}: {exc}"))
+            continue
+        found = ledger_readout_failures(readout, target, digests.get(label))[0]
+        failures.extend((code, f"{rel}: {message}") for code, message in found)
+    return failures
+
+
+def _was_approved(root: Path, rel: str, digest: str) -> bool:
+    """Whether the owner ever wrote a valid approval of these bytes, whatever was said later."""
+    return any(
+        owner_approval._concerns(item.body, rel)
+        and owner_approval._refusal(root, item, "file", rel, {"digest": digest}) is None
+        for item in owner_approval.owner_comments()
+    )
+
+
+def _gate0_t0(
+    members: Sequence[tuple[str, Mapping[str, Any]]],
+    digests: Mapping[str, str | None],
+    git_infos: Mapping[str, Mapping[str, Any] | None],
+    approval_codes: Mapping[str, set[str]],
+    *,
+    root: Path,
+    trusted: bool,
+) -> dict[str, Any]:
+    """plan2:D-121: T0 is authorized_at_utc of the first B-01 file the owner ever approved."""
+
+    def answer(status: str, path: str | None = None, at: Any = None) -> dict[str, Any]:
+        return {"status": status, "path": path, "authorized_at_utc": at}
+
+    ordered = sorted(members, key=lambda item: item[1]["authorization_seq"])
+    if not trusted or [d["authorization_seq"] for _, d in ordered] != list(range(1, len(ordered) + 1)):
+        return answer("undetermined")
+    for label, doc in ordered:
+        info = git_infos.get(label)
+        approved = info is not None and info.get("approval") is not None
+        if not approved:
+            if info is None:
+                return answer("undetermined")
+            if approval_codes.get(label) == {"approval_missing"}:
+                continue
+            try:
+                approved = _was_approved(root, label, digests[label])
+            except owner_approval.ApprovalError:
+                return answer("undetermined")
+        if approved:
+            if parse_iso_utc(doc.get("authorized_at_utc")) is None:
+                return answer("undetermined")
+            return answer("set", label, doc["authorized_at_utc"])
+    return answer("not_set")
 
 
 def load_flagship_lines(
@@ -2670,7 +3696,7 @@ def _annotate_series(
         if seq == 1:
             result["prior_totals_source"] = "first"
         elif doc["budget_line"] in ENGINE_PLANE_LINES:
-            result["prior_totals_source"] = "not_recomputed_engine_plane"
+            result["prior_totals_source"] = "ledger_readouts" if result["path"] in recomputed else "unverified"
         else:
             result["prior_totals_source"] = (
                 "dispatch_records" if result["path"] in recomputed else "unverified"
@@ -2703,7 +3729,12 @@ def _inherit_member_errors(
 
 
 def _list_not_checked(
-    result: dict[str, Any], *, git_checked: bool, records_read: bool = False, manifest: str | None = None
+    result: dict[str, Any],
+    *,
+    git_checked: bool,
+    records_read: bool = False,
+    manifest: str | None = None,
+    correction: bool = False,
 ) -> None:
     """Name what this result does not vouch for."""
     line = result["budget_line"]
@@ -2734,10 +3765,17 @@ def _list_not_checked(
     if line not in ENGINE_PLANE_LINES:
         # A record that was read may still be missing calls; one that was not read says nothing.
         found.append("dispatch_record_completeness" if records_read else "dispatch_records")
-    if (result["authorization_seq"] or 1) > 1 and result["prior_totals_source"] != "dispatch_records":
+    seq = result["authorization_seq"] or 1
+    if seq > 1 and result["prior_totals_source"] not in ("dispatch_records", "ledger_readouts"):
         found.append("prior_totals")
+    if result["prior_totals_source"] == "ledger_readouts":
+        # A reading is a copy made by the party that spends; the ledger itself is not read here.
+        found.append("ledger_readout_authenticity")
     if result["effective"] is None:
         found.append("effective")
+    if correction:
+        # The kernel alone knows whether the corrected file's scopes were authorized.
+        found.append("corrected_scopes_never_authorized")
     result["not_checked"] = sorted(found)
 
 
@@ -2777,6 +3815,7 @@ def _build_entry_summary(
         "prior_totals_source": None,
         "price_snapshot": price_status,
         "c_cap_check": None,
+        "full_limit_roots": [],
         "superseded_approval": None,
         "limit_usd_micros": limit_val if is_exact_int(limit_val) else None,
         "canonical_path": canonical,
@@ -2900,6 +3939,7 @@ def validate_files(
         raw_bytes: bytes | None = None
         sha256_hex: str | None = None
         doc: Any = None
+        parsed = False  # JSON null parses to None and must still be checked
 
         try:
             if check_paths or repo_root is not None:
@@ -2922,11 +3962,12 @@ def validate_files(
         if raw_bytes is not None:
             try:
                 doc = parse_strict_json(raw_bytes)
+                parsed = True
             except (UnicodeDecodeError, ValueError, TypeError) as exc:
                 errors.append(_error("invalid_json", str(exc), source=label))
         targets.append(
             {"fpath": fpath, "label": label, "rel": rel_posix, "errors": errors,
-             "raw": raw_bytes, "sha": sha256_hex, "doc": doc}
+             "raw": raw_bytes, "sha": sha256_hex, "doc": doc, "parsed": parsed}
         )
 
     # Every other authorization file in the repository: it decides which file is effective.
@@ -3020,7 +4061,7 @@ def validate_files(
             raw = _read_regular_file(base_root / rel)
             targets.append(
                 {"fpath": base_root / rel, "label": rel, "rel": rel, "errors": [],
-                 "raw": raw, "sha": digests[rel], "doc": doc}
+                 "raw": raw, "sha": digests[rel], "doc": doc, "parsed": True}
             )
 
     file_results: list[dict[str, Any]] = []
@@ -3029,6 +4070,14 @@ def validate_files(
     canonical_checks: list[tuple[str, str, dict[str, Any]]] = []
     repository_digests: set[str] = set()
     approval_errors: dict[str, list[dict[str, Any]]] = {}
+    approval_codes: dict[str, set[str]] = {}
+    series_docs = [t["doc"] for t in targets if _seq_of(t["doc"]) is not None] + [
+        doc for name, doc in repository if _seq_of(doc) is not None
+    ]
+    all_digests = {**digests, **{t["label"]: t["sha"] for t in targets}}
+    target_groups = _series_groups([(t["label"], t["doc"]) for t in targets])
+    renewals: dict[str, Renewal] = {}
+    ledgers: dict[str, _LedgerResult] = {}
     flagship: tuple[frozenset[str], list[dict[str, Any]]] | None = None
     manifest_state: dict[str, str] = {}
 
@@ -3038,13 +4087,40 @@ def validate_files(
         )
         git_info: dict[str, Any] | None = None
         price_status: str | None = None
+        source_root = base_root if have_repository else None
+        renewal: Renewal | None = None
+        supplement: Supplement | None = None
+        if isinstance(doc, dict):
+            renewal = _renewal_context(doc, series_docs, root=source_root, commit=commit)
+            if renewal is not None:
+                renewals[label] = renewal
+            if source_root is not None:
+                supplement, found = _supplement_context(doc, series_docs, root=source_root, commit=commit)
+                errors.extend(_error(code, message, source=label) for code, message in found)
+                key = _series_key(doc)
+                if key[0] in ENGINE_PLANE_LINES and _seq_of(doc) is not None and label in dict(target_groups.get(key, ())):
+                    for code, message in _entered_reading_failures(
+                        label, target_groups[key], all_digests, root=source_root, commit=commit
+                    ):
+                        errors.append(_error(code, message, source=label))
+                if key[0] in ENGINE_PLANE_LINES and (_seq_of(doc) or 1) > 1 and label in dict(target_groups.get(key, ())):
+                    recomputation = _ledger_recompute(
+                        label, target_groups[key], all_digests, root=source_root, commit=commit
+                    )
+                    if recomputation is not None:
+                        ledgers[label] = recomputation
+                        errors.extend(_error(code, message, source=label) for code, message in recomputation.failures)
 
-        if doc is not None:
+        if target["parsed"]:
             flagship_lines: frozenset[str] = frozenset()
             registrations: dict[str, Any] = {}
             prices: Mapping[str, tuple[int, int]] = supplied
             price_source: str | None = None
             location = _snapshot_location(doc) if isinstance(doc, dict) else None
+            location_id = doc.get("registration_id") if isinstance(doc, dict) else None
+            if supplement is not None:
+                location_id = supplement.original_registration_id
+                location = (f"eval/registrations/{location_id}.json", ("price_snapshot",))
             price_status = _supplied_price_status(doc, supplied)
             if have_repository and price_status is not None:
                 prices, price_status = {}, "not_checked"
@@ -3052,9 +4128,7 @@ def validate_files(
                     try:
                         source_raw = _read_source(base_root, location[0], commit)
                         if source_raw is not None:
-                            p_in, p_out, sha = _snapshot_from(
-                                source_raw, location[0], location[1], doc.get("registration_id")
-                            )
+                            p_in, p_out, sha = _snapshot_from(source_raw, location[0], location[1], location_id)
                             prices = {sha: (p_in, p_out)}
                             price_source = location[0]
                             repository_digests.add(sha)
@@ -3106,6 +4180,10 @@ def validate_files(
                     flagship_lines=flagship_lines,
                     registrations=registrations,
                     price_source=price_source,
+                    renewal=renewal,
+                    supplement=supplement,
+                    # A ledger fault is already listed; this refuses what was never recomputed.
+                    ledger_recomputed=label in ledgers,
                 )
             )
             parsed_entries.append((label, doc))
@@ -3131,6 +4209,7 @@ def validate_files(
                     commit_ref=commit_ref,
                     source=label,
                 )
+                approval_codes[label] = {e["code"] for e in git_errors if e["code"].startswith("approval_")}
                 # A revocation is held back until it is known which files are superseded.
                 held = [e for e in git_errors if e["code"] == "approval_revoked"]
                 errors.extend(e for e in git_errors if e not in held)
@@ -3144,7 +4223,7 @@ def validate_files(
                     then = _git_blob(base_root, git_info["modifying_commit"], location[0])
                     try:
                         earlier = None if then is None else _snapshot_from(
-                            then, location[0], location[1], doc.get("registration_id")
+                            then, location[0], location[1], location_id
                         )[2]
                     except _SourceError:
                         earlier = None
@@ -3156,6 +4235,31 @@ def validate_files(
                                 source=label,
                             )
                         )
+                # The other registration values a file is checked against were in place as well.
+                if git_info is not None and have_repository:
+                    then_at = git_info["modifying_commit"]
+                    reg_id = doc.get("registration_id")
+                    rel = f"eval/registrations/{reg_id}.json"
+                    if supplement is not None and _git_blob(base_root, then_at, rel) != _read_repo_file(base_root, rel):
+                        errors.append(_error(
+                            "registration_late",
+                            f"{rel} did not hold these bytes when the authorization was committed",
+                            source=label,
+                        ))
+                    if renewal is not None and renewal.arms_needed is not None:
+                        blob = _git_blob(base_root, then_at, rel)
+                        try:
+                            then_needed = None if blob is None else _arms_needed(
+                                parse_strict_json(blob), reg_id, doc["budget_line"]
+                            )
+                        except (UnicodeDecodeError, ValueError, TypeError):
+                            then_needed = None
+                        if then_needed != renewal.arms_needed:
+                            errors.append(_error(
+                                "registration_late",
+                                f"{rel} did not require the same arm cost when the authorization was committed",
+                                source=label,
+                            ))
 
         file_results.append(
             _build_entry_summary(
@@ -3201,6 +4305,20 @@ def validate_files(
 
     recomputed: set[str] = set()
     records_read: set[str] = set()
+    for label, ledger in ledgers.items():
+        results_by_path[label]["full_limit_roots"] = ledger.full_limit_roots
+        late = []
+        for rel, raw, successor in ledger.readings:
+            info = git_infos.get(successor)
+            if info is not None and _git_blob(base_root, info["modifying_commit"], rel) != raw:
+                late.append(_error(
+                    "ledger_readout_late",
+                    f"{rel} did not hold these bytes when the next authorization was committed",
+                    source=label,
+                ))
+        add(label, late)
+        if not ledger.failures and not late:
+            recomputed.add(label)
     target_labels = {label for label, _ in parsed_entries}
     for key, members in groups.items():
         here = [label for label, _ in members if label in target_labels]
@@ -3229,6 +4347,11 @@ def validate_files(
         if have_repository and (t["rel"] is None or not _is_authorization_path(t["rel"]))
     }
 
+    if full_scan and have_repository:
+        collection_errors += _unauthorized_record_errors(
+            base_root, commit, [*(doc for _, doc in parsed_entries), *(doc for _, doc in repository)]
+        )
+
     history: dict[str, Any] | None = None
     if verify_git_commit:
         history = _apply_history(
@@ -3241,7 +4364,7 @@ def validate_files(
     effective_by_registration: dict[str, tuple[str, int | None, int | None]] = {}
     for label, doc in parsed_entries:
         seq = _seq_of(doc)
-        if seq is None or doc.get("budget_line") not in GATE0_BUDGET_LINES:
+        if seq is None or _series_key(doc)[0] not in GATE0_BUDGET_LINES:
             continue
         result = results_by_path[label]
         seqs = [
@@ -3278,8 +4401,11 @@ def validate_files(
         elif value is not None:
             fits = main_part is not None and C_CAP_ARM_RUNS * value <= main_part
             result["c_cap_check"] = "passed" if fits else "exceeds_main"
+        started = label in recomputed and label in renewals and renewals[label].main_started
+        if started and result["c_cap_check"] in ("passed", "exceeds_main"):
+            result["c_cap_check"] = "not_checked_main_started"  # main is a remainder by now
         if label in named and seqs.count(seq) == 1 and (not have_repository or label in placed):
-            effective_by_registration[reg_id] = (label, stored, main_part)
+            effective_by_registration[reg_id] = (label, stored, None if started else main_part)
 
     for reg_id in require_caps:
         if reg_id not in effective_by_registration:
@@ -3288,11 +4414,14 @@ def validate_files(
             )
             continue
         label, stored, main_part = effective_by_registration[reg_id]
+        started = results_by_path[label]["c_cap_check"] == "not_checked_main_started" or (
+            label in recomputed and label in renewals and renewals[label].main_started
+        )
         if stored is None:
             code, message = "caps_missing", f"reports/gate0/{reg_id}/caps.json is required"
         elif stored == 0:
             code, message = "caps_zero", "c_cap_usd_micros is 0"
-        elif main_part is None or C_CAP_ARM_RUNS * stored > main_part:
+        elif not started and (main_part is None or C_CAP_ARM_RUNS * stored > main_part):
             code = "c_cap_exceeds_main"
             message = f"{C_CAP_ARM_RUNS} x c_cap ({stored}) does not fit in the main part ({main_part})"
         else:
@@ -3302,9 +4431,10 @@ def validate_files(
     gate0_ids = {
         doc.get("registration_id")
         for _, doc in parsed_entries
-        if isinstance(doc, dict) and doc.get("budget_line") in GATE0_BUDGET_LINES
+        if isinstance(doc, dict) and _series_key(doc)[0] in GATE0_BUDGET_LINES
+        and type(doc.get("registration_id")) is str
     }
-    for reg_id in sorted(set(caps or {}) - {r for r in gate0_ids if type(r) is str}):
+    for reg_id in sorted(set(caps or {}) - gate0_ids):
         collection_errors.append(
             _error("invalid_caps", f"no Gate 0 authorization has registration_id {reg_id!r}")
         )
@@ -3337,6 +4467,27 @@ def validate_files(
                     source=label,
                 )])
     _inherit_member_errors(docs, file_results, named)
+    t0: dict[str, Any] | None = None
+    first_line = [
+        (label, doc) for label, doc in parsed_entries
+        if isinstance(doc, dict) and doc.get("budget_line") == "B-01" and _seq_of(doc) is not None
+        and label not in outsiders
+    ] if verify_git_commit and have_repository else []
+    if first_line:
+        trusted = history is not None and not any(
+            "B-01" in violation["lines"] for violation in history["violations"]
+        ) and not any(e["code"] in ("shallow_history", "git_history_error", "commit_not_on_main", "main_ref_missing")
+                      for e in collection_errors)
+        t0 = _gate0_t0(first_line, all_digests, git_infos, approval_codes, root=base_root, trusted=trusted)
+        if t0["status"] == "not_set" and not history["commit_is_main_head"]:
+            t0["status"] = "undetermined"
+
+    corrections = {
+        name
+        for key, members in groups.items() if key[0] == "B-14"
+        for group in authorization_groups(members)
+        for name, _ in group[1:]
+    }
     file_results = [r for r in file_results if r["path"] in named]
     for result in file_results:
         _list_not_checked(
@@ -3344,6 +4495,7 @@ def validate_files(
             git_checked=verify_git_commit,
             records_read=result["path"] in records_read,
             manifest=manifest_state.get(result["path"]),
+            correction=result["path"] in corrections,
         )
         # An older commit, or one main does not have, cannot say what releases money now.
         at_head = history is not None and history["commit_is_main_head"]
@@ -3370,6 +4522,11 @@ def validate_files(
         "max_attempts_m": bound,
         "max_attempts_source": bound_source,
         "history": history,
+        "gate0_t0": t0,
+        "full_limit_roots": sorted(
+            (root for r in file_results for root in r["full_limit_roots"]),
+            key=lambda item: item["billing_scope"],
+        ),
         "not_checked": skipped,
         "files": file_results,
         "collection_errors": collection_errors,
@@ -3549,7 +4706,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="COMMIT",
         help=(
             "Only check that the first-parent history of COMMIT (default: HEAD) never changes, deletes or "
-            "renames an authorization file, anywhere in --repo-root (default: the current directory). "
+            "renames an authorization file, or rewrites a spending record under reports/, anywhere in "
+            "--repo-root (default: the current directory). Also refuse records at COMMIT that no "
+            "authorization file answers for, and rows that cannot be read or added to. "
             "Uses Git only; no network, and the commit need not be on main."
         ),
     )
