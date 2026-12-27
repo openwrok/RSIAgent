@@ -1608,7 +1608,7 @@ class ReauthorizationTests(_RepoCase):
         self.b05_series(self.GOOD_ROWS)
         report = self.assert_accepted()
         effective = {e["authorization_seq"]: e["effective"] for e in report["files"]}
-        self.assertEqual(effective, {1: False, 2: True})
+        self.assertEqual(effective, {1: False, 2: None})  # offline releases nothing
         sources = {e["authorization_seq"]: e["prior_totals_source"] for e in report["files"]}
         self.assertEqual(sources, {1: "first", 2: "dispatch_records"})
 
@@ -2168,7 +2168,7 @@ class RulingDefectTests(_RepoCase):
         newest = self.root / "eval/budget/budget-auth-a1-gold-s2.json"
         code, report = self.scan(str(newest))
         self.assertEqual(code, 0, report)
-        self.assertIs(report["files"][0]["effective"], True)
+        self.assertIsNone(report["files"][0]["effective"])  # not False, but offline cannot say True
         self.assertEqual(report["files"][0]["prior_totals_source"], "dispatch_records")
         report = vba.validate_files([first], price_snapshots=OLD_SNAPSHOTS)
         self.assertIsNone(report["files"][0]["effective"])
@@ -2255,7 +2255,8 @@ class RulingDefectTests(_RepoCase):
         return first, second, caps
 
     def effective_entry(self, report: dict) -> dict:
-        return next(e for e in report["files"] if e["effective"])
+        # Offline, the newest file is the one not ruled out.
+        return next(e for e in report["files"] if e["effective"] is not False)
 
     def test_defect_07_caps_are_not_applied_to_a_superseded_file(self) -> None:
         first, second, caps = self.b01_renewal_with_caps(900_000)
@@ -2408,7 +2409,7 @@ class RepositoryWideTests(_RepoCase):
         self.assertIsNone(report["files"][0]["effective"])
         self.assertIn("effective", report["files"][0]["not_checked"])
         _, report = self.scan(str(forged), str(first))
-        self.assertIs(self.entry(report, self.FIRST)["effective"], True)
+        self.assertIsNone(self.entry(report, self.FIRST)["effective"])  # not superseded by the outsider
         inside = write_json(self.root / "drafts/a.json", make_valid_doc("B-05"))
         first.unlink()
         _, report = self.scan(str(inside))
@@ -3647,7 +3648,7 @@ class CorrectionAndRerunTests(_LedgerCase):
         self.rerun_series(spent=room)
         report = self.assert_accepted()
         newest = next(e for e in report["files"] if e["authorization_seq"] == 2)
-        self.assertIs(newest["effective"], True)
+        self.assertIsNone(newest["effective"])
         self.rerun_series(spent=room + 1)
         self.assert_rejected("cumulative_cap")
 
@@ -3866,6 +3867,19 @@ class EffectiveFileTests(_RepoCase):
             "schema": "rsia.budget_ledger_readout.v1", "budget_line": "B-10", "authorization_seq": 1,
             "authorization_sha256": hashlib.sha256(first.read_bytes()).hexdigest(), "read_at_utc": DEFAULT_TS,
             "roots": [ledger_root("a3:e1", 100)], "settled_usd_micros": 0, "open_reserve_usd_micros": 0})
+
+    def test_only_a_run_that_read_an_approval_says_a_file_is_effective(self) -> None:
+        github = self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.records("reports/budget/B-05", [])
+        self.commit()
+        entry = self.assert_accepted()["files"][0]  # never approved
+        self.assertIsNone(entry["effective"])
+        self.assertLessEqual({"effective", "effective_needs_verify_git_commit"}, set(entry["not_checked"]))
+        self.say(github, ("approve", self.FIRST))
+        entry = self.assert_accepted(self.VERIFY)["files"][0]
+        self.assertIs(entry["effective"], True)
+        self.assertNotIn("effective", entry["not_checked"])
 
     # T0 ----------------------------------------------------------------
     G1 = "eval/gate0/g0-20270115-a/budget-auth-gate0-g0-20270115-a.json"

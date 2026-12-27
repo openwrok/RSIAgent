@@ -21,7 +21,8 @@ registration.
 
 The effective file of a series is the one with the highest authorization_seq; an
 earlier one releases nothing. Only a run with --verify-git-commit also reads the
-owner approval, so only such a run may release money.
+owner approval, so only such a run may release money, and a run without it reports
+effective as null, never true.
 A newer file on main also stops the one before it while it awaits its own
 approval (successor_on_main), so a deleted comment brings no earlier file back.
 
@@ -4524,11 +4525,14 @@ def validate_files(
         )
         # An older commit, or one main does not have, cannot say what releases money now.
         at_head = history is not None and history["commit_is_main_head"]
-        if verify_git_commit and result["effective"] is True and not at_head:
+        if result["effective"] is True and not (verify_git_commit and at_head):
+            # Which file is effective is decided among the approved ones; a run that read no
+            # approval at the head of main cannot say so (plan2:D-79).
             result["effective"] = None
-            result["not_checked"] = sorted(
-                [*result["not_checked"], "effective", "effective_needs_the_head_of_main"]
-            )
+            result["not_checked"] = sorted([
+                *result["not_checked"], "effective",
+                "effective_needs_the_head_of_main" if verify_git_commit else "effective_needs_verify_git_commit",
+            ])
     skipped = []
     if not check_paths:
         skipped.append("canonical_paths")
