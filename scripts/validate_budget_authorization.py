@@ -25,6 +25,8 @@ owner approval, so only such a run may release money, and a run without it repor
 effective as null, never true.
 A newer file on main also stops the one before it while it awaits its own
 approval (successor_on_main), so a deleted comment brings no earlier file back.
+A statement about an authorization path that main lacks refuses that budget line
+in a verifying run (owner_statement_path_not_on_main): main is then out of date.
 
 A revoked file that a later, faultless file supersedes releases nothing: its own
 faults of amount and order are listed (superseded_faults) instead of failing the
@@ -3495,6 +3497,78 @@ def _entered_reading_failures(
     return failures
 
 
+# An authorization path named anywhere in a comment; _canonical_mention sorts out the rest.
+_MENTION_RE = re.compile(r"eval/(?:budget|gate0)/[A-Za-z0-9._/-]*\.json", re.IGNORECASE)
+
+
+def _canonical_mention(path: str) -> str | None:
+    """The path if an authorization file can be stored there, else None."""
+    lowered = path.lower()
+    for rule in BUDGET_LINE_RULES.values():
+        if rule.canonical_filename is not None:
+            stem = re.escape(f"eval/budget/{rule.canonical_filename.removesuffix('.json')}")
+            if re.fullmatch(rf"{stem}(?:-s(?:[2-9]|[1-9][0-9]+))?\.json", lowered):
+                return lowered
+    match = re.fullmatch(
+        r"(?i:eval/gate0)/([^/]+)/(?i:budget-auth-gate0)-\1(?:-s(?:[2-9]|[1-9][0-9]+))?(?i:\.json)", path
+    )
+    return path if match and is_valid_registration_id(match[1]) else None
+
+
+def _paths_missing_from_main(root: Path, main_commit: str) -> list[str]:
+    """Authorization paths the owner made a statement about and this checkout's main lacks.
+
+    Such a main is older than the statement, or the file was taken away. Either
+    way it cannot say which file of that budget line is the newest (plan2:D-79).
+    A statement is an approval, a revocation, or a mistyped one of either.
+    """
+    named: set[str] = set()
+    for item in owner_approval.owner_comments():
+        for found in _MENTION_RE.findall(item.body):
+            path = _canonical_mention(found)
+            if path is not None and owner_approval._concerns(item.body, path):
+                named.add(path)
+    if not named:
+        return []
+    listed = _run_git(root, ["ls-tree", "-r", "-z", "--full-tree", "--name-only", main_commit])
+    if listed.returncode != 0:
+        raise owner_approval.ApprovalError("git_history_error", "the files of main cannot be listed")
+    held = {name.lower() for name in listed.stdout.decode("utf-8", errors="replace").split("\0")}
+    return sorted(path for path in named if path.lower() not in held)
+
+
+def _stale_main_errors(
+    targets: Sequence[Mapping[str, Any]],
+    file_results: Sequence[dict[str, Any]],
+    collection_errors: list[dict[str, Any]],
+    *,
+    root: Path,
+    main_commit: str,
+    full_scan: bool,
+) -> None:
+    """Refuse the files of each budget line about which the owner knows more than main does."""
+    try:
+        missing = _paths_missing_from_main(root, main_commit)
+    except owner_approval.ApprovalError as exc:
+        collection_errors.append(_error(exc.code, str(exc)))
+        return
+    for path in missing:
+        error = _error(
+            "owner_statement_path_not_on_main",
+            f"the owner made a statement about {path}, which main of this checkout does not have; fetch main",
+            source=path,
+        )
+        lines = authorization_lines(path)
+        hit = full_scan
+        for target, result in zip(targets, file_results):
+            if lines & authorization_lines(target["rel"]):
+                result["errors"].append(dict(error, source=result["path"]))
+                result["valid"] = False
+                hit = True
+        if hit:
+            collection_errors.append(error)
+
+
 def _was_approved(root: Path, rel: str, digest: str) -> bool:
     """Whether the owner ever wrote a valid approval of these bytes, whatever was said later."""
     return any(
@@ -4630,6 +4704,12 @@ def validate_files(
             root=base_root if have_repository else None,
             commit_ref=commit_ref, main_ref=main_ref, full_scan=full_scan,
         )
+        if history is not None and history.get("main_commit"):
+            _stale_main_errors(
+                targets, file_results, collection_errors,
+                root=base_root if have_repository else targets[0]["fpath"].resolve().parent,
+                main_commit=history["main_commit"], full_scan=full_scan,
+            )
 
     # A newer file on main stops the one before it, approved or not (plan2:D-79). Until
     # the newer one is approved neither releases anything.
@@ -4997,7 +5077,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--verify-git-commit",
         action="store_true",
-        help="Fail-closed check that each file is cleanly tracked and each effective file is approved by the owner's GitHub comment (a superseded file checked together with the effective one may instead be revoked; that is reported in superseded_approval; a revocation names the path only, not the content, and that a revoked file is not rewritten rests on the history rule), with authorized_at_utc <= commit and approval times. The commit must be on the first-parent chain of --main-ref; a shallow clone is refused, and so is a budget line one of whose authorization files that chain changes, deletes or renames.",
+        help="Fail-closed check that each file is cleanly tracked and each effective file is approved by the owner's GitHub comment (a superseded file checked together with the effective one may instead be revoked; that is reported in superseded_approval; a revocation names the path only, not the content, and that a revoked file is not rewritten rests on the history rule), with authorized_at_utc <= commit and approval times. The commit must be on the first-parent chain of --main-ref; a shallow clone is refused, and so is a budget line one of whose authorization files that chain changes, deletes or renames, or about one of whose authorization paths, absent from --main-ref, the owner made a statement.",
     )
     parser.add_argument(
         "--main-ref",
