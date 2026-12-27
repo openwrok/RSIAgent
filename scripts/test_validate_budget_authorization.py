@@ -5772,5 +5772,52 @@ class RefusedOnEntryTests(_LedgerCase):
         self.assertEqual(report["gate0_t0"]["status"], "undetermined")
 
 
+# ----------------------------------------------------------------------
+# The interface pack's pending item N9-P1: a superseded file's faults, both
+# sides of each entry of its if_revoked block, held by named tests.
+# ----------------------------------------------------------------------
+T_ = "SupersededToleranceTests."
+# if_revoked entry: (a test where it is set aside or allowed, a test where it refuses)
+IF_REVOKED_TESTS = {
+    "funds_spending": (T_ + "test_a_revoked_over_cap_file_is_repaired_by_the_next",
+                       T_ + "test_a_revocation_without_a_next_file_refuses"),
+    "listed_only": (T_ + "test_a_revoked_over_cap_file_is_repaired_by_the_next",
+                    T_ + "test_without_the_revocation_the_fault_refuses"),
+    "conditional price": ("CorrectionLimitTests.test_a_wrong_price_digest_of_an_unused_file_is_corrected",
+                          T_ + "test_a_wrong_price_is_refused_once_anything_was_spent"),
+    "conditional low limit": (T_ + "test_a_low_b14_limit_needs_a_reading_taken_from_the_ledger",
+                              T_ + "test_a_rerun_below_its_original_is_low_though_it_matches_its_supplement"),
+    "still_rejected": (T_ + "test_a_row_that_arrives_late_can_be_told",
+                       T_ + "test_a_removed_row_is_not_tolerated"),
+    "allow_list": (T_ + "test_only_the_listed_faults_are_set_aside",
+                   T_ + "test_only_the_listed_faults_are_set_aside"),
+    "readout_time_and_commit_order": (T_ + "test_a_reading_that_arrives_late_can_be_told",
+                                      T_ + "test_a_late_reading_still_has_to_be_counted"),
+    "checked_file": (T_ + "test_a_row_recorded_too_low_and_made_up_can_be_told",
+                     T_ + "test_offline_the_newest_file_stays_red"),
+    "offline": (T_ + "test_a_revoked_over_cap_file_is_repaired_by_the_next",
+                T_ + "test_offline_the_newest_file_stays_red"),
+}
+
+
+class N9P1CoverageTests(unittest.TestCase):
+    def test_every_entry_of_if_revoked_has_a_passing_and_a_refusing_test(self) -> None:
+        path = VECTOR_DIR.parent / "gate0-registration.delta.json"
+
+        def blocks(value: object) -> list:
+            if isinstance(value, dict):
+                return ([value["if_revoked"]] if "if_revoked" in value else []) + \
+                    [b for v in value.values() for b in blocks(v)]
+            return [b for v in value for b in blocks(v)] if isinstance(value, list) else []
+
+        found, = blocks(json.loads(path.read_text(encoding="utf-8")))
+        entries = set(found) - {"conditional"} | {"conditional price", "conditional low limit"}
+        self.assertEqual(entries, set(IF_REVOKED_TESTS))  # a new entry needs its tests
+        self.assertEqual(len(found["conditional"]), 2)
+        for name in {name for pair in IF_REVOKED_TESTS.values() for name in pair}:
+            owner, test = name.split(".")
+            self.assertTrue(callable(getattr(globals()[owner], test)), name)
+
+
 if __name__ == "__main__":
     unittest.main()
