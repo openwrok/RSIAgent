@@ -829,6 +829,16 @@ def registration_scopes(doc: Any, registration_id: str) -> dict[tuple[str, int, 
     return found
 
 
+def _registration_values(doc: Any, registration_id: str) -> tuple[Any, str] | None:
+    """The scopes and budget block of an original registration; None if they cannot be read."""
+    try:
+        scopes = registration_scopes(doc, registration_id)
+    except _RegistrationError:
+        return None
+    budget = doc.get("budget")
+    return (scopes, json.dumps(budget, sort_keys=True)) if isinstance(budget, dict) else None
+
+
 def renewal_path(
     base_path: str,
     *,
@@ -4641,6 +4651,26 @@ def validate_files(
                             f"{rel} did not hold these bytes when the authorization was committed",
                             source=label,
                         ))
+                    # The file names an original B-14 registration, not its bytes: the scopes and
+                    # budget it is checked against are those that came in with the authorization.
+                    now = registrations.get(reg_id) if is_valid_registration_id(reg_id) else None
+                    if (
+                        supplement is None
+                        and doc.get("budget_line") == "B-14"
+                        and is_valid_registration_id(reg_id)
+                        and not (isinstance(now, dict) and now.get("schema") == META_SUPPLEMENT_SCHEMA)
+                    ):
+                        blob = _git_blob(base_root, then_at, rel)
+                        try:
+                            then = None if blob is None else _registration_values(parse_strict_json(blob), reg_id)
+                        except (UnicodeDecodeError, ValueError, TypeError):
+                            then = None
+                        if then is None or then != _registration_values(now, reg_id):
+                            errors.append(_error(
+                                "registration_late",
+                                f"{rel} did not hold these scopes and budget when the authorization was committed",
+                                source=label,
+                            ))
                     if renewal is not None and renewal.arms_needed is not None:
                         blob = _git_blob(base_root, then_at, rel)
                         try:
