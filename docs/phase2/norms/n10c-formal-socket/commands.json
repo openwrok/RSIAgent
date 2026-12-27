@@ -464,7 +464,8 @@
     "approve": "schemas/approve.response.schema.json"
   },
   "operator_command_codes": [
-    "capacity_conflict"
+    "capacity_conflict",
+    "clock_regressed"
   ],
   "existing_command_value_types": {
     "bootstrap": "schemas/complete-envelope.schema.json#/$defs/object_value",

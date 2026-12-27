@@ -419,3 +419,208 @@ reason = "基准运行的判定名，不在产品接口"
 name = "duplicate_budget_line"
 kind = "governance_script"
 reason = "治理脚本的输出，不在产品接口"
+
+[[exceptions]]
+name = "cancelled_or_uncertain"
+kind = "internal_text"
+reason = "只记在探索派发事实，现行没有对外入口"
+
+[[exceptions]]
+name = "optimization_dispatch_outcome_uncertain"
+kind = "internal_text"
+reason = "只记在探索派发事实，现行没有对外入口"
+
+[[exceptions]]
+name = "exploration_source_closure_changed_after_dispatch"
+kind = "internal_text"
+reason = "只记在探索派发事实，现行没有对外入口"
+
+[[exceptions]]
+name = "exploration_prefix_changed_after_dispatch"
+kind = "internal_text"
+reason = "只记在探索派发事实，现行没有对外入口"
+
+[[exceptions]]
+name = "claim_inputs_changed_after_dispatch"
+kind = "internal_text"
+reason = "只记在探索派发事实，现行没有对外入口"
+
+[[exceptions]]
+name = "recover_target_missing"
+kind = "internal_text"
+reason = "只记在探索派发事实，现行没有对外入口"
+
+[[exceptions]]
+name = "development_evidence_unverified"
+kind = "internal_text"
+reason = "只记在探索派发事实，现行没有对外入口"
+
+[[exceptions]]
+name = "candidate_material_unavailable"
+kind = "internal_text"
+reason = "只记在探索派发事实，现行没有对外入口"
+
+[[exceptions]]
+name = "candidate_observed"
+kind = "internal_text"
+reason = "只记在探索派发事实，现行没有对外入口"
+
+[[exceptions]]
+name = "fixture_evidence_not_accepted"
+kind = "internal_text"
+reason = "只记在探索派发事实，现行没有对外入口"
+
+[[exceptions]]
+name = "development_evidence_rejected"
+kind = "internal_text"
+reason = "只记在探索派发事实，现行没有对外入口"
+
+[[exceptions]]
+name = "legacy_unclassified"
+kind = "result_value"
+reason = "旧记录在审阅视图里的占位值，不是错误"
+
+[[exceptions]]
+name = "stage_plan_unknown"
+kind = "internal_text"
+reason = "阶段计划拒绝名，只记账本行与事件"
+
+[[exceptions]]
+name = "stage_plan_inactive"
+kind = "internal_text"
+reason = "阶段计划拒绝名，只记账本行与事件"
+
+[[exceptions]]
+name = "stage_plan_unallocated"
+kind = "internal_text"
+reason = "阶段计划拒绝名，只记账本行与事件"
+
+[[exceptions]]
+name = "stage_plan_per_call_exceeded"
+kind = "internal_text"
+reason = "阶段计划拒绝名，只记账本行与事件"
+
+[[exceptions]]
+name = "stage_plan_exhausted"
+kind = "internal_text"
+reason = "阶段计划拒绝名，只记账本行与事件"
+
+[[exceptions]]
+name = "stage_plan_e05_ticket_required"
+kind = "internal_text"
+reason = "阶段计划拒绝名，只记账本行与事件"
+
+[[exceptions]]
+name = "root_stopped"
+kind = "internal_text"
+reason = "账本拒绝原因名；套接字停因字段另行取值"
+
+[[exceptions]]
+name = "group_stopped"
+kind = "internal_text"
+reason = "账本拒绝原因名；套接字停因字段另行取值"
+
+[[exceptions]]
+name = "lease_expired"
+kind = "internal_text"
+reason = "账本拒绝原因名；套接字停因字段另行取值"
+
+[[exceptions]]
+name = "root_concurrency_limit"
+kind = "internal_text"
+reason = "账本拒绝原因名，外显时换成别的码"
+
+[[exceptions]]
+name = "root_authorization_missing"
+kind = "internal_text"
+reason = "账本拒绝原因名，外显时换成别的码"
+
+[[exceptions]]
+name = "per_call_cap_exceeded"
+kind = "internal_text"
+reason = "账本拒绝原因名，外显时换成别的码"
+
+[[exceptions]]
+name = "root_budget_exhausted"
+kind = "internal_text"
+reason = "账本拒绝原因名，外显时换成别的码"
+
+[[exceptions]]
+name = "budget_arithmetic_overflow"
+kind = "internal_text"
+reason = "账本拒绝原因名，外显时换成别的码"
+
+[[exceptions]]
+name = "active_lease_capacity"
+kind = "internal_text"
+reason = "账本拒绝原因名，外显时换成别的码"
+
+[[exceptions]]
+name = "unauthorized"
+kind = "internal_text"
+reason = "账本拒绝原因名，外显时换成别的码"
+
+[[exceptions]]
+name = "group_namespace_mismatch"
+kind = "internal_text"
+reason = "账本拒绝原因名，外显时换成别的码"
+
+[[exceptions]]
+name = "invalid_request"
+kind = "internal_text"
+reason = "账本拒绝原因名，外显时换成别的码"
+
+[[exceptions]]
+name = "duplicate_source"
+kind = "internal_text"
+reason = "账本拒绝原因名，外显时换成别的码"
+
+[[exceptions]]
+name = "source_closure_changed"
+kind = "internal_text"
+reason = "账本拒绝原因名，外显时换成别的码"
+
+[[exceptions]]
+name = "replay_envelope_identity_invalid"
+kind = "internal_text"
+reason = "回放读取的诊断串，不出现在对外错误里"
+
+[[exceptions]]
+name = "replay_engine_version_missing"
+kind = "internal_text"
+reason = "回放读取的诊断串，不出现在对外错误里"
+
+[[exceptions]]
+name = "replay_historical_wire_invalid"
+kind = "internal_text"
+reason = "回放读取的诊断串，不出现在对外错误里"
+
+[[exceptions]]
+name = "replay_row_namespace_binding_invalid"
+kind = "internal_text"
+reason = "回放读取的诊断串，不出现在对外错误里"
+
+[[exceptions]]
+name = "replay_static_identity_invalid"
+kind = "internal_text"
+reason = "回放读取的诊断串，不出现在对外错误里"
+
+[[exceptions]]
+name = "replay_record_invalid"
+kind = "internal_text"
+reason = "回放读取的诊断串，不出现在对外错误里"
+
+[[exceptions]]
+name = "replay_current_semantics_invalid"
+kind = "internal_text"
+reason = "回放读取的诊断串，不出现在对外错误里"
+
+[[exceptions]]
+name = "invalid_replay_record"
+kind = "internal_text"
+reason = "回放读取的诊断串，不出现在对外错误里"
+
+[[exceptions]]
+name = "legacy_replay_not_consumable"
+kind = "internal_text"
+reason = "回放读取的诊断串，不出现在对外错误里"
