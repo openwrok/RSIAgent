@@ -26,7 +26,7 @@
     {
       "id": "N9-gate0-registration-delta",
       "path": "gate0-registration.delta.json",
-      "sha256": "8fe5edcc0d7cb70187c663bded6cdf1da178e1e8e4eab95cd5786240fcb0cfcd",
+      "sha256": "da08197f2e02b0befb88089d3293e7a9fd6ea2eb724e9a381c0cb253aa91d269",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
@@ -272,7 +272,7 @@
     {
       "id": "N9-budget-authorization-v",
       "path": "vectors/budget-authorization.json",
-      "sha256": "dcf07d836cc7f66b49eee2f85137ce6d1282b420ec455dbf3d0112f925404efd",
+      "sha256": "4690610a5283d96a55d7caceaadb621643503748e4f472da3c4413c4a3c960e8",
       "anchors": [
         "plan2:D-116",
         "plan2:RV-95",
@@ -421,7 +421,7 @@
       "target_path": "conformance-vectors/p0-9/evidence/dispatch-prior.json",
       "status": "candidate",
       "scope": "indexed",
-      "sha256": "0d1918b2559cfb93d691c31096e4338325f94f96e3fc2fa7826f4f38acd98126"
+      "sha256": "873c69d69d0d8dfe54f96fd40c28a10e802c07a31235e7b8f893050f6576dcc0"
     },
     {
       "id": "N9-ledger-readout-prior-v",

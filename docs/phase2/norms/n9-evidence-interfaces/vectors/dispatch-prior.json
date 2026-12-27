@@ -3,7 +3,7 @@
     "plan2:D-79",
     "plan2:D-121"
   ],
-  "note": "只覆盖执行器平面；未给 arm_run_id 与 request_seq 的旧用例行不核行键。integrity_cases 核整份记录的行完整性，输入形状同 cases；其 failed_check 是细分项名，现行校验器对行完整性各项只报 invalid_dispatch_record，差额行专有的四项（correction_ 开头）还没有核；金额为零与 http_error 两项同时犯时记 correction_terminal_http_error，这两项都先于 correction_target_invalid，correction_key_mismatch 排最后；记录文件缺失见 cases 的 records_missing（现行码 dispatch_records_missing）",
+  "note": "只覆盖执行器平面；未给 arm_run_id 与 request_seq 的旧用例行不核行键。integrity_cases 核整份记录的行完整性，输入形状同 cases；其 failed_check 是细分项名，现行校验器对行完整性各项（含差额行专有、以 correction_ 开头的四项）都只报 invalid_dispatch_record，那四项的名字写在消息开头；金额为零与 http_error 两项同时犯时记 correction_terminal_http_error，这两项都先于 correction_target_invalid，correction_key_mismatch 排最后；记录文件缺失见 cases 的 records_missing（现行码 dispatch_records_missing）",
   "cases": [
     {
       "name": "first_zero",

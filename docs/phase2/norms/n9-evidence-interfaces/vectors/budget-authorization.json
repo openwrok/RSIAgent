@@ -260,7 +260,7 @@
     }
   ],
   "series_e_plane": {
-    "note": "评测器平面的序列：须另读账本读数文件，现行校验器尚未实现，故单列",
+    "note": "评测器平面的序列：须另读账本读数文件，故单列",
     "cases": [
       {
         "name": "eval_plane_with_readout",
@@ -1196,7 +1196,7 @@
     ]
   },
   "billing_scopes_rerun": {
-    "note": "补跑授权的数组形状；现行校验器只认原授权的形状，故单列",
+    "note": "补跑授权的数组形状，与原授权的不同，故单列",
     "cases": [
       {
         "name": "rerun_four",
