@@ -1608,7 +1608,7 @@ class ReauthorizationTests(_RepoCase):
         self.b05_series(self.GOOD_ROWS)
         report = self.assert_accepted()
         effective = {e["authorization_seq"]: e["effective"] for e in report["files"]}
-        self.assertEqual(effective, {1: False, 2: True})
+        self.assertEqual(effective, {1: False, 2: None})  # offline releases nothing
         sources = {e["authorization_seq"]: e["prior_totals_source"] for e in report["files"]}
         self.assertEqual(sources, {1: "first", 2: "dispatch_records"})
 
@@ -2171,7 +2171,7 @@ class RulingDefectTests(_RepoCase):
         newest = self.root / "eval/budget/budget-auth-a1-gold-s2.json"
         code, report = self.scan(str(newest))
         self.assertEqual(code, 0, report)
-        self.assertIs(report["files"][0]["effective"], True)
+        self.assertIsNone(report["files"][0]["effective"])  # not False, but offline cannot say True
         self.assertEqual(report["files"][0]["prior_totals_source"], "dispatch_records")
         report = vba.validate_files([first], price_snapshots=OLD_SNAPSHOTS)
         self.assertIsNone(report["files"][0]["effective"])
@@ -2258,7 +2258,8 @@ class RulingDefectTests(_RepoCase):
         return first, second, caps
 
     def effective_entry(self, report: dict) -> dict:
-        return next(e for e in report["files"] if e["effective"])
+        # Offline, the newest file is the one not ruled out.
+        return next(e for e in report["files"] if e["effective"] is not False)
 
     def test_defect_07_caps_are_not_applied_to_a_superseded_file(self) -> None:
         first, second, caps = self.b01_renewal_with_caps(900_000)
@@ -2411,7 +2412,7 @@ class RepositoryWideTests(_RepoCase):
         self.assertIsNone(report["files"][0]["effective"])
         self.assertIn("effective", report["files"][0]["not_checked"])
         _, report = self.scan(str(forged), str(first))
-        self.assertIs(self.entry(report, self.FIRST)["effective"], True)
+        self.assertIsNone(self.entry(report, self.FIRST)["effective"])  # not superseded by the outsider
         inside = write_json(self.root / "drafts/a.json", make_valid_doc("B-05"))
         first.unlink()
         _, report = self.scan(str(inside))
@@ -3650,7 +3651,7 @@ class CorrectionAndRerunTests(_LedgerCase):
         self.rerun_series(spent=room)
         report = self.assert_accepted()
         newest = next(e for e in report["files"] if e["authorization_seq"] == 2)
-        self.assertIs(newest["effective"], True)
+        self.assertIsNone(newest["effective"])
         self.rerun_series(spent=room + 1)
         self.assert_rejected("cumulative_cap")
 
@@ -3870,6 +3871,19 @@ class EffectiveFileTests(_RepoCase):
             "authorization_sha256": hashlib.sha256(first.read_bytes()).hexdigest(), "read_at_utc": DEFAULT_TS,
             "roots": [ledger_root("a3:e1", 100)], "settled_usd_micros": 0, "open_reserve_usd_micros": 0})
 
+    def test_only_a_run_that_read_an_approval_says_a_file_is_effective(self) -> None:
+        github = self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.records("reports/budget/B-05", [])
+        self.commit()
+        entry = self.assert_accepted()["files"][0]  # never approved
+        self.assertIsNone(entry["effective"])
+        self.assertLessEqual({"effective", "effective_needs_verify_git_commit"}, set(entry["not_checked"]))
+        self.say(github, ("approve", self.FIRST))
+        entry = self.assert_accepted(self.VERIFY)["files"][0]
+        self.assertIs(entry["effective"], True)
+        self.assertNotIn("effective", entry["not_checked"])
+
     # T0 ----------------------------------------------------------------
     G1 = "eval/gate0/g0-20270115-a/budget-auth-gate0-g0-20270115-a.json"
     G2 = "eval/gate0/g0-20270301-b/budget-auth-gate0-g0-20270301-b.json"
@@ -4012,7 +4026,8 @@ class RecordHistoryTests(_LedgerCase):
         self.commit()
         path.write_bytes(path.read_bytes() + b"2\n")
         self.commit()
-        self.assertEqual(self.history(), {self.CODE})
+        # The row so completed is not a record either.
+        self.assertEqual(self.history(), {self.CODE, "invalid_dispatch_record"})
 
     def test_changes_on_a_branch_before_its_merge_do_not_count(self) -> None:
         self.git_repo(None)
@@ -5560,6 +5575,59 @@ class RefusedOnEntryTests(_LedgerCase):
         self.put(make_valid_doc("B-05"))
         self.records(self.ROWS, [row(1, 7)])
         self.assert_accepted()
+
+    def history_of(self) -> set:
+        self.commit()
+        return self.codes(self.scan("--check-history", "HEAD")[1])
+
+    def test_the_history_check_refuses_a_last_row_without_its_newline(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        path = self.records(self.ROWS, [row(1, 7)])
+        self.assertEqual(self.history_of(), set())
+        path.write_bytes(path.read_bytes().rstrip(b"\n"))
+        # Only the last commit counts here, so the history rule itself has nothing to say.
+        self.git("checkout", "-q", "--orphan", "other")
+        self.assertIn("invalid_dispatch_record", self.history_of())
+
+    def test_the_history_check_refuses_records_without_authorization(self) -> None:
+        code_name = "record_without_authorization"
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.put(make_valid_doc("B-10", billing_scope="a3:e1", limit_usd_micros=100))
+        self.records(self.ROWS, [row(1, 7)])
+        empty = self.records("reports/experiments/nobody", [])
+        write_json(self.root / "reports/budget/B-10/ledger-readout-s1.json", {})
+        self.assertEqual(self.history_of(), set())
+        for number, (rel, content) in enumerate((
+            ("reports/experiments/nobody/dispatches.jsonl", [row(1, 7)]),
+            ("reports/gate0/g0-none/dispatches.jsonl", [row(1, 7)]),
+            (f"{self.ROWS}/dispatches.jsonl", [row(1, 7), row(2, 1)]),  # no second file
+            ("reports/budget/B-10/ledger-readout-s2.json", {}),
+            ("reports/budget/B-13/ledger-readout-s1.json", {}),
+            ("reports/experiments/nobody/ledger-readout-s1.json", {}),
+        )):
+            with self.subTest(rel=rel, number=number):
+                self.git("checkout", "-q", "--orphan", f"case{number}")
+                path = self.root / rel
+                held = path.read_bytes() if path.exists() else None
+                if rel.endswith(".jsonl"):
+                    self.records(rel.rsplit("/", 1)[0], content)
+                else:
+                    write_json(path, content)
+                self.assertEqual(self.history_of(), {code_name})
+                if held is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(held)
+        self.assertEqual(empty.read_bytes(), b"")
+
+    def test_the_history_check_reads_the_commit_not_the_working_tree(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.commit()
+        self.records("reports/experiments/nobody", [row(1, 7)])
+        self.assertEqual(self.codes(self.scan("--check-history", "HEAD")[1]), set())
 
     def test_a_part_name_on_a_line_without_parts_is_refused_on_entry(self) -> None:
         self.put(make_valid_doc("B-05"))
