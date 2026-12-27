@@ -26,7 +26,7 @@ mod private;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -517,9 +517,9 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
                 .ok_or_else(|| fail(12, format!("there is no record of {base}/pre")))?,
         ),
     };
-    let (rules, known) = match before {
-        Some(record) => (record.rules, record.paths),
-        None => (Rules::read(&worktree.top)?, Vec::new()),
+    let (rules, known, untracked) = match before {
+        Some(record) => (record.rules, record.paths, record.untracked),
+        None => (Rules::read(&worktree.top)?, Vec::new(), Vec::new()),
     };
 
     let index = worktree.top.join(OsString::from_vec(git.line(&[
@@ -554,6 +554,9 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
     let (temporary, empty_nested) =
         stage_worktree(&worktree.top, &scratch.0, false, &rules, &known)?;
     let tree = temporary.text(&["write-tree"])?;
+    if phase == "post" {
+        refuse_respelled(&temporary, &worktree.top, &known, &untracked)?;
+    }
     let (state_digest, dirty_submodules, nested) =
         worktree_state(&temporary, &worktree.top, &submodules, &scratch.0, &rules)?;
     let ignored = records(&temporary.bytes(&[
@@ -579,6 +582,10 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
             tree: tree.clone(),
             rules,
             paths: records(&listing).map(<[u8]>::to_vec).collect(),
+            // Without the exclude rules: everything on disk.
+            untracked: records(&temporary.bytes(&["ls-files", "-z", "--others"])?)
+                .map(<[u8]>::to_vec)
+                .collect(),
         };
         if !record.create(&recorded)? {
             return Err(fail(11, format!("{base}/pre is already recorded")));
@@ -847,44 +854,162 @@ fn reads_as_git(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b".git") || name.eq_ignore_ascii_case(b"git~1")
 }
 
-/// Fails when one file is staged twice, once under a spelling its directory
-/// does not list: the file system takes the two for one name, and no tree can
-/// say which of them is there.
-fn one_name_per_file(git: &Git, top: &Path) -> Result<(), Failure> {
-    let listing = git.bytes(&["ls-files", "-z"])?;
-    let mut names: BTreeMap<PathBuf, BTreeSet<OsString>> = BTreeMap::new();
-    let mut entries = Vec::new();
-    for path in records(&listing) {
-        let full = top.join(OsStr::from_bytes(path));
-        let Ok(meta) = fs::symlink_metadata(&full) else {
-            continue;
-        };
-        let mut listed = true;
+/// The names in directories of the worktree, as they are listed.
+#[derive(Default)]
+struct Listings(BTreeMap<PathBuf, BTreeSet<OsString>>);
+
+impl Listings {
+    fn of(&mut self, directory: &Path) -> Result<&BTreeSet<OsString>, Failure> {
+        if !self.0.contains_key(directory) {
+            let mut found = BTreeSet::new();
+            match fs::read_dir(directory) {
+                Ok(entries) => {
+                    for entry in entries {
+                        found.insert(entry.map_err(io)?.file_name());
+                    }
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+                Err(e) => return Err(io(e)),
+            }
+            self.0.insert(directory.to_path_buf(), found);
+        }
+        Ok(&self.0[directory])
+    }
+
+    /// The first part of `path` that its directory does not list as spelled,
+    /// with that directory.
+    fn unlisted<'a>(
+        &mut self,
+        top: &Path,
+        path: &'a [u8],
+    ) -> Result<Option<(PathBuf, &'a OsStr)>, Failure> {
         let mut directory = top.to_path_buf();
         for part in Path::new(OsStr::from_bytes(path)) {
-            if !names.contains_key(&directory) {
-                let mut found = BTreeSet::new();
-                for entry in fs::read_dir(&directory).map_err(io)? {
-                    found.insert(entry.map_err(io)?.file_name());
-                }
-                names.insert(directory.clone(), found);
+            if !self.of(&directory)?.contains(part) {
+                return Ok(Some((directory, part)));
             }
-            listed &= names[&directory].contains(part);
             directory.push(part);
         }
-        entries.push((path, (meta.dev(), meta.ino()), listed));
+        Ok(None)
+    }
+}
+
+/// A name as a file system that takes no notice of case may see it.
+fn folded(name: &[u8]) -> String {
+    String::from_utf8_lossy(name).to_lowercase()
+}
+
+/// A listed name that differs from `name` only in case.
+fn other_spelling<'a>(listed: &'a BTreeSet<OsString>, name: &OsStr) -> Option<&'a OsString> {
+    let fold = folded(name.as_bytes());
+    listed
+        .iter()
+        .find(|n| *n != name && folded(n.as_bytes()) == fold)
+}
+
+fn one_file(meta: &fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+fn recorded_otherwise(path: &[u8]) -> Failure {
+    fail(
+        1,
+        format!(
+            "{}: recorded under another spelling than the one on disk, \
+             which the file system takes for the same name",
+            String::from_utf8_lossy(path)
+        ),
+    )
+}
+
+/// Fails when a staged path is not spelled as on disk, as happens where the
+/// file system takes two spellings for one name: the file is staged twice, or
+/// the directory lists a name that differs only in case. No tree can say which
+/// of them is there.
+fn one_name_per_file(git: &Git, top: &Path) -> Result<(), Failure> {
+    let listing = git.bytes(&["ls-files", "-z"])?;
+    let mut listings = Listings::default();
+    let mut entries = Vec::new();
+    for path in records(&listing) {
+        let Ok(meta) = fs::symlink_metadata(top.join(OsStr::from_bytes(path))) else {
+            continue;
+        };
+        let unlisted = listings.unlisted(top, path)?;
+        if let Some((directory, part)) = &unlisted
+            && other_spelling(listings.of(directory)?, part).is_some()
+        {
+            return Err(recorded_otherwise(path));
+        }
+        entries.push((path, one_file(&meta), unlisted.is_none()));
     }
     match second_spelling(&entries) {
-        Some(path) => Err(fail(
+        Some(path) => Err(recorded_otherwise(path)),
+        None => Ok(()),
+    }
+}
+
+/// Fails when a file the tree of `pre` left out is gone under its name and a
+/// new path differs from it only in case, or is the same file: the turn would
+/// seem to have made a file that was there before it, and undoing the turn
+/// would delete it. `paths` and `untracked` are the names there at `pre`.
+fn refuse_respelled(
+    git: &Git,
+    top: &Path,
+    paths: &[Vec<u8>],
+    untracked: &[Vec<u8>],
+) -> Result<(), Failure> {
+    let listing = git.bytes(&["ls-files", "-z"])?;
+    let before: BTreeSet<&[u8]> = paths.iter().chain(untracked).map(Vec::as_slice).collect();
+    let new: Vec<&[u8]> = records(&listing).filter(|p| !before.contains(p)).collect();
+    match respelled(top, paths, untracked, &new)? {
+        Some((new, old)) => Err(fail(
             1,
             format!(
-                "{}: recorded under another spelling than the one on disk, \
-                 which the file system takes for the same name",
-                String::from_utf8_lossy(path)
+                "{} may be {}, which was there before the turn and is in no tree",
+                String::from_utf8_lossy(new),
+                String::from_utf8_lossy(old)
             ),
         )),
         None => Ok(()),
     }
+}
+
+/// Two paths that seem to name one file: the new one, then the old.
+type Pair<'a> = (&'a [u8], &'a [u8]);
+
+/// The first of `new` that stands for a path left out of the `pre` tree, and
+/// that path.
+fn respelled<'a>(
+    top: &Path,
+    paths: &[Vec<u8>],
+    untracked: &'a [Vec<u8>],
+    new: &[&'a [u8]],
+) -> Result<Option<Pair<'a>>, Failure> {
+    if new.is_empty() {
+        return Ok(None);
+    }
+    let in_tree: BTreeSet<&[u8]> = paths.iter().map(Vec::as_slice).collect();
+    let mut listings = Listings::default();
+    let (mut folds, mut files) = (BTreeMap::new(), BTreeMap::new());
+    for old in untracked.iter().map(Vec::as_slice) {
+        if in_tree.contains(old) || listings.unlisted(top, old)?.is_none() {
+            continue;
+        }
+        folds.insert(folded(old), old);
+        // Still reached by its old name: the file system takes it for another.
+        if let Ok(meta) = fs::symlink_metadata(top.join(OsStr::from_bytes(old))) {
+            files.insert(one_file(&meta), old);
+        }
+    }
+    for path in new {
+        let same = fs::symlink_metadata(top.join(OsStr::from_bytes(path)))
+            .ok()
+            .and_then(|meta| files.get(&one_file(&meta)));
+        if let Some(old) = folds.get(&folded(path)).or(same) {
+            return Ok(Some((path, old)));
+        }
+    }
+    Ok(None)
 }
 
 /// The first unlisted path that names the same file as another one. Entries are
@@ -1114,7 +1239,20 @@ fn differing_objects(
 
 #[cfg(test)]
 mod tests {
-    use super::{reads_as_git, second_spelling};
+    use std::collections::BTreeSet;
+    use std::ffi::{OsStr, OsString};
+
+    use super::{other_spelling, reads_as_git, second_spelling};
+
+    #[test]
+    fn a_listed_name_that_differs_only_in_case_is_found() {
+        let listed: BTreeSet<OsString> = ["README", "caf\u{e9}"].map(OsString::from).into();
+        let find = |name: &str| other_spelling(&listed, OsStr::new(name));
+        assert_eq!(find("Readme"), Some(&OsString::from("README")));
+        assert_eq!(find("README"), None);
+        // Another normalization of a name is not another case of it.
+        assert_eq!(find("cafe\u{301}"), None);
+    }
 
     #[test]
     fn a_file_staged_under_two_spellings_is_found() {

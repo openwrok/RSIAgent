@@ -275,6 +275,9 @@ pub(super) struct Record {
     pub(super) rules: Rules,
     /// Every path of the tree.
     pub(super) paths: Vec<Vec<u8>>,
+    /// Every path that was on disk and is not in the tree; a repository left
+    /// out as a whole ends in `/`.
+    pub(super) untracked: Vec<Vec<u8>>,
 }
 
 impl Record {
@@ -284,14 +287,15 @@ impl Record {
 
     /// Writes the record of one turn; an existing one is never replaced.
     pub(super) fn create(&self, path: &Path) -> Result<bool, Failure> {
-        let paths: Vec<String> = self.paths.iter().map(|p| to_hex(p)).collect();
+        let list = |paths: &[Vec<u8>]| paths.iter().map(|p| to_hex(p)).collect::<Vec<_>>();
         let text = json!({
             "tree": self.tree,
             "format": self.rules.format,
             "core": self.rules.core,
             "exclude": to_hex(&self.rules.exclude),
             "global": to_hex(&self.rules.global),
-            "paths": paths,
+            "paths": list(&self.paths),
+            "untracked": list(&self.untracked),
         })
         .to_string();
         let partial = path.with_extension(random_name()?);
@@ -314,6 +318,9 @@ impl Record {
         let parse = || -> Option<Record> {
             let value: Value = serde_json::from_slice(&bytes).ok()?;
             let text = |name: &str| value[name].as_str().map(str::to_string);
+            let list = |name: &str| -> Option<Vec<Vec<u8>>> {
+                value[name].as_array()?.iter().map(from_hex).collect()
+            };
             Some(Record {
                 tree: text("tree")?,
                 rules: Rules {
@@ -322,11 +329,8 @@ impl Record {
                     exclude: from_hex(&value["exclude"])?,
                     global: from_hex(&value["global"])?,
                 },
-                paths: value["paths"]
-                    .as_array()?
-                    .iter()
-                    .map(from_hex)
-                    .collect::<Option<_>>()?,
+                paths: list("paths")?,
+                untracked: list("untracked")?,
             })
         };
         parse()

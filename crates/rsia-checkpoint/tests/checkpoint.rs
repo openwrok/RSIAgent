@@ -793,3 +793,45 @@ fn a_file_named_like_the_git_directory_is_refused_with_the_reason() {
         "{message}"
     );
 }
+
+#[test]
+fn an_ignored_file_renamed_only_in_case_is_not_taken_for_a_new_file() {
+    let repo = Repo::new();
+    repo.write(".git/info/exclude", b"secret.env\nDir/key\n");
+    repo.write("secret.env", b"the user's\n");
+    repo.write("Dir/key", b"the user's\n");
+    for (turn, from, to) in [("0", "secret.env", "SECRET.ENV"), ("1", "Dir", "dir")] {
+        repo.captured("capture-pre", turn);
+        fs::rename(repo.root.join(from), repo.root.join(to)).unwrap();
+        let (code, out) = repo.capture("capture-post", turn);
+        assert_eq!(code, 1, "{out}");
+        let post = format!("refs/rsia/checkpoints/run-1/step/{turn}/post");
+        assert_eq!(repo.git(&["for-each-ref", &post]), "");
+    }
+}
+
+#[test]
+fn a_file_staged_under_two_names_fails_the_capture() {
+    let repo = Repo::new();
+    repo.write("d/inner", b"x\n");
+    // A second spelling of `a.txt` that no directory lists, put into what the
+    // temporary index answers: a file system that folds case does this itself.
+    let found = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let git = String::from_utf8(found.stdout).unwrap();
+    let bin = repo.base.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\n'{git}' \"$@\" || exit\ncase \"$GIT_INDEX_FILE $*\" in ?*' ls-files -z') printf 'd/../a.txt\\0';; esac\n",
+        git = git.trim(),
+    );
+    fs::write(bin.join("git"), script).unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+    let (code, out) = run_at(&repo.root, &turn_args("capture-pre"), &[("PATH", &path)]);
+    assert_eq!(code, 1, "{out}");
+}
