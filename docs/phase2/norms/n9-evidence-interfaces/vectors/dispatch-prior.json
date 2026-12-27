@@ -558,6 +558,98 @@
         "accepted": false,
         "failed_check": "series_mismatch"
       }
+    },
+    {
+      "name": "correction_of_reserve_row",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 0,
+        "declared_open_reserve": 100,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": [
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "arm_run_id": "22222222222222222222222222222222",
+            "attempt_no": 0,
+            "request_seq": 0,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 30,
+            "settled_by": "reserve",
+            "terminal_reason": "usage_incomplete"
+          },
+          {
+            "arm_run_id": "22222222222222222222222222222222",
+            "attempt_no": 0,
+            "request_seq": 1,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 70,
+            "settled_by": "reserve",
+            "terminal_reason": "usage_incomplete",
+            "corrects_request_seq": 0
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": true,
+        "failed_check": null
+      }
+    },
+    {
+      "name": "correction_of_http_error_row",
+      "input": {
+        "target_seq": 2,
+        "declared_settled": 50,
+        "declared_open_reserve": 0,
+        "previous_file_settled": 0,
+        "parts_by_seq": {
+          "1": [
+            "canary"
+          ],
+          "2": [
+            "canary",
+            "main"
+          ]
+        },
+        "prior_dispatches": [
+          {
+            "arm_run_id": "22222222222222222222222222222222",
+            "attempt_no": 0,
+            "request_seq": 0,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 0,
+            "settled_by": "usage",
+            "terminal_reason": "http_error"
+          },
+          {
+            "arm_run_id": "22222222222222222222222222222222",
+            "attempt_no": 0,
+            "request_seq": 1,
+            "authorization_seq": 1,
+            "part": "canary",
+            "settled_usd_micros": 50,
+            "settled_by": "usage",
+            "terminal_reason": "completed",
+            "corrects_request_seq": 0
+          }
+        ],
+        "same_series": true
+      },
+      "expected": {
+        "accepted": true,
+        "failed_check": null
+      }
     }
   ],
   "integrity_cases": [

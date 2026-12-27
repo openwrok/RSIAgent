@@ -174,12 +174,13 @@
       },
       "sources": {
         "records": [
-          "PersistentRelease 发布链"
+          "PersistentRelease 发布记录"
         ]
       },
       "read_bound": {
-        "nodes_per_pointer": 200
+        "rows": 1000
       },
+      "x-read": "按主键区间读一次，各指针合用，不沿链走；取 state 为 rolled_back 者，按 expected_pointer_epoch 从大到小（同值时 id 小者在前）留前 64 条；有行未读到时本 kind 进 truncated_kinds",
       "subject_id": "<profile_id>",
       "occurrence": "<release_id>",
       "since_ms_from": null

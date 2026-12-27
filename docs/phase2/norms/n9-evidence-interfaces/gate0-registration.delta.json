@@ -651,7 +651,7 @@
           },
           {
             "id": "single_effective",
-            "rule": "只在经 owner 批准的文件里选有效份，取 authorization_seq 最大者；新份未获批准时前一份照常有效，批准新份即关闭前份；有效份一旦撤销，不回退到任何更早的份"
+            "rule": "只在经 owner 批准的文件里选有效份，取 authorization_seq 最大者；批准新份即关闭前份；前份为给新份取数而停发后不得续发，最迟新份进 main 时必须停发，新份未批准期间本序列没有可派发的授权；新份弃用就另出下一份并重新取数；有效份一旦撤销，不回退到任何更早的份"
           },
           {
             "id": "seq_contiguous",
@@ -687,7 +687,8 @@
               "missing": "reject",
               "only_one_authorization": "不需要读数"
             },
-            "not_below_previous": "prior_settled_usd_micros"
+            "not_below_previous": "prior_settled_usd_micros",
+            "not_below_previous_exception": "前一份已撤销且它自填的累计额有误时，改同更早那些累计额无误的份相比"
           },
           {
             "id": "cumulative_cap",
@@ -840,7 +841,25 @@
         "branch_changes_before_merge": "不计",
         "superseded_files": {
           "approval_state": "每一份被取代的文件须处于已批准或已撤销",
-          "if_revoked": "已撤销的份，不再检查其授权时间与价格来源入库的先后"
+          "if_revoked": {
+            "funds_spending": false,
+            "listed_only": "该份自身在金额、时间、入库次序方面的错误只记入结果，后续各份不因此被拒",
+            "conditional": [
+              {
+                "error": "price_snapshot_sha256 或价格档不对",
+                "allowed_only_if": "它名下派发行为零且读数两项合计皆 0；被更正份无读数，记“未核”，靠更正份首次做根授权是否冲突来发现"
+              },
+              {
+                "error": "E 平面上限不足 1，或比所引登记定的值低",
+                "allowed_only_if": "读数里每个根的 basis 都是 ledger 且 limit_amend_count 为 0"
+              }
+            ],
+            "still_rejected": "上列条件不满足，或账本读数或派发记录有错，或格式、登记、序号位置、分项名、计费域有错：判拒并上报裁决",
+            "allow_list": "可放过的错误只限校验器内写死的清单，清单之外（含日后新增）一律判拒；改清单按 plan2:D-117",
+            "readout_time_and_commit_order": "仅拿被核的那一份来比",
+            "checked_file": "被核份本身须全部过关，累计额按派发记录或读数复算吻合；超支如实计入，上限不因之抬高；上限填错的份，不得作为补跑额的来源",
+            "offline": "查不到撤销行时，把被取代份的这些错误列出并记“未核”，不能凭此放行花费"
+          }
         },
         "exemption": null
       },
@@ -859,6 +878,30 @@
       "required": {
         "rule": "校验器按登记号自行取快照并计算摘要",
         "see": "n9-evidence-interfaces/schemas/budget-authorization-reauth.schema.json#/x-price-snapshot"
+      },
+      "status": "required",
+      "anchors": [
+        "plan2:D-121"
+      ],
+      "scope": "indexed"
+    },
+    {
+      "id": "B-14t",
+      "file": "scripts/validate_budget_authorization.py",
+      "source": [],
+      "current": "不核派发记录与账本读数的历史",
+      "required": {
+        "walk": "main 第一父链",
+        "dispatch_records": "进了 main 就只能往末尾添行，禁止删除与改名",
+        "ledger_readouts": "进了 main 就冻结：内容、存在、文件名都不得动",
+        "also_checked_by_spending_run": true,
+        "on_fail": "reject_and_escalate",
+        "excused_by_revocation": false,
+        "counted_as_commit_order_error": false,
+        "wrong_dispatch_record": {
+          "see": "n9-evidence-interfaces/schemas/dispatch-record.schema.json"
+        },
+        "wrong_readout_or_unfixable": "escalate"
       },
       "status": "required",
       "anchors": [

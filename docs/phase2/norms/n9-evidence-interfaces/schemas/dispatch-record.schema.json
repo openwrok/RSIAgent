@@ -61,6 +61,11 @@
       "type": "integer",
       "minimum": 1,
       "x-note": "放行该请求的授权序号"
+    },
+    "corrects_request_seq": {
+      "type": "integer",
+      "minimum": 0,
+      "x-note": "只有补记差额的行带它，值为被补那一行的 request_seq"
     }
   },
   "x-file": "dispatches.jsonl",
@@ -172,6 +177,9 @@
     "每个 arm_run_id 的 request_seq 自 0 起无间断；其各行 attempt_no 一致",
     "键重复、断号、authorization_seq 找不到授权文件：整份判拒，不去重也不重复计",
     "一行未发过的授权，对应目录仍须有零行的 dispatches.jsonl；文件缺失判拒",
-    "part 须属于放行该行的授权分项；不分项写 null，键保留"
+    "part 须属于放行该行的授权分项；不分项写 null，键保留",
+    "记错了不动旧行，只在文件末尾追加新行；漏掉的请求按实情补一行，request_seq 顺着该 arm_run_id 已有的最大号往下编",
+    "金额记少时追加差额行：带 corrects_request_seq，request_seq 同样续编，别的键抄原行；原行 terminal_reason 为 http_error 时，差额行改用 settled_by=usage、terminal_reason=completed",
+    "金额记多的仍按原数合计，不做冲减；追加行也纠不过来的交裁决"
   ]
 }

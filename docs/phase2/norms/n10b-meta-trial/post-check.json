@@ -17,7 +17,11 @@
     "any_item_fails": "未按登记执行",
     "backup_or_record_unreadable": "未能核对",
     "either_counts_as": "不通过，该位置不可比",
-    "backup_taken_before_read_holdout": "未能核对"
+    "backup_taken_before_read_holdout": "未能核对",
+    "failed_position_values": {
+      "when": "某流程事后核对未过，而它 random、evolving 两组的第 3 轮留出记录已经齐读",
+      "report": "计入题数与 d 之和照算并单列，不并入 S"
+    }
   },
   "items": [
     {
@@ -166,7 +170,7 @@
     "checks": [
       {
         "n": 1,
-        "check": "字段 registration_sha256 与登记文件字节算出的摘要相同"
+        "check": "字段 registration_sha256 等于 SHA-256(JCS(登记文件))"
       },
       {
         "n": 2,
@@ -190,6 +194,21 @@
         "cluster_id"
       ]
     },
-    "backup": "含三条流程的全部切片；种子公开之前不入库、不附在报告里"
+    "backup": "含三条流程的全部切片；种子公开之前不入库、不附在报告里",
+    "precheck": {
+      "applies_to": "付费小试的每条流程",
+      "when": "提交 open_trial 之前",
+      "same_script": true,
+      "inputs": [
+        "准备提交的请求体",
+        "登记文件"
+      ],
+      "reads_database_or_backup": false,
+      "checks": "与 checks 三点相同；要用到的两个摘要由请求体现算",
+      "rerun_stream": "取哪份登记文件照 rerun_stream",
+      "on_mismatch": "先不提交，改好后再比",
+      "output": "限制同 output",
+      "replaces_post_check": false
+    }
   }
 }

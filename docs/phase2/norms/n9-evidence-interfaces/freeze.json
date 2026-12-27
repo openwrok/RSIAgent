@@ -4,8 +4,8 @@
   "ruling_note": "ruled 表示条文未写明，按授权裁决定稿，尚未并入规范",
   "source": {
     "spec_sha256": [
-      "f8de8e7302562d7f9d9daad51ad0f488c923dfa8f2c45f7091abfc888dab0b24",
-      "37d052c5474615de52d638acb7107a9a3860ae4ae26ea9cf1b4da16173c1d5b8"
+      "21616345bede5a9bf3cd8189efd348c0fe17c645e84853bd3a9cc6be8122650f",
+      "8c2f52ff6c61dea925fc2a14c075bd55add90323346b3e812d6c4ec4bc31aa52"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -26,7 +26,7 @@
     {
       "id": "N9-gate0-registration-delta",
       "path": "gate0-registration.delta.json",
-      "sha256": "5eb3d0a1fedbedea861b6a332ba5bc94215d02e4324c95285e31997b9cf2c750",
+      "sha256": "57b066c5d27a63bca1cd62fd9c429e414cba36cce0797364e487086b0be98144",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
@@ -86,7 +86,7 @@
     {
       "id": "N9-budget-authorization-reauth-schema",
       "path": "schemas/budget-authorization-reauth.schema.json",
-      "sha256": "e914dad11f25e09bf04e2bde7c61979bb1bd7ad57682a95a9e88bb20325cb2ea",
+      "sha256": "69f22e2090e409d80ab7d38d0d9c8486a6e97730c688b61cef28ee6db98f7707",
       "anchors": [
         "plan2:D-79",
         "plan2:D-116",
@@ -101,7 +101,7 @@
     {
       "id": "N9-budget-ledger-readout-schema",
       "path": "schemas/budget-ledger-readout.schema.json",
-      "sha256": "cc500de080d829795ea5d08b234155b2cf00459cbc0e850cf25ec7109a634d68",
+      "sha256": "04e9e2bd49c06dfbd6fc871cf56c3ce7175d2e34231cac22533b5022a1c59935",
       "anchors": [
         "plan2:D-121",
         "plan2:D-79"
@@ -113,7 +113,7 @@
     {
       "id": "N9-dispatch-record-schema",
       "path": "schemas/dispatch-record.schema.json",
-      "sha256": "da6962cb070dec09e2056808c1161274c19523dcbdf352e6b45d873611751958",
+      "sha256": "a151047cd9753e37769823ca670e85161cd76937790134b21a49726a82df2452",
       "anchors": [
         "plan2:D-116",
         "plan2:RV-101",
@@ -194,7 +194,7 @@
     {
       "id": "N9-outcome-row-l1l2-schema",
       "path": "schemas/outcome-row-l1l2.schema.json",
-      "sha256": "a1fe296e943dd5e29994818d0534cbb4eb7b2fbf6928db44cbaf9f17a4cdef78",
+      "sha256": "3e3fe789c83859bb141a1c614296fc5da8bf0321b27904446187adf6c62f6daa",
       "anchors": [
         "plan2:RV-101",
         "plan2:D-105"
@@ -207,7 +207,7 @@
     {
       "id": "N9-outcome-row-schema",
       "path": "schemas/outcome-row.schema.json",
-      "sha256": "9a01462620568b3c2ac62c907bdec954e40d510ea4ca5fa30658b1f0c6ec8ba7",
+      "sha256": "7377af8017b4aa8b34c7231737d55053da962aab2f07fe6e7a15ea8634ef57e2",
       "anchors": [
         "plan2:D-116",
         "plan2:D-105",
@@ -421,7 +421,7 @@
       "target_path": "conformance-vectors/p0-9/evidence/dispatch-prior.json",
       "status": "candidate",
       "scope": "indexed",
-      "sha256": "5bd51a94dfcc40ee92a75de17df631d37e5f73f66d5babaf13e1b37eebdd034c"
+      "sha256": "ca0c71b29faf02485c29dc242b37ef3f8d2a716026f567a69f1d3dba59cf02a6"
     },
     {
       "id": "N9-ledger-readout-prior-v",
