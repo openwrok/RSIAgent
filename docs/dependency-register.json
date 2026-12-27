@@ -373,13 +373,13 @@
     },
     {
       "alternative": "SQLx has no public safe setter on its handle; direct FFI is forbidden; existing read-only-WAL permissions cover only a limited source subset.",
-      "checksum": "7753b721174eb8ff87a9a0e799e2d7bc3749323e773db92e0984debb00019d6e",
+      "checksum": "da9bba6f3506135e120a6586df05be18b48d18896600646a4bec8f993d91a594",
       "consumers": [
         {
           "alias": "rusqlite",
           "declaration": {
             "default-features": false,
-            "version": "=0.32.1"
+            "version": "=0.41.1"
           },
           "default_features": false,
           "features": [],
@@ -393,7 +393,7 @@
       "name": "rusqlite",
       "purpose": "Safe SQLite NO_CKPT_ON_CLOSE configuration for a future AG132 independent read-only source connection; no production floor or reader wiring.",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.32.1"
+      "version": "0.41.1"
     },
     {
       "alternative": "Use a separately reviewed safe platform filesystem and process-identity adapter.",
@@ -705,7 +705,7 @@
     },
     {
       "alternative": "Use rusqlite plus explicit asynchronous scheduling and migration validation.",
-      "checksum": "1fefb893899429669dcdd979aff487bd78f4064e5e7907e4269081e0ef7d97dc",
+      "checksum": "edb1dddfbdfe5fb99dba0541a87b2edb8adbd59e45815db22d32d4fbbb8813dd",
       "consumers": [
         {
           "alias": "sqlx",
@@ -717,7 +717,8 @@
             "macros",
             "migrate",
             "runtime-tokio",
-            "sqlite"
+            "sqlite-bundled",
+            "sqlite-unlock-notify"
           ],
           "kind": "regular",
           "manifest": "crates/evo-storage/Cargo.toml",
@@ -726,11 +727,12 @@
             "default-features": false,
             "features": [
               "runtime-tokio",
-              "sqlite",
+              "sqlite-bundled",
+              "sqlite-unlock-notify",
               "migrate",
               "macros"
             ],
-            "version": "=0.8.6"
+            "version": "=0.9.1"
           }
         }
       ],
@@ -738,7 +740,7 @@
       "name": "sqlx",
       "purpose": "Asynchronous SQLite access and fixed migrations.",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.8.6"
+      "version": "0.9.1"
     },
     {
       "alternative": "Use explicit temporary-directory ownership and cleanup guards.",
@@ -1219,9 +1221,9 @@
     }
   ],
   "inputs": {
-    "cargo_lock_sha256": "fce1701589aa5bd3b4b71103fef8762d65672db9ee64ca899b0eb45a154e6f0c",
+    "cargo_lock_sha256": "60ef16ccc61d1c9f17fadb8e3105f7fa39efcb93471f06f64d2e32e4b5ed72f3",
     "manifests": {
-      "Cargo.toml": "e6db7536f8be24434ed6cc426cc384b0a5bd5015d37521c5962a140d99e33be9",
+      "Cargo.toml": "55d5bea9dd24ae7ab072117849976d0bf124f72c75e31949f64404e2eb3d7fe8",
       "apps/rsia/Cargo.toml": "f7a01045b14b22b99d6f1b0d442013ff836392a159226613f8fa21674935bc46",
       "crates/evo-bridge/Cargo.toml": "d791cfe5fad07b57f25e1f93e5f9cf9ec7457e7624bd4f71e0dd1b2b30e13d59",
       "crates/evo-core/Cargo.toml": "1e53067bdd36e742e729d53b757c090df1ee30b599da58627dcfd1f471fad371",
@@ -1229,7 +1231,7 @@
       "crates/evo-http/Cargo.toml": "d75104c7dc6eb959f820df2c40e5d470166fe003fc2d4cdd3086bf90f463dc68",
       "crates/evo-mcp/Cargo.toml": "733aa65f247ea23431aa5da8accf0f7cd02144d4dd3be7d5282b0caf9614d0bf",
       "crates/evo-mcp-schema/Cargo.toml": "b935cfb2c1420fc0cc9cde2f3f4863513de512a0da9586f9c7aaac224fda31aa",
-      "crates/evo-storage/Cargo.toml": "ae3380bbfef2ff9b6f215d1d182e39c6c931f45b838b2126e3f5de3f7a89e7b7",
+      "crates/evo-storage/Cargo.toml": "c6832792847ef69c11cfbd3991cd5c17a03e62f6772a9730306793acf29f2dca",
       "crates/rsia-checkpoint/Cargo.toml": "ca80ff8f01bf54625313e5a4c8199127cb2a278ea435180f8fb069c7f0c2ef1f"
     }
   },
@@ -1450,13 +1452,13 @@
       "version": "0.2.0"
     }
   ],
-  "inventory_sha256": "55d1d8fbe831b556537e927027a4de5da63802833c0b33ef64fac41b0973328a",
+  "inventory_sha256": "6c657f61c32c87a3c85e55ee1e46e14a51924b5cf9332cb334fb588caec7a848",
   "legacy_license_exceptions": {
     "Apache-2.0/MIT": [
       {
-        "checksum": "da0e4dd2a88388a1f4ccc7c9ce104604dab68d9f408dc34cd45823d5a9069095",
+        "checksum": "5e139bc46ca777eb5efaf62df0ab8cc5fd400866427e56c68b22e414e53bd3be",
         "name": "flume",
-        "version": "0.11.1"
+        "version": "0.12.0"
       }
     ],
     "MIT/Apache-2.0": [
