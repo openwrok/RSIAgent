@@ -4591,6 +4591,50 @@ class SupersededToleranceTests(_LedgerCase):
         self.assertFalse(entry["valid"])
         self.assertIn("billing_scope_split_mismatch", [error["code"] for error in entry["errors"]])
 
+    def test_a_b14_limit_above_the_registration_is_listed_without_ledger_conditions(self) -> None:
+        cases = CorrectionAndRerunTests("test_correction_faults")
+        cases.setUp()
+        self.addCleanup(cases.doCleanups)
+        github = cases.git_repo(None)
+        first = cases.first(limit_usd_micros=250_000_001)
+        roots = cases.roots(5)
+        roots[0]["limit_amend_count"] = 1  # a low limit would refuse on this reading
+        cases.reading(first, roots, settled=5, open_reserve=0)
+        smaller = dict(meta_registration("a4-b", "a4b"), budget=meta_budget(216_000_000, 31_000_000))
+        write_jcs(cases.root / "eval/registrations/a4-b.json", smaller)  # leaves room for what was spent
+        following = dict(registration_id="a4-b", billing_scopes=scope_items(216_000_000, 31_000_000, "a4b"),
+                         parts=parts_of(search=216_000_000, holdout_meta=31_000_000), limit_usd_micros=247_000_000)
+        second = cases.put(cases.renew(first, "B-14", 2, settled=5, **following), renewal=True)
+        cases.commit()
+        rels = [path.relative_to(cases.root).as_posix() for path in (first, second)]
+        verbs = (("revoke", rels[0]), ("approve", rels[1]))
+        self.say.__func__(cases, github, *verbs)
+        report = cases.assert_accepted(self.VERIFY)
+        found, = report["superseded_faults"]
+        self.assertEqual((found["path"], found["spent_usd_micros"]), (rels[0], 5))
+        self.assertEqual(found["codes"], ["limit_exceeds_line_cap"])
+        # What was spent under it still counts.
+        cases.put(cases.renew(first, "B-14", 2, settled=0, **following), renewal=True)
+        cases.commit()
+        self.say.__func__(cases, github, *verbs)
+        cases.assert_rejected("ledger_prior_totals", self.VERIFY)
+
+    def test_a_rerun_may_not_copy_a_revoked_limit_above_the_registration(self) -> None:
+        cases = CorrectionAndRerunTests("test_correction_faults")
+        cases.setUp()
+        self.addCleanup(cases.doCleanups)
+        github = cases.git_repo(None)
+        first = cases.first(limit_usd_micros=250_000_001)
+        cases.reading(first, cases.roots(), settled=0, open_reserve=0)
+        cases.commit()
+        cases.supplement()
+        second = cases.rerun(first)
+        cases.commit()
+        rels = [path.relative_to(cases.root).as_posix() for path in (first, second)]
+        self.say.__func__(cases, github, ("revoke", rels[0]), ("approve", rels[1]))
+        report = cases.assert_rejected("supplement_registration_not_authorizable", self.VERIFY)
+        self.assertFalse(self.entry(report, rels[1])["valid"])
+
     def test_a_faulty_original_is_not_copied_by_a_rerun(self) -> None:
         cases = CorrectionAndRerunTests("test_correction_faults")
         cases.setUp()
@@ -4872,6 +4916,9 @@ VECTOR_NAMES = {
         "integrity_cases": """
             duplicate_request_key request_seq_gap attempt_no_mixed authorization_file_missing
             correction_row_zero_amount correction_row_http_error correction_row_http_error_nonzero
+            correction_row_authorization_seq_differs correction_row_part_differs correction_row_settled_by_differs
+            correction_row_after_http_error_not_completed correction_row_target_absent correction_row_target_later
+            correction_row_target_in_other_arm correction_row_of_correction_row
         """,
     },
     "ledger-readout-prior.json": {
@@ -4911,6 +4958,8 @@ VECTOR_CHECKS = {
     "authorization_file_missing": {"no authorization file"},
     "correction_amount_zero": {"correction_amount_zero"},
     "correction_terminal_http_error": {"correction_terminal_http_error"},
+    "correction_target_invalid": {"correction_target_invalid"},
+    "correction_key_mismatch": {"correction_key_mismatch"},
     "authorization_mismatch": {"ledger_readout_mismatch"},
     "attempt_no_mixed": {"different attempt_no"},
     "billing_scope_reused": {"duplicate_billing_scope"},
@@ -5546,7 +5595,9 @@ class VectorCoverageTests(unittest.TestCase):
                 rows = data["prior_dispatches"]
                 try:
                     # Older rows leave out keys a file must carry; correction rows are whole.
-                    if expected["failed_check"] in (None, "correction_amount_zero", "correction_terminal_http_error") \
+                    if expected["failed_check"] in (
+                            None, "correction_amount_zero", "correction_terminal_http_error",
+                            "correction_target_invalid", "correction_key_mismatch") \
                             and any("corrects_request_seq" in r for r in rows):
                         rows = vba.parse_dispatch_records("".join(json.dumps(r) + "\n" for r in rows).encode())
                     failures = vba.dispatch_integrity_failures(rows, known)
@@ -5992,6 +6043,8 @@ IF_REVOKED_TESTS = {
                           T_ + "test_a_wrong_price_is_refused_once_anything_was_spent"),
     "conditional low limit": (T_ + "test_a_low_b14_limit_needs_a_reading_taken_from_the_ledger",
                               T_ + "test_a_rerun_below_its_original_is_low_though_it_matches_its_supplement"),
+    "above_registered": (T_ + "test_a_b14_limit_above_the_registration_is_listed_without_ledger_conditions",
+                         T_ + "test_a_rerun_may_not_copy_a_revoked_limit_above_the_registration"),
     "still_rejected": (T_ + "test_a_row_that_arrives_late_can_be_told",
                        T_ + "test_a_removed_row_is_not_tolerated"),
     "allow_list": (T_ + "test_only_the_listed_faults_are_set_aside",
