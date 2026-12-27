@@ -4454,7 +4454,7 @@ class SupersededToleranceTests(_LedgerCase):
         self.assertIn("dispatch_records_late", self.listed(report)[0][1])
 
     def test_a_removed_row_is_not_tolerated(self) -> None:
-        self.git_repo(None)
+        github = self.git_repo(None)
         first = self.put(make_valid_doc("B-05", limit_usd_micros=1000))
         self.records(self.ROWS, [row(1, 7), row(1, 5)])
         self.commit()
@@ -4464,6 +4464,8 @@ class SupersededToleranceTests(_LedgerCase):
         self.put(self.renew(second, "B-05", 3, settled=7, limit_usd_micros=100))
         self.commit(self.T2)
         self.assert_rejected("spend_record_rewritten", "--check-history", "HEAD")
+        self.say(github, ("approve", self.F1), ("revoke", self.F2), ("approve", self.F3))
+        self.assert_rejected("spend_record_rewritten", self.VERIFY, str(self.root / self.F3))
 
     def late_reading(self, third_declares: int) -> list:
         github = self.git_repo(None)
@@ -4531,7 +4533,8 @@ class SupersededToleranceTests(_LedgerCase):
             "ledger_scope_mismatch", "invalid_ledger_readout", "ledger_readout_of_corrected_file",
             "b14_registration_reused", "b14_correction_mismatch", "invalid_supplement_registration",
             "supplement_registration_not_authorizable", "supplement_stream_reused", "spend_record_rewritten",
-            "authorization_history_rewritten", "a_code_nobody_listed_yet",
+            "authorization_history_rewritten", "top_level_not_object", "ledger_readout_after_commit",
+            "record_without_authorization", "a_code_nobody_listed_yet",
         ]
         for code_name, unused, tolerated in (
             [(c, unused, True) for c in sorted(vba.SUPERSEDED_VALUE_FAULTS) for unused in (True, False)]
@@ -4607,6 +4610,31 @@ class SupersededToleranceTests(_LedgerCase):
                 part = [dict(item) for item in good["parts"]]
                 part[0]["limit_usd_micros"] += delta
                 self.assertIs(low(dict(good, parts=part)), expected)
+
+    def test_a_rerun_below_its_original_is_low_though_it_matches_its_supplement(self) -> None:
+        cases = CorrectionAndRerunTests("test_correction_faults")
+        cases.setUp()
+        self.addCleanup(cases.doCleanups)
+        first = cases.first()
+        cases.reading(first, cases.roots(), settled=0, open_reserve=0)
+        item, meta = cases.ITEM - 1, cases.HOLDOUT
+        cases.supplement(budget={"budget_line": "B-14", "search_micros": 3 * item, "holdout_meta_micros": meta,
+                                 "per_group_micros": item, "per_stream_meta_micros": meta})
+        scopes = cases.rerun_scopes()
+        for entry in scopes[:3]:
+            entry["limit_usd_micros"] = item
+        second = cases.rerun(first, limit_usd_micros=3 * item + meta,
+                             parts=parts_of(search=3 * item, holdout_meta=meta), billing_scopes=scopes)
+        docs = [json.loads(p.read_text()) for p in (first, second)]
+        self.assertTrue(vba._limit_written_low(docs[1], root=cases.root, commit=None, series=docs))
+        groups = vba._series_groups(list(zip(("first", "second"), docs)))
+        # It is set aside only when every root of its reading was counted from the ledger.
+        roots = [ledger_root(e["billing_scope"], e["limit_usd_micros"]) for e in scopes]
+        for amended, found in ((0, set()), (1, {"second"})):
+            with self.subTest(amended=amended):
+                roots[0]["limit_amend_count"] = amended
+                cases.reading(second, roots, settled=0, open_reserve=0)
+                self.assertEqual(vba._low_limits_that_count(groups, root=cases.root, commit=None), found)
 
     def test_a_rerun_is_held_to_the_limits_of_its_original_not_its_totals(self) -> None:
         for code_name, copied in (("prior_totals", True), ("ledger_prior_totals", True),

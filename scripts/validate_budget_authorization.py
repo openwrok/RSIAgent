@@ -3644,8 +3644,14 @@ def _file_usage(
     return found
 
 
-def _limit_written_low(doc: Mapping[str, Any], *, root: Path, commit: str | None) -> bool:
-    """A limit below 1, or below what the referenced B-14 registration fixes."""
+def _limit_written_low(
+    doc: Mapping[str, Any], *, root: Path, commit: str | None, series: Sequence[Mapping[str, Any]] = ()
+) -> bool:
+    """A limit below 1, or below what the referenced B-14 registration fixes.
+
+    A rerun is also held to the item limits of the original authorization in series,
+    whatever its own supplementary registration says.
+    """
     total, parts = doc.get("limit_usd_micros"), _part_amounts(doc.get("parts"))
     scoped = doc.get("billing_scopes")
     items = [i for i in scoped if isinstance(i, dict)] if isinstance(scoped, list) else []
@@ -3656,6 +3662,21 @@ def _limit_written_low(doc: Mapping[str, Any], *, root: Path, commit: str | None
         return False  # no registration fixes the limits of the other engine lines
     reg_id = doc.get("registration_id")
     data = _quiet_json(root, f"eval/registrations/{reg_id}.json", commit)[1] if is_valid_registration_id(reg_id) else None
+    if isinstance(data, dict) and data.get("schema") == META_SUPPLEMENT_SCHEMA:
+        supplement = _supplement_context(doc, series, root=root, commit=commit)[0]
+        if supplement is None:
+            return True  # what the original authorization gives cannot be read
+        budget = data.get("budget")
+        least_item = dict(supplement.item_limits)
+        if isinstance(budget, dict):
+            for part, key in (("search", "per_group_micros"), ("holdout_meta", "per_stream_meta_micros")):
+                if is_exact_int(budget.get(key)):
+                    least_item[part] = max(least_item[part], budget[key])
+        search, meta = 3 * least_item["search"], least_item["holdout_meta"]
+        data = {"budget": {
+            "budget_line": "B-14", "search_micros": search, "holdout_meta_micros": meta,
+            "per_group_micros": least_item["search"], "per_stream_meta_micros": meta,
+        }}
     budget = data.get("budget") if isinstance(data, dict) else None
     if not isinstance(budget, dict) or not all(is_exact_int(budget.get(k)) for k in META_BUDGET_KEYS - {"budget_line"}):
         return True  # what the registration fixes cannot be read
@@ -3688,7 +3709,7 @@ def _low_limits_that_count(
             continue
         for group in authorization_groups(members):
             for name, doc in group:
-                if not _limit_written_low(doc, root=root, commit=commit):
+                if not _limit_written_low(doc, root=root, commit=commit, series=[d for _, d in members]):
                     continue
                 body = None
                 if name == group[-1][0]:
