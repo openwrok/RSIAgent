@@ -1,8 +1,10 @@
 """Write the public digest file of a task pool (plan2:D-80, plan2:P0-7).
 
-The pool file and the task directories stay private until the report that uses
-them is committed; only eval/pools/<pool_id>.digest.json is published. The
-pool file is read with the checks of the Gate 0 validator, every task is
+Tasks become public cluster by cluster (plan2:D-80): only a committed Gate 0
+main-trial report or L2 report releases any, and only the clusters that run
+used; pilot and L1 reports release none. Until then, of a pool only
+eval/pools/<pool_id>.digest.json is published. The pool file is read with the
+checks of the Gate 0 validator, every task is
 checked against its meta.json, and the digest file carries identifiers and
 digests only. prompt_sha256 is recomputed from task.md. Solutions and hidden
 tests are never opened: their digests are copied from meta.json, so these, and
