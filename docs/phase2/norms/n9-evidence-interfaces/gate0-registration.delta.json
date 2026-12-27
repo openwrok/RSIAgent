@@ -736,10 +736,12 @@
           "dispatch_file_missing",
           "correction_amount_zero",
           "correction_terminal_http_error",
+          "correction_target_invalid",
           "correction_key_mismatch"
         ],
         "reject_when_notes": {
-          "correction_key_mismatch": "带 corrects_request_seq 的行，authorization_seq、part、settled_by、terminal_reason 须与被补的原行一致，有一键不同即拒；原行 terminal_reason 为 http_error 的，settled_by、terminal_reason 改为必须是 usage、completed。arm_run_id 用来找原行，attempt_no 归 attempt_no_mixed 管，request_seq、settled_usd_micros、corrects_request_seq 本就另填。与另两个 correction_ 项同时出现时，记那两项"
+          "correction_target_invalid": "修正行的 corrects_request_seq 在本 arm_run_id 内找不到对应行、指到排在本行之后的行或本行自己、或那个号只在别的臂次里出现，即拒。几项同时出现时的记法：correction_amount_zero 与 correction_terminal_http_error 最优先，然后是本项，correction_key_mismatch 排最后。本项是细分项，不是错误码",
+          "correction_key_mismatch": "带 corrects_request_seq 的行，authorization_seq、part、settled_by、terminal_reason 须与被补的原行一致，有一键不同即拒；原行 terminal_reason 为 http_error 的，settled_by、terminal_reason 改为必须是 usage、completed。arm_run_id 用来找原行，attempt_no 归 attempt_no_mixed 管，request_seq、settled_usd_micros、corrects_request_seq 本就另填。原行本身可以也是修正行，同样拿被指的那一行来比；schema 未列出的键不参与比较。本项是细分项，不是错误码"
         },
         "on_reject": "整份判拒",
         "vectors": "n9-evidence-interfaces/vectors/dispatch-prior.json#/integrity_cases",
@@ -856,11 +858,11 @@
                 "allowed_only_if": "它名下派发行为零且读数两项合计皆 0；被更正份无读数，记“未核”，靠更正份首次做根授权是否冲突来发现"
               },
               {
-                "error": "E 平面上限不足 1，或偏低：比所引登记定的值低（上限或分项金额与登记不等、各计费域份额数值不等，都只有偏低一侧算在此项；补跑份另须对照原授权的分项上限，低于它也算偏低）",
+                "error": "E 平面上限不足 1，或偏低：总上限、分项金额或任一计费域份额低于所引登记定的值（与登记不等、份额不等的各种情形，只要有一个数偏低，整份归此项）；补跑份以原授权分项上限与其补充登记分项值中较高者为准",
                 "allowed_only_if": "读数里每个根的 basis 都是 ledger 且 limit_amend_count 为 0"
               }
             ],
-            "above_registered": "上述金额或份额不等里偏高的一侧：只记入结果，已花的照实累计",
+            "above_registered": "没有任何一个数偏低、只有偏高的：只记入结果，已花的照实累计；该份仍不得作补跑额的来源",
             "still_rejected": "上列条件不满足；账本读数有错；派发记录的内容、完整性或历史有错；登记文件本身无效、缺失或被改过（授权提交时的登记与现在不一致，含当时尚未入库，也算）；计费域身份有错（取值不可用、重复、与登记所列对不上）；格式、序号位置、分项名有错：判拒并上报裁决",
             "allow_list": "可放过的错误只限校验器内写死的清单，清单之外（含日后新增）一律判拒；改清单按 plan2:D-117",
             "readout_time_and_commit_order": "仅拿被核的那一份来比",
