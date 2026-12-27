@@ -2,10 +2,12 @@
 
 The pool file and the task directories stay private until the report that uses
 them is committed; only eval/pools/<pool_id>.digest.json is published. The
-pool file is read with the checks of the Gate 0 validator, every task against
-its meta.json, and the digest file carries identifiers and digests only.
-Solutions and hidden tests are never opened: their digests are taken from
-meta.json. No seed or sample assignment is read or written.
+pool file is read with the checks of the Gate 0 validator, every task is
+checked against its meta.json, and the digest file carries identifiers and
+digests only. prompt_sha256 is recomputed from task.md. Solutions and hidden
+tests are never opened: their digests are copied from meta.json, so these, and
+the cluster's content digest built from them, only agree with meta.json and
+are not verified. No seed or sample assignment is read or written.
 
 Exit status: 0 written (or already identical); 1 refused; 2 bad arguments.
 
@@ -37,6 +39,10 @@ TASK_KEYS = {
 }
 HASH_KEYS = ("prompt_sha256", "solution_sha256", "hidden_tests_sha256")
 MAX_FILE_BYTES = 8 << 20
+PROVENANCE = (
+    "prompt_sha256 recomputed from task.md; "
+    "solution_sha256 and hidden_tests_sha256 copied from meta.json, not verified"
+)
 
 
 class Refused(Exception):
@@ -99,9 +105,7 @@ def _task_row(tasks: Path, cluster: dict[str, Any], order: int) -> tuple[str, di
     schema = meta.get("schema") if isinstance(meta, dict) else None
     if not isinstance(schema, str) or schema not in TASK_KEYS:
         raise Refused(f"task_schema {where}")
-    keys = set(meta)
-    # Only the answer task is defined as closed.
-    if not TASK_KEYS[schema] <= keys or (schema == ANSWER_TASK and keys != TASK_KEYS[schema]):
+    if set(meta) != TASK_KEYS[schema]:
         raise Refused(f"task_keys {where}")
     expected = {
         "cluster_id": cid,
@@ -114,9 +118,9 @@ def _task_row(tasks: Path, cluster: dict[str, Any], order: int) -> tuple[str, di
         raise Refused(f"task_mismatch {where}")
     if not all(isinstance(meta[k], str) and gate0.RE_HEX64.fullmatch(meta[k]) for k in HASH_KEYS):
         raise Refused(f"task_hash {where}")
+    if meta["prompt_sha256"] != hashlib.sha256(prompt).hexdigest():
+        raise Refused(f"prompt_mismatch {where}")
     if schema == ANSWER_TASK:
-        if meta["prompt_sha256"] != hashlib.sha256(prompt).hexdigest():
-            raise Refused(f"prompt_mismatch {where}")
         if meta["hidden_tests_sha256"] != hashlib.sha256(b"").hexdigest():
             raise Refused(f"hidden_tests_not_empty {where}")
     return schema, {"subtask_id": sid, **{k: meta[k] for k in HASH_KEYS}}
@@ -179,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     except Refused as refused:
         print(refused, file=sys.stderr)
         return 1
+    print(PROVENANCE, file=sys.stderr)
     print(path)
     return 0
 
