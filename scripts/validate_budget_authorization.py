@@ -28,7 +28,8 @@ chain of the checked commit it may only appear; any other change refuses the
 budget line it belongs to (B-01 and B-12 together; every line where the path does
 not name one). Git verification also asks for the commit to be on the first-parent
 chain of main. The rule relies on main taking changes through pull requests only,
-without force pushes. --check-history runs the history part alone, offline.
+without force pushes. --check-history runs the history part offline, and refuses
+the records at the commit that could never be put right once on main.
 
 The same chain holds the spending records under reports/: rows of a
 dispatches.jsonl are only added at the end and a ledger reading is never changed,
@@ -2437,10 +2438,73 @@ def _history_error(violation: Mapping[str, Any], *, source: str) -> dict[str, An
     )
 
 
+def _entry_record_errors(root: Path, commit: str) -> list[dict[str, Any]]:
+    """Records the commit holds that could never be put right once on main.
+
+    A row cannot be added after a last row without its newline, and neither a row
+    nor a reading can be removed, so each needs its authorization file when it
+    arrives. Read from the commit, not from the working tree.
+    """
+    top = _run_git(root, ["rev-parse", "--show-toplevel"])
+    if top.returncode == 0:
+        root = Path(top.stdout.decode("utf-8", errors="replace").rstrip("\n"))
+    listed = _run_git(root, ["ls-tree", "-r", "-z", "--full-tree", "--name-only", commit])
+    if top.returncode != 0 or listed.returncode != 0:
+        return [_error("git_history_error", "cannot list the files of the commit")]
+    rows_known: dict[str, set[int]] = {}
+    readings_known: set[str] = set()
+    for rel in _committed_authorization_paths(root, commit):
+        raw = _git_blob(root, commit, rel)
+        try:
+            doc = None if raw is None else parse_strict_json(raw)
+        except (UnicodeDecodeError, ValueError, TypeError):
+            continue  # the scan refuses the file
+        line = doc.get("budget_line") if isinstance(doc, dict) else None
+        seq = _seq_of(doc)
+        if seq is None or type(line) is not str or line not in BUDGET_LINE_RULES:
+            continue
+        if line in ENGINE_PLANE_LINES:
+            readings_known.add(readout_path(line, seq))
+            continue
+        try:
+            rows_known.setdefault(dispatch_directory(line, doc.get("registration_id")), set()).add(seq)
+        except ValueError:
+            continue  # the scan refuses the registration_id
+    errors: list[dict[str, Any]] = []
+    for rel in listed.stdout.decode("utf-8", errors="replace").split("\0"):
+        if RECORD_PATH_RE.fullmatch(rel) is None:
+            continue
+        directory, name = rel.rsplit("/", 1)
+        if name != DISPATCH_FILE_NAME:
+            if rel not in readings_known:
+                errors.append(_error(
+                    "record_without_authorization", f"no authorization file answers for {rel}", source=rel
+                ))
+            continue
+        raw = _git_blob(root, commit, rel)
+        try:
+            if raw is None:
+                raise ValueError("cannot be read")
+            rows = parse_dispatch_records(raw)
+        except ValueError as exc:
+            errors.append(_error("invalid_dispatch_record", f"{rel}: {exc}", source=rel))
+            continue
+        unknown = sorted({r["authorization_seq"] for r in rows} - rows_known.get(directory, set()))
+        if unknown:
+            errors.append(_error(
+                "record_without_authorization",
+                f"no authorization file answers for authorization_seq {unknown} in {rel}",
+                source=rel,
+            ))
+    return errors
+
+
 def check_history(repo_root: Path | str, commit_ref: str = "HEAD") -> dict[str, Any]:
-    """The history rule for the whole repository: Git only, offline, on any branch."""
+    """The history rule and the records at the commit: Git only, offline, on any branch."""
     info, errors, violations = authorization_history(Path(repo_root), commit_ref)
     errors = errors + [_history_error(v, source=v["path"]) for v in violations]
+    if info is not None:
+        errors += _entry_record_errors(Path(repo_root), info["commit"])
     return {
         "schema_version": RESULT_SCHEMA_VERSION,
         "valid": not errors,
@@ -4593,7 +4657,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Only check that the first-parent history of COMMIT (default: HEAD) never changes, deletes or "
             "renames an authorization file, or rewrites a spending record under reports/, anywhere in "
-            "--repo-root (default: the current directory). "
+            "--repo-root (default: the current directory). Also refuse records at COMMIT that no "
+            "authorization file answers for, and rows that cannot be read or added to. "
             "Uses Git only; no network, and the commit need not be on main."
         ),
     )
