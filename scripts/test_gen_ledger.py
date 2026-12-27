@@ -50,7 +50,18 @@ class GenLedgerTests(unittest.TestCase):
         self.assertEqual(ledger["release"]["review_independence"], "ci_isolated_single_author")
         self.assertEqual(ledger["stage_a0a_gates"]["frozen_migration_count"], 7)
         self.assertEqual(ledger["stage_a0a_gates"]["pending_recheck_count"], 0)
-        self.assertEqual(ledger["stage_a0a_gates"]["open_pr_record_count"], 0)
+        # The only open records are the 17 rerun records, unmerged until a later index pull request backfills
+        # the merge of the pull request that adds them.
+        manifest = json.loads((REPO_ROOT / "reports/support-scope.json").read_text(encoding="utf-8"))
+        rerun_ids = sorted(
+            record["id"]
+            for scope in manifest["e_scopes"].values()
+            for record in scope["verified_subscopes"]
+            if record["id"].endswith("_rerun_v101") and record["pr"] == "https://github.com/openwrok/RSIAgent/pull/67"
+        )
+        self.assertEqual(len(rerun_ids), 17)
+        self.assertEqual(ledger["stage_a0a_gates"]["open_pr_record_count"], 17)
+        self.assertEqual(ledger["stage_a0a_gates"]["open_pr_record_ids"], rerun_ids)
         self.assertEqual(ledger["stage_a0a_gates"]["v123_machine_state"], "partial_local")
         # No verified_real_host when host_claims is none.
         for axis in ("decisions", "e_tasks", "hs_borrowings", "v_scenarios"):
