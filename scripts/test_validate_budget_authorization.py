@@ -5200,6 +5200,71 @@ class RegistrationInPlaceTests(_LedgerCase):
         self.assert_not_set_aside(first)
 
 
+class RegisteredAttemptBoundTests(_RepoCase):
+    """max_attempts_M as the registration held it when the first authorization came in."""
+
+    VERIFY = "--verify-git-commit"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.github = self.git_repo(None)
+        self.docs = [
+            make_valid_doc("B-01", registration_id="g0-m1"),
+            make_valid_doc("B-12", registration_id="g0-m2", attempt=2),
+            make_valid_doc("B-12", registration_id="g0-m3", attempt=3),
+        ]
+        self.path = self.root / "eval/gate0/g0-m1/registration.json"
+        self.files: list[Path] = []
+
+    def add(self, *numbers: int) -> None:
+        self.files += [self.put(self.docs[number]) for number in numbers]
+        self.commit()
+
+    def set_bound(self, bound: int) -> None:
+        write_json(self.path, dict(json.loads(self.path.read_text()), max_attempts_M=bound))
+        self.commit()
+
+    def verdict(self) -> tuple[int, dict]:
+        self.approve_all(self.github, *(path.relative_to(self.root).as_posix() for path in self.files))
+        return self.scan(self.VERIFY)
+
+    def assert_bound(self, bound: int, accepted: bool) -> None:
+        code, report = self.verdict()
+        self.assertEqual((code, report["max_attempts_m"]), (0 if accepted else 1, bound), report)
+        self.assertEqual("gate0_attempts_exceed_max" in self.codes(report), not accepted)
+
+    def test_three_registered_when_authorized_admits_a_third_attempt(self) -> None:
+        self.seed(self.docs[0], max_attempts_M=3)
+        self.add(0, 1)
+        self.add(2)
+        self.assert_bound(3, True)
+
+    def test_a_bound_raised_afterwards_admits_no_further_attempt(self) -> None:
+        self.seed(self.docs[0], max_attempts_M=2)
+        self.add(0, 1)
+        self.add(2)
+        self.assert_bound(2, False)
+        self.set_bound(3)
+        self.assert_bound(2, False)
+
+    def test_a_bound_lowered_afterwards_still_counts(self) -> None:
+        self.seed(self.docs[0], max_attempts_M=3)
+        self.add(0, 1)
+        self.add(2)
+        self.set_bound(2)
+        self.assert_bound(2, False)
+
+    def test_a_registration_that_arrives_late_raises_no_bound(self) -> None:
+        self.seed(self.docs[0], max_attempts_M=3)
+        body = self.path.read_bytes()
+        self.path.unlink()
+        self.files.append(self.put(self.docs[0], seed=False))
+        self.commit()
+        self.path.write_bytes(body)
+        self.add(1, 2)
+        self.assert_bound(2, False)
+
+
 class _VectorCase(_LedgerCase):
     def fresh(self) -> None:
         self.root = Path(tempfile.mkdtemp(dir=self.temp.name)).resolve()
