@@ -1102,8 +1102,8 @@
         "plan2:P0-9",
         "plan2:D-107"
       ],
-      "status": "partial",
-      "reason": "候选表已含本轮定下的码。缺：尚未落到目标路径 governance/error-codes.toml。",
+      "status": "met",
+      "reason": "登记表与例外表已落到 governance/ 下的目标路径，与本包逐字节相同，由 scripts/test_error_codes.py 核对。运行代码还没有读它。",
       "tasks": [
         "N1"
       ]
@@ -1231,8 +1231,8 @@
       "anchors": [
         "plan2:P0-9"
       ],
-      "status": "not_met",
-      "reason": "进行中；它是关闭条件之一。",
+      "status": "met",
+      "reason": "已完成，结果已处理。",
       "tasks": []
     },
     {
@@ -1241,8 +1241,8 @@
         "plan2:P0-9",
         "plan2:UV-35"
       ],
-      "status": "not_met",
-      "reason": "尚未完成；完成前不得冻结。",
+      "status": "met",
+      "reason": "已完成，结果已处理。",
       "tasks": []
     },
     {

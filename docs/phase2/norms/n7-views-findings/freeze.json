@@ -30,7 +30,7 @@
     {
       "id": "N7-operations",
       "path": "operations.json",
-      "sha256": "2ff1302113bff3aaaedf4d2a71f67358a8dd58d2919952f44a825d81436bb354",
+      "sha256": "a9bea3cd6657bb27aa8dc848e208b6746f7b848f19a05e70a530bb73a8f08e85",
       "anchors": [
         "plan2:AM-54",
         "plan2:RV-18",
