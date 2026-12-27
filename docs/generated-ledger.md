@@ -14,7 +14,7 @@
 | `host_claims` | `none (reference_host_structural_only)` |
 | `review_independence` | `ci_isolated_single_author` |
 | `license_sha256` | `164d42969d38c372e7cd85fe0daf749b6e8409fbd28afd36d1d2b098c5e9debb` |
-| `decisions_toml_sha256` | `6492107dde838e8d167bb79bba7c1a62eb517d2ace0354410dbe0a5540d45185` |
+| `decisions_toml_sha256` | `af07a610227d29f5d6f7bf230bca989ef11a6289ed58d25ef91523a4dcad7871` |
 | `support_scope_json_sha256` | `dc76ccd03b9e725e98d9b4841127dc4e0073cfe89d5ccc058d28be00f4d7a88a` |
 
 ## 2. Stage A-0a Hard Exit Gate Counters
@@ -53,12 +53,12 @@
 
 | `clause_id` | Machine State | Label | Owner | Date | RFC Ref |
 | --- | --- | --- | --- | --- | --- |
-| `E06.external_real_host_acceptance` | `blocked_or_waived` | `blocked_or_waived` | `stage-a0a-controller` | `2026-12-16` | RSIAgent-v4.7 §5.5.2, §12 E06, E16.4 |
+| `E06.external_real_host_acceptance` | `blocked_or_waived` | `blocked_or_waived` | `stage-a0a-controller` | `2026-12-16` | RSIAgent-v4.7 §5.5.2, §12 E06, E16.4; plan2:AM-41 |
 | `E14.external_paid_meta_experiment` | `blocked_or_waived` | `blocked_or_waived` | `stage-a0a-controller` | `2026-12-17` | RSIAgent-v4.7 §12 E14 |
 | `E15.external_paid_recursive_evaluation` | `blocked_or_waived` | `blocked_or_waived` | `stage-a0a-controller` | `2026-12-17` | RSIAgent-v4.7 §12 E15 |
 | `E16.4.external_real_host_store_rejection` | `blocked_or_waived` | `blocked_or_waived` | `stage-a0a-controller` | `2026-12-16` | RSIAgent-v4.7 §12 E16.4 |
 | `host.claude_code_external_adapter` | `blocked_or_waived` | `blocked_or_waived` | `stage-a0a-controller` | `2026-12-17` | RSIAgent-v4.7 §12 E16.4; plan2:AM-41 |
-| `plan2:A0A-08.health_endpoints_a0a_boundary` | `verified_local` | `verified_local` | `stage-a0a-controller` | `2026-12-17` | plan2:A0A-08, plan2:D-78 |
+| `plan2:AM-34.health_endpoints_a0a_boundary` | `verified_local` | `verified_local` | `stage-a0a-controller` | `2026-12-17` | plan2:AM-34, plan2:D-78 |
 | `§16.7/PR-A.serde_json_1_0_157_and_rmcp_3_9_0_security_upgrade` | `verified_local` | `verified_local` | `stage-a0a-controller` | `2026-12-17` | RSIAgent-v4.7 §16.7, V113 |
 | `§16.7/RUSTSEC-2023-0071.rsa_uncompiled_sqlx_mysql` | `blocked_or_waived` | `blocked_or_waived` | `stage-a0a-controller` | `2026-12-17` | RSIAgent-v4.7 §16.7 |
 | `§16.7/RUSTSEC-2026-0459.libsqlite3_sys_bundled_3_46_0` | `blocked_or_waived` | `blocked_or_waived` | `stage-a0a-controller` | `2026-12-17` | RSIAgent-v4.7 §§11.7, 16.7, V113 |

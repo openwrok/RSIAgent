@@ -4,7 +4,8 @@
 Without the documents (CI): the manifest's own format, and that every `plan2:<id>`
 written in a tracked file, for an id of a clause family, is one of its clauses.
 With --first and --second (private paths): every digest is recomputed as well.
-An independent review level is also checked against the reviewer's comment.
+For an independent review level, --commit also checks the approvals of the manifest
+at that commit (plan2:D-117); without it they are not checked and the output says so.
 
 Exit status: 0 agrees, 1 refused, 2 the check could not run.
 """
@@ -40,7 +41,7 @@ def repository_references(repo_root: Path) -> list[tuple[str, str]]:
     return found
 
 
-def check(repo_root: Path, bodies: tuple[bytes, bytes] | None) -> dict:
+def check(repo_root: Path, bodies: tuple[bytes, bytes] | None, revision: str | None = None) -> dict:
     path = repo_root / lib.MANIFEST_PATH
     if not path.is_file():
         raise lib.ManifestError(f"{lib.MANIFEST_PATH} is missing")
@@ -52,8 +53,8 @@ def check(repo_root: Path, bodies: tuple[bytes, bytes] | None) -> dict:
         raise lib.ManifestError("references outside clauses: " + "; ".join(unknown))
     if bodies is not None:
         lib.check_bodies(manifest, bodies)
-    if manifest["review"]["level"] == lib.INDEPENDENT:
-        independent.check(repo_root, manifest)
+    if manifest["review"]["level"] == lib.INDEPENDENT and revision is not None:
+        independent.check_commit(repo_root, revision, path.read_bytes())
     return manifest
 
 
@@ -61,6 +62,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check the phase-2 pin manifest.")
     parser.add_argument("--first", type=Path, help="private path of the first plan document")
     parser.add_argument("--second", type=Path, help="private path of the second plan document")
+    parser.add_argument("--commit", help="check the approvals an independent level needs at this commit")
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args(argv)
     if (args.first is None) != (args.second is None):
@@ -71,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
     try:
-        manifest = check(args.repo_root.resolve(), bodies)
+        manifest = check(args.repo_root.resolve(), bodies, args.commit)
     except (lib.ManifestError, ApprovalError) as error:
         print(f"REFUSED: {error}", file=sys.stderr)
         return 1
@@ -79,7 +81,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
     scope = "format" if bodies is None else "format and documents"
-    print(f"PLAN2_MANIFEST_OK checked={scope} clauses={len(manifest['clauses'])}")
+    unchecked = manifest["review"]["level"] == lib.INDEPENDENT and args.commit is None
+    note = " approvals=NOT_CHECKED (批准未核对; give --commit)" if unchecked else ""
+    print(f"PLAN2_MANIFEST_OK checked={scope} clauses={len(manifest['clauses'])}{note}")
     return 0
 
 

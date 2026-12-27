@@ -8,7 +8,7 @@ plan_version：`v4.7`；plan_sha256：`6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6
 
 ## 编号映射：`pull/271`～`pull/275`（plan2:A0A-09）
 
-`reports/support-scope.json` 有 24 条记录的链接指向 `pull/271`～`pull/275`，对应一期封板期间的本地合并；现行 GitHub 上这 5 个编号是另外 5 个 PR。冻结记录不改写。回退动作以 SHA 为准，不以编号为准。
+`reports/support-scope.json` 里有 24 条记录的 PR 链接写的是 `pull/271`～`pull/275`。这 5 个号指一期收尾时在本地做的合并，同 GitHub 上现在这 5 个号的 PR 无关。这些记录已冻结，保持原样。回退动作以 SHA 为准，不以编号为准。
 
 | 旧编号 | `source_sha` | `merged_sha` |
 | --- | --- | --- |

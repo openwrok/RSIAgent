@@ -272,12 +272,27 @@ class LedgerSectionTest(Base):
 
 
 class IndependentLevelTest(Base):
-    def test_the_checker_asks_for_the_reviewers_comment(self):
+    def setUp(self):
+        super().setUp()
         self.generate(level="independent", reviewer=REVIEWER)
-        with patch.object(oa, "_run_gh", FakeGitHub([])):
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "c")
+
+    def test_without_a_commit_the_output_says_the_approvals_were_not_checked(self):
+        github = FakeGitHub([])
+        with patch.object(oa, "_run_gh", github):
             code, text = self.check()
-        self.assertEqual(code, 1)
-        self.assertIn("no statement", text)
+        self.assertEqual(code, 0, text)
+        self.assertIn("approvals=NOT_CHECKED", text)
+        self.assertIn("批准未核对", text)
+        self.assertEqual(github.requested, [])
+
+    def test_with_a_commit_the_approvals_are_required(self):
+        with patch.object(oa, "_run_gh", FakeGitHub([])):
+            code, text = self.run_tool(checker, *self.arguments(), "--commit", "HEAD")
+        self.assertEqual(code, 1, text)
+        self.assertIn("approval_missing", text)
+        self.assertNotIn("PLAN2_MANIFEST_OK", text)
 
 
 if __name__ == "__main__":

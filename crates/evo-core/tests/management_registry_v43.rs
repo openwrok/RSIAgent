@@ -751,7 +751,7 @@ fn source_table() -> Vec<ExpectedOp> {
             R::TrustedGatewayAdmin,
             P::Never,
             X::SyncReadonlyView,
-            "§6.1.2 L808；§4；§6.5 L949–951；E06 L1738–1752",
+            "§6.1.2 L808；§4；§6.5 L949–951；E06 L1755–1771",
         ),
         // L846 | restore | 离线脚本 | 操作系统运维人员 | 否 | E08；V018
         e(

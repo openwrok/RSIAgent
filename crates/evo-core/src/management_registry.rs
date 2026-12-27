@@ -863,7 +863,7 @@ pub const MANAGEMENT_CATALOG: &[ManagementOperation] = &[
         TrustedGatewayAdmin,
         PaidPolicy::Never,
         SyncReadonlyView,
-        "§6.1.2 L808；§4；§6.5 L949–951；E06 L1738–1752"
+        "§6.1.2 L808；§4；§6.5 L949–951；E06 L1755–1771"
     ),
     // L846 离线脚本：restore
     op!(

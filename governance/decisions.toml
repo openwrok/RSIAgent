@@ -12,10 +12,10 @@ review_independence = "ci_isolated_single_author"
 [[decisions]]
 clause_id = "E06.external_real_host_acceptance"
 status = "blocked_or_waived"
-rationale = "Local fail-closed host adapter boundary is verified in v4.7 (E06.ag169_local_fail_closed_boundary_v47, hosts_v41 7/7 passed), while live external host certification (Codex / Claude Code) is deferred to Stage A-0b per v4.7 §12 E16.4. Stage A-0a declares host_claims='none (reference_host_structural_only)'. ruling_text_missing: the text of a ruling formerly cited here is not held; the basis is the clauses in rfc_ref."
+rationale = "Local fail-closed host adapter boundary is verified in v4.7 (E06.ag169_local_fail_closed_boundary_v47, hosts_v41 7/7 passed), while live external host certification (Codex / Claude Code) is deferred to Stage A-0b (plan2:AM-41); v4.7 §12 E16.4 keeps the package blocked without a real host. Stage A-0a declares host_claims='none (reference_host_structural_only)'. ruling_text_missing: the text of a ruling formerly cited here is not held; the basis is the clauses in rfc_ref."
 owner = "stage-a0a-controller"
 date = "2026-12-16"
-rfc_ref = "RSIAgent-v4.7 §5.5.2, §12 E06, E16.4"
+rfc_ref = "RSIAgent-v4.7 §5.5.2, §12 E06, E16.4; plan2:AM-41"
 evidence_refs = ["E06.ag169_local_fail_closed_boundary_v47"]
 
 [[decisions]]
@@ -117,12 +117,12 @@ rfc_ref = "RSIAgent-v4.7 §2.9, Q-44"
 evidence_refs = []
 
 [[decisions]]
-clause_id = "plan2:A0A-08.health_endpoints_a0a_boundary"
+clause_id = "plan2:AM-34.health_endpoints_a0a_boundary"
 status = "verified_local"
 rationale = "GET /healthz enforces strict ConnectInfo<SocketAddr> loopback fail-closed (missing ConnectInfo or non-loopback returns 403 forbidden without trusting X-Forwarded-For/Host headers), rejects identity headers (403) and non-empty bodies (413), and returns 503 shutting_down on SIGINT/SIGTERM graceful drain. GET /v1/health enforces Agent|Host|Admin|Evaluator auth with zero DB writes, emits the exact 7 frozen 0001..0008 migration digests, guarantee_tier='default_local_single_tenant', host_claims='none (reference_host_structural_only)', and honest bank_epoch_id=null without introducing Phase-2 0009. ruling_text_missing: the text of a ruling formerly cited here is not held; the basis is the clauses in rfc_ref."
 owner = "stage-a0a-controller"
 date = "2026-12-17"
-rfc_ref = "plan2:A0A-08, plan2:D-78"
+rfc_ref = "plan2:AM-34, plan2:D-78"
 evidence_refs = ["E07.stage_a0a_pr5_health_endpoints_v47"]
 
 [[decisions]]
