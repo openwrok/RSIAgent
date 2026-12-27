@@ -238,7 +238,8 @@
       "status": "partial",
       "pending": [
         "n12:N12-P04",
-        "n12:N12-P05"
+        "n12:N12-P05",
+        "n10c:N10C-P1"
       ]
     },
     {
@@ -346,7 +347,8 @@
       "pending": [
         "n10a:N10A-P01",
         "n10a:N10A-P04",
-        "n10a:N10A-P05"
+        "n10a:N10A-P05",
+        "n10a:N10A-P06"
       ]
     },
     {
@@ -432,7 +434,9 @@
         "n8:n8-identity",
         "n5:N5-schema-memory-bank-configure.request",
         "n8:n8-P01",
-        "n8:n8-P02"
+        "n8:n8-P02",
+        "n8:n8-P09",
+        "n8:n8-P10"
       ]
     },
     {
@@ -508,7 +512,8 @@
         "n7:N7-views",
         "n7:N7-operations",
         "n8:n8-cli",
-        "n7:N7-summary-templates"
+        "n7:N7-summary-templates",
+        "n7:N7-findings-queries"
       ]
     },
     {
@@ -526,7 +531,8 @@
       "status": "partial",
       "pending": [
         "n6:n6-operations",
-        "n6:output-contract-text"
+        "n6:output-contract-text",
+        "n6:ranking-contract-text"
       ]
     },
     {
@@ -754,7 +760,8 @@
       ],
       "status": "partial",
       "pending": [
-        "n8:n8-cli"
+        "n8:n8-cli",
+        "n8:n8-P11"
       ]
     },
     {
@@ -1117,7 +1124,7 @@
         "plan2:D-113"
       ],
       "status": "met",
-      "reason": "候选命令表与结构已入包；各命令写明了前置状态、结果状态，以及与现行变体或函数的对应（读码所得，没有实跑）。",
+      "reason": "候选命令表与结构已入包；九条新增命令与按引用的暂存各有前置状态、结果状态，以及对现行变体或函数的指向（只读过源码，没有运行）；其余沿用命令只列变体与另加的核对，状态照现行实现。",
       "tasks": [
         "N10c"
       ]
@@ -1735,6 +1742,16 @@
       ],
       "package": "n10b-meta-trial",
       "id": "exploration-step-expected-gaps"
+    },
+    {
+      "task": [
+        "P2-7"
+      ],
+      "acceptance": [
+        "H2-12"
+      ],
+      "package": "n10c-formal-socket",
+      "id": "N10C-P1"
     }
   ]
 }

@@ -925,7 +925,9 @@
         "result": "zero_skill_baseline",
         "limitation": "dev_channel_subject_unavailable",
         "refused": false,
-        "enable_previous_generation": false
+        "enable_previous_generation": false,
+        "zero_skill_baseline_limitations_kept": true,
+        "other_limitations": "是否另带其他标注未定，见 freeze.json 的 N10A-Q19"
       },
       "revocation_counts_only_when": "撤权判定结果确为已撤",
       "revocation_check_error": {

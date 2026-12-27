@@ -5,6 +5,7 @@
     "eval_arm_mode_forbids_formal",
     "formal_authority_unavailable"
   ],
+  "refusal_states_note": "各命令下的 refusal_states 只是专用值，不是全集；生命周期值与登记版本两类见 state_value_rule、registration_checks",
   "commands": [
     {
       "operation": "prepare_execution",
@@ -36,7 +37,7 @@
         "lost_first_response": "同样处理，只能以 failed 提交"
       },
       "precondition": {
-        "text": "执行槽未派发，票据未停止，该根没有其他未结调用",
+        "text": "这一侧的执行槽尚未派出，所属票据没有停，同一计费根上别无未了结的调用",
         "refusal_states": [
           "root_call_open",
           "root_pricing_mismatch",
@@ -47,7 +48,11 @@
           "lease_expired": "先换租再续做",
           "lease_remaining_under_seconds": 600,
           "refusal_state": "lease_expiring"
-        }
+        },
+        "other_checks": [
+          "派发之前的采样许可核对要过（require_new_dispatch_sampling；不过时的状态值见 freeze.json 的 N10C-P1）",
+          "投影出的工具表须与宿主登记里的快照一致"
+        ]
       },
       "result_state": {
         "call_state": "dispatched"
@@ -107,7 +112,7 @@
       "non_zero_write_refusal": [
         "completed_steps_kept"
       ],
-      "replay_note": "第三组合仅见于转为 uncertain 的首个响应，不重放；再提交得 call_uncertain",
+      "replay_note": "第三组合仅见于转为 uncertain 的首个响应，不重放；再交 response 得 call_uncertain",
       "settled_call": {
         "capture_source": "账本 transport_artifact（含 host_pid、host_uid）",
         "uses_connection_peer": false,
@@ -167,14 +172,18 @@
           "ticket_can_complete": false
         },
         "already_uncertain": {
-          "refusal": "formal_state_conflict",
-          "state": "call_uncertain",
-          "writes": 0
+          "resubmit_response": {
+            "refusal": "formal_state_conflict",
+            "state": "call_uncertain",
+            "writes": 0
+          },
+          "resubmit_failed": "此前按 failed 收下的，再交 failed 时给回同一结果"
         },
         "redispatch": false,
         "failed_after_finalized": {
           "refusal": "formal_idempotency_conflict"
-        }
+        },
+        "other_combinations": "以上只写了常见情形：中途撤权、费用超限时没有回执，账目核不上时调用停在 uncertain。全部结果组合见 schemas/commit-execution.response.schema.json"
       },
       "maps_to": {
         "variant": "CommitExecution",
@@ -538,7 +547,7 @@
         "variant_is_new": true,
         "functions": [
           {
-            "name": "FormalOperatorCommand::role（须改为返回允许集合）",
+            "name": "FormalOperatorCommand::role（现只回单一角色，此处要能回一组）",
             "at": "crates/evo-engine/src/formal_authority.rs:2495"
           }
         ],
@@ -587,6 +596,7 @@
       "maps_to": {
         "variant": "Stage",
         "variant_is_new": false,
+        "rejected_only_on": "V3 宿主；V1、V2 宿主照旧受理",
         "rejected_current_variants": [
           {
             "name": "Stage（StageBundleRequest）",
@@ -978,7 +988,12 @@
             "name": "RegisterProviderSource",
             "at": "crates/evo-engine/src/formal_authority.rs:2302"
           }
-        ]
+        ],
+        "added": {
+          "applies_to": "V3 宿主",
+          "credential_separation": "Host 主体的套接字凭据不得与供应商或计量器的凭据是同一份；撞上即拒绝",
+          "writes_on_refusal": 0
+        }
       },
       "register_meter": {
         "variants": [
@@ -986,7 +1001,12 @@
             "name": "RegisterMeter",
             "at": "crates/evo-engine/src/formal_authority.rs:2305"
           }
-        ]
+        ],
+        "added": {
+          "applies_to": "V3 宿主",
+          "credential_separation": "Host 主体的套接字凭据不得与供应商或计量器的凭据是同一份；撞上即拒绝",
+          "writes_on_refusal": 0
+        }
       },
       "freeze_profile": {
         "variants": [

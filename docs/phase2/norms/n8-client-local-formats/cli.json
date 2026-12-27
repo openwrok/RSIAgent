@@ -196,7 +196,7 @@
           "plan2:AM-55"
         ],
         "empty": "没有要注入的内容时标准输出为空",
-        "additional_context": "按 part_all_output_order 拼好的文字",
+        "additional_context": "本次要注入的文字：--part all 时按 part_all_output_order 拼接，只调一段时就是那一段",
         "tools": {
           "claude-code": {
             "form": "json",

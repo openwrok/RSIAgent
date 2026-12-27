@@ -420,7 +420,7 @@
     {
       "id": "N10C-def-commands",
       "path": "commands.json",
-      "sha256": "acadf706432a3b87f1aece48eeb9893e439eeed6fe74ece77dc0a26246b0fdcf",
+      "sha256": "c82cd42f971adfa54d3c4b0f420e349dd03250b3e90d2572de00d20fcc400b53",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -506,7 +506,13 @@
       "status": "candidate"
     }
   ],
-  "pending": [],
+  "pending": [
+    {
+      "id": "N10C-P1",
+      "reason": "prepare_execution 的采样许可核对不通过时回 formal_state_conflict，但 details.state 用哪个值未给出；合入前定",
+      "blocked_by": "任务 plan2:P2-7；验收 plan2:H2-12"
+    }
+  ],
   "open_questions": [
     {
       "id": "n10c-q01",
