@@ -172,6 +172,21 @@ class PoolDigestTest(unittest.TestCase):
         self.pool["clusters"] = [self.cluster("c-b"), self.cluster("c-q", "rsia.answer_task.v1")]
         self.refused("mixed_task_schemas")
 
+    def test_cluster_task_metadata_is_closed(self) -> None:
+        self.edit_meta(extra="x")
+        self.refused("task_keys")
+
+    def test_prompt_digest_is_recomputed_for_every_task(self) -> None:
+        (self.tasks / "c-a" / "s1" / "task.md").write_text("changed\n")
+        self.refused("prompt_mismatch")
+
+    def test_each_run_says_which_digests_it_did_not_verify(self) -> None:
+        for _ in range(2):  # written, then already identical
+            done = self.run_tool()
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("prompt_sha256 recomputed from task.md", done.stderr)
+            self.assertIn("solution_sha256 and hidden_tests_sha256 copied from meta.json, not verified", done.stderr)
+
     def test_task_that_disagrees_with_the_pool_is_refused(self) -> None:
         cases = [
             ({"cluster_id": "c-b"}, "task_mismatch"),
