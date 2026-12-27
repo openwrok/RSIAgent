@@ -452,7 +452,7 @@
     },
     "dev_repositories": {
       "type": "array",
-      "minItems": 2,
+      "minItems": 5,
       "items": {
         "type": "object",
         "additionalProperties": false,
