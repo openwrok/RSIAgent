@@ -26,7 +26,10 @@ effective as null, never true.
 A newer file on main also stops the one before it while it awaits its own
 approval (successor_on_main), so a deleted comment brings no earlier file back.
 A statement about an authorization path that main lacks refuses that budget line
-in a verifying run (owner_statement_path_not_on_main): main is then out of date.
+in a verifying run (owner_statement_path_not_on_main).
+A verifying run also reads the head of main from GitHub and refuses when the
+reference standing for main is another commit (main_ref_stale) or the head cannot
+be read (main_head_unavailable): a checkout that was not fetched releases nothing.
 
 A revoked file that a later, faultless file supersedes releases nothing: its own
 faults of amount and order are listed (superseded_faults) instead of failing the
@@ -3622,6 +3625,43 @@ def _paths_missing_from_main(root: Path, main_commit: str) -> list[str]:
     return sorted(path for path in named if path.lower() not in held)
 
 
+def _github_main_head() -> str:
+    """The commit that main is at on GitHub; anything but a clear answer raises."""
+    def unread(reason: str) -> owner_approval.ApprovalError:
+        return owner_approval.ApprovalError(
+            "main_head_unavailable", f"the head of main cannot be read from GitHub: {reason}"
+        )
+
+    endpoint = f"repos/{owner_approval.REPOSITORY}/git/ref/heads/main"
+    try:
+        proc = owner_approval._run_gh(["api", "--hostname", "github.com", endpoint])
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise unread(f"cannot run gh: {exc}") from exc
+    if proc.returncode != 0:
+        raise unread(proc.stderr.decode("utf-8", errors="replace").strip() or f"gh exit {proc.returncode}")
+    try:
+        data = parse_strict_json(proc.stdout)
+    except (ValueError, RecursionError) as exc:
+        raise unread(f"the answer is not JSON: {exc}") from exc
+    target = data.get("object") if isinstance(data, dict) and data.get("ref") == "refs/heads/main" else None
+    sha = target.get("sha") if isinstance(target, dict) and target.get("type") == "commit" else None
+    if type(sha) is not str or COMMIT_SHA_RE.fullmatch(sha) is None:
+        raise unread("the answer does not name the commit of refs/heads/main")
+    return sha
+
+
+def _main_head_error(main_commits: set[str], main_ref: str) -> dict[str, Any] | None:
+    """Why main_ref of these commits cannot stand for main, or None if it is GitHub's head."""
+    try:
+        head = _github_main_head()
+    except owner_approval.ApprovalError as exc:
+        return _error(exc.code, exc.message)
+    if main_commits == {head}:
+        return None
+    held = ", ".join(sorted(main_commits))
+    return _error("main_ref_stale", f"{main_ref!r} is at {held}, but main on GitHub is at {head}; fetch main")
+
+
 def _stale_main_errors(
     targets: Sequence[Mapping[str, Any]],
     file_results: Sequence[dict[str, Any]],
@@ -3640,7 +3680,8 @@ def _stale_main_errors(
     for path in missing:
         error = _error(
             "owner_statement_path_not_on_main",
-            f"the owner made a statement about {path}, which main of this checkout does not have; fetch main",
+            f"the owner made a statement about {path}, which main of this checkout does not have; "
+            "fetch main, and if it is the head of main the owner deletes that comment",
             source=path,
         )
         lines = authorization_lines(path)
@@ -4282,6 +4323,7 @@ def _apply_history(
         roots = sorted({t["fpath"].resolve().parent for t in targets})
     history: dict[str, Any] | None = None
     seen: set[str] = set()
+    main_commits: set[str] = set()
     for start in roots:
         if not start.is_dir():
             continue  # the file check reports it
@@ -4289,6 +4331,8 @@ def _apply_history(
         if root is None and top.returncode != 0:
             continue  # the file check reports git_repo_error
         info, errors, violations = authorization_history(start, commit_ref, main_ref)
+        if info is not None and info.get("main_commit"):
+            main_commits.add(info["main_commit"])
         for error in errors:
             if error["code"] not in seen:
                 seen.add(error["code"])
@@ -4317,6 +4361,16 @@ def _apply_history(
         for violation in violations:
             if full_scan or any(lines & set(violation["lines"]) for lines in lines_of):
                 collection_errors.append(_history_error(violation, source=violation["path"]))
+    if main_commits:
+        # After the approvals of the files were read, so that a main that moved meanwhile refuses.
+        head_error = _main_head_error(main_commits, main_ref)
+        if history is not None:
+            history["main_is_github_head"] = head_error is None
+        if head_error is not None:
+            collection_errors.append(head_error)
+            for result in file_results:
+                result["errors"].append(dict(head_error, source=result["path"]))
+                result["valid"] = False
     return history
 
 
@@ -4956,8 +5010,13 @@ def validate_files(
     if first_line:
         trusted = history is not None and not any(
             "B-01" in violation["lines"] for violation in history["violations"]
-        ) and not any(e["code"] in ("shallow_history", "git_history_error", "commit_not_on_main", "main_ref_missing")
-                      for e in collection_errors)
+        ) and not any(
+            e["code"] in (
+                "shallow_history", "git_history_error", "commit_not_on_main", "main_ref_missing",
+                "main_ref_stale", "main_head_unavailable",
+            )
+            for e in collection_errors
+        )
         t0 = _gate0_t0(first_line, all_digests, git_infos, approval_codes, root=base_root, trusted=trusted)
         if t0["status"] == "not_set" and not history["commit_is_main_head"]:
             t0["status"] = "undetermined"
@@ -4982,8 +5041,9 @@ def validate_files(
                 result["not_checked"] = sorted([*result["not_checked"], *item["not_checked"]])
         if result["superseded_faults"] and not verify_git_commit:
             result["not_checked"] = sorted([*result["not_checked"], "superseded_faults_revocation"])
-        # An older commit, or one main does not have, cannot say what releases money now.
-        at_head = history is not None and history["commit_is_main_head"]
+        # An older commit, one main does not have, or a main that GitHub has moved past or
+        # never had cannot say what releases money now.
+        at_head = history is not None and history["commit_is_main_head"] and history.get("main_is_github_head")
         if result["effective"] is True and not (verify_git_commit and at_head):
             # Which file is effective is decided among the approved ones; a run that read no
             # approval at the head of main cannot say so (plan2:D-79).
@@ -5182,7 +5242,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--verify-git-commit",
         action="store_true",
-        help="Fail-closed check that each file is cleanly tracked and each effective file is approved by the owner's GitHub comment (a superseded file checked together with the effective one may instead be revoked; that is reported in superseded_approval; a revocation names the path only, not the content, and that a revoked file is not rewritten rests on the history rule), with authorized_at_utc <= commit and approval times. The commit must be on the first-parent chain of --main-ref; a shallow clone is refused, and so is a budget line one of whose authorization files that chain changes, deletes or renames, or about one of whose authorization paths, absent from --main-ref, the owner made a statement.",
+        help="Fail-closed check that each file is cleanly tracked and each effective file is approved by the owner's GitHub comment (a superseded file checked together with the effective one may instead be revoked; that is reported in superseded_approval; a revocation names the path only, not the content, and that a revoked file is not rewritten rests on the history rule), with authorized_at_utc <= commit and approval times. The commit must be on the first-parent chain of --main-ref, and --main-ref must be at the commit GitHub gives for main (read with gh; a run that cannot read it is refused); a shallow clone is refused, and so is a budget line one of whose authorization files that chain changes, deletes or renames, or about one of whose authorization paths, absent from --main-ref, the owner made a statement.",
     )
     parser.add_argument(
         "--main-ref",

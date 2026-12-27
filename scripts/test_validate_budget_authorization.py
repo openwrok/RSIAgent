@@ -15,6 +15,7 @@ import sys
 import tempfile
 from types import MappingProxyType
 import unittest
+from typing import Callable
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,6 +27,44 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 HEX_A = "a" * 64
 HEX_B = "b" * 64
 DEFAULT_TS = "2027-06-01T00:00:00Z"
+
+
+class BudgetGitHub(FakeGitHub):
+    """FakeGitHub that also answers for the head of main on GitHub.
+
+    While head is None GitHub is at the checkout's origin/main, a fetched checkout. A commit id,
+    raw bytes, a finished process or an exception replaces that answer.
+    """
+
+    ENDPOINT = "repos/openwrok/RSIAgent/git/ref/heads/main"
+
+    def __init__(self, root: Callable[[], Path]) -> None:
+        super().__init__()
+        self.root = root
+        self.head: object = None
+        self.head_reads = 0
+
+    def __call__(self, args: list[str]) -> subprocess.CompletedProcess[bytes]:
+        if args[3] != self.ENDPOINT:
+            return super().__call__(args)
+        assert args[:3] == ["api", "--hostname", "github.com"], args
+        self.head_reads += 1
+        head = self.head
+        if isinstance(head, BaseException):
+            raise head
+        if isinstance(head, subprocess.CompletedProcess):
+            return head
+        if isinstance(head, bytes):
+            return subprocess.CompletedProcess(args, 0, head, b"")
+        if head is None:
+            found = subprocess.run(
+                ["git", "-C", str(self.root()), "rev-parse", "--verify", "refs/remotes/origin/main"],
+                capture_output=True, check=True,
+                env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+            )
+            head = found.stdout.decode("ascii").strip()
+        answer = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": head}}
+        return subprocess.CompletedProcess(args, 0, json.dumps(answer).encode(), b"")
 
 
 def price_object(p_in: int, p_out: int) -> dict:
@@ -1135,7 +1174,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
         repo.mkdir()
         self._git(repo, "init", "--initial-branch=main")
         self._git(repo, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/main")
-        github = FakeGitHub()
+        github = BudgetGitHub(lambda: repo)
         patcher = patch.object(vba.owner_approval, "_run_gh", github)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -1529,8 +1568,8 @@ class _RepoCase(unittest.TestCase):
         if rows is not None:
             self.records("reports/budget/B-05", rows)
 
-    def git_repo(self, manifest: object) -> FakeGitHub:
-        github = FakeGitHub()
+    def git_repo(self, manifest: object) -> BudgetGitHub:
+        github = BudgetGitHub(lambda: self.root)
         patcher = patch.object(vba.owner_approval, "_run_gh", github)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -6289,6 +6328,150 @@ class StaleMainTests(_RepoCase):
         self.commit()
         self.statements(github, approval, f"RSIA revoke file {self.F2}")
         self.refused()
+
+
+# ----------------------------------------------------------------------
+# plan2:D-79: only a main that is the head of main on GitHub may release money.
+# ----------------------------------------------------------------------
+class MainHeadTests(_RepoCase):
+    VERIFY = "--verify-git-commit"
+    STALE = "main_ref_stale"
+    UNAVAILABLE = "main_head_unavailable"
+    F1 = "eval/budget/budget-auth-a1-gold.json"
+    F2 = "eval/budget/budget-auth-a1-gold-s2.json"
+    NEWER = "f" * 40
+
+    def approved(self) -> BudgetGitHub:
+        github = self.git_repo(None)
+        self.put(make_valid_doc("B-05", limit_usd_micros=1_000_000))
+        self.records("reports/budget/B-05", [])
+        self.commit()
+        self.approve_all(github, self.F1)
+        return github
+
+    def assert_not_released(self, code_name: str, *extra: str) -> None:
+        for named in ((str(self.root / self.F1),), ()):
+            with self.subTest(named=bool(named)):
+                report = self.assert_rejected(code_name, self.VERIFY, *extra, *named)
+                entry, = report["files"]
+                self.assertFalse(entry["valid"])
+                self.assertIsNone(entry["effective"])
+                self.assertLessEqual({"effective", "effective_needs_the_head_of_main"}, set(entry["not_checked"]))
+                self.assertIn(code_name, error_codes(report["collection_errors"]))
+
+    def test_a_checkout_at_the_head_of_main_releases(self) -> None:
+        github = self.approved()
+        report = self.assert_accepted(self.VERIFY, str(self.root / self.F1))
+        self.assertIs(report["files"][0]["effective"], True)
+        self.assertEqual(github.head_reads, 1)
+
+    def test_a_main_behind_github_releases_nothing(self) -> None:
+        github = self.approved()
+        github.head = self.NEWER
+        self.assert_not_released(self.STALE)
+        self.assert_not_released(self.STALE, "--main-ref", "HEAD")
+        self.assert_not_released(self.STALE, "--main-ref", "refs/heads/main")
+
+    def test_a_successor_nobody_spoke_about_is_not_missed(self) -> None:
+        # The newer file is on GitHub only and no comment names it, so the comments cannot tell.
+        github = self.approved()
+        old = self.git("rev-parse", "HEAD")
+        self.put(self.renew(self.root / self.F1, "B-05", 2, settled=0, limit_usd_micros=1_000_000))
+        self.commit()
+        github.head = self.git("rev-parse", "HEAD")
+        self.git("reset", "-q", "--hard", old)
+        self.assert_not_released(self.STALE)
+
+    def test_a_main_ahead_of_github_releases_nothing(self) -> None:
+        github = self.approved()
+        github.head = self.git("rev-parse", "HEAD")
+        write_json(self.root / "note.json", {})
+        self.commit()
+        self.assert_not_released(self.STALE)
+
+    def test_a_head_that_cannot_be_read_releases_nothing(self) -> None:
+        github = self.approved()
+        head = self.git("rev-parse", "HEAD")
+
+        def answer(ref: object = "refs/heads/main", **target: object) -> bytes:
+            return json.dumps({"ref": ref, "object": target}).encode()
+
+        def failed(code: int, stderr: bytes) -> subprocess.CompletedProcess[bytes]:
+            body = answer(type="commit", sha=head)
+            return subprocess.CompletedProcess(["gh"], code, body, stderr)
+
+        for name, broken in (
+            ("gh missing", OSError("no gh")),
+            ("timeout", subprocess.TimeoutExpired("gh", 60)),
+            ("offline", failed(1, b"error connecting to api.github.com")),
+            ("rate limit", failed(1, b"HTTP 403: API rate limit exceeded")),
+            ("not found", failed(1, b"HTTP 404: Not Found")),
+            ("empty", b""),
+            ("not json", b"<html>"),
+            ("not utf-8", b"\xff"),
+            ("deeply nested", b"[" * 100_000),
+            ("a list", json.dumps([json.loads(answer(type="commit", sha=head))]).encode()),
+            ("no ref", json.dumps({"object": {"type": "commit", "sha": head}}).encode()),
+            ("another ref", answer("refs/heads/main-old", type="commit", sha=head)),
+            ("no object", json.dumps({"ref": "refs/heads/main"}).encode()),
+            ("object not an object", json.dumps({"ref": "refs/heads/main", "object": head}).encode()),
+            ("no type", answer(sha=head)),
+            ("a tag", answer(type="tag", sha=head)),
+            ("no sha", answer(type="commit")),
+            ("short sha", answer(type="commit", sha=head[:12])),
+            ("upper case sha", answer(type="commit", sha=head.upper())),
+            ("sha not text", answer(type="commit", sha=1)),
+            ("sha twice", answer(type="commit", sha=head)[:-2] + b', "sha": "' + head.encode() + b'"}}'),
+        ):
+            with self.subTest(name):
+                github.head = broken
+                self.assert_not_released(self.UNAVAILABLE)
+        github.head = None
+        self.assert_accepted(self.VERIFY)
+
+    def test_a_superseded_file_is_not_set_aside_on_a_stale_main(self) -> None:
+        github = self.git_repo(None)
+        self.b05_series([], settled=0, reserve=0)
+        self.commit()
+        self.approve_all(github, self.F1, self.F2)
+        github.comments.append(comment(f"RSIA revoke file {self.F1}", 3, "2027-06-10T00:00:00Z"))
+        args = (self.VERIFY, str(self.root / self.F1), str(self.root / self.F2))
+        self.assert_accepted(*args)
+        github.head = self.NEWER
+        report = self.assert_rejected(self.STALE, *args)
+        self.assertEqual([entry["valid"] for entry in report["files"]], [False, False])
+        self.assertNotIn(True, [entry["effective"] for entry in report["files"]])
+
+    def test_without_repo_root_a_stale_main_refuses(self) -> None:
+        github = self.approved()
+        path = [self.root / self.F1]
+        self.assertTrue(vba.validate_files(path, verify_git_commit=True)["valid"])
+        github.head = self.NEWER
+        report = vba.validate_files(path, verify_git_commit=True)
+        self.assertFalse(report["valid"])
+        self.assertIn(self.STALE, self.codes(report))
+
+    def test_a_stale_main_dates_no_t0(self) -> None:
+        github = self.git_repo(None)
+        first = self.put(make_valid_doc("B-01"))
+        self.records("reports/gate0/g0-20270115-a", [])
+        self.commit()
+        rel = first.relative_to(self.root).as_posix()
+        for statements, status in (((rel,), "set"), ((), "not_set")):
+            with self.subTest(status):
+                self.approve_all(github, *statements)
+                github.head = None
+                self.assertEqual(self.scan(self.VERIFY)[1]["gate0_t0"]["status"], status)
+                github.head = self.NEWER
+                self.assertEqual(self.scan(self.VERIFY)[1]["gate0_t0"]["status"], "undetermined")
+
+    def test_runs_that_release_nothing_do_not_ask(self) -> None:
+        github = self.approved()
+        github.head = OSError("no network")
+        entry = self.assert_accepted()["files"][0]
+        self.assertIsNone(entry["effective"])
+        self.assert_accepted("--check-history")
+        self.assertEqual(github.head_reads, 0)
 
 
 # The interface pack's pending item N9-P1: a superseded file's faults, both
