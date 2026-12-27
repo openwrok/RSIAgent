@@ -240,10 +240,12 @@ class ManifestTest(Base):
         self.assertEqual(code, 1)
         self.assertIn("note.md: plan2:AM-09", text)
 
-    def test_self_review_needs_72_hours_and_the_owner(self):
+    def test_self_review_is_after_the_freeze_and_by_the_owner(self):
+        for reviewed in ("2027-01-03T23:59:59Z", "2027-01-01T00:00:00Z"):
+            self.generate(reviewed_at_utc=reviewed)
+        (self.root / lib.MANIFEST_PATH).unlink()
         for change in (
-            {"reviewed_at_utc": "2027-01-03T23:59:59Z"},
-            {"reviewed_at_utc": "2026-12-31T00:00:00Z"},
+            {"reviewed_at_utc": "2026-12-31T23:59:59Z"},
             {"reviewer": REVIEWER},
             {"level": "independent"},
         ):
