@@ -369,7 +369,7 @@
   "x-semantic-rules": [
     "roots 与该份授权所列计费域一一对应，不多不少不重复；不读、不列 smoke 根",
     "同一计费域不出现在两份读数里",
-    "authorization_sha256 = 该份授权文件字节的 SHA-256；budget_line、authorization_seq 与路径一致",
+    "authorization_sha256 = 对授权文件原始字节算 SHA-256；budget_line、authorization_seq 与路径一致",
     "ledger 项：reserved、dispatched、uncertain 三态 reserved_micros 之和 = 根的 reserved_micros",
     "ledger 项：非 null 的 call_id 不重复",
     "G = 授权给该计费域的上限 − total_limit_micros，G 须 ≥0",

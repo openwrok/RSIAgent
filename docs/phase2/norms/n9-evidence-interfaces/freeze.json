@@ -101,7 +101,7 @@
     {
       "id": "N9-budget-ledger-readout-schema",
       "path": "schemas/budget-ledger-readout.schema.json",
-      "sha256": "a989bda751f6f2f2dd54cfb13b7c68f7399412124a6e8833aded440fdd0d3ad2",
+      "sha256": "cc500de080d829795ea5d08b234155b2cf00459cbc0e850cf25ec7109a634d68",
       "anchors": [
         "plan2:D-121",
         "plan2:D-79"
