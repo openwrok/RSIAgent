@@ -1134,6 +1134,7 @@ async fn binding_and_relations_use_the_trusted_clock_not_the_fixture_time() {
     assert!(relation.created_at >= before && relation.created_at <= after);
     assert_ne!(relation.created_at, 2);
     let worker = Context::new("n", "worker", Role::Worker).unwrap();
+    let before = evo_core::now().unwrap();
     reserve_planned(
         &store,
         &worker,
@@ -1149,6 +1150,7 @@ async fn binding_and_relations_use_the_trusted_clock_not_the_fixture_time() {
     .await
     .unwrap()
     .unwrap();
+    let after = evo_core::now().unwrap();
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap();
