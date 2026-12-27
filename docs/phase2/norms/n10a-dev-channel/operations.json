@@ -777,6 +777,19 @@
           ]
         },
         {
+          "code": "development_report_rejected",
+          "landing": "job_step_terminal_fact",
+          "compiled_fact": "after_only",
+          "fact_status": "rejected",
+          "job_state": "blocked",
+          "job_step": "optimization_partial_commit",
+          "error_code": "blocked_partial_commit",
+          "job_result": null,
+          "when": [
+            "report_fails_structure_or_binding_check"
+          ]
+        },
+        {
           "code": "development_execution_outcome_unknown",
           "landing": "job_step_terminal_fact",
           "compiled_fact": "after_only",
@@ -814,6 +827,10 @@
           "when": [
             "claim_not_acquired"
           ]
+        },
+        {
+          "code": "budget_unavailable",
+          "landing": "job"
         }
       ],
       "job_state_rule": {

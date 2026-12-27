@@ -11,7 +11,7 @@
     {
       "id": "n1-error-codes-table",
       "path": "error-codes.toml",
-      "sha256": "2354edd3ce4d2ee3f0e98649bbcf039504b2e6312ade41ccb3de074b6898cf2e",
+      "sha256": "9f1fff7becb66e8eaa1de27b9eb6ef7b30b604da18bf91df042065e76687bd95",
       "anchors": [
         "plan2:D-107",
         "plan2:D-114",
@@ -41,7 +41,7 @@
     {
       "id": "n1-error-codes-schema",
       "path": "error-codes.schema.json",
-      "sha256": "6de843bb859d0f1cd2a7c06940d036f9b356e1857e41a483db3becc8a27b1ca5",
+      "sha256": "a8db1e0f10cd948920bbdb0ef5b2b808bf24a40ffb93dd7e344d413fb9a0274b",
       "anchors": [
         "plan2:D-107",
         "plan2:RV-59",
@@ -58,7 +58,7 @@
     {
       "id": "n1-error-code-exceptions",
       "path": "error-code-exceptions.toml",
-      "sha256": "fe5e04e3a8b8689b420e9efcbba2d77aabef26d4ebb43066ce8f7ad2e61c3571",
+      "sha256": "6f2e5a3d072a8b454cb7691f34fcf2938e322f436a631759ebd708b17efcd2d5",
       "anchors": [
         "plan2:D-107",
         "plan2:D-121"
@@ -138,7 +138,7 @@
         "入表，只收点名者",
         "入表，收源码枚举全量"
       ],
-      "handled_as": "规范点名且落在作业 error_code 的入表；成功作业的结局取值列例外清单",
+      "handled_as": "失败类名落在作业 error_code 或步骤终态事实的入表；成功结局取值与现行无对外入口的列例外清单",
       "resolution": "determined"
     },
     {
@@ -165,7 +165,7 @@
         "表的下限是规范点名的码",
         "表覆盖实现返回的全部码"
       ],
-      "handled_as": "不入表：authentication_not_configured bearer_token_required shutting_down review_unavailable review_internal_error clock_regressed occurrence_time_column_invalid internal_error。表外的现行线上码保持现有行为不变，本表不是封闭集合",
+      "handled_as": "判据已改：现行源码会写进作业 error_code 或其他对外字段的码，须入表或列例外。改判原因：调用方确实收得到这些码，原处置让它们留在表外，状态码与接口便无处可查。原记未收的八个现行线上码已全部入表，作业里写得出的 cost_accounting_overflow、backup_publication_unverified、management_worker_exited 同样入表；它们是对外返回的值，够不上任何一类例外",
       "resolution": "determined"
     },
     {
@@ -232,7 +232,7 @@
         "入表，接口待指定",
         "不入表"
       ],
-      "handled_as": "入表，429，接口记 meta.start、development.control.register、evaluation.start",
+      "handled_as": "入表，429，接口记 meta.start、development.control.register、evaluation.start，并按现行源码补 experiment.register、budget.stage_plan.bind、optimization.step、consolidation.trigger；只有算术溢出才到得了的路径不列",
       "resolution": "determined"
     },
     {
@@ -337,6 +337,32 @@
         "未定"
       ],
       "handled_as": "列 exploration.step，只作作业终态码",
+      "resolution": "determined"
+    },
+    {
+      "id": "n1-q19",
+      "anchors": [
+        "plan2:D-107"
+      ],
+      "question": "同一个码在各接口含义不同时如何写",
+      "readings": [
+        "一句笼统说明",
+        "逐接口分列"
+      ],
+      "handled_as": "conflict 行加 by_interface 逐接口分列，结构定义只许该码带此键",
+      "resolution": "determined"
+    },
+    {
+      "id": "n1-q20",
+      "anchors": [
+        "plan2:D-107"
+      ],
+      "question": "只由探索派发写出的终态类是否入表",
+      "readings": [
+        "按现行有无对外入口",
+        "按接口定义预先入表"
+      ],
+      "handled_as": "现行没有对外入口，列例外清单；探索步进接上作业时须重核",
       "resolution": "determined"
     }
   ],
