@@ -28,6 +28,9 @@ approval (successor_on_main), so a deleted comment brings no earlier file back.
 A statement about an authorization path that main lacks refuses that budget line
 in a verifying run (owner_statement_path_not_on_main), and reports no file of it
 as effective.
+effective is true only when the file is the newest of its series at the head of
+main, it is valid, and no collection error reaches its budget line (one that
+names no line reaches every line). A superseded file is false; all else is null.
 A verifying run also reads the head of main from GitHub and refuses when the
 reference standing for main is another commit (main_ref_stale) or the head cannot
 be read (main_head_unavailable): a checkout that was not fetched releases nothing.
@@ -2036,6 +2039,56 @@ def _drop_implied_errors(
             result["valid"] = not result["errors"]
 
 
+def _lines_reached(
+    error: Mapping[str, Any], path_lines: Mapping[str, Any], history: Mapping[str, Any] | None
+) -> set[str]:
+    """The budget lines a collection error concerns: every line where it names none."""
+    source = error.get("source")
+    if type(source) is str:
+        for violation in (history or {}).get("violations", ()):
+            if violation["path"] == source:
+                return set(violation["lines"])
+        if path_lines.get(source) in BUDGET_LINE_RULES:
+            return {path_lines[source]}
+        record = RECORD_PATH_RE.fullmatch(source)
+        if record is not None and record["line"] in BUDGET_LINE_RULES:
+            return {record["line"]}
+        return set(authorization_lines(source))
+    return set(BUDGET_LINE_RULES)
+
+
+def _withhold_effective(
+    file_results: Sequence[dict[str, Any]],
+    collection_errors: Sequence[Mapping[str, Any]],
+    path_lines: Mapping[str, Any],
+    history: Mapping[str, Any] | None,
+    *,
+    superseded: set[str],
+) -> None:
+    """Report effective as true only beside no refusal (plan2:D-79, plan2:D-117).
+
+    Runs after every decision that reads effective. It only takes a claim away: a
+    superseded file stays false, everything else refused becomes null.
+    """
+    reached: set[str] = set()
+    for error in collection_errors:
+        reached |= _lines_reached(error, path_lines, history)
+    for result in file_results:
+        line = result["budget_line"]
+        refused = (
+            not result["valid"]
+            or line in reached
+            or bool(reached) and line not in BUDGET_LINE_RULES
+        )
+        if result["effective"] is False and result["path"] in superseded:
+            continue
+        if result["effective"] is False or refused:
+            result["effective"] = None
+            result["not_checked"] = sorted(
+                {*result["not_checked"], "effective", "effective_needs_a_faultless_file_and_line"}
+            )
+
+
 def validate_authorization_collection(
     documents: Sequence[tuple[str, Any]] | Sequence[Mapping[str, Any]],
     *,
@@ -2100,6 +2153,10 @@ def validate_authorization_collection(
     _drop_implied_errors(collection_errors, file_results)
     for result in file_results:
         _list_not_checked(result, git_checked=False)
+    _withhold_effective(
+        file_results, collection_errors,
+        {result["path"]: result["budget_line"] for result in file_results}, None, superseded=set(),
+    )
     overall_valid = not collection_errors and all(item["valid"] for item in file_results)
     return {
         "schema_version": RESULT_SCHEMA_VERSION,
@@ -5067,6 +5124,22 @@ def validate_files(
             result["not_checked"] = sorted(
                 [*result["not_checked"], "effective", "effective_needs_the_owner_statements_on_main"]
             )
+    # Last, so that no decision above reads what this takes away.
+    _withhold_effective(
+        file_results, collection_errors,
+        {label: doc.get("budget_line") for label, doc in parsed_entries if isinstance(doc, dict)},
+        history,
+        superseded={
+            label
+            for members in groups.values()
+            for label, doc in members
+            if any(
+                other["authorization_seq"] > doc["authorization_seq"]
+                for name, other in members
+                if name not in outsiders and name not in pending
+            )
+        },
+    )
     skipped = []
     if not check_paths:
         skipped.append("canonical_paths")
