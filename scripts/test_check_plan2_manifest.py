@@ -1,0 +1,266 @@
+"""Tests for the pin manifest, its generator and its checks (plan2:A0A-14), on synthetic documents."""
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import check_plan2_manifest as checker
+import gen_ledger
+import gen_plan2_manifest as generator
+import owner_approval as oa
+import plan2_manifest_lib as lib
+from test_owner_approval import FakeGitHub, git
+
+REVIEWER = 4242
+FIRST = """# first
+
+| family | meaning |
+|---|---|
+| AM-01～AM-02 | a |
+| D-01～D-04 | d |
+| R01–R02 | r |
+| N-01～N-02 | n |
+
+| id | text |
+|---|---|
+| AM-01 | one |
+| AM-02 | two |
+| R01 | rule one |
+| R02 | rule two, see A0A-01 |
+| D-01 | decision in a row |
+| **D-02** | decision in a bold row |
+
+**D-03　heading decision**
+- body line
+
+| N-01 | non goal |
+| N-02 | non goal |
+
+**D-04　last decision**
+- body
+
+---
+
+| AM-01 | a later table that is not the definition |
+| D-03 | a later row that is not the definition |
+""".encode()
+SECOND = ("# second\n\n| id | text | check |\n|---|---|---|\n" + "".join(
+    f"| {prefix}-01 | item | ok |\n" for prefix in lib.ACCEPTANCE_PREFIXES
+)).encode()
+BODIES = (FIRST, SECOND)
+CLAUSES = 2 + 4 + 2 + 2 + len(lib.ACCEPTANCE_PREFIXES)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.work = Path(self.tmp.name)
+        self.root = self.work / "repo"
+        (self.root / "governance").mkdir(parents=True)
+        git(self.root, "init", "-q")
+        (self.work / "first.md").write_bytes(FIRST)
+        (self.work / "second.md").write_bytes(SECOND)
+        (self.work / "record.md").write_bytes(b"private record\n")
+
+    def review_input(self, **change):
+        value = {
+            "plan2_version": "v3.3.6",
+            "effective_date_utc": "2027-01-05",
+            "level": "self",
+            "reviewer": oa.OWNER_ID,
+            "record": "record.md",
+            "frozen_at_utc": "2027-01-01T00:00:00Z",
+            "reviewed_at_utc": "2027-01-04T00:00:00Z",
+        }
+        value.update(change)
+        path = self.work / "review.json"
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return path
+
+    def arguments(self):
+        return ["--first", str(self.work / "first.md"), "--second", str(self.work / "second.md")]
+
+    def run_tool(self, tool, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = tool.main([*args, "--repo-root", str(self.root)])
+        return code, out.getvalue() + err.getvalue()
+
+    def generate(self, **change):
+        code, text = self.run_tool(generator, *self.arguments(), "--review", str(self.review_input(**change)))
+        self.assertEqual(code, 0, text)
+        return json.loads((self.root / lib.MANIFEST_PATH).read_text(encoding="utf-8"))
+
+    def write(self, manifest):
+        (self.root / lib.MANIFEST_PATH).write_text(lib.render(manifest), encoding="utf-8")
+
+    def check(self, bodies=True):
+        return self.run_tool(checker, *(self.arguments() if bodies else []))
+
+
+class DefinitionTest(unittest.TestCase):
+    def test_which_text_defines_each_id(self):
+        found = lib.definitions(lib.text_of(FIRST), lib.text_of(SECOND))
+        self.assertEqual(len(found), CLAUSES)
+        self.assertEqual(found["AM-01"], (0, "| AM-01 | one |\n"))
+        self.assertEqual(found["D-02"], (0, "| **D-02** | decision in a bold row |\n"))
+        self.assertEqual(found["D-03"][1], "**D-03　heading decision**\n- body line\n\n| N-01 | non goal |\n| N-02 | non goal |\n")
+        self.assertEqual(found["D-04"][1], "**D-04　last decision**\n- body\n")
+        self.assertEqual(found["LC-01"][0], 1)
+
+    def test_line_endings_do_not_change_a_clause_digest(self):
+        names = lib.DEFAULT_FILE_NAMES
+        crlf = tuple(raw.replace(b"\n", b"\r\n") for raw in BODIES)
+        self.assertEqual(lib.pinned_clauses(BODIES, names), lib.pinned_clauses(crlf, names))
+
+    def test_missing_extra_and_repeated_definitions_are_refused(self):
+        first, second = lib.text_of(FIRST), lib.text_of(SECOND)
+        for bad_first, bad_second in (
+            (first.replace("| AM-02 | two |\n", ""), second),
+            (first.replace("| N-02 | non goal |\n\n**D-04", "\n**D-04"), second),
+            (first + "| R03 | beyond the stated range |\n", second),
+            (first.replace("| D-01～D-04 | d |\n", ""), second),
+            (first, second + "| G0-01 | again |\n"),
+            (first, second + "| G0-03 | a hole before it |\n"),
+            (first, second.replace("| A0A-01 | item | ok |\n", "")),
+            (first + "see MT-02\n", second),
+        ):
+            with self.assertRaises(lib.ManifestError):
+                lib.definitions(bad_first, bad_second)
+
+
+class ManifestTest(Base):
+    def test_generated_manifest_agrees_and_holds_no_text(self):
+        manifest = self.generate()
+        self.assertEqual(tuple(manifest), lib.TOP_KEYS)
+        self.assertEqual(len(manifest["files"]), 2)
+        self.assertEqual(len(manifest["clauses"]), CLAUSES)
+        self.assertEqual(manifest["review"]["record_sha256"], lib.sha256(b"private record\n"))
+        written = (self.root / lib.MANIFEST_PATH).read_text(encoding="utf-8")
+        for word in ("decision", "non goal", "private record", "record.md", str(self.work)):
+            self.assertNotIn(word, written)
+        for bodies in (True, False):
+            code, text = self.check(bodies)
+            self.assertEqual(code, 0, text)
+
+    def test_one_changed_byte_in_either_document_is_refused(self):
+        self.generate()
+        for name in ("first.md", "second.md"):
+            original = (self.work / name).read_bytes()
+            (self.work / name).write_bytes(original + b" ")
+            self.assertEqual(self.check()[0], 1, name)
+            (self.work / name).write_bytes(original)
+        self.assertEqual(self.check()[0], 0)
+
+    def test_a_removed_or_altered_clause_is_refused(self):
+        manifest = self.generate()
+        for index in (0, len(manifest["clauses"]) - 1):
+            broken = copy.deepcopy(manifest)
+            del broken["clauses"][index]
+            self.write(broken)
+            code, text = self.check()
+            self.assertEqual(code, 1)
+            self.assertIn("missing from clauses", text)
+        broken = copy.deepcopy(manifest)
+        broken["clauses"][0]["sha256"] = "0" * 64
+        self.write(broken)
+        self.assertEqual(self.check()[0], 1)
+
+    def test_v47_digest_other_than_plan_sha_is_refused(self):
+        manifest = self.generate()
+        for place in (manifest, manifest["succession"]):
+            broken = copy.deepcopy(manifest)
+            target = broken if place is manifest else broken["succession"]
+            target["v47_sha256"] = "0" * 64
+            self.write(broken)
+            self.assertEqual(self.check()[0], 1)
+            self.assertEqual(self.check(bodies=False)[0], 1)
+
+    def test_files_are_exactly_two(self):
+        manifest = self.generate()
+        manifest["files"].append(dict(manifest["files"][0], name="third.md", sha256="1" * 64))
+        self.write(manifest)
+        self.assertEqual(self.check(bodies=False)[0], 1)
+
+    def test_shape_errors_are_refused(self):
+        manifest = self.generate()
+        changes = [
+            lambda m: m.pop("succession"),
+            lambda m: m.update(signed_by="someone"),
+            lambda m: m.update(extra_object={}),
+            lambda m: m["review"].update(level="none"),
+            lambda m: m["clauses"].append(dict(m["clauses"][0])),
+            lambda m: m["clauses"][0].update(file="other.md"),
+            lambda m: m["succession"].update(effective_date_utc="5 January"),
+        ]
+        for change in changes:
+            broken = copy.deepcopy(manifest)
+            change(broken)
+            self.write(broken)
+            self.assertEqual(self.check(bodies=False)[0], 1)
+        (self.root / lib.MANIFEST_PATH).write_bytes(b'{"schema": 1, "schema": 2}')
+        self.assertEqual(self.check(bodies=False)[0], 1)
+        (self.root / lib.MANIFEST_PATH).unlink()
+        self.assertEqual(self.check(bodies=False)[0], 1)
+
+    def test_a_reference_to_an_id_outside_clauses_is_refused(self):
+        self.generate()
+        source = self.root / "note.md"
+        source.write_text("see plan2:AM-02 and plan2:A0A-01; work item plan2:P0-9\n", encoding="utf-8")
+        git(self.root, "add", "-A")
+        self.assertEqual(self.check(bodies=False)[0], 0)
+        source.write_text("see plan2:AM-09\n", encoding="utf-8")
+        code, text = self.check(bodies=False)
+        self.assertEqual(code, 1)
+        self.assertIn("note.md: plan2:AM-09", text)
+
+    def test_self_review_needs_72_hours_and_the_owner(self):
+        for change in (
+            {"reviewed_at_utc": "2027-01-03T23:59:59Z"},
+            {"reviewed_at_utc": "2026-12-31T00:00:00Z"},
+            {"reviewer": REVIEWER},
+            {"level": "independent"},
+        ):
+            code, text = self.run_tool(generator, *self.arguments(), "--review", str(self.review_input(**change)))
+            self.assertEqual(code, 1, text)
+            self.assertFalse((self.root / lib.MANIFEST_PATH).exists())
+
+
+class LedgerSectionTest(Base):
+    def test_the_ledger_lists_the_pin_and_every_clause(self):
+        self.assertIsNone(gen_ledger._load_plan2(self.root))
+        manifest = self.generate()
+        pin = gen_ledger._load_plan2(self.root)
+        self.assertEqual(pin["clause_index"], manifest["clauses"])
+        self.assertEqual(pin["manifest_sha256"], lib.sha256((self.root / lib.MANIFEST_PATH).read_bytes()))
+        text = "\n".join(gen_ledger.render_plan2(pin))
+        for clause in manifest["clauses"]:
+            self.assertIn(f"| `{clause['id']}` |", text)
+
+    def test_an_invalid_pin_stops_the_ledger(self):
+        manifest = self.generate()
+        manifest["files"].pop()
+        self.write(manifest)
+        with self.assertRaises(gen_ledger.LedgerError):
+            gen_ledger._load_plan2(self.root)
+
+
+class IndependentLevelTest(Base):
+    def test_the_checker_asks_for_the_reviewers_comment(self):
+        self.generate(level="independent", reviewer=REVIEWER)
+        with patch.object(oa, "_run_gh", FakeGitHub([])):
+            code, text = self.check()
+        self.assertEqual(code, 1)
+        self.assertIn("no statement", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

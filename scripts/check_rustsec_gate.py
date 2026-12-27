@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transparent, fail-closed RustSec vulnerability gate (Arbiter Ruling #6).
+"""Transparent, fail-closed RustSec vulnerability gate (v4.7 §16.7).
 
 Reads the unfiltered `cargo audit --json` artifact (`audit-report/rustsec.json`)
 and verifies:

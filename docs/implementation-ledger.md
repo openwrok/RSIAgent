@@ -6,9 +6,21 @@ plan_version：`v4.7`；plan_sha256：`6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6
 用户于 2026-09-19 明确确认 v4.1 替代 v4，并授权将本台账上传远程；方案正文、内部合同、归档及 QA 原始材料只保留本地。2026-10-01 第四轮由 Codex 主控持续推进；实施子代理统一使用 gpt-6.1-sol，逐卡记录思考档位。每个任务独立 PR；主控全量复跑及至少两个反例通过后，以固定 head 按依赖顺序合并并核对合并树。历史轮次的合并操作者按各节原始记录保留。2026-10-11 起第五轮由 Claude Fable 5.1 主控，子代理按任务规模使用 Claude Sonnet 5.5 / Opus 5.5；2026-10-12 起第六阶段由 Claude Opus 5.5 主控，实施与侦察子代理一律 Claude Opus 5.5（effort high），验收通过的 PR 由主控按用户授权以固定 head admin 合并；第四轮二次验收结论见下一节。Actions派发、付费运行和部署/发布未授权。
 
 
+## 编号映射：`pull/271`～`pull/275`（plan2:A0A-09）
+
+`reports/support-scope.json` 有 24 条记录的链接指向 `pull/271`～`pull/275`，对应一期封板期间的本地合并；现行 GitHub 上这 5 个编号是另外 5 个 PR。冻结记录不改写。回退动作以 SHA 为准，不以编号为准。
+
+| 旧编号 | `source_sha` | `merged_sha` |
+| --- | --- | --- |
+| 271 | `bdf754c5cfceab192d881f8a63a6a605bac60127` | `4f4dc6a2bd6a202e527b51bd5de3d629cca41b4b` |
+| 272 | `cdeca3b269a91dacfc8be25d798c4e59025fac1b` | `d8849117c9c22f92bf7e3230600a176e55584046` |
+| 273 | `a3910f2f735c32547e9c4ccdbf4c9da2f5da13a0` | `b88367b6a6e4c7fe8ab3feb05f27c0b7835c8207` |
+| 274 | `19762911f81805c593baf112b8d5e85bc903f554` | `dd5907f2d824e132c4348ec388bf47a87b69050a` |
+| 275 | `d3d7a290b272a8e45f93c0353c718f106fac64c2` | `1d3e466051f8524b0cf8fcaebed6dd1c74d27a70` |
+
 ## 2026-12-17 Stage A-0a PR-6：机器生成台账、CI `ledger-drift-check`、索引终绑与全仓收口门禁
 
-- 按 `01_RSIAgent一期封板与二期演进实施定稿_纯引擎版_v3.0终稿.md §§1.2, 2.1, 2.2, 4.1` 完成 Stage A-0a（`rsia-v1.0-kernel`）最终收口：
+- 按 一期封板私有实施稿（不公开、已停用；现行依据见 plan2:D-91） 完成 Stage A-0a（`rsia-v1.0-kernel`）最终收口：
   1. **精简人工裁决表（`governance/decisions.toml`）**：严格按 `clause_id, status, rationale, owner, date, rfc_ref`（加可选 `sub_label` / `evidence_refs`）留痕全部 Stage A-0a 裁决，显式声明 `guarantee_tier = "default_local_single_tenant"`、`host_claims = "none (reference_host_structural_only)"` 与 `review_independence = "ci_isolated_single_author"`；明确将 `E06/E16.4` 外部实测切片、`claude-code` 外部宿主、`E14/E15` 付费外部切片、`§7.2.3/V086.a` 生产 `Recover` 写入者与 `HS05/HS06` 登记为 `blocked_or_waived`，将 4 项无生产者容量项记为 `verified_local (no_wired_producer)`，并登记 `§18.4` 夹具收紧依据、PR-3/PR-4/PR-5 本地验证结论。
   2. **确定性机器台账生成器与防漂移测试（`scripts/gen_ledger.py`, `scripts/test_gen_ledger.py`）**：严格收敛于 5 个机器状态词（`unimplemented | implemented_unverified | verified_local | verified_real_host | blocked_or_waived`），零墙钟/零 HEAD 漂移地从 `governance/decisions.toml`、`reports/support-scope.json`、`LICENSE` 及 7 个冻结迁移 `0001..0008` 生成 `reports/generated-ledger.json` 与 `docs/generated-ledger.md`，支持 `--check` 并在 `host_claims=none` 下硬阻断任何 `verified_real_host` 越权宣称。
   3. **派生索引与双端检查器最终重绑（`reports/support-scope.json`, `scripts/check_support_scope.py`, `crates/evo-core/tests/support_scope.rs`）**：回填 PR #272（`d8849117c9c22f92bf7e3230600a176e55584046`）14 条记录并新增已合并的 PR #273（`b88367b6...`）、PR #274（`dd5907f2...` x5）、PR #275（`1d3e4660...`）共 7 条 `v4.7` 现役记录，全部 21 条钉入 `V47_ADDED_DIGESTS`（总计 251 条加密钉住记录、0 条 `pending_recheck`、0 条未合并 `open` 记录）；更新 `HS01/02/03/04/08` 与 `V121/122/123` 至 `implemented_not_verified` 并挂接 PR-4 实测证据（`HS05/HS06` 维持 `explicitly_out_of_scope`）。
@@ -17,7 +29,7 @@ plan_version：`v4.7`；plan_sha256：`6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6
 
 ## 2026-12-17 Stage A-0a PR-5：标准健康端点 `GET /healthz` 与 `GET /v1/health`
 
-- 按 `01_RSIAgent一期封板与二期演进实施定稿_纯引擎版_v3.0终稿.md §§1.2, 1.3, 3.4` 及裁决书落地零副作用标准健康端点，保持 `HttpState` 公开字段、`router(state)` 签名、`TOOL_ROUTE_PATHS`（4 V1 工具）、`MAX_HTTP_BODY_BYTES`（64 KiB）与 `POST /v1/manage/release.rollback -> 400 management_operation_plane_mismatch` 100% 零回归：
+- 按 一期封板私有实施稿（不公开、已停用；现行依据见 plan2:D-91） 及裁决书落地零副作用标准健康端点，保持 `HttpState` 公开字段、`router(state)` 签名、`TOOL_ROUTE_PATHS`（4 V1 工具）、`MAX_HTTP_BODY_BYTES`（64 KiB）与 `POST /v1/manage/release.rollback -> 400 management_operation_plane_mismatch` 100% 零回归：
   1. **冻结迁移摘要与纯只读状态查询（`crates/evo-storage/src/lib.rs`）**：新增编译期嵌入计算且零运行期磁盘 I/O 的 `schema_digests()`（精确 7 键 `0001, 0002, 0004, 0005, 0006, 0007, 0008`，无 `0003`、无二期 `0009`，附磁盘逐字节单测核验）；新增直接走只读连接池、不申请 `BEGIN IMMEDIATE` 写锁的 `Store::probe_compose_enabled_readonly(namespace)`。
   2. **纯离线 `git_sha` 解析（`crates/evo-http/build.rs`）**：仅读 `RSIA_GIT_SHA` 环境变量或本地 `.git/HEAD`（兼容 worktree 与 `packed-refs`），无网络、无 `.git` 时诚实回落 `"unknown"`。
   3. **`GET /healthz`（无鉴权、严格回环失败关闭、`0` 字节体限与关停状态）**：提取 `ConnectInfo<SocketAddr>` 扩展，缺失或非回环一律返回 `403 {"error":{"code":"forbidden"}}`（兼容双栈 IPv4-mapped 回环，绝不采信 `X-Forwarded-For`/`X-Real-IP`/`Host`）；拒绝 `x-role`/`x-namespace`/`x-actor`（`403 identity_headers_forbidden`）及非空体/非零 `Content-Length`（`413 payload_too_large`）；`HealthControl::start_shutdown()` 置位后返 `503 {"error":{"code":"shutting_down"}}`；正常返回 `200 {"status":"ok"}`（即使 `AuthRegistry` 未配置亦保持回环探活）。
@@ -26,7 +38,7 @@ plan_version：`v4.7`；plan_sha256：`6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6
 
 ## 2026-12-17 Stage A-0a PR-4：`Harness²`（`HS01–HS04 / HS08`）与 `V121–V123` 自动化闭环
 
-- 按 `RSIAgent-v4.7定稿-工程实施方案-2026-12-13.md §§2.9, 3.1.1, 3.6, 5.8 (Q-45), 6.1.2, 6.7.4, 6.7.5 (Q-46), 13.5 (V121–V123)` 与 `01_RSIAgent一期封板与二期演进实施定稿_纯引擎版_v3.0终稿.md §2.1.4` 引擎内生闭环全部一期采纳项，严守不改 `0001..0008` 迁移、不改一期冻结 HTTP/工具契约、`HS05/HS06` 维持一期排除：
+- 按 `RSIAgent-v4.7定稿-工程实施方案-2026-12-13.md §§2.9, 3.1.1, 3.6, 5.8 (Q-45), 6.1.2, 6.7.4, 6.7.5 (Q-46), 13.5 (V121–V123)` 与 一期封板私有实施稿（不公开、已停用；现行依据见 plan2:D-91） 引擎内生闭环全部一期采纳项，严守不改 `0001..0008` 迁移、不改一期冻结 HTTP/工具契约、`HS05/HS06` 维持一期排除：
   1. **`HS01`（`development.probe_compose.{enable,disable}` 管理操作与默认关闭，无派生索引/台账运行时耦合）**：
      - 复用 `rsia.management_job.v2`，在 `crates/evo-storage/src/lib.rs` 新增 `ManagementProbeComposeResultV2`（`ProbeComposeEnabled` / `ProbeComposeDisabled`）、`ManagementResultV2::ProbeCompose`、`probe_compose_result_binding_is_valid` 及按持久化单调 `audit.seq DESC LIMIT 1` 查询的 `Session::latest_succeeded_probe_compose_job`（零迁移变更）。
      - 在 `crates/evo-engine/src/development_projection.rs` 新增纯 SQLite 核验函数 `verify_registered_projection_runner_control`（仅读取命名空间内未脱敏未撤销的 `development_control_v1`，显式拒绝 `IdentityOnly`、未注册或已撤销控制，不读 `reports/support-scope.json` 或台账）。
@@ -45,7 +57,7 @@ plan_version：`v4.7`；plan_sha256：`6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6
 
 ## 2026-12-16 Stage A-0a PR-3：5 项未接线 `CapacityItem` 闭环
 
-- 按 `RSIAgent-v4.7定稿-工程实施方案-2026-12-13.md §3.3.2` 与 `01_RSIAgent一期封板与二期演进实施定稿_纯引擎版_v3.0终稿.md §2.2` 闭环全部 5 项未接线 `CapacityItem`（绝不编造伪生产者）：
+- 按 `RSIAgent-v4.7定稿-工程实施方案-2026-12-13.md §3.3.2` 与 一期封板私有实施稿（不公开、已停用；现行依据见 plan2:D-91） 闭环全部 5 项未接线 `CapacityItem`（绝不编造伪生产者）：
   1. **`StagingBindingPerClaim`（`Claim` 级，上限 1）**：在 `crates/evo-storage/src/capacity.rs` 新增所有权级 `Session::capacity_staging_bindings_for_claim(ctx, claim_id)`（统计该命名空间内归属 `claim_id` 对应 `consolidation_proposal.v1/.v2` 的现存及已脱敏 `consolidation_staging.v1` 绑定），并接入 `crates/evo-engine/src/monitoring.rs::reserve_staging_identity`（同候选幂等重放与 `release_previous` 替补均为 `delta = 0`，新增绑定 `delta = 1` 在任何删除/写入/审计前准入；满额返 `Error::Capacity` 且零写入）。
   2. **`RepairTemplate` / `DirectionHint` / `ImproverRelease`（`Instance` 级，上限各 100）**：在 `crates/evo-core/src/improver.rs` 导出 `IMPROVER_RELEASE_SCHEMA = "rsia.improver_release.v1"`，在 `crates/evo-storage/src/capacity.rs::row_class` 补齐三类跨命名空间实例计数（`rsia.repair_template.v1`、`rsia.direction_hint.v1`、`rsia.improver_release.v1`，合法脱敏自动释放槽位）。
   3. **`ResetReceiptPerNode`（`ExplorationNode` 级，上限 1）**：在 `crates/evo-storage/src/capacity.rs` 新增所有权级 `Session::capacity_reset_receipts_for_node(ctx, node_id)`（覆盖直写 `rsia.exploration_reset_receipt.v1`、脱敏保留 `metadata.failed_node_id` 及信封 `reset_receipt_v1`）。
@@ -53,7 +65,7 @@ plan_version：`v4.7`；plan_sha256：`6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6
 
 ## 2026-12-16 Stage A-0a PR-2：清零剩余 16 条 pending_recheck 与 AG-171 路径 A 失败关闭加固（#272）
 
-- 按 `01_RSIAgent一期封板与二期演进实施定稿_纯引擎版_v3.0终稿.md §2.1` 及第一性原理裁决（路径 A），在 `v4.7` 基线（回填 PR #271 `merged_sha=4f4dc6a2bd6a202e527b51bd5de3d629cca41b4b` 并首次将 PR-1 新增 9 条记录钉入 `V47_ADDED_DIGESTS`）完成全部剩余 16 条 `pending_recheck` 清零（全库 `pending_recheck: 16 -> 0`，28 条撤出记录中 27 条为 `superseded`、1 条为 `replaced_by_binding`）。
+- 按 一期封板私有实施稿（不公开、已停用；现行依据见 plan2:D-91） 及第一性原理裁决（路径 A），在 `v4.7` 基线（回填 PR #271 `merged_sha=4f4dc6a2bd6a202e527b51bd5de3d629cca41b4b` 并首次将 PR-1 新增 9 条记录钉入 `V47_ADDED_DIGESTS`）完成全部剩余 16 条 `pending_recheck` 清零（全库 `pending_recheck: 16 -> 0`，28 条撤出记录中 27 条为 `superseded`、1 条为 `replaced_by_binding`）。
 - **AG-171（`E09.ag171_recovery_counting_v47` / `§7.2.3` / `V106`）路径 A 实施**：
   - 严守“不编造生产伪写入者”红线：`settlement_for` 仍不铸造 `RepairableFailure`，`dispatch.rs` 仍不接线 `repair_template.register`（维持 `400 management_operation_not_wired`）；生产实机 `Recover` 派发切片在 PR-6 `governance/decisions.toml` 登记为 `blocked_or_waived`。
   - 在 `crates/evo-core/src/strategy.rs` 定义同源只读契约 `RepairTemplateV1`（`rsia.repair_template.v1`）、`ResetReceiptV1`（`rsia.exploration_reset_receipt.v1`）与向后兼容 `RepairableFailureProvenanceV1`；在 `crates/evo-storage/src/lib.rs` 新增 `Session::artifacts_by_schema`、`lifecycle.rs` 为上述两类补齐脱敏规则与 `failed_node_id` 元数据保留（不动 `PROTECTED_SCHEMA_VERSIONS` 长度）。
@@ -4790,3 +4802,10 @@ GPT/Claude 二次验收；完整 V071/V080/V116；E16.6 关闭；任何效果；
 
 ## 二期：被替代的一期记录（只追加）
 - `E08.ag104_restore_prefix_migration_upgrade_v42`、`E16.5.ag018_startup_recovery_gate` → `A0A-15`。只替代“可信库的迁移集须与当前完全相同”这一点：可信库现在可以在已知迁移之后带连续编号的后续迁移，每行须成功。待恢复的备份、数据目录和 `backup.create` 的规则不变，两条记录的其余结论不变。
+
+## 二期绑定（plan2:D-91）
+
+本段只追加。二期规范正文不在仓库中，由 `governance/plan2-manifest.json` 按摘要固定；条款索引见 `docs/generated-ledger.md`。
+
+- 绑定 PR 的内容：plan2:A0A-08、plan2:A0A-09、plan2:A0A-10、plan2:A0A-14。34 个新管理操作名只登记，未接线。
+- 绑定时被替代的一期记录：无。以后有一期记录的行为被二期改变时，在本段追加记录 id 与替代它的二期验收编号。

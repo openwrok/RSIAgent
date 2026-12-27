@@ -1591,6 +1591,15 @@ async fn persist_management(
     if entry.plane != evo_core::management_registry::Plane::Dispatch {
         return Err(Error::Invalid("management_operation_plane_mismatch".into()));
     }
+    // Phase-2 names are registered and not yet wired (plan2:A0A-10): refused
+    // before payload parsing or any write. The views check the role first, so
+    // that Agent and Host get `forbidden` (plan2:AM-27).
+    if entry.plan2_clause.is_some() {
+        if entry.role == evo_core::management_registry::RoleRequirement::ViewReader {
+            ctx.require(&[Role::Admin, Role::Evaluator])?;
+        }
+        return Err(Error::Invalid("management_operation_not_wired".into()));
+    }
     if entry.execution != evo_core::management_registry::ExecutionKind::AsyncJob {
         return Err(Error::Invalid(
             "management operation requires dedicated route".into(),

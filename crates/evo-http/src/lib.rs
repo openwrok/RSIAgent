@@ -166,7 +166,7 @@ pub struct HttpState {
 
 /// Process-lifetime shutdown signal exposed to `GET /healthz` so loopback
 /// probes observe `503 {"error":{"code":"shutting_down"}}` during graceful
-/// drain without changing `HttpState`'s public fields (01 §3.4).
+/// drain without changing `HttpState`'s public fields (plan2:A0A-08).
 #[derive(Debug, Clone, Default)]
 pub struct HealthControl {
     shutting_down: Arc<AtomicBool>,
@@ -186,7 +186,7 @@ impl HealthControl {
     }
 }
 
-/// Authenticated `GET /v1/health` response payload (01 §1.2, §1.3, §3.4).
+/// Authenticated `GET /v1/health` response payload (plan2:D-78).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct HealthResponseV1 {
@@ -198,6 +198,44 @@ pub struct HealthResponseV1 {
     pub host_claims: String,
     pub bank_epoch_id: Option<String>,
     pub enabled_capabilities: Vec<String>,
+}
+
+/// `GET /v2/health` response payload (plan2:A0A-08): the eight keys of
+/// [`HealthResponseV1`] and seven more, every one serialized, `null` when there
+/// is no value. The measurements behind the seven are later work; until then
+/// each reports the value that claims nothing.
+#[derive(Debug, Clone, Serialize)]
+pub struct HealthResponseV2 {
+    pub version: String,
+    pub git_sha: String,
+    pub schema_digests: BTreeMap<String, String>,
+    pub guarantee_tier: String,
+    pub capability_level: evo_core::contract::CapabilityLevel,
+    pub host_claims: String,
+    pub bank_epoch_id: Option<String>,
+    pub enabled_capabilities: Vec<String>,
+    pub caller: Option<HealthCaller>,
+    pub credential_isolation: String,
+    pub self_approval_prevented: bool,
+    pub credential_reachability: CredentialReachability,
+    pub eval_arm_sha256: Option<String>,
+    pub memory_banks: Option<Vec<Value>>,
+    pub delivery_mismatch: Option<Vec<Value>>,
+}
+
+/// The authenticated caller as `GET /v2/health` reports it.
+#[derive(Debug, Clone, Serialize)]
+pub struct HealthCaller {
+    pub actor: String,
+    pub role: Role,
+    pub host_class: Option<String>,
+    pub ingress: Option<String>,
+}
+
+/// Whether a credential reachability measurement is loaded.
+#[derive(Debug, Clone, Serialize)]
+pub struct CredentialReachability {
+    pub status: String,
 }
 
 #[derive(Clone)]
@@ -230,6 +268,7 @@ pub fn router_with_health(state: HttpState, health: HealthControl) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/health", get(v1_health))
+        .route("/v2/health", get(v2_health))
         .route(
             TOOL_ROUTE_PATHS[0],
             post(
@@ -307,7 +346,7 @@ fn require_empty_body(headers: &HeaderMap, body: &Bytes) -> std::result::Result<
     Ok(())
 }
 
-/// Unauthenticated loopback-only zero-side-effect health probe (01 §3.4).
+/// Unauthenticated loopback-only zero-side-effect health probe (plan2:A0A-08).
 /// Fails closed with `403 forbidden` whenever `ConnectInfo<SocketAddr>` is
 /// missing or non-loopback; never trusts proxy forwarding or `Host` headers.
 async fn healthz(
@@ -331,16 +370,65 @@ async fn healthz(
     Ok(Json(json!({"status": "ok"})))
 }
 
-/// Authenticated zero-side-effect metadata health endpoint (01 §1.2, §1.3, §3.4).
+/// Authenticated zero-side-effect metadata health endpoint (plan2:A0A-08).
 async fn v1_health(
     State(state): State<HttpState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<HealthResponseV1>, HttpError> {
-    let caller = state.auth.authenticate(&headers)?;
-    caller.require(&[Role::Agent, Role::Host, Role::Admin, Role::Evaluator])?;
-    require_empty_body(&headers, &body)?;
+    let caller = health_caller(&state, &headers, &body)?;
+    Ok(Json(health_v1(&state, &caller).await?))
+}
 
+async fn v2_health(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> std::result::Result<Json<HealthResponseV2>, HttpError> {
+    let caller = health_caller(&state, &headers, &body)?;
+    let v1 = health_v1(&state, &caller).await?;
+    Ok(Json(HealthResponseV2 {
+        version: v1.version,
+        git_sha: v1.git_sha,
+        schema_digests: v1.schema_digests,
+        guarantee_tier: v1.guarantee_tier,
+        capability_level: v1.capability_level,
+        host_claims: v1.host_claims,
+        bank_epoch_id: v1.bank_epoch_id,
+        enabled_capabilities: v1.enabled_capabilities,
+        caller: Some(HealthCaller {
+            actor: caller.actor().to_string(),
+            role: caller.role(),
+            host_class: None,
+            ingress: None,
+        }),
+        credential_isolation: "attribution_only".to_string(),
+        self_approval_prevented: false,
+        credential_reachability: CredentialReachability {
+            status: "unmeasured".to_string(),
+        },
+        eval_arm_sha256: None,
+        memory_banks: None,
+        delivery_mismatch: None,
+    }))
+}
+
+/// The `health.read` gate shared by both health routes (plan2:A0A-08).
+fn health_caller(
+    state: &HttpState,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> std::result::Result<Context, HttpError> {
+    let caller = state.auth.authenticate(headers)?;
+    caller.require(&[Role::Agent, Role::Host, Role::Admin, Role::Evaluator])?;
+    require_empty_body(headers, body)?;
+    Ok(caller)
+}
+
+async fn health_v1(
+    state: &HttpState,
+    caller: &Context,
+) -> std::result::Result<HealthResponseV1, HttpError> {
     let mut capabilities = BTreeSet::from([
         "host_surface_v3".to_string(),
         "management_dispatch".to_string(),
@@ -358,7 +446,7 @@ async fn v1_health(
         capabilities.insert("probe_compose".to_string());
     }
 
-    Ok(Json(HealthResponseV1 {
+    Ok(HealthResponseV1 {
         version: env!("CARGO_PKG_VERSION").to_string(),
         git_sha: env!("RSIA_BUILD_GIT_SHA").to_string(),
         schema_digests: evo_storage::schema_digests(),
@@ -367,7 +455,7 @@ async fn v1_health(
         host_claims: HOST_CLAIMS.to_string(),
         bank_epoch_id: None,
         enabled_capabilities: capabilities.into_iter().collect(),
-    }))
+    })
 }
 
 async fn prepare(

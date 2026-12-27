@@ -53,6 +53,15 @@ python3 scripts/check_support_scope.py --repo-root . --verify-git-ancestry HEAD
 cargo test -p evo-core --locked --test support_scope
 ```
 
+## Phase-2 plan pin
+
+`governance/plan2-manifest.json` pins the two private phase-2 plan documents by digest (plan2:D-91, plan2:A0A-14). It holds ids, digests, sizes, dates and a numeric account id, never text.
+
+- CI runs `scripts/check_plan2_manifest.py`: the manifest's format, and that each `plan2:` clause id written in a tracked file is in its `clauses`. It cannot see the documents.
+- Someone who holds the documents runs `scripts/check_plan2_manifest.py --first <path> --second <path>`; exit status 0 means every digest agrees.
+- `scripts/gen_plan2_manifest.py --first <path> --second <path> --review <file>` writes the manifest. The review file stays outside the repository; its keys are listed at the top of the script.
+- A changed manifest needs a new approval, see below. After writing it, run `scripts/gen_ledger.py` again.
+
 ## Owner approval
 
 **Status: confirmed.** On 2026-12-26 the owner's sample comment was checked: <https://github.com/openwrok/RSIAgent/pull/27#issuecomment-8096416533>, posted 2026-12-26T15:20:31Z, for `docs/operations.md` at commit `d6a45ba02752621824a84faef99053ece8ac05b1`. It has the owner's author id 367355690, `performed_via_github_app` is present and null, the created and updated times are equal, and `scripts/owner_approval.py check-file` from `main` accepted it. The sample only tests the method: it approves no release, tag, budget, authorization or manifest, and each of these needs its own comment.

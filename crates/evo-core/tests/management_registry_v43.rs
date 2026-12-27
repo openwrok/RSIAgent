@@ -1,14 +1,21 @@
 //! AG-136 E acceptance: an independent transcription of the plan §6.1.2
-//! registration table (L811–L842, v4.5 `f6f9b1e4…`) cross-checked against the
+//! registration table (L815–L846, v4.7 `6e0ef9e3…`) cross-checked against the
 //! single-source registry. This fixture is acceptance input written from the
 //! truth table itself — it is not derived from `management_registry` and is
 //! never a second runtime fact source.
 use evo_core::contract::{MODEL_TOOLS, admin_ops, reject_admin_as_model_tool};
 use evo_core::management_registry::{
-    ExecutionKind, MANAGE_ROUTE_PREFIX, MANAGEMENT_CATALOG, PaidPolicy, Plane, REVIEW_OPERATION,
-    REVIEW_ROUTE, RoleRequirement, all_names, dispatch_names, formal_names, lookup, manage_route,
-    offline_names, review_operation,
+    ExecutionKind, MANAGE_ROUTE_PREFIX, MANAGEMENT_CATALOG, ManagementOperation, PaidPolicy, Plane,
+    REVIEW_OPERATION, REVIEW_ROUTE, RoleRequirement, all_names, dispatch_names, formal_names,
+    health_names, lookup, manage_route, offline_names, review_operation,
 };
+
+/// The entries of the plan §6.1.2 table and the control action.
+fn phase1() -> impl Iterator<Item = &'static ManagementOperation> {
+    MANAGEMENT_CATALOG
+        .iter()
+        .filter(|op| op.plan2_clause.is_none())
+}
 
 /// One row of the independent source-table fixture: the truth table line, its
 /// concrete names in table order, and the per-name typed expectations.
@@ -42,17 +49,17 @@ fn e(
     }
 }
 
-/// Independent transcription of L811–L842 plus the one named control action.
+/// Independent transcription of L815–L846 plus the one named control action.
 fn source_table() -> Vec<ExpectedOp> {
     use ExecutionKind as X;
     use PaidPolicy as P;
     use Plane as Pl;
     use RoleRequirement as R;
     vec![
-        // L811 | experiment.register；evaluation.start/status | dispatch | Evaluator | 否（占查询/alpha额度） | E01/E05；§6.6
+        // L815 | experiment.register；evaluation.start/status | dispatch | Evaluator | 否（占查询/alpha额度） | E01/E05；§6.6
         e(
             "experiment.register",
-            811,
+            815,
             Pl::Dispatch,
             R::Evaluator,
             P::Never,
@@ -61,7 +68,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "evaluation.start",
-            811,
+            815,
             Pl::Dispatch,
             R::Evaluator,
             P::Never,
@@ -70,17 +77,17 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "evaluation.status",
-            811,
+            815,
             Pl::Dispatch,
             R::Evaluator,
             P::Never,
             X::AsyncJob,
             "E01/E05；§6.6",
         ),
-        // L812 | exploration.start；replay.run；meta.start | dispatch | Admin | 否 | E09/E10/E14；§6.1
+        // L816 | exploration.start；replay.run；meta.start | dispatch | Admin | 否 | E09/E10/E14；§6.1
         e(
             "exploration.start",
-            812,
+            816,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -89,7 +96,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "replay.run",
-            812,
+            816,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -98,27 +105,27 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "meta.start",
-            812,
+            816,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E09/E10/E14；§6.1",
         ),
-        // L813 | curriculum.step | dispatch | Admin | 提案生成为是（占§8课程额度） | E12；§8.1
+        // L817 | curriculum.step | dispatch | Admin | 提案生成为是（占§8课程额度） | E12；§8.1
         e(
             "curriculum.step",
-            813,
+            817,
             Pl::Dispatch,
             R::Admin,
             P::Conditional("提案生成为是（占§8课程额度）"),
             X::AsyncJob,
             "E12；§8.1",
         ),
-        // L814 | job.status；job.cancel | dispatch | 作业属主 | 否 | §6.1.1
+        // L818 | job.status；job.cancel | dispatch | 作业属主 | 否 | §6.1.1
         e(
             "job.status",
-            814,
+            818,
             Pl::Dispatch,
             R::JobOwner,
             P::Never,
@@ -127,37 +134,37 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "job.cancel",
-            814,
+            818,
             Pl::Dispatch,
             R::JobOwner,
             P::Never,
             X::JobLifecycle,
             "§6.1.1",
         ),
-        // L815 | exploration.step | dispatch | Admin | 是 | E09；§7.1–§7.2.3
+        // L819 | exploration.step | dispatch | Admin | 是 | E09；§7.1–§7.2.3
         e(
             "exploration.step",
-            815,
+            819,
             Pl::Dispatch,
             R::Admin,
             P::Always,
             X::AsyncJob,
             "E09；§7.1–§7.2.3",
         ),
-        // L816 | optimization.step | dispatch | Admin | 是 | E03/E07；§6.7
+        // L820 | optimization.step | dispatch | Admin | 是 | E03/E07；§6.7
         e(
             "optimization.step",
-            816,
+            820,
             Pl::Dispatch,
             R::Admin,
             P::Always,
             X::AsyncJob,
             "E03/E07；§6.7",
         ),
-        // L817 | practice.register/run；skill_group.run | dispatch | Admin | run为是 | E09/E12；§7.7、§8.5
+        // L821 | practice.register/run；skill_group.run | dispatch | Admin | run为是 | E09/E12；§7.7、§8.5
         e(
             "practice.register",
-            817,
+            821,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -166,7 +173,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "practice.run",
-            817,
+            821,
             Pl::Dispatch,
             R::Admin,
             P::Always,
@@ -175,27 +182,27 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "skill_group.run",
-            817,
+            821,
             Pl::Dispatch,
             R::Admin,
             P::Always,
             X::AsyncJob,
             "E09/E12；§7.7、§8.5",
         ),
-        // L818 | development.control.register | dispatch | Admin（不得为executor或grader） | 否 | E03/E09
+        // L822 | development.control.register | dispatch | Admin（不得为executor或grader） | 否 | E03/E09
         e(
             "development.control.register",
-            818,
+            822,
             Pl::Dispatch,
             R::AdminNotExecutorOrGrader,
             P::Never,
             X::AsyncJob,
             "E03/E09",
         ),
-        // L819 | development.probe_compose.enable/disable | dispatch | Admin | 否 | E09；§6.7.5
+        // L823 | development.probe_compose.enable/disable | dispatch | Admin | 否 | E09；§6.7.5
         e(
             "development.probe_compose.enable",
-            819,
+            823,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -204,17 +211,17 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "development.probe_compose.disable",
-            819,
+            823,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E09；§6.7.5（v4.5补充，Q-46）",
         ),
-        // L820 | consolidation.trigger；consolidation.run | dispatch | Admin | trigger否、run是 | E13；§11.5
+        // L824 | consolidation.trigger；consolidation.run | dispatch | Admin | trigger否、run是 | E13；§11.5
         e(
             "consolidation.trigger",
-            820,
+            824,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -223,17 +230,17 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "consolidation.run",
-            820,
+            824,
             Pl::Dispatch,
             R::Admin,
             P::Always,
             X::AsyncJob,
             "E13；§11.5",
         ),
-        // L821 | curriculum.register/record_cycle/proposal/select/record_applied_asset | dispatch | Admin | 否 | E12；§8.1.1、§8.4.1
+        // L825 | curriculum.register/record_cycle/proposal/select/record_applied_asset | dispatch | Admin | 否 | E12；§8.1.1、§8.4.1
         e(
             "curriculum.register",
-            821,
+            825,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -242,7 +249,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "curriculum.record_cycle",
-            821,
+            825,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -251,7 +258,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "curriculum.proposal",
-            821,
+            825,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -260,7 +267,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "curriculum.select",
-            821,
+            825,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -269,17 +276,17 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "curriculum.record_applied_asset",
-            821,
+            825,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E12；§8.1.1、§8.4.1",
         ),
-        // L822 | monitoring.environment.record；monitoring.drift.record | dispatch | Host/Admin；Admin | 否 | E13
+        // L826 | monitoring.environment.record；monitoring.drift.record | dispatch | Host/Admin；Admin | 否 | E13
         e(
             "monitoring.environment.record",
-            822,
+            826,
             Pl::Dispatch,
             R::HostOrAdmin,
             P::Never,
@@ -288,17 +295,17 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "monitoring.drift.record",
-            822,
+            826,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E13",
         ),
-        // L823 | source.revoke；cleanup.continue | dispatch（清理另由启动流程续跑） | Admin（失败重试仅Admin） | 否 | E08；§11.3.1
+        // L827 | source.revoke；cleanup.continue | dispatch（清理另由启动流程续跑） | Admin（失败重试仅Admin） | 否 | E08；§11.3.1
         e(
             "source.revoke",
-            823,
+            827,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -307,17 +314,17 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "cleanup.continue",
-            823,
+            827,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E08；§11.3.1",
         ),
-        // L824 | budget.* | dispatch | Admin | 否（授权与记账） | E04；§3.5.1、§6.6
+        // L828 | budget.* | dispatch | Admin | 否（授权与记账） | E04；§3.5.1、§6.6
         e(
             "budget.root.authorize",
-            824,
+            828,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -326,7 +333,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "budget.stage_plan.bind",
-            824,
+            828,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -335,7 +342,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "budget.calls.list_open",
-            824,
+            828,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -344,27 +351,27 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "budget.call.reconcile",
-            824,
+            828,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E04；§3.5.1、§6.6",
         ),
-        // L825 | host_surface.register | dispatch或启动流程 | Admin | 否 | E02/E16.4；§5.5.1
+        // L829 | host_surface.register | dispatch或启动流程 | Admin | 否 | E02/E16.4；§5.5.1
         e(
             "host_surface.register",
-            825,
+            829,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E02/E16.4；§5.5.1",
         ),
-        // L826 | import.register/execute | dispatch | Admin | 否 | E16.1；§6.3
+        // L830 | import.register/execute | dispatch | Admin | 否 | E16.1；§6.3
         e(
             "import.register",
-            826,
+            830,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -373,17 +380,17 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "import.execute",
-            826,
+            830,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E16.1；§6.3",
         ),
-        // L827 | asset.stage/abort/handoff；export.prepare/complete/abort；trace.export | dispatch | Admin | 否 | E16.1/E16.2；§11.2–§11.2.1
+        // L831 | asset.stage/abort/handoff；export.prepare/complete/abort；trace.export | dispatch | Admin | 否 | E16.1/E16.2；§11.2–§11.2.1
         e(
             "asset.stage",
-            827,
+            831,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -392,7 +399,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "asset.abort",
-            827,
+            831,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -401,7 +408,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "asset.handoff",
-            827,
+            831,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -410,7 +417,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "export.prepare",
-            827,
+            831,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -419,7 +426,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "export.complete",
-            827,
+            831,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -428,7 +435,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "export.abort",
-            827,
+            831,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -437,17 +444,17 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "trace.export",
-            827,
+            831,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E16.1/E16.2；§11.2–§11.2.1",
         ),
-        // L828 | seed.install/reset_stage | dispatch | Admin | 否 | E16.3；§11.1.1
+        // L832 | seed.install/reset_stage | dispatch | Admin | 否 | E16.3；§11.1.1
         e(
             "seed.install",
-            828,
+            832,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -456,17 +463,17 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "seed.reset_stage",
-            828,
+            832,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E16.3；§11.1.1",
         ),
-        // L829 | replay_economics.register/start/status/cancel | dispatch | Evaluator | 否（执行时为是） | E11
+        // L833 | replay_economics.register/start/status/cancel | dispatch | Evaluator | 否（执行时为是） | E11
         e(
             "replay_economics.register",
-            829,
+            833,
             Pl::Dispatch,
             R::Evaluator,
             P::Conditional("执行时为是"),
@@ -475,7 +482,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "replay_economics.start",
-            829,
+            833,
             Pl::Dispatch,
             R::Evaluator,
             P::Conditional("执行时为是"),
@@ -484,7 +491,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "replay_economics.status",
-            829,
+            833,
             Pl::Dispatch,
             R::Evaluator,
             P::Conditional("执行时为是"),
@@ -493,27 +500,27 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "replay_economics.cancel",
-            829,
+            833,
             Pl::Dispatch,
             R::Evaluator,
             P::Conditional("执行时为是"),
             X::AsyncJob,
             "E11",
         ),
-        // L830 | backup.create | dispatch | Admin | 否 | E08/E16.5
+        // L834 | backup.create | dispatch | Admin | 否 | E08/E16.5
         e(
             "backup.create",
-            830,
+            834,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E08/E16.5",
         ),
-        // L831 | formal.host.bootstrap；formal.provider.register；formal.meter.register；evaluation.control.register | 正式权威平面 | Admin（控制登记为Evaluator） | 否 | E04/E05；§4.2
+        // L835 | formal.host.bootstrap；formal.provider.register；formal.meter.register；evaluation.control.register | 正式权威平面 | Admin（控制登记为Evaluator） | 否 | E04/E05；§4.2
         e(
             "formal.host.bootstrap",
-            831,
+            835,
             Pl::FormalAuthority,
             R::Admin,
             P::Never,
@@ -522,7 +529,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "formal.provider.register",
-            831,
+            835,
             Pl::FormalAuthority,
             R::Admin,
             P::Never,
@@ -531,7 +538,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "formal.meter.register",
-            831,
+            835,
             Pl::FormalAuthority,
             R::Admin,
             P::Never,
@@ -540,17 +547,17 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "evaluation.control.register",
-            831,
+            835,
             Pl::FormalAuthority,
             R::Evaluator,
             P::Never,
             X::FormalCommand,
             "E04/E05；§4.2",
         ),
-        // L832 | release.approve/canary/activate/rollback | 正式权威平面 | Admin，且符合§4批准主体分离 | 否 | E06；§6.2
+        // L836 | release.approve/canary/activate/rollback | 正式权威平面 | Admin，且符合§4批准主体分离 | 否 | E06；§6.2
         e(
             "release.approve",
-            832,
+            836,
             Pl::FormalAuthority,
             R::AdminWithApprovalSubjectSeparation,
             P::Never,
@@ -559,7 +566,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "release.canary",
-            832,
+            836,
             Pl::FormalAuthority,
             R::AdminWithApprovalSubjectSeparation,
             P::Never,
@@ -568,7 +575,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "release.activate",
-            832,
+            836,
             Pl::FormalAuthority,
             R::AdminWithApprovalSubjectSeparation,
             P::Never,
@@ -577,17 +584,17 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "release.rollback",
-            832,
+            836,
             Pl::FormalAuthority,
             R::AdminWithApprovalSubjectSeparation,
             P::Never,
             X::FormalCommand,
             "E06；§6.2",
         ),
-        // L833 | formal.execute/grade/cost/capture_cost/finalize | 正式权威平面 | 按命令固定为Host或Evaluator | execute为是；grade调用计价的外部grader时为是 | E04/E05
+        // L837 | formal.execute/grade/cost/capture_cost/finalize | 正式权威平面 | 按命令固定为Host或Evaluator | execute为是；grade调用计价的外部grader时为是 | E04/E05
         e(
             "formal.execute",
-            833,
+            837,
             Pl::FormalAuthority,
             R::FixedFormalHost,
             P::Always,
@@ -596,7 +603,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "formal.grade",
-            833,
+            837,
             Pl::FormalAuthority,
             R::FixedFormalEvaluator,
             P::Conditional("调用计价的外部grader时为是（formal_evaluation阶段）"),
@@ -605,7 +612,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "formal.cost",
-            833,
+            837,
             Pl::FormalAuthority,
             R::FixedFormalHost,
             P::Never,
@@ -614,7 +621,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "formal.capture_cost",
-            833,
+            837,
             Pl::FormalAuthority,
             R::FixedFormalHost,
             P::Never,
@@ -623,57 +630,57 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "formal.finalize",
-            833,
+            837,
             Pl::FormalAuthority,
             R::FixedFormalEvaluator,
             P::Never,
             X::FormalCommand,
             "E04/E05",
         ),
-        // L834 | repair_template.register | dispatch | Admin | 否 | E09；§7.2.3
+        // L838 | repair_template.register | dispatch | Admin | 否 | E09；§7.2.3
         e(
             "repair_template.register",
-            834,
+            838,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E09；§7.2.3",
         ),
-        // L835 | service.register | dispatch | Admin | 否 | E04；§4.2
+        // L839 | service.register | dispatch | Admin | 否 | E04；§4.2
         e(
             "service.register",
-            835,
+            839,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E04；§4.2",
         ),
-        // L836 | direction_hint.register | dispatch | Admin | 否 | E11；§9.1.1
+        // L840 | direction_hint.register | dispatch | Admin | 否 | E11；§9.1.1
         e(
             "direction_hint.register",
-            836,
+            840,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E11；§9.1.1",
         ),
-        // L837 | safe_baseline.register | dispatch | Admin | 否 | E02；§5.3、§5.6
+        // L841 | safe_baseline.register | dispatch | Admin | 否 | E02；§5.3、§5.6
         e(
             "safe_baseline.register",
-            837,
+            841,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E02；§5.3、§5.6",
         ),
-        // L838 | routing.preference.decide；routing.capability.review；diagnostic.resolve | dispatch | Admin | 否 | E03；§6.4
+        // L842 | routing.preference.decide；routing.capability.review；diagnostic.resolve | dispatch | Admin | 否 | E03；§6.4
         e(
             "routing.preference.decide",
-            838,
+            842,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -682,7 +689,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "routing.capability.review",
-            838,
+            842,
             Pl::Dispatch,
             R::Admin,
             P::Never,
@@ -691,27 +698,27 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "diagnostic.resolve",
-            838,
+            842,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E03；§6.4",
         ),
-        // L839 | emergency.stop | dispatch | Admin | 否 | E06/E13；§3.3、§11
+        // L843 | emergency.stop | dispatch | Admin | 否 | E06/E13；§3.3、§11
         e(
             "emergency.stop",
-            839,
+            843,
             Pl::Dispatch,
             R::Admin,
             P::Never,
             X::AsyncJob,
             "E06/E13；§3.3、§11",
         ),
-        // L840 | ticket.void；holdout.epoch.close；anchor.version.register | dispatch | Evaluator（独立评测负责人） | 否 | E01/E05；§3.2.1–§3.2.3
+        // L844 | ticket.void；holdout.epoch.close；anchor.version.register | dispatch | Evaluator（独立评测负责人） | 否 | E01/E05；§3.2.1–§3.2.3
         e(
             "ticket.void",
-            840,
+            844,
             Pl::Dispatch,
             R::Evaluator,
             P::Never,
@@ -720,7 +727,7 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "holdout.epoch.close",
-            840,
+            844,
             Pl::Dispatch,
             R::Evaluator,
             P::Never,
@@ -729,27 +736,27 @@ fn source_table() -> Vec<ExpectedOp> {
         ),
         e(
             "anchor.version.register",
-            840,
+            844,
             Pl::Dispatch,
             R::Evaluator,
             P::Never,
             X::AsyncJob,
             "E01/E05；§3.2.1–§3.2.3",
         ),
-        // L841 | 控制面登记与审阅（闭合族）| dispatch | 按所引条款 | 否 | §4；§6.5 L945–947；E06 L1738–1752
+        // L845 | 控制面登记与审阅（闭合族）| dispatch | 按所引条款 | 否 | §4；§6.5 L945–947；E06 L1738–1752
         e(
             "control.review",
-            841,
+            845,
             Pl::Dispatch,
             R::TrustedGatewayAdmin,
             P::Never,
             X::SyncReadonlyView,
-            "§6.1.2 L804；§4；§6.5 L945–947；E06 L1738–1752",
+            "§6.1.2 L808；§4；§6.5 L949–951；E06 L1738–1752",
         ),
-        // L842 | restore | 离线脚本 | 操作系统运维人员 | 否 | E08；V018
+        // L846 | restore | 离线脚本 | 操作系统运维人员 | 否 | E08；V018
         e(
             "restore",
-            842,
+            846,
             Pl::OfflineScript,
             R::OperatingSystemOperator,
             P::Never,
@@ -765,10 +772,11 @@ fn source_table() -> Vec<ExpectedOp> {
 fn registry_matches_the_independent_source_table_exactly() {
     let expected = source_table();
     assert_eq!(expected.len(), 75, "fixture is 74+1");
-    assert_eq!(MANAGEMENT_CATALOG.len(), expected.len());
-    for (actual, expected) in MANAGEMENT_CATALOG.iter().zip(&expected) {
+    assert_eq!(phase1().count(), expected.len());
+    assert_eq!(MANAGEMENT_CATALOG.len(), expected.len() + 34);
+    for (actual, expected) in phase1().zip(&expected) {
         assert_eq!(actual.name, expected.name, "name/order drift");
-        assert_eq!(actual.table_line, expected.line, "{}", actual.name);
+        assert_eq!(actual.table_line, Some(expected.line), "{}", actual.name);
         assert_eq!(actual.plane, expected.plane, "{}", actual.name);
         assert_eq!(actual.role, expected.role, "{}", actual.name);
         assert_eq!(actual.paid, expected.paid, "{}", actual.name);
@@ -778,13 +786,13 @@ fn registry_matches_the_independent_source_table_exactly() {
     }
 }
 
-/// The counts the card pins: 74+1 names over 32 families, 61/13/1 planes.
+/// The counts the plan pins: 109 names over 48 families, 91/14/3/1 planes.
 #[test]
-fn counts_are_72_plus_1_over_31_families_and_59_13_1_planes() {
-    assert_eq!(all_names().len(), 75);
-    assert_eq!(dispatch_names().len(), 61);
-    assert_eq!(formal_names().len(), 13);
-    assert_eq!(offline_names().len(), 1);
+fn counts_are_109_names_over_48_families_and_91_14_3_1_planes() {
+    assert_eq!(all_names().len(), 109);
+    assert_eq!(dispatch_names().len(), 91);
+    assert_eq!(formal_names().len(), 14);
+    assert_eq!(offline_names().len(), 3);
     assert_eq!(admin_ops(), dispatch_names());
 
     // 72 original names + the single control.review.
@@ -799,16 +807,18 @@ fn counts_are_72_plus_1_over_31_families_and_59_13_1_planes() {
             )
         })
         .count();
-    assert_eq!(original, 72);
+    assert_eq!(original, 72 + 34);
+    assert_eq!(health_names(), ["health.read"]);
+    assert!(!admin_ops().contains(&"health.read"));
 
     // 32 distinct table rows = 32 families, exactly L811..=L842.
-    let mut lines: Vec<u16> = MANAGEMENT_CATALOG.iter().map(|op| op.table_line).collect();
+    let mut lines: Vec<u16> = phase1().filter_map(|op| op.table_line).collect();
     lines.sort_unstable();
     lines.dedup();
     assert_eq!(lines.len(), 32);
-    assert_eq!(lines.first(), Some(&811));
-    assert_eq!(lines.last(), Some(&842));
-    let expected_lines: Vec<u16> = (811..=842).collect();
+    assert_eq!(lines.first(), Some(&815));
+    assert_eq!(lines.last(), Some(&846));
+    let expected_lines: Vec<u16> = (815..=846).collect();
     assert_eq!(lines, expected_lines);
 
     // The projections partition the catalog and are duplicate-free.
@@ -816,6 +826,7 @@ fn counts_are_72_plus_1_over_31_families_and_59_13_1_planes() {
         .iter()
         .chain(formal_names())
         .chain(offline_names())
+        .chain(health_names())
         .copied()
         .collect();
     union.sort_unstable();
@@ -826,11 +837,11 @@ fn counts_are_72_plus_1_over_31_families_and_59_13_1_planes() {
     all.dedup();
     assert_eq!(all.len(), before, "duplicate registered name");
 
-    // The closed control family (L841) registers exactly one action; it is
+    // The closed control family (L845) registers exactly one action; it is
     // not a wildcard for arbitrary control.* names.
     let control_family: Vec<_> = MANAGEMENT_CATALOG
         .iter()
-        .filter(|op| op.table_line == 841)
+        .filter(|op| op.table_line == Some(845))
         .collect();
     assert_eq!(control_family.len(), 1);
     assert_eq!(control_family[0].name, REVIEW_OPERATION);
@@ -858,13 +869,12 @@ fn review_projection_is_the_single_concat_derived_sync_view() {
     assert_eq!(review.execution, ExecutionKind::SyncReadonlyView);
     assert_eq!(review.role, RoleRequirement::TrustedGatewayAdmin);
     assert_eq!(review.paid, PaidPolicy::Never);
-    assert_eq!(review.table_line, 841);
+    assert_eq!(review.table_line, Some(845));
 
-    let views = MANAGEMENT_CATALOG
-        .iter()
+    let views = phase1()
         .filter(|op| op.execution == ExecutionKind::SyncReadonlyView)
         .count();
-    assert_eq!(views, 1, "exactly one registered sync view");
+    assert_eq!(views, 1, "exactly one phase-1 sync view");
 }
 
 /// Conditional paid policies are preserved as conditions, never flattened:
@@ -897,7 +907,7 @@ fn conditional_paid_policies_are_not_flattened() {
     assert_eq!(paid("restore"), PaidPolicy::Never);
 }
 
-/// V100.a closure at the contract boundary: all 75 registered names are
+/// V100.a closure at the contract boundary: all 109 registered names are
 /// rejected as model tools, the four model tools are untouched and disjoint,
 /// and unknown names stay unknown.
 #[test]
@@ -955,7 +965,7 @@ fn probe_compose_pair_is_registered_without_enabling_or_changing_existing_metada
     ];
     for name in names {
         let entry = lookup(name).unwrap();
-        assert_eq!(entry.table_line, 819);
+        assert_eq!(entry.table_line, Some(823));
         assert_eq!(entry.plane, Plane::Dispatch);
         assert_eq!(entry.role, RoleRequirement::Admin);
         assert_eq!(entry.paid, PaidPolicy::Never);
@@ -975,8 +985,7 @@ fn probe_compose_pair_is_registered_without_enabling_or_changing_existing_metada
         .into_iter()
         .filter(|entry| !names.contains(&entry.name))
         .collect();
-    let old_actual: Vec<_> = MANAGEMENT_CATALOG
-        .iter()
+    let old_actual: Vec<_> = phase1()
         .filter(|entry| !names.contains(&entry.name))
         .collect();
     assert_eq!(old_expected.len(), 73);
@@ -994,7 +1003,7 @@ fn probe_compose_pair_is_registered_without_enabling_or_changing_existing_metada
             ),
             (
                 expected.name,
-                expected.line,
+                Some(expected.line),
                 expected.plane,
                 expected.role,
                 expected.paid,
@@ -1003,4 +1012,351 @@ fn probe_compose_pair_is_registered_without_enabling_or_changing_existing_metada
             )
         );
     }
+}
+
+/// Independent transcription of the phase-2 registration table: name, family,
+/// anchor, plane, role and execution (plan2:A0A-10). None of them pays.
+#[test]
+fn registry_matches_the_phase_two_table_exactly() {
+    use ExecutionKind as X;
+    use Plane as Pl;
+    use RoleRequirement as R;
+    let expected = [
+        (
+            "memory.bank.create",
+            1,
+            "AM-16",
+            Pl::Dispatch,
+            R::Admin,
+            X::SyncCommand,
+        ),
+        (
+            "memory.bank.configure",
+            1,
+            "AM-16",
+            Pl::Dispatch,
+            R::Admin,
+            X::SyncCommand,
+        ),
+        (
+            "memory.bank.archive",
+            1,
+            "AM-16",
+            Pl::Dispatch,
+            R::Admin,
+            X::SyncCommand,
+        ),
+        (
+            "memory.records.archive",
+            2,
+            "AM-16",
+            Pl::Dispatch,
+            R::Admin,
+            X::AsyncJob,
+        ),
+        (
+            "memory.cleanup.run",
+            3,
+            "AM-16",
+            Pl::Dispatch,
+            R::Admin,
+            X::AsyncJob,
+        ),
+        (
+            "restore.scrub",
+            4,
+            "AM-47",
+            Pl::OfflineScript,
+            R::OperatingSystemOperator,
+            X::OfflineScript,
+        ),
+        (
+            "health.read",
+            5,
+            "AM-49",
+            Pl::Health,
+            R::HealthReader,
+            X::SyncReadonlyView,
+        ),
+        (
+            "upgrade.snapshot",
+            16,
+            "AM-59",
+            Pl::OfflineScript,
+            R::OperatingSystemOperator,
+            X::OfflineScript,
+        ),
+        (
+            "view.candidates.list",
+            6,
+            "AM-27",
+            Pl::Dispatch,
+            R::ViewReader,
+            X::SyncReadonlyView,
+        ),
+        (
+            "view.candidate.diff",
+            6,
+            "AM-27",
+            Pl::Dispatch,
+            R::ViewReader,
+            X::SyncReadonlyView,
+        ),
+        (
+            "view.releases.chain",
+            6,
+            "AM-27",
+            Pl::Dispatch,
+            R::ViewReader,
+            X::SyncReadonlyView,
+        ),
+        (
+            "view.reports.list",
+            6,
+            "AM-27",
+            Pl::Dispatch,
+            R::ViewReader,
+            X::SyncReadonlyView,
+        ),
+        (
+            "view.skills.list",
+            6,
+            "AM-27",
+            Pl::Dispatch,
+            R::ViewReader,
+            X::SyncReadonlyView,
+        ),
+        (
+            "view.skills.search",
+            6,
+            "AM-27",
+            Pl::Dispatch,
+            R::ViewReader,
+            X::SyncReadonlyView,
+        ),
+        (
+            "view.jobs.list",
+            6,
+            "AM-27",
+            Pl::Dispatch,
+            R::ViewReader,
+            X::SyncReadonlyView,
+        ),
+        (
+            "view.budget.summary",
+            6,
+            "AM-27",
+            Pl::Dispatch,
+            R::ViewReader,
+            X::SyncReadonlyView,
+        ),
+        (
+            "view.memory.banks",
+            6,
+            "AM-27",
+            Pl::Dispatch,
+            R::ViewReader,
+            X::SyncReadonlyView,
+        ),
+        (
+            "view.memory.records",
+            6,
+            "AM-27",
+            Pl::Dispatch,
+            R::ViewReader,
+            X::SyncReadonlyView,
+        ),
+        (
+            "view.memory.recall",
+            6,
+            "AM-27",
+            Pl::Dispatch,
+            R::ViewReader,
+            X::SyncReadonlyView,
+        ),
+        (
+            "view.candidates.pending",
+            6,
+            "AM-27",
+            Pl::Dispatch,
+            R::ViewReader,
+            X::SyncReadonlyView,
+        ),
+        (
+            "memory.records.correct",
+            7,
+            "AM-36",
+            Pl::Dispatch,
+            R::Admin,
+            X::SyncCommand,
+        ),
+        (
+            "memory.taint.trace",
+            8,
+            "AM-32",
+            Pl::Dispatch,
+            R::Admin,
+            X::AsyncJob,
+        ),
+        (
+            "budget.root.amend",
+            9,
+            "AM-28",
+            Pl::Dispatch,
+            R::Admin,
+            X::SyncCommand,
+        ),
+        (
+            "service.routing.bind",
+            10,
+            "AM-29",
+            Pl::Dispatch,
+            R::Admin,
+            X::SyncCommand,
+        ),
+        (
+            "development.edit_template.register",
+            11,
+            "AM-43",
+            Pl::Dispatch,
+            R::Admin,
+            X::SyncCommand,
+        ),
+        (
+            "development.improver_patch.register",
+            11,
+            "AM-43",
+            Pl::Dispatch,
+            R::Admin,
+            X::SyncCommand,
+        ),
+        (
+            "optimization.source_selection.grant",
+            11,
+            "AM-43",
+            Pl::Dispatch,
+            R::Admin,
+            X::SyncCommand,
+        ),
+        (
+            "formal.authority.status",
+            12,
+            "AM-43",
+            Pl::FormalAuthority,
+            R::FormalPeer,
+            X::FormalCommand,
+        ),
+        (
+            "memory.policy.enable",
+            13,
+            "AM-51",
+            Pl::Dispatch,
+            R::Admin,
+            X::SyncCommand,
+        ),
+        (
+            "memory.policy.disable",
+            13,
+            "AM-51",
+            Pl::Dispatch,
+            R::Admin,
+            X::SyncCommand,
+        ),
+        (
+            "view.findings.list",
+            6,
+            "AM-54",
+            Pl::Dispatch,
+            R::ViewReader,
+            X::SyncReadonlyView,
+        ),
+        (
+            "dev.channel.enable",
+            14,
+            "AM-53",
+            Pl::Dispatch,
+            R::Admin,
+            X::SyncCommand,
+        ),
+        (
+            "dev.channel.disable",
+            14,
+            "AM-53",
+            Pl::Dispatch,
+            R::Admin,
+            X::SyncCommand,
+        ),
+        (
+            "findings.ack",
+            15,
+            "AM-54",
+            Pl::Dispatch,
+            R::Admin,
+            X::SyncCommand,
+        ),
+    ];
+    let actual: Vec<_> = MANAGEMENT_CATALOG
+        .iter()
+        .filter(|op| op.plan2_clause.is_some())
+        .collect();
+    assert_eq!(actual.len(), expected.len());
+    for (op, (name, family, anchor, plane, role, execution)) in actual.iter().zip(expected) {
+        assert_eq!(op.name, name, "name/order drift");
+        assert_eq!(op.table_line, None, "{name}");
+        assert_eq!(op.plan2_family, Some(family), "{name}");
+        assert_eq!(op.plan2_clause, Some(anchor), "{name}");
+        assert_eq!(op.clause, format!("plan2:{anchor}"), "{name}");
+        assert_eq!(op.plane, plane, "{name}");
+        assert_eq!(op.role, role, "{name}");
+        assert_eq!(op.paid, PaidPolicy::Never, "{name}");
+        assert_eq!(op.execution, execution, "{name}");
+    }
+    let families: std::collections::BTreeSet<_> =
+        actual.iter().filter_map(|op| op.plan2_family).collect();
+    assert_eq!(families, (1..=16).collect());
+}
+
+fn repository_json(path: &str) -> serde_json::Value {
+    let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(path);
+    let raw = std::fs::read(&full).unwrap_or_else(|error| panic!("{path}: {error}"));
+    serde_json::from_slice(&raw).unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+/// Every phase-2 anchor is a clause of the pinned manifest (plan2:A0A-10).
+#[test]
+fn every_phase_two_anchor_exists_in_the_plan_manifest() {
+    let manifest = repository_json("governance/plan2-manifest.json");
+    let ids: std::collections::BTreeSet<&str> = manifest["clauses"]
+        .as_array()
+        .expect("clauses")
+        .iter()
+        .filter_map(|clause| clause["id"].as_str())
+        .collect();
+    for op in MANAGEMENT_CATALOG {
+        if let Some(anchor) = op.plan2_clause {
+            assert!(ids.contains(anchor), "{}: {anchor}", op.name);
+        }
+    }
+}
+
+/// Every phase-1 row number is the row of the frozen plan that names the
+/// operation (plan2:A0A-10).
+#[test]
+fn every_phase_one_table_line_agrees_with_the_anchor_index() {
+    let index = repository_json("governance/anchor-index.json");
+    let rows = index["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 32);
+    let mut indexed = std::collections::BTreeSet::new();
+    for row in rows {
+        let line = u16::try_from(row["line"].as_u64().expect("line")).expect("u16");
+        for name in row["names"].as_array().expect("names") {
+            indexed.insert((name.as_str().expect("name").to_string(), line));
+        }
+    }
+    let catalog: std::collections::BTreeSet<_> = phase1()
+        .map(|op| (op.name.to_string(), op.table_line.expect("phase-1 row")))
+        .collect();
+    assert_eq!(indexed, catalog);
 }

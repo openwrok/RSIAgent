@@ -1,5 +1,5 @@
 //! PR-5 end-to-end verification for zero-side-effect `GET /healthz` and
-//! authenticated `GET /v1/health` (01 §1.2, §1.3, §3.4).
+//! authenticated `GET /v1/health` and `GET /v2/health` (plan2:A0A-08).
 
 use axum::{
     body::Body,
@@ -479,7 +479,7 @@ async fn v1_health_enforces_auth_roles_zero_side_effects_and_exact_schema_fields
         .await;
         assert_eq!(status, StatusCode::OK);
         let obj = body.as_object().unwrap();
-        assert_eq!(obj.len(), 8, "exact 8 keys per 01 §3.4: {obj:?}");
+        assert_eq!(obj.len(), 8, "exact 8 keys per plan2:D-78: {obj:?}");
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
         let git_sha = body["git_sha"].as_str().unwrap();
         assert!(
@@ -711,4 +711,154 @@ async fn v1_health_enforces_auth_roles_zero_side_effects_and_exact_schema_fields
             "v1_tools"
         ])
     );
+}
+
+async fn send(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: &str,
+) -> (StatusCode, Value) {
+    read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await
+}
+
+/// SQLite changes `data_version`, as seen by one held connection, whenever any
+/// other connection commits.
+async fn data_version(conn: &mut sqlx::SqliteConnection) -> i64 {
+    sqlx::query_scalar("PRAGMA data_version")
+        .fetch_one(conn)
+        .await
+        .unwrap()
+}
+
+async fn watch(db_path: &std::path::Path) -> sqlx::SqliteConnection {
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(db_path)
+        .read_only(true);
+    sqlx::Connection::connect_with(&options).await.unwrap()
+}
+
+#[tokio::test]
+async fn v2_health_serves_every_field_to_the_four_roles_without_writing() {
+    let (dir, _store, state) = build_state(full_auth(), true).await;
+    let db_path = dir.path().join("health.sqlite3");
+    let app = router(state);
+    let before = db_counts(&db_path).await;
+    let mut watcher = watch(&db_path).await;
+    let version = data_version(&mut watcher).await;
+
+    for (token, actor, role) in [
+        (AGENT_TOKEN, "agent-1", "agent"),
+        (HOST_TOKEN, "gateway-host", "host"),
+        (ADMIN_TOKEN, "admin", "admin"),
+        (EVALUATOR_TOKEN, "evaluator", "evaluator"),
+    ] {
+        let (status, v1) = send(&app, "GET", "/v1/health", token, "").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, v2) = send(&app, "GET", "/v2/health", token, "").await;
+        assert_eq!(status, StatusCode::OK);
+        let mut expected = v1.as_object().unwrap().clone();
+        assert_eq!(expected.len(), 8);
+        for (key, value) in [
+            (
+                "caller",
+                json!({"actor": actor, "role": role, "host_class": null, "ingress": null}),
+            ),
+            ("credential_isolation", json!("attribution_only")),
+            ("self_approval_prevented", json!(false)),
+            ("credential_reachability", json!({"status": "unmeasured"})),
+            ("eval_arm_sha256", Value::Null),
+            ("memory_banks", Value::Null),
+            ("delivery_mismatch", Value::Null),
+        ] {
+            expected.insert(key.to_string(), value);
+        }
+        assert_eq!(v2, Value::Object(expected));
+    }
+
+    for (token, body, expected) in [
+        (WORKER_TOKEN, "", (StatusCode::FORBIDDEN, "forbidden")),
+        (
+            ADMIN_TOKEN,
+            "{}",
+            (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+        ),
+        (
+            "wrong-token-0123456789",
+            "",
+            (StatusCode::UNAUTHORIZED, "invalid_bearer_token"),
+        ),
+    ] {
+        let (status, answer) = send(&app, "GET", "/v2/health", token, body).await;
+        assert_eq!(
+            (status, answer["error"]["code"].as_str().unwrap()),
+            expected
+        );
+    }
+
+    assert_eq!(data_version(&mut watcher).await, version, "zero writes");
+    assert_eq!(db_counts(&db_path).await, before);
+}
+
+/// One `POST /v1/manage/<name>` for each of the 34 phase-2 names and the views'
+/// role order (plan2:A0A-10, plan2:AM-27, plan2:A0A-08).
+#[tokio::test]
+async fn phase_two_names_are_refused_over_http_without_writing() {
+    use evo_core::management_registry::{MANAGEMENT_CATALOG, Plane};
+    let (dir, _store, state) = build_state(full_auth(), true).await;
+    let db_path = dir.path().join("health.sqlite3");
+    let app = router(state);
+    let before = db_counts(&db_path).await;
+    let mut watcher = watch(&db_path).await;
+    let version = data_version(&mut watcher).await;
+
+    assert!(!evo_core::contract::admin_ops().contains(&"health.read"));
+    let names: Vec<_> = MANAGEMENT_CATALOG
+        .iter()
+        .filter(|op| op.plan2_clause.is_some())
+        .collect();
+    assert_eq!(names.len(), 34);
+    let mut wired_plane = 0;
+    for op in names {
+        let uri = format!("/v1/manage/{}", op.name);
+        let (status, answer) = send(&app, "POST", &uri, ADMIN_TOKEN, "{}").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{}", op.name);
+        let code = if op.plane == Plane::Dispatch {
+            wired_plane += 1;
+            "management_operation_not_wired"
+        } else {
+            "management_operation_plane_mismatch"
+        };
+        assert_eq!(answer, json!({"error": {"code": code}}), "{}", op.name);
+        if op.name.starts_with("view.") {
+            for token in [AGENT_TOKEN, HOST_TOKEN] {
+                let (status, answer) = send(&app, "POST", &uri, token, "{}").await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{}", op.name);
+                assert_eq!(
+                    answer,
+                    json!({"error": {"code": "forbidden"}}),
+                    "{}",
+                    op.name
+                );
+            }
+        }
+    }
+    assert_eq!(wired_plane, 30);
+
+    assert_eq!(data_version(&mut watcher).await, version, "zero writes");
+    assert_eq!(db_counts(&db_path).await, before);
 }

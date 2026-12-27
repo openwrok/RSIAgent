@@ -37,7 +37,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 
 /// Frozen Phase-1 SQL migration SHA-256 digests computed directly from the
-/// compile-time embedded migration bytes (01 §2.1.1, §3.4).
+/// compile-time embedded migration bytes (plan2:D-78).
 ///
 /// Exact 7 files (`0001`, `0002`, `0004`, `0005`, `0006`, `0007`, `0008`);
 /// `0003` is a historical gap and never synthesized; Phase-2 `0009` is absent
