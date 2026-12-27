@@ -4538,6 +4538,33 @@ class SupersededToleranceTests(_LedgerCase):
         self.assertEqual(report["superseded_faults"], [])
         cases.doCleanups()
 
+    def test_a_registration_edited_to_match_a_wrong_billing_domain_refuses(self) -> None:
+        cases = CorrectionAndRerunTests("test_correction_faults")
+        cases.setUp()
+        self.addCleanup(cases.doCleanups)
+        github = cases.git_repo(None)
+        first = cases.first()
+        cases.reading(first, cases.roots(), settled=0, open_reserve=0)
+        cases.commit()
+        cases.supplement()
+        scopes = cases.rerun_scopes(prefix="x")  # not the billing scopes the registration names
+        second = cases.rerun(first, billing_scopes=scopes)
+        cases.commit()
+        cases.reading(second, [ledger_root(e["billing_scope"], e["limit_usd_micros"]) for e in scopes],
+                      settled=0, open_reserve=0)
+        cases.supplement("a4-20270915-r2", stream_seq=2, prefix="r2")
+        third = cases.rerun(second, 3, registration_id="a4-20270915-r2", stream_seq=2, prefix="r2")
+        cases.commit()
+        rels = [path.relative_to(cases.root).as_posix() for path in (first, second, third)]
+        verbs = (("approve", rels[0]), ("revoke", rels[1]), ("approve", rels[2]))
+        self.say.__func__(cases, github, *verbs)
+        cases.assert_rejected("billing_scope_registration_mismatch", self.VERIFY, str(third))
+        cases.supplement(prefix="x")  # edited afterwards to agree with the second file
+        cases.commit()
+        self.say.__func__(cases, github, *verbs)
+        report = cases.assert_rejected("registration_late", self.VERIFY, str(third))
+        self.assertEqual(report["superseded_faults"], [])
+
     def test_a_faulty_original_is_not_copied_by_a_rerun(self) -> None:
         cases = CorrectionAndRerunTests("test_correction_faults")
         cases.setUp()

@@ -3694,7 +3694,7 @@ def _needs_flagship(doc: Mapping[str, Any], price_snapshots: Mapping[str, tuple[
 # Anything not listed here refuses, as do all faults of identity, place in the series,
 # billing scopes, part names, dispatch records and ledger readings.
 SUPERSEDED_ORDER_FAULTS = frozenset({
-    "authorized_at_after_commit", "price_source_late", "registration_late", "dispatch_records_late",
+    "authorized_at_after_commit", "price_source_late", "dispatch_records_late",
     "ledger_readout_late", "ledger_readout_after_authorization",
 })
 SUPERSEDED_VALUE_FAULTS = SUPERSEDED_ORDER_FAULTS | frozenset({
