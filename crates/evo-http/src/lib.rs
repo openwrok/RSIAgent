@@ -265,10 +265,34 @@ pub fn router_with_health(state: HttpState, health: HealthControl) -> Router {
     // server is built, so their complete sources are compared once here.
     let typed_routes_match = typed_route_tool_source()
         .is_ok_and(|source| source == state.prepare_config.system_snapshot.tool_source);
-    Router::new()
+    let router = Router::new();
+    let router = register_health_routes(router);
+    let router = register_health_v2_routes(router);
+    let router = register_tool_routes(router, typed_routes_match);
+    let router = register_host_routes(router);
+    let router = register_host_memory_routes(router);
+    let router = register_management_routes(router);
+    let router = router.layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES));
+    // Registered after the shared body limit: this group sets its own.
+    let router = register_memory_ingest_routes(router);
+    router.with_state(AppState {
+        http: state,
+        health,
+    })
+}
+
+fn register_health_routes(router: Router<AppState>) -> Router<AppState> {
+    router
         .route("/healthz", get(healthz))
         .route("/v1/health", get(v1_health))
-        .route("/v2/health", get(v2_health))
+}
+
+fn register_health_v2_routes(router: Router<AppState>) -> Router<AppState> {
+    router.route("/v2/health", get(v2_health))
+}
+
+fn register_tool_routes(router: Router<AppState>, typed_routes_match: bool) -> Router<AppState> {
+    router
         .route(
             TOOL_ROUTE_PATHS[0],
             post(
@@ -280,9 +304,22 @@ pub fn router_with_health(state: HttpState, health: HealthControl) -> Router {
         .route(TOOL_ROUTE_PATHS[1], post(feedback))
         .route(TOOL_ROUTE_PATHS[2], post(propose))
         .route(TOOL_ROUTE_PATHS[3], post(inspect))
+}
+
+fn register_host_routes(router: Router<AppState>) -> Router<AppState> {
+    router
         .route("/v1/host/trace", post(record_trace))
         .route("/v1/host/snapshot", post(read_snapshot))
         .route("/v1/host/application", post(record_application))
+}
+
+/// Host memory route group; no route yet.
+fn register_host_memory_routes(router: Router<AppState>) -> Router<AppState> {
+    router
+}
+
+fn register_management_routes(router: Router<AppState>) -> Router<AppState> {
+    router
         // The registered synchronous read-only review view lives on the
         // dispatch plane at its concat-derived route (plan §6.1.2 L734,
         // §6.5 L863). This explicit static segment takes precedence over the
@@ -293,11 +330,11 @@ pub fn router_with_health(state: HttpState, health: HealthControl) -> Router {
         .route("/v1/manage/{operation}", post(management))
         .route("/v1/manage/jobs/{job_id}", get(management_status))
         .route("/v1/manage/jobs/{job_id}/cancel", post(management_cancel))
-        .layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
-        .with_state(AppState {
-            http: state,
-            health,
-        })
+}
+
+/// Trace ingest route group, outside the shared body limit; no route yet.
+fn register_memory_ingest_routes(router: Router<AppState>) -> Router<AppState> {
+    router
 }
 
 fn reject_identity_headers(headers: &HeaderMap) -> std::result::Result<(), HttpError> {
