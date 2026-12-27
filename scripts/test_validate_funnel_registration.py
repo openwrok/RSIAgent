@@ -252,8 +252,11 @@ class Fixture:
         }
         self.files[f"reports/gate0/{DECISION_ID}/caps.json"] = {
             "schema": "rsia.gate0_caps.v1", "registration_id": DECISION_ID, "cap_in": 1730000,
-            "cap_out": 30000, "c_cap_usd_micros": 600000, "pilot_outcomes_sha256": HEX,
+            "cap_out": 30000, "c_cap_usd_micros": self.c_cap(), "pilot_outcomes_sha256": HEX,
         }
+
+    def c_cap(self) -> int:
+        return validator.c_cap_usd_micros(self.pilot, validator.usage_prices(self.template))
 
     def add_host_config(self) -> None:
         listed = (ROOT / "governance" / "host-config-paths.txt").read_text(encoding="utf-8")
@@ -324,7 +327,7 @@ class Fixture:
             "decision_registration_id": DECISION_ID, "exec_profile": profile,
             "cost_metric": self.template["cost_metric"],
             "terms_snapshot": [dict(t) for t in self.template["terms_snapshot"]],
-            "caps": {"cap_in": 1730000, "cap_out": 30000, "c_cap_usd_micros": 600000},
+            "caps": {"cap_in": 1730000, "cap_out": 30000, "c_cap_usd_micros": self.c_cap()},
             "dev_repositories": repos("dev", 5), "holdout_repositories": repos("holdout", 4),
             "pools": {"dev_pool_id": "pool-dev", "holdout_pool_id": "pool-holdout"},
             "sampler_commitment": {"algorithm": "rsia.sampler.sha256_rank.v1", "pool_sha256": "", "seed_sha256": ""},
@@ -786,6 +789,24 @@ class FunnelValidatorTest(unittest.TestCase):
                 edit(fx)
                 self.only("FR-5", fx)
 
+    def test_fr5_c_cap_is_rounded_once_after_the_sum(self) -> None:
+        # 4,173,912 cache reads cost 417,391.2 micros: 1.4375 times that stays
+        # under $0.60, but not once it is first rounded up to 417,392. 4,173,914
+        # cost 417,391.4: over $0.60, but not once first rounded down.
+        for reads, c_cap, per_run_first in ((4_173_912, 600_000, 700_000), (4_173_914, 700_000, 600_000)):
+            with self.subTest(reads=reads):
+                fx = self.fixture()
+                for row in fx.pilot:
+                    row["usage_by_category"] = {**{k: 0 for k in row["usage_by_category"]}, "cache_read": reads}
+                prices = validator.usage_prices(fx.doc)
+                self.assertEqual(validator.c_cap_usd_micros(fx.pilot, prices), c_cap)
+                caps = {"cap_in": 6_000_000, "cap_out": 0}
+                fx.files[f"reports/gate0/{DECISION_ID}/caps.json"].update(caps)
+                fx.doc["caps"] = {**caps, "c_cap_usd_micros": c_cap}
+                self.assertEqual(self.check(fx)["errors"], [])
+                fx.doc["caps"]["c_cap_usd_micros"] = per_run_first
+                self.only("FR-5", fx)
+
     # --- FR-8 -------------------------------------------------------------
 
     def arm(self, fx: Fixture, name: str) -> dict:
@@ -920,7 +941,8 @@ class FunnelValidatorTest(unittest.TestCase):
                 edit(fx)
                 self.only("FR-14", fx)
         folder = f"eval/runner/host-config/{FIXTURE_ID}"
-        for text in (b'{"label": "B0x"}\n', b'{"label": "Mem-Min"}\n'):
+        # An escaped spelling counts too: the second look is at the canonical bytes.
+        for text in (b'{"label": "B0x"}\n', b'{"label": "Mem-Min"}\n', b'{"label": "\\u0041"}\n'):
             with self.subTest(text=text):
                 fx = self.fixture()
                 fx.host_config["hooks.json"] = text
@@ -1001,13 +1023,20 @@ class FunnelValidatorTest(unittest.TestCase):
 
     def test_fr7_every_earlier_run_must_be_on_record(self) -> None:
         other_l2 = f"eval/exposure/{rid_of('A-3', 'L2')}.json"
-        self.only("FR-7", self.fixture(), drop=(other_l2,))
-        run = {"eval/gate0/g0-older/registration.json": {"registration_id": "g0-older"}}
-        self.only("FR-7", self.fixture(), extra=run)
-        ran = {**run, "reports/gate0/g0-older/outcomes.jsonl": b""}
+        report = {f"reports/experiments/{rid_of('A-3', 'L2')}/report.json": {}}
+        # A run whose report is committed must have its exposure file; L1 runs too.
+        self.only("FR-7", self.fixture(), drop=(other_l2,), extra=report)
+        self.only("FR-7", self.fixture(), drop=(f"eval/exposure/{rid_of('A-3', 'L1')}.json",))
+        # A registration without a committed report may have no exposure file yet.
+        self.assertEqual(self.check(self.fixture(), drop=(other_l2,))["errors"], [])
+        registered = {"eval/gate0/g0-older/registration.json": {"registration_id": "g0-older"}}
+        self.assertEqual(self.check(self.fixture(), extra=registered)["errors"], [])
+        reported = {**registered, "reports/gate0/g0-older/report.json": {}}
+        self.only("FR-7", self.fixture(), extra=reported)
+        ran = {**reported, "reports/gate0/g0-older/outcomes.jsonl": b""}
         self.assertEqual(self.check(self.fixture(), extra=ran)["errors"], [])
         fx = self.fixture("L1")  # an L1 draw does not depend on earlier runs
-        self.assertEqual(self.check(fx, drop=(other_l2,), extra=run)["errors"], [])
+        self.assertEqual(self.check(fx, drop=(other_l2,), extra={**report, **reported})["errors"], [])
         fx = self.fixture()
         fx.write()
         (fx.root / f"eval/exposure/{FIXTURE_ID}.json").unlink()  # its own file comes later

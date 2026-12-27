@@ -6,10 +6,16 @@ The other classes are each checked on their own. Everything a registration
 points to is read from the Git commit that pins it; whatever is missing or
 unreadable is a rejection, and no default is assumed.
 
-One case cannot be decided yet and is listed in the result instead: without a
-main tag, whether the decision run is usable depends on gate results whose
-report format is not written down. No registration is reported valid while the
-list is not empty.
+One case cannot be decided yet and is listed in the result instead, as
+decision_usability_gates: a decision run without a main tag. The outcome table
+shows only that the pilot finished, the valid clusters and F2(a). Not checked,
+because the format of the Gate 0 report that holds them is not written down:
+that its outcome is pilot_only, F4, F6, F7, the regrade, and, with several
+usable runs, taking the one with the largest authorization_seq. No registration
+is reported valid while anything is listed.
+
+A caller accepts a registration on exit status 0, or "valid", only. An empty
+"errors" list is not a pass.
 
 The fixture seeds of eval/schema/funnel-fixture are refused unless a caller of
 validate_registration_bytes asks for template mode; the command line cannot.
@@ -56,7 +62,7 @@ budget = _load("rsia_funnel_budget", _REPO / "scripts" / "validate_budget_author
 SCHEMA = json.loads((_REPO / "eval" / "schema" / "rsia.funnel_registration.v1.json").read_text("utf-8"))
 
 ALL_CLASSES = tuple(f"FR-{i}" for i in range(1, 15))
-USABILITY_CHECK = "decision_usability_gates"  # FR-5 without a main tag
+USABILITY_CHECK = "decision_usability_gates"  # FR-5 without a main tag; see the module docstring
 
 LEVELS = {"L1": {"n": 30, "k": 2, "purpose": "l1"}, "L2": {"n": 75, "k": 3, "purpose": "l2"}}
 HYPOTHESES = {
@@ -513,21 +519,31 @@ def _registrations(git: Any, errors: Errors, cls: str) -> dict[str, dict[str, An
 
 
 def _check_earlier_runs(doc: dict[str, Any], git: Any, errors: Errors) -> None:
-    """At L2 nothing that may have exposed a holdout cluster may be absent."""
+    """At L2, a run whose report is committed must show what it exposed.
+
+    A registration without a report directory has not handed in its files yet.
+    """
+    def reject(message: str) -> None:
+        _add(errors, "FR-7", "exposure_set_sha256", message)
+
     others = _registrations(git, errors, "FR-7")
+    reports = _listing(git, "reports", "experiments")
+    if reports is None:
+        reject("reports/experiments cannot be listed")
     for rid, other in (others or {}).items():
-        if rid == doc["registration_id"] or other.get("level") != "L2":
+        if rid == doc["registration_id"] or other.get("level") not in LEVELS or rid not in (reports or {}):
             continue
         if _read(git, f"eval/exposure/{rid}.json") is None:
-            _add(errors, "FR-7", "exposure_set_sha256", f"eval/exposure/{rid}.json is missing at the commit")
-    runs = _listing(git, "eval", "gate0")
-    if runs is None:
-        _add(errors, "FR-7", "exposure_set_sha256", "eval/gate0 cannot be listed")
-    for name, (_, kind, _) in sorted((runs or {}).items()):
-        if kind != "tree" or _read(git, f"eval/gate0/{name}/registration.json") is None:
+            reject(f"eval/exposure/{rid}.json is missing at the commit")
+    runs, reports = _listing(git, "eval", "gate0"), _listing(git, "reports", "gate0")
+    if runs is None or reports is None:
+        reject("eval/gate0 or reports/gate0 cannot be listed")
+        return
+    for name, (_, kind, _) in sorted(runs.items()):
+        if kind != "tree" or name not in reports or _read(git, f"eval/gate0/{name}/registration.json") is None:
             continue
         if all(_read(git, f"reports/gate0/{name}/outcomes.{e}") is None for e in ("json", "jsonl")):
-            _add(errors, "FR-7", "exposure_set_sha256", f"reports/gate0/{name} has no outcome table")
+            reject(f"reports/gate0/{name} has no outcome table")
 
 
 def _check_shape_of_sample(doc: dict[str, Any], errors: Errors) -> None:
@@ -657,7 +673,7 @@ def _ceil_to(numerator: int, denominator: int, step: int) -> int:
     return -(-numerator // (denominator * step)) * step
 
 
-def _prices(doc: dict[str, Any]) -> dict[str, tuple[str, int]] | None:
+def usage_prices(doc: dict[str, Any]) -> dict[str, tuple[str, int]] | None:
     """{usage category: (input or output, micros per Mtok)} of the price snapshot."""
     snapshot = doc["cost_metric"].get("price_snapshot")
     if not isinstance(snapshot, dict):
@@ -674,6 +690,24 @@ def _prices(doc: dict[str, Any]) -> dict[str, tuple[str, int]] | None:
     if not all(gate0.is_exact_int(p) and p >= 0 for _, p in prices.values()):
         return None
     return prices if set(CACHE_CATEGORIES) <= set(prices) else None
+
+
+def _pilot_p90(rows: list[dict[str, Any]], value: Any) -> int:
+    """The larger of the two arms' nearest-rank P90 over the valid pilot runs."""
+    valid = [r for r in rows if not r["invalid_reason"]]
+    return max(
+        _nearest_rank_p90([value(r) for r in valid if r["arm"] == arm]) for arm in {r["arm"] for r in valid}
+    )
+
+
+def c_cap_usd_micros(rows: list[dict[str, Any]], prices: dict[str, tuple[str, int]]) -> int:
+    """C_cap of a pilot: 1.4375 (23/16) x the larger P90 cost, rounded up to $0.10.
+
+    Costs stay exact integers, in millionths of a micro-dollar, until this one
+    rounding. A registration generator calls this rather than its own copy.
+    """
+    cost = _pilot_p90(rows, lambda r: sum(n * prices[k][1] for k, n in r["usage_by_category"].items()))
+    return _ceil_to(23 * cost, 16 * 1_000_000, 100_000)
 
 
 def _pilot_rows(git: Any, run_id: str, categories: set[str]) -> list[dict[str, Any]] | None:
@@ -717,7 +751,7 @@ def _pilot_defect(rows: list[dict[str, Any]]) -> str | None:
 
 
 def _check_fr5(doc: dict[str, Any], git: Any, root: Path, errors: Errors, pending: list[str]) -> None:
-    prices = _prices(doc)
+    prices = usage_prices(doc)
     if prices is None:
         _add(errors, "FR-5", "cost_metric.price_snapshot", "needs the three cache categories, each priced")
         return
@@ -742,18 +776,13 @@ def _check_fr5(doc: dict[str, Any], git: Any, root: Path, errors: Errors, pendin
         _add(errors, "FR-5", "caps", "the pilot outcomes of the decision run are missing or unreadable")
         return
 
-    def p90(value: Any) -> int:
-        return max(_nearest_rank_p90([value(r) for r in valid if r["arm"] == a]) for a in arms)
-
-    # C_cap = 1.4375 x the larger P90 cost, rounded up to $0.10; 1.4375 is 23/16.
-    cost = p90(lambda r: sum(n * prices[k][1] for k, n in r["usage_by_category"].items()))
-    expected["c_cap_usd_micros"] = _ceil_to(23 * cost, 16 * 1_000_000, 100_000)
+    expected["c_cap_usd_micros"] = c_cap_usd_micros(rows, prices)
     if not tagged:
         defect = _pilot_defect(rows)
         if defect is not None:
             _add(errors, "FR-5", "decision_registration_id", f"not usable: {defect}")
         for field, side in (("cap_in", "input"), ("cap_out", "output")):
-            tokens = p90(lambda r: sum(n for k, n in r["usage_by_category"].items() if prices[k][0] == side))
+            tokens = _pilot_p90(rows, lambda r: sum(n for k, n in r["usage_by_category"].items() if prices[k][0] == side))
             expected[field] = _ceil_to(23 * tokens, 16, 10_000)
         pending.append(USABILITY_CHECK)
     for field, value in expected.items():
@@ -926,10 +955,15 @@ def _check_hook_config(doc: dict[str, Any], git: Any, errors: Errors) -> None:
     folder = [*gate0.HOST_CONFIG_DIR, doc["registration_id"]]
     for name in gate0.HOST_CONFIG_FILES:
         raw = None if git.error else gate0._read_file_at(git, [*folder, name])
-        text = (raw or b"").decode("utf-8", errors="replace")
+        texts = [(raw or b"").decode("utf-8", errors="replace")]
+        try:  # an escaped spelling only shows in the canonical form
+            texts.append(gate0.jcs_bytes(gate0.loads_strict_json(raw or b"")).decode("utf-8"))
+        except (ValueError, RecursionError):
+            pass
         # Short arm names such as A would match inside words, so whole tokens only.
         for entry in doc["arms"]:
-            if re.search(rf"(?<![\w+-]){re.escape(entry['arm'])}(?![\w+-])", text):
+            token = rf"(?<![\w+-]){re.escape(entry['arm'])}(?![\w+-])"
+            if any(re.search(token, text) for text in texts):
                 _add(errors, "FR-14", "exec_profile.harness.hook_config_sha256", f"{name} contains an arm name")
                 return
 
