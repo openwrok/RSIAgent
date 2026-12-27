@@ -13,7 +13,7 @@ description: End-to-end installation, configuration, verification, and safe dail
 > - `host_claims`: `none (reference_host_structural_only)` (no certified live external host claims yet; Stage A-0b is separate)
 > - `review_independence`: `ci_isolated_single_author`
 > - `effect`: `not_claimed` (no empirical paid-model recursion gain claimed; Gate 0 / `E14–E15` are separate)
-> - `bank_epoch_id`: `null` (`rsia-v1.0.1-kernel` has the frozen SQLite migrations `0001..0008` only; it does not contain the draft Phase-2 migration `0009`, which is only on `main`; no dynamic memory yet)
+> - `bank_epoch_id`: `null` (`rsia-v1.0.1-kernel` has the frozen SQLite migrations `0001..0008` only; it does not contain the draft Phase-2 migrations `0009` and `0010`, which are only on `main`; no dynamic memory yet)
 
 ---
 

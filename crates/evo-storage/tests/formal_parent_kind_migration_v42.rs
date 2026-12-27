@@ -5,7 +5,7 @@
 mod memory_substrate_objects;
 use evo_core::{Context, Error, Role};
 use evo_storage::Store;
-use memory_substrate_objects::{MEMORY_SUBSTRATE_INDEXES, MEMORY_SUBSTRATE_TABLES};
+use memory_substrate_objects::{PHASE2_INDEXES, PHASE2_TABLES};
 use serde_json::{Value, json};
 use sqlx::{Connection, Row, SqliteConnection, migrate::Migrator, sqlite::SqliteConnectOptions};
 #[cfg(unix)]
@@ -30,7 +30,7 @@ const LEGACY_KINDS: [&str; 15] = [
     "tombstone",
 ];
 const PRIOR_VERSIONS: [i64; 5] = [1, 2, 4, 5, 6];
-const CURRENT_VERSIONS: [i64; 8] = [1, 2, 4, 5, 6, 7, 8, 9];
+const CURRENT_VERSIONS: [i64; 9] = [1, 2, 4, 5, 6, 7, 8, 9, 10];
 
 type ObjectRow = (i64, String, String, String, String, String, i64);
 type MigrationRow = (i64, String, String, bool, Vec<u8>, i64);
@@ -243,7 +243,7 @@ async fn assert_object_schema_and_constraints(connection: &mut SqliteConnection)
     ];
     let (added, historical): (Vec<_>, Vec<_>) = indexes
         .into_iter()
-        .partition(|row| MEMORY_SUBSTRATE_INDEXES.contains(&row.0.as_str()));
+        .partition(|row| PHASE2_INDEXES.contains(&row.0.as_str()));
     assert_eq!(historical, expected_indexes);
     assert_eq!(
         added.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(),
@@ -493,7 +493,7 @@ async fn historical_sqlx_ledger_upgrades_without_changing_rows_order_or_other_fa
     let historical_indexes: Vec<_> = after
         .object_indexes
         .iter()
-        .filter(|row| !MEMORY_SUBSTRATE_INDEXES.contains(&row.0.as_str()))
+        .filter(|row| !PHASE2_INDEXES.contains(&row.0.as_str()))
         .cloned()
         .collect();
     assert_eq!(historical_indexes, before.object_indexes);
@@ -502,9 +502,9 @@ async fn historical_sqlx_ledger_upgrades_without_changing_rows_order_or_other_fa
     let memory_rows: Vec<_> = after
         .unrelated_rows
         .iter()
-        .filter(|row| MEMORY_SUBSTRATE_TABLES.contains(&row.0.as_str()))
+        .filter(|row| PHASE2_TABLES.contains(&row.0.as_str()))
         .collect();
-    assert_eq!(memory_rows.len(), MEMORY_SUBSTRATE_TABLES.len());
+    assert_eq!(memory_rows.len(), PHASE2_TABLES.len());
     assert!(memory_rows.iter().all(|row| row.1.is_empty()));
     // Opening an older history also appends 0008. Every pre-0008 schema object
     // and every pre-0008 table row must stay byte-identical; the three new
@@ -514,15 +514,14 @@ async fn historical_sqlx_ledger_upgrades_without_changing_rows_order_or_other_fa
         .unrelated_schema
         .iter()
         .filter(|row| {
-            !MEMORY_SUBSTRATE_TABLES.contains(&row.2.as_str())
-                && !MEMORY_SUBSTRATE_INDEXES.contains(&row.1.as_str())
+            !PHASE2_TABLES.contains(&row.2.as_str()) && !PHASE2_INDEXES.contains(&row.1.as_str())
         })
         .cloned()
         .partition(|row| row.2.starts_with("root_budget_stage_plan_"));
     let (stage_plan_rows, unrelated_rows): (Vec<_>, Vec<_>) = after
         .unrelated_rows
         .iter()
-        .filter(|row| !MEMORY_SUBSTRATE_TABLES.contains(&row.0.as_str()))
+        .filter(|row| !PHASE2_TABLES.contains(&row.0.as_str()))
         .cloned()
         .partition(|row| row.0.starts_with("root_budget_stage_plan_"));
     assert_eq!(&unrelated_schema, &before.unrelated_schema);

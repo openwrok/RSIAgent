@@ -90,7 +90,7 @@ use evo_storage::budget::{
     BudgetCallFence, BudgetCallReservation, BudgetCallState, BudgetStage, RootBudgetAuthorization,
     RootStagePlanBindRequest, UsageCharge,
 };
-use memory_substrate_objects::{MEMORY_SUBSTRATE_INDEXES, MEMORY_SUBSTRATE_TABLES};
+use memory_substrate_objects::{PHASE2_INDEXES, PHASE2_TABLES};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -332,7 +332,7 @@ print(json.dumps({'control_utf8':case['control_utf8'],'holdout_utf8':case['holdo
         extra.is_empty() && missing.is_empty(),
         "extra={extra:?} missing={missing:?}"
     );
-    assert_eq!(before["tables"].as_array().unwrap().len(), 38);
+    assert_eq!(before["tables"].as_array().unwrap().len(), 41);
     let admin = Context::new(NAMESPACE, "admin", Role::Admin).unwrap();
     let mut session = store.session().await.unwrap();
     assert_eq!(
@@ -1556,9 +1556,7 @@ fn without_root_stage_plan(mut catalog: Value) -> Value {
 /// Takes out what 0009 adds: every named object once, the new tables empty,
 /// and its ledger row.
 fn without_memory_substrate(mut catalog: Value) -> Value {
-    let added = |name: &str| {
-        MEMORY_SUBSTRATE_TABLES.contains(&name) || MEMORY_SUBSTRATE_INDEXES.contains(&name)
-    };
+    let added = |name: &str| PHASE2_TABLES.contains(&name) || PHASE2_INDEXES.contains(&name);
     let tables = catalog["tables"].as_array_mut().unwrap();
     let count = tables.len();
     tables.retain(|row| {
@@ -1566,16 +1564,16 @@ fn without_memory_substrate(mut catalog: Value) -> Value {
         assert!(!new || row[2].as_array().unwrap().is_empty(), "{row}");
         !new
     });
-    assert_eq!(count - tables.len(), MEMORY_SUBSTRATE_TABLES.len());
+    assert_eq!(count - tables.len(), PHASE2_TABLES.len());
     for table in tables {
         if table[0] == "_sqlx_migrations" {
             let rows = table[2].as_array_mut().unwrap();
             let count = rows.len();
             rows.retain(|row| {
                 let parsed: Value = serde_json::from_str(row.as_str().unwrap()).unwrap();
-                parsed[0][1].as_i64() != Some(9)
+                !matches!(parsed[0][1].as_i64(), Some(9 | 10))
             });
-            assert_eq!(count - rows.len(), 1);
+            assert_eq!(count - rows.len(), 2);
         }
     }
     catalog["xinfo"]
@@ -1587,7 +1585,7 @@ fn without_memory_substrate(mut catalog: Value) -> Value {
     schema.retain(|row| !added(row[1].as_str().unwrap()));
     assert_eq!(
         count - schema.len(),
-        MEMORY_SUBSTRATE_TABLES.len() + MEMORY_SUBSTRATE_INDEXES.len()
+        PHASE2_TABLES.len() + PHASE2_INDEXES.len()
     );
     catalog
 }

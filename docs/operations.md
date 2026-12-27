@@ -56,8 +56,8 @@ cargo test -p evo-core --locked --test support_scope
 ## Draft migrations
 
 While `PLAN2_MIGRATIONS_FROZEN` is `false`, do not use a build of this tree on real data.
-Every entry point that opens the database moves a phase-1 database to the draft migration
-`0009`, one way: the phase-1 kernel no longer opens it, and a later build
+Every entry point that opens the database moves a phase-1 database to the draft migrations
+`0009` and `0010`, one way: the phase-1 kernel no longer opens it, and a later build
 whose draft has changed refuses it too. Only `rsia serve` warns about this, on stderr.
 
 ## Phase-2 plan pin

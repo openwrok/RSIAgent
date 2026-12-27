@@ -43,11 +43,11 @@ pub const PLAN2_MIGRATIONS_FROZEN: bool = false;
 /// Frozen Phase-1 SQL migration SHA-256 digests computed directly from the
 /// compile-time embedded migration bytes (plan2:D-78).
 ///
-/// Exact 8 files (`0001`, `0002`, `0004` to `0009`); `0003` is a historical gap
-/// and never synthesized. `0009` is a draft, see `PLAN2_MIGRATIONS_FROZEN`.
+/// Exact 9 files (`0001`, `0002`, `0004` to `0010`); `0003` is a historical gap
+/// and never synthesized. `0009` and `0010` are drafts, see `PLAN2_MIGRATIONS_FROZEN`.
 /// Zero runtime filesystem I/O.
 pub fn schema_digests() -> std::collections::BTreeMap<String, String> {
-    const FROZEN_MIGRATIONS: [(&str, &[u8]); 8] = [
+    const FROZEN_MIGRATIONS: [(&str, &[u8]); 9] = [
         (
             "0001_runtime.sql",
             include_bytes!("../migrations/0001_runtime.sql"),
@@ -79,6 +79,10 @@ pub fn schema_digests() -> std::collections::BTreeMap<String, String> {
         (
             "0009_memory_substrate.sql",
             include_bytes!("../migrations/0009_memory_substrate.sql"),
+        ),
+        (
+            "0010_model_routing.sql",
+            include_bytes!("../migrations/0010_model_routing.sql"),
         ),
     ];
     FROZEN_MIGRATIONS
@@ -7676,7 +7680,7 @@ mod current_host_raw_tests {
     }
 
     #[test]
-    fn schema_digests_match_exact_eight_migrations_on_disk() {
+    fn schema_digests_match_exact_nine_migrations_on_disk() {
         let digests = schema_digests();
         let migrations_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
         let mut on_disk = std::collections::BTreeMap::new();
@@ -7688,11 +7692,11 @@ mod current_host_raw_tests {
                 on_disk.insert(name, hash(&bytes));
             }
         }
-        assert_eq!(digests.len(), 8);
+        assert_eq!(digests.len(), 9);
         assert!(
             digests
                 .keys()
-                .all(|k| !k.starts_with("0003") && !k.starts_with("0010"))
+                .all(|k| !k.starts_with("0003") && !k.starts_with("0011"))
         );
         assert_eq!(digests, on_disk);
     }

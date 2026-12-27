@@ -250,7 +250,7 @@ RSIAgent 在預設保證層級（`default_local_single_tenant`）下依嚴格證
 **目前樹中已落實項目（Stage A-0a / `rsia-v1.0.1-kernel` 核心封板）：**
 
 - Workspace crates `evo-core`、`evo-storage`、`evo-engine`、`evo-mcp`、`evo-http` 與 `rsia` CLI（`serve` / `mcp` / `manage` / `review`）
-- 凍結第一期 7 份 SQLite 遷移（`0001, 0002, 0004, 0005, 0006, 0007, 0008`；無 `0003`；儲存庫另含未凍結的第二期草案 `0009`）、單寫者持久化、安全唯讀 SQLite 審閱、單一來源管理註冊表、失敗關閉之時鐘與修復血緣閘門（`§7.2.3`），以及全量 `CapacityItem` 容量核算閉環（零偽造生產者）
+- 凍結第一期 7 份 SQLite 遷移（`0001, 0002, 0004, 0005, 0006, 0007, 0008`；無 `0003`；儲存庫另含未凍結的第二期草案 `0009`、`0010`）、單寫者持久化、安全唯讀 SQLite 審閱、單一來源管理註冊表、失敗關閉之時鐘與修復血緣閘門（`§7.2.3`），以及全量 `CapacityItem` 容量核算閉環（零偽造生產者）
 - 第一期 `Harness²` 機制（`HS01` 預設關閉 `development.probe_compose.{enable,disable}`、`HS02`、`HS03`、`HS04`、`HS07`、`HS08`）與自動化 `V121`、`V122.a–g` 及雙軌 Python + Rust `V123.a/b/c` 驗證套件
 - 零副作用 `GET /healthz` 與經身分驗證之純唯讀 `GET /v1/health`（含優雅停機排空）
 - 決定性機器生成帳冊（`governance/decisions.toml` + `scripts/gen_ledger.py` → `docs/generated-ledger.md` 與 `reports/generated-ledger.json`）、`pending_recheck = 0`、`open_pr_records = 0`，以及 CI `ledger-drift-check` / `V123` / `check_rustsec_gate` / 遷移雜湊校驗閘門

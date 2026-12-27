@@ -252,7 +252,7 @@ This repository is a **runtime and contract surface**, not a model-weight traini
 
 **Present in this tree (Stage A-0a / `rsia-v1.0.1-kernel` kernel closure):**
 - Workspace crates `evo-core`, `evo-storage`, `evo-engine`, `evo-mcp`, `evo-http`, and the `rsia` CLI (`serve` / `mcp` / `manage` / `review`)
-- Frozen Phase-1 SQLite schema (`0001, 0002, 0004, 0005, 0006, 0007, 0008`; no `0003`; the tree also carries `0009` as an unfrozen Phase-2 draft), single-writer persistence, safe read-only SQLite inspection, single-source management registry, fail-closed clock & repair-provenance gates (`§7.2.3`), and closed capacity accounting across all `CapacityItem` scopes (zero fabricated producers)
+- Frozen Phase-1 SQLite schema (`0001, 0002, 0004, 0005, 0006, 0007, 0008`; no `0003`; the tree also carries `0009` and `0010` as unfrozen Phase-2 drafts), single-writer persistence, safe read-only SQLite inspection, single-source management registry, fail-closed clock & repair-provenance gates (`§7.2.3`), and closed capacity accounting across all `CapacityItem` scopes (zero fabricated producers)
 - Phase-1 `Harness²` mechanisms (`HS01` opt-in `development.probe_compose.{enable,disable}`, `HS02`, `HS03`, `HS04`, `HS07`, `HS08`) with automated `V121`, `V122.a–g`, and dual-track Python + Rust `V123.a/b/c` suites
 - Zero-side-effect `GET /healthz` and authenticated zero-write `GET /v1/health` with graceful shutdown drain
 - Deterministic machine-generated ledger (`governance/decisions.toml` + `scripts/gen_ledger.py` → `docs/generated-ledger.md` & `reports/generated-ledger.json`), `pending_recheck = 0`, `open_pr_records = 0`, and CI `ledger-drift-check` / `V123` / `check_rustsec_gate` / migration-checksum gates

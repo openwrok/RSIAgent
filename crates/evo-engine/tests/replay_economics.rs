@@ -14,7 +14,7 @@ use evo_storage::Store;
 use evo_storage::budget::{
     BudgetCallFence, BudgetCallReservation, BudgetStage, RootBudgetAuthorization, UsageCharge,
 };
-use memory_substrate_objects::{MEMORY_SUBSTRATE_INDEXES, MEMORY_SUBSTRATE_TABLES};
+use memory_substrate_objects::{PHASE2_INDEXES, PHASE2_TABLES};
 use std::collections::BTreeSet;
 use std::io::Write;
 #[cfg(unix)]
@@ -2965,19 +2965,13 @@ async fn derived_economic_audit_propagates_real_formal_source_legacy() {
         }
         let before_tables = before["tables"].as_array().unwrap();
         let after_tables = image["tables"].as_array().unwrap();
-        let added = |name: &str| {
-            MEMORY_SUBSTRATE_TABLES.contains(&name) || MEMORY_SUBSTRATE_INDEXES.contains(&name)
-        };
+        let added = |name: &str| PHASE2_TABLES.contains(&name) || PHASE2_INDEXES.contains(&name);
         // 0009 appends exactly its named objects, with every new table empty.
         let (memory_tables, after_tables): (Vec<_>, Vec<_>) = after_tables
             .iter()
             .cloned()
             .partition(|table| added(table["name"].as_str().unwrap()));
-        assert_eq!(
-            memory_tables.len(),
-            MEMORY_SUBSTRATE_TABLES.len(),
-            "{action}"
-        );
+        assert_eq!(memory_tables.len(), PHASE2_TABLES.len(), "{action}");
         assert!(
             memory_tables
                 .iter()
@@ -3008,7 +3002,7 @@ async fn derived_economic_audit_propagates_real_formal_source_legacy() {
             .partition(|row| added(&decode_hex(row[1].as_str().unwrap())));
         assert_eq!(
             memory_schema.len(),
-            MEMORY_SUBSTRATE_TABLES.len() + MEMORY_SUBSTRATE_INDEXES.len(),
+            PHASE2_TABLES.len() + PHASE2_INDEXES.len(),
             "{action} appended a different 0009 schema object set"
         );
         let (stage_plan_schema, pre_schema): (Vec<_>, Vec<_>) =

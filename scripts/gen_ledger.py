@@ -65,6 +65,7 @@ FROZEN_MIGRATIONS = {
     "0007_formal_parent_kind.sql": "edb992c10210f3a86fea9ca3f26f1ba90b552b94083f84a2b87dca011ddc6d51",
     "0008_root_stage_plan.sql": "6c343799beefa45f504a01d399b656624986ce01a97c36507f45175c44c09422",
     "0009_memory_substrate.sql": "1403cac81c08a4d29b2f91cc52f319c2b17c71b1ceffde3ee812a2cd190eafcf",
+    "0010_model_routing.sql": "5e4a69a44547ba7575a609a9abd48434361d42bb3c599173404d1888f74a8d3b",
 }
 
 EXPECTED_LICENSE_SHA256 = "164d42969d38c372e7cd85fe0daf749b6e8409fbd28afd36d1d2b098c5e9debb"
@@ -456,7 +457,7 @@ def render_markdown(ledger: dict[str, Any]) -> str:
         "",
         "| Gate | Value |",
         "| --- | --- |",
-        f"| Pinned migrations (`0001..0009`, no `0003`, no `0010`; `0009` is a draft) | `{gates['frozen_migration_count']}` |",
+        f"| Pinned migrations (`0001..0010`, no `0003`; `0009` and `0010` are drafts) | `{gates['frozen_migration_count']}` |",
         f"| `pending_recheck_count` | `{gates['pending_recheck_count']}` |",
         f"| `open_pr_record_count` | `{gates['open_pr_record_count']}` |",
         f"| `active_evidence_record_count` | `{gates['active_evidence_record_count']}` |",

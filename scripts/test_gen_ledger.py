@@ -48,7 +48,7 @@ class GenLedgerTests(unittest.TestCase):
         self.assertEqual(ledger["release"]["guarantee_tier"], "default_local_single_tenant")
         self.assertEqual(ledger["release"]["host_claims"], "none (reference_host_structural_only)")
         self.assertEqual(ledger["release"]["review_independence"], "ci_isolated_single_author")
-        self.assertEqual(ledger["stage_a0a_gates"]["frozen_migration_count"], 8)
+        self.assertEqual(ledger["stage_a0a_gates"]["frozen_migration_count"], 9)
         self.assertEqual(ledger["stage_a0a_gates"]["pending_recheck_count"], 0)
         self.assertEqual(ledger["stage_a0a_gates"]["open_pr_record_count"], 0)
         self.assertEqual(ledger["stage_a0a_gates"]["v123_machine_state"], "partial_local")
@@ -260,15 +260,15 @@ class GenLedgerTests(unittest.TestCase):
             with self.assertRaises(gl.LedgerError):
                 gl.build_ledger(root)
 
-    def test_rejects_migration_drift_or_0003_or_0010(self) -> None:
+    def test_rejects_migration_drift_or_0003_or_0011(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rsia-ledger-mig-") as tmp:
             root = _copy_fixture(Path(tmp))
             mig_dir = root / "crates" / "evo-storage" / "migrations"
             # Adding an unpinned migration fails closed.
-            (mig_dir / "0010_unpinned.sql").write_text("-- unpinned\n", encoding="utf-8")
+            (mig_dir / "0011_unpinned.sql").write_text("-- unpinned\n", encoding="utf-8")
             with self.assertRaises(gl.LedgerError):
                 gl.build_ledger(root)
-            (mig_dir / "0010_unpinned.sql").unlink()
+            (mig_dir / "0011_unpinned.sql").unlink()
             # Modifying frozen 0001 fails closed.
             m1 = mig_dir / "0001_runtime.sql"
             m1.write_text(m1.read_text(encoding="utf-8") + "\n-- tamper\n", encoding="utf-8")

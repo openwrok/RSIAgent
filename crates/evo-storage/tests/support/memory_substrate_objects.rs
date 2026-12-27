@@ -1,8 +1,8 @@
-// The schema objects 0009 adds, by name. Tests that compare a whole database
+// The schema objects 0009 and 0010 add, by name. Tests that compare a whole database
 // with an older image take exactly these out and nothing else.
 
 /// New tables, all empty after an upgrade.
-pub const MEMORY_SUBSTRATE_TABLES: [&str; 13] = [
+pub const PHASE2_TABLES: [&str; 16] = [
     "code_rounds",
     "code_threads",
     "memory_banks",
@@ -16,10 +16,13 @@ pub const MEMORY_SUBSTRATE_TABLES: [&str; 13] = [
     "memory_token_postings",
     "view_candidate_index",
     "view_report_index",
+    "model_routing_bindings",
+    "model_routing_policies",
+    "model_service_registrations",
 ];
 
 /// New indexes, including those on tables that existed before.
-pub const MEMORY_SUBSTRATE_INDEXES: [&str; 49] = [
+pub const PHASE2_INDEXES: [&str; 54] = [
     "memory_banks_namespace",
     "memory_ingests_host_recent",
     "memory_recall_receipt_items_record",
@@ -69,4 +72,9 @@ pub const MEMORY_SUBSTRATE_INDEXES: [&str; 49] = [
     "view_candidate_index_state",
     "view_report_index_keyset",
     "view_report_index_kind",
+    "sqlite_autoindex_model_routing_bindings_1",
+    "sqlite_autoindex_model_routing_bindings_2",
+    "sqlite_autoindex_model_routing_policies_1",
+    "sqlite_autoindex_model_service_registrations_1",
+    "sqlite_autoindex_model_service_registrations_2",
 ];

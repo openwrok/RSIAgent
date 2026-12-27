@@ -7,61 +7,62 @@
 .github/workflows/ci.yml	"0007_formal_parent_kind.sql": "edb992c10210f3a86fea9ca3f26f1ba90b552b94083f84a2b87dca011ddc6d51",	edb992c10210f3a86fea9ca3f26f1ba90b552b94083f84a2b87dca011ddc6d51
 .github/workflows/ci.yml	"0008_root_stage_plan.sql": "6c343799beefa45f504a01d399b656624986ce01a97c36507f45175c44c09422",	6c343799beefa45f504a01d399b656624986ce01a97c36507f45175c44c09422
 .github/workflows/ci.yml	"0009_memory_substrate.sql": "1403cac81c08a4d29b2f91cc52f319c2b17c71b1ceffde3ee812a2cd190eafcf",	0009
-README.de.md	- Eingefrorenes Phase-1-SQLite-Schema (`0001, 0002, 0004, 0005, 0006, 0007, 0008`; kein `0003`; zusätzlich liegt `0009` als nicht eingefrorener Phase-2-Entwurf	0001, 0002
+.github/workflows/ci.yml	"0010_model_routing.sql": "5e4a69a44547ba7575a609a9abd48434361d42bb3c599173404d1888f74a8d3b",	0010
+README.de.md	- Eingefrorenes Phase-1-SQLite-Schema (`0001, 0002, 0004, 0005, 0006, 0007, 0008`; kein `0003`; zusätzlich liegt `0009` und `0010` als nicht eingefrorene Phase-	0001, 0002
 README.de.md	- Enterprise-Multi-Tenant-Garantien (`guarantee_tier = "default_local_single_tenant"`) oder dynamische Phase-2-Speicherfunktionen (`0009` / `PrepareV2` / `v2.0-	0009
 README.de.md	crates/evo-storage  Single-Writer-Persistenz (eingefroren 0001..0008), Nur-Lese-Prüfung, Herkunfts- & Budget-Ledger	0001..0008
 README.de.md	| **`rsia-v1.0-kernel`** | **A-0a** | **Veröffentlicht (`97d4c050`, 4/4 Remote-CI grün)** | Phase-1-Kern für kontrollierte Evolution, eingefrorene Migrationen `	0001..0008
 README.de.md	| **`rsia-v2.0-memory`** | **A-1 / A-2** | Durch Gate 0 gegatet | Dynamisches Speichersubstrat der Standardstufe (`0009`), `PrepareV2`, Laufzeit-Speicherslot, N	0009
-README.es.md	- Esquema SQLite Fase-1 congelado (`0001, 0002, 0004, 0005, 0006, 0007, 0008`; sin `0003`; el árbol incluye además `0009` como borrador de Fase-2 no congelado),	0001, 0002
+README.es.md	- Esquema SQLite Fase-1 congelado (`0001, 0002, 0004, 0005, 0006, 0007, 0008`; sin `0003`; el árbol incluye además `0009` y `0010` como borradores de Fase-2 no	0001, 0002
 README.es.md	- Garantías empresariales multi-tenant (`guarantee_tier = "default_local_single_tenant"`) o capacidades de memoria dinámica Fase-2 (`0009` / `PrepareV2` / `v2.0	0009
 README.es.md	crates/evo-storage  Persistencia de escritor único (migraciones congeladas 0001..0008), inspección solo lectura, linaje y presupuesto	0001..0008
 README.es.md	| **`rsia-v1.0-kernel`** | **A-0a** | **Publicado (`97d4c050`, 4/4 CI remota en verde)** | Núcleo de evolución controlada Fase-1, migraciones congeladas `0001..	0001..0008
 README.es.md	| **`rsia-v2.0-memory`** | **A-1 / A-2** | Condicionado a Gate 0 | Sustrato de memoria dinámica de nivel predeterminado (`0009`), `PrepareV2`, ranura de memoria	0009
 README.fr.md	- Garanties multi-locataires entreprise (`guarantee_tier = "default_local_single_tenant"`) ou mémoire dynamique Phase-2 (`0009` / `PrepareV2` / `v2.0-memory`)	0009
-README.fr.md	- Schéma SQLite Phase-1 gelé (`0001, 0002, 0004, 0005, 0006, 0007, 0008` ; pas de `0003` ; l’arbre contient aussi `0009`, brouillon Phase-2 non gelé), persistan	0001, 0002
+README.fr.md	- Schéma SQLite Phase-1 gelé (`0001, 0002, 0004, 0005, 0006, 0007, 0008` ; pas de `0003` ; l’arbre contient aussi `0009` et `0010`, brouillons Phase-2 non gelés	0001, 0002
 README.fr.md	crates/evo-storage  Persistance à écrivain unique (migrations gelées 0001..0008), inspection lecture seule, lignage & budget	0001..0008
 README.fr.md	| **`rsia-v1.0-kernel`** | **A-0a** | **Publié (`97d4c050`, 4/4 CI distante au vert)** | Noyau d'évolution contrôlée Phase-1, migrations gelées `0001..0008`, `p	0001..0008
 README.fr.md	| **`rsia-v2.0-memory`** | **A-1 / A-2** | Conditionné à Gate 0 | Substrat mémoire dynamique niveau par défaut (`0009`), `PrepareV2`, emplacement mémoire runtim	0009
 README.ja.md	- エンタープライズ向けマルチテナント保証（`guarantee_tier = "default_local_single_tenant"`）または Phase-2 動的メモリ機能（`0009` / `PrepareV2` / `v2.0-memory`）	0009
-README.ja.md	- 凍結された Phase-1 SQLite スキーマ（`0001, 0002, 0004, 0005, 0006, 0007, 0008`；`0003` なし。ツリーには未凍結の Phase-2 草案 `0009` も含まれる）、シングルライター永続化、安全な読み取り専用 SQLite 検査、単一ソース管理レジストリ	0001, 0002
+README.ja.md	- 凍結された Phase-1 SQLite スキーマ（`0001, 0002, 0004, 0005, 0006, 0007, 0008`；`0003` なし。ツリーには未凍結の Phase-2 草案 `0009`・`0010` も含まれる）、シングルライター永続化、安全な読み取り専用 SQLite 検査、単一ソース	0001, 0002
 README.ja.md	crates/evo-storage  シングルライター永続化（凍結マイグレーション 0001..0008）、読み取り専用検査、系譜・予算台帳	0001..0008
 README.ja.md	| **`rsia-v1.0-kernel`** | **A-0a** | **リリース済み（`97d4c050`, リモート CI 4/4 通過）** | Phase-1 制御型進化カーネル、凍結マイグレーション `0001..0008`、`pending_recheck = 0`、5 容量項目クローズ、`HS01–	0001..0008
 README.ja.md	| **`rsia-v2.0-memory`** | **A-1 / A-2** | Gate 0 通過が条件 | デフォルト層動的メモリ基盤（`0009`）、`PrepareV2`、ランタイムメモリスロット、自然キーによるスコープ昇格、`rsia-checkpoint`、1 万シード決定論的シミュレーション（DST）	0009
-README.ko.md	- 동결된 Phase-1 SQLite 스키마(`0001, 0002, 0004, 0005, 0006, 0007, 0008`; `0003` 없음; 트리에는 동결되지 않은 Phase-2 초안 `0009`도 있음), 단일 라이터 영속성, 안전한 읽기 전용 SQLite 검사, 단일 출처 관리 레	0001, 0002
+README.ko.md	- 동결된 Phase-1 SQLite 스키마(`0001, 0002, 0004, 0005, 0006, 0007, 0008`; `0003` 없음; 트리에는 동결되지 않은 Phase-2 초안 `0009`, `0010`도 있음), 단일 라이터 영속성, 안전한 읽기 전용 SQLite 검사, 단일	0001, 0002
 README.ko.md	- 엔터프라이즈 멀티테넌트 보장 (`guarantee_tier = "default_local_single_tenant"`) 또는 Phase-2 동적 메모리 기능 (`0009` / `PrepareV2` / `v2.0-memory`)	0009
 README.ko.md	crates/evo-storage  단일 라이터 영속 계층(동결 마이그레이션 0001..0008), 읽기 전용 조회, 계보 및 예산 원장	0001..0008
 README.ko.md	| **`rsia-v1.0-kernel`** | **A-0a** | **릴리스됨 (`97d4c050`, 원격 CI 4/4 통과)** | Phase-1 제어형 진화 커널, 동결 마이그레이션 `0001..0008`, `pending_recheck = 0`, 5개 용량 항목 종료, `HS01	0001..0008
 README.ko.md	| **`rsia-v2.0-memory`** | **A-1 / A-2** | Gate 0 통과 필요 | 기본 티어 동적 메모리 기반(`0009`), `PrepareV2`, 런타임 메모리 슬롯, 자연 키 범위 승격, `rsia-checkpoint`, 1만 시드 결정론적 시뮬레이션(DST)	0009
 README.md	- Enterprise multi-tenant guarantees (`guarantee_tier = "default_local_single_tenant"`) or Phase-2 dynamic memory features (`0009` / `PrepareV2` / `v2.0-memory`	0009
-README.md	- Frozen Phase-1 SQLite schema (`0001, 0002, 0004, 0005, 0006, 0007, 0008`; no `0003`; the tree also carries `0009` as an unfrozen Phase-2 draft), single-writer	0001, 0002
+README.md	- Frozen Phase-1 SQLite schema (`0001, 0002, 0004, 0005, 0006, 0007, 0008`; no `0003`; the tree also carries `0009` and `0010` as unfrozen Phase-2 drafts), sing	0001, 0002
 README.md	crates/evo-storage  Single-writer persistence (frozen 0001..0008), read-only inspection, lineage & budget ledger	0001..0008
 README.md	| **`rsia-v1.0-kernel`** | **A-0a** | **Released (`97d4c050`, 4/4 Remote CI Green)** | Phase-1 controlled evolution kernel, frozen migrations `0001..0008`, `pen	0001..0008
 README.md	| **`rsia-v2.0-memory`** | **A-1 / A-2** | Gated by Gate 0 | Default-tier dynamic memory substrate (`0009`), `PrepareV2`, runtime memory slot, natural-key scope	0009
-README.pt.md	- Esquema SQLite Fase-1 congelado (`0001, 0002, 0004, 0005, 0006, 0007, 0008`; sem `0003`; a árvore também traz `0009` como rascunho não congelado da Fase-2), p	0001, 0002
+README.pt.md	- Esquema SQLite Fase-1 congelado (`0001, 0002, 0004, 0005, 0006, 0007, 0008`; sem `0003`; a árvore também traz `0009` e `0010` como rascunhos não congelados da	0001, 0002
 README.pt.md	- Garantias corporativas multi-tenant (`guarantee_tier = "default_local_single_tenant"`) ou recursos de memória dinâmica Fase-2 (`0009` / `PrepareV2` / `v2.0-me	0009
 README.pt.md	crates/evo-storage  Persistência de escritor único (migrações congeladas 0001..0008), inspeção somente leitura, linhagem e orçamento	0001..0008
 README.pt.md	| **`rsia-v1.0-kernel`** | **A-0a** | **Lançado (`97d4c050`, 4/4 CI remota verde)** | Kernel de evolução controlada Fase-1, migrações congeladas `0001..0008`, `	0001..0008
 README.pt.md	| **`rsia-v2.0-memory`** | **A-1 / A-2** | Condicionado ao Gate 0 | Substrato de memória dinâmica da camada padrão (`0009`), `PrepareV2`, slot de memória em run	0009
-README.ru.md	- Замороженная схема SQLite Фазы 1 (`0001, 0002, 0004, 0005, 0006, 0007, 0008`; без `0003`; в дереве также есть незамороженный черновик Фазы 2 `0009`), персисте	0001, 0002
+README.ru.md	- Замороженная схема SQLite Фазы 1 (`0001, 0002, 0004, 0005, 0006, 0007, 0008`; без `0003`; в дереве также есть незамороженный черновик Фазы 2 `0009` и `0010`),	0001, 0002
 README.ru.md	- Корпоративные многопользовательские гарантии (`guarantee_tier = "default_local_single_tenant"`) или возможности динамической памяти Фазы 2 (`0009` / `PrepareV	0009
 README.ru.md	crates/evo-storage  Персистентность с единственным писателем (замороженные миграции 0001..0008), безопасное чтение, происхождение и бюджет	0001..0008
 README.ru.md	| **`rsia-v1.0-kernel`** | **A-0a** | **Выпущен (`97d4c050`, 4/4 удалённых CI зелёные)** | Ядро управляемой эволюции Фазы 1, замороженные миграции `0001..0008`,	0001..0008
 README.ru.md	| **`rsia-v2.0-memory`** | **A-1 / A-2** | Зависит от Gate 0 | Подсистема динамической памяти базового уровня (`0009`), `PrepareV2`, слот памяти среды выполнени	0009
 README.zh-CN.md	- 企业多租户保证（当前为 `guarantee_tier = "default_local_single_tenant"`）或二期动态记忆能力（`0009` / `PrepareV2` / `v2.0-memory`）	0009
-README.zh-CN.md	- 冻结一期 7 份 SQLite 迁移（`0001, 0002, 0004, 0005, 0006, 0007, 0008`；无 `0003`；仓库另含未冻结的二期草案 `0009`）、单写者持久化、只读安全审阅通道、单一来源管理注册表、`§7.2.3` 只读三重修复门禁，以及全量 `CapacityItem` 容量	0001, 0002
+README.zh-CN.md	- 冻结一期 7 份 SQLite 迁移（`0001, 0002, 0004, 0005, 0006, 0007, 0008`；无 `0003`；仓库另含未冻结的二期草案 `0009`、`0010`）、单写者持久化、只读安全审阅通道、单一来源管理注册表、`§7.2.3` 只读三重修复门禁，以及全量 `CapacityI	0001, 0002
 README.zh-CN.md	crates/evo-storage  单写者持久化（冻结迁移 0001..0008）、只读审阅、血缘追溯与预算账本	0001..0008
 README.zh-CN.md	| **`rsia-v1.0-kernel`** | **A-0a** | **已签发（`97d4c050`，4/4 远端 CI 全绿）** | 一期受控进化内核、冻结迁移 `0001..0008`、`pending_recheck = 0`、5 项容量项闭环、`HS01–HS04 / HS07 / HS08`、`V1	0001..0008
 README.zh-CN.md	| **`rsia-v2.0-memory`** | **A-1 / A-2** | 需先通过 Gate 0 | 默认档动态记忆底座（`0009`）、`PrepareV2`、独立运行时记忆槽、自然键作用域晋升、`rsia-checkpoint` 与万级种子确定性仿真（DST）。 |	0009
 README.zh-TW.md	- 企業多租戶保證（`guarantee_tier = "default_local_single_tenant"`）或第二期動態記憶功能（`0009` / `PrepareV2` / `v2.0-memory`）	0009
-README.zh-TW.md	- 凍結第一期 7 份 SQLite 遷移（`0001, 0002, 0004, 0005, 0006, 0007, 0008`；無 `0003`；儲存庫另含未凍結的第二期草案 `0009`）、單寫者持久化、安全唯讀 SQLite 審閱、單一來源管理註冊表、失敗關閉之時鐘與修復血緣閘門（`§7.2.3`），以及全量 `	0001, 0002
+README.zh-TW.md	- 凍結第一期 7 份 SQLite 遷移（`0001, 0002, 0004, 0005, 0006, 0007, 0008`；無 `0003`；儲存庫另含未凍結的第二期草案 `0009`、`0010`）、單寫者持久化、安全唯讀 SQLite 審閱、單一來源管理註冊表、失敗關閉之時鐘與修復血緣閘門（`§7.2.3`）	0001, 0002
 README.zh-TW.md	crates/evo-storage  單寫者持久化（凍結遷移 0001..0008）、唯讀審閱、血緣追溯與預算帳本	0001..0008
 README.zh-TW.md	| **`rsia-v1.0-kernel`** | **A-0a** | **已發行（`97d4c050`，4/4 遠端 CI 全綠）** | 第一期受控進化核心、凍結遷移 `0001..0008`、`pending_recheck = 0`、5 項容量項閉環、`HS01–HS04 / HS07 / HS08`、`V	0001..0008
 README.zh-TW.md	| **`rsia-v2.0-memory`** | **A-1 / A-2** | 須先通過 Gate 0 | 預設層級動態記憶底座（`0009`）、`PrepareV2`、執行時期記憶槽、自然鍵作用域晉升、`rsia-checkpoint` 與萬級種子決定性模擬（DST）。 |	0009
 apps/rsia/src/main.rs	if !evo_storage::PLAN2_MIGRATIONS_FROZEN {	PLAN2_MIGRATIONS_FROZEN
-crates/evo-engine/tests/complete_batch_statistics_binding_v42.rs	assert_eq!(before["tables"].as_array().unwrap().len(), 38);	["tables"].as_array().unwrap().len()
+crates/evo-engine/tests/complete_batch_statistics_binding_v42.rs	assert_eq!(before["tables"].as_array().unwrap().len(), 41);	["tables"].as_array().unwrap().len()
 crates/evo-engine/tests/early_stop_certificate_binding_v42.rs	/// Takes out what 0009 adds: every named object once, the new tables empty,	0009
-crates/evo-engine/tests/early_stop_certificate_binding_v42.rs	assert_eq!(before["tables"].as_array().unwrap().len(), 38);	["tables"].as_array().unwrap().len()
-crates/evo-engine/tests/invalid_formal_reason_binding_v42.rs	assert_eq!(before["tables"].as_array().unwrap().len(), 38);	["tables"].as_array().unwrap().len()
+crates/evo-engine/tests/early_stop_certificate_binding_v42.rs	assert_eq!(before["tables"].as_array().unwrap().len(), 41);	["tables"].as_array().unwrap().len()
+crates/evo-engine/tests/invalid_formal_reason_binding_v42.rs	assert_eq!(before["tables"].as_array().unwrap().len(), 41);	["tables"].as_array().unwrap().len()
 crates/evo-engine/tests/late_grader_stop_preservation_v42.rs	"hex": "0e6345ee05ea56807bcd56fa7c634081cb4e2fa920a2ee18af47603af211e4c05a161b04c1dcd3309d24328ef7dea110"	0e6345ee05ea56807bcd56fa7c634081cb4e2fa920a2ee18af47603af211e4c05a161b04c1dcd3309d24328ef7dea110
 crates/evo-engine/tests/late_grader_stop_preservation_v42.rs	"hex": "34c753159160d311e72e5a8ed046bbdd7a4f506beb5752062ec316ac57505917d91d08f2bd1c36b491ea03765b5d6270"	34c753159160d311e72e5a8ed046bbdd7a4f506beb5752062ec316ac57505917d91d08f2bd1c36b491ea03765b5d6270
 crates/evo-engine/tests/late_grader_stop_preservation_v42.rs	"hex": "5371d1f447143dbad639729f416d0983211c207f350e5ee05fd09b1f88196481f4016022fe596f4f2a39e4526b74b8e1"	5371d1f447143dbad639729f416d0983211c207f350e5ee05fd09b1f88196481f4016022fe596f4f2a39e4526b74b8e1
@@ -78,24 +79,24 @@ crates/evo-engine/tests/restore_economic_v42.rs	"checksum_hex": "5371d1f447143db
 crates/evo-engine/tests/restore_economic_v42.rs	"checksum_hex": "562e6392a78b82d7a1a458f12eeb05ef223c9a8e77dc9de01e78e35b52a4360e7b9bba0a6c1d767a49398fbbd5aa961e",	562e6392a78b82d7a1a458f12eeb05ef223c9a8e77dc9de01e78e35b52a4360e7b9bba0a6c1d767a49398fbbd5aa961e
 crates/evo-engine/tests/restore_economic_v42.rs	"checksum_hex": "631ca7337e43bac5e5341c8b857e417031595e7fe117127154e8f3ef10379f8eda2c2af7943a2cffcd8412995227adc4",	631ca7337e43bac5e5341c8b857e417031595e7fe117127154e8f3ef10379f8eda2c2af7943a2cffcd8412995227adc4
 crates/evo-engine/tests/restore_economic_v42.rs	"checksum_hex": "d2114e8c1fa7277dc298d699fd2868eae699152b473325adbe6f233f5c72d8f5a2f546a675d61182bf58f03c1e7cacc8",	d2114e8c1fa7277dc298d699fd2868eae699152b473325adbe6f233f5c72d8f5a2f546a675d61182bf58f03c1e7cacc8
-crates/evo-engine/tests/streaming_verdicts_v42.rs	assert_eq!(initial_catalog["tables"].as_array().unwrap().len(), 38);	["tables"].as_array().unwrap().len()
-crates/evo-http/tests/health_v1.rs	.all(|k| !k.starts_with("0003") && !k.starts_with("0010"))	0010
-crates/evo-http/tests/health_v1.rs	assert_eq!(expected_migrations.len(), 8);	expected_migrations.len(), 8
+crates/evo-engine/tests/streaming_verdicts_v42.rs	assert_eq!(initial_catalog["tables"].as_array().unwrap().len(), 41);	["tables"].as_array().unwrap().len()
+crates/evo-http/tests/health_v1.rs	assert_eq!(expected_migrations.len(), 9);	expected_migrations.len(), 9
 crates/evo-storage/src/lib.rs	"0009_memory_substrate.sql",	0009
-crates/evo-storage/src/lib.rs	.all(|k| !k.starts_with("0003") && !k.starts_with("0010"))	0010
-crates/evo-storage/src/lib.rs	/// Exact 8 files (`0001`, `0002`, `0004` to `0009`); `0003` is a historical gap	0009
-crates/evo-storage/src/lib.rs	/// and never synthesized. `0009` is a draft, see `PLAN2_MIGRATIONS_FROZEN`.	0009
-crates/evo-storage/src/lib.rs	assert_eq!(digests.len(), 8);	digests.len(), 8
-crates/evo-storage/src/lib.rs	const FROZEN_MIGRATIONS: [(&str, &[u8]); 8] = [	FROZEN_MIGRATIONS: [(&str, &[u8]); 8] = [
+crates/evo-storage/src/lib.rs	"0010_model_routing.sql",	0010
+crates/evo-storage/src/lib.rs	/// Exact 9 files (`0001`, `0002`, `0004` to `0010`); `0003` is a historical gap	0010
+crates/evo-storage/src/lib.rs	/// and never synthesized. `0009` and `0010` are drafts, see `PLAN2_MIGRATIONS_FROZEN`.	0009
+crates/evo-storage/src/lib.rs	assert_eq!(digests.len(), 9);	digests.len(), 9
+crates/evo-storage/src/lib.rs	const FROZEN_MIGRATIONS: [(&str, &[u8]); 9] = [	FROZEN_MIGRATIONS: [(&str, &[u8]); 9] = [
 crates/evo-storage/src/lib.rs	include_bytes!("../migrations/0009_memory_substrate.sql"),	0009
+crates/evo-storage/src/lib.rs	include_bytes!("../migrations/0010_model_routing.sql"),	0010
 crates/evo-storage/src/lib.rs	pub const PLAN2_MIGRATIONS_FROZEN: bool = false;	PLAN2_MIGRATIONS_FROZEN
-crates/evo-storage/src/occurrence.rs	assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 34);	34
+crates/evo-storage/src/occurrence.rs	assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 37);	37
 crates/evo-storage/tests/formal_parent_kind_migration_v42.rs	// 0009 adds exactly its six indexes on `objects`, and its new tables are empty.	0009
-crates/evo-storage/tests/formal_parent_kind_migration_v42.rs	const CURRENT_VERSIONS: [i64; 8] = [1, 2, 4, 5, 6, 7, 8, 9];	1, 2, 4, 5, 6, 7
-crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	const CURRENT_VERSIONS: [i64; 8] = [1, 2, 4, 5, 6, 7, 8, 9];	1, 2, 4, 5, 6, 7
-crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	upgrade_matches_store_open(&[1, 2, 4, 5, 6, 7], &[8, 9]).await;	1, 2, 4, 5, 6, 7
-crates/evo-storage/tests/support/memory_substrate_objects.rs	// The schema objects 0009 adds, by name. Tests that compare a whole database	0009
-docs/generated-ledger.md	| Pinned migrations (`0001..0009`, no `0003`, no `0010`; `0009` is a draft) | `8` |	0001..0009
+crates/evo-storage/tests/formal_parent_kind_migration_v42.rs	const CURRENT_VERSIONS: [i64; 9] = [1, 2, 4, 5, 6, 7, 8, 9, 10];	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	const CURRENT_VERSIONS: [i64; 9] = [1, 2, 4, 5, 6, 7, 8, 9, 10];	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	upgrade_matches_store_open(&[1, 2, 4, 5, 6, 7], &[8, 9, 10]).await;	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/support/memory_substrate_objects.rs	// The schema objects 0009 and 0010 add, by name. Tests that compare a whole database	0009
+docs/generated-ledger.md	| Pinned migrations (`0001..0010`, no `0003`; `0009` and `0010` are drafts) | `9` |	0001..0010
 docs/generated-ledger.md	| `0001_runtime.sql` | `a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684` |	a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684
 docs/generated-ledger.md	| `0002_revoke_graph.sql` | `1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057` |	1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057
 docs/generated-ledger.md	| `0004_replay_worlds.sql` | `528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9` |	528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9
@@ -104,6 +105,7 @@ docs/generated-ledger.md	| `0006_revoke_cleanup.sql` | `2cb41c47cc872cbd5438e0d3
 docs/generated-ledger.md	| `0007_formal_parent_kind.sql` | `edb992c10210f3a86fea9ca3f26f1ba90b552b94083f84a2b87dca011ddc6d51` |	edb992c10210f3a86fea9ca3f26f1ba90b552b94083f84a2b87dca011ddc6d51
 docs/generated-ledger.md	| `0008_root_stage_plan.sql` | `6c343799beefa45f504a01d399b656624986ce01a97c36507f45175c44c09422` |	6c343799beefa45f504a01d399b656624986ce01a97c36507f45175c44c09422
 docs/generated-ledger.md	| `0009_memory_substrate.sql` | `1403cac81c08a4d29b2f91cc52f319c2b17c71b1ceffde3ee812a2cd190eafcf` |	0009
+docs/generated-ledger.md	| `0010_model_routing.sql` | `5e4a69a44547ba7575a609a9abd48434361d42bb3c599173404d1888f74a8d3b` |	0010
 docs/implementation-ledger.md	**旧CI构造红与命令登记语义。** #129 CI discover未初始化McpStdioTests.binary，47 AttributeError；先免构建141中94过47error，不以本地private runner141掩盖。Node26的10/10、statistics_reference0、0007	edb992c10210f3a86fea9ca3f26f1ba90b552b94083f84a2b87dca011ddc6d51
 docs/implementation-ledger.md	- 按 `*.md §§2.9, 3.1.1, 3.6, 5.8 (Q-45), 6.1.2, 6.7.4, 6.7.5 (Q-46), 13.5 (V121–V123)` 与 一期封板私有实施稿（不公开、已停用；现行依据见 plan2:D-91） 引擎内生闭环全部一期采纳项，严守不改 `0001..0008` 迁移、	0001..0008
 docs/implementation-ledger.md	1. **冻结迁移摘要与纯只读状态查询（`crates/evo-storage/src/lib.rs`）**：新增编译期嵌入计算且零运行期磁盘 I/O 的 `schema_digests()`（精确 7 键 `0001, 0002, 0004, 0005, 0006, 0007, 0008`，无 `0003`、无二期	0001, 0002
@@ -115,7 +117,7 @@ docs/implementation-ledger.md	| 0004_replay_worlds.sql | `528d50b397f49021c65484
 docs/implementation-ledger.md	| 0005_root_budget.sql | `c7bd918e6a2d123ce1548769f138b71d08140ef314736be7f1bee8e8bb385329` |	c7bd918e6a2d123ce1548769f138b71d08140ef314736be7f1bee8e8bb385329
 docs/implementation-ledger.md	| 0006_revoke_cleanup.sql | `2cb41c47cc872cbd5438e0d351f022966a150de879818bd8ac7df5967d3e0610` |	2cb41c47cc872cbd5438e0d351f022966a150de879818bd8ac7df5967d3e0610
 docs/operations.md	While `PLAN2_MIGRATIONS_FROZEN` is `false`, do not use a build of this tree on real data.	PLAN2_MIGRATIONS_FROZEN
-docs/operations.md	`0009`, one way: the phase-1 kernel no longer opens it, and a later build	0009
+docs/operations.md	`0009` and `0010`, one way: the phase-1 kernel no longer opens it, and a later build	0009
 governance/decisions.toml	rationale = "GET /healthz enforces strict ConnectInfo<SocketAddr> loopback fail-closed (missing ConnectInfo or non-loopback returns 403 forbidden without trusti	historical_unchanged
 governance/decisions.toml	rationale = "sqlx =0.8.6 and rusqlite =0.32.1 unify onto libsqlite3-sys 0.30.1 bundling SQLite 3.46.0 (verified by frozen AG-150 readonly_dependency_api_v43), w	historical_unchanged
 reports/generated-ledger.json	"0001_runtime.sql": "a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684",	a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684
@@ -125,10 +127,12 @@ reports/generated-ledger.json	"0005_root_budget.sql": "c7bd918e6a2d123ce1548769f
 reports/generated-ledger.json	"0006_revoke_cleanup.sql": "2cb41c47cc872cbd5438e0d351f022966a150de879818bd8ac7df5967d3e0610",	2cb41c47cc872cbd5438e0d351f022966a150de879818bd8ac7df5967d3e0610
 reports/generated-ledger.json	"0007_formal_parent_kind.sql": "edb992c10210f3a86fea9ca3f26f1ba90b552b94083f84a2b87dca011ddc6d51",	edb992c10210f3a86fea9ca3f26f1ba90b552b94083f84a2b87dca011ddc6d51
 reports/generated-ledger.json	"0008_root_stage_plan.sql": "6c343799beefa45f504a01d399b656624986ce01a97c36507f45175c44c09422",	6c343799beefa45f504a01d399b656624986ce01a97c36507f45175c44c09422
-reports/generated-ledger.json	"0009_memory_substrate.sql": "1403cac81c08a4d29b2f91cc52f319c2b17c71b1ceffde3ee812a2cd190eafcf"	0009
-reports/generated-ledger.json	"frozen_migration_count": 8,	frozen_migration_count
+reports/generated-ledger.json	"0009_memory_substrate.sql": "1403cac81c08a4d29b2f91cc52f319c2b17c71b1ceffde3ee812a2cd190eafcf",	0009
+reports/generated-ledger.json	"0010_model_routing.sql": "5e4a69a44547ba7575a609a9abd48434361d42bb3c599173404d1888f74a8d3b"	0010
+reports/generated-ledger.json	"frozen_migration_count": 9,	frozen_migration_count
 reports/generated-ledger.json	"rationale": "GET /healthz enforces strict ConnectInfo<SocketAddr> loopback fail-closed (missing ConnectInfo or non-loopback returns 403 forbidden without trust	0001..0008
 reports/generated-ledger.json	"rationale": "sqlx =0.8.6 and rusqlite =0.32.1 unify onto libsqlite3-sys 0.30.1 bundling SQLite 3.46.0 (verified by frozen AG-150 readonly_dependency_api_v43),	0001..0008
+scripts/budget_report.py	10: "c3ac7a81e2bae0089a056a588077929a68e3f745a4d48a5ff00fbd01dfa01ed68f4188b32df2effda0b733a30c8f7b47",	c3ac7a81e2bae0089a056a588077929a68e3f745a4d48a5ff00fbd01dfa01ed68f4188b32df2effda0b733a30c8f7b47
 scripts/budget_report.py	1: "0e6345ee05ea56807bcd56fa7c634081cb4e2fa920a2ee18af47603af211e4c05a161b04c1dcd3309d24328ef7dea110",	0e6345ee05ea56807bcd56fa7c634081cb4e2fa920a2ee18af47603af211e4c05a161b04c1dcd3309d24328ef7dea110
 scripts/budget_report.py	2: "34c753159160d311e72e5a8ed046bbdd7a4f506beb5752062ec316ac57505917d91d08f2bd1c36b491ea03765b5d6270",	34c753159160d311e72e5a8ed046bbdd7a4f506beb5752062ec316ac57505917d91d08f2bd1c36b491ea03765b5d6270
 scripts/budget_report.py	4: "5371d1f447143dbad639729f416d0983211c207f350e5ee05fd09b1f88196481f4016022fe596f4f2a39e4526b74b8e1",	5371d1f447143dbad639729f416d0983211c207f350e5ee05fd09b1f88196481f4016022fe596f4f2a39e4526b74b8e1
@@ -138,7 +142,7 @@ scripts/budget_report.py	7: "631ca7337e43bac5e5341c8b857e417031595e7fe117127154e
 scripts/budget_report.py	8: "d37b7c7a0c00590a3059389a64be0f2ae526e1413c75dfa3a95ed9b06612097081cd1dcd8a1e8c5ec8b16ef005af91c0",	d37b7c7a0c00590a3059389a64be0f2ae526e1413c75dfa3a95ed9b06612097081cd1dcd8a1e8c5ec8b16ef005af91c0
 scripts/budget_report.py	9: "2e4abfec54a858f931357f0fe7bdc9a8a2d31030d0e9bb741526185f48e2864855720b034bc30a8189de11e28d82b5e1",	2e4abfec54a858f931357f0fe7bdc9a8a2d31030d0e9bb741526185f48e2864855720b034bc30a8189de11e28d82b5e1
 scripts/budget_report.py	MIGRATION_SHA384 = {	MIGRATION_SHA384 =
-scripts/check_build_inputs.py	('Fixed migration checksums', 'a9e49331750d2b1d400bae742111a8dd82e807e9a7c328202808ab53bc7c36cb'),	CI step digest
+scripts/check_build_inputs.py	('Fixed migration checksums', '0d0f5f979784416bf915182fb5a26c2fad06806ee401f0705a53afac016d6a0f'),	CI step digest
 scripts/gen_ledger.py	"0001_runtime.sql": "a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684",	a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684
 scripts/gen_ledger.py	"0002_revoke_graph.sql": "1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057",	1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057
 scripts/gen_ledger.py	"0004_replay_worlds.sql": "528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9",	528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9
@@ -147,25 +151,25 @@ scripts/gen_ledger.py	"0006_revoke_cleanup.sql": "2cb41c47cc872cbd5438e0d351f022
 scripts/gen_ledger.py	"0007_formal_parent_kind.sql": "edb992c10210f3a86fea9ca3f26f1ba90b552b94083f84a2b87dca011ddc6d51",	edb992c10210f3a86fea9ca3f26f1ba90b552b94083f84a2b87dca011ddc6d51
 scripts/gen_ledger.py	"0008_root_stage_plan.sql": "6c343799beefa45f504a01d399b656624986ce01a97c36507f45175c44c09422",	6c343799beefa45f504a01d399b656624986ce01a97c36507f45175c44c09422
 scripts/gen_ledger.py	"0009_memory_substrate.sql": "1403cac81c08a4d29b2f91cc52f319c2b17c71b1ceffde3ee812a2cd190eafcf",	0009
+scripts/gen_ledger.py	"0010_model_routing.sql": "5e4a69a44547ba7575a609a9abd48434361d42bb3c599173404d1888f74a8d3b",	0010
 scripts/gen_ledger.py	"frozen_migration_count": len(migrations),	frozen_migration_count
 scripts/gen_ledger.py	FROZEN_MIGRATIONS = {	FROZEN_MIGRATIONS = {
-scripts/gen_ledger.py	f"| Pinned migrations (`0001..0009`, no `0003`, no `0010`; `0009` is a draft) | `{gates['frozen_migration_count']}` |",	0001..0009
-scripts/restore_backup.py	KNOWN_MIGRATIONS = [1, 2, 4, 5, 6, 7, 8, 9]	KNOWN_MIGRATIONS =
+scripts/gen_ledger.py	f"| Pinned migrations (`0001..0010`, no `0003`; `0009` and `0010` are drafts) | `{gates['frozen_migration_count']}` |",	0001..0010
+scripts/restore_backup.py	KNOWN_MIGRATIONS = [1, 2, 4, 5, 6, 7, 8, 9, 10]	KNOWN_MIGRATIONS =
 scripts/smoke_workspace.py	"0001_runtime.sql": "a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684",	a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684
 scripts/smoke_workspace.py	"0002_revoke_graph.sql": "1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057",	1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057
 scripts/smoke_workspace.py	"0004_replay_worlds.sql": "528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9",	528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9
-scripts/test_budget_report.py	self.assertEqual(list(sorted(expected)), [1, 2, 4, 5, 6, 7, 8, 9])	1, 2, 4, 5, 6, 7
-scripts/test_gen_ledger.py	(mig_dir / "0010_unpinned.sql").unlink()	0010
-scripts/test_gen_ledger.py	(mig_dir / "0010_unpinned.sql").write_text("-- unpinned\n", encoding="utf-8")	0010
-scripts/test_gen_ledger.py	self.assertEqual(ledger["stage_a0a_gates"]["frozen_migration_count"], 8)	frozen_migration_count
-scripts/test_restore_backup.py	CURRENT = [1, 2, 4, 5, 6, 7, 8, 9]	1, 2, 4, 5, 6, 7
+scripts/test_budget_report.py	self.assertEqual(list(sorted(expected)), [1, 2, 4, 5, 6, 7, 8, 9, 10])	1, 2, 4, 5, 6, 7
+scripts/test_gen_ledger.py	self.assertEqual(ledger["stage_a0a_gates"]["frozen_migration_count"], 9)	frozen_migration_count
+scripts/test_restore_backup.py	CURRENT = [1, 2, 4, 5, 6, 7, 8, 9, 10]	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	[1, 2, 4, 5, 6, 7, 999],	1, 2, 4, 5, 6, 7
-scripts/test_restore_backup.py	for version in [1, 2, 4, 5, 6, 7, 8, 9]:	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	for version in [1, 2, 4, 5, 6, 7, 8, 9, 10]:	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	scenario = Scenario(self, [1, 2, 4, 5, 6, 7])	1, 2, 4, 5, 6, 7
-scripts/test_restore_backup.py	self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7, 8, 9]), [])	1, 2, 4, 5, 6, 7
-scripts/test_restore_backup.py	self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7, 8]), [9])	1, 2, 4, 5, 6, 7
-scripts/test_restore_backup.py	self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7]), [8, 9])	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7, 8, 9, 10]), [])	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7, 8, 9]), [10])	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7, 8]), [9, 10])	1, 2, 4, 5, 6, 7
+scripts/test_restore_backup.py	self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7]), [8, 9, 10])	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	self.assertEqual(side["source_versions"], [1, 2, 4, 5, 6, 7])	1, 2, 4, 5, 6, 7
 skills/install-rsiagent/SKILL.md	- `schema_digests`: the exact 7 frozen migrations (`0001, 0002, 0004, 0005, 0006, 0007, 0008`)	0001, 0002
 skills/install-rsiagent/SKILL.md	> - Dynamic memory (`0009`, `PrepareV2`, `/v1/host/memory/*`) is Phase-2 (`rsia-v2.0-memory`, gated on Gate 0) and is **not** present in `rsia-v1.0.1-kernel`.	0009
-skills/install-rsiagent/SKILL.md	> - `bank_epoch_id`: `null` (`rsia-v1.0.1-kernel` has the frozen SQLite migrations `0001..0008` only; it does not contain the draft Phase-2 migration `0009`, wh	0001..0008
+skills/install-rsiagent/SKILL.md	> - `bank_epoch_id`: `null` (`rsia-v1.0.1-kernel` has the frozen SQLite migrations `0001..0008` only; it does not contain the draft Phase-2 migrations `0009` an	0001..0008

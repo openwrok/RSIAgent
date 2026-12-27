@@ -162,6 +162,9 @@ pub const OCCURRENCE_TIME_COLUMNS: &[OccurrenceTimeColumn] = &[
     column_millis("memory_recall_receipts", "recorded_at_ms", false),
     column_millis("view_candidate_index", "created_at_ms", false),
     column_millis("view_report_index", "created_at_ms", false),
+    column_millis("model_routing_policies", "created_at_ms", false),
+    column_millis("model_routing_bindings", "bound_at_ms", false),
+    column_millis("model_service_registrations", "registered_at_ms", false),
     body_with(
         "job",
         crate::MANAGEMENT_JOB_V2_SCHEMA,
@@ -240,6 +243,6 @@ mod tests {
 
     #[test]
     fn registered_time_column_count_follows_the_migration_set() {
-        assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 34);
+        assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 37);
     }
 }
