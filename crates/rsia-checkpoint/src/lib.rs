@@ -6,10 +6,16 @@
 //! worktree, the real index, HEAD and existing refs are never written: all
 //! staging happens in a temporary index inside the Git directory.
 //!
+//! Nothing a repository configures is run: the tree being captured may have
+//! been written by the program that is being contained. Filters and configured
+//! hooks are emptied, hooks, monitors and transports are off, so the tree holds
+//! the bytes on disk apart from Git's own line-ending and encoding conversions.
+//!
 //! Exit codes: 0 done; 2 arguments or path; 10 not a worktree; 11 the ref
 //! exists; 12 no `pre` ref; 13 the patch does not replay; 14 an object is
 //! missing; 21 the real index changed during a capture; 1 anything else.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
@@ -17,15 +23,17 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const MAX_PATCH_BYTES: usize = 1_048_576;
 
-/// Inherited variables that would point Git somewhere other than `--worktree`.
-const REDIRECTS: [&str; 7] = [
+/// Inherited variables that would point Git somewhere other than `--worktree`,
+/// add configuration behind the settings below, or name a program to run.
+const REMOVED: [&str; 9] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -33,20 +41,41 @@ const REDIRECTS: [&str; 7] = [
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_NAMESPACE",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_EXTERNAL_DIFF",
 ];
 
-/// Settings that keep Git from running hooks or monitors, or from being
-/// reshaped by the user's configuration.
-const SETTINGS: [&str; 8] = [
-    "core.hooksPath=/dev/null",
-    "core.fsmonitor=false",
-    "core.untrackedCache=false",
-    "core.splitIndex=false",
-    "core.quotePath=true",
-    "diff.suppressBlankEmpty=false",
-    "apply.ignoreWhitespace=no",
-    "advice.addEmbeddedRepo=false",
+/// No object is fetched, over no transport: a fetch runs what the repository's
+/// remote, SSH and credential settings say.
+const FIXED: [(&str, &str); 4] = [
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_ALLOW_PROTOCOL", "none"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_PAGER", "cat"),
 ];
+
+/// Settings that keep Git from running hooks, monitors or helpers, or from
+/// being reshaped by the user's configuration.
+const SETTINGS: [(&str, &str); 13] = [
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("core.pager", "cat"),
+    ("core.untrackedCache", "false"),
+    ("core.splitIndex", "false"),
+    ("core.ignoreStat", "false"),
+    ("core.quotePath", "true"),
+    ("diff.suppressBlankEmpty", "false"),
+    ("apply.ignoreWhitespace", "no"),
+    ("advice.addEmbeddedRepo", "false"),
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
+    ("submodule.recurse", "false"),
+];
+
+/// Empties the commands named in the repositories' own configuration. They are
+/// passed like [`SETTINGS`], in the environment, which Git's child processes
+/// inherit and which needs no quoting of the names.
+static EMPTIED: OnceLock<Vec<(OsString, &'static str)>> = OnceLock::new();
 
 /// What goes to standard output, with the exit code.
 pub struct Report {
@@ -100,17 +129,30 @@ impl Git {
         let mut command = Command::new("git");
         command.arg("-C").arg(&self.dir);
         command.args(["--no-optional-locks", "--no-replace-objects"]);
-        for setting in SETTINGS {
-            command.args(["-c", setting]);
-        }
         command.args(args);
-        for name in REDIRECTS {
+        for name in REMOVED {
             command.env_remove(name);
         }
+        command.envs(FIXED);
+        // Appended to what the caller passes this way, so that these come last.
+        let mut number = std::env::var("GIT_CONFIG_COUNT")
+            .ok()
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0);
+        let settings = SETTINGS
+            .iter()
+            .map(|(key, value)| (OsStr::new(key), *value));
+        let emptied = EMPTIED.get().into_iter().flatten();
+        for (key, value) in settings.chain(emptied.map(|(k, v)| (k.as_os_str(), *v))) {
+            command.env(format!("GIT_CONFIG_KEY_{number}"), key);
+            command.env(format!("GIT_CONFIG_VALUE_{number}"), value);
+            number += 1;
+        }
+        command.env("GIT_CONFIG_COUNT", number.to_string());
         if let Some(index) = &self.index {
             command.env("GIT_INDEX_FILE", index);
         }
-        command.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+        command.stdin(Stdio::null());
         command
     }
 
@@ -225,6 +267,7 @@ struct Worktree {
     git: Git,
     top: PathBuf,
     git_dir: PathBuf,
+    filters_disabled: usize,
 }
 
 fn open_worktree(dir: &OsStr) -> Result<Worktree, Failure> {
@@ -245,11 +288,75 @@ fn open_worktree(dir: &OsStr) -> Result<Worktree, Failure> {
     };
     let top = path(&["rev-parse", "--show-toplevel"])?;
     let git_dir = path(&["rev-parse", "--absolute-git-dir"])?;
+    let filters_disabled = empty_repository_commands(&top)?;
     Ok(Worktree {
+        filters_disabled,
         git: Git::at(&top),
         top,
         git_dir,
     })
+}
+
+/// Reads the configuration of the worktree and of every repository inside it,
+/// which runs nothing, and empties each filter and configured hook it names.
+/// `git add` starts `git status` in submodules, so theirs count too. Returns the
+/// number of filters emptied; anything unreadable stops the run.
+fn empty_repository_commands(top: &Path) -> Result<usize, Failure> {
+    let mut filters = BTreeSet::new();
+    let mut hooks = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut waiting = vec![top.to_path_buf()];
+    while let Some(dir) = waiting.pop() {
+        if !seen.insert(fs::canonicalize(&dir).map_err(io)?) {
+            continue;
+        }
+        let git = Git::at(&dir);
+        for key in records(&git.bytes(&["config", "--list", "--name-only", "-z"])?) {
+            let Some(last) = key.iter().rposition(|b| *b == b'.') else {
+                continue;
+            };
+            let variable = &key[last + 1..];
+            if let Some(name) = key[..last].strip_prefix(b"filter.") {
+                if [&b"clean"[..], b"smudge", b"process"].contains(&variable) {
+                    filters.insert(name.to_vec());
+                }
+            } else if let Some(name) = key[..last].strip_prefix(b"hook.") {
+                hooks.insert(name.to_vec());
+            }
+        }
+        let tracked = git.bytes(&["ls-files", "--stage", "-z"])?;
+        let tracked = records(&tracked)
+            .filter(|r| r.starts_with(b"160000 "))
+            .filter_map(|r| r.splitn(2, |b| *b == b'\t').nth(1));
+        let others = git.bytes(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+        for path in tracked.chain(records(&others).filter(|p| p.ends_with(b"/"))) {
+            let inner = dir.join(OsStr::from_bytes(path));
+            let real = fs::symlink_metadata(&inner).is_ok_and(|m| m.is_dir());
+            if real && inner.join(".git").exists() {
+                waiting.push(inner);
+            }
+        }
+    }
+    let key = |section: &str, name: &[u8], variable: &str| {
+        let mut key = section.as_bytes().to_vec();
+        key.extend_from_slice(name);
+        key.extend_from_slice(variable.as_bytes());
+        OsString::from_vec(key)
+    };
+    let mut emptied = Vec::new();
+    for name in &filters {
+        for variable in [".clean", ".smudge", ".process"] {
+            emptied.push((key("filter.", name, variable), ""));
+        }
+        emptied.push((key("filter.", name, ".required"), "false"));
+    }
+    for name in &hooks {
+        emptied.push((key("hook.", name, ".enabled"), "false"));
+        emptied.push((key("hook.", name, ".event"), ""));
+    }
+    // One worktree per process.
+    let _ = EMPTIED.set(emptied);
+    Ok(filters.len())
 }
 
 /// `--name value` pairs, each given once.
@@ -377,9 +484,6 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(io(error)),
     };
-    // The time is read first: a copy that looked newer than the files would make
-    // Git trust stale entries for edits made in the same instant.
-    let written = fs::metadata(&index).and_then(|m| m.modified()).ok();
     let original = read_index()?;
     let index_sha256 = sha256(original.as_deref().unwrap_or_default());
 
@@ -407,18 +511,17 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
     temporary.index = Some(scratch.0.join("index"));
     if let (Some(bytes), Some(path)) = (&original, &temporary.index) {
         fs::write(path, bytes).map_err(io)?;
-        if let Some(time) = written {
-            fs::File::options()
-                .write(true)
-                .open(path)
-                .and_then(|f| f.set_modified(time))
-                .map_err(io)?;
-        }
     }
+    // Before and after clearing the flags, which rewrites the file.
+    age_index(&temporary)?;
     let skipped = clear_assume_unchanged(&temporary)?;
+    age_index(&temporary)?;
     let empty_nested = stage_everything(&temporary, &worktree.top)?;
     let tree = temporary.text(&["write-tree"])?;
     let (state, dirty_submodules, nested) = worktree_state(&temporary, &worktree.top, &submodules)?;
+
+    let converted = converted_files(&temporary, &worktree.top)?;
+    change_index_for_a_test(&index);
 
     let now = read_index()?;
     if sha256(now.as_deref().unwrap_or_default()) != index_sha256 {
@@ -443,6 +546,8 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
         ("nested_repositories", nested),
         ("empty_nested_repositories", empty_nested),
         ("skip_worktree_files", skipped),
+        ("filters_disabled", worktree.filters_disabled),
+        ("content_converted", converted),
     ]
     .iter()
     .filter(|(_, count)| *count > 0)
@@ -464,9 +569,74 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
     })
 }
 
+/// Appends to the real index where a test asks for it; absent from release
+/// builds. Nothing a repository configures can do this during a capture.
+fn change_index_for_a_test(index: &Path) {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("RSIA_CHECKPOINT_CHANGE_INDEX").is_some() {
+        let _ = fs::File::options()
+            .append(true)
+            .open(index)
+            .and_then(|mut f| f.write_all(b"x"));
+    }
+}
+
+/// The number of files whose stored blob is not the bytes on disk: line-ending,
+/// encoding or ident conversion, or an entry Git kept from the index.
+fn converted_files(git: &Git, top: &Path) -> Result<usize, Failure> {
+    let listing = git.bytes(&["ls-files", "--stage", "-z"])?;
+    let mut files = Vec::new();
+    for record in records(&listing) {
+        let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let path = OsStr::from_bytes(&record[tab + 1..]);
+        let regular = record.starts_with(b"100")
+            && fs::symlink_metadata(top.join(path)).is_ok_and(|m| m.is_file());
+        if regular {
+            let object = record[..tab].split(|b| *b == b' ').nth(1);
+            files.push((path.to_os_string(), object.unwrap_or_default().to_vec()));
+        }
+    }
+    let mut converted = 0;
+    for batch in files.chunks(100) {
+        let mut args: Vec<&OsStr> = ["hash-object", "--no-filters", "--"]
+            .iter()
+            .map(OsStr::new)
+            .collect();
+        args.extend(batch.iter().map(|(path, _)| path.as_os_str()));
+        let output = git.command(args).output().map_err(io)?;
+        if !output.status.success() {
+            return Err(fail(1, "git hash-object failed"));
+        }
+        converted += output
+            .stdout
+            .split(|b| *b == b'\n')
+            .zip(batch)
+            .filter(|(raw, (_, stored))| *raw != stored.as_slice())
+            .count();
+    }
+    Ok(converted)
+}
+
 /// The entries of NUL-terminated output.
 fn records(out: &[u8]) -> impl Iterator<Item = &[u8]> {
     out.split(|b| *b == 0).filter(|r| !r.is_empty())
+}
+
+/// Dates the temporary index before every file, so that Git reads each one
+/// again instead of trusting the stat cache: what is stored then does not depend
+/// on whether a filtered file happened to be touched.
+fn age_index(git: &Git) -> Result<(), Failure> {
+    let Some(path) = git.index.as_ref().filter(|p| p.exists()) else {
+        return Ok(());
+    };
+    let early = UNIX_EPOCH + Duration::from_secs(1);
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_modified(early))
+        .map_err(io)
 }
 
 /// Lets `git add` see files marked assume-unchanged; returns the number of

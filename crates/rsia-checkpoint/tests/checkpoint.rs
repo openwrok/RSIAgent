@@ -542,13 +542,17 @@ fn exit_11_never_overwrites_and_exit_12_needs_the_pre_ref() {
 #[test]
 fn exit_21_when_the_real_index_changes_during_a_capture() {
     let repo = Repo::new();
-    let index = repo.root.join(".git/index");
-    let touch = format!("sh -c 'printf x >> \"{}\"; cat'", index.display());
-    repo.git(&["config", "filter.touch.clean", &touch]);
-    repo.write(".gitattributes", b"*.t filter=touch\n");
-    repo.write("new.t", b"x\n");
-    assert_eq!(repo.capture("capture-pre", "0").0, 21);
-    assert_eq!(repo.git(&["config", "--get", "filter.touch.clean"]), touch);
+    let args = [
+        "capture-pre",
+        "--run-id",
+        "run-1",
+        "--step-key",
+        "step",
+        "--turn",
+        "0",
+    ];
+    let env = [("RSIA_CHECKPOINT_CHANGE_INDEX", OsStr::new("1"))];
+    assert_eq!(run_at(&repo.root, &args, &env).0, 21);
     assert!(
         !Command::new("git")
             .arg("-C")
@@ -742,7 +746,7 @@ fn no_status_runs_inside_a_repository_that_is_not_a_registered_submodule() {
     );
     assert_eq!(
         out["gap_reasons"],
-        serde_json::json!(["nested_repositories:1"])
+        serde_json::json!(["nested_repositories:1", "filters_disabled:1"])
     );
 }
 
