@@ -274,6 +274,10 @@ RSIAgent는 `default_local_single_tenant` 보장 티어 아래에서 엄격한 �
 
 ---
 
+`spec_review: none`
+
+2단계 사양의 이번 판(v3.3.7)은 아직 효력이 없습니다. 검토 등급을 기록한 매니페스트가 owner의 승인을 기다리고 있습니다. 지금까지 어떤 사람도 검토하지 않았습니다.
+
 ## 라이선스
 
 RSIAgent는 연구 및 커뮤니티 친화적인 소스 공개 비상업 라이선스(`source_available_personal_noncommercial_free`)로 제공됩니다. 모든 허여 조건은 루트 [`LICENSE`](LICENSE)가 규율합니다. 개인 학습, 학술 및 과학 연구, 교육용 활용, 벤치마킹, 내부 비상업적 기술 평가(개인, 대학, 연구기관, 비영리단체 또는 엔지니어링 팀)는 무료로 이용할 수 있습니다. 원래의 저작권 고지와 [`LICENSE`](LICENSE)를 유지하는 조건으로 오픈소스 포크, 학술 재현 산출물 제작 및 수정본의 비상업적 커뮤니티 공유가 허용됩니다. RSIAgent를 상업적 프로덕션 운영에 배포하거나, 유료/관리형 클라우드·SaaS 서비스로 제공하거나, 상업 제품 및 수익 창출 서비스에 내장·배포하려면 사전에 Acosmi([fushihua@acosmi.com](mailto:fushihua@acosmi.com), [https://acosmi.com](https://acosmi.com))의 서면 승인을 받아야 합니다. 서드파티 라이선스 및 고지는 각 해당 자료에 계속 적용됩니다. Workspace 크레이트는 비공개(unpublished) 상태를 유지합니다.

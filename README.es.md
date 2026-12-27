@@ -274,6 +274,10 @@ Este repositorio es un **entorno de ejecución y superficie de contratos**, no u
 
 ---
 
+`spec_review: none`
+
+Esta versión (v3.3.7) de la especificación de la fase 2 todavía no está en vigor: el manifiesto que registra su nivel de revisión espera la aprobación del owner. Hasta ahora ninguna persona la ha revisado.
+
 ## Licencia
 
 RSIAgent está disponible con código fuente visible bajo una licencia no comercial orientada a la investigación y la comunidad (`source_available_personal_noncommercial_free`). El archivo raíz [`LICENSE`](LICENSE) rige todas las concesiones: el aprendizaje personal, la investigación académica y científica, el uso educativo, el benchmarking y la evaluación técnica interna no comercial (por individuos, universidades, centros de investigación, entidades sin fines de lucro o equipos de ingeniería) son gratuitos; se permiten forks de código abierto, artefactos de reproducción académica y el intercambio comunitario no comercial de modificaciones siempre que se conserven el aviso de derechos de autor original y [`LICENSE`](LICENSE); desplegar RSIAgent en operaciones comerciales de producción, ofrecerlo como servicio cloud/SaaS de pago o administrado, o integrarlo/distribuirlo en productos comerciales o servicios que generen ingresos requiere autorización previa por escrito de Acosmi ([fushihua@acosmi.com](mailto:fushihua@acosmi.com), [https://acosmi.com](https://acosmi.com)). Las licencias y avisos de terceros siguen siendo aplicables a su material correspondiente. Los crates del workspace permanecen sin publicar.

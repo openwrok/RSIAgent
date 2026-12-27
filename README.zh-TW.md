@@ -271,6 +271,10 @@ RSIAgent 在預設保證層級（`default_local_single_tenant`）下依嚴格證
 
 ---
 
+`spec_review: none`
+
+二期規範的這一版（v3.3.7）還不算生效：記著它審閱等級的清單在等 owner 批准。到現在還沒有一個自然人審閱過它。
+
 ## 授權條款
 
 RSIAgent 採用對學術研究與社群友善的原始碼可用非商業授權（`source_available_personal_noncommercial_free`）：

@@ -271,6 +271,10 @@ RSIAgent 在默认档（`default_local_single_tenant`）下按严格证据门禁
 
 ---
 
+`spec_review: none`
+
+二期规范的这一版（v3.3.7）还不算生效：记着它审阅等级的清单在等 owner 批准。到现在还没有一个自然人审阅过它。
+
 ## 许可
 
 RSIAgent 采用对学术与开发者友好的源码可用许可（`source_available_personal_noncommercial_free`）：
