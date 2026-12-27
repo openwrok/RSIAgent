@@ -2899,7 +2899,7 @@ def _correction_target_failures(rows: Sequence[Mapping[str, Any]]) -> list[str]:
         target = record.get("corrects_request_seq")
         original = seen.get((arm, attempt, target)) if target is not None and target < number else None
         if target is not None and original is None:
-            failures.append(f"corrects_request_seq {target} of {arm} names no earlier row of that arm run and attempt")
+            failures.append(f"correction_target_invalid: corrects_request_seq {target} of {arm} names no earlier row of that arm run and attempt")
         elif original is not None:
             # Only an http_error row is made up as a completed one.
             wanted = (original["settled_by"], original["terminal_reason"])
@@ -2908,7 +2908,7 @@ def _correction_target_failures(rows: Sequence[Mapping[str, Any]]) -> list[str]:
             if (record["authorization_seq"], record["part"], record["settled_by"], record["terminal_reason"]) != (
                 original["authorization_seq"], original["part"], *wanted
             ):
-                failures.append(f"correction row {number} of {arm} does not repeat the other keys of row {target}")
+                failures.append(f"correction_key_mismatch: correction row {number} of {arm} does not repeat the other keys of row {target}")
         seen[(arm, attempt, number)] = record
     return failures
 
