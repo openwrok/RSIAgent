@@ -847,6 +847,19 @@ class FunnelValidatorTest(unittest.TestCase):
                 edit(fx)
                 self.only("FR-8", fx)
 
+    def test_fr8_malformed_earlier_files_are_refused_not_fatal(self) -> None:
+        a2 = f"eval/registrations/{rid_of('A-2', 'L2')}.json"
+        schema = "rsia.funnel_registration.v1"
+        for arms in (["B0"], [{"arm": "B0"}]):
+            with self.subTest(arms=arms):
+                broken = {"schema": schema, "phase": "A-2", "level": "L2", "arms": arms}
+                result = self.check(self.fixture("L2", "A-3"), extra={a2: broken})
+                self.assertIn("FR-8", {e["class"] for e in result["errors"]})
+        l1 = f"eval/registrations/{L1_ID}.json"
+        broken = {"schema": schema, "level": "L1", "phase": "A-2", "registration_id": L1_ID,
+                  "candidates": [{"candidate_id": "c2"}]}
+        self.only("FR-8", self.fixture(), extra={l1: broken})
+
     # --- FR-12 and FR-13 --------------------------------------------------
 
     def test_fr12(self) -> None:

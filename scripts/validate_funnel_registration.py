@@ -873,22 +873,22 @@ def _check_fr8(doc: dict[str, Any], git: Any, errors: Errors) -> None:
             reject("arms", "A and Mem-Min have no memory policy")
         if policy["B0"] is None or policy["B0"] != policy["B0x"]:
             reject("arms", "B0 and B0x share one memory policy")
-        elif selected and policy["B0"] != selected["memory_policy_digest"]:
+        elif selected and policy["B0"] != selected.get("memory_policy_digest"):
             reject("arms", "B0 does not carry the policy of the selected candidate")
         return
     if bundle["B0"] != bundle["A"]:
         reject("arms", "B0 keeps the baseline bundle")
-    if selected and not bundle["C"] == bundle["B0+C"] == selected["bundle_digest"]:
+    if selected and not bundle["C"] == bundle["B0+C"] == selected.get("bundle_digest"):
         reject("arms", "C and B0+C carry the bundle of the selected candidate")
     if any(policy[n] is not None for n in ("A", "B1", "C")):
         reject("arms", "A, B1 and C have no memory policy")
     others = _registrations(git, errors, "FR-8") or {}
     earlier = [
-        _arm(o, "B0")["memory_policy_digest"]
+        e.get("memory_policy_digest")
         for o in others.values()
-        if (o.get("phase"), o.get("level")) == ("A-2", "L2")
-        and isinstance(o.get("arms"), list)
-        and any(isinstance(e, dict) and e.get("arm") == "B0" for e in o["arms"])
+        if (o.get("phase"), o.get("level")) == ("A-2", "L2") and isinstance(o.get("arms"), list)
+        for e in o["arms"]
+        if isinstance(e, dict) and e.get("arm") == "B0"
     ]
     if policy["B0"] is None or policy["B0"] != policy["B0+C"] or policy["B0"] not in earlier:
         reject("arms", "B0 and B0+C carry the policy of B0 in the A-2 L2 registration")
