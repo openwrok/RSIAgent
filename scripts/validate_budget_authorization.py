@@ -19,8 +19,9 @@ per earlier authorization. A B-14 authorization may be followed at once by a
 correction of itself, or by the authorization of a supplementary (rerun)
 registration.
 
-The effective file of a series is the one with the highest authorization_seq among
-those the owner approved; without --verify-git-commit every file counts.
+The effective file of a series is the one with the highest authorization_seq; an
+earlier one releases nothing. Only a run with --verify-git-commit also reads the
+owner approval, so only such a run may release money.
 
 An authorization file that reached main is written once. Along the first-parent
 chain of the checked commit it may only appear; any other change refuses the
@@ -28,6 +29,10 @@ budget line it belongs to (B-01 and B-12 together; every line where the path doe
 not name one). Git verification also asks for the commit to be on the first-parent
 chain of main. The rule relies on main taking changes through pull requests only,
 without force pushes. --check-history runs the history part alone, offline.
+
+The same chain holds the spending records under reports/: rows of a
+dispatches.jsonl are only added at the end and a ledger reading is never changed,
+renamed or removed (spend_record_rewritten).
 """
 from __future__ import annotations
 
@@ -142,6 +147,12 @@ OPEN_CALL_KEYS = frozenset({"call_id", "state", "reserved_micros", "actual_cost_
 UNSETTLED_CALL_STATES = frozenset({"reserved", "dispatched", "uncertain"})
 CALL_STATES = UNSETTLED_CALL_STATES | {"finalized"}
 SMOKE_ROOT_BOUND_USD_MICROS = 5_000_000
+# Spending records under reports/: what reached main may not be rewritten.
+RECORD_PATH_RE = re.compile(
+    r"reports/(?:budget/(?P<line>B-[0-9]{2})|gate0/(?P<gate0>[^/]+)|experiments/(?P<experiment>[^/]+))/"
+    r"(?:dispatches\.jsonl|ledger-readout-s[0-9]+\.json)"
+)
+READOUT_NAME_RE = re.compile(r"ledger-readout-s([1-9][0-9]*)\.json")
 HOLDOUT_CALL_PREFIX = "mh-"
 
 SUPPLEMENT_KEYS = frozenset(
@@ -500,6 +511,14 @@ def compute_canary_limit_usd_micros(
         + CANARY_OUTPUT_TOKENS_PER_CALL * output_micros_per_mtok
     )
     return (numerator + MICROS_PER_MTOK_DIVISOR - 1) // MICROS_PER_MTOK_DIVISOR
+
+
+def _digest_of_json(value: Any) -> str | None:
+    """SHA-256 of the JCS bytes of a parsed document, None when it has none."""
+    try:
+        return hashlib.sha256(_jcs(value).encode("utf-8")).hexdigest()
+    except (ValueError, TypeError, UnicodeEncodeError):
+        return None
 
 
 def _jcs(value: Any) -> str:
@@ -1595,7 +1614,7 @@ def _series_key(doc: Mapping[str, Any]) -> tuple[str, int | None]:
     attempt = doc.get("attempt")
     return (
         line if type(line) is str else "",
-        attempt if line in GATE0_BUDGET_LINES and is_exact_int(attempt) else None,
+        attempt if type(line) is str and line in GATE0_BUDGET_LINES and is_exact_int(attempt) else None,
     )
 
 
@@ -1839,7 +1858,7 @@ def validate_collection_conservation(
         for name in used:
             by_billing_scope.setdefault(name, []).append((source, doc))
 
-        if budget_line in GATE0_BUDGET_LINES:
+        if type(budget_line) is str and budget_line in GATE0_BUDGET_LINES:
             attempt = doc.get("attempt")
             if is_exact_int(attempt):
                 gate0_by_attempt.setdefault(attempt, []).append(source)
@@ -2291,10 +2310,77 @@ def authorization_history(
             changed_in = token[1:].strip()
         elif _is_authorization_path(token.casefold()):
             violations.append({"path": token, "commit": changed_in, "lines": sorted(authorization_lines(token))})
-    return info, errors, violations
+    found = _record_violations(root, git, commit)
+    if found is None:
+        return info, errors + unreadable, violations
+    return info, errors, violations + found
+
+
+def _record_lines(root: Path, commit: str, match: re.Match[str]) -> list[str]:
+    """The budget lines whose spend a record file holds; every line where that is unknown."""
+    if match["line"] in BUDGET_LINE_RULES:
+        return [match["line"]]
+    if match["gate0"] is not None:
+        return sorted(GATE0_BUDGET_LINES)
+    lines = set()
+    for rel in _committed_authorization_paths(root, commit):
+        raw = _git_blob(root, commit, rel)
+        try:
+            doc = None if raw is None else parse_strict_json(raw)
+        except (UnicodeDecodeError, ValueError, TypeError):
+            doc = None
+        if isinstance(doc, dict) and doc.get("registration_id") == match["experiment"]:
+            line = doc.get("budget_line")
+            if type(line) is str and line in BUDGET_LINE_RULES:
+                lines.add(line)
+    return sorted(lines or BUDGET_LINE_RULES)
+
+
+def _record_violations(root: Path, git: Any, commit: str) -> list[dict[str, Any]] | None:
+    """Spending records on main are append-only and ledger readings are written once.
+
+    One violation per record file and first-parent commit that removed it, changed
+    its type, or did anything but add whole rows at the end. None when unreadable.
+    """
+    log = git(
+        root,
+        "-c", "i18n.logOutputEncoding=UTF-8",
+        "log", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--no-relative",
+        "--no-show-signature", "--diff-filter=DMT", "--name-status", "--format=%x01%H", "-z",
+        commit, "--", ":(icase)reports",
+    )
+    if log is None:
+        return None
+    found: list[dict[str, Any]] = []
+    changed_in, status = None, None
+    for token in log.split("\0"):
+        token = token.lstrip("\n")
+        if token.startswith("\x01"):
+            changed_in = token[1:].strip()
+            continue
+        if token in ("D", "M", "T"):
+            status = token
+            continue
+        match = RECORD_PATH_RE.fullmatch(token)
+        if match is None:
+            continue
+        if status == "M" and token.endswith(".jsonl"):
+            before, after = _git_blob(root, f"{changed_in}^1", token), _git_blob(root, changed_in, token)
+            whole = before is not None and (before == b"" or before.endswith(b"\n"))
+            if whole and after is not None and after.startswith(before):
+                continue
+        found.append({"path": token, "commit": changed_in, "lines": _record_lines(root, commit, match)})
+    return found
 
 
 def _history_error(violation: Mapping[str, Any], *, source: str) -> dict[str, Any]:
+    if violation["path"].casefold().startswith("reports/"):
+        return _error(
+            "spend_record_rewritten",
+            f"{violation['path']} was rewritten or removed by commit {violation['commit']}; dispatch records "
+            "on main only grow at the end and a ledger reading is written once",
+            source=source,
+        )
     return _error(
         "authorization_history_rewritten",
         f"{violation['path']} was changed or removed by commit {violation['commit']}; an authorization "
@@ -2623,11 +2709,14 @@ def _registered_attempt_bound(
     root: Path, commit: str | None, entries: Sequence[tuple[str, Any]]
 ) -> int | None:
     """max_attempts_M of the registration the first B-01 authorization serves."""
-    ids = {
+    found = [
         doc.get("registration_id")
         for _, doc in entries
         if isinstance(doc, dict) and doc.get("budget_line") == "B-01" and _seq_of(doc) == 1
-    }
+    ]
+    if not all(type(value) is str for value in found):
+        return None  # the document check refuses such a file
+    ids = set(found)
     if len(ids) != 1:
         return None
     reg_id = ids.pop()
@@ -2737,6 +2826,25 @@ def _series_record_errors(
         found = dispatch_integrity_failures(rows, known)
         broken.extend(("invalid_dispatch_record", f"{rel}: {message}") for message in found)
         files[directory] = rows
+    for label in errors:
+        for code, message in broken:
+            fail(label, code, message)
+    if broken:
+        return errors, recomputed, True
+    # A row may not be rewritten once on main: its part name is checked when it enters.
+    for rows in files.values():
+        for record in rows:
+            owner = by_seq.get(record["authorization_seq"])
+            if owner is None:
+                continue
+            names = _part_amounts(owner.get("parts"))
+            if record["part"] not in names if names else record["part"] is not None:
+                broken.append((
+                    "part_not_in_authorization",
+                    f"a row of authorization_seq {record['authorization_seq']} names part "
+                    f"{record['part']!r}, which that file does not have",
+                ))
+                break
     for label in errors:
         for code, message in broken:
             fail(label, code, message)
@@ -2878,7 +2986,9 @@ def _supplement_context(
     registration: Any = None
     for other in earlier:
         raw, parsed = registration_of(other)
-        if raw is not None and hashlib.sha256(raw).hexdigest() == data.get("supplements"):
+        # plan2:D-121 names the registration by two digests; both must match, so the
+        # registration file holds its canonical (JCS) bytes.
+        if raw is not None and data.get("supplements") == hashlib.sha256(raw).hexdigest() == _digest_of_json(parsed):
             original, registration = other, parsed  # the last of a file and its corrections
     if original is None:
         return None, [(
@@ -2909,8 +3019,9 @@ def _supplement_context(
         return None, [(invalid, "only an original registration can be supplemented, not a rerun")]
 
     stream_seq = stream["stream_seq"]
+    streams = registration.get("streams")
     replaced = [
-        entry for entry in registration.get("streams") or ()
+        entry for entry in (streams if isinstance(streams, list) else ())
         if isinstance(entry, dict) and entry.get("stream_seq") == stream_seq
     ]
     old_trial = replaced[0].get("trial_id") if len(replaced) == 1 else None
@@ -2918,10 +3029,12 @@ def _supplement_context(
         failures.append((invalid, "replaces_trial_id must name the replaced stream's trial, with a new trial_id"))
 
     items: dict[str, set[Any]] = {"search": set(), "holdout_meta": set()}
-    for item in original.get("billing_scopes") or ():
-        if isinstance(item, dict) and item.get("part") in items:
-            items[item["part"]].add(item.get("limit_usd_micros"))
-    if not all(len(found) == 1 and all(map(is_exact_int, found)) for found in items.values()):
+    scoped = original.get("billing_scopes")
+    for item in scoped if isinstance(scoped, list) else ():
+        if isinstance(item, dict) and type(item.get("part")) is str and item["part"] in items:
+            amount = item.get("limit_usd_micros")
+            items[item["part"]].add(amount if is_exact_int(amount) else None)
+    if not all(len(found) == 1 and None not in found for found in items.values()):
         return None, [(invalid, "the original authorization has no single item limit per part")]
     limits = {part: found.pop() for part, found in items.items()}
     if (
@@ -3116,7 +3229,8 @@ def _ledger_recompute(
     target = dict(members)[label]
     seq, line = target["authorization_seq"], target["budget_line"]
     chain = [(name, doc) for name, doc in members if doc["authorization_seq"] <= seq]
-    if sorted(doc["authorization_seq"] for _, doc in chain) != list(range(1, seq + 1)):
+    # The length first: authorization_seq is the file's own claim and may be huge.
+    if len(chain) != seq or sorted(doc["authorization_seq"] for _, doc in chain) != list(range(1, seq + 1)):
         return None
     result = _LedgerResult([], [], [])
     by_seq = {doc["authorization_seq"]: (name, doc) for name, doc in chain}
@@ -3171,6 +3285,49 @@ def _ledger_recompute(
     return result
 
 
+def _entered_reading_failures(
+    label: str,
+    members: Sequence[tuple[str, Mapping[str, Any]]],
+    digests: Mapping[str, str | None],
+    *,
+    root: Path,
+    commit: str | None,
+) -> list[tuple[str, str]]:
+    """Check the reading of one engine-plane file, and that no reading lacks its file.
+
+    A reading may not be changed once on main, so it is checked as soon as it is
+    there, whether or not a later authorization uses it yet.
+    """
+    target = dict(members)[label]
+    seq, line = target["authorization_seq"], target["budget_line"]
+    failures: list[tuple[str, str]] = []
+    directory = root / "reports/budget" / line
+    names = sorted(os.listdir(directory)) if directory.is_dir() else []
+    known = {str(doc["authorization_seq"]) for _, doc in members}
+    for name in names:
+        match = READOUT_NAME_RE.fullmatch(name)
+        if match and match[1] not in known:
+            failures.append(("ledger_readout_mismatch", f"reports/budget/{line}/{name} reads no authorization file"))
+    for group in authorization_groups(members):
+        if group[-1][0] != label:
+            continue  # a corrected file has no reading of its own; that is checked with the series
+        rel = readout_path(line, seq)
+        try:
+            raw = _read_source(root, rel, commit)
+            if raw is None:
+                continue
+            readout = parse_ledger_readout(raw)
+        except _SourceError as exc:
+            failures.append((exc.code, str(exc)))
+            continue
+        except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+            failures.append(("invalid_ledger_readout", f"{rel}: {exc}"))
+            continue
+        found = ledger_readout_failures(readout, target, digests.get(label))[0]
+        failures.extend((code, f"{rel}: {message}") for code, message in found)
+    return failures
+
+
 def _was_approved(root: Path, rel: str, digest: str) -> bool:
     """Whether the owner ever wrote a valid approval of these bytes, whatever was said later."""
     return any(
@@ -3214,33 +3371,6 @@ def _gate0_t0(
                 return answer("undetermined")
             return answer("set", label, doc["authorized_at_utc"])
     return answer("not_set")
-
-
-def _never_approved_successors(
-    groups: Mapping[Any, Sequence[tuple[str, Mapping[str, Any]]]],
-    approval_codes: Mapping[str, set[str]],
-    *,
-    root: Path,
-) -> dict[str, list[str]]:
-    """Per series, the newest files about which the owner has said nothing at all.
-
-    They do not close the approved file before them (plan2:D-79). A revoked, edited or
-    mistyped statement is not silence, and an engine-plane file that was already read
-    has stopped for good.
-    """
-    found: dict[str, list[str]] = {}
-    for key, members in groups.items():
-        ordered = sorted(members, key=lambda item: item[1]["authorization_seq"])
-        tail: list[str] = []
-        while ordered and approval_codes.get(ordered[-1][0]) == {"approval_missing"}:
-            tail.append(ordered.pop()[0])
-        if not tail or not ordered:
-            continue
-        label, doc = ordered[-1]
-        if key[0] in ENGINE_PLANE_LINES and os.path.lexists(root / readout_path(key[0], doc["authorization_seq"])):
-            continue
-        found[label] = tail[::-1]
-    return found
 
 
 def load_flagship_lines(
@@ -3392,7 +3522,12 @@ def _inherit_member_errors(
 
 
 def _list_not_checked(
-    result: dict[str, Any], *, git_checked: bool, records_read: bool = False, manifest: str | None = None
+    result: dict[str, Any],
+    *,
+    git_checked: bool,
+    records_read: bool = False,
+    manifest: str | None = None,
+    correction: bool = False,
 ) -> None:
     """Name what this result does not vouch for."""
     line = result["budget_line"]
@@ -3431,6 +3566,9 @@ def _list_not_checked(
         found.append("ledger_readout_authenticity")
     if result["effective"] is None:
         found.append("effective")
+    if correction:
+        # The kernel alone knows whether the corrected file's scopes were authorized.
+        found.append("corrected_scopes_never_authorized")
     result["not_checked"] = sorted(found)
 
 
@@ -3471,7 +3609,6 @@ def _build_entry_summary(
         "price_snapshot": price_status,
         "c_cap_check": None,
         "full_limit_roots": [],
-        "unapproved_successors": [],
         "superseded_approval": None,
         "limit_usd_micros": limit_val if is_exact_int(limit_val) else None,
         "canonical_path": canonical,
@@ -3752,7 +3889,12 @@ def validate_files(
                 supplement, found = _supplement_context(doc, series_docs, root=source_root, commit=commit)
                 errors.extend(_error(code, message, source=label) for code, message in found)
                 key = _series_key(doc)
-                if key[0] in ENGINE_PLANE_LINES and (_seq_of(doc) or 1) > 1:
+                if key[0] in ENGINE_PLANE_LINES and _seq_of(doc) is not None and label in dict(target_groups.get(key, ())):
+                    for code, message in _entered_reading_failures(
+                        label, target_groups[key], all_digests, root=source_root, commit=commit
+                    ):
+                        errors.append(_error(code, message, source=label))
+                if key[0] in ENGINE_PLANE_LINES and (_seq_of(doc) or 1) > 1 and label in dict(target_groups.get(key, ())):
                     recomputation = _ledger_recompute(
                         label, target_groups[key], all_digests, root=source_root, commit=commit
                     )
@@ -4004,28 +4146,16 @@ def validate_files(
             commit_ref=commit_ref, main_ref=main_ref, full_scan=full_scan,
         )
 
-    # A newer file the owner has said nothing about does not yet close the approved one.
-    waiting: dict[str, list[str]] = {}
-    if verify_git_commit and have_repository:
-        waiting = _never_approved_successors(groups, approval_codes, root=base_root)
-    pending = {label for tail in waiting.values() for label in tail}
-    for label, tail in waiting.items():
-        results_by_path[label]["unapproved_successors"] = tail
-
     # plan2:D-79 F2(b): 480 x c_cap within the main part, for the effective Gate 0 file only.
     effective_by_registration: dict[str, tuple[str, int | None, int | None]] = {}
     for label, doc in parsed_entries:
         seq = _seq_of(doc)
-        if seq is None or doc.get("budget_line") not in GATE0_BUDGET_LINES:
+        if seq is None or _series_key(doc)[0] not in GATE0_BUDGET_LINES:
             continue
         result = results_by_path[label]
         seqs = [
-            other["authorization_seq"]
-            for name, other in groups[_series_key(doc)]
-            if name not in outsiders and name not in pending
+            other["authorization_seq"] for name, other in groups[_series_key(doc)] if name not in outsiders
         ]
-        if label in pending:
-            seqs = [seq]
         if seqs and seq < max(seqs):
             result["c_cap_check"] = "superseded_not_checked"
             continue
@@ -4060,9 +4190,7 @@ def validate_files(
         started = label in recomputed and label in renewals and renewals[label].main_started
         if started and result["c_cap_check"] in ("passed", "exceeds_main"):
             result["c_cap_check"] = "not_checked_main_started"  # main is a remainder by now
-        if label in named and label not in pending and seqs.count(seq) == 1 and (
-            not have_repository or label in placed
-        ):
+        if label in named and seqs.count(seq) == 1 and (not have_repository or label in placed):
             effective_by_registration[reg_id] = (label, stored, None if started else main_part)
 
     for reg_id in require_caps:
@@ -4089,9 +4217,10 @@ def validate_files(
     gate0_ids = {
         doc.get("registration_id")
         for _, doc in parsed_entries
-        if isinstance(doc, dict) and doc.get("budget_line") in GATE0_BUDGET_LINES
+        if isinstance(doc, dict) and _series_key(doc)[0] in GATE0_BUDGET_LINES
+        and type(doc.get("registration_id")) is str
     }
-    for reg_id in sorted(set(caps or {}) - {r for r in gate0_ids if type(r) is str}):
+    for reg_id in sorted(set(caps or {}) - gate0_ids):
         collection_errors.append(
             _error("invalid_caps", f"no Gate 0 authorization has registration_id {reg_id!r}")
         )
@@ -4102,7 +4231,7 @@ def validate_files(
             )
 
     _annotate_series(
-        parsed_entries, file_results, recomputed, placed=placed, outsiders=outsiders | pending
+        parsed_entries, file_results, recomputed, placed=placed, outsiders=outsiders
     )
     _apply_superseded_approval(file_results, parsed_entries, approval_errors, named)
     # A superseded file checked without the file that releases money now must not exit 0.
@@ -4114,8 +4243,8 @@ def validate_files(
         label = result["path"]
         if result["effective"] is False and _series_key(docs[label]) not in current:
             later = any(
-                other["authorization_seq"] > docs[label]["authorization_seq"] and name not in pending
-                for name, other in groups[_series_key(docs[label])]
+                other["authorization_seq"] > docs[label]["authorization_seq"]
+                for _, other in groups[_series_key(docs[label])]
             )
             if later:
                 add(label, [_error(
@@ -4138,6 +4267,12 @@ def validate_files(
         if t0["status"] == "not_set" and not history["commit_is_main_head"]:
             t0["status"] = "undetermined"
 
+    corrections = {
+        name
+        for key, members in groups.items() if key[0] == "B-14"
+        for group in authorization_groups(members)
+        for name, _ in group[1:]
+    }
     file_results = [r for r in file_results if r["path"] in named]
     for result in file_results:
         _list_not_checked(
@@ -4145,6 +4280,7 @@ def validate_files(
             git_checked=verify_git_commit,
             records_read=result["path"] in records_read,
             manifest=manifest_state.get(result["path"]),
+            correction=result["path"] in corrections,
         )
         # An older commit, or one main does not have, cannot say what releases money now.
         at_head = history is not None and history["commit_is_main_head"]
@@ -4355,7 +4491,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="COMMIT",
         help=(
             "Only check that the first-parent history of COMMIT (default: HEAD) never changes, deletes or "
-            "renames an authorization file, anywhere in --repo-root (default: the current directory). "
+            "renames an authorization file, or rewrites a spending record under reports/, anywhere in "
+            "--repo-root (default: the current directory). "
             "Uses Git only; no network, and the commit need not be on main."
         ),
     )
