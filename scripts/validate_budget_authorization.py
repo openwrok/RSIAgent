@@ -829,6 +829,16 @@ def registration_scopes(doc: Any, registration_id: str) -> dict[tuple[str, int, 
     return found
 
 
+def _registration_values(doc: Any, registration_id: str) -> tuple[Any, str] | None:
+    """The scopes and budget block of an original registration; None if they cannot be read."""
+    try:
+        scopes = registration_scopes(doc, registration_id)
+    except _RegistrationError:
+        return None
+    budget = doc.get("budget")
+    return (scopes, json.dumps(budget, sort_keys=True)) if isinstance(budget, dict) else None
+
+
 def renewal_path(
     base_path: str,
     *,
@@ -2851,12 +2861,16 @@ def _snapshot_from(raw: bytes, rel: str, keys: Sequence[str], reg_id: Any) -> tu
 def _registered_attempt_bound(
     root: Path, commit: str | None, entries: Sequence[tuple[str, Any]]
 ) -> int | None:
-    """max_attempts_M of the registration the first B-01 authorization serves."""
-    found = [
-        doc.get("registration_id")
-        for _, doc in entries
+    """max_attempts_M of the registration the first B-01 authorization serves.
+
+    With a commit, the registration that came in with that authorization bounds it
+    too: a value raised or written afterwards admits nothing.
+    """
+    firsts = [
+        (label, doc) for label, doc in entries
         if isinstance(doc, dict) and doc.get("budget_line") == "B-01" and _seq_of(doc) == 1
     ]
+    found = [doc.get("registration_id") for _, doc in firsts]
     if not all(type(value) is str for value in found):
         return None  # the document check refuses such a file
     ids = set(found)
@@ -2865,14 +2879,35 @@ def _registered_attempt_bound(
     reg_id = ids.pop()
     if not is_valid_registration_id(reg_id):
         return None
+    rel = f"eval/gate0/{reg_id}/registration.json"
     try:
-        raw = _read_source(root, f"eval/gate0/{reg_id}/registration.json", commit)
-        data = None if raw is None else parse_strict_json(raw)
-    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        raws = [_read_source(root, rel, commit)]
+        for path, _ in firsts if commit is not None else ():
+            if path is None:
+                continue  # outside the repository: no commit brought it in
+            proc = _run_git(root, ["log", "--first-parent", "-n", "1", "--format=%H", commit, "--", path])
+            entered = proc.stdout.decode("ascii", errors="replace").strip()
+            if proc.returncode == 0 and entered:
+                raws.append(_git_blob(root, entered, rel))
+                continue
+            # Only a file that is not committed yet has no such commit.
+            listed = _run_git(root, ["ls-tree", "--name-only", commit, "--", path])
+            if listed.returncode != 0 or listed.stdout.strip():
+                return None
+    except (OSError, ValueError):
         return None
-    bound = data.get("max_attempts_M") if isinstance(data, dict) else None
+    bounds = [_attempt_bound_in(raw, reg_id) for raw in raws]
+    return None if None in bounds else min(bounds)
+
+
+def _attempt_bound_in(raw: bytes | None, reg_id: str) -> int | None:
+    try:
+        data = None if raw is None else parse_strict_json(raw)
+    except (UnicodeDecodeError, ValueError, TypeError):
+        return None
     if not isinstance(data, dict) or data.get("registration_id") != reg_id:
         return None
+    bound = data.get("max_attempts_M")
     return bound if is_exact_int(bound) and 1 <= bound <= MAX_GATE0_ATTEMPTS else None
 
 
@@ -4436,7 +4471,7 @@ def validate_files(
     bound = max_attempts_m or UNREGISTERED_GATE0_ATTEMPTS
     if have_repository:
         registered = _registered_attempt_bound(
-            base_root, commit, [*((t["label"], t["doc"]) for t in targets), *((r, d) for r, d, _ in others)]
+            base_root, commit, [*((t["rel"], t["doc"]) for t in targets), *((r, d) for r, d, _ in others)]
         )
         ceiling = registered or UNREGISTERED_GATE0_ATTEMPTS
         if max_attempts_m is None or ceiling <= max_attempts_m:
@@ -4641,6 +4676,26 @@ def validate_files(
                             f"{rel} did not hold these bytes when the authorization was committed",
                             source=label,
                         ))
+                    # The file names an original B-14 registration, not its bytes: the scopes and
+                    # budget it is checked against are those that came in with the authorization.
+                    now = registrations.get(reg_id) if is_valid_registration_id(reg_id) else None
+                    if (
+                        supplement is None
+                        and doc.get("budget_line") == "B-14"
+                        and is_valid_registration_id(reg_id)
+                        and not (isinstance(now, dict) and now.get("schema") == META_SUPPLEMENT_SCHEMA)
+                    ):
+                        blob = _git_blob(base_root, then_at, rel)
+                        try:
+                            then = None if blob is None else _registration_values(parse_strict_json(blob), reg_id)
+                        except (UnicodeDecodeError, ValueError, TypeError):
+                            then = None
+                        if then is None or then != _registration_values(now, reg_id):
+                            errors.append(_error(
+                                "registration_late",
+                                f"{rel} did not hold these scopes and budget when the authorization was committed",
+                                source=label,
+                            ))
                     if renewal is not None and renewal.arms_needed is not None:
                         blob = _git_blob(base_root, then_at, rel)
                         try:
