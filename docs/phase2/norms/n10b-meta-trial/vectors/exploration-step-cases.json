@@ -153,7 +153,7 @@
       "given": "技能世界的来源超过 16 个、进入同一批的超过 8 个，或来源为 0 个",
       "action": "登记世界",
       "expect": {
-        "result": "400 invalid_input，details 含 limit_name（step_sources 或 reflection_batch_traces）、limit、actual",
+        "result": "400 invalid_input；details.limit_name 在总数超出或为 0 时取 step_sources，单批超出时取 reflection_batch_traces，并带 limit 与 actual",
         "paid_calls": 0,
         "writes": "零写入"
       },
