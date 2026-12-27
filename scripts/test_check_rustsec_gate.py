@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_rustsec_gate as gate
@@ -20,6 +21,26 @@ def _make_vuln(advisory_id: str, package: str, version: str) -> dict:
         "package": {"name": package, "version": version},
         "versions": {"patched": [">=99.0.0"]},
     }
+
+
+# The shipped waiver table is empty, so the waiver rules are tested on samples.
+SAMPLE_WAIVERS = {
+    ("RUSTSEC-0000-0001", "sample-a", "1.0.0"): "sample/RUSTSEC-0000-0001.a",
+    ("RUSTSEC-0000-0002", "sample-b", "2.0.0"): "sample/RUSTSEC-0000-0002.b",
+}
+SAMPLE_DECISIONS = "".join(
+    f'''[[decisions]]
+clause_id = "{clause_id}"
+status = "blocked_or_waived"
+rationale = "sample"
+owner = "sample"
+date = "2000-01-01"
+rfc_ref = "sample"
+evidence_refs = []
+
+'''
+    for clause_id in SAMPLE_WAIVERS.values()
+)
 
 
 def _make_report(
@@ -69,31 +90,43 @@ class RustSecGateTests(unittest.TestCase):
             errors, _ = gate.evaluate_gate(report_path, decisions_path)
             return (0 if not errors else 1), errors
 
+    def test_no_advisory_is_waived(self) -> None:
+        self.assertEqual(gate.WAIVED_ADVISORIES, {})
+        # The two triples that were waived before the sqlx 0.9 upgrade now fail.
+        for advisory_id, package, version in (
+            ("RUSTSEC-2026-0459", "libsqlite3-sys", "0.30.1"),
+            ("RUSTSEC-2023-0071", "rsa", "0.9.10"),
+        ):
+            rc, errors = self._run_with_report(_make_report([_make_vuln(advisory_id, package, version)]))
+            self.assertEqual(rc, 1)
+            self.assertTrue(any(f"{package}@{version}" in e for e in errors), errors)
+
+    @mock.patch.dict(gate.WAIVED_ADVISORIES, SAMPLE_WAIVERS)
     def test_passes_with_zero_vulns_or_exact_waived_pair(self) -> None:
-        rc, errors = self._run_with_report(_make_report([]))
+        rc, errors = self._run_with_report(_make_report([]), decisions_text=SAMPLE_DECISIONS)
         self.assertEqual(rc, 0, errors)
 
-        waived_only = [
-            _make_vuln("RUSTSEC-2026-0459", "libsqlite3-sys", "0.30.1"),
-            _make_vuln("RUSTSEC-2023-0071", "rsa", "0.9.10"),
-        ]
-        rc, errors = self._run_with_report(_make_report(waived_only))
+        waived_only = [_make_vuln(*triple) for triple in SAMPLE_WAIVERS]
+        rc, errors = self._run_with_report(_make_report(waived_only), decisions_text=SAMPLE_DECISIONS)
         self.assertEqual(rc, 0, errors)
 
+    @mock.patch.dict(gate.WAIVED_ADVISORIES, SAMPLE_WAIVERS)
     def test_fails_closed_on_unwaived_advisory_or_version_drift(self) -> None:
         # Unwaived serde_json CVE must fail.
         rc, errors = self._run_with_report(
-            _make_report([_make_vuln("RUSTSEC-2026-0650", "serde_json", "1.0.151")])
+            _make_report([_make_vuln("RUSTSEC-2026-0650", "serde_json", "1.0.151")]),
+            decisions_text=SAMPLE_DECISIONS,
         )
         self.assertEqual(rc, 1)
         self.assertTrue(any("RUSTSEC-2026-0650" in e for e in errors), errors)
 
         # Same advisory on a different package version must fail (exact triple binding).
         rc, errors = self._run_with_report(
-            _make_report([_make_vuln("RUSTSEC-2026-0459", "libsqlite3-sys", "0.31.0")])
+            _make_report([_make_vuln("RUSTSEC-0000-0001", "sample-a", "1.0.1")]),
+            decisions_text=SAMPLE_DECISIONS,
         )
         self.assertEqual(rc, 1)
-        self.assertTrue(any("libsqlite3-sys@0.31.0" in e for e in errors), errors)
+        self.assertTrue(any("sample-a@1.0.1" in e for e in errors), errors)
 
     def test_fails_closed_on_corrupt_empty_or_filtered_report(self) -> None:
         for bad in (
@@ -112,28 +145,23 @@ class RustSecGateTests(unittest.TestCase):
             errors, _ = gate.evaluate_gate(Path(tmp) / "missing.json", LIVE_DECISIONS)
             self.assertTrue(errors)
 
+    @mock.patch.dict(gate.WAIVED_ADVISORIES, SAMPLE_WAIVERS)
     def test_fails_closed_when_decision_record_missing_or_wrong_status(self) -> None:
-        original = LIVE_DECISIONS.read_text(encoding="utf-8")
-        # 1. Remove libsqlite3-sys waiver from decisions.toml -> fail closed.
-        without_sqlite = original.replace(
-            "§16.7/RUSTSEC-2026-0459.libsqlite3_sys_bundled_3_46_0",
-            "§16.7/OTHER.unrelated",
-        )
-        rc, errors = self._run_with_report(_make_report([]), decisions_text=without_sqlite)
+        # 1. A waiver without its record in decisions.toml -> fail closed.
+        without_first = SAMPLE_DECISIONS.replace("sample/RUSTSEC-0000-0001.a", "sample/OTHER.unrelated")
+        rc, errors = self._run_with_report(_make_report([]), decisions_text=without_first)
         self.assertEqual(rc, 1)
-        self.assertTrue(any("RUSTSEC-2026-0459" in e for e in errors), errors)
+        self.assertTrue(any("RUSTSEC-0000-0001" in e for e in errors), errors)
 
-        # 2. Change rsa waiver status from blocked_or_waived to verified_local -> fail closed.
-        marker = 'clause_id = "§16.7/RUSTSEC-2023-0071.rsa_uncompiled_sqlx_mysql"\nstatus = "blocked_or_waived"'
-        self.assertIn(marker, original)
-        wrong_status = original.replace(
-            marker,
-            'clause_id = "§16.7/RUSTSEC-2023-0071.rsa_uncompiled_sqlx_mysql"\nstatus = "verified_local"',
-            1,
+        # 2. A record whose status is no longer blocked_or_waived -> fail closed.
+        marker = 'clause_id = "sample/RUSTSEC-0000-0002.b"\nstatus = "blocked_or_waived"'
+        self.assertIn(marker, SAMPLE_DECISIONS)
+        wrong_status = SAMPLE_DECISIONS.replace(
+            marker, 'clause_id = "sample/RUSTSEC-0000-0002.b"\nstatus = "verified_local"'
         )
         rc, errors = self._run_with_report(_make_report([]), decisions_text=wrong_status)
         self.assertEqual(rc, 1)
-        self.assertTrue(any("RUSTSEC-2023-0071" in e for e in errors), errors)
+        self.assertTrue(any("RUSTSEC-0000-0002" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

@@ -1483,16 +1483,6 @@
         "version": "1.0.1"
       },
       {
-        "checksum": "e661dda6640fad38e827a6d4a310ff4763082116fe217f279885c97f511bb0b7",
-        "name": "num-bigint-dig",
-        "version": "0.8.6"
-      },
-      {
-        "checksum": "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6",
-        "name": "plain",
-        "version": "0.2.3"
-      },
-      {
         "checksum": "d3491c14715ca2294c4d6a88f15e84739788c1d030eed8c110436aafdaa2f3fd",
         "name": "serde_urlencoded",
         "version": "0.7.1"
