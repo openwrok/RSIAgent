@@ -725,7 +725,7 @@
       "file": "scripts/validate_budget_authorization.py",
       "source": [],
       "current": "不核派发记录的行完整性",
-      "current_note": "所记为 code_baseline 时的状态。main 现行代码已核：(arm_run_id, request_seq) 不重复且连号、同一臂次 attempt_no 一致、所标序号有授权文件（均报 invalid_dispatch_record），记录文件缺失报 dispatch_records_missing；实现前先对现行代码",
+      "current_note": "所记为 code_baseline 时的状态。main 现行代码已核：(arm_run_id, request_seq) 不重复且连号、同一臂次 attempt_no 一致、所标序号有授权文件，以及差额行的四项（均报 invalid_dispatch_record）；记录文件缺失报 dispatch_records_missing",
       "required": {
         "schema": "n9-evidence-interfaces/schemas/dispatch-record.schema.json",
         "reject_when": [
@@ -735,8 +735,14 @@
           "authorization_file_missing",
           "dispatch_file_missing",
           "correction_amount_zero",
-          "correction_terminal_http_error"
+          "correction_terminal_http_error",
+          "correction_target_invalid",
+          "correction_key_mismatch"
         ],
+        "reject_when_notes": {
+          "correction_target_invalid": "修正行的 corrects_request_seq 在本 arm_run_id 内找不到对应行、指到排在本行之后的行或本行自己、或那个号只在别的臂次里出现，即拒。几项同时出现时的记法：correction_amount_zero 与 correction_terminal_http_error 最优先，然后是本项，correction_key_mismatch 排最后。本项是细分项，不是错误码",
+          "correction_key_mismatch": "带 corrects_request_seq 的行，authorization_seq、part、settled_by、terminal_reason 须与被补的原行一致，有一键不同即拒；原行 terminal_reason 为 http_error 的，settled_by、terminal_reason 改为必须是 usage、completed。arm_run_id 用来找原行，attempt_no 归 attempt_no_mixed 管，request_seq、settled_usd_micros、corrects_request_seq 本就另填。原行本身可以也是修正行，同样拿被指的那一行来比；schema 未列出的键不参与比较。本项是细分项，不是错误码"
+        },
         "on_reject": "整份判拒",
         "vectors": "n9-evidence-interfaces/vectors/dispatch-prior.json#/integrity_cases",
         "code_names": "reject_when 列的是细分项，不是错误码"
@@ -830,7 +836,7 @@
       "file": "scripts/validate_budget_authorization.py",
       "source": [],
       "current": "不核已提交授权文件是否变动",
-      "current_note": "所记为 code_baseline 时的状态。main 现行代码已沿第一父链拒绝改、删、改名与类型变化，并要求被核提交在 main 第一父链上；同序列被取代各份的批准或撤销状态也已核；if_revoked 所列各条是否全部实现，未逐条核对",
+      "current_note": "所记为 code_baseline 时的状态。main 现行代码已沿第一父链拒绝改、删、改名与类型变化，并要求被核提交在 main 第一父链上；同序列被取代各份的批准或撤销状态也已核；if_revoked 所列各条已实现，只有 still_rejected 里“登记被改过”一项做了一部分：补充登记的字节与续签所需的臂次费用会核（registration_late）；原登记事后改动可能查不出，授权提交时原登记还没入库的按 price_source_late 列出而不拒",
       "required": {
         "walk": "被核提交的第一父链，逐提交对第一父比较",
         "reject_when": [
@@ -845,18 +851,19 @@
           "approval_state": "每一份被取代的文件须处于已批准或已撤销",
           "if_revoked": {
             "funds_spending": false,
-            "listed_only": "该份自身在金额、时间、入库次序方面的错误只记入结果，后续各份不因此被拒",
+            "listed_only": "该份自身在金额、时间、入库次序方面的错误只记入结果，后续各份不因此被拒；派发行、账本读数入库偏晚都算入库次序。单独核这一份时，它照样不通过",
             "conditional": [
               {
                 "error": "price_snapshot_sha256 或价格档不对",
                 "allowed_only_if": "它名下派发行为零且读数两项合计皆 0；被更正份无读数，记“未核”，靠更正份首次做根授权是否冲突来发现"
               },
               {
-                "error": "E 平面上限不足 1，或比所引登记定的值低",
-                "allowed_only_if": "读数里每个根的 basis 都是 ledger 且 limit_amend_count 为 0"
+                "error": "E 平面上限不足 1，或偏低：总上限、分项金额或任一计费域份额低于所引登记定的值（与登记不等、份额不等的各种情形，只要有一个数偏低，整份归此项）；补跑份以原授权分项上限与其补充登记分项值中较高者为准",
+                "allowed_only_if": "读数里每个根的 basis 都是 ledger 且 limit_amend_count 为 0；没有自己的读数时条件不成立，不能记“未核”放过"
               }
             ],
-            "still_rejected": "上列条件不满足，或账本读数或派发记录有错，或格式、登记、序号位置、分项名、计费域有错：判拒并上报裁决",
+            "above_registered": "没有任何一个数偏低、只有偏高的：只记入结果，已花的照实累计；该份仍不得作补跑额的来源",
+            "still_rejected": "上列条件不满足；账本读数有错；派发记录的内容、完整性或历史有错；登记文件本身无效、缺失或被改过（授权提交时的登记与现在不一致，含当时尚未入库，也算）；计费域身份有错（取值不可用、重复、与登记所列对不上）；格式、序号位置、分项名有错：判拒并上报裁决",
             "allow_list": "可放过的错误只限校验器内写死的清单，清单之外（含日后新增）一律判拒；改清单按 plan2:D-117",
             "readout_time_and_commit_order": "仅拿被核的那一份来比",
             "checked_file": "被核份本身须全部过关，累计额按派发记录或读数复算吻合；超支如实计入，上限不因之抬高；上限填错的份，不得作为补跑额的来源",
@@ -876,7 +883,7 @@
       "file": "scripts/validate_budget_authorization.py",
       "source": [],
       "current": "价格快照摘要靠人给出",
-      "current_note": "所记为 code_baseline 时的状态。main 现行代码已按登记号或摘要自行取仓内快照，并核授权文件提交时快照已入库；经补充登记找原登记一路未实现（补充登记现被拒收）",
+      "current_note": "所记为 code_baseline 时的状态。main 现行代码已按登记号或摘要自行取仓内快照，并核授权文件提交时快照已入库；补跑授权由补充登记找到原登记再取快照，也已实现",
       "required": {
         "rule": "校验器按登记号自行取快照并计算摘要",
         "see": "n9-evidence-interfaces/schemas/budget-authorization-reauth.schema.json#/x-price-snapshot"

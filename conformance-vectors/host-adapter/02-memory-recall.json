@@ -68,7 +68,7 @@
           "open_tag_regex": "<rsia_memory_context watermark=\"rsia-derived:([0-9a-f]{64})\">",
           "close_tag": "</rsia_memory_context>",
           "digest": "SHA-256",
-          "digest_input": "开闭标签之间的全部字节（含首尾换行）",
+          "digest_input": "取开标签与闭标签中间夹着的所有字节，紧挨两个标签的换行也算在内",
           "relation": "hex(digest(digest_input)) == capture_group_1"
         }
       }

@@ -116,7 +116,7 @@
     {
       "id": "n3-01-bridge-handshake",
       "path": "vectors/01-bridge-handshake.json",
-      "sha256": "abb8e7bc60d305edf2ff4fdcc9ebaed5267a3278d7b445cedeb982d512ce76f4",
+      "sha256": "c5a97bbe0ae12d1f88030f3b80354bb86553624eb74c5732ca8ac179e0ea2754",
       "anchors": [
         "plan2:AM-55",
         "plan2:D-96",
@@ -131,7 +131,7 @@
     {
       "id": "n3-02-memory-recall",
       "path": "vectors/02-memory-recall.json",
-      "sha256": "3ccd966891a08311c235f5e75385f0e2b107551b1bcfd9c6c10a1d5e8fe53e98",
+      "sha256": "8fb912c8da92b8abdc4617d45cb7ca44380ba87729ee3cbf052cb08b8741ee67",
       "anchors": [
         "plan2:AM-55",
         "plan2:D-96",

@@ -1,0 +1,40 @@
+{
+  "values": {
+    "endpoint": "http://127.0.0.1:7788",
+    "token-file": "/tmp/fake dir/fake agent token.txt",
+    "host-token-file": "/tmp/fake dir/fake host token.txt",
+    "state-dir": "/tmp/fake dir/state"
+  },
+  "vectors": [
+    {
+      "file": "claude-code.mcp.json",
+      "tool": "claude-code",
+      "part": "mcp",
+      "flags": [
+        "endpoint",
+        "token-file"
+      ]
+    },
+    {
+      "file": "claude-code.hooks.json",
+      "tool": "claude-code",
+      "part": "hooks",
+      "flags": [
+        "endpoint",
+        "token-file",
+        "host-token-file",
+        "state-dir"
+      ]
+    },
+    {
+      "file": "claude-code.hooks.read-only.json",
+      "tool": "claude-code",
+      "part": "hooks",
+      "flags": [
+        "endpoint",
+        "token-file",
+        "state-dir"
+      ]
+    }
+  ]
+}

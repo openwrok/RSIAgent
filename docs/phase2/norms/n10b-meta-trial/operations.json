@@ -595,7 +595,7 @@
           "reservations": 0
         }
       },
-      "recover_action": "受理或认领时算出即按损坏处理：409 conflict，零写入、零付费",
+      "recover_action": "这一情形若在受理或认领阶段就能算出，当作数据已损坏，回 409 conflict，不落任何写入，也不产生费用",
       "deepen_parent_without_candidate": "按损坏处理：409 conflict",
       "action_kinds_phase2": [
         "widen",
