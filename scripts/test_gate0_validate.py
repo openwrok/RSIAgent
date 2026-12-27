@@ -194,6 +194,38 @@ def _write_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+HOST_CONFIG_PATHS = "governance/host-config-paths.txt"
+HOST_CONFIG_VECTORS_PATH = (
+    REPO_ROOT
+    / "docs/phase2/norms/n9-evidence-interfaces/vectors/host-config-digest.json"
+)
+
+
+def _host_config_entries() -> list[str]:
+    return (REPO_ROOT / HOST_CONFIG_PATHS).read_text(encoding="utf-8").split()
+
+
+def _host_config_files() -> dict[str, bytes]:
+    return {
+        "hooks.json": b'{"hooks":{}}\n',
+        "mcp.json": b'{"mcpServers":{}}\n',
+        "moved-paths.json": (json.dumps(_host_config_entries()) + "\n").encode("utf-8"),
+    }
+
+
+def _write_host_config(repo_dir: Path, reg_id: str, files: dict[str, bytes]) -> Path:
+    folder = repo_dir / "eval" / "runner" / "host-config" / reg_id
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, raw in files.items():
+        (folder / name).write_bytes(raw)
+    return folder
+
+
+def _commit_all(repo_dir: Path, message: str) -> None:
+    _git(repo_dir, ["add", "-A", "-f"])
+    _git(repo_dir, ["commit", "-q", "-m", message])
+
+
 def _build_companion_fixture_repo(repo_dir: Path) -> dict[str, Any]:
     """Create a deterministic Git fixture repo matching eval/gate0/schema/template.registration.json."""
     template_doc = gv.loads_strict_json(TEMPLATE_PATH.read_bytes())
@@ -219,8 +251,13 @@ def _build_companion_fixture_repo(repo_dir: Path) -> dict[str, Any]:
     auth_path.parent.mkdir(parents=True, exist_ok=True)
     auth_path.write_bytes(_build_template_budget_auth(template_doc["exec_profile"]))
 
-    _git(repo_dir, ["add", "."])
-    _git(repo_dir, ["commit", "-q", "-m", "fixture baseline"])
+    # 4. Executor configuration directory and the list of host paths it moves
+    _write_host_config(repo_dir, reg_id, _host_config_files())
+    listed = repo_dir / HOST_CONFIG_PATHS
+    listed.parent.mkdir(parents=True, exist_ok=True)
+    listed.write_bytes((REPO_ROOT / HOST_CONFIG_PATHS).read_bytes())
+
+    _commit_all(repo_dir, "fixture baseline")
     return template_doc
 
 
@@ -463,6 +500,172 @@ class Gate0ValidatorTests(unittest.TestCase):
         doc = copy.deepcopy(self.template)
         doc["pilot_caps"]["input_tokens"] = 3_000_001
         self._assert_single_class_hit("R-13", doc, check_cli=True)
+
+    def _host_config_doc(
+        self, files: dict[str, bytes], *, digest: str | None = None
+    ) -> dict[str, Any]:
+        """Commit ``files`` as the configuration directory and register its digest."""
+        folder = _write_host_config(self.repo, self.template["registration_id"], {})
+        for stale in folder.iterdir():
+            stale.unlink()
+        _write_host_config(self.repo, self.template["registration_id"], files)
+        _git(self.repo, ["add", "-A", "-f"])
+        _git(self.repo, ["commit", "-q", "--allow-empty", "-m", "configuration"])
+        doc = copy.deepcopy(self.template)
+        doc["exec_profile"]["harness"]["hook_config_sha256"] = (
+            digest or gv.host_config_digest(files)
+        )
+        # The authorization file binds the exec_profile digest; write the matching one.
+        reg = self.template["registration_id"]
+        raw = _build_template_budget_auth(doc["exec_profile"])
+        (self.repo / "eval" / "gate0" / reg / f"budget-auth-gate0-{reg}.json").write_bytes(raw)
+        _git(self.repo, ["add", "-A", "-f"])
+        _git(self.repo, ["commit", "-q", "--allow-empty", "-m", "authorization"])
+        doc["budget_authorization_sha256"] = hashlib.sha256(raw).hexdigest()
+        return doc
+
+    def test_template_digest_is_that_of_the_fixture_configuration(self) -> None:
+        self.assertEqual(
+            self.template["exec_profile"]["harness"]["hook_config_sha256"],
+            gv.host_config_digest(_host_config_files()),
+        )
+
+    def test_r18_digest_matches_published_vector(self) -> None:
+        vectors = gv.loads_strict_json(HOST_CONFIG_VECTORS_PATH.read_bytes())
+        case = vectors["cases"][0]
+        files = {
+            entry["path"]: bytes.fromhex(entry["content_hex"])
+            for entry in case["files"]
+        }
+        self.assertEqual(gv.host_config_digest(files), case["expected"])
+        preimage = [
+            {"path": name, "sha256": hashlib.sha256(files[name]).hexdigest()}
+            for name in sorted(files)
+        ]
+        self.assertEqual(gv.jcs_bytes(preimage).hex(), case["canonical_hex"])
+        for reject in vectors["rejects"]:
+            if reject.get("expected") == "not_canonical_preimage":
+                self.assertNotEqual(gv.jcs_sha256(reject["input"]), case["expected"])
+
+        # The vector's moved-paths file lists one entry, so the list matches it.
+        (self.repo / HOST_CONFIG_PATHS).write_text(
+            "".join(f"{e}\n" for e in json.loads(files["moved-paths.json"])),
+            encoding="utf-8",
+        )
+        doc = self._host_config_doc(files, digest=case["expected"])
+        result = self._validate(doc)
+        self.assertTrue(result["valid"], result["errors"])
+
+        extra = dict(files, **{"z.json": b"{}\n"})
+        missing = {k: v for k, v in files.items() if k != "moved-paths.json"}
+        for name, bad in (("extra_file", extra), ("missing_file", missing)):
+            with self.subTest(case=name):
+                self._assert_single_class_hit("R-18", self._host_config_doc(bad))
+
+    def test_r18_configuration_directory(self) -> None:
+        good = _host_config_files()
+        result = self._validate(self._host_config_doc(good))
+        self.assertTrue(result["valid"], result["errors"])
+        entries = _host_config_entries()
+        more = dict(
+            good,
+            **{"moved-paths.json": json.dumps(entries + ["extra/"]).encode("utf-8")},
+        )
+        result = self._validate(self._host_config_doc(more))
+        self.assertTrue(result["valid"], result["errors"])
+
+        def moved(value: bytes) -> dict[str, bytes]:
+            return dict(good, **{"moved-paths.json": value})
+
+        bad_files = {
+            "extra_file": dict(good, **{"notes.txt": b"x\n"}),
+            "missing_hooks": {k: v for k, v in good.items() if k != "hooks.json"},
+            "missing_mcp": {k: v for k, v in good.items() if k != "mcp.json"},
+            "no_directory": {},
+            "arm_in_hooks": dict(good, **{"hooks.json": b'{"a":"mem_min"}\n'}),
+            "arm_in_mcp_key": dict(good, **{"mcp.json": b'{"no_mem_matched":1}\n'}),
+            "arm_escaped": dict(good, **{"mcp.json": b'{"a":"mem\\u005fmin"}\n'}),
+            "entry_missing": moved(json.dumps(entries[1:]).encode("utf-8")),
+            "entry_altered": moved(
+                json.dumps([entries[0].rstrip("/")] + entries[1:]).encode("utf-8")
+            ),
+            "not_json": moved("\n".join(entries).encode("utf-8")),
+            "not_a_list": moved(json.dumps({"paths": entries}).encode("utf-8")),
+            "not_strings": moved(json.dumps(entries + [1]).encode("utf-8")),
+        }
+        for name, files in bad_files.items():
+            with self.subTest(case=name):
+                self._assert_single_class_hit(
+                    "R-18",
+                    self._host_config_doc(files),
+                    check_cli=name == "extra_file",
+                )
+
+        with self.subTest(case="digest_differs"):
+            doc = self._host_config_doc(good, digest="0" * 64)
+            self._assert_single_class_hit("R-18", doc, check_cli=True)
+
+    def test_r18_reads_the_registration_commit_and_fails_closed(self) -> None:
+        doc = copy.deepcopy(self.template)
+        folder = _write_host_config(self.repo, doc["registration_id"], {})
+        (folder / "hooks.json").write_bytes(b"{}\n")
+        result = self._validate(doc)
+        self.assertTrue(result["valid"], result["errors"])
+        (folder / "hooks.json").write_bytes(_host_config_files()["hooks.json"])
+
+        (folder / "mcp.json").unlink()
+        os.symlink("hooks.json", folder / "mcp.json")
+        files = dict(_host_config_files())
+        files["mcp.json"] = b"hooks.json"
+        doc["exec_profile"]["harness"]["hook_config_sha256"] = gv.host_config_digest(files)
+        _commit_all(self.repo, "symlinked file")
+        self.assertIn("R-18", self._validate(doc)["rejected_classes"])
+
+        _git(self.repo, ["rm", "-q", HOST_CONFIG_PATHS])
+        _git(self.repo, ["commit", "-q", "-m", "drop the list"])
+        result = self._validate(self.template, commit="HEAD")
+        self.assertIn("R-18", result["rejected_classes"])
+
+    def test_r19_cache_categories(self) -> None:
+        def edited(change) -> dict[str, Any]:
+            doc = copy.deepcopy(self.template)
+            change(doc["cost_metric"]["price_snapshot"]["other_categories"])
+            return doc
+
+        for index, category in enumerate(
+            ("cache_write_5m", "cache_write_1h", "cache_read")
+        ):
+            with self.subTest(category=category, case="absent"):
+                doc = edited(lambda items: items.pop(index))
+                self._assert_single_class_hit("R-19", doc, check_cli=index == 0)
+            with self.subTest(category=category, case="twice"):
+                doc = edited(
+                    lambda items: items.append(
+                        dict(items[index], usage_field="another_field_tokens")
+                    )
+                )
+                self._assert_single_class_hit("R-19", doc)
+            with self.subTest(category=category, case="output"):
+                doc = edited(lambda items: items[index].__setitem__("kind", "output"))
+                self._assert_single_class_hit("R-19", doc)
+
+        # Order is free, and any number of "other" entries of either kind may follow.
+        doc = edited(lambda items: items.reverse())
+        for kind in ("input", "output"):
+            doc["cost_metric"]["price_snapshot"]["other_categories"].append(
+                {
+                    "usage_field": f"other_{kind}_tokens",
+                    "kind": kind,
+                    "category": "other",
+                    "micros_per_mtok": 1,
+                }
+            )
+        result = self._validate(doc)
+        self.assertTrue(result["valid"], result["errors"])
+
+        # Only usd registrations carry these categories.
+        result = self._validate(self._make_loopback_doc())
+        self.assertNotIn("R-19", result["rejected_classes"])
 
     def test_cloud_usd_and_explicit_sampling_and_dual_same_vendor_terms_pass(
         self,
@@ -1133,6 +1336,8 @@ class Gate0ValidatorTests(unittest.TestCase):
             self._assert_single_class_hit("R-13", doc)
 
         # R-14: missing budget authorization file (distinct registration_id)
+        _write_host_config(self.repo, "g0-20270116-missing", _host_config_files())
+        _commit_all(self.repo, "add configuration for a second id")
         doc = copy.deepcopy(self.template)
         doc["registration_id"] = "g0-20270116-missing"
         self._assert_single_class_hit("R-14", doc)
@@ -1145,6 +1350,7 @@ class Gate0ValidatorTests(unittest.TestCase):
             "../g0-20270115-a/budget-auth-gate0-g0-20270115-a.json",
             sym_dir / f"budget-auth-gate0-{sym_reg}.json",
         )
+        _write_host_config(self.repo, sym_reg, _host_config_files())
         # R-17: symlinked grader directory rejected
         os.symlink("grader", self.repo / "eval" / "grader-link")
         _git(self.repo, ["add", "."])
@@ -1249,7 +1455,9 @@ class Gate0ValidatorTests(unittest.TestCase):
         )
         self.assertNotEqual(rc_bad_commit, 0)
         self.assertFalse(bad_res["valid"])
-        self.assertEqual(bad_res["rejected_classes"], ["R-12", "R-14", "R-17"])
+        self.assertEqual(
+            bad_res["rejected_classes"], ["R-12", "R-14", "R-17", "R-18"]
+        )
 
 
 if __name__ == "__main__":
