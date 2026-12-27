@@ -3572,6 +3572,15 @@ class CorrectionAndRerunTests(_LedgerCase):
         self.reading(first, self.roots(), settled=0, open_reserve=0)
         self.assert_rejected("ledger_readout_of_corrected_file")
 
+    def test_correction_keeps_scopes_and_limits_but_may_fix_the_price_digest(self) -> None:
+        first = dict(b14_doc(), price_snapshot_sha256=HEX_A)
+        same = self.renew(self.put(first), "B-14", 2, settled=0, price_snapshot_sha256=FLAG_SHA)
+        found = [code for code, _ in vba.series_failures(same, [(first, same["supersedes_authorization_sha256"])])]
+        self.assertNotIn("b14_correction_mismatch", found)
+        changed = dict(same, billing_scopes=scope_items(216_000_000, 34_000_000, "x"))
+        found = [code for code, _ in vba.series_failures(changed, [(first, same["supersedes_authorization_sha256"])])]
+        self.assertIn("b14_correction_mismatch", found)
+
     def test_correction_may_not_skip_over_another_registration(self) -> None:
         first = self.first()
         self.register("a4-b", "a4b")

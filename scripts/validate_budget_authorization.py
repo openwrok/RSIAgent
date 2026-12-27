@@ -1609,7 +1609,7 @@ def _correction_items(doc: Mapping[str, Any]) -> str:
     if isinstance(scopes, list):
         scopes = sorted(json.dumps(item, sort_keys=True) for item in scopes)
     return json.dumps(
-        [_part_amounts(doc.get("parts")), scopes, doc.get("limit_usd_micros"), doc.get("price_snapshot_sha256")],
+        [_part_amounts(doc.get("parts")), scopes, doc.get("limit_usd_micros")],
         sort_keys=True,
     )
 
@@ -1658,7 +1658,7 @@ def series_failures(
             failures.append(
                 (
                     "b14_correction_mismatch",
-                    "a correction keeps the billing scopes, parts, limits and price snapshot of the file it corrects",
+                    "a correction keeps the billing scopes, parts and limits of the file it corrects",
                 )
             )
     digest = target.get("supersedes_authorization_sha256")
