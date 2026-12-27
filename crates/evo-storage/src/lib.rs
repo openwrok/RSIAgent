@@ -4,6 +4,7 @@ pub mod budget;
 pub mod capacity;
 pub mod dependency_read;
 pub mod lifecycle;
+pub mod memory;
 pub mod occurrence;
 pub mod replay;
 pub mod revocation;
