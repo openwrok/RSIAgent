@@ -36,6 +36,12 @@ FRONTEND_PATHS = (
     'frontend/status-character/tests/contracts.test.mjs',
     'frontend/status-character/v3-scene.mjs',
     'frontend/status-character/view-model.mjs',
+    'frontend/hub/README.md',
+    'frontend/hub/bff.mjs',
+    'frontend/hub/render.mjs',
+    'frontend/hub/tests/bff.test.mjs',
+    'frontend/hub/tests/mock-serve.mjs',
+    'frontend/hub/tests/schema-check.mjs',
 )
 PYTHON_PATHS = (
     'scripts/budget_report.py',
@@ -102,6 +108,7 @@ CI_PATHS = (
     'docs/non-rust-delivery-register.json',
 )
 NODE_SOURCES = tuple(path for path in FRONTEND_PATHS if path.endswith(".mjs"))
+HUB_TESTS = tuple(path for path in FRONTEND_PATHS if path.startswith("frontend/hub/tests/") and path.endswith(".test.mjs"))
 WORKFLOW = "name: Non-Rust delivery\non:\n  push:\n    branches: [main]\n    paths: ['frontend/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  pull_request:\n    paths: ['frontend/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  frontend:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    env:\n      PYTHONOPTIMIZE: '0'\n      PYTHONDONTWRITEBYTECODE: '1'\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065\n        with:\n          python-version: '3.12'\n      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38\n        with:\n          node-version: '26.10.0'\n          package-manager-cache: false\n      - name: Non-Rust commands and complete console receipt\n        run: python3 -B scripts/non_rust_delivery.py\n"
 
 
@@ -143,6 +150,9 @@ def commands():
         + [("node-check-" + str(i + 1), ["node", "--check", path]) for i, path in enumerate(NODE_SOURCES)]
         + [
             ("node-test", ["node", "--test", "frontend/status-character/tests/contracts.test.mjs"]),
+        ]
+        + [("node-test-hub-" + str(i + 1), ["node", "--test", path]) for i, path in enumerate(HUB_TESTS)]
+        + [
             ("python-discover", ["python3", "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"]),
             ("build-inputs", ["python3", "-B", "scripts/check_build_inputs.py"]),
         ]
@@ -264,8 +274,10 @@ def inspect_contract(root):
         actual = _json(_regular(root, REGISTER))
         if json.dumps(actual, sort_keys=True) != json.dumps(declaration(), sort_keys=True):
             raise ValueError("non-Rust declaration differs from the finite path/command/evidence contract")
-        if _inventory(root, "frontend/status-character") != list(FRONTEND_PATHS):
-            raise ValueError("frontend source inventory differs from the registered complete paths")
+        for directory in ("frontend/status-character", "frontend/hub"):
+            registered = [path for path in FRONTEND_PATHS if path.startswith(directory + "/")]
+            if _inventory(root, directory) != registered:
+                raise ValueError("frontend source inventory differs from the registered complete paths")
         if _inventory(root, "scripts", ".py") != list(PYTHON_PATHS):
             raise ValueError("Python source inventory differs from the registered complete paths")
         directory = root / ".github/workflows"
