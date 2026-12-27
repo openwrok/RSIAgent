@@ -1,0 +1,1184 @@
+# plan2:D-107 错误码登记表
+# http_status: none 表示无 HTTP 状态（本包的表示法）
+# all-async-jobs: 全部异步管理作业（本包的集合记号）
+
+[[codes]]
+code = "invalid_input"
+http_status = 400
+condition = "请求能解析，但语义校验不通过"
+interfaces = ["all-body-routes", "POST /v1/tools/prepare", "POST /v1/host/trace", "POST /v1/host/memory/ingest_trace", "POST /v1/manage/{operation}", "POST /v1/manage/view.*", "memory.policy.enable", "memory.records.correct", "development.edit_template.register", "development.improver_patch.register", "optimization.source_selection.grant", "service.register", "source.revoke", "POST /api/commands/render", "optimization.step"]
+
+[codes.details]
+optional = true
+
+[[codes.details.shapes]]
+required = ["limit_name", "limit", "actual"]
+limit_name = ["step_sources", "reflection_batch_traces"]
+
+[[codes.details.shapes]]
+required = ["field"]
+
+[[codes]]
+code = "invalid_prepare_payload"
+http_status = 400
+condition = "该路由的请求体无法解析"
+interfaces = ["POST /v1/tools/prepare"]
+
+[[codes]]
+code = "invalid_feedback_payload"
+http_status = 400
+condition = "该路由的请求体无法解析"
+interfaces = ["POST /v1/tools/feedback"]
+
+[[codes]]
+code = "invalid_proposal_payload"
+http_status = 400
+condition = "该路由的请求体无法解析"
+interfaces = ["POST /v1/tools/propose"]
+
+[[codes]]
+code = "invalid_inspect_payload"
+http_status = 400
+condition = "该路由的请求体无法解析"
+interfaces = ["POST /v1/tools/inspect"]
+
+[[codes]]
+code = "invalid_review_payload"
+http_status = 400
+condition = "该路由的请求体无法解析"
+interfaces = ["POST /v1/manage/control.review"]
+
+[[codes]]
+code = "invalid_snapshot_payload"
+http_status = 400
+condition = "该路由的请求体无法解析"
+interfaces = ["POST /v1/host/snapshot"]
+
+[[codes]]
+code = "invalid_trace_payload"
+http_status = 400
+condition = "该路由的请求体无法解析"
+interfaces = ["POST /v1/host/trace"]
+
+[[codes]]
+code = "invalid_application_payload"
+http_status = 400
+condition = "该路由的请求体无法解析"
+interfaces = ["POST /v1/host/application"]
+
+[[codes]]
+code = "invalid_management_payload"
+http_status = 400
+condition = "该路由的请求体无法解析"
+interfaces = ["POST /v1/manage/{operation}"]
+
+[[codes]]
+code = "invalid_management_cancel_payload"
+http_status = 400
+condition = "该路由的请求体无法解析"
+interfaces = ["POST /v1/manage/jobs/{job_id}/cancel"]
+
+[[codes]]
+code = "unsupported_protocol_version"
+http_status = 400
+condition = "protocol_version 不是受支持的取值"
+interfaces = ["POST /v1/tools/prepare"]
+
+[[codes]]
+code = "reserved_scope_prefix"
+http_status = 400
+condition = "调用方使用了保留的会话层作用域写法"
+interfaces = ["POST /v1/tools/prepare", "POST /v1/host/memory/ingest_trace", "POST /v1/host/memory/snapshot", "POST /v1/host/memory/promote_scope"]
+
+[[codes]]
+code = "payload_digest_mismatch"
+http_status = 400
+condition = "载荷摘要与服务端重算值不同"
+interfaces = ["POST /v1/host/memory/promote_scope"]
+
+[[codes]]
+code = "unknown_management_operation"
+http_status = 400
+condition = "管理操作名未登记"
+interfaces = ["POST /v1/manage/{operation}"]
+
+[[codes]]
+code = "management_operation_plane_mismatch"
+http_status = 400
+condition = "该操作不属于本接口所在平面"
+interfaces = ["POST /v1/manage/{operation}"]
+
+[[codes]]
+code = "management_operation_not_wired"
+http_status = 400
+condition = "操作名已登记但尚未接线"
+interfaces = ["POST /v1/manage/{operation}"]
+
+[[codes]]
+code = "view_bound_exceeded"
+http_status = 400
+condition = "视图请求的某项超出上限"
+interfaces = ["POST /v1/manage/view.*"]
+
+[[codes]]
+code = "invalid_cursor"
+http_status = 400
+condition = "游标无法解码，或与视图、过滤条件不符"
+interfaces = ["POST /v1/manage/view.*"]
+
+[[codes]]
+code = "operation_not_renderable"
+http_status = 400
+condition = "该操作不在可渲染命令清单内"
+interfaces = ["POST /api/commands/render"]
+
+[[codes]]
+code = "formal_channel_unconfigured"
+http_status = 400
+condition = "渲染正式命令时未配置正式平面参数"
+interfaces = ["POST /api/commands/render"]
+
+[[codes]]
+code = "approval_material_incomplete"
+http_status = 400
+condition = "批准所需摘要不齐"
+interfaces = ["POST /api/commands/render"]
+
+[[codes]]
+code = "routing_stage_missing"
+http_status = 400
+condition = "路由策略缺少可路由阶段键"
+interfaces = ["service.routing.bind"]
+
+[[codes]]
+code = "stage_not_routable"
+http_status = 400
+condition = "路由策略含不可路由阶段"
+interfaces = ["service.routing.bind"]
+
+[[codes]]
+code = "invalid_routing_policy"
+http_status = 400
+condition = "键或类型错、命名空间不符、sampling_profile/mode越界、超长"
+interfaces = ["service.routing.bind"]
+
+[[codes]]
+code = "routing_service_invalid"
+http_status = 400
+condition = "所引模型服务不满足绑定条件"
+interfaces = ["service.routing.bind"]
+
+[[codes]]
+code = "sampling_profile_unsupported"
+http_status = 400
+condition = "所引服务不支持该采样档"
+interfaces = ["service.routing.bind"]
+
+[[codes]]
+code = "routing_stage_unimplemented"
+http_status = 400
+condition = "该阶段尚无可用槽位实现"
+interfaces = ["service.routing.bind"]
+
+[[codes]]
+code = "invalid_budget_amend_payload"
+http_status = 400
+condition = "收紧与停止两种请求形状混用"
+interfaces = ["budget.root.amend"]
+
+[[codes]]
+code = "credential_kind_forbidden"
+http_status = 400
+condition = "凭据类型不在允许范围"
+interfaces = ["service.register"]
+
+[[codes]]
+code = "invalid_bearer_token"
+http_status = 401
+condition = "Bearer 令牌无法识别"
+interfaces = ["all-authenticated-routes"]
+
+[[codes]]
+code = "forbidden"
+http_status = 403
+condition = "主体角色或属主无权执行"
+interfaces = ["all-authenticated-routes"]
+
+[[codes]]
+code = "identity_headers_forbidden"
+http_status = 403
+condition = "请求带有身份类请求头"
+interfaces = ["all-routes"]
+
+[[codes]]
+code = "body_identity_forbidden"
+http_status = 403
+condition = "请求体带有身份字段"
+interfaces = ["all-body-routes"]
+
+[[codes]]
+code = "promotion_disabled"
+http_status = 403
+condition = "该 bank 未开放宿主作用域晋升"
+interfaces = ["POST /v1/host/memory/promote_scope"]
+
+[[codes]]
+code = "host_mismatch"
+http_status = 403
+condition = "Host 头与监听回环地址不符"
+interfaces = ["hub-bff"]
+
+[[codes]]
+code = "cross_site_forbidden"
+http_status = 403
+condition = "浏览器标记为跨站请求"
+interfaces = ["hub-bff"]
+
+[[codes]]
+code = "origin_mismatch"
+http_status = 403
+condition = "Origin 缺失或不符"
+interfaces = ["hub-bff"]
+
+[[codes]]
+code = "not_found"
+http_status = 404
+condition = "对象不存在或对调用者不可见"
+interfaces = ["POST /v1/tools/prepare", "POST /v1/tools/feedback", "POST /v1/tools/propose", "POST /v1/tools/inspect", "POST /v1/host/snapshot", "POST /v1/host/application", "POST /v1/host/memory/ingest_trace", "POST /v1/host/memory/snapshot", "POST /v1/host/memory/snapshot/renew", "POST /v1/host/memory/promote_scope", "GET /v1/host/memory/promotion", "POST /v1/manage/{operation}", "POST /v1/manage/view.*", "POST /v1/host/trace"]
+
+[[codes]]
+code = "conflict"
+http_status = 409
+condition = "现行笼统冲突；含同键异载荷（三个生产者除外）"
+interfaces = ["POST /v1/tools/prepare", "POST /v1/tools/feedback", "POST /v1/tools/propose", "POST /v1/host/trace", "POST /v1/host/snapshot", "POST /v1/host/application", "POST /v1/manage/{operation}", "GET /v1/manage/jobs/{job_id}", "POST /v1/manage/jobs/{job_id}/cancel", "evaluation.start"]
+case_group = "same_key_different_payload"
+note = "jobs 不可展示；快照；签票来源不全；明细见 error_details"
+
+[codes.details]
+optional = true
+required = ["item", "used", "limit", "delta"]
+integer_fields = ["used", "limit", "delta"]
+
+[[codes]]
+code = "idempotency_payload_mismatch"
+http_status = 409
+condition = "v2 prepare 同键异载荷"
+interfaces = ["POST /v1/tools/prepare"]
+case_group = "same_key_different_payload"
+
+[[codes]]
+code = "ingest_payload_mismatch"
+http_status = 409
+condition = "同一 ingest 键异载荷"
+interfaces = ["POST /v1/host/memory/ingest_trace"]
+case_group = "same_key_different_payload"
+
+[[codes]]
+code = "snapshot_request_mismatch"
+http_status = 409
+condition = "同一冻结请求键异载荷"
+interfaces = ["POST /v1/host/memory/snapshot"]
+case_group = "same_key_different_payload"
+
+[[codes]]
+code = "promotion_payload_mismatch"
+http_status = 409
+condition = "同一晋升意图键异载荷"
+interfaces = ["POST /v1/host/memory/promote_scope"]
+case_group = "same_key_different_payload"
+
+[[codes]]
+code = "formal_idempotency_conflict"
+http_status = "none"
+condition = "正式平面套接字同键异载荷"
+interfaces = ["formal-authority-socket"]
+case_group = "same_key_different_payload"
+
+[[codes]]
+code = "request_key_payload_mismatch"
+http_status = 409
+condition = "路由绑定或预算收紧同键异载荷"
+interfaces = ["service.routing.bind", "budget.root.amend"]
+case_group = "same_key_different_payload"
+
+[[codes]]
+code = "epoch_mismatch"
+http_status = 409
+condition = "bank 纪元标识不是当前值"
+interfaces = ["POST /v1/tools/prepare", "POST /v1/host/memory/ingest_trace", "POST /v1/host/memory/snapshot", "POST /v1/host/memory/snapshot/renew", "POST /v1/host/memory/promote_scope", "GET /v1/host/memory/promotion"]
+
+[[codes]]
+code = "snapshot_expired"
+http_status = 409
+condition = "快照租约已过期"
+interfaces = ["POST /v1/tools/prepare", "POST /v1/host/memory/snapshot/renew"]
+
+[[codes]]
+code = "renew_limit_exceeded"
+http_status = 409
+condition = "快照续期到达最长存续期"
+interfaces = ["POST /v1/host/memory/snapshot/renew"]
+
+[[codes]]
+code = "source_revoked"
+http_status = 409
+condition = "来源或记录落入撤权闭包"
+interfaces = ["POST /v1/tools/prepare", "POST /v1/host/memory/ingest_trace", "POST /v1/host/memory/promote_scope", "optimization.source_selection.grant", "dev.channel.enable", "optimization.step", "exploration.step", "meta.start", "release.rollback"]
+note = "正式回滚走退出码 2；作业终态亦用此码"
+
+[[codes]]
+code = "source_not_active"
+http_status = 409
+condition = "来源记录非 active 或不满足来源条件"
+interfaces = ["POST /v1/host/memory/promote_scope", "memory.records.correct"]
+
+[[codes]]
+code = "memory_capacity_exceeded"
+http_status = 409
+condition = "记忆底座某项独立上限已满"
+interfaces = ["POST /v1/tools/prepare", "POST /v1/host/memory/ingest_trace", "POST /v1/host/memory/snapshot", "POST /v1/host/memory/promote_scope", "memory.bank.create", "memory.policy.enable", "memory.records.correct"]
+
+[codes.details]
+required = ["limit_name", "used", "limit", "delta"]
+integer_fields = ["used", "limit", "delta"]
+limit_name = ["bank_count", "active_records_shared", "active_records_session", "records_total", "diff_events", "snapshots_live", "snapshots_total", "promotions", "ingests", "recall_receipts", "acceptances", "policy_enablements"]
+
+[[codes]]
+code = "memory_closure_limit"
+http_status = 409
+condition = "记录上游闭包超过写入上限"
+interfaces = ["POST /v1/host/memory/ingest_trace", "POST /v1/host/memory/promote_scope", "memory.records.correct"]
+
+[[codes]]
+code = "memory_lineage_conflict"
+http_status = 409
+condition = "同谱系旧版本并发变化"
+interfaces = ["POST /v1/host/memory/ingest_trace", "POST /v1/host/memory/promote_scope"]
+
+[[codes]]
+code = "extraction_disabled"
+http_status = 409
+condition = "该 bank 已关闭抽取"
+interfaces = ["POST /v1/host/memory/ingest_trace"]
+
+[[codes]]
+code = "bank_archived"
+http_status = 409
+condition = "bank 已归档，拒绝写入"
+interfaces = ["POST /v1/host/memory/ingest_trace", "POST /v1/host/memory/snapshot", "POST /v1/host/memory/snapshot/renew", "POST /v1/host/memory/promote_scope", "memory.bank.configure"]
+
+[[codes]]
+code = "bank_exists"
+http_status = 409
+condition = "同一仓库与标签的 bank 已存在"
+interfaces = ["memory.bank.create"]
+
+[[codes]]
+code = "data_use_instance_mismatch"
+http_status = 409
+condition = "数据用途与实例类型不匹配"
+interfaces = ["memory.bank.create"]
+
+[[codes]]
+code = "session_scope_unavailable"
+http_status = 409
+condition = "无法派生会话层作用域"
+interfaces = ["POST /v1/host/memory/ingest_trace", "POST /v1/host/memory/snapshot", "POST /v1/host/memory/promote_scope"]
+
+[[codes]]
+code = "promotion_owned_by_other_intent"
+http_status = 409
+condition = "晋升目标已归属另一意图"
+interfaces = ["POST /v1/host/memory/promote_scope"]
+
+[[codes]]
+code = "promotion_scope_mismatch"
+http_status = 409
+condition = "源与目标作用域或所选记录不匹配"
+interfaces = ["POST /v1/host/memory/promote_scope"]
+
+[[codes]]
+code = "invalid_attestation"
+http_status = 409
+condition = "认可摘要格式不合法"
+interfaces = ["POST /v1/host/memory/promote_scope"]
+
+[[codes]]
+code = "service_run_archive_capacity_exceeded"
+http_status = 409
+condition = "归档服务 run 数量到达上限"
+interfaces = ["memory.cleanup.run"]
+note = "提交时 409；执行中到顶则作业 blocked 带同名码"
+
+[[codes]]
+code = "policy_report_mismatch"
+http_status = 409
+condition = "策略与报告摘要不在放行清单同一条目"
+interfaces = ["memory.policy.enable"]
+
+[[codes]]
+code = "policy_not_shipped_default"
+http_status = 409
+condition = "收益未验证形态只接受随版默认策略"
+interfaces = ["memory.policy.enable"]
+
+[[codes]]
+code = "unverified_host_class"
+http_status = 409
+condition = "指针宿主类未经验证且未显式声明"
+interfaces = ["memory.policy.enable"]
+
+[[codes]]
+code = "policy_not_enabled"
+http_status = 409
+condition = "该指针没有启用中的策略"
+interfaces = ["memory.policy.disable"]
+
+[[codes]]
+code = "dev_channel_forbidden_formal_instance"
+http_status = 409
+condition = "该实例类型不允许开发通道"
+interfaces = ["dev.channel.enable", "optimization.step", "exploration.step", "development.edit_template.register", "meta.start"]
+
+[[codes]]
+code = "dev_channel_capacity_exceeded"
+http_status = 409
+condition = "开发通道启用记录或父授权记录到顶"
+interfaces = ["dev.channel.enable", "meta.start"]
+
+[[codes]]
+code = "finding_not_ackable"
+http_status = 409
+condition = "该类发现不可确认"
+interfaces = ["findings.ack"]
+
+[[codes]]
+code = "finding_ack_capacity_exceeded"
+http_status = 409
+condition = "发现确认记录到达上限"
+interfaces = ["findings.ack"]
+
+[[codes]]
+code = "already_exists"
+http_status = 409
+condition = "按引用写入时撞上另一份内容"
+interfaces = ["development.edit_template.register", "development.improver_patch.register", "optimization.source_selection.grant"]
+
+[[codes]]
+code = "routing_binding_conflict"
+http_status = 409
+condition = "期望的当前绑定序号已过期"
+interfaces = ["service.routing.bind"]
+
+[[codes]]
+code = "routing_capacity_exceeded"
+http_status = 409
+condition = "路由表或模型服务数量到达上限"
+interfaces = ["service.routing.bind", "service.register"]
+note = "登记服务的作业到限时，error_code 同名"
+
+[[codes]]
+code = "root_budget_stopped"
+http_status = 409
+condition = "根预算已停止"
+interfaces = ["budget.root.amend"]
+
+[[codes]]
+code = "budget_amend_limit_exceeded"
+http_status = 409
+condition = "根预算收紧次数到达上限"
+interfaces = ["budget.root.amend"]
+
+[[codes]]
+code = "recall_receipt_expired"
+http_status = 410
+condition = "召回回执已被保留期清理"
+interfaces = ["POST /v1/tools/prepare"]
+
+[[codes]]
+code = "run_archived"
+http_status = 410
+condition = "服务 run 已归档"
+interfaces = ["POST /v1/tools/prepare", "POST /v1/host/memory/ingest_trace", "POST /v1/host/memory/snapshot", "POST /v1/tools/feedback"]
+
+[[codes]]
+code = "payload_too_large"
+http_status = 413
+condition = "请求体超过该路由上限"
+interfaces = ["all-body-routes", "POST /v1/host/memory/ingest_trace"]
+
+[[codes]]
+code = "upstream_too_large"
+http_status = 502
+condition = "上游响应超过代理上限"
+interfaces = ["hub-bff"]
+
+[[codes]]
+code = "extraction_budget_exceeded"
+http_status = 503
+condition = "抽取超出时间预算"
+interfaces = ["POST /v1/host/memory/ingest_trace"]
+
+[[codes]]
+code = "upstream_timeout"
+http_status = 504
+condition = "上游请求超时"
+interfaces = ["hub-bff"]
+
+[[codes]]
+code = "formal_peer_role_mismatch"
+http_status = "none"
+condition = "对端 UID 与命令调用主体不符"
+interfaces = ["formal.authority.status", "formal-authority-socket"]
+
+[[codes]]
+code = "formal_authority_unavailable"
+http_status = "none"
+condition = "套接字不存在或正式承载进程未运行"
+interfaces = ["formal.authority.status", "formal-authority-socket"]
+
+[[codes]]
+code = "eval_arm_mode_forbids_formal"
+http_status = "none"
+condition = "实例类型为 ephemeral_eval 时拒正式命令"
+interfaces = ["formal-authority-socket"]
+
+[[codes]]
+code = "approval_material_mismatch"
+http_status = "none"
+condition = "批准所带摘要与现有候选、报告对不上"
+interfaces = ["release.approve"]
+note = "报告摘要由报告与权威记录合算"
+
+[[codes]]
+code = "host_class_not_registered"
+http_status = "none"
+condition = "目标指针的宿主类未登记"
+interfaces = ["release.canary", "release.activate"]
+
+[[codes]]
+code = "host_certification_expired"
+http_status = "none"
+condition = "宿主认证已过期"
+interfaces = ["release.canary", "release.activate"]
+
+[[codes]]
+code = "environment_signature_missing"
+http_status = "none"
+condition = "激活依据的报告缺环境签名记录"
+interfaces = ["release.canary", "release.activate"]
+
+[[codes]]
+code = "evidence_host_class_mismatch"
+http_status = "none"
+condition = "环境签名宿主类与目标指针不符"
+interfaces = ["release.canary", "release.activate"]
+
+[[codes]]
+code = "evidence_ingress_mismatch"
+http_status = "none"
+condition = "环境签名入口与目标指针不符"
+interfaces = ["release.canary", "release.activate"]
+
+[[codes]]
+code = "optimization_backend_unconfigured"
+http_status = "none"
+condition = "优化作业缺少所需后端配置"
+interfaces = ["optimization.step"]
+note = "含旧版请求未开跑、提权跑配置投影评测器"
+
+[[codes]]
+code = "suggestion_shape_invalid"
+http_status = "none"
+condition = "建议输出不合结构约定"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "suggestion_pool_unranked"
+http_status = "none"
+condition = "建议条数超出上限而未配置排序"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "model_usage_unknown"
+http_status = "none"
+condition = "派发后用量不明"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "model_dispatch_unrecorded"
+http_status = "none"
+condition = "派发后没有留下派发记录"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "model_dispatch_concurrent"
+http_status = "none"
+condition = "同一调用被并发派发"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "development_execution_outcome_unknown"
+http_status = "none"
+condition = "开发执行器报错，结果无法确定，须人工处置"
+interfaces = ["optimization.step"]
+note = "只记在步骤终态事实，作业记部分提交"
+
+[[codes]]
+code = "development_execution_unrecorded"
+http_status = "none"
+condition = "重入时只见派发记录，缺观测结果"
+interfaces = ["optimization.step"]
+note = "只记在步骤终态事实，作业记部分提交"
+
+[[codes]]
+code = "development_execution_concurrent"
+http_status = "none"
+condition = "认领失败：另一次执行已经认领"
+interfaces = ["optimization.step"]
+note = "只记在步骤终态事实，作业记部分提交"
+
+[[codes]]
+code = "blocked_partial_commit"
+http_status = "none"
+condition = "部分效果已提交，作业停在未完成处"
+interfaces = ["optimization.step", "experiment.register"]
+
+[[codes]]
+code = "grant_unavailable"
+http_status = "none"
+condition = "来源授权不允许出站调用"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "bundle_compile_failed"
+http_status = "none"
+condition = "编辑结果编不成包"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "model_transport_outcome_unknown"
+http_status = "none"
+condition = "派发后传输结果不明"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "model_rejected_unauthorized"
+http_status = "none"
+condition = "派发前因未授权被拒"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "model_rejected_budget_unavailable"
+http_status = "none"
+condition = "派发前因预算不足被拒"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "model_rejected_invalid_request"
+http_status = "none"
+condition = "派发前因请求无效被拒"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "model_rejected_provider_rejected"
+http_status = "none"
+condition = "供应方拒绝了请求"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "model_rejected_cancelled_before_dispatch"
+http_status = "none"
+condition = "派发前已取消"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "model_rejected_cancelled_after_dispatch"
+http_status = "none"
+condition = "派发后已取消"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "keep_incumbent_not_improved"
+http_status = "none"
+condition = "候选没有改进，保留现任"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "development_runner_identity_only"
+http_status = "none"
+condition = "所选开发评测器不读候选内容"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "routing_service_retired"
+http_status = "none"
+condition = "绑定的模型服务已退役"
+interfaces = ["optimization.step", "exploration.step"]
+note = "exploration.step 处只作作业终态码"
+
+[[codes]]
+code = "service_already_registered"
+http_status = "none"
+condition = "同名服务已登记，含已退役的"
+interfaces = ["service.register"]
+
+[[codes]]
+code = "service_already_retired"
+http_status = "none"
+condition = "服务已退役"
+interfaces = ["service.register"]
+
+[[codes]]
+code = "smoke_parent_exhausted"
+http_status = "none"
+condition = "父预算授权无法划出烟测额度"
+interfaces = ["service.register"]
+
+[[codes]]
+code = "smoke_budget_refused"
+http_status = "none"
+condition = "烟测估算成本超过上限"
+interfaces = ["service.register"]
+
+[[codes]]
+code = "smoke_failed"
+http_status = "none"
+condition = "协议兼容烟测失败"
+interfaces = ["service.register"]
+
+[[codes]]
+code = "smoke_uncertain"
+http_status = "none"
+condition = "协议兼容烟测结果不明"
+interfaces = ["service.register"]
+
+[[codes]]
+code = "serve_unreachable"
+http_status = "none"
+condition = "桥无法连到引擎服务"
+interfaces = ["rsia mcp-bridge"]
+
+[[codes]]
+code = "not_active"
+http_status = "none"
+condition = "批量归档时某条记录未处于活动状态"
+interfaces = ["memory.records.archive"]
+
+[[codes]]
+code = "invalid_memory_ingest_trace_payload"
+http_status = 400
+condition = "该路由的请求体无法解析"
+interfaces = ["POST /v1/host/memory/ingest_trace"]
+
+[[codes]]
+code = "invalid_memory_snapshot_payload"
+http_status = 400
+condition = "该路由的请求体无法解析"
+interfaces = ["POST /v1/host/memory/snapshot"]
+
+[[codes]]
+code = "invalid_memory_snapshot_renew_payload"
+http_status = 400
+condition = "该路由的请求体无法解析"
+interfaces = ["POST /v1/host/memory/snapshot/renew"]
+scope = "extra"
+
+[[codes]]
+code = "invalid_memory_promote_scope_payload"
+http_status = 400
+condition = "该路由的请求体无法解析"
+interfaces = ["POST /v1/host/memory/promote_scope"]
+
+[[codes]]
+code = "invalid_memory_promotion_payload"
+http_status = 400
+condition = "该路由的查询参数无法解析"
+interfaces = ["GET /v1/host/memory/promotion"]
+
+[[codes]]
+code = "host_surface_rejected"
+http_status = 409
+condition = "提交时判定宿主表面不合规"
+interfaces = ["host_surface.register"]
+note = "作业内重核不过时 error_code 同名"
+
+[[codes]]
+code = "host_certification_invalid"
+http_status = 409
+condition = "提交时判定认证放行条件不成立"
+interfaces = ["host_surface.register"]
+note = "作业内重核不过时 error_code 同名"
+
+[[codes]]
+code = "write_deadline_exceeded"
+http_status = 503
+condition = "记忆库同步写超过写阶段总时限"
+interfaces = ["POST /v1/tools/prepare", "POST /v1/host/memory/snapshot", "POST /v1/host/memory/snapshot/renew", "POST /v1/host/memory/promote_scope", "memory.bank.create", "memory.bank.configure", "memory.bank.archive", "memory.policy.enable", "memory.policy.disable", "memory.records.correct"]
+
+[[codes]]
+code = "blocked_unknown_scope"
+http_status = "none"
+condition = "撤权清理遇到无法识别范围的记录，作业转为阻塞"
+interfaces = ["cleanup.continue"]
+
+[[codes]]
+code = "dev_parent_revoked"
+http_status = 409
+condition = "开发态父候选已撤权"
+interfaces = ["optimization.step", "development.edit_template.register"]
+
+[[codes]]
+code = "zero_skill_bundle_missing"
+http_status = 409
+condition = "父根缺可用的零技能凭证"
+interfaces = ["optimization.step", "development.edit_template.register", "meta.start", "exploration.step"]
+
+[[codes]]
+code = "parent_ambiguous"
+http_status = 409
+condition = "省略父包时可选者超过一个"
+interfaces = ["optimization.step", "development.edit_template.register", "exploration.step"]
+
+[[codes]]
+code = "parent_release_unusable"
+http_status = 409
+condition = "所选父发布不可作父包"
+interfaces = ["optimization.step", "development.edit_template.register"]
+
+[codes.details]
+required = ["release_id", "reason"]
+reason = ["release_parent_unsupported", "source_revoked", "profile_changed", "repromotion_required"]
+
+[[codes]]
+code = "step_inputs_mismatch"
+http_status = 409
+condition = "步骤或世界的输入彼此不一致"
+interfaces = ["optimization.step", "development.edit_template.register", "exploration.step", "meta.start", "exploration.start"]
+note = "预留前复核不过时作业终态同名"
+
+[codes.details]
+required = ["field"]
+field = ["control_sources", "control_stage_plan", "development_tasks", "parent", "edit_template.<字段名>", "s0_template.<字段名>", "control_billing_scope", "improver_patch", "policy", "model_digest", "control_evaluator", "source_selection"]
+reason = ["kind_not_allowed", "not_found", "profile_mismatch"]
+
+[[codes]]
+code = "lineage_limit_exceeded"
+http_status = 409
+condition = "血缘代数或来源个数超限"
+interfaces = ["optimization.step", "exploration.step", "meta.start", "formal-authority-socket"]
+note = "正式套接字上的拒绝不带 details"
+
+[codes.details]
+required = ["limit_name", "limit", "actual"]
+limit_name = ["lineage_depth", "lineage_sources"]
+
+[[codes]]
+code = "trace_content_in_use"
+http_status = 409
+condition = "来源运行带在用内容，按处置拒收"
+interfaces = ["POST /v1/host/trace", "evaluation.start", "optimization.step", "exploration.step", "meta.start", "formal-authority-socket"]
+
+[[codes]]
+code = "revoke_watermark_changed"
+http_status = 409
+condition = "撤权水位已变而闭包内无已撤对象"
+interfaces = ["optimization.step", "exploration.step", "meta.start"]
+note = "优化作业里只作终态码"
+
+[[codes]]
+code = "development_control_code_changed"
+http_status = 409
+condition = "开发控制与当前构建不符"
+interfaces = ["optimization.step", "exploration.step"]
+note = "已受理作业终态同名"
+
+[[codes]]
+code = "routing_service_code_changed"
+http_status = 409
+condition = "路由服务登记与当前构建不符"
+interfaces = ["service.routing.bind", "optimization.step", "exploration.step"]
+note = "exploration.step 只作终态码；引用它的作业同名失败"
+
+[[codes]]
+code = "foreign_ledger_call"
+http_status = "none"
+condition = "账本出现未登记的调用行"
+interfaces = ["optimization.step", "exploration.step"]
+
+[[codes]]
+code = "ledger_call_missing"
+http_status = "none"
+condition = "登记的调用在账本中缺失或内容不符"
+interfaces = ["optimization.step", "exploration.step"]
+
+[[codes]]
+code = "budget_unavailable"
+http_status = 429
+condition = "预算未授权或余额不足"
+interfaces = ["meta.start", "development.control.register", "evaluation.start"]
+
+[[codes]]
+code = "dev_channel_digest_mismatch"
+http_status = 409
+condition = "所给摘要与库中不等"
+interfaces = ["dev.channel.enable"]
+
+[[codes]]
+code = "dev_channel_subject_not_pending"
+http_status = 409
+condition = "候选非待审或产出作业未成功"
+interfaces = ["dev.channel.enable"]
+
+[codes.details]
+required = ["producer_job_state"]
+unknown_value = "unknown"
+
+[[codes]]
+code = "dev_channel_skill_too_long"
+http_status = 409
+condition = "技能正文超出长度上限"
+interfaces = ["dev.channel.enable"]
+
+[[codes]]
+code = "dev_channel_not_enabled"
+http_status = 409
+condition = "该主体没有生效中的启用记录"
+interfaces = ["dev.channel.disable", "optimization.step"]
+
+[[codes]]
+code = "dev_channel_run_not_evidence"
+http_status = 409
+condition = "实例写过开发通道技能候选启用记录"
+interfaces = ["experiment.register"]
+
+[[codes]]
+code = "dev_channel_active"
+http_status = "none"
+condition = "已有开发根时拒首条正式宿主登记"
+interfaces = ["formal-authority-socket"]
+
+[[codes]]
+code = "improver_not_registered"
+http_status = 409
+condition = "改进器没有对应的登记记录"
+interfaces = ["dev.channel.enable", "meta.start"]
+
+[[codes]]
+code = "improver_candidate_rejected"
+http_status = 409
+condition = "改进器世界或所选节点不被接受"
+interfaces = ["meta.start"]
+
+[[codes]]
+code = "meta_depth_reached"
+http_status = 409
+condition = "超出递归层数上限"
+interfaces = ["dev.channel.enable", "meta.start", "exploration.step"]
+
+[[codes]]
+code = "meta_group_limit_reached"
+http_status = 409
+condition = "本组本轮候选达到上限"
+interfaces = ["exploration.step"]
+
+[[codes]]
+code = "meta_round_not_finished"
+http_status = 409
+condition = "所需的世界或流程尚未结束"
+interfaces = ["meta.start"]
+
+[[codes]]
+code = "meta_trial_stopped"
+http_status = 409
+condition = "元实验流程已提前停止"
+interfaces = ["meta.start", "exploration.step"]
+
+[[codes]]
+code = "stale_decision_round"
+http_status = 409
+condition = "决策轮次与库中不等"
+interfaces = ["exploration.step"]
+
+[[codes]]
+code = "meta.start_consumer_unavailable"
+http_status = "none"
+condition = "旧版 meta.start 请求没有消费方"
+interfaces = ["meta.start"]
+
+[[codes]]
+code = "formal_state_conflict"
+http_status = "none"
+condition = "前置状态不满足，或评分终结使票据作废"
+interfaces = ["formal-authority-socket", "release.approve", "release.canary", "release.activate", "release.rollback"]
+note = "取值先后：登记两值，生命周期现值，再取专用值"
+
+[codes.details]
+required = ["state"]
+state = ["reserved", "running", "ready_for_final", "stop_requested", "draining", "early_stopped", "complete_batch", "invalid", "candidate_absent", "candidate_digest_mismatch", "candidate_not_pending", "candidate_foreign_proposer", "stage_content_not_accepted", "root_has_formal_control", "root_call_open", "root_unresolved", "lease_expiring", "call_uncertain", "root_pricing_mismatch", "ticket_unfinishable", "pointer_moved", "profile_version_not_next", "registration_not_latest", "registration_stale", "registration_chain_broken", "source_lineage_unreadable", "seal_missing", "cost_missing", "profile_registration_mismatch"]
+
+[[codes]]
+code = "formal_grader_not_independent"
+http_status = "none"
+condition = "评分进程与捕获进程相同"
+interfaces = ["formal-authority-socket"]
+
+[[codes]]
+code = "formal_client_mismatch"
+http_status = "none"
+condition = "客户端自报值与宿主登记不等"
+interfaces = ["formal-authority-socket"]
+
+[[codes]]
+code = "legacy_profile_not_accepted"
+http_status = "none"
+condition = "新构建不再受理旧式档案冻结"
+interfaces = ["formal-authority-socket"]
+
+[[codes]]
+code = "delivery_surface_missing"
+http_status = "none"
+condition = "档案缺可读的送达面记录"
+interfaces = ["formal-authority-socket"]
+
+[codes.details]
+required = ["cause"]
+cause = ["no_reference", "record_absent", "record_unreadable"]
+
+[[codes]]
+code = "delivery_surface_not_current"
+http_status = "none"
+condition = "所引送达面记录不是本指针当前选择"
+interfaces = ["formal-authority-socket"]
+
+[codes.details]
+required = ["cause"]
+cause = ["profile_id_differs", "not_selected"]
+
+[[codes]]
+code = "delivery_surface_incompatible"
+http_status = "none"
+condition = "送达面引用与档案或宿主登记不相容"
+interfaces = ["formal-authority-socket"]
+
+[codes.details]
+required = ["cause"]
+cause = ["capabilities_differ", "multiple_references", "host_not_v3"]
+
+[[codes]]
+code = "delivery_surface_changed"
+http_status = 409
+condition = "送达环境摘要与当前不等"
+interfaces = ["evaluation.start", "formal-authority-socket", "release.canary", "release.activate", "release.rollback"]
+note = "签票在作业内判为终态码；正式套接字走退出码 2"
+
+[[codes]]
+code = "delivery_environment_mismatch"
+http_status = 409
+condition = "运行时送达环境与发布所带不等"
+interfaces = ["POST /v1/tools/prepare"]
+
+[[codes]]
+code = "formal_episode_root_mismatch"
+http_status = "none"
+condition = "产出作业与正式控制计费域不符"
+interfaces = ["evaluation.start"]
+
+[[codes]]
+code = "formal_registration_stale"
+http_status = "none"
+condition = "签票时所钉档案登记非最新一版"
+interfaces = ["evaluation.start"]
+
+[[codes]]
+code = "instance_kind_mismatch"
+http_status = "none"
+condition = "启动参数与实例类型记录不符"
+interfaces = ["rsia serve"]
+note = "只随退出码 2 写标准错误"
+
+[[codes]]
+code = "edit_compile_failed"
+http_status = "none"
+condition = "改写编译失败，含合并后正文变空"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "keep_incumbent_retention_broken"
+http_status = "none"
+condition = "候选丢失现任已通过的题，保留现任"
+interfaces = ["optimization.step"]
+
+[[codes]]
+code = "step_error_invalid"
+http_status = "none"
+condition = "步骤因输入无效类错误结束"
+interfaces = ["optimization.step"]
+note = "编译后只记终态事实，作业记部分提交"
+
+[[codes]]
+code = "step_error_forbidden"
+http_status = "none"
+condition = "步骤因无权类错误结束"
+interfaces = ["optimization.step"]
+note = "编译后只记终态事实，作业记部分提交"
+
+[[codes]]
+code = "step_error_not_found"
+http_status = "none"
+condition = "步骤因对象不存在类错误结束"
+interfaces = ["optimization.step"]
+note = "编译后只记终态事实，作业记部分提交"
+
+[[codes]]
+code = "step_error_budget"
+http_status = "none"
+condition = "步骤因预算类错误结束"
+interfaces = ["optimization.step"]
+note = "编译后只记终态事实，作业记部分提交"
+
+[[codes]]
+code = "step_error_conflict"
+http_status = "none"
+condition = "步骤因冲突或容量类错误结束"
+interfaces = ["optimization.step"]
+note = "编译后只记终态事实，作业记部分提交"
+
+[[codes]]
+code = "step_error_cancelled"
+http_status = "none"
+condition = "步骤因取消类错误结束"
+interfaces = ["optimization.step"]
+note = "编译后只记终态事实，作业记部分提交"
+
+[[codes]]
+code = "step_error_internal"
+http_status = "none"
+condition = "步骤因内部故障类错误结束"
+interfaces = ["optimization.step"]
+note = "编译后只记终态事实，作业记部分提交"
+
+[[codes]]
+code = "capacity_conflict"
+http_status = "none"
+condition = "现行容量封装的拒绝码"
+interfaces = ["formal-authority-socket"]
+note = "现行封装，不在正式拒绝码表内"
+
+[codes.details]
+required = ["item", "used", "limit", "delta"]
+integer_fields = ["used", "limit", "delta"]
+
+[[codes]]
+code = "execution_provider_unconfigured"
+http_status = "none"
+condition = "票据已签发；执行不在本进程承载，作业停在 blocked"
+interfaces = ["evaluation.start"]
+note = "成功路径；作业停 blocked，结果带 ticket_id"
+
+[[codes]]
+code = "cancelled"
+http_status = "none"
+condition = "作业在提交任何效果之前被取消"
+interfaces = ["all-async-jobs"]
+note = "未认领 step=cancelled_before_claim，余同名"
