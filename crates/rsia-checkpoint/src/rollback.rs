@@ -33,8 +33,8 @@ use serde_json::{Value, json};
 
 use super::private::{Record, Scratch, outside, verify_objects, write_new};
 use super::{
-    Failure, Git, Options, Report, Snapshot, Worktree, borrowed, differing_objects, fail, io,
-    open_worktree, records, snapshot,
+    Failure, Git, Options, Report, Snapshot, Worktree, borrowed, differing_objects, fail, folded,
+    io, open_worktree, records, respelled, snapshot,
 };
 
 const JOURNAL: &str = "rollback.json";
@@ -120,6 +120,7 @@ impl<'a> Request<'a> {
 pub(super) fn rollback(options: &Options) -> Result<Report, Failure> {
     let request = Request::parse(options)?;
     let worktree = open_worktree(options.raw("--worktree")?)?;
+    require_held_directories(&worktree.top)?;
     let git = &worktree.git;
     let state = &worktree.state;
 
@@ -349,10 +350,6 @@ fn ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
         .map(|(at, _)| &path[..at])
 }
 
-fn folded(path: &[u8]) -> String {
-    String::from_utf8_lossy(path).to_lowercase()
-}
-
 fn metadata(path: &Path) -> Result<Option<fs::Metadata>, Failure> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
@@ -522,6 +519,22 @@ impl Plan {
             .filter(|p| !ignored.contains(*p))
             .cloned()
             .collect();
+        // A file from before the turn, in no tree, under another spelling.
+        let mut there = Vec::new();
+        for path in &deletes {
+            if inside(&worktree.top, path)?.is_some() {
+                there.push(path.as_slice());
+            }
+        }
+        if let Some((new, old)) =
+            respelled(&worktree.top, &record.paths, &record.untracked, &there)?
+        {
+            return Err(refuse(format!(
+                "{} may be {}, which was there before the turn and is in no tree",
+                show(new),
+                show(old)
+            )));
+        }
         let writes: Vec<(Vec<u8>, Entry)> = changes
             .iter()
             .filter_map(|(p, c)| c.pre.clone().map(|e| (p.clone(), e)))
@@ -864,6 +877,30 @@ impl Plan {
     }
 }
 
+/// Where an open directory is reached by its descriptor.
+fn fd_directory() -> PathBuf {
+    // A test stands in a system without it; absent from release builds.
+    #[cfg(debug_assertions)]
+    if let Some(other) = std::env::var_os("RSIA_CHECKPOINT_FD_DIR") {
+        return PathBuf::from(other);
+    }
+    PathBuf::from("/proc/self/fd")
+}
+
+/// Fails unless rollback can hold directories open here. Without that it
+/// would stop halfway, or leave directories behind.
+fn require_held_directories(top: &Path) -> Result<(), Failure> {
+    let held = Held::top(top)?;
+    let id = |path: PathBuf| fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    if cfg!(target_os = "linux") && id(held.at(OsStr::new("."))) == id(top.to_path_buf()) {
+        return Ok(());
+    }
+    Err(fail(
+        1,
+        "rollback needs Linux with /proc/self/fd readable; nothing was changed",
+    ))
+}
+
 /// A directory of the worktree, held open. A name under `at` is looked up in
 /// that very directory, whatever has since become of the path that led to it.
 struct Held(fs::File);
@@ -874,7 +911,7 @@ impl Held {
     }
 
     fn at(&self, name: &OsStr) -> PathBuf {
-        Path::new("/proc/self/fd")
+        fd_directory()
             .join(self.0.as_raw_fd().to_string())
             .join(name)
     }

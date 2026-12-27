@@ -707,3 +707,29 @@ fn emptying_a_directory_does_not_follow_a_link_put_in_it() {
     assert!(outside.join("empty/deeper").is_dir(), "{code} {out}");
     assert_eq!(code, 21, "{out}");
 }
+
+#[test]
+fn an_ignored_file_whose_name_changed_case_is_not_deleted() {
+    let repo = Repo::new();
+    repo.write(".git/info/exclude", b"secret.env\n");
+    repo.write("secret.env", b"the user's\n");
+    // Both names are on disk at capture-post, so it passes; then the old one
+    // goes, which no tree and no digest shows.
+    let turn = repo.turn(|r| r.write("SECRET.ENV", b"the user's\n"));
+    fs::remove_file(repo.root.join("secret.env")).unwrap();
+    let (code, out) = repo.rollback(&turn);
+    assert_eq!(code, 20, "{out}");
+    assert_eq!(repo.read("SECRET.ENV").as_deref(), Some("the user's\n"));
+}
+
+#[test]
+fn rollback_is_refused_before_anything_where_no_directory_can_be_held() {
+    let repo = Repo::new();
+    let turn = repo.turn(|r| r.write("new/deep/n", b"by the turn\n"));
+    let before = repo.untouched();
+    let env = [("RSIA_CHECKPOINT_FD_DIR", OsStr::new("/nonexistent"))];
+    let (code, out) = turn.rollback_at(&repo.root, &env);
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(repo.untouched(), before);
+    assert_eq!(repo.rollback(&turn).0, 0);
+}
