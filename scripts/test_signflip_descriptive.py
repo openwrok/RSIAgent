@@ -17,6 +17,9 @@ import signflip_descriptive as sd
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GOLDEN_PATH = REPO_ROOT / "tests/statistics/golden/signflip_descriptive_v1.json"
 SCRIPT_PATH = REPO_ROOT / "scripts/signflip_descriptive.py"
+F1_VECTORS_PATH = (
+    REPO_ROOT / "docs/phase2/norms/n9-evidence-interfaces/vectors/f1-variance.json"
+)
 FORBIDDEN_KEYS_LOWER = frozenset(("lcb", "ucb"))
 
 
@@ -770,6 +773,78 @@ class SignFlipDescriptiveTests(unittest.TestCase):
             refused = subprocess.run(argv, capture_output=True, text=True)
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("candidate", refused.stderr)
+
+    def test_f1_variance_conversion_matches_published_vectors(self) -> None:
+        vectors = json.loads(F1_VECTORS_PATH.read_text(encoding="utf-8"))
+        for case in vectors["cases"]:
+            expected = case["expected"]
+            variants = [expected] + [{**expected, **other} for other in case["other_m"]]
+            for want in variants:
+                with self.subTest(case=case["name"], m=want["m"]):
+                    got = sd.pilot_sigma_d_for_k3(case["input"]["clusters"], m=want["m"])
+                    self.assertEqual(got, want)
+
+    def test_f1_mde_boundaries_match_published_vectors(self) -> None:
+        vectors = json.loads(F1_VECTORS_PATH.read_text(encoding="utf-8"))
+        for case in vectors["boundary"]:
+            with self.subTest(case=case["name"]):
+                variance = case["sigma_d_squared"]
+                got = sd.pilot_mde(
+                    Fraction(variance["num"], variance["den"]), m=case["m"]
+                )
+                self.assertEqual(got, case["expected"])
+
+    def test_f1_is_judged_only_from_twenty_three_valid_clusters(self) -> None:
+        def clusters(count: int) -> list[dict[str, object]]:
+            return [
+                {
+                    "cluster_id": f"c{i}",
+                    "invalid": False,
+                    "treatment_y": [1, 1],
+                    "control_y": [1, 1],
+                }
+                for i in range(count)
+            ]
+
+        self.assertIsNone(sd.pilot_sigma_d_for_k3(clusters(22), m=2)["passed"])
+        self.assertIs(sd.pilot_sigma_d_for_k3(clusters(23), m=2)["passed"], True)
+
+    def test_f1_input_is_fail_closed(self) -> None:
+        good = [
+            {
+                "cluster_id": cid,
+                "invalid": False,
+                "treatment_y": [1, 0],
+                "control_y": [0, 0],
+            }
+            for cid in ("c1", "c2")
+        ]
+        self.assertEqual(sd.pilot_sigma_d_for_k3(good, m=1)["n_valid"], 2)
+
+        def first(**changes: object) -> list[dict[str, object]]:
+            return [{**good[0], **changes}, good[1]]
+
+        bad = {
+            "not_a_list": "clusters",
+            "one_valid": [good[0], {**good[1], "invalid": True}],
+            "repeated_id": first(cluster_id="c2"),
+            "empty_id": first(cluster_id=""),
+            "invalid_not_bool": first(invalid=0),
+            "one_run": first(treatment_y=[1]),
+            "three_runs": first(control_y=[0, 0, 0]),
+            "bool_outcome": first(treatment_y=[True, 0]),
+            "outcome_two": first(treatment_y=[2, 0]),
+            "extra_key": first(repo="r"),
+            "missing_key": [{k: v for k, v in good[0].items() if k != "invalid"}, good[1]],
+        }
+        for name, value in bad.items():
+            with self.subTest(case=name):
+                with self.assertRaises(ValueError):
+                    sd.pilot_sigma_d_for_k3(value, m=2)
+        for m in (0, 4, True, "2"):
+            with self.subTest(m=m):
+                with self.assertRaises(ValueError):
+                    sd.pilot_sigma_d_for_k3(good, m=m)
 
     def test_cli_end_to_end(self) -> None:
         # 1. verify-golden subcommand
