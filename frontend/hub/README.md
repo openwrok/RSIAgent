@@ -32,7 +32,11 @@ during page work.
 | `/api/view/<name>` | POST | serve's `POST /v1/manage/<name>`, for the views in `VIEWS` |
 | `/api/commands/render` | POST | the result of `renderCommand` |
 
-## For pages (`static/`)
+## Pages (`static/`)
+
+`app.mjs` shows the nine views of the first phase, pages through them with the
+returned cursor, and offers approval, canary and activation commands. Rules for
+changes:
 
 - `/` is `static/index.html`. Other files are `/static/<name>`: one level,
   no leading dot, ending in `.html`, `.mjs`, `.js`, `.css` or `.svg`.
