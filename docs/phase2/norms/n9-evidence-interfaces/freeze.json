@@ -26,7 +26,7 @@
     {
       "id": "N9-gate0-registration-delta",
       "path": "gate0-registration.delta.json",
-      "sha256": "da08197f2e02b0befb88089d3293e7a9fd6ea2eb724e9a381c0cb253aa91d269",
+      "sha256": "b8d9408486b5c04f35fbdb481080fa006b06b66e5aed4c547b559411616029d7",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
@@ -421,7 +421,7 @@
       "target_path": "conformance-vectors/p0-9/evidence/dispatch-prior.json",
       "status": "candidate",
       "scope": "indexed",
-      "sha256": "873c69d69d0d8dfe54f96fd40c28a10e802c07a31235e7b8f893050f6576dcc0"
+      "sha256": "08dd1a311aeead11e28298d362688cffa91c19a15d8bc69469488837f5f962d0"
     },
     {
       "id": "N9-ledger-readout-prior-v",
