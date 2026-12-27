@@ -274,9 +274,11 @@ Este repositório é um **runtime e superfície de contratos**, não uma base de
 
 ---
 
-`spec_review: none`
+`spec_review: waived`
 
-Esta versão (v3.3.7) da especificação da fase 2 ainda não está em vigor: o manifesto que registra o seu nível de revisão aguarda a aprovação do owner. Até agora nenhuma pessoa a revisou.
+A especificação da fase 2 foi redigida por ferramentas de IA sob a direção do owner. Esta é a versão v3.3.7. Até o momento da vinculação, nenhuma pessoa a havia revisado: o owner não a leu nem olhou linhas avulsas dela, e ninguém mais o fez. A instrução do owner é que o texto finalizado não precisa voltar ao owner para aprovação item a item, que uma ferramenta de IA faça a verificação de aceitação e que a versão seja usada quando essa verificação for aprovada. A ferramenta que fez a verificação de aceitação não participou da redação do texto nem da sua conferência. A checagem, a segunda checagem e a aceitação final foram todas executadas por ferramentas de IA. `waived` registra a decisão do owner de não prever revisão humana para esta versão. Portanto, não conta como revisão do próprio autor nem como revisão independente de outra pessoa, e nenhuma outra versão pode receber essa marca. Os dois textos foram congelados pela última vez em 2026-12-27 20:12:43 UTC e a aceitação foi aprovada em 2026-12-27 21:02:33 UTC. O manifesto que registra este nível foi aprovado pelo owner em pessoa, em um comentário no GitHub.
+
+Cada mudança desta versão em relação à minuta anterior foi conferida por ferramentas de IA que não participaram da sua redação. Ninguém, nem pessoa nem ferramenta de IA, leu os dois documentos inteiros do começo ao fim. Os problemas conhecidos e ainda não corrigidos ficam para a próxima versão; quando seguir a redação atual levaria a uma implementação errada, o trabalho que ela rege não começa enquanto a regra não for esclarecida. Os detalhes estão no registro de aceitação.
 
 ## Licença
 

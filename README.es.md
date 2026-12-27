@@ -274,9 +274,11 @@ Este repositorio es un **entorno de ejecución y superficie de contratos**, no u
 
 ---
 
-`spec_review: none`
+`spec_review: waived`
 
-Esta versión (v3.3.7) de la especificación de la fase 2 todavía no está en vigor: el manifiesto que registra su nivel de revisión espera la aprobación del owner. Hasta ahora ninguna persona la ha revisado.
+La especificación de la fase 2 fue redactada por herramientas de IA bajo la dirección del owner. Esta es la versión v3.3.7. Hasta el momento de vincularla, ninguna persona la había revisado: el owner no la había leído ni había mirado filas sueltas de ella, y nadie más lo había hecho. La instrucción del owner es que el texto finalizado no tiene que volver al owner para aprobarse punto por punto, que una herramienta de IA haga la verificación de aceptación y que la versión se use una vez superada esa verificación. La herramienta que hizo la verificación de aceptación no participó en la redacción del texto ni en su comprobación. La comprobación, la segunda comprobación y la aceptación final las realizaron íntegramente herramientas de IA. `waived` indica la decisión del owner de no prever revisión humana para esta versión. Por tanto, no cuenta como revisión del propio autor ni como revisión independiente de otra persona, y ninguna otra versión puede llevar esta marca. Los dos textos se congelaron por última vez el 2026-12-27 20:12:43 UTC y la aceptación se superó el 2026-12-27 21:02:33 UTC. El manifiesto que registra este nivel fue aprobado por el owner en persona, con un comentario en GitHub.
+
+Cada cambio de esta versión respecto del borrador anterior fue comprobado por herramientas de IA que no participaron en su redacción. Nadie, ni persona ni herramienta de IA, ha leído los dos documentos enteros de principio a fin. Los problemas conocidos que aún no se han corregido quedan para la próxima versión; cuando seguir la redacción actual llevaría a una implementación errónea, el trabajo que regula no empieza hasta que la regla quede clara. Los detalles están en el acta de aceptación.
 
 ## Licencia
 

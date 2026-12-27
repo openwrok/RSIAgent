@@ -274,9 +274,11 @@ Dieses Repository ist eine **Laufzeit- und Vertragsschicht** — keine Codebasis
 
 ---
 
-`spec_review: none`
+`spec_review: waived`
 
-Diese Fassung (v3.3.7) der Spezifikation der Phase 2 ist noch nicht in Kraft: Das Manifest, das ihre Prüfstufe festhält, wartet auf die Freigabe durch den owner. Bisher hat kein Mensch sie geprüft.
+Die Spezifikation der Phase 2 wurde von KI-Werkzeugen nach Anweisung des owner entworfen. Diese Fassung ist v3.3.7. Bis zur Bindung hatte kein Mensch sie geprüft: Der owner hat sie weder gelesen noch einzelne Zeilen daraus angesehen, und auch sonst niemand. Die Anweisung des owner lautet, dass der fertige Text nicht Punkt für Punkt erneut dem owner zur Freigabe vorgelegt werden muss, dass ein KI-Werkzeug die Abnahme vornimmt und dass die Fassung nach bestandener Abnahme verwendet werden darf. Das Werkzeug, das die Abnahme vorgenommen hat, war weder am Entwurf noch an dessen Prüfung beteiligt. Prüfung, Nachprüfung und Abnahme wurden sämtlich von KI-Werkzeugen ausgeführt. `waived` hält die Entscheidung des owner fest, für diese Fassung auf eine Prüfung durch Menschen zu verzichten. Das gilt daher weder als Prüfung durch den Verfasser noch als unabhängige Prüfung durch eine andere Person, und keine andere Fassung darf so gekennzeichnet werden. Die beiden Texte wurden zuletzt am 2026-12-27 20:12:43 UTC eingefroren, und die Abnahme wurde am 2026-12-27 21:02:33 UTC bestanden. Das Manifest, das diese Stufe festhält, wurde vom owner persönlich in einem Kommentar auf GitHub freigegeben.
+
+Jede Änderung dieser Fassung gegenüber dem vorigen Entwurf wurde von KI-Werkzeugen geprüft, die nicht am Entwurf beteiligt waren. Die beiden Dokumente hat niemand vollständig von Anfang bis Ende gelesen, weder ein Mensch noch ein KI-Werkzeug. Bekannte, noch nicht behobene Probleme bleiben der nächsten Fassung vorbehalten; wo das Befolgen des jetzigen Wortlauts zu einer falschen Implementierung führen würde, beginnen die davon geregelten Arbeiten erst, wenn die Regel geklärt ist. Einzelheiten stehen im Abnahmeprotokoll.
 
 ## Lizenz
 

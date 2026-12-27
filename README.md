@@ -272,9 +272,11 @@ This repository is a **runtime and contract surface**, not a model-weight traini
 
 ---
 
-`spec_review: none`
+`spec_review: waived`
 
-This version of the phase-2 specification (v3.3.7) is not yet in effect: the manifest that records its review level is waiting for the owner's approval. So far no human has reviewed it.
+The phase-2 specification was drafted by AI tools under the owner's direction. This version is v3.3.7. Up to the time it was bound, no human had reviewed it: the owner neither read it nor sampled rows from it, and nobody else did. The owner's instruction was that the finalized text need not go back to the owner item by item for sign-off, that an AI tool carry out the acceptance check, and that the version be used once that check passed. The tool that carried out the acceptance check took no part in drafting or checking the text. The checking, the re-checking and the acceptance check were each carried out by AI tools. `waived` records the owner's decision to go without human review for this version. It therefore counts neither as a review by the author nor as a review by an independent person, and no other version may carry it. The two texts were last frozen at 2026-12-27 20:12:43 UTC and the acceptance check passed at 2026-12-27 21:02:33 UTC. The manifest that records this level was approved by the owner in person, in a comment on GitHub.
+
+Every change in this version relative to the previous draft was checked by AI tools that took no part in drafting it. Nobody, human or AI, has read the two documents in full from beginning to end. Known problems remain and are left for the next version; where following the current wording would lead to a wrong implementation, the work it governs will not start until the rule has been settled. The details are in the acceptance record.
 
 ## License
 

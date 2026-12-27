@@ -274,9 +274,11 @@ Ce dépôt constitue un **runtime et une surface contractuelle**, non une base d
 
 ---
 
-`spec_review: none`
+`spec_review: waived`
 
-Cette version (v3.3.7) de la spécification de la phase 2 n’est pas encore en vigueur : le manifeste qui consigne son niveau de relecture attend l’approbation de l’owner. Jusqu’ici, aucune personne ne l’a relue.
+La spécification de la phase 2 a été rédigée par des outils d’IA sous la direction de l’owner. Il s’agit de la version v3.3.7. Jusqu’à son rattachement, aucune personne ne l’avait relue : l’owner ne l’avait ni lue ni consultée, pas même par quelques lignes prises au hasard, et personne d’autre non plus. La consigne de l’owner est que le texte finalisé n’a pas à lui être resoumis point par point pour approbation, qu’un outil d’IA effectue la recette et que la version soit utilisée une fois celle-ci réussie. L’outil qui a effectué la recette n’a participé ni à la rédaction du texte ni à sa vérification. La vérification, la seconde vérification et la recette finale ont toutes été exécutées par des outils d’IA. `waived` consigne la décision de l’owner de ne pas prévoir de relecture humaine pour cette version. Il ne s’agit donc ni d’une relecture par l’auteur ni d’une relecture indépendante par un tiers, et aucune autre version ne peut porter cette mention. Les deux textes ont été figés pour la dernière fois le 2026-12-27 20:12:43 UTC et la recette a été passée le 2026-12-27 21:02:33 UTC. Le manifeste qui consigne ce niveau a été approuvé par l’owner en personne, par un commentaire sur GitHub.
+
+Chaque modification de cette version par rapport au projet précédent a été vérifiée par des outils d’IA n’ayant pas participé à sa rédaction. Personne, ni humain ni outil d’IA, n’a lu les deux documents en entier du début à la fin. Les problèmes connus et non encore corrigés sont reportés à la version suivante ; lorsque suivre le libellé actuel conduirait à une implémentation erronée, les travaux qu’il régit ne commencent pas tant que la règle n’est pas clarifiée. Les détails figurent dans le compte rendu de recette.
 
 ## Licence
 
