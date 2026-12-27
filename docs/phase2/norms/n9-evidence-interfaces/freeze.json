@@ -538,7 +538,7 @@
     },
     {
       "id": "N9-P2",
-      "reason": "簇池公开摘要文件（rsia.cluster_pool_digest.v1）的结构定义未入本包；字段条文已给出，只差机器可读定义。最晚在 plan2:P0-7 关闭前定，由承接任务的实现 PR 给出，合入前定",
+      "reason": "簇池公开摘要文件（rsia.cluster_pool_digest.v1）的结构定义未入本包；字段条文已给出，只差机器可读定义。最晚在 plan2:P0-7 关闭前定，由承接任务的实现 PR 给出（结构定义文件经集成窗口提交），合入前定",
       "blocked_by": "任务 plan2:P0-7；验收 plan2:G0-04",
       "scope": "extra"
     }

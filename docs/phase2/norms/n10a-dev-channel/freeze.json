@@ -597,6 +597,21 @@
       ],
       "handled_as": "提交返回 409 source_revoked；作业落点照旧",
       "resolution": "determined"
+    },
+    {
+      "id": "N10A-Q19",
+      "anchors": [
+        "plan2:AM-53",
+        "plan2:D-122",
+        "plan2:A3-11"
+      ],
+      "question": "重核不成立、按零技能基线返回时，应答是否还带 dev_channel_unverified，未写明",
+      "readings": [
+        "不带",
+        "带"
+      ],
+      "handled_as": "不带（这次没有装载候选）",
+      "resolution": "not_frozen"
     }
   ]
 }

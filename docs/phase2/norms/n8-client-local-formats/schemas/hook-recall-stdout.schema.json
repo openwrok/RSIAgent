@@ -5,6 +5,7 @@
     "plan2:D-115",
     "plan2:AM-55"
   ],
+  "x-note": "只约束本命令的输出；字节写法未定，向量按值比较。",
   "type": "object",
   "additionalProperties": false,
   "required": [
