@@ -188,33 +188,35 @@
   ],
   "skill_limit": [
     {
-      "utf16_units": 9500,
+      "utf16_units": 4400,
       "emitted": true,
       "error_class": null
     },
     {
-      "utf16_units": 9501,
+      "utf16_units": 4401,
       "emitted": false,
-      "error_class": "skill_exceeds_hook_limit"
+      "error_class": "skill_exceeds_hook_limit",
+      "memory_still_emitted": true,
+      "delivered_parts_has_skills": false
     }
   ],
   "utf16_cases": [
     {
       "unit": "中",
-      "repeat": 9500,
-      "utf16_units": 9500,
+      "repeat": 4400,
+      "utf16_units": 4400,
       "emitted": true
     },
     {
       "unit": "😀",
-      "repeat": 4750,
-      "utf16_units": 9500,
+      "repeat": 2200,
+      "utf16_units": 4400,
       "emitted": true
     },
     {
       "unit": "😀",
-      "repeat": 4751,
-      "utf16_units": 9502,
+      "repeat": 2201,
+      "utf16_units": 4402,
       "emitted": false
     }
   ]

@@ -220,7 +220,7 @@
               "const": "clock_regressed"
             }
           },
-          "x-note": "现行封装，表外"
+          "x-note": "现行封装"
         },
         {
           "type": "object",

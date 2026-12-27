@@ -165,6 +165,22 @@
                 "const": "revoked"
               }
             }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "state"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "state": {
+                "const": "unreadable"
+              }
+            }
           }
         ],
         "x-note": "已撤判定依据见 OQ-26"
@@ -179,7 +195,8 @@
       "type": "integer"
     },
     "truncated": {
-      "type": "boolean"
+      "type": "boolean",
+      "x-note": "链没列全时为 true：超过 200 项、其余发布还有未读行，或沿线因某项读不出而接不下去"
     },
     "memory_policy_enablement": {
       "oneOf": [

@@ -166,7 +166,14 @@
           "over_max_bytes": "view_bound_exceeded"
         },
         "next_cursor": null
-      }
+      },
+      "conflict_409": {
+        "code": "conflict",
+        "when": "见 operations.json",
+        "empty_page_or_omit_item": false,
+        "compares_revocation_watermark": false
+      },
+      "revoked_judged_by": "以候选为根的撤权两段判定"
     },
     {
       "name": "view.releases.chain",
@@ -201,7 +208,51 @@
       "envelope_extra_required": [
         "pointer",
         "uncertified"
-      ]
+      ],
+      "walk": {
+        "start": "指针的现任发布",
+        "follow": "expected_parent_release_id，按主键逐个读，到 null 止",
+        "then": "同一 profile_id 的其余发布",
+        "then_order": [
+          {
+            "key": "expected_pointer_epoch",
+            "dir": "desc"
+          },
+          {
+            "key": "id",
+            "dir": "asc"
+          }
+        ],
+        "then_source": {
+          "table": "objects",
+          "key_range": [
+            "namespace",
+            "kind='release'"
+          ],
+          "read_order": "id asc",
+          "max_rows": 1000,
+          "schema_version": "rsia.persistent_release.v1"
+        },
+        "no_active_release": "只列其余发布",
+        "truncated_when_unread_rows": true
+      },
+      "unreadable_stub": {
+        "keys": [
+          "id",
+          "state"
+        ],
+        "state": "unreadable",
+        "applies_to": "链内任一发布，含现任",
+        "pointer_still_returned": true,
+        "when_next_link_unknown": "沿线部分到此结束并置 truncated，别的发布仍全部列出",
+        "unreadable_epoch_sorts": "last"
+      },
+      "conflict_409": {
+        "code": "conflict",
+        "when": "见 operations.json",
+        "compares_revocation_watermark": false
+      },
+      "revoked_judged_by": "以候选为根的撤权两段判定"
     },
     {
       "name": "view.reports.list",
@@ -264,7 +315,24 @@
       "item_max_bytes": 456704,
       "request_schema": "schemas/view.skills.list.request.schema.json",
       "response_schema": "schemas/view.skills.list.response.schema.json",
-      "scope": "extra"
+      "scope": "extra",
+      "read": {
+        "start": "profile_id 的指针（无 run 快照）",
+        "path": [
+          "指针（核身份与内容见证）",
+          "现任发布（状态 Active）",
+          "候选",
+          "包摘要（对照指针里记的 active_bundle_digest）"
+        ],
+        "empty_page_when": [
+          "没有指针",
+          "没有现任发布"
+        ],
+        "revocation_check": "以候选为根，先查根再查上游闭包，排在水位比较之前",
+        "conflict_409": "见 operations.json",
+        "uses_skill_fts": false
+      },
+      "revoked_output": "revoked_stub，id 为候选 id"
     },
     {
       "name": "view.skills.search",
@@ -297,7 +365,35 @@
       "request_schema": "schemas/view.skills.search.request.schema.json",
       "response_schema": null,
       "response_pending": "N7-P2",
-      "scope": "extra"
+      "scope": "extra",
+      "read": {
+        "start": "profile_id 的指针（无 run 快照）",
+        "path": [
+          "指针（核身份与内容见证）",
+          "现任发布（状态 Active）",
+          "候选",
+          "包摘要（对照指针里记的 active_bundle_digest）"
+        ],
+        "empty_page_when": [
+          "没有指针",
+          "没有现任发布"
+        ],
+        "revocation_check": "以候选为根，先查根再查上游闭包，排在水位比较之前",
+        "conflict_409": "见 operations.json",
+        "uses_skill_fts": false
+      },
+      "revoked_output": "不输出该项",
+      "score": {
+        "type": "integer",
+        "minimum": 1,
+        "definition": "查询与 content 两个词元集合的交集大小",
+        "tokenizer": "同 search_tokens，但不限 128 个",
+        "fields": [
+          "content"
+        ],
+        "zero": "不输出",
+        "query_without_tokens": "空页"
+      }
     },
     {
       "name": "view.jobs.list",
