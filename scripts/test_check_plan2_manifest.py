@@ -16,6 +16,7 @@ import gen_ledger
 import gen_plan2_manifest as generator
 import owner_approval as oa
 import plan2_manifest_lib as lib
+import validate_budget_authorization as budget
 from test_owner_approval import FakeGitHub, git
 
 REVIEWER = 4242
@@ -189,6 +190,23 @@ class ManifestTest(Base):
         manifest["files"].append(dict(manifest["files"][0], name="third.md", sha256="1" * 64))
         self.write(manifest)
         self.assertEqual(self.check(bodies=False)[0], 1)
+
+    def test_the_optional_flagship_key(self):
+        manifest = self.generate()
+        self.assertNotIn(lib.OPTIONAL_KEY, manifest)
+        for legal in ([], ["B-01"], sorted(lib.FLAGSHIP_LINES)):
+            self.write(dict(manifest, **{lib.OPTIONAL_KEY: legal}))
+            code, text = self.check()
+            self.assertEqual(code, 0, text)
+        for refused in (["B-02"], ["B-01", "B-01"], "B-01", {"B-01": 1}, None, [1], [["B-01"]]):
+            self.write(dict(manifest, **{lib.OPTIONAL_KEY: refused}))
+            self.assertEqual(self.check(bodies=False)[0], 1, refused)
+        self.write(dict(manifest, **{lib.OPTIONAL_KEY: ["B-01"], "extra_object": {}}))
+        self.assertEqual(self.check(bodies=False)[0], 1)
+
+    def test_the_flagship_lines_are_the_budget_validators(self):
+        self.assertEqual(lib.OPTIONAL_KEY, budget.FLAGSHIP_MANIFEST_KEY)
+        self.assertEqual(lib.FLAGSHIP_LINES, budget.FLAGSHIP_LINES)
 
     def test_shape_errors_are_refused(self):
         manifest = self.generate()

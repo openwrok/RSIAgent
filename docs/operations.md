@@ -60,6 +60,7 @@ cargo test -p evo-core --locked --test support_scope
 - CI runs `scripts/check_plan2_manifest.py`: the manifest's format, and that each `plan2:` clause id written in a tracked file is in its `clauses`. It cannot see the documents.
 - Someone who holds the documents runs `scripts/check_plan2_manifest.py --first <path> --second <path>`; exit status 0 means every digest agrees.
 - `scripts/gen_plan2_manifest.py --first <path> --second <path> --review <file>` writes the manifest. The review file stays outside the repository; its keys are listed at the top of the script.
+- One key is optional: `budget_flagship_lines`, a list of distinct budget lines among B-01, B-07, B-09, B-12 and B-14. Absent means empty; the generator does not write it. Any other extra key is refused.
 - A changed manifest needs a new approval, see below. After writing it, run `scripts/gen_ledger.py` again.
 
 ## Owner approval

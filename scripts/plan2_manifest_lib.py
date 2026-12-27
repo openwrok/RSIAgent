@@ -23,6 +23,10 @@ from plan2_independent_review import MANIFEST_PATH, ManifestError, parse_json
 SCHEMA = "rsia.plan2_manifest.v1"
 V47_SHA256 = "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df"
 TOP_KEYS = ("schema", "plan2_version", "v47_sha256", "files", "clauses", "succession", "review")
+# The one optional key (plan2:D-91): absent means the same as an empty list. The names are the
+# budget validator's FLAGSHIP_LINES; a test holds the two sets equal.
+OPTIONAL_KEY = "budget_flagship_lines"
+FLAGSHIP_LINES = frozenset({"B-01", "B-07", "B-09", "B-12", "B-14"})
 # Neutral names: the documents' own file names would be caught by the private-reference check.
 DEFAULT_FILE_NAMES = ("plan2-00.md", "plan2-01.md")
 ACCEPTANCE_PREFIXES = ("A0A", "G0", "MT", "A1", "H1", "H2", "H3", "B0", "A2", "A3", "A4", "LC")
@@ -188,9 +192,22 @@ def check_review(value: object) -> None:
         raise ManifestError("an independent reviewer cannot be the owner")
 
 
+def check_flagship_lines(value: object) -> None:
+    if (
+        not isinstance(value, list)
+        or not all(type(line) is str and line in FLAGSHIP_LINES for line in value)
+        or len(set(value)) != len(value)
+    ):
+        raise ManifestError(f"{OPTIONAL_KEY} must list distinct lines among {', '.join(sorted(FLAGSHIP_LINES))}")
+
+
 def check_format(manifest: object) -> None:
     """Everything that can be checked without the two documents."""
-    top = _keys(manifest, TOP_KEYS, "the manifest")
+    required = manifest
+    if isinstance(manifest, dict) and OPTIONAL_KEY in manifest:
+        check_flagship_lines(manifest[OPTIONAL_KEY])
+        required = {key: value for key, value in manifest.items() if key != OPTIONAL_KEY}
+    top = _keys(required, TOP_KEYS, "the manifest")
     if top["schema"] != SCHEMA:
         raise ManifestError("unknown schema")
     if not isinstance(top["plan2_version"], str) or not re.fullmatch(r"v\d+(\.\d+)+", top["plan2_version"]):
