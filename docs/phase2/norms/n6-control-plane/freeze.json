@@ -351,6 +351,11 @@
       "id": "output-contract-text",
       "reason": "固定文字未给出",
       "blocked_by": "任务 plan2:H-2（常量 OUTPUT_CONTRACT_V1）；验收 plan2:H2-13"
+    },
+    {
+      "id": "ranking-contract-text",
+      "reason": "排序输出契约 RANKING_CONTRACT_V1 的固定文字未给出",
+      "blocked_by": "任务 plan2:H-2（常量 RANKING_CONTRACT_V1）；验收 plan2:H2-05、plan2:H2-09"
     }
   ],
   "open_questions": [

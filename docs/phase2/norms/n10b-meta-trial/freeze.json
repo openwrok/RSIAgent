@@ -311,7 +311,7 @@
     {
       "id": "n10b-post-check",
       "path": "post-check.json",
-      "sha256": "5e1539362422c3344207bb98f1db348906c66ed91b72f0f66f60bdd313c42d78",
+      "sha256": "57b7f658d1fee3fe7c934098f488636cc9ec78e7e40aaf1abe20448dc0515d67",
       "anchors": [
         "plan2:RV-163",
         "plan2:RV-166",
@@ -325,7 +325,7 @@
     {
       "id": "n10b-exploration-step-cases",
       "path": "vectors/exploration-step-cases.json",
-      "sha256": "55d10575dc57c238f36003d0c8184366e13dd01a8f7e4393a471ef9dabfc9fa2",
+      "sha256": "58d65df3ff24da26ab31dd0e27e7dbb96c15c3fa8b313508f77e0e0b608d30e2",
       "anchors": [
         "plan2:D-123",
         "plan2:A4-08",

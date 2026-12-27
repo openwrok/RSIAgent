@@ -122,5 +122,78 @@
     "separator_count": 2,
     "total_utf16_units": 9907,
     "max_utf16_units": 10000
+  },
+  "wrapper_cases": {
+    "schema": "schemas/hook-recall-stdout.schema.json",
+    "note": "按 JSON 值比较；键序与空白的字节写法未定",
+    "valid": [
+      {
+        "name": "claude-code",
+        "tool": "claude-code",
+        "context": "<rsia_skill_context watermark=\"rsia-derived:47e8b9898b9c80da0ede4292ef00d6122d582055a59f2b2c61c3141475ae5afc\">\nfake skill body\n</rsia_skill_context>",
+        "stdout_json": {
+          "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": "<rsia_skill_context watermark=\"rsia-derived:47e8b9898b9c80da0ede4292ef00d6122d582055a59f2b2c61c3141475ae5afc\">\nfake skill body\n</rsia_skill_context>"
+          }
+        }
+      },
+      {
+        "name": "codex",
+        "tool": "codex",
+        "context": "<rsia_skill_context watermark=\"rsia-derived:47e8b9898b9c80da0ede4292ef00d6122d582055a59f2b2c61c3141475ae5afc\">\nfake skill body\n</rsia_skill_context>",
+        "stdout_json": {
+          "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": "<rsia_skill_context watermark=\"rsia-derived:47e8b9898b9c80da0ede4292ef00d6122d582055a59f2b2c61c3141475ae5afc\">\nfake skill body\n</rsia_skill_context>"
+          }
+        }
+      },
+      {
+        "name": "gemini-cli",
+        "tool": "gemini-cli",
+        "context": "<rsia_skill_context watermark=\"rsia-derived:47e8b9898b9c80da0ede4292ef00d6122d582055a59f2b2c61c3141475ae5afc\">\nfake skill body\n</rsia_skill_context>",
+        "stdout_json": {
+          "hookSpecificOutput": {
+            "hookEventName": "BeforeAgent",
+            "additionalContext": "<rsia_skill_context watermark=\"rsia-derived:47e8b9898b9c80da0ede4292ef00d6122d582055a59f2b2c61c3141475ae5afc\">\nfake skill body\n</rsia_skill_context>"
+          }
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "name": "unknown_event_name",
+        "stdout_json": {
+          "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": "<rsia_skill_context watermark=\"rsia-derived:47e8b9898b9c80da0ede4292ef00d6122d582055a59f2b2c61c3141475ae5afc\">\nfake skill body\n</rsia_skill_context>"
+          }
+        }
+      },
+      {
+        "name": "missing_context",
+        "stdout_json": {
+          "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit"
+          }
+        }
+      },
+      {
+        "name": "context_outside_wrapper",
+        "stdout_json": {
+          "additionalContext": "<rsia_skill_context watermark=\"rsia-derived:47e8b9898b9c80da0ede4292ef00d6122d582055a59f2b2c61c3141475ae5afc\">\nfake skill body\n</rsia_skill_context>"
+        }
+      },
+      {
+        "name": "empty_context",
+        "stdout_json": {
+          "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": ""
+          }
+        }
+      }
+    ]
   }
 }

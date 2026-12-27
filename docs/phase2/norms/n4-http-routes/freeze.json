@@ -215,7 +215,7 @@
     {
       "id": "N4-schema-prepare-v2.response",
       "path": "schemas/prepare-v2.response.schema.json",
-      "sha256": "93d4001b4364bd24e1563946dfe0b110b43a988101b53449228233bcb387e4b4",
+      "sha256": "c73de105b521a5b8be7f232b14063a2b20fbaca0886bf5caf6795643941f2052",
       "anchors": [
         "plan2:AM-12",
         "plan2:AM-54",

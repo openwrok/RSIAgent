@@ -114,7 +114,7 @@
         "plan2:D-123",
         "plan2:D-98"
       ],
-      "given": "不属于元实验流程的世界，父包是启用中的开发候选、带血缘，来源选择只含本步来源；配置投影评测器；失败批与成功批各一；夹具使候选得分严格高于父包",
+      "given": "世界不在元实验流程内；父包是启用中的开发候选、带血缘，来源选择只含本步来源；配置投影评测器；失败批与成功批各一；夹具使候选得分严格高于父包",
       "action": "推进一步",
       "expect": {
         "result": "本步带候选结束且节点可信；两次付费调用登记的来源都取自本步控制，一个不少",
@@ -167,7 +167,7 @@
         "plan2:D-123",
         "plan2:D-98"
       ],
-      "given": "不属于元实验流程的世界，父包是启用中的第 2 代候选，血缘来源都未撤；配置投影评测器；失败批与成功批各一；夹具使候选得分严格高于父包",
+      "given": "世界不在元实验流程内；父包是启用中的第 2 代候选，血缘来源都未撤；配置投影评测器；失败批与成功批各一；夹具使候选得分严格高于父包",
       "action": "推进一步，产出第 3 代",
       "expect": {
         "result": "本步带候选结束且节点可信",
@@ -284,7 +284,7 @@
       "rules": [
         "plan2:D-123"
       ],
-      "given": "本步终态为 TerminalCandidate、观察门可信、包摘要相符",
+      "given": "本步以 TerminalCandidate 结束，观察门判为可信，包摘要也对得上",
       "action": "在节点提交与暂存之间杀进程后恢复",
       "expect": {
         "result": "节点、派发终态与暂存候选同在或同无",
@@ -380,7 +380,7 @@
       "expect": {
         "result": "不再派发第 2 次调用；派发终态类沿用现行 exploration_source_closure_changed_after_dispatch，不用 source_revoked 或 revoke_watermark_changed；世界作废；作业以何状态结束 pending",
         "paid_calls": 1,
-        "writes": "已派发的照常结算；节点记 usage_uncertain、证据 not_observed，不暂存候选"
+        "writes": "派发过的调用仍然结算；节点标 usage_uncertain，证据标 not_observed；候选不暂存"
       },
       "source": "第 9 节：「推进中撤权（血缘或无关来源）」",
       "task": "plan2:P2-10",
@@ -616,7 +616,7 @@
       "given": "元实验之外的世界（元实验最深到第 3 代）；用多线程运行时和默认栈大小（环境里不放 RUST_MIN_STACK），debug、release 各测；每步取满 16 个来源，并起来 256 个",
       "action": "经 exploration.step 走 Widen、Deepen 各一步；另读一次第 16 代候选（启用后送达与包凭证复核）",
       "expect": {
-        "result": "第 15 代作父包通过；第 16 代作父包返 409 lineage_limit_exceeded，details.limit_name 为 lineage_depth；两种构建都不溢出",
+        "result": "父包为第 15 代时通过，为第 16 代时返 409 lineage_limit_exceeded，details.limit_name 为 lineage_depth；两种构建都不溢出",
         "paid_calls": "被拒时 0，其余不断言",
         "writes": "被拒时零写入、零预留"
       },

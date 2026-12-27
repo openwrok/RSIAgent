@@ -420,7 +420,7 @@
     {
       "id": "N10C-def-commands",
       "path": "commands.json",
-      "sha256": "75e6cf2c70d576edd41181ecc2edc6d92fc7e7eda9fd0e02afcb8f71945f615f",
+      "sha256": "eb023c243a4d81918c454465c915bbf8faf8bf11f0aeab51dc5ed7e8d7a4c02e",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -819,6 +819,20 @@
       ],
       "handled_as": "随外部服务，capacity 填 external_services",
       "resolution": "determined"
+    },
+    {
+      "id": "n10c-q25",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "prepare_execution 的采样许可核对不过时，details.state 取哪个值",
+      "readings": [
+        "另设专用值",
+        "按原因取已有的值"
+      ],
+      "handled_as": "按原因取已有的值，不新增：V1、V2 写法取 ticket_unfinishable，记录损坏取 registration_chain_broken",
+      "resolution": "ruled",
+      "ruling": "N10C-P1"
     }
   ]
 }

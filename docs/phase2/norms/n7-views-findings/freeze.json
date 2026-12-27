@@ -659,7 +659,7 @@
     {
       "id": "N7-views",
       "path": "views.json",
-      "sha256": "0f5ae48a4d6de1eff02a7b57f2f9d751f22db1905325a068cc6a3aad7906e3bd",
+      "sha256": "212e3c7ef4e9aa34f789abbe0b601d40629c6769cd3b8d670074d5839a398aac",
       "anchors": [
         "plan2:AM-27",
         "plan2:AM-54",
@@ -712,6 +712,11 @@
       "id": "N7-summary-templates",
       "reason": "各 kind 的 summary 模板表",
       "blocked_by": "任务 plan2:H-3；验收 plan2:H3-02"
+    },
+    {
+      "id": "N7-findings-queries",
+      "reason": "观察哨各检查项的查询语句本包不收，只收读法与索引名（findings-kinds.json）。它不属 plan2:P0-9 的关闭判据：判据没有列它，plan2:H3-03 核的是实现所写语句合不合读法。规范另有一处提到语句会随 plan2:P0-9 写进正文，现正文没有；这处不一致留待下一版处理，正文不改。语句由承接 plan2:H-3 的实现 PR 给出，合入前定，随 plan2:H3-03 验收。",
+      "blocked_by": "任务 plan2:H-3；验收 plan2:H3-03"
     }
   ],
   "open_questions": [
