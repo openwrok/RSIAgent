@@ -58,7 +58,6 @@ impl Planted {
             std::env::temp_dir().join(format!("rsia-cp-cmd-{}-{number}", std::process::id()));
         let root = base.join("work");
         repository(&root);
-        fs::create_dir_all(base.join("tmp")).unwrap();
         Planted { base, root }
     }
 
@@ -86,7 +85,6 @@ impl Planted {
             .args(&args[1..])
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("TMPDIR", self.base.join("tmp"))
             .env("RSIA_CHECKPOINT_STATE_DIR", self.base.join("state"))
             .envs(env.iter().copied())
             .stdin(Stdio::null())
@@ -431,16 +429,27 @@ fn an_unchanged_filtered_file_is_stored_as_it_is_on_disk() {
 
 /// Waits for the tool's temporary directory, then does `act`: something that
 /// keeps running while a capture does.
-/// Does `act` once the tool has made its temporary directory, which is under
-/// the `TMPDIR` the runs here are given.
+/// Does `act` once the tool has made a temporary directory, which is under the
+/// state directory the runs here are given.
 fn during_a_capture(
     repo: &Planted,
     act: impl FnOnce() + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
-    let temporary = repo.base.join("tmp");
+    let state = repo.base.join("state");
     std::thread::spawn(move || {
         for _ in 0..200_000 {
-            if fs::read_dir(&temporary).unwrap().next().is_some() {
+            let started = fs::read_dir(&state)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|worktree| {
+                    fs::read_dir(worktree.path().join("tmp"))
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .any(|e| e.path().is_dir())
+                });
+            if started {
                 return act();
             }
             std::thread::sleep(std::time::Duration::from_micros(100));
@@ -863,4 +872,77 @@ fn a_recorded_pre_is_not_replaced() {
     ];
     let (code, out) = repo.run(&args, &[]);
     assert_eq!(code, 11, "{out}");
+}
+
+/// Where a worktree's temporary directories go.
+fn temporary(repo: &Planted) -> PathBuf {
+    let entry = fs::read_dir(repo.base.join("state"))
+        .unwrap()
+        .next()
+        .unwrap();
+    entry.unwrap().path().join("tmp")
+}
+
+/// The system's temporary directory is where many sandboxes let a contained
+/// program write.
+#[test]
+fn the_systems_temporary_directory_is_not_used() {
+    let repo = Planted::new();
+    let inside = repo.root.display().to_string();
+    let args = [
+        "capture-pre",
+        "--run-id",
+        "r",
+        "--step-key",
+        "s",
+        "--turn",
+        "0",
+    ];
+    let (code, out) = repo.run(&args, &[("TMPDIR", &inside)]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(gaps(&out), Vec::<&str>::new());
+}
+
+#[test]
+fn what_a_killed_run_left_is_removed_by_the_next_one() {
+    let repo = Planted::new();
+    capture(&repo, "capture-pre", "0");
+    let left = temporary(&repo).join(format!("rsia-checkpoint-{}", "0".repeat(32)));
+    let other = temporary(&repo).join("rsia-checkpoint-notes");
+    for dir in [&left, &other] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("f"), b"x").unwrap();
+    }
+    // Held while another run is under way: nothing of its is taken.
+    let lock = fs::File::open(temporary(&repo).join("lock")).unwrap();
+    lock.lock_shared().unwrap();
+    capture(&repo, "capture-pre", "1");
+    assert!(left.exists());
+    lock.unlock().unwrap();
+    capture(&repo, "capture-pre", "2");
+    assert!(!left.exists(), "left behind");
+    assert!(other.exists(), "not a name the tool makes");
+}
+
+/// A repository that says it does not see the executable bit is not believed.
+#[test]
+fn an_executable_bit_is_seen_whatever_the_repository_says() {
+    let repo = Planted::new();
+    repo.set("core.filemode", "false");
+    let pre = capture(&repo, "capture-pre", "0");
+    fs::set_permissions(repo.root.join("a.t"), fs::Permissions::from_mode(0o755)).unwrap();
+    let post = capture(&repo, "capture-post", "0");
+    assert_ne!(post["tree_sha"], pre["tree_sha"]);
+}
+
+/// Nor one that says names differing in case are one, where they are two.
+#[test]
+fn a_second_spelling_of_a_name_is_seen_whatever_the_repository_says() {
+    let repo = Planted::new();
+    repo.set("core.ignorecase", "true");
+    let pre = capture(&repo, "capture-pre", "0");
+    fs::write(repo.root.join("A.T"), b"new\n").unwrap();
+    let post = capture(&repo, "capture-post", "0");
+    assert_ne!(post["tree_sha"], pre["tree_sha"]);
+    assert_eq!(repo.blob(&post["tree_sha"], "A.T"), "new");
 }
