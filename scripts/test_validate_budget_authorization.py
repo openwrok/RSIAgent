@@ -6442,6 +6442,54 @@ class MainHeadTests(_RepoCase):
         self.assertEqual([entry["valid"] for entry in report["files"]], [False, False])
         self.assertNotIn(True, [entry["effective"] for entry in report["files"]])
 
+    def flagship_and_successor(self) -> BudgetGitHub:
+        """An approved manifest, a flagship file and a series of two, all approved."""
+        github = self.git_repo({"schema": "plan2.manifest.v1", "budget_flagship_lines": ["B-07"]})
+        self.put(make_valid_doc(
+            "B-07", limit_usd_micros=1_093_440_000,
+            parts=[{"part": "canary", "limit_usd_micros": 13_440_000},
+                   {"part": "arms", "limit_usd_micros": 1_080_000_000}]))
+        self.b05_series([], settled=0, reserve=0)
+        self.commit()
+        self.approve_all(
+            github, "governance/plan2-manifest.json", "eval/budget/budget-auth-a2-l2.json", self.F1, self.F2)
+        return github
+
+    def test_every_approval_is_read_before_the_head_of_main(self) -> None:
+        github = self.flagship_and_successor()
+        events: list[str] = []
+        verify = vba.owner_approval.verify_file
+
+        def approval(root, commit, path):
+            events.append(path)
+            return verify(root, commit, path)
+
+        def gh(args):
+            if args[3] == BudgetGitHub.ENDPOINT:
+                events.append("head")
+            return github(args)
+
+        with patch.object(vba.owner_approval, "verify_file", approval), \
+                patch.object(vba.owner_approval, "_run_gh", gh):
+            self.assert_accepted(self.VERIFY)
+        self.assertEqual(events.count("head"), 1)
+        self.assertEqual(
+            sorted(events[: events.index("head")]),
+            sorted(["governance/plan2-manifest.json", "eval/budget/budget-auth-a2-l2.json", self.F1, self.F2]),
+        )
+        self.assertEqual(events[events.index("head") + 1 :], [])
+
+    def test_a_main_that_moves_while_approvals_are_read_releases_nothing(self) -> None:
+        github = self.approved()
+
+        def gh(args):
+            if args[3] != BudgetGitHub.ENDPOINT:
+                github.head = self.NEWER  # main moves once the first comment page is asked for
+            return github(args)
+
+        with patch.object(vba.owner_approval, "_run_gh", gh):
+            self.assert_not_released(self.STALE)
+
     def test_without_repo_root_a_stale_main_refuses(self) -> None:
         github = self.approved()
         path = [self.root / self.F1]
