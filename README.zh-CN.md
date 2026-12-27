@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="#快速安装与上手"><img src="https://img.shields.io/badge/%E4%B8%80%E5%9D%80%E5%AE%89%E8%A3%85-Agent%20Skill-f28c45?style=flat-square" alt="单地址全流程安装技能"></a>
-  <a href="#发行路线图与分阶段门禁"><img src="https://img.shields.io/badge/%E5%8F%91%E8%A1%8C-rsia--v1.0--kernel-149954?style=flat-square" alt="发行标签"></a>
+  <a href="#发行路线图与分阶段门禁"><img src="https://img.shields.io/badge/%E5%8F%91%E8%A1%8C-rsia--v1.0.1--kernel-149954?style=flat-square" alt="发行标签"></a>
   <a href="#核心架构双环认知与受控进化"><img src="https://img.shields.io/badge/%E6%9E%B6%E6%9E%84-%E5%8F%8C%E7%8E%AF%E8%AE%A4%E7%9F%A5%E4%B8%8E%E8%BF%9B%E5%8C%96-007ec6?style=flat-square" alt="核心架构"></a>
   <a href="#双层事实资产管线与版本演进链"><img src="https://img.shields.io/badge/%E6%95%B0%E6%8D%AE%E9%9D%A2-%E4%BA%8B%E5%AE%9E%E4%B8%8E%E8%B5%84%E4%BA%A7%E5%8F%8C%E5%B1%82%E7%AE%A1%E7%BA%BF-00897b?style=flat-square" alt="双层管线"></a>
   <a href="#自主程度阶梯b0l5"><img src="https://img.shields.io/badge/%E8%87%AA%E4%B8%BB%E9%98%B6%E6%A2%AF-B0--L5-2e7d32?style=flat-square" alt="B0-L5 自主阶梯"></a>
@@ -35,7 +35,7 @@
 
 **RSIAgent** 是基于 **Rust** 构建的独立受控递归自我改进运行时（Controlled Recursive Self-Improvement Runtime）。它将外部智能体的「在线业务执行」与「离线自我进化治理」彻底解耦：各类编码助手、通用智能体与可信宿主（如 Claude Code、Cursor、Codex、Antigravity、OpenCode 及自研业务 Agent）通过 **stdio MCP、本地 HTTP 与 CLI** 接入同一本地优先运行时与受控数据目录，在角色授权、预算边界与独立验收门禁下，实现**自主提出候选 → 预测后果 → 选择执行 → 从真实反馈中学习 → 跨代保留改进**的进化闭环。**你只需专注业务本身，无需为每个场景反复设计和打磨自我增强逻辑。**
 
-> **当前发行（2026-12-18）：** Stage A-0a 稳定标签 [`rsia-v1.0-kernel`](https://github.com/acosmi/RSIAgent/releases/tag/rsia-v1.0-kernel)（`97d4c050`）已正式签发，**4 条远端 GitHub Actions CI 全绿通过**（`Rust CI`、`Dependency audit`、`Non-Rust delivery`、`Offline build kit`），基线规范 **v4.7**（`6e0ef9e3...`）。机器验证台账：[docs/generated-ledger.md](docs/generated-ledger.md) · [reports/generated-ledger.json](reports/generated-ledger.json)。  
+> **当前发行（2026-12-26）：** Stage A-0a 稳定标签 [`rsia-v1.0.1-kernel`](https://github.com/openwrok/RSIAgent/releases/tag/rsia-v1.0.1-kernel)（`e96a11bf`）已发行，是对 `rsia-v1.0-kernel` 的订正版；发行提交上的 `Rust CI` 工作流通过。基线规范 **v4.7**（`6e0ef9e3...`）。机器验证台账：[docs/generated-ledger.md](docs/generated-ledger.md) · [reports/generated-ledger.json](reports/generated-ledger.json)。上一版发行：[`rsia-v1.0-kernel`](https://github.com/acosmi/RSIAgent/releases/tag/rsia-v1.0-kernel)（`97d4c050`）；不要退回它来做发布（见 [docs/known-limits.md](docs/known-limits.md)）。  
 > **显式边界声明：** `guarantee_tier: default_local_single_tenant` · `host_claims: none (reference_host_structural_only)` · `review_independence: ci_isolated_single_author` · `effect: not_claimed`。一期内核封板不等于外部真实宿主认证通过（Stage A-0b）、实测大模型收益成立（Gate 0 / E14–E15）或二期动态记忆上线（`v2.0-memory`）。
 
 ---
@@ -44,7 +44,7 @@
 
 ### 1. 一址全流程安装技能（推荐：发给 AI 智能体自动走完）
 
-把下面这**一个地址**发给你的智能体（**Antigravity、Claude Code、Cursor、Codex、OpenCode** 等），即可自动带你完成：环境预检 → 精确 `1.98.1` 工具链 → 检出 `rsia-v1.0-kernel` 标签 `--locked` 编译安装 → 创建 `0700` 私有数据目录 → 接入 stdio MCP 或本地 HTTP 守护进程 → 握手/探活自检与安全卸载：
+把下面这**一个地址**发给你的智能体（**Antigravity、Claude Code、Cursor、Codex、OpenCode** 等），即可自动带你完成：环境预检 → 精确 `1.98.1` 工具链 → 检出 `rsia-v1.0.1-kernel` 标签 `--locked` 编译安装 → 创建 `0700` 私有数据目录 → 接入 stdio MCP 或本地 HTTP 守护进程 → 握手/探活自检与安全卸载：
 
 ```text
 https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
@@ -56,7 +56,7 @@ https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent
 
 ```bash
 git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
-git checkout --detach rsia-v1.0-kernel
+git checkout --detach rsia-v1.0.1-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
 install -d -m 0700 ~/.local/share/rsiagent
@@ -210,6 +210,7 @@ RSIAgent 在默认档（`default_local_single_tenant`）下按严格证据门禁
 | 稳定标签 / 里程碑 | 阶段 | 当前状态 | 核心范围与硬退出门禁 |
 | --- | --- | --- | --- |
 | **`rsia-v1.0-kernel`** | **A-0a** | **已签发（`97d4c050`，4/4 远端 CI 全绿）** | 一期受控进化内核、冻结迁移 `0001..0008`、`pending_recheck = 0`、5 项容量项闭环、`HS01–HS04 / HS07 / HS08`、`V121–V123.a/b/c`、`/healthz` & `/v1/health`、机器台账与 CI 防漂移/RustSec 门禁（显式声明 `host_claims: none`、`R1: ci_isolated_single_author`）。 |
+| **`rsia-v1.0.1-kernel`** | **A-0a** | **已发行（`e96a11bf`，CI 通过）** | 对 v1.0 内核的订正；在发行提交上由 CI 重跑一期验证。见 [docs/known-limits.md](docs/known-limits.md)（`host_claims: none`、`effect: not_claimed`）。 |
 | **外部宿主认证** | **A-0b** | 下一步（2 周时限，不阻塞下游） | 真实外部宿主（如 Codex / Claude Code）实机联调与版本/二进制/能力面钉值认证（60 天陈旧告警 / 90 天硬过期）。 |
 | **前置价值证伪** | **Gate 0** | 下一步（二期启动前的硬性 Go/No-Go 闸门） | 真实模型同预算对照试验（`Mem-Min` vs `No-Mem-Matched`，硬上限 `$450`），预登记组序贯止损，达标才批准进入二期。 |
 | **`rsia-v2.0-memory`** | **A-1 / A-2** | 需先通过 Gate 0 | 默认档动态记忆底座（`0009`）、`PrepareV2`、独立运行时记忆槽、自然键作用域晋升、`rsia-checkpoint` 与万级种子确定性仿真（DST）。 |
@@ -246,7 +247,7 @@ RSIAgent 在默认档（`default_local_single_tenant`）下按严格证据门禁
 
 本项目并非上述论文或参考仓库的官方实现或完整复现。跨域通用性与循环进化是设计目标，实际支持范围和改进收益以独立验证结果为准。感谢相关研究者与社区贡献者。
 
-**当前已落地（Stage A-0a / `rsia-v1.0-kernel` 一期内核封板）：**
+**当前已落地（Stage A-0a / `rsia-v1.0.1-kernel` 一期内核封板）：**
 
 - 6 个 Rust workspace crate（`evo-core`、`evo-storage`、`evo-engine`、`evo-mcp`、`evo-http`、`rsia` CLI）全仓测试、格式化与 `clippy -D warnings` 全绿
 - 冻结一期 7 份 SQLite 迁移（`0001, 0002, 0004, 0005, 0006, 0007, 0008`；无 `0003`、未混入二期 `0009`）、单写者持久化、只读安全审阅通道、单一来源管理注册表、`§7.2.3` 只读三重修复门禁，以及全量 `CapacityItem` 容量闭环（零伪生产者）
