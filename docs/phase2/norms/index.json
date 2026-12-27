@@ -977,7 +977,8 @@
         "n10b-meta-trial/schemas/exploration-step-error-details.v1.schema.json",
         "n10b-meta-trial/post-check.json",
         "n10b-meta-trial/vectors/endpoint-comparison.json",
-        "n10b-meta-trial/vectors/world-context-signature.json"
+        "n10b-meta-trial/vectors/world-context-signature.json",
+        "n10b-meta-trial/vectors/exploration-step-cases.json"
       ],
       "status": "partial",
       "pending": [
@@ -987,7 +988,9 @@
         "n10b:compiler-derivation-vectors",
         "n10b:meta-stream-sampler-vector",
         "n10b:replay-score-recompute",
-        "n10b:meta-trial-capacity"
+        "n10b:meta-trial-capacity",
+        "n10b:exploration-step-untested",
+        "n10b:exploration-step-expected-gaps"
       ]
     },
     {
@@ -1617,6 +1620,28 @@
       "package": "n9-evidence-interfaces",
       "id": "N9-P1",
       "acceptance_note": "校验器单元测试"
+    },
+    {
+      "task": [
+        "P2-10"
+      ],
+      "acceptance": [
+        "A4-01",
+        "A4-06",
+        "A4-08"
+      ],
+      "package": "n10b-meta-trial",
+      "id": "exploration-step-untested"
+    },
+    {
+      "task": [
+        "P2-10"
+      ],
+      "acceptance": [
+        "A4-08"
+      ],
+      "package": "n10b-meta-trial",
+      "id": "exploration-step-expected-gaps"
     }
   ]
 }
