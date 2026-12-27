@@ -4,10 +4,11 @@
   "x-anchors": [
     "plan2:AM-57",
     "plan2:D-121",
+    "plan2:AM-32",
     "crates/evo-core/src/lib.rs:104@df5fc78",
     "crates/evo-engine/src/service.rs:689@df5fc78"
   ],
-  "x-note": "只表达新增拒收条件，其余按现行类型",
+  "x-note": "只表达新增拒收条件，其余按现行类型；回声标签条件只对会话轨迹",
   "type": "object",
   "properties": {
     "trace": {
@@ -33,6 +34,50 @@
             "reject": [
               "\u0085"
             ]
+          }
+        }
+      }
+    }
+  },
+  "if": {
+    "required": [
+      "record"
+    ],
+    "properties": {
+      "record": {
+        "type": "object",
+        "required": [
+          "parent_family"
+        ],
+        "properties": {
+          "parent_family": {
+            "const": "rsia-capture-sessions"
+          }
+        }
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "trace": {
+        "type": "object",
+        "properties": {
+          "excerpt": {
+            "not": {
+              "pattern": "[<＜][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][mMｍＭ][eEｅＥ][mMｍＭ][oOｏＯ][rRｒＲ][yYｙＹ][_＿][cCｃＣ][oOｏＯ][nNｎＮ][tTｔＴ][eEｅＥ][xXｘＸ][tTｔＴ]|[<＜][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][sSｓＳ][kKｋＫ][iIｉＩ][lLｌＬ][lLｌＬ][_＿][cCｃＣ][oOｏＯ][nNｎＮ][tTｔＴ][eEｅＥ][xXｘＸ][tTｔＴ]|[<＜][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][nNｎＮ][oOｏＯ][tTｔＴ][iIｉＩ][cCｃＣ][eEｅＥ]|[<＜][/／][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][mMｍＭ][eEｅＥ][mMｍＭ][oOｏＯ][rRｒＲ][yYｙＹ][_＿][cCｃＣ][oOｏＯ][nNｎＮ][tTｔＴ][eEｅＥ][xXｘＸ][tTｔＴ][>＞]|[<＜][/／][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][sSｓＳ][kKｋＫ][iIｉＩ][lLｌＬ][lLｌＬ][_＿][cCｃＣ][oOｏＯ][nNｎＮ][tTｔＴ][eEｅＥ][xXｘＸ][tTｔＴ][>＞]|[<＜][/／][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][nNｎＮ][oOｏＯ][tTｔＴ][iIｉＩ][cCｃＣ][eEｅＥ][>＞]"
+            },
+            "x-normalizedForbidden": {
+              "normalize": "NFKC",
+              "case": "casefold",
+              "open": [
+                "<rsia_memory_context",
+                "<rsia_skill_context",
+                "<rsia_notice"
+              ],
+              "close": "对应闭合标签",
+              "server_strips": false
+            },
+            "x-note": "以 x-normalizedForbidden 为准；pattern 只覆盖不分大小写的半角与全角写法"
           }
         }
       }

@@ -265,7 +265,8 @@
       ],
       "effect_next_prepare": {
         "memory_context": null,
-        "policy_digest": "none"
+        "policy_digest": "none",
+        "exception": "包内自带策略的不受停用影响，见 plan2:A2-24"
       },
       "scope": "dependency",
       "status": "candidate",
