@@ -621,6 +621,24 @@ V47_ADDED_DIGESTS = {
     "E13.stage_a0a_pr4_v121e_consolidation_content_v47": "e9d2d0b10867c89725902766862685d07dae444dc23b642bab7b234ba28d002b",
     "E16.6.stage_a0a_pr4_v123_rust_harness2_v47": "f5a7baf2464abe9775fc9cebb30937444c8ddd521d3ad9cc457ac2289b0d6b0a",
     "E07.stage_a0a_pr5_health_endpoints_v47": "92b86218739d6642e90c67c1df3671e7e3cbd483e4b2e0fc5a00a63968df6488",
+    # v1.0.1 rerun records, pinned with the backfill of openwrok pull 67.
+    "E02.ag135b_required_improver_baselines_v47_rerun_v101": "945b4794d4e442b4342e4544f13c8e5322f30e84692434f34171f1d65374ae6d",
+    "E04.ag119_broker_close_before_refuse_v47_rerun_v101": "e4c1e2658549a9424304d980f6c6ba82c6427e2b179a791824bd717f4c273670",
+    "E04.ag119_broker_bound_recovery_close_v47_rerun_v101": "7e2b2efdb375ebd42946ca303a9c151fe1c1475139164b72356b2ae62e952f48",
+    "E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101": "f600ca066b116fff026a9d3b66a1ead5b0e3b2d9f2fbdb19daafc21d92aebb4d",
+    "E05.ag192_streaming_verdicts_v47_rerun_v101": "aacf2a475fa43a628540753b0f9a6da5f877984d433302084a88576752688913",
+    "E05.ag192_evaluator_plan_binding_v47_rerun_v101": "e0938d0ab8e2f4a2ad529da59fd3974c67beec3f5a7571e884d30d06a0ff9760",
+    "E06.ag169_local_fail_closed_boundary_v47_rerun_v101": "b9e0ae3f19cdda68bb2c986a9df4419cd7d1add9a6bdc07d64d8bfac5d888a4f",
+    "E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101": "1317ae7d78a6dde72e08b3f0a74137ed2326ff3ad9017b84b27a007d63081194",
+    "E09.ag171_recovery_counting_v47_rerun_v101": "5d853f15ba6da430956fc4c26d88d8e1b037125ef61484a84d05934e83325399",
+    "E09.ag187_run_next_trusted_gate_v47_rerun_v101": "6e0a514469dc00aa3f85345542c7f0da65916f218b790b9945ff594b770b2eee",
+    "E13.ag169_monitoring_current_boundary_v47_rerun_v101": "111f7d44adbdab581df045574bcbf24dfd8a3ee6028595a469e284312b5ed1bf",
+    "E13.ag139_consolidation_trigger_v47_rerun_v101": "4a67524ab5930aa5c0fdb92ce27deaaaab42b548346478f519f9d3cbf3b98f26",
+    "E16.1.ag148_durable_import_v47_rerun_v101": "62d44c011b1268e86216975cb80fcfe0b0f7371b074bd9bc26245cf35fe4aec1",
+    "E16.3.ag214_seed_install_management_v47_rerun_v101": "96e33e1fa472e2d5fd404997c250e5105149a7586c256e555bb8cd3762bd44fd",
+    "E16.3.ag214_seed_install_recovery_v47_rerun_v101": "8587219d694bc0464e918ef600a6b6b9cfb10a0f7ef1950ade2eace48072a82b",
+    "E16.3.ag214_seed_install_compat_v47_rerun_v101": "ce290df658aa3ddfbd13187e4a0cf63869ae5f10e9546e43da6e3fd7b449103e",
+    "E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101": "b3d921c5717de22d450fd03aaabef5b1589454f5c91bbafaf8a78171175c82cc",
 }
 # Freeze membership independently of new pins. A new Q-63 backfill remains new even when pinned.
 V46_REGISTERED_IDS = (frozenset(V45_RECORD_DIGESTS) - {"E16.1.ag166a_import_format_and_coverage"}) | frozenset(V46_ADDED_DIGESTS)

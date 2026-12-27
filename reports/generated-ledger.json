@@ -19,7 +19,7 @@
   },
   "inputs": {
     "decisions_toml_sha256": "83250da4404def6f8ecc1a435605727d24f43b0ce4cb1b6a6ad276ce27dfe884",
-    "support_scope_json_sha256": "a5c80ec3435f624d0ec8e0a80dc6bf487b21ae1b228de1d2f9773ef4b6532d68",
+    "support_scope_json_sha256": "dc76ccd03b9e725e98d9b4841127dc4e0073cfe89d5ccc058d28be00f4d7a88a",
     "license_sha256": "164d42969d38c372e7cd85fe0daf749b6e8409fbd28afd36d1d2b098c5e9debb",
     "frozen_migrations": {
       "0001_runtime.sql": "a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684",
@@ -35,26 +35,8 @@
     "frozen_migration_count": 7,
     "pending_recheck_count": 0,
     "pending_recheck_ids": [],
-    "open_pr_record_count": 17,
-    "open_pr_record_ids": [
-      "E02.ag135b_required_improver_baselines_v47_rerun_v101",
-      "E04.ag119_broker_bound_recovery_close_v47_rerun_v101",
-      "E04.ag119_broker_close_before_refuse_v47_rerun_v101",
-      "E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101",
-      "E05.ag192_evaluator_plan_binding_v47_rerun_v101",
-      "E05.ag192_streaming_verdicts_v47_rerun_v101",
-      "E06.ag169_local_fail_closed_boundary_v47_rerun_v101",
-      "E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101",
-      "E09.ag171_recovery_counting_v47_rerun_v101",
-      "E09.ag187_run_next_trusted_gate_v47_rerun_v101",
-      "E13.ag139_consolidation_trigger_v47_rerun_v101",
-      "E13.ag169_monitoring_current_boundary_v47_rerun_v101",
-      "E16.1.ag148_durable_import_v47_rerun_v101",
-      "E16.3.ag214_seed_install_compat_v47_rerun_v101",
-      "E16.3.ag214_seed_install_management_v47_rerun_v101",
-      "E16.3.ag214_seed_install_recovery_v47_rerun_v101",
-      "E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101"
-    ],
+    "open_pr_record_count": 0,
+    "open_pr_record_ids": [],
     "active_evidence_record_count": 264,
     "withdrawn_record_count": 28,
     "v123_machine_state": "partial_local"
