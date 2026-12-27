@@ -5,7 +5,8 @@
     "plan2:D-79",
     "plan2:D-116",
     "plan2:RV-95",
-    "plan2:RV-97"
+    "plan2:RV-97",
+    "plan2:D-121"
   ],
   "type": "object",
   "required": [
@@ -342,6 +343,298 @@
             "数组次序不约束",
             "同一分项取同一上限值，不能整除就舍到微美元"
           ]
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scope"
+          },
+          "minItems": 4,
+          "maxItems": 4,
+          "anyOf": [
+            {
+              "allOf": [
+                {
+                  "contains": {
+                    "required": [
+                      "part",
+                      "stream",
+                      "group"
+                    ],
+                    "properties": {
+                      "part": {
+                        "const": "search"
+                      },
+                      "stream": {
+                        "const": 0
+                      },
+                      "group": {
+                        "const": "fixed"
+                      }
+                    }
+                  },
+                  "minContains": 1,
+                  "maxContains": 1
+                },
+                {
+                  "contains": {
+                    "required": [
+                      "part",
+                      "stream",
+                      "group"
+                    ],
+                    "properties": {
+                      "part": {
+                        "const": "search"
+                      },
+                      "stream": {
+                        "const": 0
+                      },
+                      "group": {
+                        "const": "evolving"
+                      }
+                    }
+                  },
+                  "minContains": 1,
+                  "maxContains": 1
+                },
+                {
+                  "contains": {
+                    "required": [
+                      "part",
+                      "stream",
+                      "group"
+                    ],
+                    "properties": {
+                      "part": {
+                        "const": "search"
+                      },
+                      "stream": {
+                        "const": 0
+                      },
+                      "group": {
+                        "const": "random"
+                      }
+                    }
+                  },
+                  "minContains": 1,
+                  "maxContains": 1
+                },
+                {
+                  "contains": {
+                    "required": [
+                      "part",
+                      "stream",
+                      "group"
+                    ],
+                    "properties": {
+                      "part": {
+                        "const": "holdout_meta"
+                      },
+                      "stream": {
+                        "const": 0
+                      },
+                      "group": {
+                        "type": "null"
+                      }
+                    }
+                  },
+                  "minContains": 1,
+                  "maxContains": 1
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "contains": {
+                    "required": [
+                      "part",
+                      "stream",
+                      "group"
+                    ],
+                    "properties": {
+                      "part": {
+                        "const": "search"
+                      },
+                      "stream": {
+                        "const": 1
+                      },
+                      "group": {
+                        "const": "fixed"
+                      }
+                    }
+                  },
+                  "minContains": 1,
+                  "maxContains": 1
+                },
+                {
+                  "contains": {
+                    "required": [
+                      "part",
+                      "stream",
+                      "group"
+                    ],
+                    "properties": {
+                      "part": {
+                        "const": "search"
+                      },
+                      "stream": {
+                        "const": 1
+                      },
+                      "group": {
+                        "const": "evolving"
+                      }
+                    }
+                  },
+                  "minContains": 1,
+                  "maxContains": 1
+                },
+                {
+                  "contains": {
+                    "required": [
+                      "part",
+                      "stream",
+                      "group"
+                    ],
+                    "properties": {
+                      "part": {
+                        "const": "search"
+                      },
+                      "stream": {
+                        "const": 1
+                      },
+                      "group": {
+                        "const": "random"
+                      }
+                    }
+                  },
+                  "minContains": 1,
+                  "maxContains": 1
+                },
+                {
+                  "contains": {
+                    "required": [
+                      "part",
+                      "stream",
+                      "group"
+                    ],
+                    "properties": {
+                      "part": {
+                        "const": "holdout_meta"
+                      },
+                      "stream": {
+                        "const": 1
+                      },
+                      "group": {
+                        "type": "null"
+                      }
+                    }
+                  },
+                  "minContains": 1,
+                  "maxContains": 1
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "contains": {
+                    "required": [
+                      "part",
+                      "stream",
+                      "group"
+                    ],
+                    "properties": {
+                      "part": {
+                        "const": "search"
+                      },
+                      "stream": {
+                        "const": 2
+                      },
+                      "group": {
+                        "const": "fixed"
+                      }
+                    }
+                  },
+                  "minContains": 1,
+                  "maxContains": 1
+                },
+                {
+                  "contains": {
+                    "required": [
+                      "part",
+                      "stream",
+                      "group"
+                    ],
+                    "properties": {
+                      "part": {
+                        "const": "search"
+                      },
+                      "stream": {
+                        "const": 2
+                      },
+                      "group": {
+                        "const": "evolving"
+                      }
+                    }
+                  },
+                  "minContains": 1,
+                  "maxContains": 1
+                },
+                {
+                  "contains": {
+                    "required": [
+                      "part",
+                      "stream",
+                      "group"
+                    ],
+                    "properties": {
+                      "part": {
+                        "const": "search"
+                      },
+                      "stream": {
+                        "const": 2
+                      },
+                      "group": {
+                        "const": "random"
+                      }
+                    }
+                  },
+                  "minContains": 1,
+                  "maxContains": 1
+                },
+                {
+                  "contains": {
+                    "required": [
+                      "part",
+                      "stream",
+                      "group"
+                    ],
+                    "properties": {
+                      "part": {
+                        "const": "holdout_meta"
+                      },
+                      "stream": {
+                        "const": 2
+                      },
+                      "group": {
+                        "type": "null"
+                      }
+                    }
+                  },
+                  "minContains": 1,
+                  "maxContains": 1
+                }
+              ]
+            }
+          ],
+          "x-note": "仅用于引补充登记的补跑授权及其更正份：同一流程的四项",
+          "x-semantic-rules": [
+            "billing_scope 两两不同，且等于登记文件对应项",
+            "数组次序不约束",
+            "同一分项取同一上限值，不能整除就舍到微美元"
+          ]
         }
       ]
     }
@@ -401,6 +694,26 @@
         "properties": {
           "supersedes_authorization_sha256": {
             "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "billing_scopes"
+        ],
+        "properties": {
+          "billing_scopes": {
+            "type": "array",
+            "maxItems": 4
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "authorization_seq": {
+            "minimum": 2
           }
         }
       }
@@ -498,6 +811,37 @@
       "plan2:B-12",
       "plan2:B-13",
       "plan2:B-14"
+    ]
+  },
+  "x-semantic-rules": [
+    "4 项当且仅当所引登记为补充登记；stream 等于其 stream.stream_seq，billing_scope 取其 stream.billing_scopes",
+    "4 项时：search 每项上限 = 原登记那份授权的 search 项上限，holdout_meta 项同理；并等于补充登记 budget 对应值",
+    "4 项时：parts.search = 3 × search 每项上限，parts.holdout_meta = 该项上限，limit_usd_micros = 两者之和",
+    "B-14：登记 budget 的 search_micros、holdout_meta_micros = 本文件两个 parts；per_group_micros、per_stream_meta_micros = 两类项上限",
+    "同一流程位置至多一次补跑；4 个计费域与全部授权文件所列两两不同（更正份与被更正份算一份）",
+    "更正份：B-14 同一登记、序号恰加 1、计费域与分项与各项上限逐项相同；只用于计费域从未授权过内核根的情形",
+    "更正份的价格快照摘要可与原份不同（只错摘要也走更正份）；取值来源随原份类别：首份、换登记取所引登记文件，补跑取原登记文件",
+    "更正份不另给额度；两项累计额只计更早各份；读数只由最后一份出；读数一旦出具即不可再更正",
+    "续签（沿用登记号）及 B-02 的后续份：分项取剩余值（见 vectors/budget-authorization.json 的 renewal_parts），可为 0；首份与换登记的份每项 >0",
+    "根预算、阶段计划、正式评测的控制记录三处授权摘要同取授权文件字节的 SHA-256",
+    "授权文件合入 main 后禁止改动、删除、改名；校验器沿第一父链逐提交核对",
+    "签补跑授权之前：另两个流程位置须已走完或已停止；其中还要参加组间比较的流程，停其计费域的时刻须晚于该流程首个成功的 read_holdout 作业（走完但留出有缺的，先补齐）",
+    "更正份获批后做根预算授权时，只要有一个计费域首次执行就报冲突、且查得到它已有根预算，即认定被更正的旧份已经动过钱：这一组计费域全部停用、不派发，上报裁决"
+  ],
+  "x-price-snapshot": {
+    "field": "price_snapshot_sha256",
+    "algorithm": "SHA-256(JCS(价格快照对象))",
+    "object": "价格快照列出的全部键整体；对象内的 sha256 键是价格页摘要，照样参与计算，但不拿来与本字段比对",
+    "source": {
+      "gate0": "eval/gate0/<registration_id>/registration.json",
+      "other_registration": "eval/registrations/<registration_id>.json",
+      "supplement_registration": "经 supplements 找到原登记文件，取其快照",
+      "registration_id_null": "eval/price-snapshots/<price_snapshot_sha256>.json，文件即对象经 JCS 序列化的结果"
+    },
+    "commit_order": "带登记的行：取快照的登记文件入库时刻不得晚于授权文件（授权文件提交时它已在库中且含同一快照）",
+    "vectors": "vectors/budget-authorization.json#/price_snapshot_digest",
+    "anchors": [
+      "plan2:D-121"
     ]
   }
 }

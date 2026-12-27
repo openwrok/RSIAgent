@@ -371,7 +371,7 @@
           "when": "capture_family"
         },
         {
-          "step": "service_run_set_limit",
+          "step": "all_runs_and_snapshots_readable",
           "status": 409,
           "code": "conflict",
           "when": "capture_family"
@@ -383,13 +383,19 @@
           "when": "capture_family"
         },
         {
+          "step": "edge_limit",
+          "status": 409,
+          "code": "conflict",
+          "when": "capture_family",
+          "only": "edge_building_build"
+        },
+        {
           "step": "write"
         }
       ],
       "capture_family": {
         "record_parent_family": "rsia-capture-sessions",
         "header_schema": "rsia.capture_source_header.v1",
-        "service_run_set_max": 64,
         "service_run_set": {
           "union": [
             "会话标识相同的取回运行（多身份时另须宿主类相同）",
@@ -400,7 +406,6 @@
             "from": "并集内各运行装载的候选或发布，按其应用快照的引用认定",
             "zero_skill_baseline": "不计；只含零技能快照的并集照常接收"
           },
-          "over_max_code": "conflict",
           "second_part_floor": {
             "from": "本会话最早一次取回的创建时刻",
             "lookback_secs": 3600,
@@ -413,8 +418,28 @@
             "note": "只指头行所指的运行；并集第二部分里没有会话标识的运行照常计入"
           },
           "anchors": [
-            "plan2:RV-147"
-          ]
+            "plan2:RV-147",
+            "plan2:D-121"
+          ],
+          "in_use_judgement": {
+            "count_cap": null,
+            "bounded_by": "取回运行及其归档形态的实例容量",
+            "set_truncated": false,
+            "archived_runs_read": true,
+            "unreadable_run_or_snapshot": {
+              "status": 409,
+              "code": "conflict",
+              "as_zero_skill": false
+            }
+          },
+          "edge_building": {
+            "service_run_set_max": 64,
+            "initial_value": true,
+            "checked": "写入之前",
+            "over_max_code": "conflict",
+            "partial_edges": false,
+            "old_trace_backfill_over_max": "超限的旧轨迹跳过补边，且不能当来源"
+          }
         }
       }
     },

@@ -22,7 +22,9 @@
       "minimum": 0
     },
     "request_seq": {
-      "type": "integer"
+      "type": "integer",
+      "minimum": 0,
+      "x-note": "同一 arm_run_id 内按转发次序编号，代理拒发不占号"
     },
     "part": {
       "enum": [
@@ -161,5 +163,15 @@
       }
     }
   ],
-  "x-no-row": "代理拒发（429，未转发）不写派发行"
+  "x-no-row": "代理拒发（429，未转发）不写派发行",
+  "x-unique-key": [
+    "arm_run_id",
+    "request_seq"
+  ],
+  "x-semantic-rules": [
+    "每个 arm_run_id 的 request_seq 自 0 起无间断；其各行 attempt_no 一致",
+    "键重复、断号、authorization_seq 找不到授权文件：整份判拒，不去重也不重复计",
+    "一行未发过的授权，对应目录仍须有零行的 dispatches.jsonl；文件缺失判拒",
+    "part 须属于放行该行的授权分项；不分项写 null，键保留"
+  ]
 }

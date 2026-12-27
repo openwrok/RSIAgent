@@ -4,8 +4,8 @@
   "ruling_note": "ruled 表示条文未写明，按授权裁决定稿，尚未并入规范",
   "source": {
     "spec_sha256": [
-      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
-      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
+      "f8de8e7302562d7f9d9daad51ad0f488c923dfa8f2c45f7091abfc888dab0b24",
+      "37d052c5474615de52d638acb7107a9a3860ae4ae26ea9cf1b4da16173c1d5b8"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -26,7 +26,7 @@
     {
       "id": "N9-gate0-registration-delta",
       "path": "gate0-registration.delta.json",
-      "sha256": "1627e94388b7989e064e12da5c21cf569d6e09c72d3fc7501e49b54233866698",
+      "sha256": "5eb3d0a1fedbedea861b6a332ba5bc94215d02e4324c95285e31997b9cf2c750",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
@@ -86,7 +86,7 @@
     {
       "id": "N9-budget-authorization-reauth-schema",
       "path": "schemas/budget-authorization-reauth.schema.json",
-      "sha256": "e3242b8b13932df4648acb71585a5b67e507bad4d15b563cc16f173c6fbefb3c",
+      "sha256": "e914dad11f25e09bf04e2bde7c61979bb1bd7ad57682a95a9e88bb20325cb2ea",
       "anchors": [
         "plan2:D-79",
         "plan2:D-116",
@@ -99,9 +99,21 @@
       "scope": "indexed"
     },
     {
+      "id": "N9-budget-ledger-readout-schema",
+      "path": "schemas/budget-ledger-readout.schema.json",
+      "sha256": "cc500de080d829795ea5d08b234155b2cf00459cbc0e850cf25ec7109a634d68",
+      "anchors": [
+        "plan2:D-121",
+        "plan2:D-79"
+      ],
+      "target_path": "eval/budget/schema/budget-ledger-readout.schema.json",
+      "status": "candidate",
+      "scope": "indexed"
+    },
+    {
       "id": "N9-dispatch-record-schema",
       "path": "schemas/dispatch-record.schema.json",
-      "sha256": "dfccf593f6d556fbe33cd026408c44cd70306f4ce2b5d4ffe382ffd7e18e2c3c",
+      "sha256": "da6962cb070dec09e2056808c1161274c19523dcbdf352e6b45d873611751958",
       "anchors": [
         "plan2:D-116",
         "plan2:RV-101",
@@ -260,10 +272,11 @@
     {
       "id": "N9-budget-authorization-v",
       "path": "vectors/budget-authorization.json",
-      "sha256": "d48253b4345e514017afc596e5617f1b639f8bb5993e90826eec78eb47c1ab46",
+      "sha256": "dcf07d836cc7f66b49eee2f85137ce6d1282b420ec455dbf3d0112f925404efd",
       "anchors": [
         "plan2:D-116",
-        "plan2:RV-95"
+        "plan2:RV-95",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/p0-9/evidence/budget-authorization.json",
       "status": "candidate",
@@ -408,7 +421,19 @@
       "target_path": "conformance-vectors/p0-9/evidence/dispatch-prior.json",
       "status": "candidate",
       "scope": "indexed",
-      "sha256": "c7b2ce12f4ca675fcef72c513b0bbc39fd38431ae77edb19043ab6743989f293"
+      "sha256": "5bd51a94dfcc40ee92a75de17df631d37e5f73f66d5babaf13e1b37eebdd034c"
+    },
+    {
+      "id": "N9-ledger-readout-prior-v",
+      "path": "vectors/ledger-readout-prior.json",
+      "sha256": "c77b33dab85c4c72727cbf9b71c19c4639f5a1aa17baffdb9c0e2889d9cb5dff",
+      "anchors": [
+        "plan2:D-121",
+        "plan2:D-79"
+      ],
+      "target_path": "conformance-vectors/p0-9/evidence/ledger-readout-prior.json",
+      "status": "candidate",
+      "scope": "indexed"
     },
     {
       "id": "N9-gate0-authorization-schema",
@@ -859,7 +884,7 @@
         "账本或派发记录",
         "另加字段"
       ],
-      "handled_as": "执行器平面取派发记录，评测器平面取账本",
+      "handled_as": "执行器平面取派发记录，评测器平面取入库的账本读数文件",
       "resolution": "determined"
     },
     {

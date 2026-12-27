@@ -4,7 +4,8 @@
     "plan2:D-116",
     "plan2:RV-94",
     "plan2:RV-99",
-    "plan2:RV-113"
+    "plan2:RV-113",
+    "plan2:D-121"
   ],
   "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6",
   "schema_changes": [
@@ -617,14 +618,15 @@
       ],
       "current": "分项只查不超过上限；缺一预算行",
       "required": {
-        "parts": "等于公式值",
+        "parts": "等于公式值；例外见 B-09t、B-11t",
         "add_line": "B-14",
         "price_snapshot_required": true
       },
       "status": "required",
       "anchors": [
         "plan2:D-79",
-        "plan2:D-105"
+        "plan2:D-105",
+        "plan2:D-121"
       ],
       "scope": "indexed"
     },
@@ -649,7 +651,7 @@
           },
           {
             "id": "single_effective",
-            "rule": "同一时刻只有序号最大的一份有效"
+            "rule": "只在经 owner 批准的文件里选有效份，取 authorization_seq 最大者；新份未获批准时前一份照常有效，批准新份即关闭前份；有效份一旦撤销，不回退到任何更早的份"
           },
           {
             "id": "seq_contiguous",
@@ -677,7 +679,14 @@
               "only": "authorization_seq 小于本份",
               "committed": "不晚于新一份授权文件"
             },
-            "e_plane": "owner 从账本读出后复核",
+            "e_plane": {
+              "source": "先前各份授权各自的读数文件",
+              "schema": "n9-evidence-interfaces/schemas/budget-ledger-readout.schema.json",
+              "vectors": "n9-evidence-interfaces/vectors/ledger-readout-prior.json",
+              "series_vectors": "n9-evidence-interfaces/vectors/budget-authorization.json#/series_e_plane/cases",
+              "missing": "reject",
+              "only_one_authorization": "不需要读数"
+            },
             "not_below_previous": "prior_settled_usd_micros"
           },
           {
@@ -699,13 +708,160 @@
             "rule": "各行 part 属于放行它的授权分项；不分项为 null"
           }
         ],
-        "vectors": "n9-evidence-interfaces/vectors/dispatch-prior.json"
+        "vectors": "n9-evidence-interfaces/vectors/dispatch-prior.json#/cases"
       },
       "status": "required",
       "anchors": [
         "plan2:D-79",
         "plan2:D-116",
         "plan2:RV-95",
+        "plan2:D-121"
+      ],
+      "scope": "indexed"
+    },
+    {
+      "id": "B-08t",
+      "file": "scripts/validate_budget_authorization.py",
+      "source": [],
+      "current": "不核派发记录的行完整性",
+      "current_note": "所记为 code_baseline 时的状态。main 现行代码已核：(arm_run_id, request_seq) 不重复且连号、同一臂次 attempt_no 一致、所标序号有授权文件（均报 invalid_dispatch_record），记录文件缺失报 dispatch_records_missing；实现前先对现行代码",
+      "required": {
+        "schema": "n9-evidence-interfaces/schemas/dispatch-record.schema.json",
+        "reject_when": [
+          "duplicate_request_key",
+          "request_seq_gap",
+          "attempt_no_mixed",
+          "authorization_file_missing",
+          "dispatch_file_missing"
+        ],
+        "on_reject": "整份判拒",
+        "vectors": "n9-evidence-interfaces/vectors/dispatch-prior.json#/integrity_cases",
+        "code_names": "reject_when 列的是细分项，不是错误码"
+      },
+      "status": "required",
+      "anchors": [
+        "plan2:D-121"
+      ],
+      "scope": "indexed"
+    },
+    {
+      "id": "B-09t",
+      "file": "scripts/validate_budget_authorization.py",
+      "source": [
+        "scripts/validate_budget_authorization.py:821@df5fc78"
+      ],
+      "current": "续签分项仍按公式值；分项须 ≥1",
+      "required": {
+        "applies_to": [
+          "B-01/B-12/B-07/B-09 中登记号与本序列更早份相同者",
+          "B-02 第 2 份起"
+        ],
+        "used": "取沿用登记号的更早份（B-02 取整个序列）派发行，按 part 求和，usage 与 reserve 都计；记录缺失判拒",
+        "fixed_part": "max(0, 公式值 − 已用)",
+        "remainder_part": {
+          "B-01": "main",
+          "B-12": "main",
+          "B-07": "arms",
+          "B-09": "arms"
+        },
+        "b02": "R = 行上限 − 两项累计额，R ≤ 0 判拒；各项 = min(max(0, 公式值 − 已用), R)，limit = 两项之和",
+        "zero_part": {
+          "renewal": "允许",
+          "first_or_new_registration": "判拒"
+        },
+        "c_cap_main": {
+          "source": "reports/gate0/<registration_id>/caps.json#c_cap_usd_micros",
+          "target": "该登记序列当前有效的授权",
+          "rule": "480 × c_cap_usd_micros ≤ main（main 为 target 那份授权的 main 分项）",
+          "file_present": "即核并写结果",
+          "before_main_tag": "文件缺失或不成立判拒",
+          "at_signing_without_file": "未核",
+          "superseded": "不核",
+          "main_dispatch_rows_exist": "未核，不因此判拒"
+        },
+        "arms_renewal": "B-07、B-09 续签：已用 arms + 本份 arms ≥ 登记的臂、簇、重复与单价上限之积",
+        "vectors": "n9-evidence-interfaces/vectors/budget-authorization.json#/renewal_parts"
+      },
+      "status": "required",
+      "anchors": [
+        "plan2:D-121"
+      ],
+      "scope": "indexed"
+    },
+    {
+      "id": "B-10t",
+      "file": "scripts/validate_budget_authorization.py",
+      "source": [],
+      "current": "无账本读数核对",
+      "required": {
+        "schema": "n9-evidence-interfaces/schemas/budget-ledger-readout.schema.json",
+        "rules": "见该 Schema 的 x-semantic-rules",
+        "vectors": "n9-evidence-interfaces/vectors/ledger-readout-prior.json"
+      },
+      "status": "required",
+      "anchors": [
+        "plan2:D-121"
+      ],
+      "scope": "indexed"
+    },
+    {
+      "id": "B-11t",
+      "file": "scripts/validate_budget_authorization.py",
+      "source": [],
+      "current": "不识别 B-14 的补跑授权与更正份",
+      "required": {
+        "schema": "n9-evidence-interfaces/schemas/budget-authorization-reauth.schema.json",
+        "rules": "见该 Schema 的 x-semantic-rules",
+        "filename": "eval/budget/budget-auth-a4-s<authorization_seq>.json",
+        "vectors": "n9-evidence-interfaces/vectors/budget-authorization.json#/rerun",
+        "scope_vectors": "n9-evidence-interfaces/vectors/budget-authorization.json#/billing_scopes_rerun/cases"
+      },
+      "status": "required",
+      "anchors": [
+        "plan2:D-121"
+      ],
+      "scope": "indexed"
+    },
+    {
+      "id": "B-12t",
+      "file": "scripts/validate_budget_authorization.py",
+      "source": [],
+      "current": "不核已提交授权文件是否变动",
+      "current_note": "所记为 code_baseline 时的状态。main 现行代码已沿第一父链拒绝改、删、改名与类型变化，并要求被核提交在 main 第一父链上；被取代各份的批准或撤销状态未见实现（批准只核被点名的文件）",
+      "required": {
+        "walk": "被核提交的第一父链，逐提交对第一父比较",
+        "reject_when": [
+          "modified",
+          "deleted",
+          "type_changed"
+        ],
+        "scope_of_files": "同一预算行全部授权文件（B-01 与 B-12 一组；路径认不出行的查全部）",
+        "commit_must_be_on": "main 第一父链",
+        "branch_changes_before_merge": "不计",
+        "superseded_files": {
+          "approval_state": "每一份被取代的文件须处于已批准或已撤销",
+          "if_revoked": "已撤销的份，不再检查其授权时间与价格来源入库的先后"
+        },
+        "exemption": null
+      },
+      "status": "required",
+      "anchors": [
+        "plan2:D-121"
+      ],
+      "scope": "indexed"
+    },
+    {
+      "id": "B-13t",
+      "file": "scripts/validate_budget_authorization.py",
+      "source": [],
+      "current": "价格快照摘要靠人给出",
+      "current_note": "所记为 code_baseline 时的状态。main 现行代码已按登记号或摘要自行取仓内快照，并核授权文件提交时快照已入库；经补充登记找原登记一路未实现（补充登记现被拒收）",
+      "required": {
+        "rule": "校验器按登记号自行取快照并计算摘要",
+        "see": "n9-evidence-interfaces/schemas/budget-authorization-reauth.schema.json#/x-price-snapshot"
+      },
+      "status": "required",
+      "anchors": [
         "plan2:D-121"
       ],
       "scope": "indexed"

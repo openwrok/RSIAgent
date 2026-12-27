@@ -3,8 +3,8 @@
   "scope_note": "开发通道与编排命令",
   "source": {
     "spec_sha256": [
-      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
-      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
+      "f8de8e7302562d7f9d9daad51ad0f488c923dfa8f2c45f7091abfc888dab0b24",
+      "37d052c5474615de52d638acb7107a9a3860ae4ae26ea9cf1b4da16173c1d5b8"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -12,13 +12,14 @@
     {
       "id": "N10A-def-evolve",
       "path": "cli/evolve.json",
-      "sha256": "3207d5aecb39c9402485ed085ff737ab0a8e9dd20f19e8bd6b2849febae5872e",
+      "sha256": "9e1a1237c3deb0a8613cbc756309547d23614bcccc9a58cebc77bf9d4e025fb4",
       "anchors": [
         "plan2:AM-56",
         "plan2:D-99",
         "plan2:D-112",
         "plan2:D-122",
-        "plan2:D-123"
+        "plan2:D-123",
+        "plan2:D-121"
       ],
       "target_path": null,
       "status": "candidate"
@@ -26,7 +27,7 @@
     {
       "id": "N10A-def-operations",
       "path": "operations.json",
-      "sha256": "a2a97691e351824572fa476813657f0bda95497572df4e89fee5d2e5f8046096",
+      "sha256": "86d6d3a2cc3d94468e88aa8e9cbd3df161b59b50795b519af0f7930783ef81ae",
       "anchors": [
         "plan2:AM-53",
         "plan2:D-107",
@@ -319,11 +320,12 @@
     {
       "id": "N10A-vec-service-run-set",
       "path": "vectors/service-run-set.json",
-      "sha256": "fa553af23aff3fd85eca4a7ea3151179f962e494c9f9fa09d77823a8672faed0",
+      "sha256": "7e4e5426d79b1fb666bcfb6ecc836344f4e2223fdec70fbc527c4dcc23983c48",
       "anchors": [
         "plan2:AM-53",
         "plan2:D-94",
-        "plan2:RV-147"
+        "plan2:RV-147",
+        "plan2:D-121"
       ],
       "target_path": null,
       "status": "candidate"
