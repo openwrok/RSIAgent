@@ -66,6 +66,7 @@ PYTHON_PATHS = (
     'scripts/test_check_production_store_open.py',
     'scripts/test_check_rustsec_gate.py',
     'scripts/test_check_support_scope.py',
+    'scripts/test_conformance_vectors.py',
     'scripts/test_error_codes.py',
     'scripts/test_gate0_validate.py',
     'scripts/test_gen_ledger.py',

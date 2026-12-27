@@ -1,0 +1,416 @@
+{
+  "anchors": [
+    "plan2:AM-27"
+  ],
+  "note": "取值全为合成占位",
+  "schema": "schemas/approve.response.schema.json",
+  "cases": [
+    {
+      "name": "empty_root_parent",
+      "valid": true,
+      "response": {
+        "status": "complete",
+        "value": {
+          "id": "syn-id",
+          "schema_version": "syn-schema_version",
+          "candidate_id": "syn-candidate_id",
+          "bundle_digest": "syn-bundle_digest",
+          "environment_digest": "syn-environment_digest",
+          "profile_id": "syn-profile_id",
+          "parent_digest": "syn-parent_digest",
+          "baseline_bundle_digest": "syn-baseline_bundle_digest",
+          "report_id": "syn-report_id",
+          "report_digest": "syn-report_digest",
+          "proposer_actor": "syn-proposer_actor",
+          "evaluator_actor": "syn-evaluator_actor",
+          "approved_by": "syn-approved_by",
+          "expected_parent_release_id": null,
+          "expected_pointer_epoch": 0,
+          "state": "approved",
+          "lineage_parent": {
+            "kind": "empty_root",
+            "id": "syn-root"
+          }
+        }
+      }
+    },
+    {
+      "name": "approved_parent_with_optional",
+      "valid": true,
+      "response": {
+        "status": "complete",
+        "value": {
+          "id": "syn-id",
+          "schema_version": "syn-schema_version",
+          "candidate_id": "syn-candidate_id",
+          "bundle_digest": "syn-bundle_digest",
+          "environment_digest": "syn-environment_digest",
+          "profile_id": "syn-profile_id",
+          "parent_digest": "syn-parent_digest",
+          "baseline_bundle_digest": "syn-baseline_bundle_digest",
+          "report_id": "syn-report_id",
+          "report_digest": "syn-report_digest",
+          "proposer_actor": "syn-proposer_actor",
+          "evaluator_actor": "syn-evaluator_actor",
+          "approved_by": "syn-approved_by",
+          "expected_parent_release_id": "syn-rel",
+          "expected_pointer_epoch": 0,
+          "state": "approved",
+          "lineage_parent": {
+            "kind": "approved_release",
+            "release_id": "syn-rel"
+          },
+          "approval_presence": "enforced",
+          "canary_presence": "unenforced",
+          "activate_presence": "enforced",
+          "delivery_environment_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "name": "missing_lineage_parent",
+      "valid": false,
+      "response": {
+        "status": "complete",
+        "value": {
+          "id": "syn-id",
+          "schema_version": "syn-schema_version",
+          "candidate_id": "syn-candidate_id",
+          "bundle_digest": "syn-bundle_digest",
+          "environment_digest": "syn-environment_digest",
+          "profile_id": "syn-profile_id",
+          "parent_digest": "syn-parent_digest",
+          "baseline_bundle_digest": "syn-baseline_bundle_digest",
+          "report_id": "syn-report_id",
+          "report_digest": "syn-report_digest",
+          "proposer_actor": "syn-proposer_actor",
+          "evaluator_actor": "syn-evaluator_actor",
+          "approved_by": "syn-approved_by",
+          "expected_parent_release_id": null,
+          "expected_pointer_epoch": 0,
+          "state": "approved"
+        }
+      }
+    },
+    {
+      "name": "other_parent_kind",
+      "valid": false,
+      "response": {
+        "status": "complete",
+        "value": {
+          "id": "syn-id",
+          "schema_version": "syn-schema_version",
+          "candidate_id": "syn-candidate_id",
+          "bundle_digest": "syn-bundle_digest",
+          "environment_digest": "syn-environment_digest",
+          "profile_id": "syn-profile_id",
+          "parent_digest": "syn-parent_digest",
+          "baseline_bundle_digest": "syn-baseline_bundle_digest",
+          "report_id": "syn-report_id",
+          "report_digest": "syn-report_digest",
+          "proposer_actor": "syn-proposer_actor",
+          "evaluator_actor": "syn-evaluator_actor",
+          "approved_by": "syn-approved_by",
+          "expected_parent_release_id": null,
+          "expected_pointer_epoch": 0,
+          "state": "approved",
+          "lineage_parent": {
+            "kind": "dev_root",
+            "id": "syn-root"
+          }
+        }
+      }
+    },
+    {
+      "name": "empty_root_with_release_id",
+      "valid": false,
+      "response": {
+        "status": "complete",
+        "value": {
+          "id": "syn-id",
+          "schema_version": "syn-schema_version",
+          "candidate_id": "syn-candidate_id",
+          "bundle_digest": "syn-bundle_digest",
+          "environment_digest": "syn-environment_digest",
+          "profile_id": "syn-profile_id",
+          "parent_digest": "syn-parent_digest",
+          "baseline_bundle_digest": "syn-baseline_bundle_digest",
+          "report_id": "syn-report_id",
+          "report_digest": "syn-report_digest",
+          "proposer_actor": "syn-proposer_actor",
+          "evaluator_actor": "syn-evaluator_actor",
+          "approved_by": "syn-approved_by",
+          "expected_parent_release_id": null,
+          "expected_pointer_epoch": 0,
+          "state": "approved",
+          "lineage_parent": {
+            "kind": "empty_root",
+            "release_id": "syn-rel"
+          }
+        }
+      }
+    },
+    {
+      "name": "approved_with_both_keys",
+      "valid": false,
+      "response": {
+        "status": "complete",
+        "value": {
+          "id": "syn-id",
+          "schema_version": "syn-schema_version",
+          "candidate_id": "syn-candidate_id",
+          "bundle_digest": "syn-bundle_digest",
+          "environment_digest": "syn-environment_digest",
+          "profile_id": "syn-profile_id",
+          "parent_digest": "syn-parent_digest",
+          "baseline_bundle_digest": "syn-baseline_bundle_digest",
+          "report_id": "syn-report_id",
+          "report_digest": "syn-report_digest",
+          "proposer_actor": "syn-proposer_actor",
+          "evaluator_actor": "syn-evaluator_actor",
+          "approved_by": "syn-approved_by",
+          "expected_parent_release_id": null,
+          "expected_pointer_epoch": 0,
+          "state": "approved",
+          "lineage_parent": {
+            "kind": "approved_release",
+            "release_id": "syn-rel",
+            "id": "syn-root"
+          }
+        }
+      }
+    },
+    {
+      "name": "missing_release_field",
+      "valid": false,
+      "response": {
+        "status": "complete",
+        "value": {
+          "id": "syn-id",
+          "schema_version": "syn-schema_version",
+          "candidate_id": "syn-candidate_id",
+          "bundle_digest": "syn-bundle_digest",
+          "environment_digest": "syn-environment_digest",
+          "profile_id": "syn-profile_id",
+          "parent_digest": "syn-parent_digest",
+          "baseline_bundle_digest": "syn-baseline_bundle_digest",
+          "report_id": "syn-report_id",
+          "report_digest": "syn-report_digest",
+          "proposer_actor": "syn-proposer_actor",
+          "evaluator_actor": "syn-evaluator_actor",
+          "expected_parent_release_id": null,
+          "expected_pointer_epoch": 0,
+          "state": "approved",
+          "lineage_parent": {
+            "kind": "empty_root",
+            "id": "syn-root"
+          }
+        }
+      }
+    },
+    {
+      "name": "unknown_key",
+      "valid": false,
+      "response": {
+        "status": "complete",
+        "value": {
+          "id": "syn-id",
+          "schema_version": "syn-schema_version",
+          "candidate_id": "syn-candidate_id",
+          "bundle_digest": "syn-bundle_digest",
+          "environment_digest": "syn-environment_digest",
+          "profile_id": "syn-profile_id",
+          "parent_digest": "syn-parent_digest",
+          "baseline_bundle_digest": "syn-baseline_bundle_digest",
+          "report_id": "syn-report_id",
+          "report_digest": "syn-report_digest",
+          "proposer_actor": "syn-proposer_actor",
+          "evaluator_actor": "syn-evaluator_actor",
+          "approved_by": "syn-approved_by",
+          "expected_parent_release_id": null,
+          "expected_pointer_epoch": 0,
+          "state": "approved",
+          "lineage_parent": {
+            "kind": "empty_root",
+            "id": "syn-root"
+          },
+          "extra": 1
+        }
+      }
+    },
+    {
+      "name": "replay_returns_canary",
+      "valid": true,
+      "response": {
+        "status": "complete",
+        "value": {
+          "id": "syn-id",
+          "schema_version": "syn-schema_version",
+          "candidate_id": "syn-candidate_id",
+          "bundle_digest": "syn-bundle_digest",
+          "environment_digest": "syn-environment_digest",
+          "profile_id": "syn-profile_id",
+          "parent_digest": "syn-parent_digest",
+          "baseline_bundle_digest": "syn-baseline_bundle_digest",
+          "report_id": "syn-report_id",
+          "report_digest": "syn-report_digest",
+          "proposer_actor": "syn-proposer_actor",
+          "evaluator_actor": "syn-evaluator_actor",
+          "approved_by": "syn-approved_by",
+          "expected_parent_release_id": null,
+          "expected_pointer_epoch": 0,
+          "state": "canary",
+          "lineage_parent": {
+            "kind": "empty_root",
+            "id": "syn-root"
+          }
+        }
+      }
+    },
+    {
+      "name": "replay_returns_active",
+      "valid": true,
+      "response": {
+        "status": "complete",
+        "value": {
+          "id": "syn-id",
+          "schema_version": "syn-schema_version",
+          "candidate_id": "syn-candidate_id",
+          "bundle_digest": "syn-bundle_digest",
+          "environment_digest": "syn-environment_digest",
+          "profile_id": "syn-profile_id",
+          "parent_digest": "syn-parent_digest",
+          "baseline_bundle_digest": "syn-baseline_bundle_digest",
+          "report_id": "syn-report_id",
+          "report_digest": "syn-report_digest",
+          "proposer_actor": "syn-proposer_actor",
+          "evaluator_actor": "syn-evaluator_actor",
+          "approved_by": "syn-approved_by",
+          "expected_parent_release_id": null,
+          "expected_pointer_epoch": 0,
+          "state": "active",
+          "lineage_parent": {
+            "kind": "empty_root",
+            "id": "syn-root"
+          }
+        }
+      }
+    },
+    {
+      "name": "replay_returns_superseded",
+      "valid": true,
+      "response": {
+        "status": "complete",
+        "value": {
+          "id": "syn-id",
+          "schema_version": "syn-schema_version",
+          "candidate_id": "syn-candidate_id",
+          "bundle_digest": "syn-bundle_digest",
+          "environment_digest": "syn-environment_digest",
+          "profile_id": "syn-profile_id",
+          "parent_digest": "syn-parent_digest",
+          "baseline_bundle_digest": "syn-baseline_bundle_digest",
+          "report_id": "syn-report_id",
+          "report_digest": "syn-report_digest",
+          "proposer_actor": "syn-proposer_actor",
+          "evaluator_actor": "syn-evaluator_actor",
+          "approved_by": "syn-approved_by",
+          "expected_parent_release_id": null,
+          "expected_pointer_epoch": 0,
+          "state": "superseded",
+          "lineage_parent": {
+            "kind": "empty_root",
+            "id": "syn-root"
+          }
+        }
+      }
+    },
+    {
+      "name": "replay_returns_rolled_back",
+      "valid": true,
+      "response": {
+        "status": "complete",
+        "value": {
+          "id": "syn-id",
+          "schema_version": "syn-schema_version",
+          "candidate_id": "syn-candidate_id",
+          "bundle_digest": "syn-bundle_digest",
+          "environment_digest": "syn-environment_digest",
+          "profile_id": "syn-profile_id",
+          "parent_digest": "syn-parent_digest",
+          "baseline_bundle_digest": "syn-baseline_bundle_digest",
+          "report_id": "syn-report_id",
+          "report_digest": "syn-report_digest",
+          "proposer_actor": "syn-proposer_actor",
+          "evaluator_actor": "syn-evaluator_actor",
+          "approved_by": "syn-approved_by",
+          "expected_parent_release_id": null,
+          "expected_pointer_epoch": 0,
+          "state": "rolled_back",
+          "lineage_parent": {
+            "kind": "empty_root",
+            "id": "syn-root"
+          }
+        }
+      }
+    },
+    {
+      "name": "replay_returns_revoked",
+      "valid": true,
+      "response": {
+        "status": "complete",
+        "value": {
+          "id": "syn-id",
+          "schema_version": "syn-schema_version",
+          "candidate_id": "syn-candidate_id",
+          "bundle_digest": "syn-bundle_digest",
+          "environment_digest": "syn-environment_digest",
+          "profile_id": "syn-profile_id",
+          "parent_digest": "syn-parent_digest",
+          "baseline_bundle_digest": "syn-baseline_bundle_digest",
+          "report_id": "syn-report_id",
+          "report_digest": "syn-report_digest",
+          "proposer_actor": "syn-proposer_actor",
+          "evaluator_actor": "syn-evaluator_actor",
+          "approved_by": "syn-approved_by",
+          "expected_parent_release_id": null,
+          "expected_pointer_epoch": 0,
+          "state": "revoked",
+          "lineage_parent": {
+            "kind": "empty_root",
+            "id": "syn-root"
+          }
+        }
+      }
+    },
+    {
+      "name": "state_outside_release_states",
+      "valid": false,
+      "response": {
+        "status": "complete",
+        "value": {
+          "id": "syn-id",
+          "schema_version": "syn-schema_version",
+          "candidate_id": "syn-candidate_id",
+          "bundle_digest": "syn-bundle_digest",
+          "environment_digest": "syn-environment_digest",
+          "profile_id": "syn-profile_id",
+          "parent_digest": "syn-parent_digest",
+          "baseline_bundle_digest": "syn-baseline_bundle_digest",
+          "report_id": "syn-report_id",
+          "report_digest": "syn-report_digest",
+          "proposer_actor": "syn-proposer_actor",
+          "evaluator_actor": "syn-evaluator_actor",
+          "approved_by": "syn-approved_by",
+          "expected_parent_release_id": null,
+          "expected_pointer_epoch": 0,
+          "state": "pending",
+          "lineage_parent": {
+            "kind": "empty_root",
+            "id": "syn-root"
+          }
+        }
+      }
+    }
+  ]
+}

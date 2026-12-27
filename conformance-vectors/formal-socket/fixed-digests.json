@@ -1,0 +1,39 @@
+{
+  "schema": "rsia.norms.derivation_vectors.v1",
+  "cases": [
+    {
+      "id": "serving_witness_operation",
+      "input": {
+        "namespace": "ns_a",
+        "kind": "artifact",
+        "id": "formal-principals-host-1"
+      },
+      "expected": "formal.serving.content.v1.1e7a88aedf0775c17b08702f396615a722212d698906a7ae766fa5f89119d386",
+      "expected_bytes": 90
+    },
+    {
+      "id": "serving_witness_entity",
+      "input": {
+        "namespace": "ns_a",
+        "kind": "artifact",
+        "id": "formal-principals-host-1",
+        "body": {
+          "a": 1
+        }
+      },
+      "expected": "e4b5aaa71cba87ce084a0e03191762f9cef95ad82c16eae333fbdc830bef3b34"
+    },
+    {
+      "id": "stage_by_reference_command",
+      "input": {
+        "operation": "stage",
+        "request": {
+          "schema_version": "rsia.stage_by_reference.v1",
+          "candidate_id": "cand_0123456789abcdef0123456789abcdef",
+          "bundle_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "expected": "fcdffbf257ff343f14488b8bc0337b2e8ea67693d3a91fa145c060f874ee1bf3"
+    }
+  ]
+}

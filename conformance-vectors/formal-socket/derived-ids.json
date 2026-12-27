@@ -1,0 +1,197 @@
+{
+  "schema": "rsia.norms.derivation_vectors.v1",
+  "note": "输入为示例",
+  "cases": [
+    {
+      "id": "call_id",
+      "algorithm": "\"formal-call-\"+sha256(utf8 request_digest)[..32]",
+      "input": {
+        "request_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "expected": "formal-call-a0fab1377f49a759b57f63318262ebe8"
+    },
+    {
+      "id": "capture_id",
+      "algorithm": "\"formal-capture-\"+sha256(utf8 dispatch_id)[..32]",
+      "input": {
+        "dispatch_id": "dispatch-0001"
+      },
+      "expected": "formal-capture-2e4a1116b2797a81d617f2cbf76ed2c4"
+    },
+    {
+      "id": "execution_receipt_id",
+      "algorithm": "\"formal-execution-\"+sha256(utf8 dispatch_id)[..32]",
+      "input": {
+        "dispatch_id": "dispatch-0001"
+      },
+      "expected": "formal-execution-2e4a1116b2797a81d617f2cbf76ed2c4"
+    },
+    {
+      "id": "output_artifact_id",
+      "algorithm": "\"formal-output-\"+sha256(utf8 dispatch_id)[..32]",
+      "input": {
+        "dispatch_id": "dispatch-0001"
+      },
+      "expected": "formal-output-2e4a1116b2797a81d617f2cbf76ed2c4"
+    },
+    {
+      "id": "grader_receipt_id",
+      "algorithm": "\"formal-grader-\"+sha256(compact_json([ticket_id,target_id]))[..32]",
+      "input": {
+        "ticket_id": "ticket-0001",
+        "target_id": "target-0001"
+      },
+      "expected": "formal-grader-a271e2108a1d26b088b778b920af248c"
+    },
+    {
+      "id": "episode_cost_id",
+      "algorithm": "\"formal-cost-\"+ticket_id",
+      "input": {
+        "ticket_id": "ticket-0001"
+      },
+      "expected": "formal-cost-ticket-0001"
+    },
+    {
+      "id": "measurement_source_ids",
+      "algorithm": "\"formal-meter-\"+ticket_id+\"-\"+dimension",
+      "input": {
+        "ticket_id": "ticket-0001"
+      },
+      "expected": [
+        "formal-meter-ticket-0001-cpu",
+        "formal-meter-ticket-0001-storage",
+        "formal-meter-ticket-0001-history",
+        "formal-meter-ticket-0001-human",
+        "formal-meter-ticket-0001-gray_release"
+      ]
+    },
+    {
+      "id": "measurement_request_digest",
+      "algorithm": "sha256(sorted_key_compact_json(request))",
+      "input": {
+        "schema_version": "rsia.episode_resource_measurement_request.v1",
+        "namespace": "ns_a",
+        "ticket_id": "ticket-0001",
+        "episode_id": "attempt-0001",
+        "billing_scope": "scope-0001",
+        "root_budget_id": "root-0001",
+        "root_snapshot_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "host_registration_id": "host-1",
+        "call_count": 2,
+        "dispatch_group_count": 1,
+        "stage_totals": [
+          {
+            "stage": "task_execution",
+            "call_count": 2,
+            "known_actual_micros": "7",
+            "finalized_actual_micros": "7",
+            "held_reservation_micros": "0",
+            "unknown_actual_call_count": 0
+          }
+        ]
+      },
+      "expected": "04070a399ead6636542e017ff367a492008fae5e9a9a36207a9120329a134fda"
+    },
+    {
+      "id": "environment_signature_id",
+      "algorithm": "\"envsig-\"+sha256(JCS(input))[..32]",
+      "input": {
+        "schema": "rsia.environment_signature_id.v1",
+        "subject_kind": "formal_report",
+        "subject_id": "ticket-0001"
+      },
+      "expected": "envsig-1541fa69cc5c9de3e578161080e10aa3"
+    },
+    {
+      "id": "grade_capture_id",
+      "algorithm": "\"formal-grade-\"+sha256(compact_json([ticket_id,target_id]))[..32]",
+      "input": {
+        "ticket_id": "ticket-0001",
+        "target_id": "target-0001"
+      },
+      "expected": "formal-grade-a271e2108a1d26b088b778b920af248c"
+    },
+    {
+      "id": "principal_action_id",
+      "algorithm": "\"principal-action-\"+sha256(compact_json([kind,id,role]))",
+      "input": {
+        "kind": "artifact",
+        "id": "cand_0123456789abcdef0123456789abcdef",
+        "role": "worker"
+      },
+      "expected": "principal-action-6ef87c7d088d6b1bab59541ec5f09676c3a436cebba51c69b48973d0c05dea19"
+    },
+    {
+      "id": "registered_formal_host_v3_id",
+      "algorithm": "\"formal-host-v3-\"+sha256(sorted_key_compact_json([schema_version,record_without_id]))",
+      "input": {
+        "schema_version": "rsia.registered_formal_host.v3",
+        "namespace": "ns_a",
+        "host_id": "host-1",
+        "host_version": "1.0.0",
+        "code_digest": "3333333333333333333333333333333333333333333333333333333333333333",
+        "grader_code_digest": "4444444444444444444444444444444444444444444444444444444444444444",
+        "host_uid": 1001,
+        "grader_uid": 1002,
+        "administrator_uid": 1003,
+        "host_workspace": "/srv/host",
+        "grader_workspace": "/srv/grader",
+        "grader_credential_environment_key": "GRADER_KEY",
+        "host_principal": "5555555555555555555555555555555555555555555555555555555555555555",
+        "grader_principal": "6666666666666666666666666666666666666666666666666666666666666666",
+        "administrator_principal": "7777777777777777777777777777777777777777777777777777777777777777",
+        "worker_principal": "8888888888888888888888888888888888888888888888888888888888888888",
+        "credential_binding_digest": "9999999999999999999999999999999999999999999999999999999999999999",
+        "isolated_workspace_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "grader_workspace_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "snapshot": {
+          "schema_version": "rsia.system_snapshot.v3",
+          "profile_id": "profile-1",
+          "host_id": "host-1",
+          "host_version": "1.0.0",
+          "model_id": "model-1",
+          "tools": [],
+          "mandatory_context_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "tool_source": {
+            "schema_version": "rsia.tool_source.v1",
+            "domain": "rsia.tool_source",
+            "producer_id": "producer-1",
+            "producer_version": "1",
+            "definitions": []
+          }
+        },
+        "capabilities": {
+          "available": [
+            "a",
+            "b"
+          ],
+          "granted": [
+            "a"
+          ]
+        },
+        "host_surface_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "adapter_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "authorized_by": "admin-a",
+        "serving_principal": {
+          "uid": 1000,
+          "actor": "serving-a",
+          "code_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+          "workspace": "/srv/serving",
+          "principal": "2222222222222222222222222222222222222222222222222222222222222222",
+          "credential_environment_key": "SERVING_KEY"
+        }
+      },
+      "expected": "formal-host-v3-74b4436c0a795a037c38214ab03b1b59e2bc2179284ed69a49aa28de8008e523"
+    },
+    {
+      "id": "formal_registration_version_id",
+      "algorithm": "\"formal-regver-\"+sha256(compact_json([namespace,profile_id,version]))[..32]",
+      "input": {
+        "namespace": "ns_a",
+        "profile_id": "profile-1",
+        "version": 1
+      },
+      "expected": "formal-regver-983edfdb8966db2146891c9e1d3f9ec6"
+    }
+  ]
+}
