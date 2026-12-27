@@ -2883,10 +2883,17 @@ def _registered_attempt_bound(
     try:
         raws = [_read_source(root, rel, commit)]
         for path, _ in firsts if commit is not None else ():
+            if path is None:
+                continue  # outside the repository: no commit brought it in
             proc = _run_git(root, ["log", "--first-parent", "-n", "1", "--format=%H", commit, "--", path])
             entered = proc.stdout.decode("ascii", errors="replace").strip()
             if proc.returncode == 0 and entered:
                 raws.append(_git_blob(root, entered, rel))
+                continue
+            # Only a file that is not committed yet has no such commit.
+            listed = _run_git(root, ["ls-tree", "--name-only", commit, "--", path])
+            if listed.returncode != 0 or listed.stdout.strip():
+                return None
     except (OSError, ValueError):
         return None
     bounds = [_attempt_bound_in(raw, reg_id) for raw in raws]
@@ -4464,8 +4471,7 @@ def validate_files(
     bound = max_attempts_m or UNREGISTERED_GATE0_ATTEMPTS
     if have_repository:
         registered = _registered_attempt_bound(
-            base_root, commit, [*((t["rel"], t["doc"]) for t in targets if t["rel"] is not None),
-                                *((r, d) for r, d, _ in others)]
+            base_root, commit, [*((t["rel"], t["doc"]) for t in targets), *((r, d) for r, d, _ in others)]
         )
         ceiling = registered or UNREGISTERED_GATE0_ATTEMPTS
         if max_attempts_m is None or ceiling <= max_attempts_m:

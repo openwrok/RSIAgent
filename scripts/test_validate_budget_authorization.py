@@ -5264,6 +5264,36 @@ class RegisteredAttemptBoundTests(_RepoCase):
         self.add(1, 2)
         self.assert_bound(2, False)
 
+    def test_drafts_outside_the_repository_keep_the_registered_bound(self) -> None:
+        self.seed(self.docs[0], max_attempts_M=3)
+        self.commit()
+        with tempfile.TemporaryDirectory() as outside:
+            drafts = [str(write_json(Path(outside) / f"draft{n}.json", doc)) for n, doc in enumerate(self.docs)]
+            report = self.scan(*drafts)[1]
+        self.assertEqual(report["max_attempts_m"], 3)
+        self.assertNotIn("gate0_attempts_exceed_max", self.codes(report))
+
+    def test_an_authorization_not_yet_committed_keeps_the_registered_bound(self) -> None:
+        self.seed(self.docs[0], max_attempts_M=3)
+        self.commit()
+        self.files += [self.put(doc) for doc in self.docs]
+        report = self.verdict()[1]
+        self.assertEqual(report["max_attempts_m"], 3)
+        self.assertNotIn("gate0_attempts_exceed_max", self.codes(report))
+
+    def test_an_entry_commit_that_cannot_be_read_counts_as_unregistered(self) -> None:
+        self.seed(self.docs[0], max_attempts_M=3)
+        self.add(0, 1, 2)
+        run = vba._run_git
+        for name, returncode in (("git log fails", 1), ("git log lists nothing", 0)):
+            def unreadable(cwd, args, returncode=returncode, **kwargs):
+                if args[0] == "log" and "--format=%H" in args:
+                    return subprocess.CompletedProcess(args, returncode, b"", b"")
+                return run(cwd, args, **kwargs)
+
+            with self.subTest(name), patch.object(vba, "_run_git", unreadable):
+                self.assert_bound(2, False)
+
 
 class _VectorCase(_LedgerCase):
     def fresh(self) -> None:
