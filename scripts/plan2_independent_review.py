@@ -2,9 +2,17 @@
 
 The reviewer writes, from their own account, the same one line the owner writes,
 for the manifest file. Later changes to the manifest keep the level while the
-`review` object and the document digests equal those of the approved commit.
+`review` object and each document's name, digest and size equal those of the
+approved commit.
 The reading and the validity rules are those of owner_approval.py; only the
 author differs, and it is never the owner.
+
+The account asked is the one `review.reviewer` names, so this check alone does
+not say who the reviewer is. `check` relies on its caller for three things:
+1. the caller has checked the owner's approval of the current manifest bytes;
+2. `manifest` is that file, read from the commit being checked, parsed by `parse_json`;
+3. the caller handles `owner_approval.ApprovalError` as a refusal too; it is
+   raised, among other cases, when the approved commit cannot be found.
 """
 from __future__ import annotations
 
@@ -30,7 +38,7 @@ def _no_duplicates(pairs: list[tuple[str, object]]) -> dict:
 def parse_json(raw: bytes) -> object:
     try:
         return json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise ManifestError("not valid JSON") from error
 
 
@@ -43,7 +51,8 @@ def _reviewer_comments(reviewer: int) -> list[oa.Comment]:
 
 def _pinned(manifest: object) -> tuple:
     try:
-        return manifest["review"], [(entry["sha256"], entry["bytes"]) for entry in manifest["files"]]
+        files = [(entry["name"], entry["sha256"], entry["bytes"]) for entry in manifest["files"]]
+        return manifest["review"], files
     except (KeyError, TypeError) as error:
         raise ManifestError("the manifest lacks review or files") from error
 

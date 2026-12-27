@@ -23,7 +23,10 @@ class IndependentReviewTest(unittest.TestCase):
         self.root = Path(temporary.name)
         git(self.root, "init", "-q")
         self.manifest = {
-            "files": [{"sha256": "1" * 64, "bytes": 1}, {"sha256": "2" * 64, "bytes": 2}],
+            "files": [
+                {"name": "plan2-00.md", "sha256": "1" * 64, "bytes": 1},
+                {"name": "plan2-01.md", "sha256": "2" * 64, "bytes": 2},
+            ],
             "succession": {"effective_date_utc": "2027-01-05"},
             "review": {"level": "independent", "reviewer": REVIEWER, "record_sha256": "3" * 64},
         }
@@ -57,6 +60,19 @@ class IndependentReviewTest(unittest.TestCase):
             change(later)
             with self.assertRaisesRegex(independent.ManifestError, "approve again"):
                 self.check(self.by_reviewer(self.line), manifest=later)
+
+    def test_swapped_digests_or_names_of_the_two_documents_are_refused(self):
+        for keys in (("sha256", "bytes"), ("name",)):
+            later = copy.deepcopy(self.manifest)
+            first, second = later["files"]
+            for key in keys:
+                first[key], second[key] = second[key], first[key]
+            with self.subTest(swapped=keys), self.assertRaisesRegex(independent.ManifestError, "approve again"):
+                self.check(self.by_reviewer(self.line), manifest=later)
+
+    def test_json_nested_too_deeply_is_refused(self):
+        with self.assertRaises(independent.ManifestError):
+            independent.parse_json(b"[" * 100000 + b"]" * 100000)
 
     def test_a_reviewer_with_the_owners_id_is_refused(self):
         later = copy.deepcopy(self.manifest)
