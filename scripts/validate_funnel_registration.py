@@ -6,10 +6,11 @@ The other classes are each checked on their own. Everything a registration
 points to is read from the Git commit that pins it; whatever is missing or
 unreadable is a rejection, and no default is assumed.
 
-The budget and arm classes are not implemented yet: they are listed as
-unchecked, and no registration is reported valid while any class is unchecked.
+The budget and arm classes are not implemented yet, nor are some checks within
+the other classes. Both are listed in the result, and no registration is
+reported valid while either list is not empty.
 
-Exit status: 0 valid; 1 rejected; 2 no rejection, but classes are unchecked.
+Exit status: 0 valid; 1 rejected; 2 no rejection, but something is unchecked.
 
 Python 3.12 standard library only.
 """
@@ -49,6 +50,13 @@ SCHEMA = json.loads((_REPO / "eval" / "schema" / "rsia.funnel_registration.v1.js
 
 ALL_CLASSES = tuple(f"FR-{i}" for i in range(1, 15))
 UNCHECKED = ("FR-5", "FR-8", "FR-12", "FR-13", "FR-14")
+# Checks of the implemented classes that are still missing; drop each when done.
+UNCHECKED_CHECKS = (
+    "answer_task_pools",  # FR-7: a pool holding answer tasks
+    "all_dev_pools_against_holdout",  # FR-7: every dev pool, not only the named one
+    "exposure_files_complete",  # FR-7: earlier L2 runs and every Gate 0 outcome table
+    "terms_snapshot_content",  # FR-3
+)
 
 LEVELS = {"L1": {"n": 30, "k": 2, "purpose": "l1"}, "L2": {"n": 75, "k": 3, "purpose": "l2"}}
 HYPOTHESES = {
@@ -72,7 +80,7 @@ _NULL_IS_SEMANTIC = re.compile(
     r"|hypotheses|alpha|canary"
 )
 _RECORD_PATH = re.compile(
-    r"reports/acceptance/(?P<case>[A-Z0-9-]{2,16})/[0-9]{8}-[0-9a-f]{12}-"
+    r"reports/acceptance/(?P<case>[A-Z0-9-]{2,16})/[0-9]{8}-(?P<commit>[0-9a-f]{12})-"
     r"(?P<platform>linux-x86_64|linux-aarch64|macos-aarch64|macos-x86_64)-(?P<seq>[0-9]{4})\.json"
 )
 _HEX64_PATHS = re.compile(
@@ -323,6 +331,8 @@ def _check_fr11(doc: dict[str, Any], git: Any, errors: Errors) -> None:
         seq = int(match["seq"])
         if (record["id"], record["platform"], record["seq"]) != (match["case"], match["platform"], seq):
             _add(errors, "FR-11", field, "record disagrees with its file name")
+        if match["commit"] != doc["engine_commit"][:12]:
+            _add(errors, "FR-11", field, "file name is not of engine_commit")
         if record["commit_sha"] != doc["engine_commit"]:
             _add(errors, "FR-11", field, "record is not of engine_commit")
         if record["result"] != "pass":
@@ -491,9 +501,10 @@ def _check_fr6_fr7(doc: dict[str, Any], git: Any, errors: Errors) -> None:
 
 def _result(errors: Errors, unchecked: tuple[str, ...], sha: str | None, commit: str | None) -> dict[str, Any]:
     return {
-        "valid": not errors and not unchecked,
+        "valid": not errors and not unchecked and not UNCHECKED_CHECKS,
         "errors": errors,
         "unchecked_classes": list(unchecked),
+        "unchecked_checks": list(UNCHECKED_CHECKS),
         "registration_sha256": sha,
         "commit": commit,
     }

@@ -103,6 +103,10 @@ MODEL = "claude-sonnet-5-6"
 L0_CASES = {"A-2": ["A2-02", "A1-07", "A1-06", "A2-01", "A2-18"]}
 L0_CASES["A-3"] = [*L0_CASES["A-2"], "A3-05"]
 ALL_BUT_19B = {"FR-5", "FR-8", "FR-12", "FR-13", "FR-14"}
+PENDING_CHECKS = [
+    "answer_task_pools", "all_dev_pools_against_holdout",
+    "exposure_files_complete", "terms_snapshot_content",
+]
 
 
 def load_module(name: str, path: Path):
@@ -296,6 +300,7 @@ class FunnelValidatorTest(unittest.TestCase):
                 self.assertEqual(result["errors"], [])
                 # Until the budget and arm classes exist, nothing passes.
                 self.assertEqual(set(result["unchecked_classes"]), ALL_BUT_19B)
+                self.assertEqual(result["unchecked_checks"], PENDING_CHECKS)
                 self.assertFalse(result["valid"])
 
     def test_command_line_never_exits_zero_yet(self) -> None:
@@ -311,6 +316,11 @@ class FunnelValidatorTest(unittest.TestCase):
                 capture_output=True, text=True, timeout=120,
             )
             self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
+
+    def test_pending_checks_alone_keep_a_registration_invalid(self) -> None:
+        result = validator._result([], (), None, None)
+        self.assertEqual(result["unchecked_checks"], PENDING_CHECKS)
+        self.assertFalse(result["valid"])
 
     def test_fr1_structure(self) -> None:
         def missing(d): del d["caps"]
@@ -515,6 +525,11 @@ class FunnelValidatorTest(unittest.TestCase):
             return apply
         def missing_item(fx): fx.doc["l0_records"].pop()
         def bad_digest(fx): fx.doc["l0_records"][0]["sha256"] = HEX
+        def other_commit_in_name(fx):
+            item = fx.doc["l0_records"][0]
+            name = item["file"].replace("1" * 12, "2" * 12)
+            fx.files[name] = fx.files.pop(item["file"])
+            item["file"] = name
         def absent(fx):
             item = fx.doc["l0_records"][0]
             item.update(file=item["file"].replace("0001", "0099"), sha256=HEX)
@@ -526,7 +541,7 @@ class FunnelValidatorTest(unittest.TestCase):
         def only_a2(fx): fx.doc["phase"], fx.doc["hypotheses"] = "A-3", ["B0+C>A", "B0+C>B0", "B0+C>C", "B0+C>B1", "C>A", "C>B1"]
         for edit in (edit_record(result="fail"), edit_record(commit_sha="2" * 40), edit_record(id="A1-01"),
                      edit_record(seq=2), edit_record(platform="other"), missing_item, bad_digest, absent,
-                     outside, superseded, only_a2):
+                     outside, superseded, only_a2, other_commit_in_name):
             with self.subTest(edit=edit.__name__):
                 fx = self.fixture()
                 edit(fx)
