@@ -213,11 +213,61 @@ test('release commands follow the state of each release', async (t) => {
   });
   await hub.open('Release chain');
   await hub.submit({ profile_id: 'base' });
-  assert.deepEqual(hub.$('items').find('button').map((b) => b.textContent), ['Show canary command', 'Show activation command']);
+  assert.deepEqual(hub.$('items').find('button').map((b) => b.textContent), ['Show canary command', 'Show activation command', 'Show rollback command']);
   await hub.press(hub.$('items'), 'Show canary command');
   assert.deepEqual(JSON.parse(hub.calls.at(-1).options.body), { operation: 'release.canary', payload: { release_id: 'rel-approved' } });
   await hub.press(hub.$('items'), 'Show activation command');
   assert.deepEqual(JSON.parse(hub.calls.at(-1).options.body), { operation: 'release.activate', payload: { release_id: 'rel-canary', expected_pointer_epoch: 4 } });
+});
+
+const chainOf = (items, pointer) => page(items, { pointer, uncertified: null });
+
+test('the rollback command takes the digest of the target row and the pointer of the same read', async (t) => {
+  const hub = await setup(t);
+  const release = RESPONSES['view.releases.chain'].items[0];
+  const target = { ...release, id: 'rel-0', state: 'superseded', environment_digest: 'd'.repeat(64), delivery_environment_digest: 'e'.repeat(64) };
+  const current = { ...release, id: 'rel-1', state: 'active', environment_digest: 'c'.repeat(64) };
+  hub.answer({ 'view.releases.chain': chainOf([current, target], { active_release_id: 'rel-1', epoch: 6 }) });
+  await hub.open('Release chain');
+  await hub.submit({ profile_id: 'base' });
+  const reads = hub.mock.requests.length;
+  await hub.press(hub.$('items'), 'Show rollback command');
+  assert.equal(hub.mock.requests.length, reads, 'nothing is read again');
+  assert.deepEqual(JSON.parse(hub.calls.at(-1).options.body), {
+    operation: 'release.rollback',
+    payload: { profile_id: 'base', target_release_id: 'rel-0', expected_pointer_epoch: 6, environment_digest: 'd'.repeat(64) },
+  });
+  const panel = hub.$('command').textContent;
+  assert.ok(panel.includes(`target release rel-0 (pointer epoch 6, environment ${'d'.repeat(64)})`), panel);
+  assert.match(hub.$('command').find('pre')[0].textContent, /^formal_local_host <<'RSIA_JSON'\n/);
+});
+
+test('without the values there is no rollback command, and the reason is shown', async (t) => {
+  const hub = await setup(t);
+  const release = RESPONSES['view.releases.chain'].items[0];
+  const target = { ...release, id: 'rel-0', state: 'superseded' };
+  const live = { active_release_id: 'rel-1', epoch: 6 };
+  for (const [item, pointer, reason] of [
+    [{ ...target, environment_digest: undefined }, live, /environment_digest is not in the view/],
+    [{ ...target, environment_digest: '' }, live, /environment_digest is not in the view/],
+    [{ ...target, environment_digest: null }, live, /environment_digest is not in the view/],
+    [{ ...target, profile_id: undefined }, live, /profile_id is not in the view/],
+    [target, { active_release_id: null, epoch: 6 }, /no active release/],
+    [target, { active_release_id: 'rel-0', epoch: 6 }, /already the active release/],
+    [target, { active_release_id: 'rel-1', epoch: 2 ** 60 }, /pointer could not be read/],
+  ]) {
+    hub.answer({ 'view.releases.chain': chainOf([item], pointer) });
+    await hub.open('Release chain');
+    await hub.submit({ profile_id: 'base' });
+    assert.equal(hub.$('items').find('button').length, 0, String(reason));
+    assert.match(hub.$('items').textContent, /No rollback command: /);
+    assert.match(hub.$('items').textContent, reason);
+  }
+  // The engine rolls back only to a superseded release.
+  hub.answer({ 'view.releases.chain': chainOf([{ ...target, state: 'rolled_back' }, { ...target, state: 'active' }], live) });
+  await hub.open('Release chain');
+  await hub.submit({ profile_id: 'base' });
+  assert.equal(hub.$('items').find('button').length, 0);
 });
 
 test('server text stays text, and requests carry nothing in the address', async (t) => {

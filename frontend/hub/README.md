@@ -35,8 +35,9 @@ during page work.
 ## Pages (`static/`)
 
 `app.mjs` shows the nine views of the first phase, pages through them with the
-returned cursor, and offers approval, canary and activation commands. Rules for
-changes:
+returned cursor, and offers approval, canary, activation and rollback commands.
+A rollback takes the target row's `environment_digest`; without it no command is
+offered. Rules for changes:
 
 - `/` is `static/index.html`. Other files are `/static/<name>`: one level,
   no leading dot, ending in `.html`, `.mjs`, `.js`, `.css` or `.svg`.
