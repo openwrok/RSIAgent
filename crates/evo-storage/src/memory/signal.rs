@@ -8,6 +8,8 @@ use unicode_normalization::UnicodeNormalization;
 pub const SIGNAL_SCHEMA: &str = "rsia.memory_signal.v1";
 const SUBJECT_MAX_BYTES: usize = 512;
 const QUALIFIER_MAX_BYTES: usize = 256;
+/// A temporary path is replaced only at the start or after one of these bytes.
+const TEMPORARY_PATH_OPENERS: &[u8] = b" \"'`=:(><,;|[{";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -169,7 +171,8 @@ fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 }
 
 /// Drop leading `cd <arg> && ` and `NAME=value ` until neither matches. A value
-/// with an unpaired quote is left alone rather than cut inside the quotes.
+/// with an unpaired quote, backtick or parenthesis is left alone rather than cut
+/// inside it.
 fn strip_prefixes(mut text: &str) -> &str {
     loop {
         if let Some((argument, rest)) = text.strip_prefix("cd ").and_then(|t| t.split_once(' '))
@@ -183,15 +186,18 @@ fn strip_prefixes(mut text: &str) -> &str {
             && let Some((name, value)) = word.split_once('=')
             && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && name.bytes().all(|b| is_word(&b))
-            && ['"', '\'']
-                .iter()
-                .all(|q| value.matches(*q).count() % 2 == 0)
+            && is_paired(value)
         {
             text = rest;
             continue;
         }
         return text;
     }
+}
+
+fn is_paired(value: &str) -> bool {
+    let count = |c| value.matches(c).count();
+    ['"', '\'', '`'].into_iter().all(|q| count(q) % 2 == 0) && count('(') == count(')')
 }
 
 /// UUIDs, timestamps, temporary paths, hex and long decimal numbers, in that
@@ -206,8 +212,8 @@ fn replace_volatile(text: &str) -> String {
         (!before.is_some_and(|b| b.is_ascii_digit())).then_some((length, "<ts>"))
     });
     let text = replace(&text, |before, rest| {
-        let inside_path = before.is_some_and(|b| is_word(&b) || b"./-".contains(&b));
-        if inside_path || !(rest.starts_with("/tmp/") || rest.starts_with("/var/folders/")) {
+        let starts_here = before.is_none_or(|b| TEMPORARY_PATH_OPENERS.contains(&b));
+        if !starts_here || !(rest.starts_with("/tmp/") || rest.starts_with("/var/folders/")) {
             return None;
         }
         Some((
@@ -294,7 +300,8 @@ fn timestamp_length(bytes: &[u8]) -> Option<usize> {
     let mut length = 16;
     if matches_shape(&bytes[length..], ":99") {
         length += 3;
-        if matches_shape(&bytes[length..], ".9") {
+        let fraction = &bytes[length..];
+        if matches_shape(fraction, ".9") || matches_shape(fraction, ",9") {
             length += 1;
             length += bytes[length..]
                 .iter()
@@ -319,6 +326,7 @@ mod tests {
     const NORMALIZATION: &str = include_str!(
         "../../../../docs/phase2/norms/n5-memory-manage-ops/vectors/signal-normalization.json"
     );
+    const BOUNDARIES: &str = include_str!("../../tests/vectors/memory-signal-boundaries.json");
     const DERIVATIONS: &str =
         include_str!("../../../../docs/phase2/norms/n4-http-routes/vectors/derivations.json");
 
@@ -337,24 +345,25 @@ mod tests {
 
     #[test]
     fn normalization_matches_every_vector() {
-        let file: Value = serde_json::from_str(NORMALIZATION).unwrap();
-        let cases = file["cases"].as_array().unwrap();
-        assert_eq!(cases.len(), 18);
-        for case in cases {
-            let raw = case["raw"].as_str().unwrap();
-            let got = match case["kind"].as_str().unwrap() {
-                "command" => normalize_command(raw),
-                "error" => normalize_error_line(raw),
-                "path" => normalize_path(raw),
-                other => panic!("unknown kind {other}"),
-            };
-            assert_eq!(
-                got.as_deref(),
-                case["normalized"].as_str(),
-                "{}",
-                case["name"]
-            );
+        let mut wrong = Vec::new();
+        for (file, count) in [(NORMALIZATION, 18), (BOUNDARIES, 55)] {
+            let file: Value = serde_json::from_str(file).unwrap();
+            let cases = file["cases"].as_array().unwrap();
+            assert_eq!(cases.len(), count);
+            for case in cases {
+                let raw = case["raw"].as_str().unwrap();
+                let got = match case["kind"].as_str().unwrap() {
+                    "command" => normalize_command(raw),
+                    "error" => normalize_error_line(raw),
+                    "path" => normalize_path(raw),
+                    other => panic!("unknown kind {other}"),
+                };
+                if got.as_deref() != case["normalized"].as_str() {
+                    wrong.push(format!("{}: {got:?}", case["name"]));
+                }
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
