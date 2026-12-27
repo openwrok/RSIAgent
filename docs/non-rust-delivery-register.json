@@ -31,6 +31,7 @@
         "frontend/hub/render.mjs",
         "frontend/hub/tests/bff.test.mjs",
         "frontend/hub/tests/mock-serve.mjs",
+        "frontend/hub/tests/render.test.mjs",
         "frontend/hub/tests/schema-check.mjs"
       ],
       "command_ids": [
@@ -48,8 +49,10 @@
         "node-check-11",
         "node-check-12",
         "node-check-13",
+        "node-check-14",
         "node-test",
-        "node-test-hub-1"
+        "node-test-hub-1",
+        "node-test-hub-2"
       ]
     },
     "python": {

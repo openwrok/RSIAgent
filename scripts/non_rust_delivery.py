@@ -41,6 +41,7 @@ FRONTEND_PATHS = (
     'frontend/hub/render.mjs',
     'frontend/hub/tests/bff.test.mjs',
     'frontend/hub/tests/mock-serve.mjs',
+    'frontend/hub/tests/render.test.mjs',
     'frontend/hub/tests/schema-check.mjs',
 )
 PYTHON_PATHS = (
