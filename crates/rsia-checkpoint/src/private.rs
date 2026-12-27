@@ -177,18 +177,6 @@ pub(super) fn temporary_root(state: &Path) -> Result<(PathBuf, fs::File), Failur
     Ok((root, lock))
 }
 
-/// Whether the file system of the worktree takes names that differ in case for
-/// one, found without writing: `.git` answers to another spelling. A second
-/// entry made to answer has a name Git refuses to stage.
-fn folds_case(top: &Path) -> bool {
-    let id = |name: &str| {
-        fs::symlink_metadata(top.join(name))
-            .ok()
-            .map(|m| (m.dev(), m.ino()))
-    };
-    id(".git").is_some() && id(".git") == id(".GIT")
-}
-
 /// What Git is told about a repository, in place of what `.git` says.
 #[derive(Clone)]
 pub(super) struct Rules {
@@ -212,9 +200,11 @@ impl Rules {
                 value
             }))
         };
-        // Whether executable bits and case count is not the repository's to
-        // say: either could hide a change.
-        let mut core = format!("\tfilemode = true\n\tignorecase = {}\n", folds_case(top));
+        // Executable bits and case always count. A setting of the repository,
+        // or anything looked up in the worktree, is the contained program's to
+        // arrange and could hide a change. Where the file system takes two
+        // spellings for one file, `one_name_per_file` refuses the capture.
+        let mut core = "\tfilemode = true\n\tignorecase = false\n".to_string();
         for key in ["symlinks", "precomposeunicode"] {
             if let Some(value) = value("--type=bool", &format!("core.{key}"))? {
                 core.push_str(&format!("\t{key} = {}\n", String::from_utf8_lossy(&value)));
