@@ -385,7 +385,7 @@ fn an_unfinished_rollback_does_not_overwrite_a_later_edit_or_change_course() {
 #[test]
 fn bytes_git_does_not_store_are_saved_before_they_are_replaced() {
     let repo = Repo::new();
-    repo.git(&["config", "core.autocrlf", "true"]);
+    repo.write(".gitattributes", b"c.txt text eol=crlf\n");
     repo.write("c.txt", b"old\r\n");
     let turn = repo.turn(|r| r.write("c.txt", b"new\r\n"));
     let (code, out) = repo.rollback(&turn);
@@ -453,4 +453,40 @@ fn refuses_to_restore_into_a_repository_made_during_the_turn() {
     repo.write("d/untracked", b"there before the turn\n");
     let turn = repo.turn(|r| drop(git_in(&r.root.join("d"), &["init", "-q"])));
     assert_refused(&repo, &turn);
+}
+
+#[test]
+fn files_outside_a_sparse_checkout_are_not_taken_for_deleted() {
+    let repo = Repo::new();
+    repo.write("kept/k", b"k\n");
+    repo.write("away/gone", b"gone\n");
+    repo.write("away/w", b"w\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-qm", "two directories"]);
+    repo.git(&["sparse-checkout", "set", "kept"]);
+    repo.write("away/w", b"outside, on disk\n");
+    let turn = repo.turn(|_| {
+        repo.write("kept/k", b"by the turn\n");
+    });
+    let (code, out) = repo.rollback(&turn);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(repo.read("kept/k").as_deref(), Some("k\n"));
+    assert_eq!(repo.read("away/w").as_deref(), Some("outside, on disk\n"));
+    assert!(!repo.root.join("away/gone").exists());
+}
+
+#[test]
+fn a_changed_path_outside_a_sparse_checkout_is_refused() {
+    let repo = Repo::new();
+    repo.write("kept/k", b"k\n");
+    repo.write("away/w", b"w\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-qm", "two directories"]);
+    repo.git(&["sparse-checkout", "set", "kept"]);
+    repo.write("away/w", b"outside, on disk\n");
+    // Gone from disk, the path is outside the checkout again.
+    let turn = repo.turn(|r| fs::remove_file(r.root.join("away/w")).unwrap());
+    let (code, out) = repo.rollback(&turn);
+    assert_eq!(code, 20, "{out}");
+    assert!(!repo.root.join("away/w").exists());
 }

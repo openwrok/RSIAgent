@@ -199,14 +199,16 @@ pub(super) fn rollback(options: &Options) -> Result<Report, Failure> {
         _ => {}
     }
     fs::create_dir(&staging).map_err(io)?;
-    let applied = plan.stage(&worktree, &pre, &staging).and_then(|staged| {
-        plan.save_unstored_bytes(&worktree, &post)?;
-        if !resuming {
-            write_durably(&journal, record.to_string().as_bytes())?;
-        }
-        interrupt_point();
-        plan.apply(&worktree, &staged)
-    });
+    let applied = plan
+        .stage(&worktree, &now.temporary, &pre, &staging)
+        .and_then(|staged| {
+            plan.save_unstored_bytes(&worktree, &post)?;
+            if !resuming {
+                write_durably(&journal, record.to_string().as_bytes())?;
+            }
+            interrupt_point();
+            plan.apply(&worktree, &staged)
+        });
     let cleared = fs::remove_dir_all(&staging);
     applied?;
     cleared.map_err(io)?;
@@ -382,7 +384,7 @@ impl Plan {
             }
         }
 
-        let skipped: BTreeSet<Vec<u8>> = records(&now.temporary.bytes(&["ls-files", "-v", "-z"])?)
+        let skipped: BTreeSet<Vec<u8>> = records(&worktree.git.bytes(&["ls-files", "-v", "-z"])?)
             .filter(|r| r[0].eq_ignore_ascii_case(&b'S'))
             .map(|r| r[2..].to_vec())
             .collect();
@@ -571,6 +573,7 @@ impl Plan {
     fn stage(
         &self,
         worktree: &Worktree,
+        isolated: &Git,
         pre: &str,
         staging: &Path,
     ) -> Result<Vec<PathBuf>, Failure> {
@@ -584,7 +587,9 @@ impl Plan {
             } else {
                 let mut name = std::ffi::OsString::from("--path=");
                 name.push(OsStr::from_bytes(path));
-                let mut command = worktree.git.command([
+                // Conversion as capture applied it: the repository's
+                // configuration is not read, so no filter is defined.
+                let mut command = isolated.command([
                     OsStr::new(&source),
                     OsStr::new("cat-file"),
                     OsStr::new("--filters"),
