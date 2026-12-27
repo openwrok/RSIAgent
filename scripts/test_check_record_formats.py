@@ -175,6 +175,9 @@ class RecordFormatTests(unittest.TestCase):
         with self.assertRaises(crf.Refused):
             self.run_check(**{"lifecycle.rs": ("cleanup_node_content", "renamed")})
 
+    def test_this_repository_passes(self) -> None:
+        self.assertEqual(crf.check(Path(__file__).resolve().parents[1])[0], [])
+
 
 if __name__ == "__main__":
     unittest.main()

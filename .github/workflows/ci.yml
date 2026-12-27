@@ -114,6 +114,7 @@ jobs:
               print(f"{path}: {actual} OK")
           PY
           python3 scripts/list_migration_guards.py --repo-root . >> out/migration-checksums.txt 2>&1
+          python3 scripts/check_record_formats.py --repo-root . >> out/migration-checksums.txt 2>&1
       - name: Harness2 V123 check
         id: v123_check
         continue-on-error: true

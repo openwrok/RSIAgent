@@ -1,0 +1,838 @@
+# Stored record formats and the places that must know them (plan2:D-81, plan2:D-90).
+# Checked by scripts/check_record_formats.py, which says what each key means.
+# A format has landed once production source names it. An empty value of a
+# pending format is filled in by the change that introduces it.
+
+# Quoted schema names that are not a format above: everything older than this register,
+# and names that are only parts of another record or never stored.
+not_a_format = [
+    "rsia.actual_formal_provider_capture.v1",
+    "rsia.alpha_claim_reservation.v1",
+    "rsia.anchor_coverage_matrix.v1",
+    "rsia.anchor_index.v1",
+    "rsia.applied_request.v3",
+    "rsia.attainment_auc.v1",
+    "rsia.authenticated_bundle.v1",
+    "rsia.authenticated_bundle.v2",
+    "rsia.authenticated_bundle.v3",
+    "rsia.backup.v2",
+    "rsia.baseline_test_inventory.v2",
+    "rsia.blocked_formal_provider_response.v1",
+    "rsia.bound_model_request.v1",
+    "rsia.bound_model_request.v2",
+    "rsia.bound_pair.v2",
+    "rsia.budget_authorization.v1",
+    "rsia.budget_authorization_validation.v1",
+    "rsia.budget_call_e16_ref.v1",
+    "rsia.budget_call_ref.v1",
+    "rsia.budget_ledger_readout.v1",
+    "rsia.budget_open_calls_page.v1",
+    "rsia.budget_report.v1",
+    "rsia.build_inputs.v1",
+    "rsia.builtin_seed_catalog.v1",
+    "rsia.bundle_compiler.v3",
+    "rsia.bundle_compiler.v4",
+    "rsia.chat_payload.sha256.cjson.v1",
+    "rsia.chat_payload_projection.v1",
+    "rsia.chat_sampling.sha256.cjson.v1",
+    "rsia.chat_sampling_projection.v1",
+    "rsia.chat_wire_v1.native_tool_contract.v1",
+    "rsia.ci_egress_register.v1",
+    "rsia.combined_skill_candidate.v1",
+    "rsia.complete_episode_cost.v1",
+    "rsia.config_precedence.environment.v1",
+    "rsia.config_precedence.source_frame.v2",
+    "rsia.config_projection_task_source.v1",
+    "rsia.controlled_task_anchors.v1",
+    "rsia.controlled_task_catalog.v1",
+    "rsia.controlled_task_cluster.v1",
+    "rsia.controlled_task_commitment.v1",
+    "rsia.controlled_task_environment.v1",
+    "rsia.controlled_task_profile.v1",
+    "rsia.coverage_probe_job.v1",
+    "rsia.coverage_probe_trigger.v1",
+    "rsia.curriculum_artifact_envelope.v1",
+    "rsia.curriculum_control_profile.v1",
+    "rsia.curriculum_proposal_attempt.v1",
+    "rsia.curriculum_selection.v2",
+    "rsia.curriculum_source.v1",
+    "rsia.dependency_check.v1",
+    "rsia.dependency_license_inventory.v1",
+    "rsia.dependency_register.v1",
+    "rsia.development_config_control.v1",
+    "rsia.development_config_execution.v1",
+    "rsia.development_config_execution.v2",
+    "rsia.development_config_request.v1",
+    "rsia.development_control.v1",
+    "rsia.development_cycle_receipt.v1",
+    "rsia.development_execution_output.v1",
+    "rsia.development_execution_receipt.v1",
+    "rsia.development_execution_receipt.v2",
+    "rsia.development_grader_receipt.v1",
+    "rsia.development_run_receipt.v1",
+    "rsia.development_task_source_material.v1",
+    "rsia.direction_hint.v1",
+    "rsia.direction_hint_ablation.v1",
+    "rsia.direction_hint_signature.v1",
+    "rsia.dual_timescale_holdout.v1",
+    "rsia.e16.delivery_audit.v1",
+    "rsia.e16.delivery_audit.v2",
+    "rsia.e16.edge_inspection.v1",
+    "rsia.e16.export_attempt.v1",
+    "rsia.e16.export_attempt.v2",
+    "rsia.e16.import_normalization.v2",
+    "rsia.e16.import_normalization.v3",
+    "rsia.e16.import_registration.v1",
+    "rsia.e16.import_result.v1",
+    "rsia.e16.import_result.v2",
+    "rsia.e16.import_result.v3",
+    "rsia.e16.import_source.v1",
+    "rsia.e16.model_budget_request.v1",
+    "rsia.e16.reader_set.v2",
+    "rsia.e16.reader_set.v3",
+    "rsia.e16.seed_install.v1",
+    "rsia.e16.seed_install.v2",
+    "rsia.e16.source_selection.v1",
+    "rsia.e16.staged_asset.v1",
+    "rsia.early_stop_certificate.v1",
+    "rsia.early_stop_plan.v1",
+    "rsia.elastic_priority.v1",
+    "rsia.empirical_bernstein.v2",
+    "rsia.empty_root_authorization.v1",
+    "rsia.episode_resource_measurement_request.v1",
+    "rsia.episode_resource_measurements.v1",
+    "rsia.evaluation_execution_request.v1",
+    "rsia.evaluation_resource_evidence.v1",
+    "rsia.evaluation_ticket.identity.v3",
+    "rsia.evaluation_ticket.identity.v4",
+    "rsia.evaluation_ticket.v2",
+    "rsia.evaluation_ticket.v3",
+    "rsia.evaluation_ticket.v4",
+    "rsia.evaluation_ticket_issue_receipt.v1",
+    "rsia.evaluation_ticket_source_plan_binding.v1",
+    "rsia.evaluation_ticket_source_plan_binding.v2",
+    "rsia.evidence_missing.v1",
+    "rsia.evidence_set.v2",
+    "rsia.evidence_set.v3",
+    "rsia.execution_output.v1",
+    "rsia.execution_receipt.v2",
+    "rsia.experiment_plan.v1",
+    "rsia.experiment_plan.v2",
+    "rsia.experiment_plan.v3",
+    "rsia.explicit_field_source.v1",
+    "rsia.exploration.v1",
+    "rsia.exploration_artifact_envelope.v1",
+    "rsia.exploration_caps.v1",
+    "rsia.exploration_dispatch.v1",
+    "rsia.exploration_dispatch.v2",
+    "rsia.exploration_node.v1",
+    "rsia.exploration_reset_receipt.v1",
+    "rsia.exploration_world.v1",
+    "rsia.exposure_ledger.v1",
+    "rsia.finite_principal_authority_run.v1",
+    "rsia.fixed_grader.v1",
+    "rsia.fixed_sample_configuration.v1",
+    "rsia.fixed_sample_regression.v1",
+    "rsia.fixture.closed_integer_program.v1",
+    "rsia.fixture.edit_output_schema.v1",
+    "rsia.fixture.tools.v1",
+    "rsia.fixture.utf8_json_bytes.v1",
+    "rsia.formal_candidate_dependency_binding.v1",
+    "rsia.formal_compiler_input_binding.v2",
+    "rsia.formal_compiler_input_binding.v3",
+    "rsia.formal_evaluation.v3",
+    "rsia.formal_host.credential_binding.v2",
+    "rsia.formal_judgment.v1",
+    "rsia.formal_judgment_input.v1",
+    "rsia.formal_operator_refusal.v1",
+    "rsia.formal_parent_selection.v1",
+    "rsia.formal_principal_credentials.v2",
+    "rsia.formal_principal_set_observation.v1",
+    "rsia.formal_profile_selection.v1",
+    "rsia.formal_provider_response.v1",
+    "rsia.formal_stored_dependency_binding.v1",
+    "rsia.formal_task_request.v1",
+    "rsia.frozen_candidate_pair.v1",
+    "rsia.frozen_compiler_profile.v1",
+    "rsia.frozen_compiler_profile.v2",
+    "rsia.gate0_caps.v1",
+    "rsia.generated_ledger.v1",
+    "rsia.generation.v1",
+    "rsia.governance_decisions.v1",
+    "rsia.hoeffding.v1",
+    "rsia.host_application.v1",
+    "rsia.host_execution_receipt.v1",
+    "rsia.host_reviewed_declarations.extractor.v1",
+    "rsia.host_reviewed_declarations.v1",
+    "rsia.host_source_envelope.v1",
+    "rsia.host_surface.v1",
+    "rsia.host_surface.v2",
+    "rsia.host_surface_record.v1",
+    "rsia.host_surface_record.v2",
+    "rsia.http_typed_routes.v1",
+    "rsia.import_fixture.method.v1",
+    "rsia.import_fixture.program.v1",
+    "rsia.import_fixture.request.v1",
+    "rsia.improver_content.v2",
+    "rsia.improver_release.v1",
+    "rsia.independent_grade_capture.v1",
+    "rsia.independent_grader_receipt.v2",
+    "rsia.invalid_model_transport_metadata.v1",
+    "rsia.issued_formal_authority.v2",
+    "rsia.issued_formal_authority.v3",
+    "rsia.learner_state.v2",
+    "rsia.learner_state.v3",
+    "rsia.legacy_source_selection.v1",
+    "rsia.legal_actions.v1",
+    "rsia.local_host_fixture.v1",
+    "rsia.management.asset_abort.v1",
+    "rsia.management.asset_handoff.v1",
+    "rsia.management.asset_stage.v1",
+    "rsia.management.asset_stage_input.v1",
+    "rsia.management.budget_call_reconcile.v1",
+    "rsia.management.budget_calls_list_open.v1",
+    "rsia.management.budget_root_authorize.v1",
+    "rsia.management.budget_stage_plan_bind.v1",
+    "rsia.management.cleanup_continue.v1",
+    "rsia.management.consolidation_trigger.v1",
+    "rsia.management.development_probe_compose_disable.v1",
+    "rsia.management.development_probe_compose_enable.v1",
+    "rsia.management.experiment_register.v1",
+    "rsia.management.experiment_register.v2",
+    "rsia.management.exploration_start.v1",
+    "rsia.management.export_abort.v1",
+    "rsia.management.export_complete.v1",
+    "rsia.management.export_prepare.v1",
+    "rsia.management.import_execute.v1",
+    "rsia.management.import_register.v1",
+    "rsia.management.meta_start.v1",
+    "rsia.management.monitoring_drift_record.v1",
+    "rsia.management.replay_run.v1",
+    "rsia.management.seed_install.v1",
+    "rsia.management.seed_install_input.v1",
+    "rsia.management.seed_install_input.v2",
+    "rsia.management.seed_reset_stage.v1",
+    "rsia.management.source_revoke.v1",
+    "rsia.management.trace_export.prepare.v1",
+    "rsia.management.trace_export.publish.v1",
+    "rsia.management_job.v1",
+    "rsia.management_job.v2",
+    "rsia.management_job_status.v1",
+    "rsia.management_private_input.v1",
+    "rsia.memory_policy.v1",
+    "rsia.memory_policy_patch.v1",
+    "rsia.meta_registration.v1",
+    "rsia.meta_registration_supplement.v1",
+    "rsia.meta_stream_preregistration.v1",
+    "rsia.meta_stream_sampler.hash_rank.v1",
+    "rsia.meta_trial.s0.v1",
+    "rsia.meta_trial.v1",
+    "rsia.meta_trial_artifact_envelope.v1",
+    "rsia.model_identity_material.v1",
+    "rsia.model_request.artifact.v1",
+    "rsia.model_response.artifact.v1",
+    "rsia.model_transport.artifact.v1",
+    "rsia.monitoring.consolidation_claim.v1",
+    "rsia.monitoring.consolidation_proposal.v1",
+    "rsia.monitoring.consolidation_proposal.v2",
+    "rsia.monitoring.consolidation_run.v1",
+    "rsia.monitoring.consolidation_scope.v1",
+    "rsia.monitoring.consolidation_staging.v1",
+    "rsia.monitoring.development_cycle.v1",
+    "rsia.monitoring.development_cycle.v2",
+    "rsia.monitoring.development_report_binding.v1",
+    "rsia.monitoring.environment.identity.v3",
+    "rsia.monitoring.environment.v1",
+    "rsia.monitoring.environment.v2",
+    "rsia.monitoring.environment.v3",
+    "rsia.monitoring.environment_drift.v1",
+    "rsia.monitoring.observation.env3.identity.v1",
+    "rsia.monitoring.observation.v1",
+    "rsia.non_rust_delivery.v1",
+    "rsia.non_rust_delivery_receipt.v1",
+    "rsia.normal_mixture_bounded.v1",
+    "rsia.observed_control_principal_action.v2",
+    "rsia.observed_principal_action.v1",
+    "rsia.optimization.compiler_use.v1",
+    "rsia.optimization.compiler_use.v2",
+    "rsia.optimization.job.v2",
+    "rsia.optimization.source.v1",
+    "rsia.optimization.stage_fact.v1",
+    "rsia.optimization.stage_fact.v2",
+    "rsia.optimization_budget_plan.v1",
+    "rsia.optimizer_comparison_contract.v1",
+    "rsia.package.v1",
+    "rsia.pareto_attainment.v2",
+    "rsia.persisted_compiler_binding.v1",
+    "rsia.persisted_compiler_binding.v2",
+    "rsia.persistent_release.v1",
+    "rsia.plan2_manifest.v1",
+    "rsia.practice.request_closure.v1",
+    "rsia.practice_attempt_request.v1",
+    "rsia.practice_attempt_set.v1",
+    "rsia.practice_attempt_set.v2",
+    "rsia.practice_plan.v1",
+    "rsia.practice_registration.v1",
+    "rsia.practice_registration_binding.v1",
+    "rsia.practice_run_request.v1",
+    "rsia.prefix_view.v2",
+    "rsia.prepare_operation.v3",
+    "rsia.probe_schedule_receipt.v1",
+    "rsia.profile_pointer.v1",
+    "rsia.project_license_metadata.v1",
+    "rsia.protected_holdout_record.v1",
+    "rsia.protected_holdout_record.v2",
+    "rsia.redacted.v1",
+    "rsia.registered_development_runner.v1",
+    "rsia.registered_development_runner.v2",
+    "rsia.registered_development_runner.v3",
+    "rsia.registered_evaluation_control.v1",
+    "rsia.registered_evaluation_control.v2",
+    "rsia.registered_evaluation_control.v3",
+    "rsia.registered_execution_request.v1",
+    "rsia.registered_execution_settlement.v1",
+    "rsia.registered_execution_settlement.v2",
+    "rsia.registered_external_provider.v1",
+    "rsia.registered_external_provider.v2",
+    "rsia.registered_external_provider.v3",
+    "rsia.registered_formal_host.v1",
+    "rsia.registered_formal_host.v2",
+    "rsia.registered_formal_principals.v1",
+    "rsia.registered_pure_function_profile.v1",
+    "rsia.registered_resource_instrumentation.v1",
+    "rsia.release_candidate.v1",
+    "rsia.release_candidate.v2",
+    "rsia.repair_episode_id.v1",
+    "rsia.repair_template.v1",
+    "rsia.repairable_failure_provenance.v1",
+    "rsia.replay.engine.v2",
+    "rsia.replay.engine.v3",
+    "rsia.replay.registration_image.v1",
+    "rsia.replay.root_source.v1",
+    "rsia.replay.store_envelope.v1",
+    "rsia.replay_baseline_observation.v1",
+    "rsia.replay_baseline_observation.v2",
+    "rsia.replay_economic_artifact_envelope.v1",
+    "rsia.replay_economic_cost_receipt.v1",
+    "rsia.replay_economic_experiment.v1",
+    "rsia.replay_economic_job.v1",
+    "rsia.replay_economic_report.v1",
+    "rsia.replay_economic_report.v2",
+    "rsia.replay_economic_unit_receipt.v1",
+    "rsia.replay_manifest.v2",
+    "rsia.replay_manifest.v3",
+    "rsia.replay_observation.v2",
+    "rsia.replay_observation.v3",
+    "rsia.replay_pool.compiler.v1",
+    "rsia.replay_pool.v1",
+    "rsia.replay_report.v2",
+    "rsia.replay_report.v3",
+    "rsia.replay_world.identity.v3",
+    "rsia.replay_world.v2",
+    "rsia.replay_world.v3",
+    "rsia.research_family_alpha_plan.v1",
+    "rsia.resolved_bundle.v2",
+    "rsia.resolved_bundle.v3",
+    "rsia.restore_admission.v1",
+    "rsia.restore_admission.verified_facts.v1",
+    "rsia.restore_migrations.v1",
+    "rsia.restore_receipt.v2",
+    "rsia.review.finite_whole_field_privacy.v1",
+    "rsia.review.v1",
+    "rsia.revoke_delta.v1",
+    "rsia.revoke_tombstone.v1",
+    "rsia.revoke_watermark.v1",
+    "rsia.root_budget_monetary_seal.v1",
+    "rsia.root_budget_monetary_snapshot.v1",
+    "rsia.root_stage_budget_plan.v1",
+    "rsia.root_stage_plan_report.v1",
+    "rsia.run_application.v1",
+    "rsia.run_application.v2",
+    "rsia.run_application.v3",
+    "rsia.sampler.sha256_rank.golden.v1",
+    "rsia.sampler.sha256_rank.v1",
+    "rsia.seed.reset.v1",
+    "rsia.seed.update.v1",
+    "rsia.sequential_reject_only.v1",
+    "rsia.service_fact_source.v1",
+    "rsia.service_facts.summary.local.v1",
+    "rsia.service_success_fact.v1",
+    "rsia.signflip_descriptive.v1",
+    "rsia.signflip_descriptive_golden.v1",
+    "rsia.signflip_outcome_recompute.v1",
+    "rsia.signflip_skewed_counterexample.v1",
+    "rsia.skill_edit.apply_report.v1",
+    "rsia.skill_edit.compiler.v1",
+    "rsia.skill_edit.input_digest.v1",
+    "rsia.skill_edit.v1",
+    "rsia.statistics_reference.v1",
+    "rsia.stored_replay_report.v1",
+    "rsia.stored_replay_report.v2",
+    "rsia.structured_test_proposal.v1",
+    "rsia.support_scope.v2",
+    "rsia.system_snapshot.content.v3",
+    "rsia.system_snapshot.v1",
+    "rsia.system_snapshot.v2",
+    "rsia.system_snapshot.v3",
+    "rsia.tool_capability_environment.v3",
+    "rsia.tool_source.v1",
+    "rsia.trace.redaction.v1",
+    "rsia.trace.v1",
+    "rsia.trace_export.manifest.v1",
+    "rsia.trace_export.redaction_report.v1",
+    "rsia.trace_export.v1",
+    "rsia.trusted_resource_meter.v1",
+    "rsia.typed_artifact_envelope.v1",
+    "rsia.unit_probe_barrier.v1",
+    "rsia.unusable_formal_provider_capture.v1",
+    "rsia.v101_release_verification.v1",
+    "rsia.verified_formal_report_read.v1",
+]
+
+[[format]]
+schema = "rsia.release_candidate.v3"
+kind = "artifact"
+class = "stored"
+capacity = "skills"
+counted_as = "rsia.release_candidate.v3"
+cleanup = "redact"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.authenticated_bundle.v4"
+kind = "artifact"
+class = "stored"
+capacity = "skills"
+counted_as = "rsia.release_candidate.v3"
+cleanup = "redact"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.dev_authenticated_bundle.v1"
+kind = "artifact"
+class = "stored"
+capacity = "skills"
+counted_as = "rsia.release_candidate.v3"
+cleanup = "redact"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.management_private_input.v2"
+kind = "artifact"
+class = "stored"
+capacity = "management_job_records"
+counted_as = "rsia.management_job.v2"
+cleanup = "redact"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.development_step_control.v1"
+kind = ""
+class = "stored"
+capacity = "management_job_records"
+counted_as = "rsia.management_job.v2"
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.model_projection_control.v1"
+kind = ""
+class = "stored"
+capacity = "management_job_records"
+counted_as = "rsia.management_job.v2"
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.registered_formal_host.v3"
+kind = "artifact"
+class = "stored"
+capacity = "external_services"
+counted_as = "rsia.registered_external_provider.v3"
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.host_certification.v1"
+kind = ""
+class = "stored"
+capacity = ""
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.service_run_archive.v1"
+kind = "artifact"
+class = "stored"
+capacity = ""
+cleanup = "keep_metadata"
+occurrence_time = "archived_at_ms:ms"
+
+[[format]]
+schema = "rsia.memory_acceptance.v1"
+kind = ""
+class = "stored"
+capacity = "acceptances"
+cleanup = "keep_metadata"
+occurrence_time = "issued_at_ms:ms"
+
+[[format]]
+schema = "rsia.memory_policy_enablement.v1"
+kind = ""
+class = "stored"
+capacity = "policy_enablements"
+cleanup = "keep_metadata"
+occurrence_time = "created_at_ms:ms"
+
+[[format]]
+schema = "rsia.environment_signature.v1"
+kind = ""
+class = "stored"
+capacity = "none"
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.meta_trial.v2"
+kind = ""
+class = "stored"
+capacity = ""
+cleanup = "redact_fields"
+fields = ["improver_content"]
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.dev_channel_enablement.v1"
+kind = ""
+class = "stored"
+capacity = ""
+cleanup = "keep_metadata"
+occurrence_time = "created_at_ms:ms"
+
+[[format]]
+schema = "rsia.finding_ack.v1"
+kind = ""
+class = "stored"
+capacity = ""
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.formal_principal_set_observation.v2"
+kind = "artifact"
+class = "stored"
+capacity = "external_services"
+counted_as = "rsia.registered_external_provider.v3"
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.instance_kind.v1"
+kind = ""
+class = "stored"
+capacity = ""
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.meta_holdout.v1"
+kind = ""
+class = "stored"
+capacity = ""
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.dev_compiler_profile.v1"
+kind = ""
+class = "stored"
+capacity = ""
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.dev_empty_root.v1"
+kind = ""
+class = "stored"
+capacity = ""
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.dev_profile_selection.v1"
+kind = ""
+class = "stored"
+capacity = ""
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.dev_parent_selection.v1"
+kind = ""
+class = "stored"
+capacity = ""
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.delivery_surface.v1"
+kind = ""
+class = "stored"
+capacity = ""
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.delivery_surface_selection.v1"
+kind = ""
+class = "stored"
+capacity = ""
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.formal_registration_version.v1"
+kind = ""
+class = "stored"
+capacity = "formal_registration_versions"
+cleanup = "keep_metadata"
+occurrence_time = ""
+
+[[format]]
+schema = "rsia.candidate_edit_manifest.v1"
+class = "digest_input"
+
+[[format]]
+schema = "rsia.memory_signal.v1"
+class = "digest_input"
+
+[[format]]
+schema = "rsia.resolved_bundle.v4"
+class = "nested"
+owner = ["rsia.release_candidate.v3", "rsia.authenticated_bundle.v4"]
+
+# The serving identity places (plan2:D-113), by the function that holds them.
+# 17-19 are role checks found by reading; the search does not produce them.
+[[serving_place]]
+n = 1
+fn = "principal_set"
+
+[[serving_place]]
+n = 2
+fn = "process_principal"
+
+[[serving_place]]
+n = 3
+fn = "record_operator_action"
+
+[[serving_place]]
+n = 4
+fn = "persist_principal_action"
+
+[[serving_place]]
+n = 5
+fn = "record_grader_action"
+
+[[serving_place]]
+n = 6
+fn = "require_principal_action"
+
+[[serving_place]]
+n = 7
+fn = "new"
+
+[[serving_place]]
+n = 8
+fn = "execute"
+
+[[serving_place]]
+n = 9
+fn = "capture_independent_grade"
+
+[[serving_place]]
+n = 10
+fn = "issue_complete_authority_in_session"
+
+[[serving_place]]
+n = 11
+fn = "preflight_current_candidate_principal"
+
+[[serving_place]]
+n = 12
+fn = "preflight_current_candidate_principal"
+
+[[serving_place]]
+n = 13
+fn = "check_provider_source_scope"
+
+[[serving_place]]
+n = 14
+fn = "serve_owned"
+
+[[serving_place]]
+n = 15
+fn = "bootstrap_complete"
+
+[[serving_place]]
+n = 16
+fn = "bootstrap_complete"
+
+[[serving_place]]
+n = 17
+fn = "principal_set"
+
+[[serving_place]]
+n = 18
+fn = "require_principal_action"
+
+[[serving_place]]
+n = 19
+fn = "read_typed_closure"
+
+# Who serves the formal socket (plan2:D-113): places 1-16 below and the uses that keep their meaning.
+[[inventory]]
+id = "serving_identity"
+files = ["crates/evo-engine/src/formal_authority.rs"]
+pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_environment_key|principal)\b|principals\.grader|set\.grader|service\.grader|self\.grader|process_principal\(|cap\.authority|authority\.(uid|pid|executable_digest)|observed\.(pid|uid)'''
+[inventory.sites]
+"crates/evo-engine/src/formal_authority.rs::authenticate_control_registration" = 2
+"crates/evo-engine/src/formal_authority.rs::authenticate_current_control_registration" = 2
+"crates/evo-engine/src/formal_authority.rs::bind_control_principals" = 1
+"crates/evo-engine/src/formal_authority.rs::bind_release_principal" = 1
+"crates/evo-engine/src/formal_authority.rs::bootstrap_complete" = 10
+"crates/evo-engine/src/formal_authority.rs::capture_episode_cost" = 2
+"crates/evo-engine/src/formal_authority.rs::capture_independent_grade" = 12
+"crates/evo-engine/src/formal_authority.rs::check_provider_source_scope" = 5
+"crates/evo-engine/src/formal_authority.rs::complete_authority_material_in_session" = 5
+"crates/evo-engine/src/formal_authority.rs::credential_binding_digest_v2" = 1
+"crates/evo-engine/src/formal_authority.rs::execute" = 5
+"crates/evo-engine/src/formal_authority.rs::from_original" = 6
+"crates/evo-engine/src/formal_authority.rs::issue_complete_authority_in_session" = 2
+"crates/evo-engine/src/formal_authority.rs::new" = 2
+"crates/evo-engine/src/formal_authority.rs::persist_principal_action" = 2
+"crates/evo-engine/src/formal_authority.rs::preflight_current_candidate_principal" = 3
+"crates/evo-engine/src/formal_authority.rs::principal" = 1
+"crates/evo-engine/src/formal_authority.rs::principal_set" = 4
+"crates/evo-engine/src/formal_authority.rs::process_principal" = 4
+"crates/evo-engine/src/formal_authority.rs::record_episode_cost_in_session" = 2
+"crates/evo-engine/src/formal_authority.rs::record_grader_action" = 5
+"crates/evo-engine/src/formal_authority.rs::record_operator_action" = 5
+"crates/evo-engine/src/formal_authority.rs::require_principal_action" = 2
+"crates/evo-engine/src/formal_authority.rs::serve_owned" = 1
+"crates/evo-engine/src/formal_authority.rs::struct IndependentGradeCapture" = 5
+"crates/evo-engine/src/formal_authority.rs::struct PrincipalSetObservation" = 4
+"crates/evo-engine/src/formal_authority.rs::struct RegisteredFormalHost" = 5
+"crates/evo-engine/src/formal_authority.rs::struct RegisteredFormalHostV2" = 5
+"crates/evo-engine/src/formal_authority.rs::struct RegisteredFormalHostView" = 5
+"crates/evo-engine/src/formal_authority.rs::validate" = 8
+"crates/evo-engine/src/formal_authority.rs::validate_content" = 8
+"crates/evo-engine/src/formal_authority.rs::validate_in_session" = 2
+"crates/evo-engine/src/formal_authority.rs::validate_loaded" = 3
+"crates/evo-engine/src/formal_authority.rs::validate_optimizer_in_session" = 2
+
+# Code that lists which kinds of source can be revoked (plan2:D-90).
+[[inventory]]
+id = "revocable_source_kinds"
+files = ["crates/*/src/**/*.rs", "scripts/restore_backup.py"]
+pattern = '''RevocableSourceKind::|ManagementRevocationSourceKind|\bvalidate_source\(|["'](run|artifact)["'] ?[,|] ?["'](run|artifact)["']'''
+[inventory.sites]
+"crates/evo-engine/src/dispatch.rs::enum ManagementCommittedEffect" = 1
+"crates/evo-engine/src/dispatch.rs::required_management_role" = 1
+"crates/evo-engine/src/dispatch.rs::run_cleanup_continue" = 2
+"crates/evo-engine/src/dispatch.rs::run_source_revoke" = 2
+"crates/evo-engine/src/dispatch.rs::struct SourceRevokeManagementRequest" = 1
+"crates/evo-engine/src/evidence.rs::store_trace_authority_in_session" = 1
+"crates/evo-engine/src/optimization.rs::compiler_source_revoked" = 1
+"crates/evo-engine/src/optimization.rs::put_stage_content_edges" = 1
+"crates/evo-engine/src/review.rs::read_stage" = 1
+"crates/evo-engine/src/seeds.rs::revalidate" = 1
+"crates/evo-engine/src/streaming_evaluator.rs::validate_node_shape" = 1
+"crates/evo-storage/src/capacity.rs::lawfully_redacted" = 1
+"crates/evo-storage/src/lib.rs::enum ManagementRevocationResultV2" = 2
+"crates/evo-storage/src/lib.rs::enum ManagementRevocationSourceKind" = 1
+"crates/evo-storage/src/lib.rs::upstream_rows_in_tx" = 3
+"crates/evo-storage/src/lifecycle.rs::begin_revoke_in_session" = 2
+"crates/evo-storage/src/lifecycle.rs::validate_source" = 1
+"crates/evo-storage/src/revocation.rs::namespace_collision_in_tx" = 2
+"crates/evo-storage/src/revocation.rs::registered_source_in_tx" = 2
+"crates/evo-storage/src/revocation.rs::revocation_dependency" = 1
+"crates/evo-storage/src/revocation.rs::valid_tombstone" = 1
+"scripts/restore_backup.py::verify_delta" = 1
+"scripts/restore_backup.py::verify_delta_event" = 1
+
+# Code fixed to the V3 bundle and its two outer records (plan2:D-56).
+[[inventory]]
+id = "bundle_version_locks"
+files = ["crates/*/src/**/*.rs"]
+pattern = '''ResolvedBundleV3\b|AuthenticatedBundleRecordV3\b|BUNDLE_COMPILER_VERSION_V3\b|rsia\.release_candidate\.v2\b|rsia\.authenticated_bundle\.v3\b'''
+[inventory.sites]
+"crates/evo-core/src/contract.rs::compile_bundle_content_v3" = 3
+"crates/evo-core/src/contract.rs::compile_bundle_v3" = 1
+"crates/evo-core/src/contract.rs::compile_complete_bundle_v3" = 1
+"crates/evo-core/src/contract.rs::const BUNDLE_COMPILER_VERSION_V3" = 1
+"crates/evo-core/src/contract.rs::enum ParentContentV3" = 1
+"crates/evo-core/src/contract.rs::explicit_field_source_v3" = 1
+"crates/evo-core/src/contract.rs::origin_map_v3" = 1
+"crates/evo-core/src/contract.rs::replay_complete_resolved_bundle_v3" = 1
+"crates/evo-core/src/contract.rs::replay_patches_v3" = 1
+"crates/evo-core/src/contract.rs::replay_resolved_bundle_v3" = 1
+"crates/evo-core/src/contract.rs::resolved_bundle_digest_v3" = 1
+"crates/evo-core/src/contract.rs::struct ResolvedBundleV3" = 1
+"crates/evo-core/src/contract.rs::validate_current_bundle_content_v3" = 2
+"crates/evo-engine/src/compiler.rs::compile_current_in_session" = 1
+"crates/evo-engine/src/compiler.rs::const AUTHENTICATED_BUNDLE_SCHEMA_V3" = 1
+"crates/evo-engine/src/compiler.rs::current" = 1
+"crates/evo-engine/src/compiler.rs::deserialize" = 1
+"crates/evo-engine/src/compiler.rs::enum AuthenticatedBundleOriginal" = 1
+"crates/evo-engine/src/compiler.rs::enum ReadBundleWire" = 1
+"crates/evo-engine/src/compiler.rs::from" = 1
+"crates/evo-engine/src/compiler.rs::from_current" = 1
+"crates/evo-engine/src/compiler.rs::from_wire" = 1
+"crates/evo-engine/src/compiler.rs::impl From" = 1
+"crates/evo-engine/src/compiler.rs::persist_current_authenticated_bundle" = 1
+"crates/evo-engine/src/compiler.rs::preflight_current_authenticated_bundle" = 1
+"crates/evo-engine/src/compiler.rs::prepare_or_persist_current_bundle" = 2
+"crates/evo-engine/src/compiler.rs::read_current_parent_bundle_in_session" = 1
+"crates/evo-engine/src/compiler.rs::struct AuthenticatedBundleRecordV3" = 2
+"crates/evo-engine/src/compiler.rs::struct AuthenticatedBundleView" = 1
+"crates/evo-engine/src/compiler.rs::struct CurrentAuthenticatedBundleRecord" = 1
+"crates/evo-engine/src/compiler.rs::v3" = 1
+"crates/evo-engine/src/compiler.rs::verify_current_bundle_in_session_inner" = 1
+"crates/evo-engine/src/exploration.rs::current_candidate_material" = 1
+"crates/evo-engine/src/formal_authority.rs::compile" = 2
+"crates/evo-engine/src/formal_authority.rs::compile_search_edit" = 1
+"crates/evo-engine/src/formal_authority.rs::compiler_dependency_schema" = 1
+"crates/evo-engine/src/formal_authority.rs::enum CurrentParentBody" = 1
+"crates/evo-engine/src/formal_authority.rs::enum CurrentParentMaterial" = 1
+"crates/evo-engine/src/formal_authority.rs::replay" = 2
+"crates/evo-engine/src/formal_authority.rs::resolve_current_bundle_in_session" = 1
+"crates/evo-engine/src/formal_authority.rs::supported_node_schema" = 6
+"crates/evo-engine/src/formal_authority.rs::verify_issued_authority" = 1
+"crates/evo-engine/src/formal_authority.rs::visit_map" = 1
+"crates/evo-engine/src/monitoring.rs::struct CandidateMaterial" = 1
+"crates/evo-engine/src/monitoring.rs::struct CurrentConsolidationProposal" = 1
+"crates/evo-engine/src/monitoring.rs::top" = 1
+"crates/evo-engine/src/monitoring.rs::verify_terminal_candidate_fact" = 1
+"crates/evo-engine/src/optimization.rs::enum OptimizationStepOutcome" = 1
+"crates/evo-engine/src/optimization.rs::persist_authenticated_bundle_boxed" = 1
+"crates/evo-engine/src/optimization.rs::validate_live_fact_unboxed" = 1
+"crates/evo-engine/src/release_store.rs::const RELEASE_CANDIDATE_SCHEMA_V2" = 1
+"crates/evo-engine/src/release_store.rs::struct CurrentReleaseCandidateRecord" = 1
+"crates/evo-engine/src/release_store.rs::struct CurrentStageBundleRequest" = 1
+"crates/evo-engine/src/release_store.rs::validate_current_bundle_identity" = 2
+"crates/evo-engine/src/service.rs::project_current_skill_material" = 1
+"crates/evo-storage/src/capacity.rs::skills" = 1
+"crates/evo-storage/src/lib.rs::struct PersistentContractVersion" = 2
+"crates/evo-storage/src/lifecycle.rs::cleanup_node_content" = 4
+"crates/evo-storage/src/lifecycle.rs::redact_candidate_bundle" = 2
+
+# Counts of registered names written into the catalog and its tests (plan2:D-90).
+[[inventory]]
+id = "catalog_counts"
+files = ["crates/evo-core/src/management_registry.rs", "crates/evo-core/tests/management_registry_v43.rs", "crates/evo-core/tests/support_scope.rs", "crates/evo-engine/tests/management_registry_boundary_v43.rs"]
+pattern = '''(all_names|dispatch_names|admin_ops)\(\)\.len\(\), [0-9]+|(REGISTERED|DISPATCH)_COUNT == [0-9]+|^\s*(91|109) => Some'''
+[inventory.sites]
+"crates/evo-core/src/management_registry.rs::const _" = 2
+"crates/evo-core/tests/management_registry_v43.rs::counts_are_109_names_over_48_families_and_91_14_3_1_planes" = 2
+"crates/evo-core/tests/support_scope.rs::expected_merge_for_pr" = 2
+"crates/evo-engine/tests/management_registry_boundary_v43.rs::classify_projects_every_registered_dispatch_name_to_the_admin_surface" = 1
