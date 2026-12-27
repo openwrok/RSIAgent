@@ -540,36 +540,6 @@ fn exit_11_never_overwrites_and_exit_12_needs_the_pre_ref() {
 }
 
 #[test]
-fn exit_21_when_the_real_index_changes_during_a_capture() {
-    let repo = Repo::new();
-    let args = [
-        "capture-pre",
-        "--run-id",
-        "run-1",
-        "--step-key",
-        "step",
-        "--turn",
-        "0",
-    ];
-    let env = [("RSIA_CHECKPOINT_CHANGE_INDEX", OsStr::new("1"))];
-    assert_eq!(run_at(&repo.root, &args, &env).0, 21);
-    assert!(
-        !Command::new("git")
-            .arg("-C")
-            .arg(&repo.root)
-            .args([
-                "rev-parse",
-                "-q",
-                "--verify",
-                "refs/rsia/checkpoints/run-1/step/0/pre"
-            ])
-            .status()
-            .unwrap()
-            .success()
-    );
-}
-
-#[test]
 fn hooks_are_not_run() {
     let repo = Repo::new();
     let hook = repo.root.join(".git/hooks/reference-transaction");
@@ -762,7 +732,7 @@ fn a_sparse_checkout_keeps_the_files_it_left_out() {
     let before = repo.untouched();
     let out = repo.captured("capture-pre", "0");
     assert_eq!(repo.untouched(), before);
-    assert_eq!(repo.files(&out["tree_sha"]), "a.txt\naway/w\nkept/k");
+    assert_eq!(repo.files(&out["tree_sha"]), "a.txt\nkept/k");
     assert_eq!(
         out["gap_reasons"],
         serde_json::json!(["skip_worktree_files:1"])

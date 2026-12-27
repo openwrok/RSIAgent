@@ -7,9 +7,12 @@
 //! staging happens in a temporary index inside the Git directory.
 //!
 //! Nothing a repository configures is run: the tree being captured may have
-//! been written by the program that is being contained. Filters and configured
-//! hooks are emptied, hooks, monitors and transports are off, so the tree holds
-//! the bytes on disk apart from Git's own line-ending and encoding conversions.
+//! been written by the program that is being contained. Files are staged under
+//! a Git directory made here, so the repository's configuration is not read for
+//! it, into an empty index, so nothing of the real index stands for a file. The
+//! tree holds the bytes on disk apart from the line-ending, encoding and ident
+//! conversions the worktree's `.gitattributes` asks for. Every process able to
+//! write the worktree or its Git directory should have ended before a capture.
 //!
 //! Exit codes: 0 done; 2 arguments or path; 10 not a worktree; 11 the ref
 //! exists; 12 no `pre` ref; 13 the patch does not replay; 14 an object is
@@ -24,7 +27,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -115,6 +118,18 @@ fn sha256(bytes: &[u8]) -> String {
 struct Git {
     dir: PathBuf,
     index: Option<PathBuf>,
+    isolated: Option<Isolated>,
+}
+
+/// A Git directory written here, in place of the repository's: its own
+/// configuration and nothing else, over the repository's objects.
+#[derive(Clone)]
+struct Isolated {
+    git_dir: PathBuf,
+    objects: PathBuf,
+    /// Objects that may be read but not added to.
+    alternate: Option<PathBuf>,
+    excludes: Option<OsString>,
 }
 
 impl Git {
@@ -122,6 +137,7 @@ impl Git {
         Git {
             dir: dir.to_path_buf(),
             index: None,
+            isolated: None,
         }
     }
 
@@ -139,11 +155,28 @@ impl Git {
             .ok()
             .and_then(|n| n.parse::<usize>().ok())
             .unwrap_or(0);
+        let mut own: Vec<(&OsStr, &OsStr)> = Vec::new();
+        if let Some(isolated) = &self.isolated {
+            number = 0;
+            command.env("GIT_DIR", &isolated.git_dir);
+            command.env("GIT_WORK_TREE", &self.dir);
+            command.env("GIT_OBJECT_DIRECTORY", &isolated.objects);
+            if let Some(alternate) = &isolated.alternate {
+                command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate);
+            }
+            command.env("GIT_CONFIG_NOSYSTEM", "1");
+            command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+            own.push((OsStr::new("core.attributesFile"), OsStr::new("/dev/null")));
+            if let Some(excludes) = &isolated.excludes {
+                own.push((OsStr::new("core.excludesFile"), excludes));
+            }
+        }
         let settings = SETTINGS
             .iter()
-            .map(|(key, value)| (OsStr::new(key), *value));
+            .map(|(key, value)| (OsStr::new(key), OsStr::new(value)));
         let emptied = EMPTIED.get().into_iter().flatten();
-        for (key, value) in settings.chain(emptied.map(|(k, v)| (k.as_os_str(), *v))) {
+        let emptied = emptied.map(|(k, v)| (k.as_os_str(), OsStr::new(v)));
+        for (key, value) in settings.chain(emptied).chain(own) {
             command.env(format!("GIT_CONFIG_KEY_{number}"), key);
             command.env(format!("GIT_CONFIG_VALUE_{number}"), value);
             number += 1;
@@ -255,6 +288,11 @@ impl Scratch {
             .map_err(io)?;
         Ok(Scratch(path))
     }
+
+    /// Left for the enclosing scratch directory to remove.
+    fn keep(mut self) -> PathBuf {
+        std::mem::take(&mut self.0)
+    }
 }
 
 impl Drop for Scratch {
@@ -298,9 +336,9 @@ fn open_worktree(dir: &OsStr) -> Result<Worktree, Failure> {
 }
 
 /// Reads the configuration of the worktree and of every repository inside it,
-/// which runs nothing, and empties each filter and configured hook it names.
-/// `git add` starts `git status` in submodules, so theirs count too. Returns the
-/// number of filters emptied; anything unreadable stops the run.
+/// which runs nothing, and empties each filter and configured hook it names, for
+/// the commands that run under the repository's own Git directory. Returns the
+/// number of filters; anything unreadable stops the run.
 fn empty_repository_commands(top: &Path) -> Result<usize, Failure> {
     let mut filters = BTreeSet::new();
     let mut hooks = BTreeSet::new();
@@ -506,22 +544,17 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
     ])?)
     .count();
 
+    let skipped = records(&git.bytes(&["ls-files", "-v", "-z"])?)
+        .filter(|r| r[0].eq_ignore_ascii_case(&b'S'))
+        .count();
+
     let scratch = Scratch::new(&worktree.git_dir)?;
-    let mut temporary = Git::at(&worktree.top);
-    temporary.index = Some(scratch.0.join("index"));
-    if let (Some(bytes), Some(path)) = (&original, &temporary.index) {
-        fs::write(path, bytes).map_err(io)?;
-    }
-    // Before and after clearing the flags, which rewrites the file.
-    age_index(&temporary)?;
-    let skipped = clear_assume_unchanged(&temporary)?;
-    age_index(&temporary)?;
-    let empty_nested = stage_everything(&temporary, &worktree.top)?;
+    let (temporary, empty_nested) = stage_worktree(&worktree.top, &scratch.0, false)?;
     let tree = temporary.text(&["write-tree"])?;
-    let (state, dirty_submodules, nested) = worktree_state(&temporary, &worktree.top, &submodules)?;
+    let (state, dirty_submodules, nested) =
+        worktree_state(&temporary, &worktree.top, &submodules, &scratch.0)?;
 
     let converted = converted_files(&temporary, &worktree.top)?;
-    change_index_for_a_test(&index);
 
     let now = read_index()?;
     if sha256(now.as_deref().unwrap_or_default()) != index_sha256 {
@@ -569,20 +602,8 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
     })
 }
 
-/// Appends to the real index where a test asks for it; absent from release
-/// builds. Nothing a repository configures can do this during a capture.
-fn change_index_for_a_test(index: &Path) {
-    #[cfg(debug_assertions)]
-    if std::env::var_os("RSIA_CHECKPOINT_CHANGE_INDEX").is_some() {
-        let _ = fs::File::options()
-            .append(true)
-            .open(index)
-            .and_then(|mut f| f.write_all(b"x"));
-    }
-}
-
 /// The number of files whose stored blob is not the bytes on disk: line-ending,
-/// encoding or ident conversion, or an entry Git kept from the index.
+/// encoding or ident conversion.
 fn converted_files(git: &Git, top: &Path) -> Result<usize, Failure> {
     let listing = git.bytes(&["ls-files", "--stage", "-z"])?;
     let mut files = Vec::new();
@@ -624,54 +645,145 @@ fn records(out: &[u8]) -> impl Iterator<Item = &[u8]> {
     out.split(|b| *b == 0).filter(|r| !r.is_empty())
 }
 
-/// Dates the temporary index before every file, so that Git reads each one
-/// again instead of trusting the stat cache: what is stored then does not depend
-/// on whether a filtered file happened to be touched.
-fn age_index(git: &Git) -> Result<(), Failure> {
-    let Some(path) = git.index.as_ref().filter(|p| p.exists()) else {
-        return Ok(());
+/// An empty index under a Git directory of its own, with every file of the
+/// worktree at `top` staged in it from disk; also the number of nested
+/// repositories left out. With `apart`, new objects stay under `scratch`.
+fn stage_worktree(top: &Path, scratch: &Path, apart: bool) -> Result<(Git, usize), Failure> {
+    let real = Git::at(top);
+    let path = |name: &str| -> Result<PathBuf, Failure> {
+        let found = real.line(&["rev-parse", "--git-path", name])?;
+        Ok(top.join(OsString::from_vec(found)))
     };
-    let early = UNIX_EPOCH + Duration::from_secs(1);
-    fs::File::options()
-        .write(true)
-        .open(path)
-        .and_then(|f| f.set_modified(early))
-        .map_err(io)
-}
+    // Read, never run.
+    let value = |kind: &str, key: &str| -> Result<Option<OsString>, Failure> {
+        let output = real.output(&["config", kind, "-z", "--get", key])?;
+        let found = output.status.success().then_some(output.stdout);
+        Ok(found.map(|mut v| {
+            v.pop();
+            OsString::from_vec(v)
+        }))
+    };
 
-/// Lets `git add` see files marked assume-unchanged; returns the number of
-/// skip-worktree entries, which stay as the index has them.
-fn clear_assume_unchanged(git: &Git) -> Result<usize, Failure> {
-    let listing = git.bytes(&["ls-files", "-v", "-z"])?;
-    let mut assumed = Vec::new();
-    let mut skipped = 0;
+    let own = Scratch::new(scratch)?.keep();
+    let git_dir = own.join("git");
+    for dir in ["refs", "info", "objects"] {
+        fs::create_dir_all(git_dir.join(dir)).map_err(io)?;
+    }
+    fs::write(git_dir.join("HEAD"), "ref: refs/heads/none\n").map_err(io)?;
+    let format = real.text(&["rev-parse", "--show-object-format"])?;
+    let mut config = String::from("[core]\n\trepositoryformatversion = ");
+    config.push_str(if format == "sha1" { "0\n" } else { "1\n" });
+    for key in ["filemode", "symlinks", "ignorecase", "precomposeunicode"] {
+        if let Some(value) = value("--type=bool", &format!("core.{key}"))? {
+            config.push_str(&format!("\t{key} = {}\n", value.to_string_lossy()));
+        }
+    }
+    if format != "sha1" {
+        config.push_str(&format!("[extensions]\n\tobjectformat = {format}\n"));
+    }
+    fs::write(git_dir.join("config"), config).map_err(io)?;
+    match fs::read(path("info/exclude")?) {
+        Ok(rules) => fs::write(git_dir.join("info/exclude"), rules).map_err(io)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io(error)),
+    }
+
+    let objects = path("objects")?;
+    let mut git = Git::at(top);
+    git.index = Some(own.join("index"));
+    git.isolated = Some(Isolated {
+        objects: if apart {
+            git_dir.join("objects")
+        } else {
+            objects.clone()
+        },
+        alternate: apart.then_some(objects),
+        excludes: value("--type=path", "core.excludesFile")?,
+        git_dir,
+    });
+
+    // What the real index tracks is staged even where a rule ignores it.
+    let listing = real.bytes(&["ls-files", "--stage", "-z"])?;
+    let mut tracked = Vec::new();
+    let mut gitlinks = Vec::new();
     for record in records(&listing) {
-        let tag = record[0];
-        if tag.eq_ignore_ascii_case(&b'S') {
-            skipped += 1;
-        }
-        if tag.is_ascii_lowercase() {
-            assumed.extend_from_slice(&record[2..]);
-            assumed.push(0);
+        let mut parts = record.splitn(2, |b| *b == b'\t');
+        let (head, path) = (parts.next(), parts.next().unwrap_or_default());
+        let head = head.unwrap_or_default();
+        if head.starts_with(b"160000 ") {
+            gitlinks.push((head.split(|b| *b == b' ').nth(1), path));
+        } else if is_file_in(top, path) {
+            tracked.extend_from_slice(b":(literal)");
+            tracked.extend_from_slice(path);
+            tracked.push(0);
         }
     }
-    if !assumed.is_empty()
-        && !git.feed(
-            &["update-index", "--no-assume-unchanged", "-z", "--stdin"],
-            &assumed,
-        )?
-    {
-        return Err(fail(
-            1,
-            "cannot clear assume-unchanged in the temporary index",
-        ));
+    let add = |how: &str, pathspecs: &[u8]| -> Result<(), Failure> {
+        let args = ["add", how, "--pathspec-from-file=-", "--pathspec-file-nul"];
+        if git.feed(&args, pathspecs)? {
+            Ok(())
+        } else {
+            Err(fail(1, "git add failed on the temporary index"))
+        }
+    };
+    if !tracked.is_empty() {
+        add("-f", &tracked)?;
     }
-    Ok(skipped)
+    let (everything, left_out) = everything_but_empty_repositories(&git, top)?;
+    add("-A", &everything)?;
+
+    // A submodule that is not checked out keeps the commit it is recorded at.
+    for (object, path) in gitlinks {
+        let inside = [path, b"/"].concat();
+        let staged = git.bytes(&["ls-files", "-z"])?;
+        let replaced = records(&staged).any(|p| p == path || p.starts_with(&inside));
+        let dir = top.join(OsStr::from_bytes(path));
+        if replaced || !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let mut entry = b"160000 ".to_vec();
+        entry.extend_from_slice(object.unwrap_or_default());
+        entry.push(b'\t');
+        entry.extend_from_slice(path);
+        entry.push(0);
+        if !git.feed(&["update-index", "-z", "--index-info"], &entry)? {
+            return Err(fail(1, "cannot record a submodule in the temporary index"));
+        }
+    }
+    Ok((git, left_out))
 }
 
-/// `git add -A`, leaving out nested repositories without a commit, which Git
-/// cannot record; returns how many were left out.
-fn stage_everything(git: &Git, top: &Path) -> Result<usize, Failure> {
+/// Whether `path` is a file or link reached through real directories only.
+fn is_file_in(top: &Path, path: &[u8]) -> bool {
+    let path = Path::new(OsStr::from_bytes(path));
+    let mut dirs = path.ancestors().skip(1);
+    dirs.all(|d| fs::symlink_metadata(top.join(d)).is_ok_and(|m| m.is_dir()))
+        && fs::symlink_metadata(top.join(path)).is_ok_and(|m| !m.is_dir())
+}
+
+/// Whether the worktree of a submodule differs from the commit it is at, going
+/// by what is on disk, its own submodules included.
+fn is_dirty(top: &Path, scratch: &Path) -> Result<bool, Failure> {
+    let real = Git::at(top);
+    let (git, left_out) = stage_worktree(top, scratch, true)?;
+    let commit = real.ask(&["rev-parse", "-q", "--verify", "HEAD^{tree}"])?;
+    if left_out > 0 || commit != Some(git.text(&["write-tree"])?) {
+        return Ok(true);
+    }
+    let listing = git.bytes(&["ls-files", "--stage", "-z"])?;
+    for record in records(&listing).filter(|r| r.starts_with(b"160000 ")) {
+        let path = record.splitn(2, |b| *b == b'\t').nth(1).unwrap_or_default();
+        let inner = top.join(OsStr::from_bytes(path));
+        if inner.join(".git").exists() && is_dirty(&inner, scratch)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The pathspecs of `git add -A` without the nested repositories that have no
+/// commit, which Git cannot record; also returns how many those are.
+fn everything_but_empty_repositories(git: &Git, top: &Path) -> Result<(Vec<u8>, usize), Failure> {
     let others = git.bytes(&["ls-files", "-z", "--others", "--exclude-standard"])?;
     let mut pathspecs = b".\0".to_vec();
     let mut left_out = 0;
@@ -687,13 +799,7 @@ fn stage_everything(git: &Git, top: &Path) -> Result<usize, Failure> {
             left_out += 1;
         }
     }
-    if !git.feed(
-        &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        &pathspecs,
-    )? {
-        return Err(fail(1, "git add failed on the temporary index"));
-    }
-    Ok(left_out)
+    Ok((pathspecs, left_out))
 }
 
 /// The digest of every tracked and untracked, not ignored, file: path, mode and
@@ -703,6 +809,7 @@ fn worktree_state(
     git: &Git,
     top: &Path,
     submodules: &[&[u8]],
+    scratch: &Path,
 ) -> Result<(String, usize, usize), Failure> {
     let listing = git.bytes(&["ls-files", "--stage", "-z"])?;
     let mut digest = Sha256::new();
@@ -721,8 +828,6 @@ fn worktree_state(
         let content = match mode {
             b"160000" => {
                 let mut content = object.to_vec();
-                // `git status` runs the filters a repository configures, so it
-                // runs only where the user already has a submodule.
                 let registered = submodules.contains(&path);
                 nested += usize::from(!registered);
                 // Without its own .git, Git would answer for the outer repository.
@@ -731,8 +836,7 @@ fn worktree_state(
                     if let Some(head) = inner.ask(&["rev-parse", "-q", "--verify", "HEAD"])? {
                         content = head.into_bytes();
                     }
-                    let status = ["status", "--porcelain", "-z", "--ignore-submodules=none"];
-                    if registered && !inner.bytes(&status)?.is_empty() {
+                    if registered && is_dirty(&file, scratch)? {
                         content.extend_from_slice(b"+dirty");
                         dirty += 1;
                     }
