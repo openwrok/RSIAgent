@@ -3451,8 +3451,15 @@ def _gate0_t0(
     def answer(status: str, path: str | None = None, at: Any = None, **more: Any) -> dict[str, Any]:
         return {"status": status, "path": path, "authorized_at_utc": at, **more}
 
-    ordered = sorted(members, key=lambda item: item[1]["authorization_seq"])
-    if not trusted or [d["authorization_seq"] for _, d in ordered] != list(range(1, len(ordered) + 1)):
+    def order(item: tuple[str, Mapping[str, Any]]) -> tuple[bool, int, int]:
+        attempt = _series_key(item[1])[1]
+        return attempt is None, attempt or 0, item[1]["authorization_seq"]
+
+    ordered = sorted(members, key=order)
+    held: dict[tuple[str, int | None], list[int]] = {}
+    for _, doc in ordered:
+        held.setdefault(_series_key(doc), []).append(doc["authorization_seq"])
+    if not trusted or any(seqs != list(range(1, len(seqs) + 1)) for seqs in held.values()):
         return answer("undetermined")
     unseen: list[dict[str, Any]] = []  # earlier files without a visible approval
     for label, doc in ordered:
@@ -3970,7 +3977,9 @@ def validate_files(
             continue
         repository.append((rel, doc))
         digests[rel] = sha
-        if _seq_of(doc) is not None and _series_key(doc) in wanted:
+        # T0 reads every B-01 file, whatever attempt its series has.
+        dates_t0 = verify_git_commit and line == "B-01" and "B-01" in wanted_lines
+        if _seq_of(doc) is not None and (_series_key(doc) in wanted or dates_t0):
             context.append((rel, doc))
 
     bound_source = "argument" if max_attempts_m is not None else "default"

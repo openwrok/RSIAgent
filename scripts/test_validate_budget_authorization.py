@@ -3903,6 +3903,46 @@ class EffectiveFileTests(_RepoCase):
         self.assertEqual(nothing["status"], "not_set")
         self.assertEqual(nothing["not_checked"], ["deleted_approval_comments"])
 
+    def two_attempts(self, line: str) -> tuple:
+        """B-01 attempt 1 and an attempt-2 file of the given line, dated earlier."""
+        github = self.git_repo(None)
+        parts = parts_of(smoke=15_000_000, pilot=120_000_000, canary=6_720_000, main=578_280_000)
+        first = self.put(make_valid_doc("B-01", price_snapshot_sha256=BAL_SHA, parts=parts))
+        second = self.put(make_valid_doc(
+            line, price_snapshot_sha256=BAL_SHA, parts=parts, attempt=2,
+            registration_id="g0-20270301-b", authorized_at_utc="2027-05-01T00:00:00Z",
+        ), renewal=False)
+        self.records("reports/gate0/g0-20270115-a", [])
+        self.records("reports/gate0/g0-20270301-b", [])
+        self.commit()
+        return github, *(path.relative_to(self.root).as_posix() for path in (first, second))
+
+    def reports(self, *names: str) -> list:
+        """gate0_t0 of the full scan and of each run that names one of the files."""
+        runs = [self.scan(self.VERIFY)] + [self.scan(self.VERIFY, str(self.root / n)) for n in names]
+        return [report["gate0_t0"] for _, report in runs]
+
+    def test_a_later_attempt_on_b12_does_not_date_t0(self) -> None:
+        github, first, second = self.two_attempts("B-12")
+        self.say(github, ("approve", first), ("approve", second))
+        self.assert_accepted(self.VERIFY)
+        expected = {"status": "set", "path": first, "authorized_at_utc": DEFAULT_TS}
+        self.assertEqual(self.reports(first), [expected, expected])
+
+    def test_every_run_reads_every_b01_file(self) -> None:
+        # B-01 has attempt 1 only; a second attempt under that line is refused and still read.
+        github, first, second = self.two_attempts("B-01")
+        for statements, status in (
+            ((("approve", first), ("approve", second)), "set"),
+            ((("approve", second),), "undetermined"),
+        ):
+            with self.subTest(status=status):
+                self.say(github, *statements)
+                self.assertIn("invalid_attempt", self.codes(self.scan(self.VERIFY)[1]))
+                full, one, other = self.reports(first, second)
+                self.assertEqual((full["status"], one, other), (status, full, full))
+                self.assertEqual(full["path"], first if status == "set" else None)
+
     def test_t0_is_not_guessed(self) -> None:
         github = self.gate0()
         (self.root / self.G1).write_text((self.root / self.G1).read_text() + "\n", encoding="utf-8")
