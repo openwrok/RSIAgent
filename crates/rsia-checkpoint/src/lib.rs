@@ -1,1 +1,693 @@
-//! Workspace checkpoints around one agent turn. No implementation yet.
+//! Workspace checkpoints around one agent turn (plan2:D-37).
+//!
+//! `capture-pre` and `capture-post` store the worktree as a Git tree under
+//! `refs/rsia/checkpoints/<run_id>/<step_key>/<turn>/{pre,post}`; `diff-verify`
+//! emits the patch between two such trees and checks that it replays. The
+//! worktree, the real index, HEAD and existing refs are never written: all
+//! staging happens in a temporary index inside the Git directory.
+//!
+//! Exit codes: 0 done; 2 arguments or path; 10 not a worktree; 11 the ref
+//! exists; 12 no `pre` ref; 13 the patch does not replay; 14 an object is
+//! missing; 21 the real index changed during a capture; 1 anything else.
+
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const MAX_PATCH_BYTES: usize = 1_048_576;
+
+/// Inherited variables that would point Git somewhere other than `--worktree`.
+const REDIRECTS: [&str; 7] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+];
+
+/// Settings that keep Git from running hooks or monitors, or from being
+/// reshaped by the user's configuration.
+const SETTINGS: [&str; 8] = [
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "core.untrackedCache=false",
+    "core.splitIndex=false",
+    "core.quotePath=true",
+    "diff.suppressBlankEmpty=false",
+    "apply.ignoreWhitespace=no",
+    "advice.addEmbeddedRepo=false",
+];
+
+/// What goes to standard output, with the exit code.
+pub struct Report {
+    pub json: Value,
+    pub code: u8,
+}
+
+/// An exit without output; the message goes to standard error.
+pub struct Failure {
+    pub code: u8,
+    pub message: String,
+}
+
+fn fail(code: u8, message: impl Into<String>) -> Failure {
+    Failure {
+        code,
+        message: message.into(),
+    }
+}
+
+fn io(error: std::io::Error) -> Failure {
+    fail(1, error.to_string())
+}
+
+fn hex(digest: Sha256) -> String {
+    digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    hex(Sha256::new_with_prefix(bytes))
+}
+
+struct Git {
+    dir: PathBuf,
+    index: Option<PathBuf>,
+}
+
+impl Git {
+    fn at(dir: &Path) -> Git {
+        Git {
+            dir: dir.to_path_buf(),
+            index: None,
+        }
+    }
+
+    fn command<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(&self, args: I) -> Command {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(&self.dir);
+        command.args(["--no-optional-locks", "--no-replace-objects"]);
+        for setting in SETTINGS {
+            command.args(["-c", setting]);
+        }
+        command.args(args);
+        for name in REDIRECTS {
+            command.env_remove(name);
+        }
+        if let Some(index) = &self.index {
+            command.env("GIT_INDEX_FILE", index);
+        }
+        command.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+        command
+    }
+
+    fn output(&self, args: &[&str]) -> Result<Output, Failure> {
+        self.command(args).output().map_err(io)
+    }
+
+    /// Standard output of a command that has to succeed.
+    fn bytes(&self, args: &[&str]) -> Result<Vec<u8>, Failure> {
+        let output = self.output(args)?;
+        if !output.status.success() {
+            return Err(fail(
+                1,
+                format!(
+                    "git {}: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ));
+        }
+        Ok(output.stdout)
+    }
+
+    fn line(&self, args: &[&str]) -> Result<Vec<u8>, Failure> {
+        let mut out = self.bytes(args)?;
+        if out.last() == Some(&b'\n') {
+            out.pop();
+        }
+        Ok(out)
+    }
+
+    fn text(&self, args: &[&str]) -> Result<String, Failure> {
+        String::from_utf8(self.line(args)?).map_err(|_| fail(1, "git answered in non-UTF-8"))
+    }
+
+    /// The first line of a command that may answer "no" by failing.
+    fn ask(&self, args: &[&str]) -> Result<Option<String>, Failure> {
+        let output = self.output(args)?;
+        Ok(output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string()))
+    }
+
+    fn feed(&self, args: &[&str], input: &[u8]) -> Result<bool, Failure> {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(io)?;
+        // A child that stops reading early reports through its exit status.
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input);
+        }
+        Ok(child.wait().map_err(io)?.success())
+    }
+
+    /// Standard output up to `limit` bytes; `None` when there is more.
+    fn capped(&self, args: &[&str], limit: usize) -> Result<Option<Vec<u8>>, Failure> {
+        let mut child = self
+            .command(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(io)?;
+        let mut out = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            stdout
+                .take(limit as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(io)?;
+        }
+        if out.len() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        if !child.wait().map_err(io)?.success() {
+            return Err(fail(14, "git could not read every object of the two trees"));
+        }
+        Ok(Some(out))
+    }
+}
+
+/// A directory for a temporary index, inside the Git directory so that
+/// `git add` cannot pick it up.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(git_dir: &Path) -> Result<Scratch, Failure> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = git_dir.join(format!("rsia-checkpoint-{}-{nanos}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(io)?;
+        Ok(Scratch(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Worktree {
+    git: Git,
+    top: PathBuf,
+    git_dir: PathBuf,
+}
+
+fn open_worktree(dir: &OsStr) -> Result<Worktree, Failure> {
+    let dir = Path::new(dir);
+    if !dir.is_dir() {
+        return Err(fail(2, "--worktree is not a directory"));
+    }
+    let probe = Git::at(dir);
+    if probe
+        .ask(&["rev-parse", "--is-inside-work-tree"])?
+        .as_deref()
+        != Some("true")
+    {
+        return Err(fail(10, "--worktree is not a Git worktree"));
+    }
+    let path = |args: &[&str]| -> Result<PathBuf, Failure> {
+        Ok(PathBuf::from(OsString::from_vec(probe.line(args)?)))
+    };
+    let top = path(&["rev-parse", "--show-toplevel"])?;
+    let git_dir = path(&["rev-parse", "--absolute-git-dir"])?;
+    Ok(Worktree {
+        git: Git::at(&top),
+        top,
+        git_dir,
+    })
+}
+
+/// `--name value` pairs, each given once.
+struct Options(Vec<(String, OsString)>);
+
+impl Options {
+    fn parse(args: &[OsString], known: &[&str]) -> Result<Options, Failure> {
+        let mut found: Vec<(String, OsString)> = Vec::new();
+        for pair in args.chunks(2) {
+            let name = pair[0].to_str().unwrap_or_default();
+            if pair.len() != 2 || !known.contains(&name) || found.iter().any(|(n, _)| n == name) {
+                return Err(fail(2, format!("unexpected argument {:?}", pair[0])));
+            }
+            found.push((name.to_string(), pair[1].clone()));
+        }
+        Ok(Options(found))
+    }
+
+    fn raw(&self, name: &str) -> Result<&OsStr, Failure> {
+        self.0
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_os_str())
+            .ok_or_else(|| fail(2, format!("{name} is required")))
+    }
+
+    fn text(&self, name: &str) -> Result<&str, Failure> {
+        self.raw(name)?
+            .to_str()
+            .ok_or_else(|| fail(2, format!("{name} is not UTF-8")))
+    }
+
+    fn number(&self, name: &str, lowest: u64, highest: u64) -> Result<u64, Failure> {
+        let text = self.text(name)?;
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse().ok())
+            .flatten()
+            .filter(|n| (lowest..=highest).contains(n))
+            .ok_or_else(|| fail(2, format!("{name} must be {lowest} to {highest}")))
+    }
+
+    /// `--run-id` and `--step-key`: an identifier that is also a ref component.
+    fn component(&self, name: &str) -> Result<&str, Failure> {
+        let value = self.text(name)?;
+        let allowed = (1..=128).contains(&value.len())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            && !value.contains("..")
+            && !value.starts_with('.')
+            && !value.ends_with('.')
+            && !value.ends_with(".lock");
+        if allowed {
+            Ok(value)
+        } else {
+            Err(fail(2, format!("{name} is not allowed")))
+        }
+    }
+
+    fn object_id(&self, name: &str) -> Result<&str, Failure> {
+        let value = self.text(name)?;
+        let full = matches!(value.len(), 40 | 64)
+            && value.bytes().all(|b| b"0123456789abcdef".contains(&b));
+        if full {
+            Ok(value)
+        } else {
+            Err(fail(2, format!("{name} must be a full object id")))
+        }
+    }
+}
+
+/// Runs one subcommand.
+pub fn run(args: Vec<OsString>) -> Result<Report, Failure> {
+    let (command, rest) = args
+        .split_first()
+        .ok_or_else(|| fail(2, "a subcommand is required"))?;
+    let capture_names = ["--worktree", "--run-id", "--step-key", "--turn"];
+    match command.to_str() {
+        Some("capture-pre") => capture(&Options::parse(rest, &capture_names)?, "pre"),
+        Some("capture-post") => capture(&Options::parse(rest, &capture_names)?, "post"),
+        Some("diff-verify") => diff_verify(&Options::parse(
+            rest,
+            &[
+                "--worktree",
+                "--pre-tree",
+                "--post-tree",
+                "--max-bytes",
+                "--redact-rules",
+            ],
+        )?),
+        _ => Err(fail(2, "unknown subcommand")),
+    }
+}
+
+fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
+    let run_id = options.component("--run-id")?;
+    let step_key = options.component("--step-key")?;
+    let turn = options.number("--turn", 0, 65_535)?;
+    let worktree = open_worktree(options.raw("--worktree")?)?;
+    let git = &worktree.git;
+
+    let base = format!("refs/rsia/checkpoints/{run_id}/{step_key}/{turn}");
+    let name = format!("{base}/{phase}");
+    if !git.output(&["check-ref-format", &name])?.status.success() {
+        return Err(fail(2, format!("Git refuses the ref name {name}")));
+    }
+    let exists = |name: &str| -> Result<bool, Failure> {
+        Ok(git.ask(&["rev-parse", "-q", "--verify", name])?.is_some())
+    };
+    if exists(&name)? {
+        return Err(fail(11, format!("{name} already exists")));
+    }
+    if phase == "post" && !exists(&format!("{base}/pre"))? {
+        return Err(fail(12, format!("{base}/pre does not exist")));
+    }
+
+    let index = worktree.top.join(OsString::from_vec(git.line(&[
+        "rev-parse",
+        "--git-path",
+        "index",
+    ])?));
+    let read_index = || match fs::read(&index) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io(error)),
+    };
+    // The time is read first: a copy that looked newer than the files would make
+    // Git trust stale entries for edits made in the same instant.
+    let written = fs::metadata(&index).and_then(|m| m.modified()).ok();
+    let original = read_index()?;
+    let index_sha256 = sha256(original.as_deref().unwrap_or_default());
+
+    let head = git.ask(&["rev-parse", "-q", "--verify", "HEAD"])?;
+    let branch = git
+        .ask(&["symbolic-ref", "-q", "HEAD"])?
+        .unwrap_or_else(|| "DETACHED".to_string());
+    let stage = git.bytes(&["ls-files", "--stage", "-z"])?;
+    let staged = sha256(&stage);
+    let submodules: Vec<&[u8]> = records(&stage)
+        .filter(|r| r.starts_with(b"160000 "))
+        .filter_map(|r| r.splitn(2, |b| *b == b'\t').nth(1))
+        .collect();
+    let ignored = records(&git.bytes(&[
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+    ])?)
+    .count();
+
+    let scratch = Scratch::new(&worktree.git_dir)?;
+    let mut temporary = Git::at(&worktree.top);
+    temporary.index = Some(scratch.0.join("index"));
+    if let (Some(bytes), Some(path)) = (&original, &temporary.index) {
+        fs::write(path, bytes).map_err(io)?;
+        if let Some(time) = written {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .and_then(|f| f.set_modified(time))
+                .map_err(io)?;
+        }
+    }
+    let skipped = clear_assume_unchanged(&temporary)?;
+    let empty_nested = stage_everything(&temporary, &worktree.top)?;
+    let tree = temporary.text(&["write-tree"])?;
+    let (state, dirty_submodules, nested) = worktree_state(&temporary, &worktree.top, &submodules)?;
+
+    let now = read_index()?;
+    if sha256(now.as_deref().unwrap_or_default()) != index_sha256 {
+        return Err(fail(21, "the real index changed during the capture"));
+    }
+    // An empty old value: create only, never overwrite.
+    if !git
+        .output(&["update-ref", &name, &tree, ""])?
+        .status
+        .success()
+    {
+        return Err(if exists(&name)? {
+            fail(11, format!("{name} already exists"))
+        } else {
+            fail(1, format!("cannot write {name}"))
+        });
+    }
+
+    let gaps: Vec<String> = [
+        ("ignored_files", ignored),
+        ("submodule_dirty", dirty_submodules),
+        ("nested_repositories", nested),
+        ("empty_nested_repositories", empty_nested),
+        ("skip_worktree_files", skipped),
+    ]
+    .iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(kind, count)| format!("{kind}:{count}"))
+    .collect();
+    Ok(Report {
+        json: json!({
+            "schema": "rsia.checkpoint.v1",
+            "ref": name,
+            "tree_sha": tree,
+            "head_sha": head,
+            "branch_ref": branch,
+            "real_index_sha256": index_sha256,
+            "staged_state_sha256": staged,
+            "worktree_state_sha256": state,
+            "gap_reasons": gaps,
+        }),
+        code: 0,
+    })
+}
+
+/// The entries of NUL-terminated output.
+fn records(out: &[u8]) -> impl Iterator<Item = &[u8]> {
+    out.split(|b| *b == 0).filter(|r| !r.is_empty())
+}
+
+/// Lets `git add` see files marked assume-unchanged; returns the number of
+/// skip-worktree entries, which stay as the index has them.
+fn clear_assume_unchanged(git: &Git) -> Result<usize, Failure> {
+    let listing = git.bytes(&["ls-files", "-v", "-z"])?;
+    let mut assumed = Vec::new();
+    let mut skipped = 0;
+    for record in records(&listing) {
+        let tag = record[0];
+        if tag.eq_ignore_ascii_case(&b'S') {
+            skipped += 1;
+        }
+        if tag.is_ascii_lowercase() {
+            assumed.extend_from_slice(&record[2..]);
+            assumed.push(0);
+        }
+    }
+    if !assumed.is_empty()
+        && !git.feed(
+            &["update-index", "--no-assume-unchanged", "-z", "--stdin"],
+            &assumed,
+        )?
+    {
+        return Err(fail(
+            1,
+            "cannot clear assume-unchanged in the temporary index",
+        ));
+    }
+    Ok(skipped)
+}
+
+/// `git add -A`, leaving out nested repositories without a commit, which Git
+/// cannot record; returns how many were left out.
+fn stage_everything(git: &Git, top: &Path) -> Result<usize, Failure> {
+    let others = git.bytes(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+    let mut pathspecs = b".\0".to_vec();
+    let mut left_out = 0;
+    for path in records(&others).filter(|p| p.ends_with(b"/")) {
+        let nested = Git::at(&top.join(OsStr::from_bytes(path)));
+        if nested
+            .ask(&["rev-parse", "-q", "--verify", "HEAD"])?
+            .is_none()
+        {
+            pathspecs.extend_from_slice(b":(exclude,literal)");
+            pathspecs.extend_from_slice(path);
+            pathspecs.push(0);
+            left_out += 1;
+        }
+    }
+    if !git.feed(
+        &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+        &pathspecs,
+    )? {
+        return Err(fail(1, "git add failed on the temporary index"));
+    }
+    Ok(left_out)
+}
+
+/// The digest of every tracked and untracked, not ignored, file: path, mode and
+/// content, in path byte order. Also counts the dirty submodules and the nested
+/// repositories that are not submodules in the real index.
+fn worktree_state(
+    git: &Git,
+    top: &Path,
+    submodules: &[&[u8]],
+) -> Result<(String, usize, usize), Failure> {
+    let listing = git.bytes(&["ls-files", "--stage", "-z"])?;
+    let mut digest = Sha256::new();
+    let mut dirty = 0;
+    let mut nested = 0;
+    for record in records(&listing) {
+        let tab = record
+            .iter()
+            .position(|b| *b == b'\t')
+            .ok_or_else(|| fail(1, "unreadable index listing"))?;
+        let mut head = record[..tab].split(|b| *b == b' ');
+        let mode = head.next().unwrap_or_default();
+        let object = head.next().unwrap_or_default();
+        let path = &record[tab + 1..];
+        let file = top.join(OsStr::from_bytes(path));
+        let content = match mode {
+            b"160000" => {
+                let mut content = object.to_vec();
+                // `git status` runs the filters a repository configures, so it
+                // runs only where the user already has a submodule.
+                let registered = submodules.contains(&path);
+                nested += usize::from(!registered);
+                // Without its own .git, Git would answer for the outer repository.
+                if file.join(".git").exists() {
+                    let inner = Git::at(&file);
+                    if let Some(head) = inner.ask(&["rev-parse", "-q", "--verify", "HEAD"])? {
+                        content = head.into_bytes();
+                    }
+                    let status = ["status", "--porcelain", "-z", "--ignore-submodules=none"];
+                    if registered && !inner.bytes(&status)?.is_empty() {
+                        content.extend_from_slice(b"+dirty");
+                        dirty += 1;
+                    }
+                }
+                content
+            }
+            b"120000" => match fs::read_link(&file) {
+                Ok(target) => sha256(target.as_os_str().as_bytes()).into_bytes(),
+                // core.symlinks=false keeps links as plain files.
+                Err(_) => file_sha256(&file, object)?,
+            },
+            _ => file_sha256(&file, object)?,
+        };
+        for part in [path, mode, content.as_slice()] {
+            digest.update(part);
+            digest.update([0]);
+        }
+    }
+    Ok((hex(digest), dirty, nested))
+}
+
+/// The digest of a regular file's bytes. A skip-worktree entry has no file and
+/// keeps its object id.
+fn file_sha256(path: &Path, object: &[u8]) -> Result<Vec<u8>, Failure> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let mut digest = Sha256::new();
+            let mut file = fs::File::open(path).map_err(io)?;
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                let read = file.read(&mut buffer).map_err(io)?;
+                if read == 0 {
+                    return Ok(hex(digest).into_bytes());
+                }
+                digest.update(&buffer[..read]);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(object.to_vec()),
+        Err(error) => Err(io(error)),
+        Ok(_) => Err(fail(1, format!("{} changed its type", path.display()))),
+    }
+}
+
+fn diff_verify(options: &Options) -> Result<Report, Failure> {
+    // No rule format is defined; emitting an unredacted patch would be worse.
+    if options.raw("--redact-rules").is_ok() {
+        return Err(fail(2, "--redact-rules is not supported"));
+    }
+    let pre = options.object_id("--pre-tree")?;
+    let post = options.object_id("--post-tree")?;
+    let max = options.number("--max-bytes", 1, MAX_PATCH_BYTES as u64)? as usize;
+    let worktree = open_worktree(options.raw("--worktree")?)?;
+    let git = &worktree.git;
+    for tree in [pre, post] {
+        if git.ask(&["cat-file", "-t", tree])?.as_deref() != Some("tree") {
+            return Err(fail(14, format!("there is no tree {tree}")));
+        }
+    }
+    let numstat = git.output(&[
+        "diff-tree",
+        "-r",
+        "-z",
+        "--numstat",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        pre,
+        post,
+    ])?;
+    if !numstat.status.success() {
+        return Err(fail(14, "git could not read every object of the two trees"));
+    }
+    let binary = records(&numstat.stdout).any(|r| r.starts_with(b"-\t-\t"));
+    let patch = git.capped(
+        &[
+            "diff-tree",
+            "-r",
+            "-p",
+            "--binary",
+            "--full-index",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--submodule=short",
+            "--ignore-submodules=none",
+            pre,
+            post,
+        ],
+        max,
+    )?;
+    let report = |patch: Option<&str>, gap: Option<&str>, code: u8| Report {
+        json: json!({
+            "schema": "rsia.diff_verify.v1",
+            "before_tree_sha": pre,
+            "after_tree_sha": post,
+            "unified_patch": patch.unwrap_or_default(),
+            "patch_sha256": patch.map(|p| sha256(p.as_bytes())),
+            "binary_present": binary,
+            "exact_replayable": gap.is_none(),
+            "gap_reasons": gap.into_iter().collect::<Vec<_>>(),
+        }),
+        code,
+    };
+    let Some(patch) = patch else {
+        return Ok(report(None, Some("patch_too_large"), 0));
+    };
+    let Ok(patch) = String::from_utf8(patch) else {
+        return Ok(report(None, Some("patch_not_utf8"), 0));
+    };
+
+    let scratch = Scratch::new(&worktree.git_dir)?;
+    let mut replay = Git::at(&worktree.top);
+    replay.index = Some(scratch.0.join("index"));
+    replay.bytes(&["read-tree", pre])?;
+    let applied = patch.is_empty()
+        || replay.feed(
+            &["apply", "--cached", "--whitespace=nowarn", "-"],
+            patch.as_bytes(),
+        )?;
+    if applied && replay.text(&["write-tree"])? == post {
+        Ok(report(Some(&patch), None, 0))
+    } else {
+        Ok(report(Some(&patch), Some("replay_mismatch"), 13))
+    }
+}
