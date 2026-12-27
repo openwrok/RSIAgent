@@ -64,8 +64,17 @@ whose draft has changed refuses it too. Only `rsia serve` warns about this, on s
 
 A provider registration now records the SHA-256 of
 `crates/evo-engine/src/bounded_chat.rs`, the file that holds the shared send code.
-A provider registered by an earlier build has to be registered again, once. Releases
+A provider registered by an earlier build has to be registered again. Releases
 already evaluated with it can still be read and delivered.
+
+This adds no extra round of registration. A host registration is bound to one build of
+the authority program, so every change of build already needs the host, the provider and
+the resource meter to be registered again. A host registration is still bound that way.
+After a change of build, follow the [seven steps](known-limits.md#registrations-and-builds),
+including the warning not to freeze the old `profile_id`.
+
+To check a provider record, compare its `transport_code_digest` with the SHA-256 of
+`crates/evo-engine/src/bounded_chat.rs` in the source your programs were built from.
 
 ## Phase-2 plan pin
 
