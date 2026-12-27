@@ -38,6 +38,7 @@ class IndependentReviewTest(unittest.TestCase):
         commit = git(self.root, "rev-parse", "HEAD")
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         self.line = f"RSIA approve file {independent.MANIFEST_PATH} commit {commit} sha256 {digest}"
+        self.raw = path.read_bytes()
 
     def check(self, *comments, manifest=None):
         with patch.object(oa, "_run_gh", FakeGitHub(list(comments))):
@@ -45,6 +46,31 @@ class IndependentReviewTest(unittest.TestCase):
 
     def by_reviewer(self, body, number=1, **override):
         return comment(body, number, user={"id": REVIEWER}, **override)
+
+    def check_commit(self, *comments, working=None):
+        with patch.object(oa, "_run_gh", FakeGitHub(list(comments))):
+            return independent.check_commit(self.root, "HEAD", self.raw if working is None else working)
+
+    def test_the_owners_and_then_the_reviewers_comment_are_needed(self):
+        by_owner = comment(self.line, 1)
+        self.assertIn("/pull/", self.check_commit(by_owner, self.by_reviewer(self.line, 2)))
+        with self.assertRaisesRegex(independent.ManifestError, "reviewer has made no statement"):
+            self.check_commit(by_owner)
+
+    def test_without_the_owners_approval_the_whole_check_refuses(self):
+        for comments in ((), (self.by_reviewer(self.line),)):
+            with self.assertRaises(oa.ApprovalError) as caught:
+                self.check_commit(*comments)
+            self.assertEqual(caught.exception.code, "approval_missing")
+
+    def test_the_checked_manifest_is_the_committed_one(self):
+        changed = self.raw.replace(b"2027-01-05", b"2027-02-01")
+        with self.assertRaisesRegex(independent.ManifestError, "differs from the file at commit"):
+            self.check_commit(comment(self.line, 1), self.by_reviewer(self.line, 2), working=changed)
+
+    def test_an_integer_too_long_to_read_is_refused(self):
+        with self.assertRaises(independent.ManifestError):
+            independent.parse_json(b'{"bytes": ' + b"9" * 5000 + b"}")
 
     def test_equal_review_and_digests_stay_valid_after_an_unrelated_change(self):
         later = copy.deepcopy(self.manifest)

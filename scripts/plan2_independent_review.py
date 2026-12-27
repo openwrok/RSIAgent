@@ -7,12 +7,12 @@ approved commit.
 The reading and the validity rules are those of owner_approval.py; only the
 author differs, and it is never the owner.
 
-The account asked is the one `review.reviewer` names, so this check alone does
-not say who the reviewer is. `check` relies on its caller for three things:
-1. the caller has checked the owner's approval of the current manifest bytes;
-2. `manifest` is that file, read from the commit being checked, parsed by `parse_json`;
-3. the caller handles `owner_approval.ApprovalError` as a refusal too; it is
-   raised, among other cases, when the approved commit cannot be found.
+`check_commit` is the entry. It reads the manifest from the commit being
+checked, requires the working file to hold the same bytes and the owner to have
+approved them, and only then asks for the reviewer's comment. The order matters:
+the account asked is the one `review.reviewer` names, so `check` alone does not
+say who the reviewer is. A caller treats `owner_approval.ApprovalError` as a
+refusal too; it is raised, among other cases, when a commit cannot be found.
 """
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ def _no_duplicates(pairs: list[tuple[str, object]]) -> dict:
 def parse_json(raw: bytes) -> object:
     try:
         return json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates)
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+    except (ValueError, RecursionError) as error:
         raise ManifestError("not valid JSON") from error
 
 
@@ -55,6 +55,20 @@ def _pinned(manifest: object) -> tuple:
         return manifest["review"], files
     except (KeyError, TypeError) as error:
         raise ManifestError("the manifest lacks review or files") from error
+
+
+def check_commit(repo_root: Path, revision: str, working_bytes: bytes) -> str:
+    """The owner's approval of the manifest at one commit, then the reviewer's comment.
+
+    Return the address of the reviewer's deciding comment, or refuse.
+    """
+    listing = oa._git(repo_root, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}")
+    commit = listing.decode("ascii").strip()
+    raw = oa._git(repo_root, "cat-file", "blob", f"{commit}:{MANIFEST_PATH}")
+    if raw != working_bytes:
+        raise ManifestError(f"{MANIFEST_PATH} differs from the file at commit {commit}")
+    oa.verify_file(repo_root, commit, MANIFEST_PATH)
+    return check(repo_root, parse_json(raw))
 
 
 def check(repo_root: Path, manifest: dict) -> str:
