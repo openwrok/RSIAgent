@@ -1,0 +1,631 @@
+{
+  "x-anchors": [
+    "plan2:D-123",
+    "plan2:D-122",
+    "plan2:A4-08",
+    "plan2:A4-11"
+  ],
+  "note": "探索步骤的用例清单。期望以现行规则为准；报告是裁定之前的原型实测，库层调用、进程内假传输。pending 表示现行规则没有给出，不得据此编码",
+  "report": "spikes/p0-8/a4-parent/REPORT.md",
+  "not_used": [
+    {
+      "row": "控制恰为并集，来源选择含血缘",
+      "reason": "报告标明是绕行写法"
+    }
+  ],
+  "stack_status": {
+    "test": "crates/evo-engine/tests/exploration_recovery_counting_v42.rs",
+    "current": "现有代码上默认线程栈、调试构建，以非 root 用户跑 17 条全过；发布构建没跑",
+    "overflow_seen_with": "code_baseline 加开发进化链原型补丁，2 MiB 默认测试线程栈，调试构建",
+    "prototype_patch_merged": false,
+    "fixed": "没有修复可言：引发溢出的补丁未合入；接入开发态解析时须重验",
+    "depth_limit_constant": "代码里还没有血缘代数上限的常量"
+  },
+  "cases": [
+    {
+      "id": "XS-01",
+      "rules": [
+        "plan2:D-123",
+        "plan2:D-112"
+      ],
+      "given": "元实验流程，起点模板所指父包摘要不对应本实例的开发根",
+      "action": "meta.start open_trial",
+      "expect": {
+        "result": "409 step_inputs_mismatch，details 指向父包摘要字段并带原因",
+        "paid_calls": 0,
+        "writes": "零写入"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": []
+    },
+    {
+      "id": "XS-02",
+      "rules": [
+        "plan2:D-123",
+        "plan2:D-112"
+      ],
+      "given": "本组上一轮世界还有未终结的派发，或下一步决策不是停止",
+      "action": "meta.start open_world",
+      "expect": {
+        "result": "409 meta_round_not_finished",
+        "paid_calls": 0,
+        "writes": "零写入"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": []
+    },
+    {
+      "id": "XS-03",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "三组各自进到第 2 轮，各组父包由 open_world 按本组上一轮结果选定",
+      "action": "三组各推进一步",
+      "expect": {
+        "result": "三组都过父包准入，不看开发通道启用的是哪一个",
+        "paid_calls": "pending",
+        "writes": "pending"
+      },
+      "source": "第 1 节第 3 问与 2.3 节",
+      "task": "plan2:P2-10",
+      "acceptance": [],
+      "differs_from_prototype": "现行规则与原型不同：原型按当前启用者准入，同一指针只放行一组",
+      "note": "调用次数与写入按各步实际结果，本例只断言准入"
+    },
+    {
+      "id": "XS-04",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "不属于元实验流程的世界，所登记父包的开发候选当前未启用",
+      "action": "exploration.step",
+      "expect": {
+        "result": "pending",
+        "paid_calls": "pending",
+        "writes": "pending"
+      },
+      "source": "第 1 节第 1 问与 2.1 节",
+      "task": "plan2:P2-10",
+      "acceptance": [
+        "plan2:A4-11"
+      ],
+      "observed": "原型：拒绝，0 次调用",
+      "note": "规范只说取当前启用者并核对摘要，没有给取不到时的返回码"
+    },
+    {
+      "id": "XS-05",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "同上类世界，启用中的候选里有多个与世界父包摘要相同",
+      "action": "exploration.step",
+      "expect": {
+        "result": "409 parent_ambiguous",
+        "paid_calls": "pending",
+        "writes": "pending"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": []
+    },
+    {
+      "id": "XS-06",
+      "rules": [
+        "plan2:D-123",
+        "plan2:D-98"
+      ],
+      "given": "第 2 轮，父包带血缘，来源选择只含本轮来源",
+      "action": "推进一步",
+      "expect": {
+        "result": "本步带候选结束且节点可信；两次付费调用都按本步控制的全部来源登记",
+        "paid_calls": 2,
+        "writes": "节点、派发终态与暂存候选"
+      },
+      "source": "第 9 节：「控制恰为并集，来源选择只含本轮」",
+      "task": "plan2:P2-10",
+      "acceptance": [
+        "plan2:A4-08"
+      ],
+      "differs_from_prototype": "现行规则与原型不同：原型付费后被观察门拒"
+    },
+    {
+      "id": "XS-07",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "操作者的基础控制自带来源（原型里控制多一个或少一个来源的两种情形）",
+      "action": "推进一步",
+      "expect": {
+        "result": "409 step_inputs_mismatch，details.field 为 control_sources",
+        "paid_calls": 0,
+        "writes": "零写入"
+      },
+      "source": "第 9 节：「控制多一个无关来源」、「控制少一个血缘来源」",
+      "task": "plan2:P2-10",
+      "acceptance": [],
+      "differs_from_prototype": "现行规则与原型不同：本步控制由服务端写，原型里两种情形都要到付费之后才失败"
+    },
+    {
+      "id": "XS-08",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "技能世界的来源超过 16 个，或进入同一批的超过 8 个",
+      "action": "登记世界",
+      "expect": {
+        "result": "400 invalid_input",
+        "paid_calls": 0,
+        "writes": "零写入"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": []
+    },
+    {
+      "id": "XS-09",
+      "rules": [
+        "plan2:D-123",
+        "plan2:D-98"
+      ],
+      "given": "第 3 代节点，血缘来源都未撤",
+      "action": "第 3 轮推进",
+      "expect": {
+        "result": "本步带候选结束且节点可信",
+        "paid_calls": 2,
+        "writes": "节点、派发终态与暂存候选"
+      },
+      "source": "第 9 节：「第 3 代节点」",
+      "task": "plan2:P2-10",
+      "acceptance": []
+    },
+    {
+      "id": "XS-10",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "请求带 compiler 或其他多余字段",
+      "action": "exploration.step",
+      "expect": {
+        "result": "400 invalid_input",
+        "paid_calls": 0,
+        "writes": "零写入"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": []
+    },
+    {
+      "id": "XS-11",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "动作为 Widen",
+      "action": "exploration.step 受理",
+      "expect": {
+        "result": "服务端在受理事务内按父授权与档案派生并冻结 compiler",
+        "paid_calls": "pending",
+        "writes": "派生结果随作业私有输入落库"
+      },
+      "source": "第 1 节第 2 问与 2.2 节",
+      "task": "plan2:P2-10",
+      "acceptance": [],
+      "observed": "原型：引擎函数派生值与手工值 10 个字段相等，没有经过服务端受理"
+    },
+    {
+      "id": "XS-12",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "动作为 Deepen，编辑模板的输入摘要仍是旧值",
+      "action": "exploration.step",
+      "expect": {
+        "result": "搜索父包取所指节点的技能与策略，服务端改写模板的输入摘要；不得以 edit_compile_failed 结束",
+        "paid_calls": "pending",
+        "writes": "冻结改写后的模板"
+      },
+      "source": "第 9 节：「`Deepen`，节点技能、模板已改写」、「`Deepen`，节点技能、模板未改写（反例）」、「`Deepen`，用父包技能（反例）」",
+      "task": "plan2:P2-10",
+      "acceptance": [],
+      "differs_from_prototype": "现行规则与原型不同：原型靠夹具改写模板，不改写则付费后失败；请求也不再能自带 compiler"
+    },
+    {
+      "id": "XS-13",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "编辑模板的其他绑定字段与派生结果不一致",
+      "action": "exploration.step 受理",
+      "expect": {
+        "result": "409 step_inputs_mismatch，details.field 指到该模板字段",
+        "paid_calls": 0,
+        "writes": "零写入"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": []
+    },
+    {
+      "id": "XS-14",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "当前决策为停止",
+      "action": "exploration.step",
+      "expect": {
+        "result": "作业以停止原因成功结束",
+        "paid_calls": 0,
+        "writes": "零预留，不写本步控制"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": []
+    },
+    {
+      "id": "XS-15",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "篡改记录使受理或认领时算出的动作为 Recover",
+      "action": "exploration.step",
+      "expect": {
+        "result": "409 conflict",
+        "paid_calls": 0,
+        "writes": "零写入"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": [],
+      "note": "未测项之一。现行结算写不出可修复失败，只能靠改库构造；验受理与认领两处"
+    },
+    {
+      "id": "XS-16",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "本步终态为 TerminalCandidate、观察门可信、包摘要相符",
+      "action": "在节点提交与暂存之间杀进程后恢复",
+      "expect": {
+        "result": "节点、派发终态与暂存候选同在或同无",
+        "paid_calls": "pending",
+        "writes": "同一事务"
+      },
+      "source": "第 9 节：「节点结算同一事务内暂存」",
+      "task": "plan2:P2-10",
+      "acceptance": [],
+      "observed": "原型未实现"
+    },
+    {
+      "id": "XS-17",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "本步终态不是 TerminalCandidate（未胜过父包，或没有结束成功的候选）；对照：终态合格但世界最终没有选它",
+      "action": "推进结束",
+      "expect": {
+        "result": "前者不暂存；后者照常暂存且可启用",
+        "paid_calls": "pending",
+        "writes": "前者不写候选记录"
+      },
+      "source": "第 9 节：「未胜出的步不得暂存」",
+      "task": "plan2:P2-10",
+      "acceptance": [],
+      "differs_from_prototype": "现行规则与原型不同：原型对未胜出的步也返回暂存成功"
+    },
+    {
+      "id": "XS-18",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "撤掉第 1 轮的一个来源",
+      "action": "meta.start open_world",
+      "expect": {
+        "result": "409 source_revoked",
+        "paid_calls": 0,
+        "writes": "零写入"
+      },
+      "source": "第 9 节：「登记前撤第 1 轮来源」",
+      "task": "plan2:P2-10",
+      "acceptance": [
+        "plan2:A4-08"
+      ],
+      "differs_from_prototype": "现行规则与原型不同：原型里登记成功，推进时才拒"
+    },
+    {
+      "id": "XS-19",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "世界已登记，之后撤掉一个血缘来源",
+      "action": "exploration.step",
+      "expect": {
+        "result": "409 source_revoked",
+        "paid_calls": 0,
+        "writes": "零写入"
+      },
+      "source": "第 9 节：「登记后撤血缘来源」",
+      "task": "plan2:P2-10",
+      "acceptance": [
+        "plan2:A4-08"
+      ],
+      "differs_from_prototype": "现行规则与原型不同：原型返回绑定不符或冲突文本，且还能另建世界"
+    },
+    {
+      "id": "XS-20",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "世界已登记未结束，之后撤掉一个无关来源；另有一个已结束的世界",
+      "action": "对两个世界分别继续",
+      "expect": {
+        "result": "未结束的世界返 409 revoke_watermark_changed 并作废，流程按提前停止登记；已结束的不受影响",
+        "paid_calls": 0,
+        "writes": "未结束世界零写入"
+      },
+      "source": "第 9 节：「登记后撤无关来源」",
+      "task": "plan2:P2-10",
+      "acceptance": [
+        "plan2:A4-08"
+      ],
+      "differs_from_prototype": "现行规则与原型不同：原型另建世界继续推进；现行规则不为同组同轮另开世界",
+      "note": "作废是规范标明待确认的取舍"
+    },
+    {
+      "id": "XS-21",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "第 1 次模型调用在途时撤血缘来源或无关来源",
+      "action": "放行在途调用",
+      "expect": {
+        "result": "pending",
+        "paid_calls": 1,
+        "writes": "pending"
+      },
+      "source": "第 9 节：「推进中撤权（血缘或无关来源）」",
+      "task": "plan2:P2-10",
+      "acceptance": [
+        "plan2:A4-08"
+      ],
+      "observed": "原型：exploration_source_closure_changed_after_dispatch，记费用不明",
+      "note": "规范没有给本步的终态码与写入"
+    },
+    {
+      "id": "XS-22",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "第 2 轮已走完，撤血缘来源",
+      "action": "撤权后清理到底，搜全库",
+      "expect": {
+        "result": "各阶段请求体与编译输入使用记录都不留父包正文",
+        "paid_calls": 0,
+        "writes": "清理改写被撤内容"
+      },
+      "source": "第 9 节：「撤血缘来源并清理后不留正文」",
+      "task": "plan2:P2-10",
+      "acceptance": [
+        "plan2:A4-08"
+      ],
+      "differs_from_prototype": "现行规则与原型不同：原型清理失败且有残留"
+    },
+    {
+      "id": "XS-23",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "同一世界节点 1、2 已走完，撤本世界一个来源（成功批、失败批各一次）",
+      "action": "撤权后清理到底，搜全库",
+      "expect": {
+        "result": "不留被撤来源派生的请求体与编译输入使用记录",
+        "paid_calls": 0,
+        "writes": "清理改写被撤内容"
+      },
+      "source": "第 9 节：「`Deepen` 后撤本世界来源并清理不留正文」",
+      "task": "plan2:P2-10",
+      "acceptance": [
+        "plan2:A4-08"
+      ],
+      "differs_from_prototype": "现行规则与原型不同：原型清理报完成仍有残留"
+    },
+    {
+      "id": "XS-24",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "管理派发或并发优化作业名额不足",
+      "action": "提交 exploration.step",
+      "expect": {
+        "result": "作业停在 accepted 排队；认领节点时再核仍不足则以 failed、conflict 结束，并记名额明细",
+        "paid_calls": 0,
+        "writes": "零节点、零预留"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": []
+    },
+    {
+      "id": "XS-25",
+      "rules": [
+        "plan2:D-123",
+        "plan2:D-122"
+      ],
+      "given": "exploration.step 已接入派发器，三个元实验世界同时可推进",
+      "action": "提交 3 个作业",
+      "expect": {
+        "result": "逐个执行完毕，结果为 exploration_stepped；账本的世界分组等于各步作业登记集合的并集",
+        "paid_calls": "pending",
+        "writes": "节点、派发终态与暂存候选同一事务"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": [
+        "plan2:A4-11"
+      ],
+      "note": "未测项之一。原型只经派发器跑过 optimization.step"
+    },
+    {
+      "id": "XS-26",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "同一实例，三个零技能父包的相同作业",
+      "action": "经派发器提交 3 个 optimization.step",
+      "expect": {
+        "result": "3 个都成功，多出的先排队",
+        "paid_calls": "每个 2",
+        "writes": "pending"
+      },
+      "source": "第 9 节：「三个作业同时提交」",
+      "task": "plan2:A-3",
+      "acceptance": []
+    },
+    {
+      "id": "XS-27",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "第二代步骤的完成事实已提交、作业未收尾",
+      "action": "关掉运行时，重开并恢复",
+      "expect": {
+        "result": "pending",
+        "paid_calls": "pending",
+        "writes": "pending"
+      },
+      "source": "第 9 节：「第二代步骤完成后重启」",
+      "task": "plan2:A-3",
+      "acceptance": [],
+      "observed": "原型：作业 succeeded，新增调用 0",
+      "note": "本例的结果与写入，清单不另定期望"
+    },
+    {
+      "id": "XS-28",
+      "rules": [
+        "plan2:D-123",
+        "plan2:D-100"
+      ],
+      "given": "改进器通道已启用 I1",
+      "action": "推进元实验流程的世界",
+      "expect": {
+        "result": "仍用本组流程记录里的改进器",
+        "paid_calls": "pending",
+        "writes": "pending"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": [
+        "plan2:A4-11"
+      ]
+    },
+    {
+      "id": "XS-29",
+      "rules": [
+        "plan2:D-123",
+        "plan2:D-100"
+      ],
+      "given": "改进器通道已启用 I1",
+      "action": "以 I0 策略提交 exploration.start",
+      "expect": {
+        "result": "409 step_inputs_mismatch，details.field 为 policy",
+        "paid_calls": 0,
+        "writes": "零写入"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": [
+        "plan2:A4-11"
+      ]
+    },
+    {
+      "id": "XS-30",
+      "rules": [
+        "plan2:D-123",
+        "plan2:D-120",
+        "plan2:RV-36"
+      ],
+      "given": "排序输出契约已合入、ranking 已绑定，本步建议多于 4 条；父包带血缘",
+      "action": "推进一步，再撤血缘来源并清理",
+      "expect": {
+        "result": "ranking 调用与 reflection 按同一组来源登记；清理后 ranking 的请求体与回复不留父包正文",
+        "paid_calls": "pending",
+        "writes": "ranking 调用入账本并登记来源"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": [
+        "plan2:A4-08"
+      ],
+      "note": "未测项之一。排序输出契约合入之前不会发生 ranking 调用"
+    },
+    {
+      "id": "XS-31",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "升级前受理、从未开始的 v1 optimization.step 作业",
+      "action": "升级后由派发器领取",
+      "expect": {
+        "result": "以 blocked 结束，step 与 error_code 为 optimization_backend_unconfigured",
+        "paid_calls": 0,
+        "writes": "零预留"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:A-2",
+      "acceptance": [],
+      "note": "已取消与来源已撤两种先于本条"
+    },
+    {
+      "id": "XS-32",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "改动生成器源码并升合同版本，之前登记过世界与节点",
+      "action": "先读取复核旧记录，再推进旧世界",
+      "expect": {
+        "result": "读取成功；推进被拒 development_control_code_changed",
+        "paid_calls": 0,
+        "writes": "零写入"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": [
+        "plan2:A4-08"
+      ]
+    },
+    {
+      "id": "XS-33",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "作业未结束时换了构建，有已派发与未派发的调用",
+      "action": "新构建领取该作业",
+      "expect": {
+        "result": "failed，development_control_code_changed；不评分、不登记候选",
+        "paid_calls": 0,
+        "writes": "未派发的预留释放，已派发的照常结算"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": [],
+      "note": "A-3 与 A-4 各验一次"
+    },
+    {
+      "id": "XS-34",
+      "rules": [
+        "plan2:D-123"
+      ],
+      "given": "用多线程运行时和默认栈大小（环境里不放 RUST_MIN_STACK），debug、release 各测；每步取满 16 个来源，并起来 256 个",
+      "action": "经 exploration.step 走 Widen、Deepen 各一步；另读一次第 16 代候选（启用后送达与包凭证复核）",
+      "expect": {
+        "result": "第 15 代作父包通过；第 16 代作父包返 409 lineage_limit_exceeded；两种构建都不溢出",
+        "paid_calls": "pending",
+        "writes": "被拒时零写入、零预留"
+      },
+      "source": "未测过，由实现 PR 补",
+      "task": "plan2:P2-10",
+      "acceptance": [],
+      "note": "未测项之一，A-4 退出前验；optimization.step 那条链归 A-3。不得靠调大线程栈通过"
+    }
+  ]
+}

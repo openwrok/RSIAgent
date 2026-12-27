@@ -321,6 +321,22 @@
       ],
       "target_path": "conformance-vectors/phase2/meta-trial/post-check.json",
       "status": "candidate"
+    },
+    {
+      "id": "n10b-exploration-step-cases",
+      "path": "vectors/exploration-step-cases.json",
+      "sha256": "abce75cc9f1c636f6452c24daae16ca06c0199526825aab7095665fc39b5f524",
+      "anchors": [
+        "plan2:D-123",
+        "plan2:A4-08",
+        "plan2:A4-11"
+      ],
+      "target_path": "conformance-vectors/phase2/meta-trial/vectors/exploration-step-cases.json",
+      "status": "candidate",
+      "pending_parts": [
+        "记为 pending 的返回、调用次数与写入",
+        "未测情形的实测：XS-15、XS-25、XS-30、XS-34"
+      ]
     }
   ],
   "pending": [
@@ -353,6 +369,16 @@
       "id": "meta-trial-capacity",
       "reason": "上限 16 条（初值）已定，常量随实现入码；到顶时的拒绝未定",
       "blocked_by": "任务 plan2:P2-10；验收：A4 机制项阶段退出"
+    },
+    {
+      "id": "exploration-step-untested",
+      "reason": "Recover、ranking 调用、经派发器、16 代默认栈四项没有实测，由实现 PR 补用例",
+      "blocked_by": "plan2:D-123；任务 plan2:P2-10；验收 plan2:A4-08、plan2:A4-11"
+    },
+    {
+      "id": "exploration-step-expected-gaps",
+      "reason": "现行规则没有给出返回的情形（XS-04、XS-21、XS-27）",
+      "blocked_by": "plan2:D-123；任务 plan2:P2-10；验收 plan2:A4-08、plan2:A4-11"
     }
   ],
   "open_questions": [
