@@ -1,12 +1,12 @@
 ---
 name: install-rsiagent
-description: End-to-end installation, configuration, verification, and safe daily usage of RSIAgent (rsia-v1.0-kernel) over stdio MCP or authenticated local HTTP, strictly enforcing locked builds, 0700 data-directory permissions, single-writer lock discipline, and honest Stage A-0a boundaries. Use whenever a user wants to install, configure, connect, test, or uninstall RSIAgent from this single URL.
+description: End-to-end installation, configuration, verification, and safe daily usage of RSIAgent (rsia-v1.0.1-kernel) over stdio MCP or authenticated local HTTP, strictly enforcing locked builds, 0700 data-directory permissions, single-writer lock discipline, and honest Stage A-0a boundaries. Use whenever a user wants to install, configure, connect, test, or uninstall RSIAgent from this single URL.
 ---
 
-# Install & Run RSIAgent (`rsia-v1.0-kernel`)
+# Install & Run RSIAgent (`rsia-v1.0.1-kernel`)
 
 > **One-URL Canonical Skill**: `https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md`  
-> **Target Release Tag**: `rsia-v1.0-kernel` (`97d4c050f0537155b3e6c55b1736b23a7fc17a01`)  
+> **Target Release Tag**: `rsia-v1.0.1-kernel` (`e96a11bf66333f7a8c9c839571ef38033e375813`)  
 > **License**: `source_available_personal_noncommercial_free` — Source-Available (Non-Commercial); see root `LICENSE`. Personal learning, academic research, educational use, benchmarking, and internal non-commercial evaluation are free; commercial production or revenue-generating use requires prior written authorization from Acosmi.  
 > **Honest Scope Declarations**:
 > - `guarantee_tier`: `default_local_single_tenant` (no enterprise multi-tenant guarantees)
@@ -20,7 +20,7 @@ description: End-to-end installation, configuration, verification, and safe dail
 ## Non-Negotiable Safety Rules (Follow Strictly)
 
 1. **Supported OS only**: **Linux or macOS** (POSIX local permission gates and `umask(0o077)` return `LocalPermissionError::Unsupported` on other operating systems).
-2. **Never skip `--locked`**: Always build from the immutable `rsia-v1.0-kernel` tag using `cargo build --release --locked -p rsia` and exact Rust toolchain `1.98.1` (`rust-toolchain.toml`).
+2. **Never skip `--locked`**: Always build from the immutable `rsia-v1.0.1-kernel` tag using `cargo build --release --locked -p rsia` and exact Rust toolchain `1.98.1` (`rust-toolchain.toml`).
 3. **Never pass a bare filename `--data rsia.sqlite3`**: A bare filename resolves the data directory to `.` (current working directory), requiring the working directory itself to be mode `0700` and placing `.rsia.lock` there. Always create a dedicated `0700` symlink-free directory and pass an **expanded absolute path**.
 4. **Never weaken fail-closed checks or leak secrets**:
    - Never pass tokens as positional CLI arguments, in shell history/rc files, in client JSON for `rsia mcp`, or in browser storage.
@@ -62,7 +62,7 @@ RUSTUP_UPDATE_ROOT="https://rsproxy.cn/rustup" \
 
 ## Step 2 — Clone Immutable Tag, Build `--locked`, and Install Binary
 
-Clone into a dedicated source directory (default `~/src/RSIAgent`; ask the user if they prefer another path), detach at immutable tag **`rsia-v1.0-kernel`**, verify the exact commit SHA **`97d4c050f0537155b3e6c55b1736b23a7fc17a01`**, compile `rsia`, and install to `~/.local/bin/rsia`:
+Clone into a dedicated source directory (default `~/src/RSIAgent`; ask the user if they prefer another path), detach at immutable tag **`rsia-v1.0.1-kernel`**, verify the exact commit SHA **`e96a11bf66333f7a8c9c839571ef38033e375813`**, compile `rsia`, and install to `~/.local/bin/rsia`:
 
 ```bash
 install -d -m 0755 "$HOME/src"
@@ -70,8 +70,8 @@ install -d -m 0755 "$HOME/src"
 RSIA_REPO_URL="${RSIA_REPO_URL:-https://github.com/openwrok/RSIAgent.git}"
 git clone "$RSIA_REPO_URL" "$HOME/src/RSIAgent"
 cd "$HOME/src/RSIAgent"
-git checkout --detach rsia-v1.0-kernel
-test "$(git rev-parse HEAD)" = "97d4c050f0537155b3e6c55b1736b23a7fc17a01"
+git checkout --detach rsia-v1.0.1-kernel
+test "$(git rev-parse HEAD)" = "e96a11bf66333f7a8c9c839571ef38033e375813"
 
 # Default (global):
 cargo build --release --locked -p rsia
@@ -295,9 +295,9 @@ Because `rsia` bootstraps with `model_id = "disabled"` and `CapabilityLevel::Too
 
 > **Known Phase-1 Boundaries**:
 > - `development.probe_compose.{enable,disable}` (`HS01`) is **OFF by default** and requires explicit opt-in via management operations.
-> - `repair_template.register` and `direction_hint.register` intentionally return `400 management_operation_not_wired` in `rsia-v1.0-kernel`.
+> - `repair_template.register` and `direction_hint.register` intentionally return `400 management_operation_not_wired` in `rsia-v1.0.1-kernel`.
 > - `/v1/manage/release.rollback` intentionally returns `400 management_operation_plane_mismatch` (formal authority plane).
-> - Dynamic memory (`0009`, `PrepareV2`, `/v1/host/memory/*`) is Phase-2 (`rsia-v2.0-memory`, gated on Gate 0) and is **not** present in `rsia-v1.0-kernel`.
+> - Dynamic memory (`0009`, `PrepareV2`, `/v1/host/memory/*`) is Phase-2 (`rsia-v2.0-memory`, gated on Gate 0) and is **not** present in `rsia-v1.0.1-kernel`.
 
 ---
 

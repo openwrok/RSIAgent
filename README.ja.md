@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="#クイックインストールと利用開始"><img src="https://img.shields.io/badge/%E3%82%A4%E3%83%B3%E3%82%B9%E3%83%88%E3%83%BC%E3%83%AB-One--URL%20Agent%20Skill-f28c45?style=flat-square" alt="One-URL Agent Install Skill"></a>
-  <a href="#リリースロードマップと段階的ゲート"><img src="https://img.shields.io/badge/%E3%83%AA%E3%83%AA%E3%83%BC%E3%82%B9-rsia--v1.0--kernel-149954?style=flat-square" alt="リリース"></a>
+  <a href="#リリースロードマップと段階的ゲート"><img src="https://img.shields.io/badge/%E3%83%AA%E3%83%AA%E3%83%BC%E3%82%B9-rsia--v1.0.1--kernel-149954?style=flat-square" alt="リリース"></a>
   <a href="#コアアーキテクチャデュアルループ認知と制御された進化"><img src="https://img.shields.io/badge/%E3%82%A2%E3%83%BC%E3%82%AD%E3%83%86%E3%82%AF%E3%83%81%E3%83%A3-%E3%83%87%E3%83%A5%E3%82%A2%E3%83%AB%E3%83%AB%E3%83%BC%E3%83%97%20RSI-007ec6?style=flat-square" alt="アーキテクチャ"></a>
   <a href="#2層ファクトアセットパイプラインとバージョン進化チェーン"><img src="https://img.shields.io/badge/%E3%83%87%E3%83%BC%E3%82%BF%E3%83%97%E3%83%AC%E3%83%BC%E3%83%B3-%E3%83%95%E3%82%A1%E3%82%AF%E3%83%88%20%E2%86%94%20%E3%82%A2%E3%82%BB%E3%83%83%E3%83%88-00897b?style=flat-square" alt="2層パイプライン"></a>
   <a href="#自律性ラダーb0l5"><img src="https://img.shields.io/badge/%E8%87%AA%E5%BE%8B%E6%80%A7-B0--L5%20%E3%83%A9%E3%83%80%E3%83%BC-2e7d32?style=flat-square" alt="B0-L5 自律性ラダー"></a>
@@ -35,7 +35,7 @@
 
 **RSIAgent** は **Rust** で構築された独立型の制御型再帰的自己改善ランタイム（Controlled Recursive Self-Improvement Runtime）です。**オンラインのタスク実行**と**オフラインの自己進化ガバナンス**を明確に分離します。コーディングアシスタント、汎用エージェント、信頼されたホスト（Claude Code、Cursor、Codex、Antigravity、OpenCode、独自業務エージェントなど）は、**stdio MCP・ローカル HTTP・CLI** を通じて単一のローカルファースト／シングルライター構成ランタイム（`Prepare → Feedback → Proposal → Evaluation → Release → Application`）に接続します。厳格なロール境界・ルート予算・独立受入ゲートのもとで、実行経験を永続的かつ世代を超えて継承可能な **タスクスキル（`Skill`）** と **メタ改善戦略そのもの（`Improver`）** の双方へ昇華させます。**シナリオごとに自己改善基盤を作り直すことなく、本来の業務ロジックに集中できます。**
 
-> **現在のリリース（2026-12-18）：** Stage A-0a タグ [`rsia-v1.0-kernel`](https://github.com/acosmi/RSIAgent/releases/tag/rsia-v1.0-kernel)（`97d4c050`）をリリース済み。**リモート GitHub Actions CI 4/4 ワークフロー全通過**（`Rust CI`、`Dependency audit`、`Non-Rust delivery`、`Offline build kit`）、規範設計書 **v4.7**（`6e0ef9e3...`）準拠。機械検証台帳：[docs/generated-ledger.md](docs/generated-ledger.md) · [reports/generated-ledger.json](reports/generated-ledger.json)。  
+> **現在のリリース（2026-12-26）：** Stage A-0a タグ [`rsia-v1.0.1-kernel`](https://github.com/openwrok/RSIAgent/releases/tag/rsia-v1.0.1-kernel)（`e96a11bf`）をリリースしました。`rsia-v1.0-kernel` の修正版で、リリースコミットで `Rust CI` ワークフローが通過しています。規範設計書 **v4.7**（`6e0ef9e3...`）。機械検証台帳：[docs/generated-ledger.md](docs/generated-ledger.md) · [reports/generated-ledger.json](reports/generated-ledger.json)。以前のリリース：[`rsia-v1.0-kernel`](https://github.com/acosmi/RSIAgent/releases/tag/rsia-v1.0-kernel)（`97d4c050`）。リリース操作のためにこの版へ戻さないでください（[docs/known-limits.md](docs/known-limits.md) を参照）。  
 > **明示的な境界宣言：** `guarantee_tier: default_local_single_tenant` · `host_claims: none (reference_host_structural_only)` · `review_independence: ci_isolated_single_author` · `effect: not_claimed`。カーネル封鎖（Stage A-0a）は、実外部ホスト認証（Stage A-0b）、有料モデルでの実測改善効果（Gate 0 / E14–E15）、および Phase-2 動的メモリ（`v2.0-memory`）の達成を意味するものではありません。
 
 ---
@@ -44,7 +44,7 @@
 
 ### 1. One-URL エージェント自動インストール（推奨：エンドツーエンド自動構築）
 
-お使いのコーディングエージェント（**Antigravity、Claude Code、Cursor、Codex、OpenCode**）に次の URL を 1 つ渡すだけで、環境チェック・固定ツールチェーン `1.98.1`・`rsia-v1.0-kernel` からの `--locked` ビルド・`0700` データディレクトリ作成・stdio MCP またはローカル HTTP デーモン設定・疎通検証まで自動で完了します：
+お使いのコーディングエージェント（**Antigravity、Claude Code、Cursor、Codex、OpenCode**）に次の URL を 1 つ渡すだけで、環境チェック・固定ツールチェーン `1.98.1`・`rsia-v1.0.1-kernel` からの `--locked` ビルド・`0700` データディレクトリ作成・stdio MCP またはローカル HTTP デーモン設定・疎通検証まで自動で完了します：
 
 ```text
 https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
@@ -56,7 +56,7 @@ https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent
 
 ```bash
 git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
-git checkout --detach rsia-v1.0-kernel
+git checkout --detach rsia-v1.0.1-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
 install -d -m 0700 ~/.local/share/rsiagent
@@ -213,6 +213,7 @@ RSIAgent は `default_local_single_tenant` 保証ティアのもとで厳格な�
 | マイルストーン / タグ | ステージ | ステータス | スコープとハードゲート |
 | --- | --- | --- | --- |
 | **`rsia-v1.0-kernel`** | **A-0a** | **リリース済み（`97d4c050`, リモート CI 4/4 通過）** | Phase-1 制御型進化カーネル、凍結マイグレーション `0001..0008`、`pending_recheck = 0`、5 容量項目クローズ、`HS01–HS04 / HS07 / HS08`、`V121–V123.a/b/c`、`/healthz` & `/v1/health`、機械生成台帳 + CI ドリフト／RustSec 免除ゲート（`host_claims: none`, `R1: ci_isolated_single_author`）。 |
+| **`rsia-v1.0.1-kernel`** | **A-0a** | **リリース済み（`e96a11bf`, CI 通過）** | v1.0 カーネルの修正版。Phase-1 の検証をリリースコミット上の CI で再実行。[docs/known-limits.md](docs/known-limits.md) を参照（`host_claims: none`, `effect: not_claimed`）。 |
 | **外部ホスト認証** | **A-0b** | 次段階（2 週間トラック、非ブロッキング） | 実外部ホスト（Codex / Claude Code 等）のライブ検証（バージョン・バイナリ・機能面のピン留めとドリフト失効：`60d stale / 90d blocked`）。 |
 | **価値反証試験** | **Gate 0** | 次段階（Phase-2 着手前の厳格 Go/No-Go） | 実モデル同予算比較試験（`Mem-Min` vs `No-Mem-Matched`、上限 `$450`）。Phase-2 開始前に事前登録された群逐次ストップロス基準で判定。 |
 | **`rsia-v2.0-memory`** | **A-1 / A-2** | Gate 0 通過が条件 | デフォルト層動的メモリ基盤（`0009`）、`PrepareV2`、ランタイムメモリスロット、自然キーによるスコープ昇格、`rsia-checkpoint`、1 万シード決定論的シミュレーション（DST）。 |
@@ -249,7 +250,7 @@ RSIAgent は `default_local_single_tenant` 保証ティアのもとで厳格な�
 
 本リポジトリは**ランタイムおよび契約インターフェース**であり、モデル重みの学習コードベースや、引用論文・参考リポジトリの公式再現ではありません。関係する研究者およびコミュニティ貢献者の皆さまに感謝いたします。
 
-**現行ツリーに含まれる実装（Stage A-0a / `rsia-v1.0-kernel` カーネル封鎖）：**
+**現行ツリーに含まれる実装（Stage A-0a / `rsia-v1.0.1-kernel` カーネル封鎖）：**
 
 - Workspace クレート `evo-core`、`evo-storage`、`evo-engine`、`evo-mcp`、`evo-http`、および `rsia` CLI（`serve` / `mcp` / `manage` / `review`）
 - 凍結された Phase-1 SQLite スキーマ（`0001, 0002, 0004, 0005, 0006, 0007, 0008`；`0003` なし、Phase-2 `0009` なし）、シングルライター永続化、安全な読み取り専用 SQLite 検査、単一ソース管理レジストリ、フェイルクローズなクロック／修復来歴ゲート（`§7.2.3`）、全 `CapacityItem` スコープにわたる容量計上クローズ（擬似プロデューサーゼロ）

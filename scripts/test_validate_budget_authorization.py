@@ -5535,6 +5535,27 @@ class VectorCoverageTests(unittest.TestCase):
                 line = json.dumps(one(1, corrects_request_seq=value)).encode() + b"\n"
                 self.assertRaises(ValueError, vba.parse_dispatch_records, line)
 
+    def test_a_correction_row_repeats_the_other_keys_of_the_row_it_corrects(self) -> None:
+        def failures(original: dict, correction: dict) -> list:
+            rows = [dict(original, request_seq=0), dict(correction, request_seq=1, corrects_request_seq=0)]
+            return vba.dispatch_integrity_failures(rows, {1, 2})
+
+        plain = row(1, 5, part="main")
+        self.assertEqual(failures(plain, row(1, 7, part="main")), [])
+        reserve = row(1, 5, by="reserve", part="main")
+        self.assertEqual(failures(reserve, row(1, 7, by="reserve", part="main")), [])
+        refused = row(1, 0, part="main", terminal_reason="http_error")
+        self.assertEqual(failures(refused, row(1, 7, part="main")), [])
+        for name, original, correction in (
+            ("authorization_seq", plain, row(2, 7, part="main")),
+            ("part", plain, row(1, 7, part="canary")),
+            ("settled_by", plain, row(1, 7, by="reserve", part="main")),
+            ("made up as reserve", refused, row(1, 7, by="reserve", part="main")),
+        ):
+            with self.subTest(name):
+                found = failures(original, correction)
+                self.assertTrue(any("does not repeat the other keys" in f for f in found), found)
+
     def test_vector_recheck_is_not_the_validators(self) -> None:
         # The pack's note gives the re-read comparison to the reviewer's tool, not to
         # this validator. Only the expectations are held here, so none goes missing.
@@ -5670,6 +5691,30 @@ class RefusedOnEntryTests(_LedgerCase):
         self.commit()
         self.records("reports/experiments/nobody", [row(1, 7)])
         self.assertEqual(self.codes(self.scan("--check-history", "HEAD")[1]), set())
+
+    def test_an_amount_made_up_may_not_move_to_a_newer_authorization(self) -> None:
+        # 7 recorded too low under the first file; booked on the second it would leave
+        # the totals the second file states untouched.
+        self.git_repo(None)
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=1000))
+        self.put(self.renew(first, "B-05", 2, settled=30, limit_usd_micros=100))
+        self.records(self.ROWS, [row(1, 30)])
+        self.assertEqual(self.history_of(), set())
+        self.records(self.ROWS, [row(1, 30), row(2, 7, corrects_request_seq=0)])
+        self.assert_rejected("invalid_dispatch_record")
+        self.assertEqual(self.history_of(), {"invalid_dispatch_record"})
+
+    def test_the_history_check_refuses_a_repeated_row_key(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.records(self.ROWS, [row(1, 7, request_seq=0), row(1, 5, request_seq=0)])
+        self.assertEqual(self.history_of(), {"invalid_dispatch_record"})
+
+    def test_the_history_check_refuses_two_attempts_in_one_arm_run(self) -> None:
+        self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.records(self.ROWS, [row(1, 7, request_seq=0), row(1, 5, request_seq=1, attempt_no=1)])
+        self.assertEqual(self.history_of(), {"invalid_dispatch_record"})
 
     def test_a_part_name_on_a_line_without_parts_is_refused_on_entry(self) -> None:
         self.put(make_valid_doc("B-05"))
