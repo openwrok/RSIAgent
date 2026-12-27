@@ -659,7 +659,7 @@
     {
       "id": "N7-views",
       "path": "views.json",
-      "sha256": "0f5ae48a4d6de1eff02a7b57f2f9d751f22db1905325a068cc6a3aad7906e3bd",
+      "sha256": "212e3c7ef4e9aa34f789abbe0b601d40629c6769cd3b8d670074d5839a398aac",
       "anchors": [
         "plan2:AM-27",
         "plan2:AM-54",

@@ -212,7 +212,7 @@
       "walk": {
         "start": "指针的现任发布",
         "follow": "expected_parent_release_id，按主键逐个读，到 null 止",
-        "then": "同一 profile_id 的其余发布",
+        "then": "剩下的、profile_id 相同的发布",
         "then_order": [
           {
             "key": "expected_pointer_epoch",

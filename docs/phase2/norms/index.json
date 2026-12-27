@@ -1063,8 +1063,10 @@
         "n9-evidence-interfaces/schemas/budget-ledger-readout.schema.json",
         "n9-evidence-interfaces/vectors/ledger-readout-prior.json"
       ],
-      "status": "candidate",
-      "pending": []
+      "status": "partial",
+      "pending": [
+        "n9:N9-P1"
+      ]
     }
   ],
   "closure": [
@@ -1124,7 +1126,7 @@
         "plan2:D-113"
       ],
       "status": "met",
-      "reason": "候选命令表与结构已入包；九条新增命令与按引用的暂存各有前置状态、结果状态，以及对现行变体或函数的指向（只读过源码，没有运行）；其余沿用命令只列变体与另加的核对，状态照现行实现。",
+      "reason": "候选命令表与结构已入包；九条新增命令与按引用的暂存各有前置状态、结果状态，以及对现行变体或函数的指向（只读过源码，没有运行）；其余沿用命令只列变体与另加的核对，状态照现行实现。采样许可核对不过时的状态值还没有定，见移交表 N10C-P1。",
       "tasks": [
         "N10c"
       ]

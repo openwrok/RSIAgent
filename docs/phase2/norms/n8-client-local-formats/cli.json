@@ -227,7 +227,7 @@
           },
           "antigravity": {
             "form": "pending",
-            "note": "注入经 injectSteps，外壳字段未给出；Stop 钩子（写入）的标准输出须含 decision，取值未给出",
+            "note": "注入经 injectSteps，外壳字段未给出；Stop 钩子（写入）打印的内容里要有 decision，取值未给出",
             "pending_id": "n8-P11"
           },
           "cursor": {
