@@ -5183,6 +5183,8 @@ class RefusedOnEntryTests(_LedgerCase):
         path.unlink()
         self.commit()
         self.assert_rejected("spend_record_rewritten", self.VERIFY, str(retry))
+        found = self.scan("--check-history", "HEAD")[1]["history"]["violations"]
+        self.assertEqual([v["lines"] for v in found], [["B-01", "B-12"]])
 
     def test_record_history_that_cannot_be_read_refuses(self) -> None:
         self.git_repo(None)
