@@ -60,6 +60,7 @@
             "writes": 0,
             "order": "root_call_open 先判，本项其次，然后才是 root_pricing_mismatch 与其他情形的 ticket_unfinishable",
             "applies_when": "调用还不存在，或停在 reserved；派发过的重放不经过这里",
+            "note": "先在同一事务里把已存的登记来源重核一遍，再判本项；连接时算出的结果不能拿来用",
             "by_cause": [
               {
                 "cause": "档案引用的供应商登记用 V1 写法",

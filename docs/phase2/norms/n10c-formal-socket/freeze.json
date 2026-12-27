@@ -420,7 +420,7 @@
     {
       "id": "N10C-def-commands",
       "path": "commands.json",
-      "sha256": "c5431bbf8f0aab22d363ab894f3bff285d0c48f553b4b7111d73cf1d9af9f0a7",
+      "sha256": "eb023c243a4d81918c454465c915bbf8faf8bf11f0aeab51dc5ed7e8d7a4c02e",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
