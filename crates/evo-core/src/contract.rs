@@ -1,5 +1,6 @@
 //! Versioned v2 contracts: field ownership, typed patches, host surface, receipts.
 //! v1 request types in lib.rs keep their JSON meaning; this module does not widen them.
+use crate::memory_policy::{MEMORY_POLICY_PATCH_SCHEMA, MemoryPolicyPatch, MemoryPolicyV1};
 use crate::{ArtifactKind, Error, Result, Strategy, Validate, fingerprint, identifier, text};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -4097,66 +4098,81 @@ pub struct CompleteProfileContentProofV3 {
     parent: ParentContentV3,
     baseline: FrozenCompilerProfileContentV2,
 }
+/// The complete frozen profile behind `profile`; returns its baseline digest.
+fn verify_complete_baseline(
+    profile: &Profile,
+    baseline: &FrozenCompilerProfileContentV2,
+) -> Result<String> {
+    identifier(&profile.id)?;
+    content_digest_format_v3(&profile.parent_digest)?;
+    content_digest_format_v3(&profile.baseline_digest)?;
+    if baseline.schema_version != "rsia.frozen_compiler_profile.v2"
+        || baseline.profile_id != profile.id
+        || baseline.system_snapshot.profile_id != baseline.profile_id
+        || baseline.version == 0
+        || baseline.application_order != ["mandatory_context", "skill", "task"]
+    {
+        return Err(Error::Conflict(
+            "full frozen profile identity/order mismatch".into(),
+        ));
+    }
+    identifier(&baseline.id)?;
+    identifier(&baseline.profile_id)?;
+    baseline.system_snapshot.validate()?;
+    if baseline.environment_digest
+        != baseline
+            .system_snapshot
+            .environment_digest(&baseline.capabilities)?
+    {
+        return Err(Error::Conflict(
+            "complete profile environment differs".into(),
+        ));
+    }
+    baseline.baseline_skill.validate()?;
+    baseline.baseline_strategy.validate()?;
+    if fingerprint(&baseline.baseline_strategy)? != fingerprint(&Strategy::default())?
+        || !baseline
+            .capabilities
+            .allows(&baseline.baseline_skill.required_capabilities)
+    {
+        return Err(Error::Forbidden);
+    }
+    let baseline_digest = fingerprint(baseline)?;
+    if baseline_digest != profile.baseline_digest {
+        return Err(Error::Conflict("baseline content digest mismatch".into()));
+    }
+    Ok(baseline_digest)
+}
+/// The empty root bound to that profile; returns its digest.
+fn verify_empty_root(
+    root: &EmptyRootContentV1,
+    baseline: &FrozenCompilerProfileContentV2,
+    baseline_digest: &str,
+) -> Result<String> {
+    if root.schema_version != "rsia.empty_root_authorization.v1"
+        || root.namespace != baseline.namespace
+        || root.profile_registration_id != baseline.id
+        || root.profile_digest != baseline_digest
+        || root.host_registration_id != baseline.host_registration_id
+        || fingerprint(&root.skill)? != fingerprint(&SkillSnapshot::empty())?
+        || fingerprint(&root.strategy)? != fingerprint(&empty_root_strategy_content_v3())?
+    {
+        return Err(Error::Conflict(
+            "empty root complete content mismatch".into(),
+        ));
+    }
+    fingerprint(root)
+}
 impl CompleteProfileContentProofV3 {
     pub fn from_content(
         profile: Profile,
         parent: ParentContentV3,
         baseline: FrozenCompilerProfileContentV2,
     ) -> Result<Self> {
-        identifier(&profile.id)?;
-        content_digest_format_v3(&profile.parent_digest)?;
-        content_digest_format_v3(&profile.baseline_digest)?;
-        if baseline.schema_version != "rsia.frozen_compiler_profile.v2"
-            || baseline.profile_id != profile.id
-            || baseline.system_snapshot.profile_id != baseline.profile_id
-            || baseline.version == 0
-            || baseline.application_order != ["mandatory_context", "skill", "task"]
-        {
-            return Err(Error::Conflict(
-                "full frozen profile identity/order mismatch".into(),
-            ));
-        }
-        identifier(&baseline.id)?;
-        identifier(&baseline.profile_id)?;
-        baseline.system_snapshot.validate()?;
-        if baseline.environment_digest
-            != baseline
-                .system_snapshot
-                .environment_digest(&baseline.capabilities)?
-        {
-            return Err(Error::Conflict(
-                "complete profile environment differs".into(),
-            ));
-        }
-        baseline.baseline_skill.validate()?;
-        baseline.baseline_strategy.validate()?;
-        if fingerprint(&baseline.baseline_strategy)? != fingerprint(&Strategy::default())?
-            || !baseline
-                .capabilities
-                .allows(&baseline.baseline_skill.required_capabilities)
-        {
-            return Err(Error::Forbidden);
-        }
-        let baseline_digest = fingerprint(&baseline)?;
-        if baseline_digest != profile.baseline_digest {
-            return Err(Error::Conflict("baseline content digest mismatch".into()));
-        }
+        let baseline_digest = verify_complete_baseline(&profile, &baseline)?;
         let parent_digest = match &parent {
             ParentContentV3::EmptyRoot(root) => {
-                if root.schema_version != "rsia.empty_root_authorization.v1"
-                    || root.namespace != baseline.namespace
-                    || root.profile_registration_id != baseline.id
-                    || root.profile_digest != baseline_digest
-                    || root.host_registration_id != baseline.host_registration_id
-                    || fingerprint(&root.skill)? != fingerprint(&SkillSnapshot::empty())?
-                    || fingerprint(&root.strategy)?
-                        != fingerprint(&empty_root_strategy_content_v3())?
-                {
-                    return Err(Error::Conflict(
-                        "empty root complete content mismatch".into(),
-                    ));
-                }
-                fingerprint(root)?
+                verify_empty_root(root, &baseline, &baseline_digest)?
             }
             ParentContentV3::CurrentBundle(bundle) => {
                 validate_current_bundle_content_v3(bundle)?;
@@ -4242,30 +4258,32 @@ pub fn resolved_bundle_digest_v3(bundle: &ResolvedBundleV3) -> Result<String> {
     unsigned.digest.clear();
     fingerprint(&unsigned)
 }
-fn origin_map_v3(bundle: &ResolvedBundleV3) -> Result<BTreeMap<&str, &ValueOrigin>> {
+/// The entries by field, when they are exactly the `fields` once each.
+fn origin_map<'a>(
+    entries: &'a [ValueOrigin],
+    fields: &[&str],
+    wrong_set: &str,
+) -> Result<BTreeMap<&'a str, &'a ValueOrigin>> {
     let mut origins = BTreeMap::new();
-    for origin in &bundle.origins {
+    for origin in entries {
         if origins.insert(origin.field.as_str(), origin).is_some() {
             return Err(Error::Conflict("duplicate bundle origin".into()));
         }
     }
-    if origins.len() != BUNDLE_FIELDS_V3.len()
-        || BUNDLE_FIELDS_V3
-            .iter()
-            .any(|field| !origins.contains_key(field))
-    {
-        return Err(Error::Invalid(
-            "bundle requires exactly eight known origins".into(),
-        ));
+    if origins.len() != fields.len() || fields.iter().any(|field| !origins.contains_key(field)) {
+        return Err(Error::Invalid(wrong_set.into()));
     }
     Ok(origins)
 }
+/// How a bundle version derives the source of an explicit leaf.
+type ExplicitSource = fn(&str, &serde_json::Value) -> Result<String>;
 fn replay_leaf_v3<T: Clone + Serialize>(
     field: &str,
     origin: &ValueOrigin,
     value: &T,
     parent: &str,
     baseline: &str,
+    explicit: ExplicitSource,
 ) -> Result<PatchOp<T>> {
     let value_json = serde_json::to_value(value).map_err(|_| Error::Internal)?;
     validate_explicit_field_value_v3(field, &value_json)?;
@@ -4277,9 +4295,7 @@ fn replay_leaf_v3<T: Clone + Serialize>(
         (OriginLayer::Baseline, "reset_to_baseline") if origin.source_digest == baseline => {
             Ok(PatchOp::ResetToBaseline)
         }
-        (OriginLayer::Explicit, "set")
-            if origin.source_digest == explicit_field_source_v3(field, value)? =>
-        {
+        (OriginLayer::Explicit, "set") if origin.source_digest == explicit(field, &value_json)? => {
             Ok(PatchOp::Set {
                 value: value.clone(),
             })
@@ -4290,67 +4306,95 @@ fn replay_leaf_v3<T: Clone + Serialize>(
     }
 }
 fn replay_patches_v3(bundle: &ResolvedBundleV3) -> Result<(SkillPatch, ImproverPatch)> {
-    let o = origin_map_v3(bundle)?;
-    let p = bundle.parent_digest.as_str();
-    let b = bundle.baseline_digest.as_str();
+    let o = origin_map(
+        &bundle.origins,
+        &BUNDLE_FIELDS_V3,
+        "bundle requires exactly eight known origins",
+    )?;
+    replay_leaf_patches(
+        &o,
+        &bundle.skill,
+        &bundle.improver,
+        &bundle.parent_digest,
+        &bundle.baseline_digest,
+        explicit_field_source_v3::<serde_json::Value>,
+    )
+}
+/// The eight text leaves both bundle versions share.
+fn replay_leaf_patches(
+    o: &BTreeMap<&str, &ValueOrigin>,
+    skill_values: &SkillSnapshot,
+    improver_values: &Strategy,
+    p: &str,
+    b: &str,
+    explicit: ExplicitSource,
+) -> Result<(SkillPatch, ImproverPatch)> {
     let skill = SkillPatch {
         content: replay_leaf_v3(
             "skill.content",
             o["skill.content"],
-            &bundle.skill.content,
+            &skill_values.content,
             p,
             b,
+            explicit,
         )?,
         applicability: replay_leaf_v3(
             "skill.applicability",
             o["skill.applicability"],
-            &bundle.skill.applicability,
+            &skill_values.applicability,
             p,
             b,
+            explicit,
         )?,
         counterexample: replay_leaf_v3(
             "skill.counterexample",
             o["skill.counterexample"],
-            &bundle.skill.counterexample,
+            &skill_values.counterexample,
             p,
             b,
+            explicit,
         )?,
         required_capabilities: replay_leaf_v3(
             "skill.required_capabilities",
             o["skill.required_capabilities"],
-            &bundle.skill.required_capabilities,
+            &skill_values.required_capabilities,
             p,
             b,
+            explicit,
         )?,
         dependencies: replay_leaf_v3(
             "skill.dependencies",
             o["skill.dependencies"],
-            &bundle.skill.dependencies,
+            &skill_values.dependencies,
             p,
             b,
+            explicit,
         )?,
     };
     let improver = ImproverPatch {
         instruction: replay_leaf_v3(
             "improver.instruction",
             o["improver.instruction"],
-            &bundle.improver.instruction,
+            &improver_values.instruction,
             p,
             b,
+            explicit,
         )?,
         max_candidates: replay_leaf_v3(
             "improver.max_candidates",
             o["improver.max_candidates"],
-            &bundle.improver.max_candidates,
+            &improver_values.max_candidates,
             p,
             b,
+            explicit,
         )?,
         max_rounds: replay_leaf_v3(
             "improver.max_rounds",
             o["improver.max_rounds"],
-            &bundle.improver.max_rounds,
+            &improver_values.max_rounds,
             p,
             b,
+            explicit,
         )?,
     };
     Ok((skill, improver))
@@ -4382,6 +4426,7 @@ fn compile_leaf_v3<T: Clone + Serialize>(
     parent: &T,
     baseline: &T,
     profile: &Profile,
+    explicit: ExplicitSource,
     origins: &mut Vec<ValueOrigin>,
 ) -> Result<T> {
     let value = op.apply(parent, baseline);
@@ -4390,10 +4435,7 @@ fn compile_leaf_v3<T: Clone + Serialize>(
     let (layer, source_digest) = match op {
         PatchOp::Inherit => (OriginLayer::Parent, profile.parent_digest.clone()),
         PatchOp::ResetToBaseline => (OriginLayer::Baseline, profile.baseline_digest.clone()),
-        PatchOp::Set { .. } => (
-            OriginLayer::Explicit,
-            explicit_field_source_v3(field, &value)?,
-        ),
+        PatchOp::Set { .. } => (OriginLayer::Explicit, explicit(field, &value_json)?),
     };
     origins.push(ValueOrigin {
         field: field.into(),
@@ -4421,18 +4463,21 @@ pub fn compile_bundle_v3(parts: CompilePartsV3<'_>) -> Result<ResolvedBundleV3> 
 enum BorrowedProfileContentV3<'a> {
     Legacy(&'a ProfileContentProofV3),
     Complete(&'a CompleteProfileContentProofV3),
+    V4(&'a CompleteProfileContentProofV4),
 }
 impl BorrowedProfileContentV3<'_> {
     fn profile(&self) -> &Profile {
         match self {
             Self::Legacy(p) => &p.profile,
             Self::Complete(p) => &p.profile,
+            Self::V4(p) => &p.profile,
         }
     }
     fn parent_values(&self) -> (&SkillSnapshot, &Strategy) {
         match self {
             Self::Legacy(p) => p.parent_values(),
             Self::Complete(p) => p.parent_values(),
+            Self::V4(p) => p.parent_values(),
         }
     }
     fn baseline(&self) -> (&SkillSnapshot, &Strategy, &HostCapabilities) {
@@ -4447,6 +4492,11 @@ impl BorrowedProfileContentV3<'_> {
                 &p.baseline.baseline_strategy,
                 &p.baseline.capabilities,
             ),
+            Self::V4(p) => (
+                &p.baseline.baseline_skill,
+                &p.baseline.baseline_strategy,
+                &p.baseline.capabilities,
+            ),
         }
     }
 }
@@ -4456,6 +4506,36 @@ fn compile_bundle_content_v3(
     improver_patch: &ImproverPatch,
     revoked: &BTreeSet<String>,
 ) -> Result<ResolvedBundleV3> {
+    let profile = proof.profile();
+    let (skill, improver, origins) = compile_leaves(
+        &proof,
+        skill_patch,
+        improver_patch,
+        revoked,
+        explicit_field_source_v3::<serde_json::Value>,
+    )?;
+    let mut bundle = ResolvedBundleV3 {
+        schema_version: BUNDLE_SCHEMA_V3.into(),
+        compiler_version: BUNDLE_COMPILER_VERSION_V3.into(),
+        profile_id: profile.id.clone(),
+        parent_digest: profile.parent_digest.clone(),
+        baseline_digest: profile.baseline_digest.clone(),
+        skill,
+        improver,
+        origins,
+        digest: String::new(),
+    };
+    bundle.digest = resolved_bundle_digest_v3(&bundle)?;
+    Ok(bundle)
+}
+/// Compile and check the eight text leaves both bundle versions share.
+fn compile_leaves(
+    proof: &BorrowedProfileContentV3<'_>,
+    skill_patch: &SkillPatch,
+    improver_patch: &ImproverPatch,
+    revoked: &BTreeSet<String>,
+    explicit: ExplicitSource,
+) -> Result<(SkillSnapshot, Strategy, Vec<ValueOrigin>)> {
     let profile = proof.profile();
     let (p, ps) = proof.parent_values();
     let (b, bs, capabilities) = proof.baseline();
@@ -4477,6 +4557,7 @@ fn compile_bundle_content_v3(
             &p.content,
             &b.content,
             profile,
+            explicit,
             &mut origins,
         )?,
         applicability: compile_leaf_v3(
@@ -4485,6 +4566,7 @@ fn compile_bundle_content_v3(
             &p.applicability,
             &b.applicability,
             profile,
+            explicit,
             &mut origins,
         )?,
         counterexample: compile_leaf_v3(
@@ -4493,6 +4575,7 @@ fn compile_bundle_content_v3(
             &p.counterexample,
             &b.counterexample,
             profile,
+            explicit,
             &mut origins,
         )?,
         required_capabilities: compile_leaf_v3(
@@ -4501,6 +4584,7 @@ fn compile_bundle_content_v3(
             &p.required_capabilities,
             &b.required_capabilities,
             profile,
+            explicit,
             &mut origins,
         )?,
         dependencies: compile_leaf_v3(
@@ -4509,6 +4593,7 @@ fn compile_bundle_content_v3(
             &p.dependencies,
             &b.dependencies,
             profile,
+            explicit,
             &mut origins,
         )?,
     };
@@ -4520,6 +4605,7 @@ fn compile_bundle_content_v3(
             &ps.instruction,
             &bs.instruction,
             profile,
+            explicit,
             &mut origins,
         )?,
         max_candidates: compile_leaf_v3(
@@ -4528,6 +4614,7 @@ fn compile_bundle_content_v3(
             &ps.max_candidates,
             &bs.max_candidates,
             profile,
+            explicit,
             &mut origins,
         )?,
         max_rounds: compile_leaf_v3(
@@ -4536,6 +4623,7 @@ fn compile_bundle_content_v3(
             &ps.max_rounds,
             &bs.max_rounds,
             profile,
+            explicit,
             &mut origins,
         )?,
         require_counterexample: ps.require_counterexample,
@@ -4550,19 +4638,7 @@ fn compile_bundle_content_v3(
     if !capabilities.allows(&skill.required_capabilities) {
         return Err(Error::Forbidden);
     }
-    let mut bundle = ResolvedBundleV3 {
-        schema_version: BUNDLE_SCHEMA_V3.into(),
-        compiler_version: BUNDLE_COMPILER_VERSION_V3.into(),
-        profile_id: profile.id.clone(),
-        parent_digest: profile.parent_digest.clone(),
-        baseline_digest: profile.baseline_digest.clone(),
-        skill,
-        improver,
-        origins,
-        digest: String::new(),
-    };
-    bundle.digest = resolved_bundle_digest_v3(&bundle)?;
-    Ok(bundle)
+    Ok((skill, improver, origins))
 }
 pub fn replay_resolved_bundle_v3(
     bundle: &ResolvedBundleV3,
@@ -4588,6 +4664,304 @@ pub fn replay_resolved_bundle_v3(
     }
     Ok(())
 }
+// V4 adds the memory policy as a tenth field and a ninth origin. The eight text
+// leaves follow the V3 rules; only the version constants of their explicit
+// sources differ (plan2:AM-48, plan2:D-107, plan2:RV-44).
+pub const BUNDLE_SCHEMA_V4: &str = "rsia.resolved_bundle.v4";
+pub const BUNDLE_COMPILER_VERSION_V4: &str = "rsia.bundle_compiler.v4";
+const MEMORY_POLICY_FIELD: &str = "memory_policy";
+
+/// Declaration order is the serialization and digest order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedBundleV4 {
+    pub schema_version: String,
+    pub compiler_version: String,
+    pub profile_id: String,
+    pub parent_digest: String,
+    pub baseline_digest: String,
+    pub skill: SkillSnapshot,
+    pub improver: Strategy,
+    /// `null` when there is no policy; the key itself is mandatory.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub memory_policy: Option<MemoryPolicyV1>,
+    pub origins: Vec<ValueOrigin>,
+    pub digest: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ParentContentV4 {
+    EmptyRoot(EmptyRootContentV1),
+    BundleV3(ResolvedBundleV3),
+    BundleV4(ResolvedBundleV4),
+}
+
+/// Content proof for compiling a V4 child. Like the V3 proofs it grants no
+/// storage, approval or release authority.
+#[derive(Debug, Clone)]
+pub struct CompleteProfileContentProofV4 {
+    profile: Profile,
+    parent: ParentContentV4,
+    baseline: FrozenCompilerProfileContentV2,
+}
+
+impl CompleteProfileContentProofV4 {
+    pub fn from_content(
+        profile: Profile,
+        parent: ParentContentV4,
+        baseline: FrozenCompilerProfileContentV2,
+    ) -> Result<Self> {
+        let baseline_digest = verify_complete_baseline(&profile, &baseline)?;
+        // Each parent is digested by the rule of its own version.
+        let (parent_digest, parent_profile) = match &parent {
+            ParentContentV4::EmptyRoot(root) => {
+                (verify_empty_root(root, &baseline, &baseline_digest)?, None)
+            }
+            ParentContentV4::BundleV3(bundle) => {
+                validate_current_bundle_content_v3(bundle)?;
+                (bundle.digest.clone(), Some(&bundle.profile_id))
+            }
+            ParentContentV4::BundleV4(bundle) => {
+                validate_resolved_bundle_v4(bundle)?;
+                (bundle.digest.clone(), Some(&bundle.profile_id))
+            }
+        };
+        if parent_profile.is_some_and(|id| *id != profile.id) {
+            return Err(Error::Conflict("parent bundle profile mismatch".into()));
+        }
+        if parent_digest != profile.parent_digest {
+            return Err(Error::Conflict("parent content digest mismatch".into()));
+        }
+        Ok(Self {
+            profile,
+            parent,
+            baseline,
+        })
+    }
+
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    fn parent_values(&self) -> (&SkillSnapshot, &Strategy) {
+        match &self.parent {
+            ParentContentV4::EmptyRoot(root) => (&root.skill, &root.strategy),
+            ParentContentV4::BundleV3(bundle) => (&bundle.skill, &bundle.improver),
+            ParentContentV4::BundleV4(bundle) => (&bundle.skill, &bundle.improver),
+        }
+    }
+
+    /// Only a V4 parent carries a policy; baseline content never does.
+    fn parent_memory_policy(&self) -> Option<&MemoryPolicyV1> {
+        match &self.parent {
+            ParentContentV4::BundleV4(bundle) => bundle.memory_policy.as_ref(),
+            ParentContentV4::EmptyRoot(_) | ParentContentV4::BundleV3(_) => None,
+        }
+    }
+}
+
+/// The V4 form of [`explicit_field_source_v3`], with the ninth field.
+pub fn explicit_field_source_v4(field: &str, value: &serde_json::Value) -> Result<String> {
+    if field == MEMORY_POLICY_FIELD {
+        let policy = Option::<MemoryPolicyV1>::deserialize(value)
+            .map_err(|_| Error::Invalid("invalid explicit leaf source value".into()))?;
+        if let Some(policy) = policy {
+            policy.validate()?;
+        }
+    } else {
+        validate_explicit_field_value_v3(field, value)?;
+    }
+    crate::canonical_fingerprint(&ExplicitFieldSourceV1 {
+        domain: "rsia.bundle.explicit_leaf",
+        schema_version: "rsia.explicit_field_source.v1",
+        bundle_schema_version: BUNDLE_SCHEMA_V4,
+        compiler_version: BUNDLE_COMPILER_VERSION_V4,
+        field,
+        op: "set",
+        value,
+    })
+}
+
+/// `value_digest` of the ninth origin: the policy's own digest, or the
+/// fingerprint of `null`.
+fn memory_policy_value_digest(policy: Option<&MemoryPolicyV1>) -> Result<String> {
+    match policy {
+        Some(policy) => {
+            policy.validate()?;
+            policy.digest()
+        }
+        None => fingerprint(&policy),
+    }
+}
+
+/// The digest field stays present but empty, as for V3.
+pub fn resolved_bundle_digest_v4(bundle: &ResolvedBundleV4) -> Result<String> {
+    let mut unsigned = bundle.clone();
+    unsigned.digest.clear();
+    fingerprint(&unsigned)
+}
+
+/// Recover the three patches from the nine origins, checking each against the
+/// bundle's own values.
+fn replay_patches_v4(
+    bundle: &ResolvedBundleV4,
+) -> Result<(SkillPatch, ImproverPatch, MemoryPolicyPatch)> {
+    let mut fields = BUNDLE_FIELDS_V3.to_vec();
+    fields.push(MEMORY_POLICY_FIELD);
+    let origins = origin_map(
+        &bundle.origins,
+        &fields,
+        "bundle requires exactly nine known origins",
+    )?;
+    let (skill, improver) = replay_leaf_patches(
+        &origins,
+        &bundle.skill,
+        &bundle.improver,
+        &bundle.parent_digest,
+        &bundle.baseline_digest,
+        explicit_field_source_v4,
+    )?;
+    let origin = origins[MEMORY_POLICY_FIELD];
+    let policy = bundle.memory_policy.as_ref();
+    if origin.value_digest != memory_policy_value_digest(policy)? {
+        return Err(Error::Conflict("origin value digest differs".into()));
+    }
+    let value = serde_json::to_value(policy).map_err(|_| Error::Internal)?;
+    let op = match (origin.layer, origin.op.as_str()) {
+        (OriginLayer::Parent, "inherit") if origin.source_digest == bundle.parent_digest => {
+            PatchOp::Inherit
+        }
+        (OriginLayer::Baseline, "reset_to_baseline")
+            if origin.source_digest == bundle.baseline_digest =>
+        {
+            PatchOp::ResetToBaseline
+        }
+        (OriginLayer::Explicit, "set")
+            if origin.source_digest == explicit_field_source_v4(MEMORY_POLICY_FIELD, &value)? =>
+        {
+            PatchOp::Set {
+                value: policy.cloned(),
+            }
+        }
+        _ => {
+            return Err(Error::Conflict(
+                "origin operation/source/layer mismatch".into(),
+            ));
+        }
+    };
+    Ok((skill, improver, MemoryPolicyPatch::new(op)))
+}
+
+/// Read validation of a V4 bundle's own content. It does not replay parent or
+/// baseline and attests no approval.
+pub fn validate_resolved_bundle_v4(bundle: &ResolvedBundleV4) -> Result<()> {
+    if bundle.schema_version != BUNDLE_SCHEMA_V4
+        || bundle.compiler_version != BUNDLE_COMPILER_VERSION_V4
+    {
+        return Err(Error::Conflict(
+            "current bundle requires v4 compiler/schema".into(),
+        ));
+    }
+    identifier(&bundle.profile_id)?;
+    content_digest_format_v3(&bundle.parent_digest)?;
+    content_digest_format_v3(&bundle.baseline_digest)?;
+    content_digest_format_v3(&bundle.digest)?;
+    bundle.skill.validate()?;
+    bundle.improver.validate()?;
+    if resolved_bundle_digest_v4(bundle)? != bundle.digest {
+        return Err(Error::Conflict("bundle content digest mismatch".into()));
+    }
+    replay_patches_v4(bundle)?;
+    Ok(())
+}
+
+pub struct CompleteCompilePartsV4<'a> {
+    pub content: &'a CompleteProfileContentProofV4,
+    pub skill_patch: &'a SkillPatch,
+    pub improver_patch: &'a ImproverPatch,
+    pub memory_policy_patch: &'a MemoryPolicyPatch,
+    pub revoked: &'a BTreeSet<String>,
+}
+
+pub fn compile_complete_bundle_v4(parts: CompleteCompilePartsV4<'_>) -> Result<ResolvedBundleV4> {
+    let patch = parts.memory_policy_patch;
+    if patch.schema_version != MEMORY_POLICY_PATCH_SCHEMA {
+        return Err(Error::Invalid("unsupported memory policy patch".into()));
+    }
+    let proof = parts.content;
+    let profile = &proof.profile;
+    let (skill, improver, mut origins) = compile_leaves(
+        &BorrowedProfileContentV3::V4(proof),
+        parts.skill_patch,
+        parts.improver_patch,
+        parts.revoked,
+        explicit_field_source_v4,
+    )?;
+    let memory_policy = patch
+        .memory_policy
+        .apply(&proof.parent_memory_policy().cloned(), &None);
+    let value_digest = memory_policy_value_digest(memory_policy.as_ref())?;
+    let (layer, source_digest) = match &patch.memory_policy {
+        PatchOp::Inherit => (OriginLayer::Parent, profile.parent_digest.clone()),
+        PatchOp::ResetToBaseline => (OriginLayer::Baseline, profile.baseline_digest.clone()),
+        PatchOp::Set { .. } => {
+            let value = serde_json::to_value(&memory_policy).map_err(|_| Error::Internal)?;
+            (
+                OriginLayer::Explicit,
+                explicit_field_source_v4(MEMORY_POLICY_FIELD, &value)?,
+            )
+        }
+    };
+    origins.push(ValueOrigin {
+        field: MEMORY_POLICY_FIELD.into(),
+        layer,
+        source_digest,
+        op: patch.memory_policy.name().into(),
+        value_digest,
+    });
+    let mut bundle = ResolvedBundleV4 {
+        schema_version: BUNDLE_SCHEMA_V4.into(),
+        compiler_version: BUNDLE_COMPILER_VERSION_V4.into(),
+        profile_id: profile.id.clone(),
+        parent_digest: profile.parent_digest.clone(),
+        baseline_digest: profile.baseline_digest.clone(),
+        skill,
+        improver,
+        memory_policy,
+        origins,
+        digest: String::new(),
+    };
+    bundle.digest = resolved_bundle_digest_v4(&bundle)?;
+    Ok(bundle)
+}
+
+/// Deterministic replay against parent and baseline, as for V3.
+pub fn replay_complete_resolved_bundle_v4(
+    bundle: &ResolvedBundleV4,
+    proof: &CompleteProfileContentProofV4,
+    revoked: &BTreeSet<String>,
+) -> Result<()> {
+    validate_resolved_bundle_v4(bundle)?;
+    if bundle.profile_id != proof.profile.id
+        || bundle.parent_digest != proof.profile.parent_digest
+        || bundle.baseline_digest != proof.profile.baseline_digest
+    {
+        return Err(Error::Conflict("bundle P/B identity mismatch".into()));
+    }
+    let (skill_patch, improver_patch, memory_policy_patch) = replay_patches_v4(bundle)?;
+    let rebuilt = compile_complete_bundle_v4(CompleteCompilePartsV4 {
+        content: proof,
+        skill_patch: &skill_patch,
+        improver_patch: &improver_patch,
+        memory_policy_patch: &memory_policy_patch,
+        revoked,
+    })?;
+    if fingerprint(&rebuilt)? != fingerprint(bundle)? {
+        return Err(Error::Conflict("complete bundle replay differs".into()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod complete_profile_bundle_v3_content_controls {
     use super::*;
