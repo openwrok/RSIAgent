@@ -6,7 +6,9 @@ registered in four places: the revocation cleanup list, the dependency list, a
 capacity bound and the restore script; its `occurrence_time` must agree with
 OCCURRENCE_TIME_COLUMNS. A format the register does not name yet is only listed
 as pending. A quoted `rsia.*.vN` name that is neither a format nor listed under
-`not_a_format` fails, so a new stored format cannot go unregistered.
+`not_a_format` or `not_a_format_added` fails, so a new stored format cannot go
+unregistered. `not_a_format` is the frozen list of older names; a later name goes to
+`not_a_format_added` with a reason and a plan2 anchor.
 
 The inventories are generated: each is a pattern over source files, and every
 function or item with a matching line must be listed with its number of matching
@@ -16,6 +18,7 @@ lines. `--list` prints what the source holds now. Test modules are not read.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import sys
 import tomllib
@@ -34,6 +37,11 @@ RESTORE = "scripts/restore_backup.py"
 CLASSES = ("stored", "digest_input", "nested")
 CLEANUPS = ("redact", "keep_metadata", "redact_fields")
 KEYS = {"schema", "kind", "class", "owner", "capacity", "counted_as", "cleanup", "fields", "occurrence_time"}
+# The names older than the register: their number and the SHA-256 of them, sorted, one a line.
+BASELINE_COUNT = 378
+BASELINE_SHA256 = "2ac66289eaf1351c180185892c23e2291cf3abf2cfa1b94f29d77c0ddadc822b"
+ADDED_KEYS = ("name", "reason", "anchor")
+ANCHOR = re.compile(r"plan2:[A-Z][A-Z0-9]*-[0-9]+")
 UNITS = {"ms": "UnixMillis", "s": "UnixSeconds"}
 # The serving identity places (plan2:D-113): 1-16 come from the search, the rest from reading.
 SERVING_PLACES = 19
@@ -148,6 +156,37 @@ def check_shape(formats: list[dict]) -> list[str]:
             if (f.get("cleanup") == "redact_fields") != bool(f.get("fields")):
                 problems.append(f"{schema}: fields goes with cleanup = redact_fields, and only with it")
     return problems
+
+
+def check_not_a_format(register: dict) -> tuple[list[str], set[str]]:
+    """The frozen list, the later names with their reasons, and every name of both."""
+    baseline = register.get("not_a_format", [])
+    added = register.get("not_a_format_added", [])
+    problems = []
+    digest = hashlib.sha256("\n".join(sorted(baseline)).encode()).hexdigest()
+    if len(baseline) != BASELINE_COUNT or digest != BASELINE_SHA256:
+        problems.append(
+            f"not_a_format is frozen at {BASELINE_COUNT} names and now differs;"
+            " add a later name as [[not_a_format_added]] with a reason and a plan2 anchor"
+        )
+    names_added: Counter[str] = Counter()
+    for entry in added:
+        name = entry.get("name")
+        label = f"not_a_format_added {name or '<no name>'}"
+        if set(entry) - set(ADDED_KEYS):
+            problems.append(f"{label}: unknown keys {sorted(set(entry) - set(ADDED_KEYS))}")
+        filled = {k: isinstance(entry.get(k), str) and entry[k].strip() != "" for k in ADDED_KEYS}
+        if not filled["name"]:
+            problems.append(f"{label}: needs a name")
+        else:
+            names_added[name] += 1
+        if not filled["reason"]:
+            problems.append(f"{label}: needs a reason")
+        if not filled["anchor"] or not ANCHOR.fullmatch(entry["anchor"]):
+            problems.append(f"{label}: needs an anchor such as plan2:D-81")
+    problems += [f"not_a_format_added {n}: listed {c} times" for n, c in names_added.items() if c > 1]
+    problems += [f"not_a_format_added {n}: already in the baseline" for n in sorted(set(names_added) & set(baseline))]
+    return problems, set(baseline) | set(names_added)
 
 
 def occurrence_entries(tree: Tree, constants) -> list[tuple[str, str, str]]:
@@ -273,12 +312,14 @@ def check(root: Path) -> tuple[list[str], dict[str, list[str]]]:
             constants.setdefault(name, set()).add(schema)
 
     registered = {f["schema"] for f in formats}
-    others = set(register.get("not_a_format", []))
+    found, others = check_not_a_format(register)
+    problems += found
     problems += [f"{s}: both a format and listed under not_a_format" for s in sorted(registered & others)]
     for schema in sorted(set(literals) - registered - others):
         problems.append(
             f"{schema}: named in {sorted(literals[schema])[0]} but not registered;"
-            f" add a [[format]] to {REGISTER}, or list it under not_a_format if nothing stores it"
+            f" add a [[format]] to {REGISTER}, or if nothing stores it,"
+            " a [[not_a_format_added]] with a reason and a plan2 anchor"
         )
 
     times = occurrence_entries(tree, constants)

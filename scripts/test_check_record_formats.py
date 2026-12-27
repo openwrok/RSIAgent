@@ -3,12 +3,17 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import hashlib
 import tempfile
+import tomllib
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import check_record_formats as crf
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 NEW = "rsia.thing.v1"
 LIFECYCLE = """async fn cleanup_node_content() {
@@ -80,7 +85,14 @@ pattern = 'grader_uid'
 [inventory.sites]
 "{SITE}" = 1
 """
-REGISTER = 'not_a_format = ["rsia.kept.v1"]\n' + FORMAT + PLACES + INVENTORY
+ADDED = """
+[[not_a_format_added]]
+name = "rsia.part.v1"
+reason = "a part of rsia.thing.v1"
+anchor = "plan2:D-81"
+"""
+BASELINE = {"BASELINE_COUNT": 1, "BASELINE_SHA256": hashlib.sha256(b"rsia.kept.v1").hexdigest()}
+REGISTER = 'not_a_format = ["rsia.kept.v1"]\n' + ADDED + FORMAT + PLACES + INVENTORY
 
 FILES = {
     "governance/record-formats.toml": REGISTER,
@@ -105,7 +117,8 @@ class RecordFormatTests(unittest.TestCase):
             for path, text in files.items():
                 (Path(temp) / path).parent.mkdir(parents=True, exist_ok=True)
                 (Path(temp) / path).write_text(text, encoding="utf-8")
-            return crf.check(Path(temp))
+            with patch.multiple(crf, **BASELINE):
+                return crf.check(Path(temp))
 
     def refused(self, needle: str, path: str, old: str, new: str) -> None:
         problems, _ = self.run_check(**{path: (old, new)})
@@ -145,6 +158,44 @@ class RecordFormatTests(unittest.TestCase):
     def test_an_unregistered_name_is_refused(self) -> None:
         self.refused("rsia.new.v2: named in", "lib.rs", "pub const", 'const N: &str = "rsia.new.v2";\npub const')
         self.refused("rsia.kept.v1: named in", "record-formats.toml", '["rsia.kept.v1"]', "[]")
+
+    def test_the_baseline_is_frozen(self) -> None:
+        register = "record-formats.toml"
+        base = '["rsia.kept.v1"]'
+        for new in ('["rsia.kept.v1", "rsia.more.v1"]', "[]", '["rsia.else.v1"]', '["rsia.kept.v1", "rsia.kept.v1"]'):
+            with self.subTest(new):
+                self.refused("not_a_format is frozen", register, base, new)
+
+    def test_a_name_added_later_states_reason_and_anchor(self) -> None:
+        register = "record-formats.toml"
+        named = 'pub const N: &str = "rsia.part.v1";\npub const'
+        self.assertEqual(self.run_check(**{"lib.rs": ("pub const", named)})[0], [])
+        for needle, old, new in (
+            ("needs a name", 'name = "rsia.part.v1"\n', ""),
+            ("needs a reason", 'reason = "a part of rsia.thing.v1"\n', ""),
+            ("needs a reason", '"a part of rsia.thing.v1"', '"  "'),
+            ("needs an anchor", 'anchor = "plan2:D-81"\n', ""),
+            ("needs an anchor", '"plan2:D-81"', '"see the plan"'),
+            ("unknown keys", 'anchor = "plan2:D-81"', 'anchor = "plan2:D-81"\nextra = 1'),
+            ("listed 2 times", ADDED, ADDED + ADDED),
+            ("already in the baseline", 'name = "rsia.part.v1"', 'name = "rsia.kept.v1"'),
+            ("both a format", 'name = "rsia.part.v1"', 'name = "rsia.later.v1"'),
+        ):
+            with self.subTest(needle=needle, new=new):
+                self.refused(needle, register, old, new)
+
+    def test_the_refusal_of_a_new_name_points_at_the_section_with_reasons(self) -> None:
+        problems, _ = self.run_check(**{"lib.rs": ("pub const", 'const N: &str = "rsia.new.v2";\npub const')})
+        found, = [p for p in problems if p.startswith("rsia.new.v2")]
+        self.assertIn("[[not_a_format_added]] with a reason", found)
+        self.assertNotIn("under not_a_format ", found)
+
+    def test_the_repository_baseline_holds_only_names_in_the_source(self) -> None:
+        tree = crf.Tree(REPO_ROOT)
+        register = tomllib.loads(tree.text(crf.REGISTER))
+        named = {s for path in tree.paths(crf.SOURCES) for s in crf.SCHEMA.findall(tree.text(path))}
+        self.assertEqual(sorted(set(register["not_a_format"]) - named), [])
+        self.assertEqual(len(register["not_a_format"]), crf.BASELINE_COUNT)
 
     def test_the_shape_of_the_register_is_checked(self) -> None:
         register = "record-formats.toml"

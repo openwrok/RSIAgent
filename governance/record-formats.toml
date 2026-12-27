@@ -3,8 +3,8 @@
 # A format has landed once production source names it. An empty value of a
 # pending format is filled in by the change that introduces it.
 
-# Quoted schema names that are not a format above: everything older than this register,
-# and names that are only parts of another record or never stored.
+# Quoted schema names older than this register. Frozen: the check pins their count and
+# digest, so nothing is added here or removed.
 not_a_format = [
     "rsia.actual_formal_provider_capture.v1",
     "rsia.alpha_claim_reservation.v1",
@@ -31,7 +31,6 @@ not_a_format = [
     "rsia.build_inputs.v1",
     "rsia.builtin_seed_catalog.v1",
     "rsia.bundle_compiler.v3",
-    "rsia.bundle_compiler.v4",
     "rsia.chat_payload.sha256.cjson.v1",
     "rsia.chat_payload_projection.v1",
     "rsia.chat_sampling.sha256.cjson.v1",
@@ -219,8 +218,6 @@ not_a_format = [
     "rsia.management_job.v2",
     "rsia.management_job_status.v1",
     "rsia.management_private_input.v1",
-    "rsia.memory_policy.v1",
-    "rsia.memory_policy_patch.v1",
     "rsia.meta_registration.v1",
     "rsia.meta_registration_supplement.v1",
     "rsia.meta_stream_preregistration.v1",
@@ -388,6 +385,24 @@ not_a_format = [
     "rsia.v101_release_verification.v1",
     "rsia.verified_formal_report_read.v1",
 ]
+
+# A later name that is not a stored format: say which record it is a part of, or that it
+# is only a digest input, and cite a plan2 anchor.
+
+[[not_a_format_added]]
+name = "rsia.bundle_compiler.v4"
+reason = "compiler version string inside a V4 bundle record, not a record of its own"
+anchor = "plan2:AM-48"
+
+[[not_a_format_added]]
+name = "rsia.memory_policy.v1"
+reason = "policy object carried inside a V4 bundle and an enablement record; also a digest input"
+anchor = "plan2:AM-48"
+
+[[not_a_format_added]]
+name = "rsia.memory_policy_patch.v1"
+reason = "patch carried inside a release candidate record"
+anchor = "plan2:AM-48"
 
 [[format]]
 schema = "rsia.release_candidate.v3"
