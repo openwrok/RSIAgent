@@ -161,7 +161,7 @@ fn profile_material_bindings_are_recomputable() {
             .as_array()
             .unwrap()
             .len(),
-        17
+        3
     );
     for role in ["generator", "resolver"] {
         let frame = if role == "generator" {
@@ -169,10 +169,10 @@ fn profile_material_bindings_are_recomputable() {
         } else {
             &materials.resolver_source
         };
-        let prefix = format!("{SOURCE_FRAME_VERSION}\n{role}\n17\n");
+        let prefix = format!("{SOURCE_FRAME_VERSION}\n{role}\n3\n");
         let mut rest = frame.strip_prefix(&prefix).unwrap();
         let mut paths = Vec::new();
-        for _ in 0..17 {
+        for _ in 0..3 {
             let (count, after) = rest.split_once(':').unwrap();
             let n: usize = count.parse().unwrap();
             assert_eq!(count, n.to_string());
@@ -194,7 +194,14 @@ fn profile_material_bindings_are_recomputable() {
         }
         assert!(rest.is_empty());
         assert!(paths.windows(2).all(|p| p[0] < p[1]));
-        assert!(paths.contains(&"crates/evo-core/src/holdout.rs"));
+        assert_eq!(
+            paths,
+            [
+                "crates/evo-core/src/evaluation/config_precedence_generator.rs",
+                "crates/evo-core/src/evaluation/config_precedence_oracle.rs",
+                "crates/evo-engine/src/config_precedence_target.rs",
+            ]
+        );
     }
     let mut tampered = materials.clone();
     tampered.generator_source.push('x');
