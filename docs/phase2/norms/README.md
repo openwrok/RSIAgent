@@ -1,7 +1,8 @@
 # 二期接口冻结包
 
 十三个任务目录放机器可读定义，`index.json` 是总索引。
-这里只有定义，还没有接入运行代码或 CI。
+这里只有定义，还没有接入运行代码。
+`n2`、`n3`、`n10c` 中带 `target_path` 的文件已复制到 `conformance-vectors/`，由 `scripts/test_conformance_vectors.py` 核对。
 
 ## 目录
 

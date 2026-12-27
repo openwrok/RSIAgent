@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "complete-envelope.schema.json",
+  "title": "complete-envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "value"
+  ],
+  "properties": {
+    "status": {
+      "const": "complete"
+    },
+    "value": {
+      "type": [
+        "object",
+        "string",
+        "null"
+      ]
+    }
+  },
+  "x-source": "crates/evo-engine/src/formal_authority.rs:80-82,2697-2805@df5fc78",
+  "$defs": {
+    "object_value": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "object"
+        }
+      }
+    },
+    "string_value": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "string"
+        }
+      }
+    },
+    "null_value": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "null"
+        }
+      }
+    }
+  },
+  "x-note": "value 类型按命令定，见 commands.json"
+}

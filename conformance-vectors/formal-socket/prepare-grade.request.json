@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "prepare-grade.request.schema.json",
+  "title": "prepare-grade.request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "operation",
+    "ticket_id",
+    "target_id"
+  ],
+  "properties": {
+    "operation": {
+      "const": "prepare_grade"
+    },
+    "ticket_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    },
+    "target_id": {
+      "type": "string",
+      "maxLength": 128,
+      "x-maxBytes": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+(?![\\s\\S])"
+    }
+  }
+}
