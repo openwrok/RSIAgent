@@ -2042,14 +2042,20 @@ def _drop_implied_errors(
 def _lines_reached(
     error: Mapping[str, Any], path_lines: Mapping[str, Any], history: Mapping[str, Any] | None
 ) -> set[str]:
-    """The budget lines a collection error concerns: every line where it names none."""
+    """The budget lines a collection error concerns: every line where it names none.
+
+    An error about an authorization path also concerns the lines of that path,
+    whatever line the file there states.
+    """
     source = error.get("source")
     if type(source) is str:
+        placed = set(authorization_lines(source)) if _is_authorization_path(source) else set()
         for violation in (history or {}).get("violations", ()):
             if violation["path"] == source:
                 return set(violation["lines"])
-        if path_lines.get(source) in BUDGET_LINE_RULES:
-            return {path_lines[source]}
+        stated = path_lines.get(source)
+        if type(stated) is str and stated in BUDGET_LINE_RULES:
+            return {stated} | placed
         record = RECORD_PATH_RE.fullmatch(source)
         if record is not None and record["line"] in BUDGET_LINE_RULES:
             return {record["line"]}
@@ -2073,6 +2079,14 @@ def _withhold_effective(
     reached: set[str] = set()
     for error in collection_errors:
         reached |= _lines_reached(error, path_lines, history)
+    # A refused file that states no line of its own path stands in that line's series.
+    for result in file_results:
+        path, line = result["path"], result["budget_line"]
+        if result["valid"] or not _is_authorization_path(path):
+            continue
+        placed = authorization_lines(path)
+        if not (type(line) is str and line in placed):
+            reached |= placed
     for result in file_results:
         line = result["budget_line"]
         refused = (

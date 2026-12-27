@@ -6689,6 +6689,25 @@ class RefusedIsNeverEffectiveTests(_RepoCase):
         self.assert_withheld(self.entry(report, self.FIRST))
         self.assertIs(self.entry(report, self.OTHER)["effective"], True)
 
+    def test_a_wrong_line_in_a_successor_slot_withholds_the_earlier_file(self) -> None:
+        for name, line in (
+            ("another line", "B-06"), ("unknown line", "B-99"), ("list", ["B-05"]),
+            ("object", {"x": 1}), ("null", None),
+        ):
+            for both in (False, True):
+                with self.subTest(name, both=both):
+                    self.setUp()  # an authorization file is written once: a fresh repository
+                    github, _ = self.one_file()
+                    doc = self.renew(self.root / self.FIRST, "B-05", 2, settled=0, limit_usd_micros=1_000_000)
+                    write_json(self.root / self.SECOND, {**doc, "budget_line": line})
+                    self.commit()
+                    self.approve_all(github, *((self.FIRST, self.SECOND) if both else (self.FIRST,)))
+                    code, report = self.scan(self.VERIFY)
+                    self.assertEqual(code, 1, report)
+                    entry = self.entry(report, self.FIRST)
+                    self.assertIsNone(entry["effective"], entry)
+                    self.assertIn(self.REASON, entry["not_checked"])
+
     def test_which_lines_a_collection_error_reaches(self) -> None:
         record = "reports/budget/B-05/dispatches.jsonl"
         history = {"violations": [{"path": record, "lines": ["B-05"]}]}
