@@ -3,8 +3,8 @@
   "scope_note": "标 extra 的文件只是草稿，本次不冻结",
   "source": {
     "spec_sha256": [
-      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
-      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
+      "f8de8e7302562d7f9d9daad51ad0f488c923dfa8f2c45f7091abfc888dab0b24",
+      "37d052c5474615de52d638acb7107a9a3860ae4ae26ea9cf1b4da16173c1d5b8"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -30,14 +30,15 @@
     {
       "id": "N7-operations",
       "path": "operations.json",
-      "sha256": "2963d2f9ef5cbb914e45dbbe3a5e560364185d587fc2eab385b3fb2c75b77ac6",
+      "sha256": "3599337af7318d46bf0aac2555e8107bbde5f306607a9ae4290f22c2a8273e12",
       "anchors": [
         "plan2:AM-54",
         "plan2:RV-18",
         "plan2:RV-128",
         "plan2:H1-08",
         "plan2:H3-04",
-        "plan2:UV-37"
+        "plan2:UV-37",
+        "plan2:D-121"
       ],
       "target_path": "governance/operations.json",
       "status": "candidate",
@@ -203,12 +204,13 @@
     {
       "id": "N7-s-view.budget.summary.response",
       "path": "schemas/view.budget.summary.response.schema.json",
-      "sha256": "1449ab2677629c2dc8ce4a414465a16ec3c449717cc0fa9ebfdaba00153efa6f",
+      "sha256": "033d03807b4e4ae80e6460f7419828278e8d54ee8166a824954a2cb97a0b597e",
       "anchors": [
         "plan2:AM-27",
         "plan2:D-69",
         "plan2:D-75",
-        "plan2:H1-04"
+        "plan2:H1-04",
+        "plan2:D-121"
       ],
       "target_path": "conformance-vectors/phase2/views/schemas/view.budget.summary.response.schema.json",
       "status": "pending",

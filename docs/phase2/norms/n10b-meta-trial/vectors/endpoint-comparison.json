@@ -1,7 +1,8 @@
 {
   "x-anchors": [
     "plan2:A4-07",
-    "plan2:D-89"
+    "plan2:D-89",
+    "plan2:D-121"
   ],
   "note": "分数自造；未能在三个位置比较时的写法按默认，归 owner 可改",
   "rule": {
@@ -13,7 +14,7 @@
     "not_worse_when": "sum >= 0",
     "fixed_before": "第一次付费调用",
     "complete": "已走完、10 条留出记录都在（终态口径；其后的 stop_trial 不改变它）",
-    "verified": "事后核对各项与起点模板摘要核对全部通过；见 post-check.json",
+    "verified": "事后核对各项与登记核对全部通过；见 post-check.json",
     "below_three_or_none_counted": "只写未能比较的一种，不套好坏两种写法",
     "replacement": {
       "per_position": 1,

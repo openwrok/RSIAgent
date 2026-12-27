@@ -125,7 +125,7 @@
         }
       ],
       "status": "candidate",
-      "x-note": "重放只对已过角色检查与严格解析的调用判定；宿主类是否登记在重放之后判，重放时不再判"
+      "x-note": "重放只对已过角色检查与严格解析的调用判定；宿主类是否登记、单身份模式两项在重放之后判，重放时不再判"
     },
     {
       "name": "dev.channel.disable",
@@ -392,6 +392,7 @@
         "plan2:RV-26"
       ],
       "order": [
+        "role_and_strict_parse",
         "replay",
         "explicit_or_default_parent",
         "dev_parent_revoked",

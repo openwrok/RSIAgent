@@ -88,7 +88,8 @@
           "block_reason_when_null": "reconciled_without_response"
         },
         "check_lives_in": "本命令的处理函数"
-      }
+      },
+      "secret_in_body": "改以 failed 提交"
     },
     {
       "operation": "prepare_grade",
@@ -173,7 +174,16 @@
         "refusal": "formal_state_conflict",
         "state": "profile_registration_mismatch",
         "writes": 0,
-        "retry_after_fix": true
+        "retry_after_fix": true,
+        "after": [
+          "registration_version_checks",
+          "ticket_lifecycle"
+        ],
+        "before": "其余专用核对"
+      },
+      "requires": {
+        "ticket_lifecycle": "ready_for_final",
+        "seal": "现行有效且 monetary_complete"
       }
     },
     {
@@ -199,8 +209,18 @@
         "refusal": "formal_state_conflict",
         "state": "profile_registration_mismatch",
         "writes": 0,
-        "retry_after_fix": true
-      }
+        "retry_after_fix": true,
+        "after": [
+          "registration_version_checks",
+          "ticket_lifecycle"
+        ],
+        "before": "其余专用核对"
+      },
+      "requires": {
+        "ticket_lifecycle": "ready_for_final",
+        "seal": "现行有效且 monetary_complete"
+      },
+      "secret_in_body": "一律不发送"
     },
     {
       "operation": "finalize",
@@ -514,5 +534,89 @@
       "writes": 0
     },
     "delivery_path_checks": "只核所钉那一版自身"
+  },
+  "meter_failure": {
+    "anchors": [
+      "plan2:D-121"
+    ],
+    "commands": [
+      "capture_cost",
+      "record_cost"
+    ],
+    "record_cost_has_failed_branch": false,
+    "every_failure": {
+      "ticket_state": "unchanged",
+      "writes": 0,
+      "rerun_evaluation": false
+    },
+    "response_unusable": {
+      "when": [
+        "meter_credential_missing_or_digest_mismatch",
+        "connect_failed",
+        "timeout",
+        "http_non_2xx",
+        "body_over_524288_bytes",
+        "body_not_json",
+        "body_contains_provider_key_or_meter_credential"
+      ],
+      "credential_checked_in": [
+        "raw_bytes",
+        "decoded_id"
+      ],
+      "client": {
+        "sends_record_cost": false,
+        "saves_or_echoes_body": false,
+        "exit": "nonzero"
+      },
+      "next": "修好后重发 capture_cost、重取、再交"
+    },
+    "record_cost_check_fails": {
+      "response": {
+        "status": "refused"
+      },
+      "next": "同 response_unusable"
+    },
+    "record_cost_reply_lost": {
+      "original_body_kept": "原样重发",
+      "body_not_kept": {
+        "read": "status",
+        "cost_recorded_true": "直接 finalize，不再重取",
+        "cost_recorded_false": "同 response_unusable"
+      },
+      "resend_with_new_response": "formal_idempotency_conflict"
+    },
+    "profile_registration_mismatch": "改正请求后重发",
+    "unfixable": {
+      "when": [
+        "只有换掉计量器的程序、登记项或凭据才能修复",
+        "计量器不再能提供这个根的用量"
+      ],
+      "ticket": "不能完成",
+      "after_reregistration": "registration_stale",
+      "budget_root_amend": "不发",
+      "next": "另起一回合，写入验收记录"
+    },
+    "refetch": {
+      "count_limit": null,
+      "may_choose_among_responses": false,
+      "rule": "一旦拿到能用的响应就交这一份；不许丢掉再取"
+    },
+    "client_stderr": {
+      "lines_per_failure": 1,
+      "fields": [
+        "ticket_id",
+        "request_digest",
+        "time",
+        "failure_kind"
+      ],
+      "excludes": [
+        "body",
+        "credential"
+      ]
+    },
+    "acceptance_record": "失败次数与种类照录，并注明是 Host 自报"
+  },
+  "related_rules": {
+    "admin_authorization_receipt_digest": "../n12-promotion-chain/digest-rules.json"
   }
 }

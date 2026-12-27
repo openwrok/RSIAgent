@@ -3,7 +3,8 @@
   "anchors": [
     "plan2:D-113",
     "plan2:D-98",
-    "plan2:AM-43"
+    "plan2:AM-43",
+    "plan2:D-121"
   ],
   "algorithm": {
     "hash": "SHA-256，记作 64 位小写十六进制",
@@ -213,5 +214,18 @@
   "other_commitments": {
     "precheck_record_sha256": "见 schemas/promotion-precheck.v1.schema.json 的编码说明",
     "种子承诺": "见 vectors/seed-commitment.json"
+  },
+  "admin_authorization_receipt_digest": {
+    "value": "该根预算的授权文件字节的 SHA-256",
+    "applies_to": [
+      "引擎平面的付费根预算",
+      "正式晋级的付费根预算"
+    ],
+    "same_value_in": [
+      "budget.root.authorize 的 authorization_receipt_digest",
+      "阶段计划的 admin_authorization_receipt_digest",
+      "正式评测控制的 admin_authorization_receipt_digest"
+    ],
+    "vector_values_are_placeholders": true
   }
 }

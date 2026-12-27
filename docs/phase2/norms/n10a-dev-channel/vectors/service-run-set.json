@@ -2,9 +2,10 @@
   "x-anchors": [
     "plan2:AM-53",
     "plan2:D-94",
-    "plan2:RV-147"
+    "plan2:RV-147",
+    "plan2:D-121"
   ],
-  "note": "服务 run 集的自造例子；expected_run_ids 是应计入的 run；outcome 按拒收处置取值",
+  "note": "服务 run 集的自造例子；expected_run_ids 是应计入的 run；outcome 按拒收处置取值；生成用例的 last_overrides 替换最后一条，*_indexes 按生成序号（first 为 0）",
   "rule": {
     "a": "session_id 相同（多身份下 host_class 相同）的取回 run",
     "b": "同命名空间（多身份下同 host_class）、created_at 不早于 T0 减 window_before_t0_seconds、不属于 a、快照非零技能基线",
@@ -12,7 +13,28 @@
     "max_total": 64,
     "over_max": "conflict",
     "window_before_t0_seconds": 3600,
-    "window_is_initial_value": true
+    "window_is_initial_value": true,
+    "max_total_applies_to": "edge_building_only",
+    "max_total_is_initial_value": true,
+    "in_use_check_has_size_limit": false,
+    "unreadable_run_or_snapshot": "conflict",
+    "archived_runs_checked": true,
+    "check_order": [
+      {
+        "check": "all_runs_and_snapshots_readable",
+        "refusal": "conflict"
+      },
+      {
+        "check": "in_use_content",
+        "refusal": "trace_content_in_use"
+      },
+      {
+        "check": "edge_limit",
+        "refusal": "conflict",
+        "only": "edge_building_build"
+      }
+    ],
+    "edge_write": "全部建或一条不建；超限零写入"
   },
   "cases": [
     {
@@ -147,6 +169,140 @@
         }
       },
       "expected_total": 65,
+      "outcome": "trace_content_in_use",
+      "builds_edges": false
+    },
+    {
+      "id": "many_all_zero_skill",
+      "mode": "multi_identity",
+      "session_id": "s1",
+      "host_class": "claude-code",
+      "builds_edges": false,
+      "generated": {
+        "first": {
+          "run": "r0",
+          "host_class": "claude-code",
+          "created_at": 10100,
+          "zero_skill_snapshot": true,
+          "session_id": "s1"
+        },
+        "others": {
+          "count": 64,
+          "session_id": "s1",
+          "created_at": 10101,
+          "zero_skill_snapshot": true
+        }
+      },
+      "expected_total": 65,
+      "outcome": "accepted"
+    },
+    {
+      "id": "many_only_last_delivered",
+      "mode": "multi_identity",
+      "session_id": "s1",
+      "host_class": "claude-code",
+      "builds_edges": false,
+      "generated": {
+        "first": {
+          "run": "r0",
+          "host_class": "claude-code",
+          "created_at": 10100,
+          "zero_skill_snapshot": true,
+          "session_id": "s1"
+        },
+        "others": {
+          "count": 64,
+          "session_id": "s1",
+          "created_at": 10101,
+          "zero_skill_snapshot": true
+        },
+        "last_overrides": {
+          "run": "r64",
+          "host_class": "claude-code",
+          "created_at": 10102,
+          "zero_skill_snapshot": false,
+          "session_id": "s1"
+        }
+      },
+      "expected_total": 65,
+      "outcome": "trace_content_in_use"
+    },
+    {
+      "id": "many_one_snapshot_unreadable",
+      "mode": "multi_identity",
+      "session_id": "s1",
+      "host_class": "claude-code",
+      "builds_edges": false,
+      "generated": {
+        "first": {
+          "run": "r0",
+          "host_class": "claude-code",
+          "created_at": 10100,
+          "zero_skill_snapshot": true,
+          "session_id": "s1"
+        },
+        "others": {
+          "count": 64,
+          "session_id": "s1",
+          "created_at": 10101,
+          "zero_skill_snapshot": true
+        },
+        "unreadable_indexes": [
+          1
+        ]
+      },
+      "expected_total": 65,
+      "outcome": "conflict"
+    },
+    {
+      "id": "many_one_archived_all_zero_skill",
+      "mode": "multi_identity",
+      "session_id": "s1",
+      "host_class": "claude-code",
+      "builds_edges": false,
+      "generated": {
+        "first": {
+          "run": "r0",
+          "host_class": "claude-code",
+          "created_at": 10100,
+          "zero_skill_snapshot": true,
+          "session_id": "s1"
+        },
+        "others": {
+          "count": 64,
+          "session_id": "s1",
+          "created_at": 10101,
+          "zero_skill_snapshot": true
+        },
+        "archived_indexes": [
+          1
+        ]
+      },
+      "expected_total": 65,
+      "outcome": "accepted"
+    },
+    {
+      "id": "edge_building_over_limit_all_zero_skill",
+      "mode": "multi_identity",
+      "session_id": "s1",
+      "host_class": "claude-code",
+      "builds_edges": true,
+      "generated": {
+        "first": {
+          "run": "r0",
+          "host_class": "claude-code",
+          "created_at": 10100,
+          "zero_skill_snapshot": true,
+          "session_id": "s1"
+        },
+        "others": {
+          "count": 64,
+          "session_id": "s1",
+          "created_at": 10101,
+          "zero_skill_snapshot": true
+        }
+      },
+      "expected_total": 65,
       "outcome": "conflict"
     },
     {
@@ -205,7 +361,8 @@
     "for": "没有依赖边的旧轨迹",
     "cutoff": "该轨迹写入时的审计行时间（操作 optimization.source.host）",
     "multiple_rows": "取最早",
-    "no_row": "截止到补算之时"
+    "no_row": "截止到补算之时",
+    "over_edge_limit": "超限的轨迹不补边，亦不能再被选为来源"
   },
   "known_limits": [
     "delivery_older_than_window",

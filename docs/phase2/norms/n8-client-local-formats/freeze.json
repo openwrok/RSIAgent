@@ -2,8 +2,8 @@
   "task": "n8-client-local-formats",
   "source": {
     "spec_sha256": [
-      "a472a05d71311fd646f42f0658d489a0ad7c44bafc92279f4e8312a17c703599",
-      "7de842ca3a6b7aa6b8c49816c13cc52ebc9b5581afb99e7fd3e5c9aed19559ff"
+      "f8de8e7302562d7f9d9daad51ad0f488c923dfa8f2c45f7091abfc888dab0b24",
+      "37d052c5474615de52d638acb7107a9a3860ae4ae26ea9cf1b4da16173c1d5b8"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -11,7 +11,7 @@
     {
       "id": "n8-cli",
       "path": "cli.json",
-      "sha256": "b948f4ae2c33ad6050a5032ace65cc725f8ac3f0928353a69196f2340184f9c7",
+      "sha256": "5a2560accd36cc115e6b55acc0fab9c45c2dd73105cb966d2f7edcd72eee29a2",
       "anchors": [
         "plan2:AM-22",
         "plan2:AM-24",

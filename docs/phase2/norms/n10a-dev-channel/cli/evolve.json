@@ -5,7 +5,8 @@
     "plan2:D-99",
     "plan2:D-112",
     "plan2:D-122",
-    "plan2:D-123"
+    "plan2:D-123",
+    "plan2:D-121"
   ],
   "commands": {
     "setup": {
@@ -336,7 +337,30 @@
       "config_precedence.v1": 1,
       "model_projection.v1": "u(development_execution)"
     },
-    "arithmetic": "checked i64"
+    "arithmetic": "checked i64",
+    "r": {
+      "before_ranking_contract": 0,
+      "after_ranking_contract": 1,
+      "depends_on_route_at_check": false,
+      "stage_plan_without_ranking": "u(ranking)=0"
+    },
+    "bound_of": "本步各次预留额之和",
+    "excludes": [
+      "usage_above_reservation"
+    ],
+    "usage_above_reservation": "cost_overrun 停根",
+    "balance_check": {
+      "stopped": false,
+      "total_limit_minus_spent_minus_reserved": ">= U",
+      "with_stage_plan": {
+        "stages": [
+          "reflection",
+          "development_execution"
+        ],
+        "also_ranking_when": "routing_binding.ranking_routed",
+        "each": "allocated_micros - occupied_micros 不小于公式中对应项"
+      }
+    }
   },
   "implementation": {
     "crate": "crates/evo-bridge",
@@ -366,6 +390,9 @@
     ]
   },
   "exit_code_notes": {
-    "1_job_blocked": "不含 keep_incumbent_* 与 optimization_backend_unconfigured"
+    "1_job_blocked": "不含 keep_incumbent_* 与 optimization_backend_unconfigured",
+    "setup_exit_0": "三个登记步骤全部完成",
+    "setup_exit_4": "不出现",
+    "setup_exit_5": "以同一组参数重跑"
   }
 }
