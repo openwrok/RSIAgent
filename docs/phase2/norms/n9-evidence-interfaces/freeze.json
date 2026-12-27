@@ -26,7 +26,7 @@
     {
       "id": "N9-gate0-registration-delta",
       "path": "gate0-registration.delta.json",
-      "sha256": "832ae167865cc149161eb43f2b3e56ba55c1becbd9cd62654f6692184c51e754",
+      "sha256": "5eb3d0a1fedbedea861b6a332ba5bc94215d02e4324c95285e31997b9cf2c750",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
@@ -86,7 +86,7 @@
     {
       "id": "N9-budget-authorization-reauth-schema",
       "path": "schemas/budget-authorization-reauth.schema.json",
-      "sha256": "e92c577a2f12fa37d2a10d313996a4e202080420b8a4ffacd2ec40b249ae7cb2",
+      "sha256": "e914dad11f25e09bf04e2bde7c61979bb1bd7ad57682a95a9e88bb20325cb2ea",
       "anchors": [
         "plan2:D-79",
         "plan2:D-116",
@@ -101,7 +101,7 @@
     {
       "id": "N9-budget-ledger-readout-schema",
       "path": "schemas/budget-ledger-readout.schema.json",
-      "sha256": "5b57b909d4d903795182cc4b802a195b312142a102564fc7f2fbe64fbb9b2284",
+      "sha256": "a989bda751f6f2f2dd54cfb13b7c68f7399412124a6e8833aded440fdd0d3ad2",
       "anchors": [
         "plan2:D-121",
         "plan2:D-79"
@@ -272,7 +272,7 @@
     {
       "id": "N9-budget-authorization-v",
       "path": "vectors/budget-authorization.json",
-      "sha256": "062407f21d86fa9089109824178f2d7b81cadd2207a1879bfc8af7ee442a36c3",
+      "sha256": "dcf07d836cc7f66b49eee2f85137ce6d1282b420ec455dbf3d0112f925404efd",
       "anchors": [
         "plan2:D-116",
         "plan2:RV-95",
@@ -421,12 +421,12 @@
       "target_path": "conformance-vectors/p0-9/evidence/dispatch-prior.json",
       "status": "candidate",
       "scope": "indexed",
-      "sha256": "fbe25b238d5a21213ca9235aed2d061f3e17f091ac99841ad12f735709a8b8ca"
+      "sha256": "5bd51a94dfcc40ee92a75de17df631d37e5f73f66d5babaf13e1b37eebdd034c"
     },
     {
       "id": "N9-ledger-readout-prior-v",
       "path": "vectors/ledger-readout-prior.json",
-      "sha256": "af8ab3cf6c4061fe462f2afba5883663fd3e95b8caa53c5b5da5687af0f79bf7",
+      "sha256": "c77b33dab85c4c72727cbf9b71c19c4639f5a1aa17baffdb9c0e2889d9cb5dff",
       "anchors": [
         "plan2:D-121",
         "plan2:D-79"

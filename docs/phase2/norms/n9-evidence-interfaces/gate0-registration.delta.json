@@ -651,7 +651,7 @@
           },
           {
             "id": "single_effective",
-            "rule": "同一时刻只有序号最大的一份有效"
+            "rule": "只在经 owner 批准的文件里选有效份，取 authorization_seq 最大者；新份未获批准时前一份照常有效，批准新份即关闭前份；有效份一旦撤销，不回退到任何更早的份"
           },
           {
             "id": "seq_contiguous",
@@ -683,6 +683,7 @@
               "source": "先前各份授权各自的读数文件",
               "schema": "n9-evidence-interfaces/schemas/budget-ledger-readout.schema.json",
               "vectors": "n9-evidence-interfaces/vectors/ledger-readout-prior.json",
+              "series_vectors": "n9-evidence-interfaces/vectors/budget-authorization.json#/series_e_plane/cases",
               "missing": "reject",
               "only_one_authorization": "不需要读数"
             },
@@ -707,7 +708,7 @@
             "rule": "各行 part 属于放行它的授权分项；不分项为 null"
           }
         ],
-        "vectors": "n9-evidence-interfaces/vectors/dispatch-prior.json"
+        "vectors": "n9-evidence-interfaces/vectors/dispatch-prior.json#/cases"
       },
       "status": "required",
       "anchors": [
@@ -723,6 +724,7 @@
       "file": "scripts/validate_budget_authorization.py",
       "source": [],
       "current": "不核派发记录的行完整性",
+      "current_note": "所记为 code_baseline 时的状态。main 现行代码已核：(arm_run_id, request_seq) 不重复且连号、同一臂次 attempt_no 一致、所标序号有授权文件（均报 invalid_dispatch_record），记录文件缺失报 dispatch_records_missing；实现前先对现行代码",
       "required": {
         "schema": "n9-evidence-interfaces/schemas/dispatch-record.schema.json",
         "reject_when": [
@@ -733,7 +735,8 @@
           "dispatch_file_missing"
         ],
         "on_reject": "整份判拒",
-        "vectors": "n9-evidence-interfaces/vectors/dispatch-prior.json"
+        "vectors": "n9-evidence-interfaces/vectors/dispatch-prior.json#/integrity_cases",
+        "code_names": "reject_when 列的是细分项，不是错误码"
       },
       "status": "required",
       "anchors": [
@@ -769,6 +772,7 @@
         "c_cap_main": {
           "source": "reports/gate0/<registration_id>/caps.json#c_cap_usd_micros",
           "target": "该登记序列当前有效的授权",
+          "rule": "480 × c_cap_usd_micros ≤ main（main 为 target 那份授权的 main 分项）",
           "file_present": "即核并写结果",
           "before_main_tag": "文件缺失或不成立判拒",
           "at_signing_without_file": "未核",
@@ -809,7 +813,8 @@
         "schema": "n9-evidence-interfaces/schemas/budget-authorization-reauth.schema.json",
         "rules": "见该 Schema 的 x-semantic-rules",
         "filename": "eval/budget/budget-auth-a4-s<authorization_seq>.json",
-        "vectors": "n9-evidence-interfaces/vectors/budget-authorization.json#/rerun"
+        "vectors": "n9-evidence-interfaces/vectors/budget-authorization.json#/rerun",
+        "scope_vectors": "n9-evidence-interfaces/vectors/budget-authorization.json#/billing_scopes_rerun/cases"
       },
       "status": "required",
       "anchors": [
@@ -822,6 +827,7 @@
       "file": "scripts/validate_budget_authorization.py",
       "source": [],
       "current": "不核已提交授权文件是否变动",
+      "current_note": "所记为 code_baseline 时的状态。main 现行代码已沿第一父链拒绝改、删、改名与类型变化，并要求被核提交在 main 第一父链上；被取代各份的批准或撤销状态未见实现（批准只核被点名的文件）",
       "required": {
         "walk": "被核提交的第一父链，逐提交对第一父比较",
         "reject_when": [
@@ -831,6 +837,11 @@
         ],
         "scope_of_files": "同一预算行全部授权文件（B-01 与 B-12 一组；路径认不出行的查全部）",
         "commit_must_be_on": "main 第一父链",
+        "branch_changes_before_merge": "不计",
+        "superseded_files": {
+          "approval_state": "每一份被取代的文件须处于已批准或已撤销",
+          "if_revoked": "已撤销的份，不再检查其授权时间与价格来源入库的先后"
+        },
         "exemption": null
       },
       "status": "required",
@@ -844,6 +855,7 @@
       "file": "scripts/validate_budget_authorization.py",
       "source": [],
       "current": "价格快照摘要靠人给出",
+      "current_note": "所记为 code_baseline 时的状态。main 现行代码已按登记号或摘要自行取仓内快照，并核授权文件提交时快照已入库；经补充登记找原登记一路未实现（补充登记现被拒收）",
       "required": {
         "rule": "校验器按登记号自行取快照并计算摘要",
         "see": "n9-evidence-interfaces/schemas/budget-authorization-reauth.schema.json#/x-price-snapshot"

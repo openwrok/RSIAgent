@@ -4,7 +4,7 @@
     "plan2:D-79",
     "plan2:RV-95"
   ],
-  "note": "标识与金额全部为合成值，单次烟测上限取占位值；authorizations_utf8 只含授权文件里与本项有关的键；recheck 属核对用例的重读比对，不归预算校验器",
+  "note": "标识与金额全部为合成值，单次烟测上限取占位值；authorizations_utf8 只含授权文件里与本项有关的键；recheck 属核对用例的重读比对，不归预算校验器；判定次序：语义项先判，报 failed_check；带 also_accepted 的例子，其输入同时过不了 Schema，先做形状校验的实现报所列码也算符合，拒绝与否不得不同",
   "cases": [
     {
       "name": "no_readouts_zero_totals",
@@ -358,7 +358,10 @@
       "expected": {
         "accepted": false,
         "failed_check": "not_stopped"
-      }
+      },
+      "also_accepted": [
+        "shape"
+      ]
     },
     {
       "name": "reserved_sum_mismatch",
@@ -778,7 +781,7 @@
                   "currency": "USD",
                   "pricing_version": "syn-v1",
                   "total_limit_micros": 960,
-                  "per_call_cap_micros": 1000,
+                  "per_call_cap_micros": 960,
                   "spent_micros": 0,
                   "reserved_micros": 0,
                   "stopped": true,
@@ -836,7 +839,7 @@
                   "currency": "USD",
                   "pricing_version": "syn-v1",
                   "total_limit_micros": 960,
-                  "per_call_cap_micros": 1000,
+                  "per_call_cap_micros": 960,
                   "spent_micros": 0,
                   "reserved_micros": 0,
                   "stopped": true,
@@ -894,7 +897,7 @@
                   "currency": "USD",
                   "pricing_version": "syn-v1",
                   "total_limit_micros": 470,
-                  "per_call_cap_micros": 500,
+                  "per_call_cap_micros": 470,
                   "spent_micros": 0,
                   "reserved_micros": 0,
                   "stopped": true,
@@ -952,7 +955,7 @@
                   "currency": "USD",
                   "pricing_version": "syn-v1",
                   "total_limit_micros": 470,
-                  "per_call_cap_micros": 500,
+                  "per_call_cap_micros": 470,
                   "spent_micros": 0,
                   "reserved_micros": 0,
                   "stopped": true,
@@ -1068,7 +1071,7 @@
                   "currency": "USD",
                   "pricing_version": "syn-v1",
                   "total_limit_micros": 990,
-                  "per_call_cap_micros": 1000,
+                  "per_call_cap_micros": 990,
                   "spent_micros": 0,
                   "reserved_micros": 0,
                   "stopped": true,
@@ -2115,7 +2118,10 @@
       "expected": {
         "accepted": false,
         "failed_check": "currency"
-      }
+      },
+      "also_accepted": [
+        "shape"
+      ]
     },
     {
       "name": "unknown_key",
@@ -2819,7 +2825,10 @@
       "expected": {
         "accepted": false,
         "failed_check": "dispatch_records_missing"
-      }
+      },
+      "also_accepted": [
+        "shape"
+      ]
     },
     {
       "name": "last_effective_readout_only",
@@ -3776,7 +3785,10 @@
       "expected": {
         "accepted": false,
         "failed_check": "scope_set"
-      }
+      },
+      "also_accepted": [
+        "shape"
+      ]
     },
     {
       "name": "meta_extra_root",
@@ -4709,7 +4721,10 @@
       "expected": {
         "accepted": false,
         "failed_check": "scope_set"
-      }
+      },
+      "also_accepted": [
+        "shape"
+      ]
     },
     {
       "name": "meta_holdout_call_id",
@@ -5027,7 +5042,10 @@
       "expected": {
         "accepted": false,
         "failed_check": "holdout_call_id"
-      }
+      },
+      "also_accepted": [
+        "shape"
+      ]
     },
     {
       "name": "meta_holdout_call_id_null",
@@ -7278,7 +7296,7 @@
                   "currency": "USD",
                   "pricing_version": "syn-v1",
                   "total_limit_micros": 1,
-                  "per_call_cap_micros": 8,
+                  "per_call_cap_micros": 1,
                   "spent_micros": 0,
                   "reserved_micros": 0,
                   "stopped": true,
@@ -7301,7 +7319,7 @@
                   "currency": "USD",
                   "pricing_version": "syn-v1",
                   "total_limit_micros": 1,
-                  "per_call_cap_micros": 8,
+                  "per_call_cap_micros": 1,
                   "spent_micros": 0,
                   "reserved_micros": 0,
                   "stopped": true,
@@ -7324,7 +7342,7 @@
                   "currency": "USD",
                   "pricing_version": "syn-v1",
                   "total_limit_micros": 1,
-                  "per_call_cap_micros": 8,
+                  "per_call_cap_micros": 1,
                   "spent_micros": 0,
                   "reserved_micros": 0,
                   "stopped": true,
@@ -7347,7 +7365,7 @@
                   "currency": "USD",
                   "pricing_version": "syn-v1",
                   "total_limit_micros": 1,
-                  "per_call_cap_micros": 5,
+                  "per_call_cap_micros": 1,
                   "spent_micros": 0,
                   "reserved_micros": 0,
                   "stopped": true,
@@ -7405,7 +7423,7 @@
                   "currency": "USD",
                   "pricing_version": "syn-v1",
                   "total_limit_micros": 1,
-                  "per_call_cap_micros": 1000,
+                  "per_call_cap_micros": 1,
                   "spent_micros": 0,
                   "reserved_micros": 0,
                   "stopped": true,
@@ -7463,7 +7481,7 @@
                   "currency": "USD",
                   "pricing_version": "syn-v1",
                   "total_limit_micros": 1,
-                  "per_call_cap_micros": 1000,
+                  "per_call_cap_micros": 1,
                   "spent_micros": 0,
                   "reserved_micros": 0,
                   "stopped": false,
@@ -7484,7 +7502,10 @@
       "expected": {
         "accepted": false,
         "failed_check": "not_stopped"
-      }
+      },
+      "also_accepted": [
+        "shape"
+      ]
     }
   ],
   "recheck": [

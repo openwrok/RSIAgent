@@ -824,7 +824,9 @@
     "更正份不另给额度；两项累计额只计更早各份；读数只由最后一份出；读数一旦出具即不可再更正",
     "续签（沿用登记号）及 B-02 的后续份：分项取剩余值（见 vectors/budget-authorization.json 的 renewal_parts），可为 0；首份与换登记的份每项 >0",
     "根预算、阶段计划、正式评测的控制记录三处授权摘要同取授权文件字节的 SHA-256",
-    "授权文件合入 main 后禁止改动、删除、改名；校验器沿第一父链逐提交核对"
+    "授权文件合入 main 后禁止改动、删除、改名；校验器沿第一父链逐提交核对",
+    "签补跑授权之前：另两个流程位置须已走完或已停止；其中还要参加组间比较的流程，停其计费域的时刻须晚于该流程首个成功的 read_holdout 作业（走完但留出有缺的，先补齐）",
+    "更正份获批后做根预算授权时，只要有一个计费域首次执行就报冲突、且查得到它已有根预算，即认定被更正的旧份已经动过钱：这一组计费域全部停用、不派发，上报裁决"
   ],
   "x-price-snapshot": {
     "field": "price_snapshot_sha256",
@@ -836,6 +838,7 @@
       "supplement_registration": "经 supplements 找到原登记文件，取其快照",
       "registration_id_null": "eval/price-snapshots/<price_snapshot_sha256>.json，文件即对象经 JCS 序列化的结果"
     },
+    "commit_order": "带登记的行：取快照的登记文件入库时刻不得晚于授权文件（授权文件提交时它已在库中且含同一快照）",
     "vectors": "vectors/budget-authorization.json#/price_snapshot_digest",
     "anchors": [
       "plan2:D-121"
