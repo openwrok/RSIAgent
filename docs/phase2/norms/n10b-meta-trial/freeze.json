@@ -325,7 +325,7 @@
     {
       "id": "n10b-exploration-step-cases",
       "path": "vectors/exploration-step-cases.json",
-      "sha256": "1188f4800045d5e1838998466bd86bc46d5823a374fe1b332331f208e0689328",
+      "sha256": "55d10575dc57c238f36003d0c8184366e13dd01a8f7e4393a471ef9dabfc9fa2",
       "anchors": [
         "plan2:D-123",
         "plan2:A4-08",
