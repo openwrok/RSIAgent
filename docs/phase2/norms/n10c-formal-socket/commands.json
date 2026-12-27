@@ -42,6 +42,7 @@
           "root_call_open",
           "root_pricing_mismatch",
           "ticket_unfinishable",
+          "registration_chain_broken",
           "source_lineage_unreadable"
         ],
         "on_replay_of_reserved_call": {
@@ -50,8 +51,35 @@
           "refusal_state": "lease_expiring"
         },
         "other_checks": [
-          "派发之前的采样许可核对要过（require_new_dispatch_sampling；不过时的状态值见 freeze.json 的 N10C-P1）",
-          "投影出的工具表须与宿主登记里的快照一致"
+          "派发之前的采样许可核对要过（require_new_dispatch_sampling）",
+          "投影出的工具表须与宿主登记里的快照一致",
+          {
+            "check": "采样许可核对不过",
+            "basis": "ruled",
+            "error": "formal_state_conflict",
+            "writes": 0,
+            "order": "root_call_open 先判，本项其次，然后才是 root_pricing_mismatch 与其他情形的 ticket_unfinishable",
+            "applies_when": "调用还不存在，或停在 reserved；派发过的重放不经过这里",
+            "by_cause": [
+              {
+                "cause": "档案引用的供应商登记用 V1 写法",
+                "state": "ticket_unfinishable"
+              },
+              {
+                "cause": "档案引用的供应商登记用 V2 写法，不论在哪一处判出",
+                "state": "ticket_unfinishable"
+              },
+              {
+                "cause": "登记用 V3 写法，却出自另一个构建",
+                "state": null,
+                "note": "走不到这里；登记版本的两项核对更早给出 registration_not_latest 或 registration_stale"
+              },
+              {
+                "cause": "登记用 V3 写法，但记录读不出、重算后对不上、与已存的那份不同，或摘要为空",
+                "state": "registration_chain_broken"
+              }
+            ]
+          }
         ]
       },
       "result_state": {

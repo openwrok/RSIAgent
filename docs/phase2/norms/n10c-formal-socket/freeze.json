@@ -420,7 +420,7 @@
     {
       "id": "N10C-def-commands",
       "path": "commands.json",
-      "sha256": "c82cd42f971adfa54d3c4b0f420e349dd03250b3e90d2572de00d20fcc400b53",
+      "sha256": "c5431bbf8f0aab22d363ab894f3bff285d0c48f553b4b7111d73cf1d9af9f0a7",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -506,13 +506,7 @@
       "status": "candidate"
     }
   ],
-  "pending": [
-    {
-      "id": "N10C-P1",
-      "reason": "prepare_execution 的采样许可核对不通过时回 formal_state_conflict，但 details.state 用哪个值未给出；合入前定",
-      "blocked_by": "任务 plan2:P2-7；验收 plan2:H2-12"
-    }
-  ],
+  "pending": [],
   "open_questions": [
     {
       "id": "n10c-q01",
@@ -825,6 +819,20 @@
       ],
       "handled_as": "随外部服务，capacity 填 external_services",
       "resolution": "determined"
+    },
+    {
+      "id": "n10c-q25",
+      "anchors": [
+        "plan2:D-113"
+      ],
+      "question": "prepare_execution 的采样许可核对不过时，details.state 取哪个值",
+      "readings": [
+        "另设专用值",
+        "按原因取已有的值"
+      ],
+      "handled_as": "按原因取已有的值，不新增：V1、V2 写法取 ticket_unfinishable，记录损坏取 registration_chain_broken",
+      "resolution": "ruled",
+      "ruling": "N10C-P1"
     }
   ]
 }

@@ -238,8 +238,7 @@
       "status": "partial",
       "pending": [
         "n12:N12-P04",
-        "n12:N12-P05",
-        "n10c:N10C-P1"
+        "n12:N12-P05"
       ]
     },
     {
@@ -1091,8 +1090,8 @@
         "plan2:P0-9",
         "plan2:D-103"
       ],
-      "status": "partial",
-      "reason": "索引内段落的请求与响应结构已入本包，含 limitations 的二期已知取值、开发通道新请求键的重核结果、三个点名工具的取回输出外壳。缺：另两个工具的外壳条文未给出；少数候选文件仍有 pending_parts 未定；要靠实现才能出的项见移交表。观察哨的查询语句不在本项之内，判据没有列它，见移交表 N7-findings-queries。",
+      "status": "met",
+      "reason": "待审索引内各段写明的请求与响应结构均已入包，为候选定义。没有入包的有三类，都不属本项：条文留给后续任务的（另两个工具的取回输出外壳、各类实现向量与固定文字），索引之外的草稿（标 extra），条文没有写明的处置（各目录 open_questions 记 not_frozen）。三类都列在移交表或各目录 freeze.json，在对应实现 PR 合入前定。观察哨的查询语句不在本项之内，见移交表 N7-findings-queries。",
       "tasks": [
         "N4",
         "N5",
@@ -1126,7 +1125,7 @@
         "plan2:D-113"
       ],
       "status": "met",
-      "reason": "候选命令表与结构已入包；九条新增命令与按引用的暂存各有前置状态、结果状态，以及对现行变体或函数的指向（只读过源码，没有运行）；其余沿用命令只列变体与另加的核对，状态照现行实现。采样许可核对不过时的状态值还没有定，见移交表 N10C-P1。",
+      "reason": "候选命令表与结构已入包；九条新增命令与按引用的暂存各有前置状态、结果状态，以及对现行变体或函数的指向（只读过源码，没有运行）；其余沿用命令只列变体与另加的核对，状态照现行实现。",
       "tasks": [
         "N10c"
       ]
@@ -1286,6 +1285,17 @@
       "files": [
         "n9-evidence-interfaces/schemas/call-unit-outcome-keys.schema.json",
         "n9-evidence-interfaces/vectors/call-unit-outcome.json"
+      ]
+    },
+    {
+      "id": "N10C-P1",
+      "topic": "prepare_execution 采样许可核对不过时的状态值",
+      "result": "按原因取已有的值，不新增",
+      "ids": [
+        "n10c:n10c-q25"
+      ],
+      "files": [
+        "n10c-formal-socket/commands.json"
       ]
     }
   ],
@@ -1744,16 +1754,6 @@
       ],
       "package": "n10b-meta-trial",
       "id": "exploration-step-expected-gaps"
-    },
-    {
-      "task": [
-        "P2-7"
-      ],
-      "acceptance": [
-        "H2-12"
-      ],
-      "package": "n10c-formal-socket",
-      "id": "N10C-P1"
     }
   ]
 }
