@@ -396,12 +396,12 @@ anchor = "plan2:AM-48"
 
 [[not_a_format_added]]
 name = "rsia.memory_policy.v1"
-reason = "policy object carried inside a V4 bundle and an enablement record; also a digest input"
+reason = "policy object carried inside a V4 bundle, an enablement record and an evaluation arm file; also a digest input"
 anchor = "plan2:AM-48"
 
 [[not_a_format_added]]
 name = "rsia.memory_policy_patch.v1"
-reason = "patch carried inside a release candidate record"
+reason = "compile-time input held in memory; never stored and not part of any record"
 anchor = "plan2:AM-48"
 
 [[format]]
