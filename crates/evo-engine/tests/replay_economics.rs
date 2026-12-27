@@ -1,4 +1,6 @@
 use evo_core::evaluation::Verdict;
+#[path = "../../evo-storage/tests/support/memory_substrate_objects.rs"]
+mod memory_substrate_objects;
 use evo_core::evidence::{ExecutionAttestation, Purpose, TaskOrigin};
 use evo_core::optimization::{OptimizationTrace, TraceOutcome};
 use evo_core::replay::*;
@@ -12,6 +14,7 @@ use evo_storage::Store;
 use evo_storage::budget::{
     BudgetCallFence, BudgetCallReservation, BudgetStage, RootBudgetAuthorization, UsageCharge,
 };
+use memory_substrate_objects::{MEMORY_SUBSTRATE_INDEXES, MEMORY_SUBSTRATE_TABLES};
 use std::collections::BTreeSet;
 use std::io::Write;
 #[cfg(unix)]
@@ -2962,6 +2965,25 @@ async fn derived_economic_audit_propagates_real_formal_source_legacy() {
         }
         let before_tables = before["tables"].as_array().unwrap();
         let after_tables = image["tables"].as_array().unwrap();
+        let added = |name: &str| {
+            MEMORY_SUBSTRATE_TABLES.contains(&name) || MEMORY_SUBSTRATE_INDEXES.contains(&name)
+        };
+        // 0009 appends exactly its named objects, with every new table empty.
+        let (memory_tables, after_tables): (Vec<_>, Vec<_>) = after_tables
+            .iter()
+            .cloned()
+            .partition(|table| added(table["name"].as_str().unwrap()));
+        assert_eq!(
+            memory_tables.len(),
+            MEMORY_SUBSTRATE_TABLES.len(),
+            "{action}"
+        );
+        assert!(
+            memory_tables
+                .iter()
+                .all(|table| table["rows"].as_array().unwrap().is_empty()),
+            "{action} wrote rows into a new 0009 table"
+        );
         for old in before_tables {
             let name = old["name"].as_str().unwrap();
             if name == "_sqlx_migrations" {
@@ -2978,7 +3000,17 @@ async fn derived_economic_audit_propagates_real_formal_source_legacy() {
         // appended by 0008 are asserted separately instead of folded into
         // "unchanged", so the original full-schema comparison is not weakened.
         let before_schema = before["schema"].as_array().unwrap();
-        let after_schema = image["schema"].as_array().unwrap();
+        let (memory_schema, after_schema): (Vec<_>, Vec<_>) = image["schema"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .cloned()
+            .partition(|row| added(&decode_hex(row[1].as_str().unwrap())));
+        assert_eq!(
+            memory_schema.len(),
+            MEMORY_SUBSTRATE_TABLES.len() + MEMORY_SUBSTRATE_INDEXES.len(),
+            "{action} appended a different 0009 schema object set"
+        );
         let (stage_plan_schema, pre_schema): (Vec<_>, Vec<_>) =
             after_schema.iter().cloned().partition(|row| {
                 decode_hex(row[2].as_str().unwrap()).starts_with("root_budget_stage_plan_")

@@ -253,7 +253,7 @@ RSIAgent は `default_local_single_tenant` 保証ティアのもとで厳格な�
 **現行ツリーに含まれる実装（Stage A-0a / `rsia-v1.0.1-kernel` カーネル封鎖）：**
 
 - Workspace クレート `evo-core`、`evo-storage`、`evo-engine`、`evo-mcp`、`evo-http`、および `rsia` CLI（`serve` / `mcp` / `manage` / `review`）
-- 凍結された Phase-1 SQLite スキーマ（`0001, 0002, 0004, 0005, 0006, 0007, 0008`；`0003` なし、Phase-2 `0009` なし）、シングルライター永続化、安全な読み取り専用 SQLite 検査、単一ソース管理レジストリ、フェイルクローズなクロック／修復来歴ゲート（`§7.2.3`）、全 `CapacityItem` スコープにわたる容量計上クローズ（擬似プロデューサーゼロ）
+- 凍結された Phase-1 SQLite スキーマ（`0001, 0002, 0004, 0005, 0006, 0007, 0008`；`0003` なし。ツリーには未凍結の Phase-2 草案 `0009` も含まれる）、シングルライター永続化、安全な読み取り専用 SQLite 検査、単一ソース管理レジストリ、フェイルクローズなクロック／修復来歴ゲート（`§7.2.3`）、全 `CapacityItem` スコープにわたる容量計上クローズ（擬似プロデューサーゼロ）
 - Phase-1 `Harness²` 機構（`HS01` オプトイン `development.probe_compose.{enable,disable}`、`HS02`、`HS03`、`HS04`、`HS07`、`HS08`）と自動化済み `V121`、`V122.a–g`、Python + Rust デュアルトラック `V123.a/b/c` スイート
 - 副作用ゼロの `GET /healthz` と認証付き書き込みゼロの `GET /v1/health`（グレースフルシャットダウン排空付き）
 - 決定論的機械生成台帳（`governance/decisions.toml` + `scripts/gen_ledger.py` → `docs/generated-ledger.md` & `reports/generated-ledger.json`）、`pending_recheck = 0`、`open_pr_records = 0`、および CI `ledger-drift-check` / `V123` / `check_rustsec_gate` / マイグレーションチェックサムゲート

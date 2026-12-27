@@ -247,6 +247,9 @@ async fn async_main() -> Result<()> {
             evaluator_actor,
             trusted_revocations_db,
         } => {
+            if !evo_storage::PLAN2_MIGRATIONS_FROZEN {
+                eprintln!(r#"{{"warning":"draft_migrations_not_frozen"}}"#);
+            }
             let auth_token = environment_token("RSIA_HTTP_TOKEN")?;
             let host_token = environment_token("RSIA_HOST_TOKEN")?;
             let admin_token = environment_token("RSIA_ADMIN_TOKEN")?;

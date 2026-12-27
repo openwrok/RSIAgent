@@ -455,12 +455,12 @@ async fn v1_health_enforces_auth_roles_zero_side_effects_and_exact_schema_fields
 
     // All 4 authorized roles (Agent, Host, Admin, Evaluator) succeed with exact 8 fields.
     let expected_migrations = evo_storage::schema_digests();
-    assert_eq!(expected_migrations.len(), 7);
+    assert_eq!(expected_migrations.len(), 8);
     assert!(!expected_migrations.contains_key("0003"));
     assert!(
         expected_migrations
             .keys()
-            .all(|k| !k.starts_with("0003") && !k.starts_with("0009"))
+            .all(|k| !k.starts_with("0003") && !k.starts_with("0010"))
     );
 
     for token in [AGENT_TOKEN, HOST_TOKEN, ADMIN_TOKEN, EVALUATOR_TOKEN] {

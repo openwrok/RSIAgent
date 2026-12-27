@@ -330,7 +330,7 @@ print(json.dumps({key:value for key,value in source.items() if key!='files'}))
     let worker = Context::new(NAMESPACE, "executor", Role::Worker).unwrap();
     let store = Store::open(&db_path).await.unwrap();
     let before = catalog(&db_path);
-    assert_eq!(before["tables"].as_array().unwrap().len(), 25);
+    assert_eq!(before["tables"].as_array().unwrap().len(), 38);
     let objects = before["tables"]
         .as_array()
         .unwrap()

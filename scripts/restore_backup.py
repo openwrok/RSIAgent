@@ -20,7 +20,7 @@ import uuid
 
 BACKUP_SCHEMA = "rsia.backup.v2"
 DELTA_SCHEMA = "rsia.revoke_delta.v1"
-KNOWN_MIGRATIONS = [1, 2, 4, 5, 6, 7, 8]
+KNOWN_MIGRATIONS = [1, 2, 4, 5, 6, 7, 8, 9]
 # A backup may stop at a strict prefix of KNOWN_MIGRATIONS only once it holds the
 # root budget ledger: protected_facts compares the root_budget% tables 0005 creates.
 ROOT_BUDGET_MIGRATION = 5
