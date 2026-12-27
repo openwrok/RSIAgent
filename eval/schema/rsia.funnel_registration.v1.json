@@ -1,0 +1,894 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rsiagent.local/schemas/rsia.funnel_registration.v1.json",
+  "title": "RSIAgent funnel registration (rsia.funnel_registration.v1)",
+  "description": "Closed structure of an L1 or L2 registration (plan2:D-55). Rules across fields, levels and committed files are checked by the funnel registration validator.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "registration_id",
+    "phase",
+    "level",
+    "descriptive",
+    "unit",
+    "engine_commit",
+    "l0_records",
+    "decision_registration_id",
+    "exec_profile",
+    "cost_metric",
+    "terms_snapshot",
+    "caps",
+    "dev_repositories",
+    "holdout_repositories",
+    "pools",
+    "sampler_commitment",
+    "n",
+    "k",
+    "clusters",
+    "clusters_sha256",
+    "exposure_set_sha256",
+    "selection",
+    "baseline",
+    "static_harness",
+    "arms",
+    "candidates",
+    "control_arm",
+    "hypotheses",
+    "alpha",
+    "stopping",
+    "canary",
+    "signflip_seed_sha256",
+    "grader",
+    "budget_authorization_sha256",
+    "network_allowlist",
+    "credential_injection",
+    "eval_root",
+    "deletion_due_days"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.funnel_registration.v1"
+    },
+    "registration_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "phase": {
+      "enum": [
+        "A-2",
+        "A-3"
+      ]
+    },
+    "level": {
+      "enum": [
+        "L1",
+        "L2"
+      ]
+    },
+    "descriptive": {
+      "const": true
+    },
+    "unit": {
+      "const": "cluster"
+    },
+    "engine_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "l0_records": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "file",
+          "sha256"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "decision_registration_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "exec_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "harness",
+        "host_class",
+        "model_version_string",
+        "endpoint_class",
+        "credential_kind",
+        "effort",
+        "sampling",
+        "toolset_digest",
+        "context_management",
+        "max_output_tokens",
+        "endpoint",
+        "loopback"
+      ],
+      "properties": {
+        "harness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "version_exact",
+            "hook_config_sha256"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "version_exact": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "hook_config_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+            }
+          }
+        },
+        "host_class": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]{1,32}$",
+          "not": {
+            "enum": [
+              "codex",
+              "antigravity"
+            ]
+          }
+        },
+        "model_version_string": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "endpoint_class": {
+          "type": "string",
+          "enum": [
+            "api",
+            "cloud",
+            "loopback"
+          ]
+        },
+        "credential_kind": {
+          "type": "string",
+          "enum": [
+            "console_api_key",
+            "cloud_provider",
+            "local_loopback"
+          ]
+        },
+        "effort": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "sampling": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode"
+              ],
+              "properties": {
+                "mode": {
+                  "const": "vendor_default"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "params"
+              ],
+              "properties": {
+                "mode": {
+                  "const": "explicit"
+                },
+                "params": {
+                  "type": "object",
+                  "minProperties": 1
+                }
+              }
+            }
+          ]
+        },
+        "toolset_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "context_management": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "max_output_tokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "endpoint": {
+          "type": "string",
+          "minLength": 1
+        },
+        "loopback": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "weights_digest",
+                "runtime_digest",
+                "shadow_input_micros_per_mtok",
+                "shadow_output_micros_per_mtok"
+              ],
+              "properties": {
+                "weights_digest": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "runtime_digest": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "shadow_input_micros_per_mtok": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "shadow_output_micros_per_mtok": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "cost_metric": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "usd",
+            "shadow_usd"
+          ]
+        },
+        "price_snapshot": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "source_url",
+                "retrieved_at_utc",
+                "sha256",
+                "input_micros_per_mtok",
+                "output_micros_per_mtok",
+                "usage_fields",
+                "other_categories",
+                "subset_fields"
+              ],
+              "properties": {
+                "source_url": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "retrieved_at_utc": {
+                  "type": "string",
+                  "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "input_micros_per_mtok": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "output_micros_per_mtok": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "usage_fields": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "input",
+                    "output"
+                  ],
+                  "properties": {
+                    "input": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "output": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                "other_categories": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "usage_field",
+                      "kind",
+                      "category",
+                      "micros_per_mtok"
+                    ],
+                    "properties": {
+                      "usage_field": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "input",
+                          "output"
+                        ]
+                      },
+                      "category": {
+                        "enum": [
+                          "cache_write_5m",
+                          "cache_write_1h",
+                          "cache_read",
+                          "other"
+                        ]
+                      },
+                      "micros_per_mtok": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    }
+                  }
+                },
+                "subset_fields": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "terms_snapshot": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "vendor",
+          "url",
+          "retrieved_at_utc",
+          "sha256",
+          "source_grade"
+        ],
+        "properties": {
+          "vendor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "url": {
+            "type": "string",
+            "minLength": 1
+          },
+          "retrieved_at_utc": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "source_grade": {
+            "const": "first_hand"
+          }
+        }
+      }
+    },
+    "caps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cap_in",
+        "cap_out",
+        "c_cap_usd_micros"
+      ],
+      "properties": {
+        "cap_in": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cap_out": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "c_cap_usd_micros": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "dev_repositories": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "repo_url",
+          "base_commit"
+        ],
+        "properties": {
+          "repo_url": {
+            "type": "string",
+            "minLength": 1
+          },
+          "base_commit": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          }
+        }
+      }
+    },
+    "holdout_repositories": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "repo_url",
+          "base_commit"
+        ],
+        "properties": {
+          "repo_url": {
+            "type": "string",
+            "minLength": 1
+          },
+          "base_commit": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          }
+        }
+      }
+    },
+    "pools": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dev_pool_id",
+        "holdout_pool_id"
+      ],
+      "properties": {
+        "dev_pool_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        },
+        "holdout_pool_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        }
+      }
+    },
+    "sampler_commitment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "pool_sha256",
+        "seed_sha256"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "rsia.sampler.sha256_rank.v1"
+        },
+        "pool_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "seed_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "n": {
+      "enum": [
+        30,
+        75
+      ]
+    },
+    "k": {
+      "enum": [
+        2,
+        3
+      ]
+    },
+    "clusters": {
+      "type": "array",
+      "minItems": 30,
+      "maxItems": 75,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "clusters_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "exposure_set_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "selection": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "l1_registration_id",
+            "selection_sha256"
+          ],
+          "properties": {
+            "l1_registration_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+            },
+            "selection_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        }
+      ]
+    },
+    "baseline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "profile_id",
+        "bundle_digest",
+        "audit_genesis_digest"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "zero_skill",
+            "active_release"
+          ]
+        },
+        "profile_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "bundle_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "audit_genesis_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "static_harness": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "file",
+            "sha256",
+            "author",
+            "reviewer",
+            "author_minutes",
+            "review_minutes",
+            "review_level"
+          ],
+          "properties": {
+            "file": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "author": {
+              "type": "string",
+              "minLength": 1
+            },
+            "reviewer": {
+              "type": "string",
+              "minLength": 1
+            },
+            "author_minutes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "review_minutes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "review_level": {
+              "enum": [
+                "self",
+                "independent"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "arms": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "arm",
+          "origin",
+          "bundle_digest",
+          "memory_policy_digest",
+          "eval_arm_sha256"
+        ],
+        "properties": {
+          "arm": {
+            "type": "string",
+            "minLength": 1
+          },
+          "origin": {
+            "type": "string",
+            "minLength": 1
+          },
+          "bundle_digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "memory_policy_digest": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            ]
+          },
+          "eval_arm_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "candidates": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "candidate_id",
+              "origin",
+              "bundle_digest",
+              "memory_policy_digest",
+              "eval_arm_sha256"
+            ],
+            "properties": {
+              "candidate_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "origin": {
+                "type": "string",
+                "minLength": 1
+              },
+              "bundle_digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "memory_policy_digest": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  }
+                ]
+              },
+              "eval_arm_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "control_arm": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "const": "A"
+        }
+      ]
+    },
+    "hypotheses": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ]
+    },
+    "alpha": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "const": 0.05
+        }
+      ]
+    },
+    "stopping": {
+      "const": "fixed_sample"
+    },
+    "canary": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "probe_set_sha256",
+            "probes",
+            "k",
+            "checkpoints"
+          ],
+          "properties": {
+            "probe_set_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "probes": {
+              "const": 20
+            },
+            "k": {
+              "const": 3
+            },
+            "checkpoints": {
+              "const": 4
+            }
+          }
+        }
+      ]
+    },
+    "signflip_seed_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "grader": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dir",
+        "tree_sha",
+        "timeout_secs"
+      ],
+      "properties": {
+        "dir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tree_sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        }
+      }
+    },
+    "budget_authorization_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "network_allowlist": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "credential_injection": {
+      "const": "egress_proxy"
+    },
+    "eval_root": {
+      "type": "string",
+      "minLength": 1
+    },
+    "deletion_due_days": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 7
+    }
+  }
+}
