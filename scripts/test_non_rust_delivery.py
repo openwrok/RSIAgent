@@ -126,6 +126,20 @@ class NonRustDeliveryTests(unittest.TestCase):
         (self.root / "frontend/hub/bff.mjs").unlink()
         self.assertTrue(delivery.inspect_contract(self.root))
 
+    def test_zsh_job_is_pinned_downloads_no_shell_and_cannot_skip(self):
+        job = delivery.WORKFLOW.split("  zsh-round-trip:\n")[1]
+        self.assertIn("runs-on: macos-15\n", job)
+        self.assertIn("RSIA_REQUIRE_ZSH: '1'\n", job)
+        self.assertIn("run: zsh --version\n", job)
+        self.assertIn("run: node --test frontend/hub/tests/render.test.mjs\n", job)
+        for install in ("apt", "brew", "curl", "wget", "pip "):
+            self.assertNotIn(install, job)
+        path = self.root / delivery.WORKFLOW_PATH
+        source = path.read_text()
+        for changed in (source.split("  zsh-round-trip:\n")[0], source.replace("RSIA_REQUIRE_ZSH: '1'", "RSIA_REQUIRE_ZSH: '0'")):
+            path.write_text(changed)
+            self.assertTrue(delivery.inspect_contract(self.root))
+
     def test_missing_frontend_workflow_is_a_real_contract_failure(self):
         (self.root / delivery.WORKFLOW_PATH).unlink()
         self.assertTrue(delivery.inspect_contract(self.root))
