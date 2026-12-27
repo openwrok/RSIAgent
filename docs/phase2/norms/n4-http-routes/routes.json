@@ -8,7 +8,12 @@
     ],
     "all-authenticated-routes": [
       "invalid_bearer_token",
-      "forbidden"
+      "forbidden",
+      "authentication_not_configured",
+      "bearer_token_required",
+      "internal_error",
+      "clock_regressed",
+      "occurrence_time_column_invalid"
     ],
     "all-body-routes": [
       "body_identity_forbidden",
@@ -522,6 +527,21 @@
           "code": "forbidden",
           "status": 404,
           "returns": "review_unavailable"
+        },
+        {
+          "code": "internal_error",
+          "status": 500,
+          "returns": "review_internal_error"
+        },
+        {
+          "code": "clock_regressed",
+          "status": 409,
+          "returns": "review_internal_error"
+        },
+        {
+          "code": "occurrence_time_column_invalid",
+          "status": 409,
+          "returns": "review_internal_error"
         }
       ]
     },

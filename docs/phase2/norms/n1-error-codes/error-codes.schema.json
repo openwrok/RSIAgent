@@ -62,6 +62,7 @@
                 410,
                 413,
                 429,
+                500,
                 502,
                 503,
                 504
@@ -103,6 +104,36 @@
         },
         "details": {
           "type": "object"
+        },
+        "by_interface": {
+          "type": "array",
+          "minItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "interfaces",
+              "meaning"
+            ],
+            "properties": {
+              "interfaces": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                }
+              },
+              "meaning": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              }
+            }
+          }
         }
       },
       "allOf": [
@@ -399,6 +430,28 @@
           "then": {
             "properties": {
               "details": false
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "conflict"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "by_interface"
+            ]
+          },
+          "else": {
+            "properties": {
+              "by_interface": false
             }
           }
         }

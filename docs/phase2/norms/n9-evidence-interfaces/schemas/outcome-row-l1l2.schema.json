@@ -125,7 +125,8 @@
         "integer",
         "null"
       ],
-      "minimum": 0
+      "minimum": 0,
+      "x-note": "只计带用量回报的实付。派发记录补过行的臂次，取其派发行里 settled_by=usage 各行的合计，token 与请求计数有同源错误的一起改正，y 与截断标记保持原值；标签已固定或报告已入库的行不动"
     },
     "latency_ms": {
       "type": [

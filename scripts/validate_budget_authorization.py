@@ -1787,6 +1787,16 @@ def _check_dispatch_record(record: Any) -> None:
     reason, settled_by = record["terminal_reason"], record["settled_by"]
     if type(reason) is not str or reason not in TERMINAL_SETTLEMENT:
         raise ValueError("unknown terminal_reason")
+    # A row that makes up an amount recorded too low (plan2:D-121). http_error is named
+    # first where a row is wrong both ways.
+    if "corrects_request_seq" in record:
+        target = record["corrects_request_seq"]
+        if not is_exact_int(target) or target < 0:
+            raise ValueError("corrects_request_seq must be an integer >= 0")
+        if reason == "http_error":
+            raise ValueError("correction_terminal_http_error: a correction row may not be an http_error row")
+        if record["settled_usd_micros"] == 0:
+            raise ValueError("correction_amount_zero: a correction row states the missing amount")
     if settled_by != TERMINAL_SETTLEMENT[reason]:
         raise ValueError(f"terminal_reason {reason} requires settled_by {TERMINAL_SETTLEMENT[reason]}")
     if reason == "http_error" and record["settled_usd_micros"] != 0:
@@ -2489,6 +2499,11 @@ def _entry_record_errors(root: Path, commit: str) -> list[dict[str, Any]]:
         except ValueError as exc:
             errors.append(_error("invalid_dispatch_record", f"{rel}: {exc}", source=rel))
             continue
+        # A wrong correction row could not be taken out again either.
+        errors.extend(
+            _error("invalid_dispatch_record", f"{rel}: {message}", source=rel)
+            for message in _correction_target_failures(rows)
+        )
         unknown = sorted({r["authorization_seq"] for r in rows} - rows_known.get(directory, set()))
         if unknown:
             errors.append(_error(
@@ -2859,6 +2874,19 @@ def _committed_authorization_paths(root: Path, commit: str) -> list[str]:
     return found
 
 
+def _correction_target_failures(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    """A correction row points at an earlier row of its own arm run and attempt."""
+    seen: set[tuple[str, int, int]] = set()
+    failures: list[str] = []
+    for record in rows:
+        arm, attempt, number = record["arm_run_id"], record["attempt_no"], record["request_seq"]
+        target = record.get("corrects_request_seq")
+        if target is not None and not (target < number and (arm, attempt, target) in seen):
+            failures.append(f"corrects_request_seq {target} of {arm} names no earlier row of that arm run and attempt")
+        seen.add((arm, attempt, number))
+    return failures
+
+
 def dispatch_integrity_failures(rows: Sequence[Mapping[str, Any]], known_seqs: set[int]) -> list[str]:
     """What a whole dispatches.jsonl must satisfy, whatever authorization is checked."""
     failures: list[str] = []
@@ -2873,6 +2901,7 @@ def dispatch_integrity_failures(rows: Sequence[Mapping[str, Any]], known_seqs: s
             failures.append(f"request_seq of {arm} does not run 0..{len(numbers) - 1}")
         if len({r["attempt_no"] for r in found}) != 1:
             failures.append(f"rows of {arm} carry different attempt_no")
+    failures.extend(_correction_target_failures(rows))
     unknown = sorted({r["authorization_seq"] for r in rows} - known_seqs)
     if unknown:
         failures.append(f"authorization_seq {unknown} has no authorization file for this directory")

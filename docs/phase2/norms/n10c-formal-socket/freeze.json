@@ -2,8 +2,8 @@
   "task": "N10-formal-socket",
   "source": {
     "spec_sha256": [
-      "f8de8e7302562d7f9d9daad51ad0f488c923dfa8f2c45f7091abfc888dab0b24",
-      "37d052c5474615de52d638acb7107a9a3860ae4ae26ea9cf1b4da16173c1d5b8"
+      "21616345bede5a9bf3cd8189efd348c0fe17c645e84853bd3a9cc6be8122650f",
+      "8c2f52ff6c61dea925fc2a14c075bd55add90323346b3e812d6c4ec4bc31aa52"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -288,7 +288,7 @@
     {
       "id": "N10C-schema-refusal.wire",
       "path": "schemas/refusal.wire.schema.json",
-      "sha256": "fbb320b41807a6c4d0025006201707c78243dfd1a70343c14d06cb0d0d183745",
+      "sha256": "ddf1d414a731263db0582c1fec892f845316fd00e81e2e66cb2313dc6bb9a244",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -420,7 +420,7 @@
     {
       "id": "N10C-def-commands",
       "path": "commands.json",
-      "sha256": "fcab267762daba255e9ebca2f2086560f4a40a69a97d2406c10e35c030cb3099",
+      "sha256": "75e6cf2c70d576edd41181ecc2edc6d92fc7e7eda9fd0e02afcb8f71945f615f",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
