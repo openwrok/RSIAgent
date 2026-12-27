@@ -325,7 +325,7 @@
     {
       "id": "n10b-exploration-step-cases",
       "path": "vectors/exploration-step-cases.json",
-      "sha256": "abb7b372bf31f7474d32bef78acb5376d300de703290d8701587acc5c48a21a1",
+      "sha256": "1188f4800045d5e1838998466bd86bc46d5823a374fe1b332331f208e0689328",
       "anchors": [
         "plan2:D-123",
         "plan2:A4-08",
@@ -372,7 +372,7 @@
     },
     {
       "id": "exploration-step-untested",
-      "reason": "Recover、ranking 调用、经派发器、16 代默认栈四项没有实测，由实现 PR 按所列用例补测",
+      "reason": "没有实测的有 Recover、ranking 调用、派发器路径、默认栈下的代数上限，由实现 PR 按所列用例补测",
       "blocked_by": "plan2:D-123；任务 plan2:P2-10；验收 plan2:A4-01、plan2:A4-06、plan2:A4-08"
     },
     {

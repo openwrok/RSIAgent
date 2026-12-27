@@ -117,7 +117,7 @@
       "given": "不属于元实验流程的世界，父包是启用中的开发候选、带血缘，来源选择只含本步来源；配置投影评测器；失败批与成功批各一；夹具使候选得分严格高于父包",
       "action": "推进一步",
       "expect": {
-        "result": "本步带候选结束且节点可信；两次付费调用都按本步控制的全部来源登记",
+        "result": "本步带候选结束且节点可信；两次付费调用登记的来源都取自本步控制，一个不少",
         "paid_calls": 2,
         "writes": "节点、派发终态与暂存候选"
       },
@@ -398,7 +398,7 @@
       "given": "第 2 轮已走完，撤血缘来源",
       "action": "撤权后清理到底，搜全库",
       "expect": {
-        "result": "各阶段请求体与编译输入使用记录都不留父包正文",
+        "result": "每个阶段发出过的请求和 compiler-use 记录里都查不到父包正文",
         "paid_calls": 0,
         "writes": "清理改写被撤内容"
       },
@@ -417,7 +417,7 @@
       "given": "同一世界节点 1、2 已走完，撤本世界一个来源（成功批、失败批各一次）",
       "action": "撤权后清理到底，搜全库",
       "expect": {
-        "result": "不留被撤来源派生的请求体与编译输入使用记录",
+        "result": "由被撤来源派生的请求与 compiler-use 记录一概清掉",
         "paid_calls": 0,
         "writes": "清理改写被撤内容"
       },
@@ -601,7 +601,7 @@
       "expect": {
         "result": "failed，development_control_code_changed；不评分、不登记候选",
         "paid_calls": 0,
-        "writes": "未派发的预留释放，已派发的照常结算"
+        "writes": "没发出的那部分预留退回；发出去的调用照样结账"
       },
       "source": "未测过，由实现 PR 补",
       "task": "plan2:P2-10",
@@ -613,7 +613,7 @@
       "rules": [
         "plan2:D-123"
       ],
-      "given": "不属于元实验流程的世界（元实验最深到第 3 代）；用多线程运行时和默认栈大小（环境里不放 RUST_MIN_STACK），debug、release 各测；每步取满 16 个来源，并起来 256 个",
+      "given": "元实验之外的世界（元实验最深到第 3 代）；用多线程运行时和默认栈大小（环境里不放 RUST_MIN_STACK），debug、release 各测；每步取满 16 个来源，并起来 256 个",
       "action": "经 exploration.step 走 Widen、Deepen 各一步；另读一次第 16 代候选（启用后送达与包凭证复核）",
       "expect": {
         "result": "第 15 代作父包通过；第 16 代作父包返 409 lineage_limit_exceeded，details.limit_name 为 lineage_depth；两种构建都不溢出",
