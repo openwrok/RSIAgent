@@ -5871,6 +5871,113 @@ class RefusedOnEntryTests(_LedgerCase):
 
 
 # ----------------------------------------------------------------------
+# plan2:D-79: a main that lacks a file the owner spoke about is out of date.
+# ----------------------------------------------------------------------
+class StaleMainTests(_RepoCase):
+    VERIFY = "--verify-git-commit"
+    CODE = "owner_statement_path_not_on_main"
+    F1 = "eval/budget/budget-auth-a1-gold.json"
+    F2 = "eval/budget/budget-auth-a1-gold-s2.json"
+    OTHER = "eval/budget/budget-auth-a2-l1.json"
+
+    def one_file(self) -> tuple[FakeGitHub, str]:
+        """A checkout whose main holds only the first B-05 file, and the approval of it."""
+        github = self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.records("reports/budget/B-05", [])
+        self.commit()
+        digest = hashlib.sha256((self.root / self.F1).read_bytes()).hexdigest()
+        approval = f"RSIA approve file {self.F1} commit {self.git('rev-parse', 'HEAD')} sha256 {digest}"
+        return github, approval
+
+    def statements(self, github: FakeGitHub, *bodies: str) -> None:
+        github.comments = [comment(body, n, "2027-06-09T00:00:00Z") for n, body in enumerate(bodies, 1)]
+
+    def refused(self, *extra: str) -> None:
+        report = self.assert_rejected(self.CODE, self.VERIFY, *extra, str(self.root / self.F1))
+        self.assertFalse(report["files"][0]["valid"])
+
+    def released(self, *extra: str) -> None:
+        report = self.assert_accepted(self.VERIFY, *extra, str(self.root / self.F1))
+        self.assertIs(report["files"][0]["effective"], True)
+
+    def test_an_unfetched_main_releases_nothing(self) -> None:
+        github = self.git_repo(None)
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=1_000_000))
+        self.records("reports/budget/B-05", [])
+        self.commit()
+        old = self.git("rev-parse", "HEAD")
+        self.approve_all(github, self.F1)
+        approval = github.comments[0]["body"]
+        self.put(self.renew(first, "B-05", 2, settled=0, limit_usd_micros=1_000_000))
+        self.commit()
+        digest = hashlib.sha256((self.root / self.F2).read_bytes()).hexdigest()
+        second = f"RSIA approve file {self.F2} commit {self.git('rev-parse', 'HEAD')} sha256 {digest}"
+        self.git("branch", "newer")  # keeps the commit the approval names
+        self.git("reset", "-q", "--hard", old)
+        self.statements(github, approval, second)
+        self.refused()
+        self.refused("--main-ref", "HEAD")
+        self.assert_rejected(self.CODE, self.VERIFY)
+        self.assert_accepted(str(self.root / self.F1))  # offline reads no statement and releases nothing
+
+    def test_any_statement_about_a_missing_path_counts(self) -> None:
+        github, approval = self.one_file()
+        head = self.git("rev-parse", "HEAD")
+        for name, body in (
+            ("approval", f"RSIA approve file {self.F2} commit {head} sha256 {HEX_A}"),
+            ("revocation", f"RSIA revoke file {self.F2}"),
+            ("mistyped", f"please revoke {self.F2}"),
+            ("linked", f"撤销 https://github.com/openwrok/RSIAgent/blob/main/{self.F2}"),
+            ("prefixed", f"RSIA revoke file ./{self.F2}"),
+            ("other letter case", f"RSIA revoke file {self.F2.upper()}"),
+        ):
+            with self.subTest(name):
+                self.statements(github, approval, body)
+                self.refused()
+        # Once the statement is deleted it no longer counts.
+        self.statements(github, approval)
+        self.released()
+
+    def test_a_comment_that_names_no_missing_authorization_path_changes_nothing(self) -> None:
+        github, approval = self.one_file()
+        for name, body in (
+            ("present path", f"I will not revoke {self.F1}.bak"),
+            ("no statement word", f"the next one will be {self.F2}"),
+            ("another file", "RSIA revoke file eval/registrations/a4-x.json"),
+            ("no authorization name", "RSIA revoke file eval/budget/junk.json"),
+            ("suffix that cannot be", "RSIA revoke file eval/budget/budget-auth-a1-gold-s1.json"),
+            ("gate0 names differ", "RSIA revoke file eval/gate0/a/budget-auth-gate0-b.json"),
+            ("cut off", "please revoke eval/budget/budget-auth-a1-gold-s2"),
+            ("longer name", f"please revoke {self.F2}.bak"),
+        ):
+            with self.subTest(name):
+                self.statements(github, approval, body)
+                self.released()
+
+    def test_only_the_lines_of_the_missing_path_are_refused(self) -> None:
+        github, approval = self.one_file()
+        self.statements(github, approval, f"RSIA revoke file {self.OTHER}")
+        self.released()
+        self.assert_rejected(self.CODE, self.VERIFY)  # the full scan reports it
+        gate0 = "eval/gate0/g0-20270115-a/budget-auth-gate0-g0-20270115-a.json"
+        self.statements(github, approval, f"RSIA revoke file {gate0}")
+        self.released()
+        retry = self.put(make_valid_doc("B-12"))
+        self.records("reports/gate0/g0-20270115-a", [])
+        self.commit()
+        self.assert_rejected(self.CODE, self.VERIFY, str(retry))
+
+    def test_a_deleted_file_still_counts(self) -> None:
+        github, approval = self.one_file()
+        second = self.put(self.renew(self.root / self.F1, "B-05", 2, settled=0))
+        self.commit()
+        second.unlink()
+        self.commit()
+        self.statements(github, approval, f"RSIA revoke file {self.F2}")
+        self.refused()
+
+
 # The interface pack's pending item N9-P1: a superseded file's faults, both
 # sides of each entry of its if_revoked block, held by named tests.
 # ----------------------------------------------------------------------
