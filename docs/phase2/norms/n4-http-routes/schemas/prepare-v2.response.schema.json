@@ -137,7 +137,48 @@
       "items": {
         "type": "string",
         "minLength": 1
-      }
+      },
+      "x-note": "开放字符串；下列是二期新增的已知取值，不是封闭枚举",
+      "x-known-values": [
+        {
+          "value": "memory_benefit_unverified",
+          "when": "本指针的记忆策略是按收益未验证的形态启用的",
+          "anchors": [
+            "plan2:AM-51",
+            "plan2:D-93"
+          ]
+        },
+        {
+          "value": "dev_channel_unverified",
+          "when": "本次装载的是开发通道启用记录所引的候选",
+          "anchors": [
+            "plan2:AM-53",
+            "plan2:D-94"
+          ]
+        },
+        {
+          "value": "dev_channel_subject_unavailable",
+          "when": "新请求键重核时，启用的候选已离开 pending 或确已撤权，改按零技能基线返回",
+          "anchors": [
+            "plan2:AM-53",
+            "plan2:D-122"
+          ]
+        },
+        {
+          "value": "evidence_environment_differs",
+          "when": "发布带送达环境摘要且与本次算出的相等，照常送达",
+          "anchors": [
+            "plan2:UV-42"
+          ]
+        },
+        {
+          "value": "memory_revocation_race",
+          "when": "交付前复核撤权水位，重选两次后第三次仍在变；此时 memory_context 为 null",
+          "anchors": [
+            "plan2:ER-27"
+          ]
+        }
+      ]
     },
     "memory_context": {
       "anyOf": [

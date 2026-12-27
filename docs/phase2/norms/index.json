@@ -749,7 +749,8 @@
         "n8-client-local-formats/vectors/session-id.json",
         "n8-client-local-formats/vectors/session-scope.json",
         "n8-client-local-formats/schemas/rsia.hook_compact_count.v1.schema.json",
-        "n8-client-local-formats/vectors/state-counters.json"
+        "n8-client-local-formats/vectors/state-counters.json",
+        "n8-client-local-formats/schemas/hook-recall-stdout.schema.json"
       ],
       "status": "partial",
       "pending": [
@@ -1079,7 +1080,7 @@
         "plan2:D-103"
       ],
       "status": "partial",
-      "reason": "索引内段落的请求与响应结构已入本包。缺：少数候选文件仍有 pending_parts 未定；要靠实现才能出的项见移交表。",
+      "reason": "索引内段落的请求与响应结构已入本包，含 limitations 的二期已知取值、开发通道新请求键的重核结果、三个点名工具的取回输出外壳。缺：另两个工具的外壳条文未给出；少数候选文件仍有 pending_parts 未定；要靠实现才能出的项见移交表。",
       "tasks": [
         "N4",
         "N5",
@@ -1112,8 +1113,8 @@
         "plan2:D-107",
         "plan2:D-113"
       ],
-      "status": "partial",
-      "reason": "已有候选命令表与结构，条文已审定。缺：前置与后继状态未逐条写成机器可读项。",
+      "status": "met",
+      "reason": "候选命令表与结构已入包；各命令写明了前置状态、结果状态，以及与现行变体或函数的对应（读码所得，没有实跑）。",
       "tasks": [
         "N10c"
       ]
@@ -1142,6 +1143,15 @@
       "tasks": [
         "N3"
       ]
+    },
+    {
+      "item": "成文门禁脚本",
+      "anchors": [
+        "plan2:P0-9"
+      ],
+      "status": "met",
+      "reason": "scripts/check_plan_text.py 已在本仓库，单元测试为 scripts/test_check_plan_text.py。本包不记它对规范文本的运行结果。",
+      "tasks": []
     },
     {
       "item": "晋级链缺口一：评测控制与票据的产生操作",
@@ -1385,6 +1395,36 @@
     },
     {
       "task": [
+        "A-0c"
+      ],
+      "acceptance": [
+        "MT-18"
+      ],
+      "package": "n8-client-local-formats",
+      "id": "n8-P09"
+    },
+    {
+      "task": [
+        "A-2"
+      ],
+      "acceptance": [
+        "A2-12"
+      ],
+      "package": "n8-client-local-formats",
+      "id": "n8-P10"
+    },
+    {
+      "task": [
+        "P2-8"
+      ],
+      "acceptance": [
+        "A2-27"
+      ],
+      "package": "n8-client-local-formats",
+      "id": "n8-P11"
+    },
+    {
+      "task": [
         "A-2"
       ],
       "acceptance": [
@@ -1399,10 +1439,11 @@
         "A-2"
       ],
       "acceptance": [
-        "LC-06a"
+        "H2-11"
       ],
       "package": "n10a-dev-channel",
-      "id": "N10A-P01"
+      "id": "N10A-P01",
+      "acceptance_note": "第 (18) 款"
     },
     {
       "task": [
@@ -1434,6 +1475,27 @@
       ],
       "package": "n10a-dev-channel",
       "id": "N10A-P04"
+    },
+    {
+      "task": [
+        "A-3"
+      ],
+      "acceptance": [
+        "A3-10"
+      ],
+      "package": "n10a-dev-channel",
+      "id": "N10A-P05"
+    },
+    {
+      "task": [
+        "A-3"
+      ],
+      "acceptance": [
+        "H2-11"
+      ],
+      "package": "n10a-dev-channel",
+      "id": "N10A-P06",
+      "acceptance_note": "第 (18) 款"
     },
     {
       "task": [
@@ -1504,6 +1566,17 @@
       ],
       "package": "n6-control-plane",
       "id": "output-contract-text"
+    },
+    {
+      "task": [
+        "H-2"
+      ],
+      "acceptance": [
+        "H2-05",
+        "H2-09"
+      ],
+      "package": "n6-control-plane",
+      "id": "ranking-contract-text"
     },
     {
       "task": [
@@ -1589,6 +1662,16 @@
     },
     {
       "task": [
+        "H-3"
+      ],
+      "acceptance": [
+        "H3-03"
+      ],
+      "package": "n7-views-findings",
+      "id": "N7-findings-queries"
+    },
+    {
+      "task": [
         "P2-7"
       ],
       "acceptance": [
@@ -1616,7 +1699,17 @@
       "acceptance": [],
       "package": "n9-evidence-interfaces",
       "id": "N9-P1",
-      "acceptance_note": "校验器单元测试"
+      "acceptance_note": "校验器单元测试；没有对应的验收编号"
+    },
+    {
+      "task": [
+        "P0-7"
+      ],
+      "acceptance": [
+        "G0-04"
+      ],
+      "package": "n9-evidence-interfaces",
+      "id": "N9-P2"
     }
   ]
 }

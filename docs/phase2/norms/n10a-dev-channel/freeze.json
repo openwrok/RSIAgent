@@ -27,7 +27,7 @@
     {
       "id": "N10A-def-operations",
       "path": "operations.json",
-      "sha256": "4bb006541e538a30b427caa964e00e94378572ef6235279f0548bf60bcf7973e",
+      "sha256": "0061bc7f21c13617c574290c164ca6755fb2d52d005a2774e793c9d3bfe1939d",
       "anchors": [
         "plan2:AM-53",
         "plan2:D-107",
@@ -335,7 +335,7 @@
     {
       "id": "N10A-P01",
       "reason": "编译派生向量（optimization.step）",
-      "blocked_by": "任务 plan2:H-2 或 plan2:A-2（装配优化运行时、受理 v2 请求的 PR）；验收 plan2:LC-06a；目录 conformance-vectors/compiler-derivation/"
+      "blocked_by": "任务 plan2:H-2 或 plan2:A-2（装配优化运行时、受理 v2 请求的 PR）；验收 plan2:H2-11 第 (18) 款；目录 conformance-vectors/compiler-derivation/"
     },
     {
       "id": "N10A-P02",
@@ -356,6 +356,11 @@
       "id": "N10A-P05",
       "reason": "预留上限的向量",
       "blocked_by": "本仓不记金额，能否公开归 owner；任务 plan2:A-3（rsia evolve cycle）；验收 plan2:A3-10"
+    },
+    {
+      "id": "N10A-P06",
+      "reason": "编译派生向量（父包取已批准发布的那一例）",
+      "blocked_by": "任务 plan2:A-3（放行第二代票据的 PR）；验收 plan2:H2-11 第 (18) 款；同上目录"
     }
   ],
   "open_questions": [

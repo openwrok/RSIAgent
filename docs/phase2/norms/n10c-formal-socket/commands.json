@@ -34,6 +34,57 @@
         "returns": "原 dispatch_id，new_dispatch=false",
         "state_changes": 0,
         "lost_first_response": "同样处理，只能以 failed 提交"
+      },
+      "precondition": {
+        "text": "执行槽未派发，票据未停止，该根没有其他未结调用",
+        "refusal_states": [
+          "root_call_open",
+          "root_pricing_mismatch",
+          "ticket_unfinishable",
+          "source_lineage_unreadable"
+        ],
+        "on_replay_of_reserved_call": {
+          "lease_expired": "先换租再续做",
+          "lease_remaining_under_seconds": 600,
+          "refusal_state": "lease_expiring"
+        }
+      },
+      "result_state": {
+        "call_state": "dispatched"
+      },
+      "maps_to": {
+        "variant": "PrepareExecution",
+        "variant_is_new": true,
+        "functions": [
+          {
+            "name": "dispatch_formal_task（只取派发之前的部分）",
+            "at": "crates/evo-engine/src/broker.rs:265"
+          },
+          {
+            "name": "prepare_formal_task",
+            "at": "crates/evo-engine/src/formal_authority.rs:4663"
+          },
+          {
+            "name": "verify_formal_task_in_session",
+            "at": "crates/evo-engine/src/formal_authority.rs:4738"
+          },
+          {
+            "name": "FormalTransportCapability::validate_in_session",
+            "at": "crates/evo-engine/src/formal_authority.rs:4366"
+          },
+          {
+            "name": "require_new_dispatch_sampling",
+            "at": "crates/evo-engine/src/broker.rs:292"
+          },
+          {
+            "name": "refence_reserved_budget_call",
+            "at": "crates/evo-storage/src/budget.rs:2921"
+          },
+          {
+            "name": "start_execution",
+            "at": "crates/evo-engine/src/streaming_evaluator.rs:3162"
+          }
+        ]
       }
     },
     {
@@ -89,7 +140,80 @@
         },
         "check_lives_in": "本命令的处理函数"
       },
-      "secret_in_body": "改以 failed 提交"
+      "secret_in_body": "改以 failed 提交",
+      "precondition": {
+        "call_state": "dispatched",
+        "other_call_states": "finalized 见 finalized_replay；uncertain 见下"
+      },
+      "result_state": {
+        "response_within_lease": {
+          "call_state": "finalized",
+          "writes": [
+            "结算",
+            "捕获",
+            "执行回执"
+          ]
+        },
+        "response_lease_expired": {
+          "call_state": "finalized",
+          "response_usable": false,
+          "block_reason": "lease_expired",
+          "execution_receipt": false,
+          "ticket_can_complete": false
+        },
+        "failed_or_unparsable_response": {
+          "call_state": "uncertain",
+          "execution": "关闭",
+          "ticket_can_complete": false
+        },
+        "already_uncertain": {
+          "refusal": "formal_state_conflict",
+          "state": "call_uncertain",
+          "writes": 0
+        },
+        "redispatch": false,
+        "failed_after_finalized": {
+          "refusal": "formal_idempotency_conflict"
+        }
+      },
+      "maps_to": {
+        "variant": "CommitExecution",
+        "variant_is_new": true,
+        "functions": [
+          {
+            "name": "complete（响应解析规则）",
+            "at": "crates/evo-engine/src/formal_authority.rs:4455"
+          },
+          {
+            "name": "FormalProviderCaptureRecord",
+            "at": "crates/evo-engine/src/formal_authority.rs:4188"
+          },
+          {
+            "name": "validate_provider_response",
+            "at": "crates/evo-engine/src/formal_authority.rs:4217"
+          },
+          {
+            "name": "verify_provider_registration",
+            "at": "crates/evo-engine/src/formal_authority.rs:4244"
+          },
+          {
+            "name": "persist_formal_capture",
+            "at": "crates/evo-engine/src/formal_authority.rs:4812"
+          },
+          {
+            "name": "ExecutionReceiptRequest",
+            "at": "crates/evo-engine/src/streaming_evaluator.rs:2011"
+          },
+          {
+            "name": "record_execution_receipt",
+            "at": "crates/evo-engine/src/streaming_evaluator.rs:3246"
+          },
+          {
+            "name": "mark_budget_call_uncertain",
+            "at": "crates/evo-storage/src/budget.rs:1999"
+          }
+        ]
+      }
     },
     {
       "operation": "prepare_grade",
@@ -103,7 +227,20 @@
       "specific_codes": [
         "formal_state_conflict"
       ],
-      "writes": false
+      "writes": false,
+      "precondition": {
+        "text": "两侧执行回执齐全"
+      },
+      "result_state": {
+        "writes": 0,
+        "ticket_and_targets": "不变"
+      },
+      "maps_to": {
+        "variant": "PrepareGrade",
+        "variant_is_new": true,
+        "functions": [],
+        "note": "条文没有指现行函数"
+      }
     },
     {
       "operation": "commit_grade",
@@ -130,7 +267,37 @@
       "replay_compares": [
         "candidate_execution_receipt_id",
         "baseline_execution_receipt_id"
-      ]
+      ],
+      "precondition": {
+        "text": "两侧执行回执齐全"
+      },
+      "result_state": {
+        "target": "completed",
+        "grading_failure": {
+          "ticket_lifecycle": "invalid",
+          "committed": true,
+          "then_refusal": "formal_state_conflict"
+        },
+        "ticket_already_stopped": "照现行；details.state 与返回的生命周期取提交后的现值"
+      },
+      "maps_to": {
+        "variant": "CommitGrade",
+        "variant_is_new": true,
+        "functions": [
+          {
+            "name": "record_grader_receipt",
+            "at": "crates/evo-engine/src/streaming_evaluator.rs:3487"
+          },
+          {
+            "name": "GraderReceiptRequest",
+            "at": "crates/evo-engine/src/streaming_evaluator.rs:2052"
+          },
+          {
+            "name": "IndependentGradeCapture",
+            "at": "crates/evo-engine/src/formal_authority.rs:4847"
+          }
+        ]
+      }
     },
     {
       "operation": "seal_budget",
@@ -152,6 +319,36 @@
         "returns": "原结果",
         "events": 0,
         "checked_before": "票据状态前置"
+      },
+      "precondition": {
+        "ticket_lifecycle": "ready_for_final",
+        "root_calls": "全部已结算并关闭",
+        "refusal_states": [
+          "root_unresolved"
+        ],
+        "existing_seal": "见 existing_seal，先于票据状态判定"
+      },
+      "result_state": {
+        "root": "停止并封账",
+        "seal": "现行有效且 monetary_complete",
+        "when_monetary_incomplete": {
+          "rollback": true,
+          "root_stopped": false
+        }
+      },
+      "maps_to": {
+        "variant": "SealBudget",
+        "variant_is_new": true,
+        "functions": [
+          {
+            "name": "stop_dispatch_group",
+            "at": "crates/evo-storage/src/budget.rs:3172"
+          },
+          {
+            "name": "seal_root_budget",
+            "at": "crates/evo-storage/src/budget.rs:2970"
+          }
+        ]
       }
     },
     {
@@ -181,9 +378,27 @@
         ],
         "before": "其余专用核对"
       },
-      "requires": {
+      "precondition": {
         "ticket_lifecycle": "ready_for_final",
-        "seal": "现行有效且 monetary_complete"
+        "seal": "现行有效且 monetary_complete",
+        "refusal_states": [
+          "seal_missing",
+          "profile_registration_mismatch"
+        ]
+      },
+      "result_state": {
+        "writes": 0,
+        "ticket": "不变"
+      },
+      "maps_to": {
+        "variant": "CaptureCost",
+        "variant_is_new": true,
+        "functions": [
+          {
+            "name": "capture_episode_cost（拆出调用计量器之前的一段）",
+            "at": "crates/evo-engine/src/formal_authority.rs:5136"
+          }
+        ]
       }
     },
     {
@@ -216,11 +431,33 @@
         ],
         "before": "其余专用核对"
       },
-      "requires": {
+      "secret_in_body": "一律不发送",
+      "precondition": {
         "ticket_lifecycle": "ready_for_final",
-        "seal": "现行有效且 monetary_complete"
+        "seal": "现行有效且 monetary_complete",
+        "refusal_states": [
+          "seal_missing",
+          "profile_registration_mismatch"
+        ]
       },
-      "secret_in_body": "一律不发送"
+      "result_state": {
+        "cost_record": "本票一条",
+        "meter_source_records": 5
+      },
+      "maps_to": {
+        "variant": "RecordCost",
+        "variant_is_new": true,
+        "functions": [
+          {
+            "name": "capture_episode_cost（拆出调用计量器之后的一段）",
+            "at": "crates/evo-engine/src/formal_authority.rs:5136"
+          },
+          {
+            "name": "record_meter_sources_and_cost_in_session",
+            "at": "crates/evo-engine/src/formal_authority.rs:5087"
+          }
+        ]
+      }
     },
     {
       "operation": "finalize",
@@ -252,6 +489,28 @@
           "state": "票据 lifecycle 现值",
           "writes": 0
         }
+      },
+      "precondition": {
+        "ticket_lifecycle": "ready_for_final",
+        "seal": "现行有效",
+        "cost_record": "存在",
+        "refusal_states": [
+          "seal_missing",
+          "cost_missing"
+        ]
+      },
+      "result_state": {
+        "ticket_lifecycle": "complete_batch"
+      },
+      "maps_to": {
+        "variant": "Finalize",
+        "variant_is_new": true,
+        "functions": [
+          {
+            "name": "finalize_complete",
+            "at": "crates/evo-engine/src/streaming_evaluator.rs:3838"
+          }
+        ]
       }
     },
     {
@@ -267,7 +526,24 @@
       "response": "schemas/status.response.schema.json",
       "specific_codes": [],
       "writes": false,
-      "surface_name": "formal.authority.status"
+      "surface_name": "formal.authority.status",
+      "precondition": {
+        "text": "任意"
+      },
+      "result_state": {
+        "writes": 0
+      },
+      "maps_to": {
+        "variant": "Status",
+        "variant_is_new": true,
+        "functions": [
+          {
+            "name": "FormalOperatorCommand::role（须改为返回允许集合）",
+            "at": "crates/evo-engine/src/formal_authority.rs:2495"
+          }
+        ],
+        "note": "条文没有指现行的查询函数"
+      }
     },
     {
       "operation": "stage",
@@ -290,7 +566,49 @@
           "CurrentStageBundleRequest"
         ]
       },
-      "response_note": "baseline_bundle_digest 由服务端按所钉档案把候选可写项全部重置为基线后编译得出；重放同样返回"
+      "response_note": "baseline_bundle_digest 由服务端按所钉档案把候选可写项全部重置为基线后编译得出；重放同样返回",
+      "precondition": {
+        "text": "所指候选须是 optimization.step 收尾时写下、现在还是 pending 的那一条；摘要对得上，提案人为已登记的 worker；来源、水位、编译绑定照现行办法再查一遍",
+        "refusal_states": [
+          "candidate_absent",
+          "candidate_digest_mismatch",
+          "candidate_not_pending",
+          "candidate_foreign_proposer"
+        ]
+      },
+      "result_state": {
+        "new_candidate": false,
+        "effect": "给库内候选补 worker 主体见证",
+        "existing_witness": {
+          "returns": "原结果",
+          "writes": 0
+        }
+      },
+      "maps_to": {
+        "variant": "Stage",
+        "variant_is_new": false,
+        "rejected_current_variants": [
+          {
+            "name": "Stage（StageBundleRequest）",
+            "at": "crates/evo-engine/src/formal_authority.rs:2318"
+          },
+          {
+            "name": "StageCurrent（CurrentStageBundleRequest）",
+            "at": "crates/evo-engine/src/formal_authority.rs:2322"
+          }
+        ],
+        "functions": [
+          {
+            "name": "principal_action_id",
+            "at": "crates/evo-engine/src/formal_authority.rs:1802"
+          },
+          {
+            "name": "基线包编译（同执行准备处）",
+            "at": "crates/evo-engine/src/formal_authority.rs:4765"
+          }
+        ],
+        "note": "按引用的请求写法是新增，现行代码没有"
+      }
     }
   ],
   "existing_command_codes": {
@@ -619,5 +937,148 @@
   },
   "related_rules": {
     "admin_authorization_receipt_digest": "../n12-promotion-chain/digest-rules.json"
+  },
+  "maps_to_basis": {
+    "anchors": [
+      "plan2:D-113"
+    ],
+    "baseline": "df5fc78",
+    "type": {
+      "name": "FormalOperatorCommand",
+      "at": "crates/evo-engine/src/formal_authority.rs:2292"
+    },
+    "note": "这些对应只是读源码得出的，未运行验证；行号按基线提交"
+  },
+  "existing_variants": {
+    "request_fields": "除 approve 外不变",
+    "preconditions_and_results": "命令表没有逐条列出，照现行实现；另加的核对见 existing_command_codes、registration_checks 与下列 added",
+    "commands": {
+      "bootstrap": {
+        "variants": [
+          {
+            "name": "Bootstrap",
+            "at": "crates/evo-engine/src/formal_authority.rs:2293"
+          }
+        ],
+        "added": {
+          "replay": "本窗宿主登记已存在即原样返回"
+        }
+      },
+      "register_provider": {
+        "variants": [
+          {
+            "name": "RegisterProvider",
+            "at": "crates/evo-engine/src/formal_authority.rs:2294"
+          },
+          {
+            "name": "RegisterProviderCurrent",
+            "at": "crates/evo-engine/src/formal_authority.rs:2298"
+          },
+          {
+            "name": "RegisterProviderSource",
+            "at": "crates/evo-engine/src/formal_authority.rs:2302"
+          }
+        ]
+      },
+      "register_meter": {
+        "variants": [
+          {
+            "name": "RegisterMeter",
+            "at": "crates/evo-engine/src/formal_authority.rs:2305"
+          }
+        ]
+      },
+      "freeze_profile": {
+        "variants": [
+          {
+            "name": "FreezeProfile",
+            "at": "crates/evo-engine/src/formal_authority.rs:2308"
+          },
+          {
+            "name": "FreezeProfileComplete",
+            "at": "crates/evo-engine/src/formal_authority.rs:2312"
+          }
+        ],
+        "added": {
+          "refusal_states": [
+            "profile_version_not_next",
+            "registration_chain_broken"
+          ]
+        }
+      },
+      "empty_root": {
+        "variants": [
+          {
+            "name": "EmptyRoot",
+            "at": "crates/evo-engine/src/formal_authority.rs:2315"
+          }
+        ]
+      },
+      "register_control": {
+        "variants": [
+          {
+            "name": "RegisterControl",
+            "at": "crates/evo-engine/src/formal_authority.rs:2325"
+          },
+          {
+            "name": "RegisterControlCurrent",
+            "at": "crates/evo-engine/src/formal_authority.rs:2329"
+          }
+        ],
+        "added": {
+          "refusal_states": [
+            "root_has_formal_control",
+            "root_pricing_mismatch"
+          ],
+          "applies_to": "V3 宿主"
+        }
+      },
+      "approve": {
+        "variants": [
+          {
+            "name": "Approve",
+            "at": "crates/evo-engine/src/formal_authority.rs:2332"
+          }
+        ],
+        "added": {
+          "request_field_count": 7,
+          "fields_added_include": [
+            "expected_active_release_id",
+            "expected_pointer_epoch"
+          ],
+          "note": "另加三个摘要"
+        }
+      },
+      "canary": {
+        "variants": [
+          {
+            "name": "Canary",
+            "at": "crates/evo-engine/src/formal_authority.rs:2336"
+          }
+        ]
+      },
+      "activate": {
+        "variants": [
+          {
+            "name": "Activate",
+            "at": "crates/evo-engine/src/formal_authority.rs:2339"
+          }
+        ]
+      },
+      "rollback": {
+        "variants": [
+          {
+            "name": "Rollback",
+            "at": "crates/evo-engine/src/formal_authority.rs:2343"
+          }
+        ],
+        "added": {
+          "target": "同一 profile_id 且状态为 superseded",
+          "refusal_states": [
+            "registration_chain_broken"
+          ]
+        }
+      }
+    }
   }
 }

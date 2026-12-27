@@ -712,6 +712,11 @@
       "id": "N7-summary-templates",
       "reason": "各 kind 的 summary 模板表",
       "blocked_by": "任务 plan2:H-3；验收 plan2:H3-02"
+    },
+    {
+      "id": "N7-findings-queries",
+      "reason": "观察哨各检查项的查询语句未给出；本包只收读法与索引名（findings-kinds.json）。条文原定随 plan2:P0-9 给出，现仍没有。最晚在 plan2:H-3 出口前定，由承接任务的实现 PR 给出，合入前定",
+      "blocked_by": "任务 plan2:H-3；验收 plan2:H3-03"
     }
   ],
   "open_questions": [

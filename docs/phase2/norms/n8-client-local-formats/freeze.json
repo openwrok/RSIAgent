@@ -11,7 +11,7 @@
     {
       "id": "n8-cli",
       "path": "cli.json",
-      "sha256": "4b39484aee2820ad79595dfc375687b8231d5cd0f2f982b25359dd43f79cf953",
+      "sha256": "327e87cadf7e7176ceaabf18be56f92e2742af221d1108dc5d44bf88980da889",
       "anchors": [
         "plan2:AM-22",
         "plan2:AM-24",
@@ -52,7 +52,8 @@
       "scope": "mixed",
       "pending_parts": [
         "rsia serve (identity loading)",
-        "rsia recall 与轨迹提交脱敏的规则文件尚不存在"
+        "rsia recall 与轨迹提交脱敏的规则文件尚不存在",
+        "rsia recall 的标准输出外壳（antigravity、cursor）"
       ]
     },
     {
@@ -340,7 +341,7 @@
     {
       "id": "n8-recall-output",
       "path": "vectors/recall-output.json",
-      "sha256": "29eb6120cb25c053a5b3c50a550da80baf6ef5e36d2bfa003fb0811841e149d0",
+      "sha256": "be4520a9604d09749fcd076365b5bca441152f72df101fb521141fb9b8580fc7",
       "anchors": [
         "plan2:ER-15",
         "plan2:AM-54",
@@ -501,12 +502,24 @@
       "target_path": "conformance-vectors/client-local-formats/vectors/capture-lines.json",
       "status": "candidate",
       "scope": "indexed"
+    },
+    {
+      "id": "n8-hook-recall-stdout-schema",
+      "path": "schemas/hook-recall-stdout.schema.json",
+      "sha256": "8fd439370f7d41844f628b3b2bfe4547409cc8c72f0d090d2766a95d80d85ab1",
+      "anchors": [
+        "plan2:D-115",
+        "plan2:AM-55"
+      ],
+      "target_path": "conformance-vectors/client-local-formats/schemas/hook-recall-stdout.schema.json",
+      "status": "candidate",
+      "scope": "indexed"
     }
   ],
   "pending": [
     {
       "id": "n8-P01",
-      "reason": "generic 以外各工具的 mcp-config 输出格式未收录；codex 已定的一项设置值见 cli.json 的 named_tool_settings",
+      "reason": "claude-code 以外 6 个点名工具的 mcp-config 输出格式未收录；codex 已定的一项设置值见 cli.json 的 named_tool_settings",
       "blocked_by": "任务 plan2:P2-8；验收 plan2:A2-27"
     },
     {
@@ -529,6 +542,21 @@
       "id": "n8-P08",
       "reason": "点名工具的钩子载荷样例未入库",
       "blocked_by": "任务 plan2:P2-8（另等 plan2:UV-07）；验收 plan2:A2-12、plan2:A2-27"
+    },
+    {
+      "id": "n8-P09",
+      "reason": "claude-code 的 mcp-config 向量 claude-code.mcp.json 与固定实参 args.json 未入本包",
+      "blocked_by": "任务 plan2:A-0c；验收 plan2:MT-18"
+    },
+    {
+      "id": "n8-P10",
+      "reason": "claude-code 的钩子片段向量 claude-code.hooks.json、claude-code.hooks.read-only.json 未入本包",
+      "blocked_by": "任务 plan2:A-2；验收 plan2:A2-12"
+    },
+    {
+      "id": "n8-P11",
+      "reason": "antigravity 与 cursor 的取回钩子标准输出外壳未给出；antigravity 的 Stop 钩子 decision 取值也未给出",
+      "blocked_by": "任务 plan2:P2-8；验收 plan2:A2-27"
     }
   ],
   "open_questions": [
@@ -635,7 +663,7 @@
         "JCS",
         "固定键序"
       ],
-      "handled_as": "事件行十键、缓冲行九键，均为 JCS 加 LF",
+      "handled_as": "事件行十键、缓冲行九键，均为 JCS 加 LF；条文另有一处仍写未定，以本包为准",
       "resolution": "determined"
     },
     {

@@ -190,6 +190,53 @@
         "memory"
       ],
       "output_vectors": "vectors/recall-output.json",
+      "hook_stdout": {
+        "anchors": [
+          "plan2:D-115",
+          "plan2:AM-55"
+        ],
+        "empty": "没有要注入的内容时标准输出为空",
+        "additional_context": "按 part_all_output_order 拼好的文字",
+        "tools": {
+          "claude-code": {
+            "form": "json",
+            "schema": "schemas/hook-recall-stdout.schema.json",
+            "hook_event_name": "UserPromptSubmit"
+          },
+          "codex": {
+            "form": "json",
+            "schema": "schemas/hook-recall-stdout.schema.json",
+            "hook_event_name": "UserPromptSubmit"
+          },
+          "gemini-cli": {
+            "form": "json",
+            "schema": "schemas/hook-recall-stdout.schema.json",
+            "hook_event_name": "BeforeAgent"
+          },
+          "opencode": {
+            "form": "text",
+            "note": "插件把标准输出追加到 output.system"
+          },
+          "pi": {
+            "form": "text",
+            "note": "扩展将输出文字接在该轮系统上下文之后"
+          },
+          "generic": {
+            "form": "text",
+            "note": "怎么交给模型由适配器决定"
+          },
+          "antigravity": {
+            "form": "pending",
+            "note": "注入经 injectSteps，外壳字段未给出；Stop 钩子（写入）的标准输出须含 decision，取值未给出",
+            "pending_id": "n8-P11"
+          },
+          "cursor": {
+            "form": "pending",
+            "note": "外壳未给出",
+            "pending_id": "n8-P11"
+          }
+        }
+      },
       "compaction_count": {
         "events": {
           "claude-code": "SessionStart(compact)",
@@ -855,7 +902,7 @@
         }
       },
       "named_tool_settings_note": "additionalContextLimit 以 token 计，写在 hooks 片段里",
-      "x-note": "仅 generic 与上列固定取值；其余见 n8-P01、n8-P02",
+      "x-note": "仅 generic 与上列固定取值；其余见 n8-P01、n8-P02、n8-P09、n8-P10",
       "scope": "indexed",
       "prints_host_config_format": false,
       "endpoint_check": {

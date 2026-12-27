@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "hook-recall-stdout",
+  "x-anchors": [
+    "plan2:D-115",
+    "plan2:AM-55"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "hookSpecificOutput"
+  ],
+  "properties": {
+    "hookSpecificOutput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hookEventName",
+        "additionalContext"
+      ],
+      "properties": {
+        "hookEventName": {
+          "enum": [
+            "UserPromptSubmit",
+            "BeforeAgent"
+          ]
+        },
+        "additionalContext": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}
