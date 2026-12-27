@@ -735,8 +735,12 @@
           "authorization_file_missing",
           "dispatch_file_missing",
           "correction_amount_zero",
-          "correction_terminal_http_error"
+          "correction_terminal_http_error",
+          "correction_key_mismatch"
         ],
+        "reject_when_notes": {
+          "correction_key_mismatch": "带 corrects_request_seq 的行，authorization_seq、part、settled_by、terminal_reason 须与被补的原行一致，有一键不同即拒；原行 terminal_reason 为 http_error 的，settled_by、terminal_reason 改为必须是 usage、completed。arm_run_id 用来找原行，attempt_no 归 attempt_no_mixed 管，request_seq、settled_usd_micros、corrects_request_seq 本就另填。与另两个 correction_ 项同时出现时，记那两项"
+        },
         "on_reject": "整份判拒",
         "vectors": "n9-evidence-interfaces/vectors/dispatch-prior.json#/integrity_cases",
         "code_names": "reject_when 列的是细分项，不是错误码"
@@ -845,18 +849,19 @@
           "approval_state": "每一份被取代的文件须处于已批准或已撤销",
           "if_revoked": {
             "funds_spending": false,
-            "listed_only": "该份自身在金额、时间、入库次序方面的错误只记入结果，后续各份不因此被拒",
+            "listed_only": "该份自身在金额、时间、入库次序方面的错误只记入结果，后续各份不因此被拒；派发行入库偏晚算入库次序。单独核这一份时，它照样不通过",
             "conditional": [
               {
                 "error": "price_snapshot_sha256 或价格档不对",
                 "allowed_only_if": "它名下派发行为零且读数两项合计皆 0；被更正份无读数，记“未核”，靠更正份首次做根授权是否冲突来发现"
               },
               {
-                "error": "E 平面上限不足 1，或比所引登记定的值低",
+                "error": "E 平面上限不足 1，或偏低：比所引登记定的值低（上限或分项金额与登记不等、各计费域份额数值不等，都只有偏低一侧算在此项；补跑份另须对照原授权的分项上限，低于它也算偏低）",
                 "allowed_only_if": "读数里每个根的 basis 都是 ledger 且 limit_amend_count 为 0"
               }
             ],
-            "still_rejected": "上列条件不满足，或账本读数或派发记录有错，或格式、登记、序号位置、分项名、计费域有错：判拒并上报裁决",
+            "above_registered": "上述金额或份额不等里偏高的一侧：只记入结果，已花的照实累计",
+            "still_rejected": "上列条件不满足；账本读数有错；派发记录的内容、完整性或历史有错；登记文件本身无效、缺失或被改过（授权提交时的登记与现在不一致，含当时尚未入库，也算）；计费域身份有错（取值不可用、重复、与登记所列对不上）；格式、序号位置、分项名有错：判拒并上报裁决",
             "allow_list": "可放过的错误只限校验器内写死的清单，清单之外（含日后新增）一律判拒；改清单按 plan2:D-117",
             "readout_time_and_commit_order": "仅拿被核的那一份来比",
             "checked_file": "被核份本身须全部过关，累计额按派发记录或读数复算吻合；超支如实计入，上限不因之抬高；上限填错的份，不得作为补跑额的来源",
