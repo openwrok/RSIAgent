@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="#快速安裝與上手"><img src="https://img.shields.io/badge/%E4%B8%80%E5%9D%80%E5%AE%89%E8%A3%9D-Agent%20Skill-f28c45?style=flat-square" alt="單網址全流程安裝技能"></a>
-  <a href="#發行路線圖與分階段閘門"><img src="https://img.shields.io/badge/%E7%99%BC%E8%A1%8C-rsia--v1.0--kernel-149954?style=flat-square" alt="發行標籤"></a>
+  <a href="#發行路線圖與分階段閘門"><img src="https://img.shields.io/badge/%E7%99%BC%E8%A1%8C-rsia--v1.0.1--kernel-149954?style=flat-square" alt="發行標籤"></a>
   <a href="#核心架構雙環認知與受控進化"><img src="https://img.shields.io/badge/%E6%9E%B6%E6%A7%8B-%E9%9B%99%E7%92%B0%E8%AA%8D%E7%9F%A5%E8%88%87%E9%80%B2%E5%8C%96-007ec6?style=flat-square" alt="核心架構"></a>
   <a href="#雙層事實資產管線與版本演進鏈"><img src="https://img.shields.io/badge/%E8%B3%87%E6%96%99%E9%9D%A2-%E4%BA%8B%E5%AF%A6%E8%88%87%E8%B3%87%E7%94%A2%E9%9B%99%E5%B1%A4%E7%AE%A1%E7%B7%9A-00897b?style=flat-square" alt="雙層管線"></a>
   <a href="#自主程度階梯b0l5"><img src="https://img.shields.io/badge/%E8%87%AA%E4%B8%BB%E9%9A%8E%E6%A2%AF-B0--L5-2e7d32?style=flat-square" alt="B0-L5 自主階梯"></a>
@@ -35,7 +35,7 @@
 
 **RSIAgent** 是以 **Rust** 打造的獨立受控遞迴自我改進執行時期（Controlled Recursive Self-Improvement Runtime）。它將外部智能體的「線上業務執行」與「離線自我進化治理」徹底解耦：各類程式設計助手、通用智能體與可信宿主（如 Claude Code、Cursor、Codex、Antigravity、OpenCode 及自研業務 Agent）透過 **stdio MCP、本機 HTTP 與 CLI** 接入同一本機優先執行時期與受控資料目錄，在角色授權、預算邊界與獨立驗收閘門下，將實戰經驗沉澱為可持久化、可跨代繼承的**任務技能（`Skill`）**與**元改進策略本身（`Improver`）**。**你只需專注業務邏輯本身，無須為每個場景反覆設計與重造自我增強基礎設施。**
 
-> **當前發行（2026-12-18）：** Stage A-0a 穩定標籤 [`rsia-v1.0-kernel`](https://github.com/acosmi/RSIAgent/releases/tag/rsia-v1.0-kernel)（`97d4c050`）已正式簽發，**4 條遠端 GitHub Actions CI 全數通過**（`Rust CI`、`Dependency audit`、`Non-Rust delivery`、`Offline build kit`），基線規範 **v4.7**（`6e0ef9e3...`）。機器驗證帳冊：[docs/generated-ledger.md](docs/generated-ledger.md) · [reports/generated-ledger.json](reports/generated-ledger.json)。  
+> **當前發行（2026-12-26）：** Stage A-0a 穩定標籤 [`rsia-v1.0.1-kernel`](https://github.com/openwrok/RSIAgent/releases/tag/rsia-v1.0.1-kernel)（`e96a11bf`）已發行，是對 `rsia-v1.0-kernel` 的修正版；發行提交上的 `Rust CI` 工作流程通過。基線規範 **v4.7**（`6e0ef9e3...`）。機器驗證帳冊：[docs/generated-ledger.md](docs/generated-ledger.md) · [reports/generated-ledger.json](reports/generated-ledger.json)。上一版發行：[`rsia-v1.0-kernel`](https://github.com/acosmi/RSIAgent/releases/tag/rsia-v1.0-kernel)（`97d4c050`）；不要退回它來做發布（見 [docs/known-limits.md](docs/known-limits.md)）。  
 > **明確邊界聲明：** `guarantee_tier: default_local_single_tenant` · `host_claims: none (reference_host_structural_only)` · `review_independence: ci_isolated_single_author` · `effect: not_claimed`。第一期核心封板不代表外部真實宿主認證通過（Stage A-0b）、實測付費大模型收益成立（Gate 0 / E14–E15）或第二期動態記憶上線（`v2.0-memory`）。
 
 ---
@@ -44,7 +44,7 @@
 
 ### 1. 單網址全流程安裝技能（推薦：交給 AI 智能體自動完成）
 
-將下面這**一個網址**交給你的智能體（**Antigravity、Claude Code、Cursor、Codex、OpenCode** 等），即可自動完成：環境預檢 → 精確 `1.98.1` 工具鏈 → 檢出 `rsia-v1.0-kernel` 標籤並以 `--locked` 編譯安裝 → 建立 `0700` 私有資料目錄 → 接入 stdio MCP 或本機 HTTP 常駐服務 → 握手／探活自檢與安全解除安裝：
+將下面這**一個網址**交給你的智能體（**Antigravity、Claude Code、Cursor、Codex、OpenCode** 等），即可自動完成：環境預檢 → 精確 `1.98.1` 工具鏈 → 檢出 `rsia-v1.0.1-kernel` 標籤並以 `--locked` 編譯安裝 → 建立 `0700` 私有資料目錄 → 接入 stdio MCP 或本機 HTTP 常駐服務 → 握手／探活自檢與安全解除安裝：
 
 ```text
 https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
@@ -56,7 +56,7 @@ https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent
 
 ```bash
 git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
-git checkout --detach rsia-v1.0-kernel
+git checkout --detach rsia-v1.0.1-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
 install -d -m 0700 ~/.local/share/rsiagent
@@ -210,6 +210,7 @@ RSIAgent 在預設保證層級（`default_local_single_tenant`）下依嚴格證
 | 里程碑 / 標籤 | 階段 | 目前狀態 | 範圍與硬性退出閘門 |
 | --- | --- | --- | --- |
 | **`rsia-v1.0-kernel`** | **A-0a** | **已發行（`97d4c050`，4/4 遠端 CI 全綠）** | 第一期受控進化核心、凍結遷移 `0001..0008`、`pending_recheck = 0`、5 項容量項閉環、`HS01–HS04 / HS07 / HS08`、`V121–V123.a/b/c`、`/healthz` 與 `/v1/health`、機器生成帳冊與 CI 防漂移／RustSec 豁免閘門（`host_claims: none`、`R1: ci_isolated_single_author`）。 |
+| **`rsia-v1.0.1-kernel`** | **A-0a** | **已發行（`e96a11bf`，CI 通過）** | 對 v1.0 核心的修正；在發行提交上由 CI 重跑第一期驗證。見 [docs/known-limits.md](docs/known-limits.md)（`host_claims: none`、`effect: not_claimed`）。 |
 | **外部宿主認證** | **A-0b** | 下一步（2 週時程，不阻塞下游） | 真實外部宿主（如 Codex / Claude Code）實機驗證，含版本／二進位／能力面釘值與漂移過期機制（60 天陳舊告警／90 天硬阻斷）。 |
 | **前置價值證偽** | **Gate 0** | 下一步（第二期啟動前硬性 Go/No-Go 閘門） | 真實模型同預算對照試驗（`Mem-Min` vs `No-Mem-Matched`，硬上限 `$450`），依預登記群組序貫止損規則判定是否啟動第二期。 |
 | **`rsia-v2.0-memory`** | **A-1 / A-2** | 須先通過 Gate 0 | 預設層級動態記憶底座（`0009`）、`PrepareV2`、執行時期記憶槽、自然鍵作用域晉升、`rsia-checkpoint` 與萬級種子決定性模擬（DST）。 |
@@ -246,7 +247,7 @@ RSIAgent 在預設保證層級（`default_local_single_tenant`）下依嚴格證
 
 本儲存庫為**執行時期與契約介面**，並非模型權重訓練程式碼庫，亦非所引論文或參考儲存庫的官方實作或完整複現。誠摯感謝相關研究人員與社群貢獻者。
 
-**目前樹中已落實項目（Stage A-0a / `rsia-v1.0-kernel` 核心封板）：**
+**目前樹中已落實項目（Stage A-0a / `rsia-v1.0.1-kernel` 核心封板）：**
 
 - Workspace crates `evo-core`、`evo-storage`、`evo-engine`、`evo-mcp`、`evo-http` 與 `rsia` CLI（`serve` / `mcp` / `manage` / `review`）
 - 凍結第一期 7 份 SQLite 遷移（`0001, 0002, 0004, 0005, 0006, 0007, 0008`；無 `0003`，未混入第二期 `0009`）、單寫者持久化、安全唯讀 SQLite 審閱、單一來源管理註冊表、失敗關閉之時鐘與修復血緣閘門（`§7.2.3`），以及全量 `CapacityItem` 容量核算閉環（零偽造生產者）

@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="#instalação-rápida-e-primeiros-passos"><img src="https://img.shields.io/badge/instala%C3%A7%C3%A3o-One--URL%20Agent%20Skill-f28c45?style=flat-square" alt="One-URL Agent Install Skill"></a>
-  <a href="#roadmap-de-lançamentos-e-portões-por-fase"><img src="https://img.shields.io/badge/vers%C3%A3o-rsia--v1.0--kernel-149954?style=flat-square" alt="Versão"></a>
+  <a href="#roadmap-de-lançamentos-e-portões-por-fase"><img src="https://img.shields.io/badge/vers%C3%A3o-rsia--v1.0.1--kernel-149954?style=flat-square" alt="Versão"></a>
   <a href="#arquitetura-central-cognição-em-duplo-loop-e-evolução-controlada"><img src="https://img.shields.io/badge/arquitetura-RSI%20duplo%20loop-007ec6?style=flat-square" alt="Arquitetura"></a>
   <a href="#pipeline-em-duas-camadas-fatos--ativos-e-cadeia-de-evolução-de-versões"><img src="https://img.shields.io/badge/plano%20de%20dados-fatos%20%E2%86%94%20ativos-00897b?style=flat-square" alt="Pipeline em duas camadas"></a>
   <a href="#escala-de-autonomia-b0l5"><img src="https://img.shields.io/badge/autonomia-escala%20B0--L5-2e7d32?style=flat-square" alt="Escala de autonomia B0-L5"></a>
@@ -35,7 +35,7 @@
 
 **RSIAgent** é um runtime independente em **Rust** para autoaperfeiçoamento recursivo controlado (Controlled Recursive Self-Improvement Runtime). Ele desacopla **a execução online de tarefas** da **governança offline de autoevolução**: assistentes de código, agentes generalistas e hosts confiáveis (como Claude Code, Cursor, Codex, Antigravity, OpenCode e agentes de negócio personalizados) conectam-se via **stdio MCP, HTTP local e CLI** a um runtime unificado, local-first e de escritor único (`Prepare → Feedback → Proposal → Evaluation → Release → Application`). Sob fronteiras rígidas de papéis, orçamentos-raiz e portões independentes de aceitação, a experiência transforma-se em melhorias duradouras e herdáveis tanto para **habilidades de tarefa (`Skill`)** quanto para **a própria meta-estratégia de melhoria (`Improver`)**. **Concentre-se na sua lógica de negócio — sem reconstruir infraestrutura de autoaperfeiçoamento para cada cenário.**
 
-> **Lançamento atual (2026-12-18):** a tag Stage A-0a [`rsia-v1.0-kernel`](https://github.com/acosmi/RSIAgent/releases/tag/rsia-v1.0-kernel) (`97d4c050`) foi lançada com **4/4 workflows remotos do GitHub Actions CI verdes** (`Rust CI`, `Dependency audit`, `Non-Rust delivery`, `Offline build kit`), construída segundo o plano normativo **v4.7** (`6e0ef9e3...`). Registros verificados por máquina: [docs/generated-ledger.md](docs/generated-ledger.md) · [reports/generated-ledger.json](reports/generated-ledger.json).  
+> **Lançamento atual (2026-12-26):** a tag Stage A-0a [`rsia-v1.0.1-kernel`](https://github.com/openwrok/RSIAgent/releases/tag/rsia-v1.0.1-kernel) (`e96a11bf`) foi lançada. Ela corrige `rsia-v1.0-kernel`; o workflow `Rust CI` passou no commit do lançamento. Plano normativo: **v4.7** (`6e0ef9e3...`). Registros verificados por máquina: [docs/generated-ledger.md](docs/generated-ledger.md) · [reports/generated-ledger.json](reports/generated-ledger.json). Lançamento anterior: [`rsia-v1.0-kernel`](https://github.com/acosmi/RSIAgent/releases/tag/rsia-v1.0-kernel) (`97d4c050`); não volte a ele para publicações (ver [docs/known-limits.md](docs/known-limits.md)).  
 > **Limites explícitos:** `guarantee_tier: default_local_single_tenant` · `host_claims: none (reference_host_structural_only)` · `review_independence: ci_isolated_single_author` · `effect: not_claimed`. O fechamento do kernel não implica certificação de hosts externos em produção (Stage A-0b), ganhos medidos com modelos pagos (Gate 0 / E14–E15) nem memória dinâmica da Fase 2 (`v2.0-memory`).
 
 ---
@@ -44,7 +44,7 @@
 
 ### 1. Instalação via agente com uma única URL (Recomendada — Configuração completa)
 
-Forneça esta única URL ao seu agente de código (**Antigravity, Claude Code, Cursor, Codex, OpenCode**) para executar automaticamente toda a configuração (pré-verificação, toolchain fixada `1.98.1`, compilação `--locked` a partir de `rsia-v1.0-kernel`, diretório de dados `0700`, configuração stdio MCP ou daemon HTTP local e verificação ao vivo):
+Forneça esta única URL ao seu agente de código (**Antigravity, Claude Code, Cursor, Codex, OpenCode**) para executar automaticamente toda a configuração (pré-verificação, toolchain fixada `1.98.1`, compilação `--locked` a partir de `rsia-v1.0.1-kernel`, diretório de dados `0700`, configuração stdio MCP ou daemon HTTP local e verificação ao vivo):
 
 ```text
 https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent/SKILL.md
@@ -56,7 +56,7 @@ https://raw.githubusercontent.com/openwrok/RSIAgent/main/skills/install-rsiagent
 
 ```bash
 git clone https://github.com/openwrok/RSIAgent.git && cd RSIAgent
-git checkout --detach rsia-v1.0-kernel
+git checkout --detach rsia-v1.0.1-kernel
 cargo build --release --locked -p rsia
 install -d -m 0755 ~/.local/bin && install -m 0755 target/release/rsia ~/.local/bin/rsia
 install -d -m 0700 ~/.local/share/rsiagent
@@ -213,6 +213,7 @@ O RSIAgent segue marcos estritamente controlados por evidências sob a camada de
 | Marco / Tag | Fase | Status | Escopo e portão rígido |
 | --- | --- | --- | --- |
 | **`rsia-v1.0-kernel`** | **A-0a** | **Lançado (`97d4c050`, 4/4 CI remota verde)** | Kernel de evolução controlada Fase-1, migrações congeladas `0001..0008`, `pending_recheck = 0`, 5 itens de capacidade fechados, `HS01–HS04 / HS07 / HS08`, `V121–V123.a/b/c`, `/healthz` & `/v1/health`, registro gerado por máquina + portões CI de deriva e exceções RustSec (`host_claims: none`, `R1: ci_isolated_single_author`). |
+| **`rsia-v1.0.1-kernel`** | **A-0a** | **Lançado (`e96a11bf`, CI verde)** | Correções do kernel v1.0; verificação da Fase-1 executada novamente em CI no commit do lançamento. Ver [docs/known-limits.md](docs/known-limits.md) (`host_claims: none`, `effect: not_claimed`). |
 | **Certif. hosts externos** | **A-0b** | Próximo (trilha de 2 semanas, não bloqueante) | Verificação ao vivo de hosts externos (ex.: Codex / Claude Code) com fixação de versão/binário/capacidades e expiração por deriva (`60d stale / 90d blocked`). |
 | **Falsificação de valor** | **Gate 0** | Próximo (Go/No-Go rígido antes da Fase 2) | Teste controlado com modelos reais e mesmo orçamento (`Mem-Min` vs `No-Mem-Matched`, teto rígido `$450`) com regras sequenciais de parada pré-registradas antes de iniciar a Fase 2. |
 | **`rsia-v2.0-memory`** | **A-1 / A-2** | Condicionado ao Gate 0 | Substrato de memória dinâmica da camada padrão (`0009`), `PrepareV2`, slot de memória em runtime, promoção de escopo por chave natural, `rsia-checkpoint` e simulação determinística com 10k seeds (DST). |
@@ -249,7 +250,7 @@ Os **portões escalonados G0–G5** e as **famílias de cenários de verificaç�
 
 Este repositório é um **runtime e superfície de contratos**, não uma base de treinamento de pesos de modelo nem uma reprodução oficial dos artigos ou repositórios citados. Agradecemos aos respectivos pesquisadores e colaboradores da comunidade.
 
-**Presente nesta árvore (Stage A-0a / fechamento do kernel `rsia-v1.0-kernel`):**
+**Presente nesta árvore (Stage A-0a / fechamento do kernel `rsia-v1.0.1-kernel`):**
 
 - Crates do workspace `evo-core`, `evo-storage`, `evo-engine`, `evo-mcp`, `evo-http` e a CLI `rsia` (`serve` / `mcp` / `manage` / `review`)
 - Esquema SQLite Fase-1 congelado (`0001, 0002, 0004, 0005, 0006, 0007, 0008`; sem `0003`, sem Fase-2 `0009`), persistência de escritor único, inspeção SQLite segura somente leitura, registro de gerenciamento de fonte única, portões fail-closed de relógio e proveniência de reparo (`§7.2.3`) e contabilidade de capacidade fechada em todos os escopos `CapacityItem` (zero produtores fictícios)
