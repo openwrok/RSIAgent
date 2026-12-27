@@ -22,6 +22,8 @@ registration.
 The effective file of a series is the one with the highest authorization_seq; an
 earlier one releases nothing. Only a run with --verify-git-commit also reads the
 owner approval, so only such a run may release money.
+A newer file on main also stops the one before it while it awaits its own
+approval (successor_on_main), so a deleted comment brings no earlier file back.
 
 An authorization file that reached main is written once. Along the first-parent
 chain of the checked commit it may only appear; any other change refuses the
@@ -3346,31 +3348,70 @@ def _gate0_t0(
     root: Path,
     trusted: bool,
 ) -> dict[str, Any]:
-    """plan2:D-121: T0 is authorized_at_utc of the first B-01 file the owner ever approved."""
+    """plan2:D-121: T0 is authorized_at_utc of the first B-01 file the owner ever approved.
 
-    def answer(status: str, path: str | None = None, at: Any = None) -> dict[str, Any]:
-        return {"status": status, "path": path, "authorized_at_utc": at}
+    A deleted approval cannot be seen, so a date is given only when no earlier file
+    lacks a visible approval. Otherwise the answer is undetermined and lists every
+    file that may date T0; a reader takes the earliest of them.
+    """
+
+    def answer(status: str, path: str | None = None, at: Any = None, **more: Any) -> dict[str, Any]:
+        return {"status": status, "path": path, "authorized_at_utc": at, **more}
 
     ordered = sorted(members, key=lambda item: item[1]["authorization_seq"])
     if not trusted or [d["authorization_seq"] for _, d in ordered] != list(range(1, len(ordered) + 1)):
         return answer("undetermined")
+    unseen: list[dict[str, Any]] = []  # earlier files without a visible approval
     for label, doc in ordered:
         info = git_infos.get(label)
         approved = info is not None and info.get("approval") is not None
         if not approved:
             if info is None:
                 return answer("undetermined")
-            if approval_codes.get(label) == {"approval_missing"}:
-                continue
-            try:
-                approved = _was_approved(root, label, digests[label])
-            except owner_approval.ApprovalError:
-                return answer("undetermined")
-        if approved:
-            if parse_iso_utc(doc.get("authorized_at_utc")) is None:
-                return answer("undetermined")
-            return answer("set", label, doc["authorized_at_utc"])
-    return answer("not_set")
+            if approval_codes.get(label) != {"approval_missing"}:
+                try:
+                    approved = _was_approved(root, label, digests[label])
+                except owner_approval.ApprovalError:
+                    return answer("undetermined")
+        candidate = {"path": label, "authorized_at_utc": doc.get("authorized_at_utc")}
+        if not approved:
+            unseen.append(candidate)
+            continue
+        if parse_iso_utc(doc.get("authorized_at_utc")) is None:
+            return answer("undetermined")
+        if unseen:
+            return answer("undetermined", candidates=[*unseen, candidate])
+        return answer("set", label, doc["authorized_at_utc"])
+    return answer("not_set", not_checked=["deleted_approval_comments"])
+
+
+def _never_approved_successors(
+    groups: Mapping[Any, Sequence[tuple[str, Mapping[str, Any]]]],
+    approval_codes: Mapping[str, set[str]],
+    *,
+    root: Path,
+) -> dict[str, list[str]]:
+    """Per series, the newest files about which the owner has said nothing at all.
+
+    They do not yet close the approved file before them (plan2:D-79), which is then
+    refused as successor_on_main: the totals of a newer file were taken after the
+    older one stopped. A deleted approval comment also reads as silence. A revoked,
+    edited or mistyped statement does not, and an engine-plane file that was already
+    read has stopped for good.
+    """
+    found: dict[str, list[str]] = {}
+    for key, members in groups.items():
+        ordered = sorted(members, key=lambda item: item[1]["authorization_seq"])
+        tail: list[str] = []
+        while ordered and approval_codes.get(ordered[-1][0]) == {"approval_missing"}:
+            tail.append(ordered.pop()[0])
+        if not tail or not ordered:
+            continue
+        label, doc = ordered[-1]
+        if key[0] in ENGINE_PLANE_LINES and os.path.lexists(root / readout_path(key[0], doc["authorization_seq"])):
+            continue
+        found[label] = tail[::-1]
+    return found
 
 
 def load_flagship_lines(
@@ -3516,7 +3557,7 @@ def _inherit_member_errors(
             result["errors"].extend(
                 {**e, "source": result["path"], "message": f"{member}: {e['message']}"}
                 for e in errors
-                if e["code"] != "superseded_authorization"
+                if e["code"] not in ("superseded_authorization", "successor_on_main")
             )
         result["valid"] = not result["errors"]
 
@@ -3566,6 +3607,12 @@ def _list_not_checked(
         found.append("ledger_readout_authenticity")
     if result["effective"] is None:
         found.append("effective")
+    if line not in ENGINE_PLANE_LINES and seq > 1:
+        # An earlier file may have dispatched again after the totals were taken.
+        found.append("earlier_dispatch_after_totals")
+    if git_checked:
+        # A deleted comment reads like one that was never written.
+        found.append("deleted_approval_comments")
     if correction:
         # The kernel alone knows whether the corrected file's scopes were authorized.
         found.append("corrected_scopes_never_authorized")
@@ -3609,6 +3656,7 @@ def _build_entry_summary(
         "price_snapshot": price_status,
         "c_cap_check": None,
         "full_limit_roots": [],
+        "unapproved_successors": [],
         "superseded_approval": None,
         "limit_usd_micros": limit_val if is_exact_int(limit_val) else None,
         "canonical_path": canonical,
@@ -4146,6 +4194,20 @@ def validate_files(
             commit_ref=commit_ref, main_ref=main_ref, full_scan=full_scan,
         )
 
+    # A newer file on main stops the one before it, approved or not (plan2:D-79). Until
+    # the newer one is approved neither releases anything.
+    waiting: dict[str, list[str]] = {}
+    if verify_git_commit and have_repository:
+        waiting = _never_approved_successors(groups, approval_codes, root=base_root)
+    pending = {label for tail in waiting.values() for label in tail}
+    for label, tail in waiting.items():
+        results_by_path[label]["unapproved_successors"] = tail
+        add(label, [_error(
+            "successor_on_main",
+            "a newer authorization of this series is on main, so this one may not dispatch again: " + ", ".join(tail),
+            source=label,
+        )])
+
     # plan2:D-79 F2(b): 480 x c_cap within the main part, for the effective Gate 0 file only.
     effective_by_registration: dict[str, tuple[str, int | None, int | None]] = {}
     for label, doc in parsed_entries:
@@ -4154,7 +4216,9 @@ def validate_files(
             continue
         result = results_by_path[label]
         seqs = [
-            other["authorization_seq"] for name, other in groups[_series_key(doc)] if name not in outsiders
+            other["authorization_seq"]
+            for name, other in groups[_series_key(doc)]
+            if name not in outsiders and name not in pending
         ]
         if seqs and seq < max(seqs):
             result["c_cap_check"] = "superseded_not_checked"
@@ -4190,7 +4254,9 @@ def validate_files(
         started = label in recomputed and label in renewals and renewals[label].main_started
         if started and result["c_cap_check"] in ("passed", "exceeds_main"):
             result["c_cap_check"] = "not_checked_main_started"  # main is a remainder by now
-        if label in named and seqs.count(seq) == 1 and (not have_repository or label in placed):
+        if label in named and label not in pending and seqs.count(seq) == 1 and (
+            not have_repository or label in placed
+        ):
             effective_by_registration[reg_id] = (label, stored, None if started else main_part)
 
     for reg_id in require_caps:
@@ -4231,7 +4297,7 @@ def validate_files(
             )
 
     _annotate_series(
-        parsed_entries, file_results, recomputed, placed=placed, outsiders=outsiders
+        parsed_entries, file_results, recomputed, placed=placed, outsiders=outsiders | pending
     )
     _apply_superseded_approval(file_results, parsed_entries, approval_errors, named)
     # A superseded file checked without the file that releases money now must not exit 0.
@@ -4243,8 +4309,8 @@ def validate_files(
         label = result["path"]
         if result["effective"] is False and _series_key(docs[label]) not in current:
             later = any(
-                other["authorization_seq"] > docs[label]["authorization_seq"]
-                for _, other in groups[_series_key(docs[label])]
+                other["authorization_seq"] > docs[label]["authorization_seq"] and name not in pending
+                for name, other in groups[_series_key(docs[label])]
             )
             if later:
                 add(label, [_error(
