@@ -5033,6 +5033,268 @@ RERUN_OF_A_GIVEN_UP_POSITION = "abandoned_rerun_placeholder_then_next"
 CORRECTED_PRICE_DIGEST = "correction_price_digest_only"
 
 
+class RegistrationInPlaceTests(_LedgerCase):
+    """The scopes and budget of a B-14 registration are those its authorization came in with."""
+
+    REG = CorrectionAndRerunTests.REG
+    VERIFY = "--verify-git-commit"
+    register = CorrectionAndRerunTests.register
+    first = CorrectionAndRerunTests.first
+    roots = CorrectionAndRerunTests.roots
+    say = SupersededFileRepairTests.say
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.github = self.git_repo(None)
+        self.path = self.root / f"eval/registrations/{self.REG}.json"
+
+    def rel(self, path: Path) -> str:
+        return path.relative_to(self.root).as_posix()
+
+    def release(self, path: Path, *verbs: tuple) -> tuple[int, dict]:
+        self.say(self.github, *(verbs or (("approve", self.rel(path)),)))
+        return self.scan(self.VERIFY, str(path))
+
+    def released(self, path: Path, *verbs: tuple) -> dict:
+        code, report = self.release(path, *verbs)
+        self.assertEqual(code, 0, report)
+        return report
+
+    def refused(self, path: Path, *verbs: tuple) -> dict:
+        code, report = self.release(path, *verbs)
+        self.assertEqual(code, 1, report)
+        self.assertIn("registration_late", self.codes(report))
+        return report
+
+    def assert_not_set_aside(self, path: Path) -> None:
+        """Other faults of a revoked file may be listed; this one stays on the file."""
+        report = self.scan(self.VERIFY)[1]  # the whole series, so that the revoked file is reported
+        entry = next(e for e in report["files"] if e["path"] == self.rel(path))
+        self.assertIn("registration_late", [error["code"] for error in entry["errors"]])
+        self.assertNotIn("registration_late", [c for f in report["superseded_faults"] for c in f["codes"]])
+
+    def edit(self, change) -> None:
+        doc = json.loads(self.path.read_text())
+        change(doc)
+        write_jcs(self.path, doc)
+        self.commit()
+
+    def next_file(self, first: Path, roots: list | None = None) -> tuple[Path, tuple]:
+        """A file under a new registration, with the first one revoked and read."""
+        self.register("a4-b", "a4b")
+        second = self.put(self.renew(first, "B-14", 2, settled=0, registration_id="a4-b",
+                                     billing_scopes=scope_items(216_000_000, 34_000_000, "a4b")), renewal=True)
+        self.reading(first, self.roots() if roots is None else roots, settled=0, open_reserve=0)
+        self.commit()
+        return second, (("revoke", self.rel(first)), ("approve", self.rel(second)))
+
+    def other_scopes(self) -> Path:
+        """A first file that lists scopes its registration does not name."""
+        first = self.first(billing_scopes=scope_items(216_000_000, 34_000_000, "x"))
+        self.commit()
+        return first
+
+    def written_low(self) -> tuple[Path, list]:
+        """A first file below its registration, and roots on which that does not pass."""
+        items = scope_items(216_000_000, 34_000_000)
+        items[0]["limit_usd_micros"] -= 1
+        first = self.first(billing_scopes=items, limit_usd_micros=249_999_999,
+                           parts=parts_of(search=215_999_999, holdout_meta=34_000_000))
+        roots = [ledger_root(i["billing_scope"], i["limit_usd_micros"]) for i in items]
+        roots[1]["limit_amend_count"] = 1
+        return first, roots
+
+    @staticmethod
+    def lower_budget(doc: dict) -> None:
+        doc["budget"]["search_micros"] -= 1
+        doc["budget"]["per_group_micros"] -= 1
+
+    def test_a_registration_committed_with_the_authorization_is_in_place(self) -> None:
+        first = self.first()
+        self.commit()
+        self.released(first)
+
+    def test_keys_that_are_not_read_and_the_layout_may_change(self) -> None:
+        first = self.first()
+        self.commit()
+        self.edit(lambda doc: doc.update(note="added later"))
+        self.released(first)
+        self.path.write_text(json.dumps(json.loads(self.path.read_text()), indent=4), encoding="utf-8")
+        self.commit()
+        self.released(first)
+
+    def test_scopes_and_budget_changed_and_put_back_are_in_place(self) -> None:
+        first = self.first()
+        self.commit()
+        good = self.path.read_bytes()
+        for change in (self.lower_budget,
+                       lambda doc: doc["streams"][0]["billing_scopes"].update(meta="a4:0:other")):
+            self.edit(change)
+            self.assertEqual(self.release(first)[0], 1)
+            self.path.write_bytes(good)
+            self.commit()
+            self.released(first)
+
+    def test_a_price_snapshot_added_late_is_still_only_listed(self) -> None:
+        first = self.first()
+        price = json.loads(self.path.read_text())["price_snapshot"]
+        self.edit(lambda doc: doc.pop("price_snapshot"))
+        self.edit(lambda doc: doc.update(price_snapshot=price))
+        second, verbs = self.next_file(first)
+        report = self.released(second, *verbs)
+        self.assertEqual([found["codes"] for found in report["superseded_faults"]], [["price_source_late"]])
+
+    def test_scopes_edited_to_match_the_file_in_use_refuse(self) -> None:
+        first = self.other_scopes()
+        self.assertEqual(self.release(first)[0], 1)
+        self.register(self.REG, "x")
+        self.commit()
+        self.refused(first)
+
+    def test_scopes_edited_to_match_a_revoked_file_refuse(self) -> None:
+        first = self.other_scopes()
+        second, verbs = self.next_file(first, self.roots(prefix="x"))
+        self.register(self.REG, "x")
+        self.commit()
+        report = self.refused(second, *verbs)
+        self.assertEqual(report["superseded_faults"], [])
+
+    def test_a_budget_lowered_to_fit_a_revoked_file_refuses(self) -> None:
+        first, roots = self.written_low()
+        second, verbs = self.next_file(first, roots)
+        self.assertEqual(self.release(second, *verbs)[0], 1)
+        self.edit(self.lower_budget)
+        self.refused(second, *verbs)
+        self.assert_not_set_aside(first)
+
+    def absent_then(self, first: Path, change=None) -> None:
+        """The authorization goes in alone; its registration is committed afterwards."""
+        doc = json.loads(self.path.read_text())
+        self.path.unlink()
+        self.commit()
+        if change is not None:
+            change(doc)
+        write_jcs(self.path, doc)
+        self.commit()
+
+    def test_a_registration_that_arrives_late_refuses_the_file_in_use(self) -> None:
+        first = self.first()
+        self.absent_then(first)
+        self.refused(first)
+
+    def test_a_registration_written_late_to_fit_refuses_the_revoked_file(self) -> None:
+        first, roots = self.written_low()
+        self.absent_then(first, self.lower_budget)
+        second, verbs = self.next_file(first, roots)
+        self.refused(second, *verbs)
+        self.assert_not_set_aside(first)
+
+    def test_a_registration_that_could_not_be_read_then_refuses(self) -> None:
+        first = self.first()
+        good = self.path.read_bytes()
+        self.path.write_bytes(b"{")
+        self.commit()
+        self.path.write_bytes(good)
+        second, verbs = self.next_file(first)
+        self.refused(second, *verbs)
+        self.assert_not_set_aside(first)
+
+
+class RegisteredAttemptBoundTests(_RepoCase):
+    """max_attempts_M as the registration held it when the first authorization came in."""
+
+    VERIFY = "--verify-git-commit"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.github = self.git_repo(None)
+        self.docs = [
+            make_valid_doc("B-01", registration_id="g0-m1"),
+            make_valid_doc("B-12", registration_id="g0-m2", attempt=2),
+            make_valid_doc("B-12", registration_id="g0-m3", attempt=3),
+        ]
+        self.path = self.root / "eval/gate0/g0-m1/registration.json"
+        self.files: list[Path] = []
+
+    def add(self, *numbers: int) -> None:
+        self.files += [self.put(self.docs[number]) for number in numbers]
+        self.commit()
+
+    def set_bound(self, bound: int) -> None:
+        write_json(self.path, dict(json.loads(self.path.read_text()), max_attempts_M=bound))
+        self.commit()
+
+    def verdict(self) -> tuple[int, dict]:
+        self.approve_all(self.github, *(path.relative_to(self.root).as_posix() for path in self.files))
+        return self.scan(self.VERIFY)
+
+    def assert_bound(self, bound: int, accepted: bool) -> None:
+        code, report = self.verdict()
+        self.assertEqual((code, report["max_attempts_m"]), (0 if accepted else 1, bound), report)
+        self.assertEqual("gate0_attempts_exceed_max" in self.codes(report), not accepted)
+
+    def test_three_registered_when_authorized_admits_a_third_attempt(self) -> None:
+        self.seed(self.docs[0], max_attempts_M=3)
+        self.add(0, 1)
+        self.add(2)
+        self.assert_bound(3, True)
+
+    def test_a_bound_raised_afterwards_admits_no_further_attempt(self) -> None:
+        self.seed(self.docs[0], max_attempts_M=2)
+        self.add(0, 1)
+        self.add(2)
+        self.assert_bound(2, False)
+        self.set_bound(3)
+        self.assert_bound(2, False)
+
+    def test_a_bound_lowered_afterwards_still_counts(self) -> None:
+        self.seed(self.docs[0], max_attempts_M=3)
+        self.add(0, 1)
+        self.add(2)
+        self.set_bound(2)
+        self.assert_bound(2, False)
+
+    def test_a_registration_that_arrives_late_raises_no_bound(self) -> None:
+        self.seed(self.docs[0], max_attempts_M=3)
+        body = self.path.read_bytes()
+        self.path.unlink()
+        self.files.append(self.put(self.docs[0], seed=False))
+        self.commit()
+        self.path.write_bytes(body)
+        self.add(1, 2)
+        self.assert_bound(2, False)
+
+    def test_drafts_outside_the_repository_keep_the_registered_bound(self) -> None:
+        self.seed(self.docs[0], max_attempts_M=3)
+        self.commit()
+        with tempfile.TemporaryDirectory() as outside:
+            drafts = [str(write_json(Path(outside) / f"draft{n}.json", doc)) for n, doc in enumerate(self.docs)]
+            report = self.scan(*drafts)[1]
+        self.assertEqual(report["max_attempts_m"], 3)
+        self.assertNotIn("gate0_attempts_exceed_max", self.codes(report))
+
+    def test_an_authorization_not_yet_committed_keeps_the_registered_bound(self) -> None:
+        self.seed(self.docs[0], max_attempts_M=3)
+        self.commit()
+        self.files += [self.put(doc) for doc in self.docs]
+        report = self.verdict()[1]
+        self.assertEqual(report["max_attempts_m"], 3)
+        self.assertNotIn("gate0_attempts_exceed_max", self.codes(report))
+
+    def test_an_entry_commit_that_cannot_be_read_counts_as_unregistered(self) -> None:
+        self.seed(self.docs[0], max_attempts_M=3)
+        self.add(0, 1, 2)
+        run = vba._run_git
+        for name, returncode in (("git log fails", 1), ("git log lists nothing", 0)):
+            def unreadable(cwd, args, returncode=returncode, **kwargs):
+                if args[0] == "log" and "--format=%H" in args:
+                    return subprocess.CompletedProcess(args, returncode, b"", b"")
+                return run(cwd, args, **kwargs)
+
+            with self.subTest(name), patch.object(vba, "_run_git", unreadable):
+                self.assert_bound(2, False)
+
+
 class _VectorCase(_LedgerCase):
     def fresh(self) -> None:
         self.root = Path(tempfile.mkdtemp(dir=self.temp.name)).resolve()
@@ -6034,6 +6296,7 @@ class StaleMainTests(_RepoCase):
 # ----------------------------------------------------------------------
 T_ = "SupersededToleranceTests."
 # if_revoked entry: (a test where it is set aside or allowed, a test where it refuses)
+R_ = "RegistrationInPlaceTests."
 IF_REVOKED_TESTS = {
     "funds_spending": (T_ + "test_a_revoked_over_cap_file_is_repaired_by_the_next",
                        T_ + "test_a_revocation_without_a_next_file_refuses"),
@@ -6046,7 +6309,13 @@ IF_REVOKED_TESTS = {
     "above_registered": (T_ + "test_a_b14_limit_above_the_registration_is_listed_without_ledger_conditions",
                          T_ + "test_a_rerun_may_not_copy_a_revoked_limit_above_the_registration"),
     "still_rejected": (T_ + "test_a_row_that_arrives_late_can_be_told",
-                       T_ + "test_a_removed_row_is_not_tolerated"),
+                       T_ + "test_a_removed_row_is_not_tolerated",
+                       R_ + "test_a_registration_committed_with_the_authorization_is_in_place",
+                       R_ + "test_keys_that_are_not_read_and_the_layout_may_change",
+                       R_ + "test_scopes_edited_to_match_a_revoked_file_refuse",
+                       R_ + "test_a_budget_lowered_to_fit_a_revoked_file_refuses",
+                       R_ + "test_a_registration_written_late_to_fit_refuses_the_revoked_file",
+                       R_ + "test_a_registration_that_could_not_be_read_then_refuses"),
     "allow_list": (T_ + "test_only_the_listed_faults_are_set_aside",
                    T_ + "test_only_the_listed_faults_are_set_aside"),
     "readout_time_and_commit_order": (T_ + "test_a_reading_that_arrives_late_can_be_told",
