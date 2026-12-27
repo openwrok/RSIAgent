@@ -733,7 +733,9 @@
           "request_seq_gap",
           "attempt_no_mixed",
           "authorization_file_missing",
-          "dispatch_file_missing"
+          "dispatch_file_missing",
+          "correction_amount_zero",
+          "correction_terminal_http_error"
         ],
         "on_reject": "整份判拒",
         "vectors": "n9-evidence-interfaces/vectors/dispatch-prior.json#/integrity_cases",
