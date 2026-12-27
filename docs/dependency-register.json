@@ -660,6 +660,18 @@
           "manifest": "crates/evo-storage/Cargo.toml",
           "target": null,
           "workspace_declaration": "1"
+        },
+        {
+          "alias": "serde_json",
+          "declaration": {
+            "workspace": true
+          },
+          "default_features": true,
+          "features": [],
+          "kind": "regular",
+          "manifest": "crates/rsia-checkpoint/Cargo.toml",
+          "target": null,
+          "workspace_declaration": "1"
         }
       ],
       "license": "MIT OR Apache-2.0",
@@ -693,6 +705,18 @@
           "features": [],
           "kind": "regular",
           "manifest": "crates/evo-http/Cargo.toml",
+          "target": null,
+          "workspace_declaration": "0.10"
+        },
+        {
+          "alias": "sha2",
+          "declaration": {
+            "workspace": true
+          },
+          "default_features": true,
+          "features": [],
+          "kind": "regular",
+          "manifest": "crates/rsia-checkpoint/Cargo.toml",
           "target": null,
           "workspace_declaration": "0.10"
         }
@@ -1219,7 +1243,7 @@
     }
   ],
   "inputs": {
-    "cargo_lock_sha256": "fce1701589aa5bd3b4b71103fef8762d65672db9ee64ca899b0eb45a154e6f0c",
+    "cargo_lock_sha256": "7eb2e7d964908a9ea5ea45899b35b05a66679c793987cc53834bfad0ce5cfaad",
     "manifests": {
       "Cargo.toml": "e6db7536f8be24434ed6cc426cc384b0a5bd5015d37521c5962a140d99e33be9",
       "apps/rsia/Cargo.toml": "f7a01045b14b22b99d6f1b0d442013ff836392a159226613f8fa21674935bc46",
@@ -1230,7 +1254,7 @@
       "crates/evo-mcp/Cargo.toml": "733aa65f247ea23431aa5da8accf0f7cd02144d4dd3be7d5282b0caf9614d0bf",
       "crates/evo-mcp-schema/Cargo.toml": "b935cfb2c1420fc0cc9cde2f3f4863513de512a0da9586f9c7aaac224fda31aa",
       "crates/evo-storage/Cargo.toml": "ae3380bbfef2ff9b6f215d1d182e39c6c931f45b838b2126e3f5de3f7a89e7b7",
-      "crates/rsia-checkpoint/Cargo.toml": "ca80ff8f01bf54625313e5a4c8199127cb2a278ea435180f8fb069c7f0c2ef1f"
+      "crates/rsia-checkpoint/Cargo.toml": "81af9cafeb6d0b521821b3b33d6d9d9e2800c72125b198f8f40fe10cbdf6357a"
     }
   },
   "internal_packages": [
@@ -1450,7 +1474,7 @@
       "version": "0.2.0"
     }
   ],
-  "inventory_sha256": "55d1d8fbe831b556537e927027a4de5da63802833c0b33ef64fac41b0973328a",
+  "inventory_sha256": "c8948accc2a13e464419bdae2045b619c22d46da44726dfad9fb48b60368d5af",
   "legacy_license_exceptions": {
     "Apache-2.0/MIT": [
       {
