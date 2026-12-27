@@ -314,10 +314,10 @@ async fn image(path: &Path) -> Image {
             .map(quoted_identifier)
             .collect();
         // FTS5 shadow tables are WITHOUT ROWID; every other table keeps its rowid.
-        if sqlx::query(&format!(
+        if sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT rowid FROM {} LIMIT 0",
             quoted_identifier(&table)
-        ))
+        )))
         .fetch_all(&mut connection)
         .await
         .is_ok()
@@ -329,10 +329,10 @@ async fn image(path: &Path) -> Image {
             .map(|column| format!("quote({column})"))
             .collect::<Vec<_>>()
             .join(",");
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {expressions} FROM {}",
             quoted_identifier(&table)
-        ))
+        )))
         .fetch_all(&mut connection)
         .await
         .unwrap();
@@ -490,7 +490,7 @@ impl Scenario {
                 })
                 .collect();
         if let Some(statement) = db_sql {
-            sqlx::raw_sql(statement)
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statement.to_owned()))
                 .execute(&mut connection)
                 .await
                 .unwrap();

@@ -3167,7 +3167,8 @@ pub(crate) async fn upstream_rows_in_tx(
     }
     let seeds = serde_json::to_string(roots).map_err(internal)?;
     let fetch = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
-    let rows = sqlx::query(&format!(
+    // Audited: the text interpolates only a constant; every value is bound.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{CLOSURE_FROM_ROOTS}
          SELECT c.kind AS kind, c.id AS id, t.body AS tombstone,
                 CASE WHEN c.kind = 'artifact' OR (?5 AND c.kind = 'run')
@@ -3181,7 +3182,7 @@ pub(crate) async fn upstream_rows_in_tx(
            LEFT JOIN objects AS o
              ON c.kind IN ('run', 'artifact')
             AND o.namespace = ?2 AND o.kind = c.kind AND o.id = c.id"
-    ))
+    )))
     .bind(seeds)
     .bind(namespace)
     .bind(fetch)
@@ -4566,9 +4567,10 @@ impl Session {
             .0
             .clone();
         let limit = revocation::MAX_UPSTREAM_CLOSURE_NODES;
-        let rows = sqlx::query(&format!(
+        // Audited: the text interpolates only a constant; every value is bound.
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{CLOSURE_FROM_ROOTS} SELECT kind, id FROM closure"
-        ))
+        )))
         .bind(serde_json::to_string(roots).map_err(internal)?)
         .bind(ctx.namespace())
         .bind(i64::try_from(limit + 1).map_err(internal)?)

@@ -42,7 +42,10 @@ async fn raw(path: &Path) -> SqliteConnection {
 async fn execute(path: &Path, statements: &[&str]) {
     let mut conn = raw(path).await;
     for statement in statements {
-        sqlx::query(statement).execute(&mut conn).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe((*statement).to_owned()))
+            .execute(&mut conn)
+            .await
+            .unwrap();
     }
     conn.close().await.unwrap();
 }

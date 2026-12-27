@@ -378,6 +378,24 @@ class PrefixRuleTests(unittest.TestCase):
         self.assertEqual(restore.current_migrations(), {version: entry[2] for version, entry in code.items()})
 
 
+class RecordedLedgerTests(unittest.TestCase):
+    """A ledger recorded from sqlx 0.8.6 itself, which the Rust interop test also opens."""
+
+    FIXTURE = ROOT / "crates/evo-storage/tests/fixtures/sqlx_0_8_6_ledger.sqlite3"
+
+    def test_the_recorded_ledger_passes_the_restore_reader(self):
+        expected = {v: c for v, c in restore.current_migrations().items() if v <= 8}
+        con = sqlite3.connect(self.FIXTURE.as_uri() + "?mode=ro", uri=True)
+        self.addCleanup(con.close)
+        (ddl,) = con.execute("SELECT sql FROM sqlite_master WHERE name='_sqlx_migrations'").fetchone()
+        self.assertEqual(ddl, LEDGER_DDL.strip().rstrip(";").replace("IF NOT EXISTS ", ""))
+        restore.verify_db_schema(con, expected)
+        with self.assertRaisesRegex(restore.IsolationError, "checksums differ"):
+            restore.verify_db_schema(con, {**expected, 8: "00" * 48})
+        rows = con.execute("SELECT version,description FROM _sqlx_migrations").fetchall()
+        self.assertEqual(dict(rows), {v: DESCRIPTIONS[v] for v in expected})
+
+
 class UpgradeStepTests(unittest.TestCase):
     def test_every_missing_migration_commits_in_its_own_transaction(self):
         scenario = Scenario(self, [1, 2, 4, 5])
