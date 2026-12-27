@@ -6248,6 +6248,13 @@ class StaleMainTests(_RepoCase):
     def refused(self, *extra: str) -> None:
         report = self.assert_rejected(self.CODE, self.VERIFY, *extra, str(self.root / self.F1))
         self.assertFalse(report["files"][0]["valid"])
+        self.assert_no_effective_file(report["files"][0])
+
+    def assert_no_effective_file(self, entry: dict) -> None:
+        self.assertIsNone(entry["effective"])
+        self.assertLessEqual(
+            {"effective", "effective_needs_the_owner_statements_on_main"}, set(entry["not_checked"])
+        )
 
     def released(self, *extra: str) -> None:
         report = self.assert_accepted(self.VERIFY, *extra, str(self.root / self.F1))
@@ -6319,6 +6326,29 @@ class StaleMainTests(_RepoCase):
         self.records("reports/gate0/g0-20270115-a", [])
         self.commit()
         self.assert_rejected(self.CODE, self.VERIFY, str(retry))
+
+    def test_a_full_scan_reports_no_effective_file_of_the_refused_line(self) -> None:
+        github, approval = self.one_file()
+        self.statements(github, approval, f"RSIA revoke file {self.F2}")
+        report = self.assert_rejected(self.CODE, self.VERIFY)
+        self.assert_no_effective_file(report["files"][0])
+        # A path of another line refuses the scan, not the file of this line.
+        self.statements(github, approval, f"RSIA revoke file {self.OTHER}")
+        report = self.assert_rejected(self.CODE, self.VERIFY)
+        self.assertIs(report["files"][0]["effective"], True)
+
+    def test_statements_that_cannot_be_checked_leave_no_file_effective(self) -> None:
+        github, approval = self.one_file()
+        self.statements(github, approval)
+
+        def broken(root: Path, main_commit: str) -> list[str]:
+            raise vba.owner_approval.ApprovalError("approval_source_error", "comments unreadable")
+
+        with patch.object(vba, "_paths_missing_from_main", broken):
+            for named in ((str(self.root / self.F1),), ()):
+                with self.subTest(named=bool(named)):
+                    report = self.assert_rejected("approval_source_error", self.VERIFY, *named)
+                    self.assert_no_effective_file(report["files"][0])
 
     def test_a_deleted_file_still_counts(self) -> None:
         github, approval = self.one_file()
