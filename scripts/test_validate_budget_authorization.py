@@ -2772,7 +2772,7 @@ class SeriesEquivalenceTests(_RepoCase):
     FAULTS = (
         "records_rewritten", "records_of_s1_late", "price_source_late", "dated_after_commit", "wrong_digest",
         "wrong_prior", "bad_member_document", "bad_record_row", "predecessor_rewritten", "predecessor_missing",
-        "two_files_one_seq", "predecessor_misnamed",
+        "two_files_one_seq", "predecessor_misnamed", "predecessor_unapproved", "predecessor_revoked",
     )
 
     def verdict(self, *names: str) -> tuple:
@@ -2797,7 +2797,21 @@ class SeriesEquivalenceTests(_RepoCase):
                 present = [r for r in (self.FIRST, self.SECOND, self.THIRD) if (self.root / r).is_file()]
                 self.assertEqual(self.verdict(self.THIRD), scan)
                 self.assertEqual(self.verdict(*present), scan)
-                self.assertEqual(scan[0], 0 if fault is None else 1, scan)
+                # The revocation of a superseded file is reported, not failed on.
+                self.assertEqual(scan[0], 0 if fault in (None, "predecessor_revoked") else 1, scan)
+
+    def test_an_unapproved_superseded_file_refuses_the_newest_named_alone(self) -> None:
+        github = self.git_repo(None)
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=self.UNIT))
+        self.records(self.RECORDS, [])
+        self.commit()
+        self.put(self.renew(first, "B-05", 2, settled=0, limit_usd_micros=self.UNIT))
+        self.commit()
+        self.approve_all(github, self.SECOND)
+        report = self.assert_rejected("approval_missing", self.VERIFY, str(self.root / self.SECOND))
+        self.assertIn(self.FIRST, json.dumps(report["files"][0]["errors"]))
+        github.comments.append(comment(f"RSIA revoke file {self.FIRST}", 9, "2027-07-01T00:00:00Z"))
+        self.assert_accepted(self.VERIFY, str(self.root / self.SECOND))
 
     def test_a_superseded_file_named_alone_satisfies_no_required_caps(self) -> None:
         first = self.put(make_valid_doc("B-01"))
@@ -2840,6 +2854,322 @@ class SeriesEquivalenceTests(_RepoCase):
         self.git("config", "i18n.logOutputEncoding", "UTF-16")
         report = self.assert_rejected("authorization_history_rewritten", "--check-history")
         self.assertEqual(report["history"]["violations"][0]["commit"], self.git("rev-parse", "HEAD"))
+
+
+class ApprovedManifestAndSupersededApprovalTests(_RepoCase):
+    """The approval-reading part: flagship manifest and superseded files."""
+
+    MANIFEST = "governance/plan2-manifest.json"
+    FLAGSHIP_REL = "eval/budget/budget-auth-a2-l2.json"
+    FIRST = "eval/budget/budget-auth-a1-gold.json"
+    SECOND = "eval/budget/budget-auth-a1-gold-s2.json"
+
+    def put_flagship(self) -> None:
+        self.put(make_valid_doc(
+            "B-07", limit_usd_micros=1_093_440_000,
+            parts=[{"part": "canary", "limit_usd_micros": 13_440_000},
+                   {"part": "arms", "limit_usd_micros": 1_080_000_000}]))
+
+    def statements(self, github: FakeGitHub, *lines: tuple) -> None:
+        head = self.git("rev-parse", "HEAD")
+        found = []
+        for number, (verb, rel) in enumerate(lines, 1):
+            body = f"RSIA {verb} file {rel}"
+            if verb == "approve":
+                body += f" commit {head} sha256 {hashlib.sha256((self.root / rel).read_bytes()).hexdigest()}"
+            found.append(comment(body, number, f"2027-06-{8 + number:02d}T00:00:00Z"))
+        github.comments = found
+
+    def revoked_then_reauthorized(self) -> FakeGitHub:
+        github = self.git_repo(None)
+        self.b05_series([row(1, 7), row(1, 3, by="reserve")])
+        self.commit()
+        self.statements(github, ("approve", self.FIRST), ("revoke", self.FIRST), ("approve", self.SECOND))
+        return github
+
+    def entry(self, report: dict, rel: str) -> dict:
+        return next(e for e in report["files"] if e["path"] == rel)
+
+    def test_defect_06_a_stopped_superseded_file_does_not_block_the_new_one(self) -> None:
+        self.revoked_then_reauthorized()
+        for extra in ((), (str(self.root / self.FIRST), str(self.root / self.SECOND))):
+            with self.subTest(files=len(extra)):
+                report = self.assert_accepted("--verify-git-commit", *extra)
+                old = self.entry(report, self.FIRST)
+                self.assertEqual([e["code"] for e in old["superseded_approval"]], ["approval_revoked"])
+                self.assertIs(old["effective"], False)
+                new = self.entry(report, self.SECOND)
+                self.assertIsNone(new["superseded_approval"])
+                self.assertIsNotNone(new["git_commit"]["approval"])
+
+    def test_only_a_revocation_of_a_superseded_file_is_tolerated(self) -> None:
+        github = self.revoked_then_reauthorized()
+        self.statements(github, ("approve", self.SECOND))
+        report = self.assert_rejected("approval_missing", "--verify-git-commit")
+        self.assertIsNone(self.entry(report, self.FIRST)["superseded_approval"])
+        self.assertIn("approval_comment", self.entry(report, self.FIRST)["not_checked"])
+        self.statements(github, ("approve", self.FIRST), ("approve", self.SECOND))
+        real = vba.owner_approval.verify_file
+        for code in ("approval_source_error", "approval_commit_missing"):
+            with self.subTest(code=code):
+                def unreadable(root, commit, path, code=code):
+                    if path == self.FIRST:
+                        raise vba.owner_approval.ApprovalError(code, "unreadable")
+                    return real(root, commit, path)
+
+                with patch.object(vba.owner_approval, "verify_file", unreadable):
+                    report = self.assert_rejected(code, "--verify-git-commit")
+                self.assertIn("approval_comment", self.entry(report, self.FIRST)["not_checked"])
+                self.assertNotIn("approval_comment", self.entry(report, self.SECOND)["not_checked"])
+
+    def predecessor_replaced(self, line: str, amount: int, part: str, *, delete: bool) -> None:
+        """The first file is approved and spends; then it is replaced by one the owner never saw."""
+        github = self.git_repo(None)
+        kind = "gate0" if line == "B-01" else "experiments"
+        old = self.put(make_valid_doc(line, registration_id="r1"))
+        self.records(f"reports/{kind}/r1", [row(1, amount, part=part)])
+        self.commit()
+        rel = old.relative_to(self.root).as_posix()
+        first_head = self.git("rev-parse", "HEAD")
+        first_digest = hashlib.sha256(old.read_bytes()).hexdigest()
+        if delete:
+            old.unlink()
+            self.commit()
+        forged = self.put(make_valid_doc(line, registration_id="r2"))
+        new = self.put(self.renew(forged, line, 2, settled=0, registration_id="r2"))
+        self.records(f"reports/{kind}/r2", [])
+        self.commit()
+        self.approve_all(github, new.relative_to(self.root).as_posix())
+        github.comments.append(comment(
+            f"RSIA approve file {rel} commit {first_head} sha256 {first_digest}", 9, "2027-06-02T00:00:00Z"))
+
+    def test_a_rewritten_predecessor_is_refused(self) -> None:
+        self.predecessor_replaced("B-07", 900_000_000, "arms", delete=False)
+        self.assert_rejected("authorization_history_rewritten", "--verify-git-commit")
+
+    def test_a_deleted_and_forged_predecessor_is_refused(self) -> None:
+        self.predecessor_replaced("B-01", 570_000_000, "main", delete=True)
+        self.assert_rejected("authorization_history_rewritten", "--verify-git-commit")
+
+    def test_flagship_without_repo_root_says_why(self) -> None:
+        self.git_repo({"budget_flagship_lines": ["B-07"]})
+        self.put_flagship()
+        self.commit()
+        result = vba.validate_files([self.root / self.FLAGSHIP_REL], verify_git_commit=True,
+                                    price_snapshots=dict(OLD_SNAPSHOTS))
+        self.assertIn("flagship_manifest_unavailable", self.codes(result))
+        self.assertIn("--repo-root", json.dumps(result))
+
+    def test_help_names_the_tolerated_revocation(self) -> None:
+        text = " ".join(vba.build_arg_parser().format_help().split())
+        self.assertIn("superseded_approval", text)
+        self.assertIn("each effective file is approved", text)
+
+    def test_superseded_file_alone_is_still_refused(self) -> None:
+        self.revoked_then_reauthorized()
+        self.assert_rejected("approval_revoked", "--verify-git-commit", str(self.root / self.FIRST))
+
+    def test_effective_file_is_still_checked_in_full(self) -> None:
+        github = self.revoked_then_reauthorized()
+        self.statements(github, ("approve", self.FIRST))
+        report = self.assert_rejected("approval_missing", "--verify-git-commit")
+        self.assertFalse(self.entry(report, self.SECOND)["valid"])
+
+    def test_superseded_file_keeps_its_other_checks(self) -> None:
+        github = self.git_repo(None)
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=100, attempt=1))
+        self.put(self.renew(first, "B-05", 2, settled=0, limit_usd_micros=100))
+        self.records("reports/budget/B-05", [])
+        self.commit()
+        self.statements(github, ("approve", self.FIRST), ("approve", self.SECOND))
+        self.assert_rejected("invalid_attempt", "--verify-git-commit")
+
+    def test_defect_08_offline_scan_reads_the_working_tree_manifest(self) -> None:
+        self.put_flagship()
+        self.assert_rejected("limit_exceeds_line_cap")
+        write_json(self.root / self.MANIFEST, {"budget_flagship_lines": ["B-07"]})
+        report = self.assert_accepted()
+        self.assertIn("flagship_manifest_approval", report["files"][0]["not_checked"])
+        for listed in ([], ["B-01"]):
+            write_json(self.root / self.MANIFEST, {"budget_flagship_lines": listed})
+            self.assert_rejected("limit_exceeds_line_cap")
+        for bad in (["B-05"], ["B-07", "B-07"], "B-07"):
+            with self.subTest(bad=bad):
+                write_json(self.root / self.MANIFEST, {"budget_flagship_lines": bad})
+                self.assert_rejected("invalid_flagship_manifest")
+
+    def test_flagship_cap_needs_approved_manifest(self) -> None:
+        github = self.git_repo({"budget_flagship_lines": ["B-07"]})
+        self.put_flagship()
+        self.commit()
+        self.approve_all(github, self.FLAGSHIP_REL)
+        self.assert_rejected("approval_missing", "--verify-git-commit")
+        self.approve_all(github, self.FLAGSHIP_REL, self.MANIFEST)
+        report = self.assert_accepted("--verify-git-commit")
+        self.assertNotIn("flagship_manifest_approval", report["files"][0]["not_checked"])
+        self.assertNotIn("flagship_manifest", report["files"][0]["not_checked"])
+        for listed in ([], ["B-01"]):
+            with self.subTest(listed=listed):
+                write_json(self.root / self.MANIFEST, {"budget_flagship_lines": listed})
+                self.commit()
+                self.approve_all(github, self.FLAGSHIP_REL, self.MANIFEST)
+                self.assert_rejected("limit_exceeds_line_cap", "--verify-git-commit")
+        for bad in (["B-05"], ["B-07", "B-07"], "B-07"):
+            with self.subTest(bad=bad):
+                write_json(self.root / self.MANIFEST, {"budget_flagship_lines": bad})
+                self.commit()
+                self.approve_all(github, self.FLAGSHIP_REL, self.MANIFEST)
+                self.assert_rejected("invalid_flagship_manifest", "--verify-git-commit")
+
+
+class SupersededFileRepairTests(_RepoCase):
+    """Repairing a wrong authorization that reached main: revoke it, approve the next one."""
+
+    FIRST = "eval/budget/budget-auth-a1-gold.json"
+    SECOND = "eval/budget/budget-auth-a1-gold-s2.json"
+    VERIFY = "--verify-git-commit"
+    LATER = "2027-06-02T00:00:00Z"
+
+    def say(self, github: FakeGitHub, *verbs: tuple) -> None:
+        head = self.git("rev-parse", "HEAD")
+        found = []
+        for number, (verb, rel) in enumerate(verbs, 1):
+            body = f"RSIA {verb} file {rel}"
+            if verb == "approve":
+                body += f" commit {head} sha256 {hashlib.sha256((self.root / rel).read_bytes()).hexdigest()}"
+            found.append(comment(body, number, f"2027-07-{number:02d}T00:00:00Z"))
+        github.comments = found
+
+    def entry(self, report: dict, rel: str) -> dict:
+        return next(e for e in report["files"] if e["path"] == rel)
+
+    def series(self, *, first_at: str | None = None, source_late: bool = False) -> FakeGitHub:
+        github = self.git_repo(None)
+        overrides = {} if first_at is None else {"authorized_at_utc": first_at}
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=100, **overrides), seed=not source_late)
+        self.commit()
+        self.put(self.renew(first, "B-05", 2, settled=0, limit_usd_micros=100))
+        self.records("reports/budget/B-05", [])
+        self.commit()
+        return github
+
+    def check_tolerated_only_when_revoked(self, code_name: str, **fault) -> None:
+        github = self.series(**fault)
+        self.say(github, ("revoke", self.FIRST), ("approve", self.SECOND))
+        report = self.assert_accepted(self.VERIFY)
+        old = self.entry(report, self.FIRST)
+        self.assertEqual({e["code"] for e in old["superseded_approval"]}, {"approval_revoked", code_name})
+        self.assert_rejected(code_name, self.VERIFY, str(self.root / self.FIRST))
+        self.say(github, ("approve", self.FIRST), ("approve", self.SECOND))
+        self.assert_rejected(code_name, self.VERIFY)
+
+    def test_never_approved_then_revoked_is_repaired(self) -> None:
+        github = self.series()
+        self.say(github, ("revoke", self.FIRST), ("approve", self.SECOND))
+        self.assert_accepted(self.VERIFY)
+
+    def test_a_revoked_file_dated_after_its_commit_is_only_reported(self) -> None:
+        self.check_tolerated_only_when_revoked("authorized_at_after_commit", first_at="2027-12-01T00:00:00Z")
+
+    def test_a_revoked_file_committed_before_its_price_source_is_only_reported(self) -> None:
+        self.check_tolerated_only_when_revoked("price_source_late", source_late=True)
+
+    def test_an_edited_or_ill_formed_statement_fails_until_revoked(self) -> None:
+        github = self.series()
+        head = self.git("rev-parse", "HEAD")
+        digest = hashlib.sha256((self.root / self.FIRST).read_bytes()).hexdigest()
+        line = f"RSIA approve file {self.FIRST} commit {head} sha256 {digest}"
+        for code_name, bad in (
+            ("approval_edited", comment(line, 5, "2027-07-05T00:00:00Z", updated_at="2027-07-06T00:00:00Z")),
+            ("approval_malformed", comment(line + " please", 5, "2027-07-05T00:00:00Z")),
+        ):
+            with self.subTest(code=code_name):
+                self.say(github, ("approve", self.SECOND))
+                github.comments.append(bad)
+                self.assert_rejected(code_name, self.VERIFY)
+                github.comments.append(comment(f"RSIA revoke file {self.FIRST}", 7, "2027-07-07T00:00:00Z"))
+                self.assert_accepted(self.VERIFY)
+
+    def test_the_effective_file_dated_after_its_commit_is_refused(self) -> None:
+        github = self.series()
+        third = self.renew(self.root / self.SECOND, "B-05", 3, settled=0, limit_usd_micros=100,
+                           authorized_at_utc="2027-12-01T00:00:00Z")
+        rel = self.put(third).relative_to(self.root).as_posix()
+        self.commit()
+        self.say(github, ("revoke", self.FIRST), ("revoke", self.SECOND), ("approve", rel))
+        report = self.assert_rejected("authorized_at_after_commit", self.VERIFY)
+        self.assertFalse(self.entry(report, rel)["valid"])
+
+    def test_a_revoked_file_may_not_be_rewritten(self) -> None:
+        github = self.series()
+        self.put(make_valid_doc("B-05", limit_usd_micros=90))
+        self.put(self.renew(self.root / self.FIRST, "B-05", 2, settled=0, limit_usd_micros=100))
+        self.commit()
+        self.say(github, ("revoke", self.FIRST), ("approve", self.SECOND))
+        self.assert_rejected("authorization_history_rewritten", self.VERIFY)
+
+    # "Committed" is the commit of the first-parent chain that brought the file.
+    def branch_series(self, *, late: str) -> FakeGitHub:
+        github = self.git_repo(None)
+        first = self.put(make_valid_doc("B-05", limit_usd_micros=100), seed=late != "source")
+        if late == "records":
+            self.seed(make_valid_doc("B-05"))
+        self.commit()
+        self.git("checkout", "-q", "-b", "renewal")
+        self.put(self.renew(first, "B-05", 2, settled=7, limit_usd_micros=100), seed=False)
+        self.commit()
+        return github
+
+    def later_change(self, late: str) -> None:
+        if late == "records":
+            self.records("reports/budget/B-05", [row(1, 7)])
+        else:
+            self.seed(make_valid_doc("B-05"))
+            self.records("reports/budget/B-05", [row(1, 7)])
+        self.commit(self.LATER)
+
+    def merge(self, branch: str) -> None:
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge", branch, when=self.LATER)
+
+    def one_pull_request(self, late: str) -> None:
+        github = self.branch_series(late=late)
+        self.later_change(late)
+        self.merge("renewal")
+        self.say(github, ("approve", self.FIRST), ("approve", self.SECOND))
+        if late == "source":
+            self.say(github, ("revoke", self.FIRST), ("approve", self.SECOND))
+        report = self.assert_accepted(self.VERIFY)
+        self.assertEqual(self.entry(report, self.SECOND)["errors"], [])
+
+    def two_pull_requests(self, late: str, code_name: str) -> None:
+        github = self.branch_series(late=late)
+        if late == "source":
+            self.records("reports/budget/B-05", [row(1, 7)])
+            self.commit()
+        self.merge("renewal")
+        self.git("checkout", "-q", "-b", "after")
+        self.later_change(late)
+        self.merge("after")
+        self.say(github, ("revoke", self.FIRST), ("approve", self.SECOND))
+        report = self.assert_rejected(code_name, self.VERIFY)
+        self.assertIn(code_name, error_codes(self.entry(report, self.SECOND)["errors"]))
+
+    def test_dispatch_records_of_the_same_pull_request_are_in_time(self) -> None:
+        self.one_pull_request("records")
+
+    def test_dispatch_records_of_a_later_pull_request_are_late(self) -> None:
+        self.two_pull_requests("records", "dispatch_records_late")
+
+    def test_price_source_of_the_same_pull_request_is_in_time(self) -> None:
+        self.one_pull_request("source")
+
+    def test_price_source_of_a_later_pull_request_is_late(self) -> None:
+        self.two_pull_requests("source", "price_source_late")
+
+    def test_help_says_what_a_revocation_covers(self) -> None:
+        text = " ".join(vba.build_arg_parser().format_help().split())
+        self.assertIn("names the path only", text)
 
 
 if __name__ == "__main__":

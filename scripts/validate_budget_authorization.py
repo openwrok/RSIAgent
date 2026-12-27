@@ -87,6 +87,8 @@ FLAGSHIP_TIER = (4_000_000, 20_000_000)
 C_CAP_ARM_RUNS = 480  # plan2:D-79 F2(b) (ii)
 C_CAP_STEP_USD_MICROS = 100_000
 
+FLAGSHIP_MANIFEST_PATH = "governance/plan2-manifest.json"
+FLAGSHIP_MANIFEST_KEY = "budget_flagship_lines"
 PRICE_SNAPSHOT_DIR = "eval/price-snapshots"
 CAPS_SCHEMA = "rsia.gate0_caps.v1"
 CAPS_KEYS = frozenset(
@@ -2235,7 +2237,8 @@ def verify_file_git_commit(
 
     log_proc = _run_git(
         git_root,
-        ["log", "-n", "1", "--format=%H%n%ct", target_commit, "--", rel_posix],
+        # The commit of the first-parent chain that brought the file, not one inside a branch.
+        ["log", "--first-parent", "-n", "1", "--format=%H%n%ct", target_commit, "--", rel_posix],
         env=env,
     )
     if log_proc.returncode != 0:
@@ -2551,6 +2554,93 @@ def _series_record_errors(
     return errors, recomputed, bool(files)
 
 
+def load_flagship_lines(
+    repo_root: Path, commit: str | None, *, source: str | None = None
+) -> tuple[frozenset[str], list[dict[str, Any]]]:
+    """Lines whose flagship cap the plan2 manifest enables (plan2:RV-97).
+
+    With a commit, its bytes are used and only after the owner approval check passes.
+    Without one (offline), the working-tree list is read and no approval is checked;
+    the result then says so.
+    """
+    if commit is not None:
+        rev = _run_git(repo_root, ["rev-parse", "--verify", f"{commit}^{{commit}}"])
+        if commit.startswith("-") or rev.returncode != 0:
+            return frozenset(), []
+        resolved = rev.stdout.decode("ascii", errors="replace").strip()
+        raw = _git_blob(repo_root, resolved, FLAGSHIP_MANIFEST_PATH)
+        if raw is None:
+            return frozenset(), []
+        try:
+            owner_approval.verify_file(repo_root, resolved, FLAGSHIP_MANIFEST_PATH)
+        except owner_approval.ApprovalError as exc:
+            return frozenset(), [_error(exc.code, f"{FLAGSHIP_MANIFEST_PATH}: {exc.message}", source=source)]
+    try:
+        if commit is None:
+            raw = _read_repo_file(repo_root, FLAGSHIP_MANIFEST_PATH)
+            if raw is None:
+                return frozenset(), []
+        data = parse_strict_json(raw)
+        lines = data.get(FLAGSHIP_MANIFEST_KEY, []) if isinstance(data, dict) else None
+        if (
+            not isinstance(lines, list)
+            or not all(type(line) is str and line in FLAGSHIP_LINES for line in lines)
+            or len(set(lines)) != len(lines)
+        ):
+            raise ValueError(f"{FLAGSHIP_MANIFEST_KEY} must list distinct lines among {sorted(FLAGSHIP_LINES)}")
+    except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+        return frozenset(), [_error("invalid_flagship_manifest", str(exc), source=source)]
+    return frozenset(lines), []
+
+
+def _needs_flagship(doc: Mapping[str, Any], price_snapshots: Mapping[str, tuple[int, int]]) -> bool:
+    """True when a file only passes if the flagship cap is enabled for its line."""
+    line, sha = doc.get("budget_line"), doc.get("price_snapshot_sha256")
+    if type(line) is not str or line not in FLAGSHIP_LINES or type(sha) is not str:
+        return False
+    if price_snapshots.get(sha) != FLAGSHIP_TIER:
+        return False
+    amounts = [
+        doc.get(key)
+        for key in ("limit_usd_micros", "prior_settled_usd_micros", "prior_open_reserve_usd_micros")
+    ]
+    total = sum(v for v in amounts if is_exact_int(v) and v > 0)
+    return total > BUDGET_LINE_RULES[line].cap_usd_micros
+
+
+def _apply_superseded_approval(
+    file_results: Sequence[dict[str, Any]],
+    entries: Sequence[tuple[str, Any]],
+    approval_errors: Mapping[str, list[dict[str, Any]]],
+    named: set[str],
+) -> None:
+    """Report, rather than fail on, the revocation of a superseded file.
+
+    A named file needs the file that superseded it to be named in the same run; an
+    unnamed earlier file of a series is read against the whole series. For such
+    a revoked file the two order-of-commit faults are reported with it: it can no
+    longer be corrected in place. Every other approval fault of a superseded file
+    fails like that of any file.
+    """
+    docs = dict(entries)
+    released = [r["path"] for r in file_results if r["effective"] is True and r["path"] in docs]
+    effective = {_series_key(docs[path]) for path in released}
+    effective_named = {_series_key(docs[path]) for path in released if path in named}
+    for result in file_results:
+        found = approval_errors.get(result["path"])
+        if not found:
+            continue
+        current = effective_named if result["path"] in named else effective
+        if result["effective"] is False and _series_key(docs[result["path"]]) in current:
+            moot = ("authorized_at_after_commit", "price_source_late")
+            result["superseded_approval"] = found + [e for e in result["errors"] if e["code"] in moot]
+            result["errors"] = [e for e in result["errors"] if e["code"] not in moot]
+            result["valid"] = not result["errors"]
+        else:
+            result["errors"].extend(found)
+            result["valid"] = False
+
+
 def _annotate_series(
     entries: Sequence[tuple[str, Any]],
     file_results: list[dict[str, Any]],
@@ -2587,10 +2677,6 @@ def _annotate_series(
             )
 
 
-def _is_approval_code(code: str) -> bool:
-    return code.startswith("approval_") or code == "authorized_at_after_approval"
-
-
 def _inherit_member_errors(
     docs: Mapping[str, Any], file_results: Sequence[dict[str, Any]], named: set[str]
 ) -> None:
@@ -2611,14 +2697,13 @@ def _inherit_member_errors(
             result["errors"].extend(
                 {**e, "source": result["path"], "message": f"{member}: {e['message']}"}
                 for e in errors
-                # Approval is read on the named files only.
-                if e["code"] != "superseded_authorization" and not _is_approval_code(e["code"])
+                if e["code"] != "superseded_authorization"
             )
         result["valid"] = not result["errors"]
 
 
 def _list_not_checked(
-    result: dict[str, Any], *, git_checked: bool, records_read: bool = False
+    result: dict[str, Any], *, git_checked: bool, records_read: bool = False, manifest: str | None = None
 ) -> None:
     """Name what this result does not vouch for."""
     line = result["budget_line"]
@@ -2630,7 +2715,8 @@ def _list_not_checked(
     found = ["approval_presence", "spend_against_limits"]
     if not git_checked or git_info is None:
         found.append("git_commit_binding")
-    if git_info is None or git_info.get("approval") is None:
+    # A reported revocation is an approval comment that was read.
+    if (git_info is None or git_info.get("approval") is None) and not result["superseded_approval"]:
         found.append("approval_comment")
     if rule.requires_exec_profile:
         found.append("exec_profile_sha256")
@@ -2639,8 +2725,8 @@ def _list_not_checked(
             found.append("price_snapshot")
         elif rule.requires_registration_id and result["price_snapshot"] == "matched_repository":
             found.append("registration_tag_approval")
-    if rule.flagship_cap_usd_micros is not None:
-        found.append("flagship_manifest")
+    if rule.flagship_cap_usd_micros is not None and manifest != "approved":
+        found.append("flagship_manifest" if manifest is None else "flagship_manifest_approval")
     if line in GATE0_BUDGET_LINES:
         found.append(
             "caps_file_authenticity" if result["c_cap_check"] in ("passed", "exceeds_main") else "c_cap"
@@ -2691,6 +2777,7 @@ def _build_entry_summary(
         "prior_totals_source": None,
         "price_snapshot": price_status,
         "c_cap_check": None,
+        "superseded_approval": None,
         "limit_usd_micros": limit_val if is_exact_int(limit_val) else None,
         "canonical_path": canonical,
         "git_commit": git_info,
@@ -2941,6 +3028,9 @@ def validate_files(
     git_infos: dict[str, dict[str, Any] | None] = {}
     canonical_checks: list[tuple[str, str, dict[str, Any]]] = []
     repository_digests: set[str] = set()
+    approval_errors: dict[str, list[dict[str, Any]]] = {}
+    flagship: tuple[frozenset[str], list[dict[str, Any]]] | None = None
+    manifest_state: dict[str, str] = {}
 
     for target in targets:
         fpath, label, rel_posix, errors, raw_bytes, sha256_hex, doc = (
@@ -2950,7 +3040,7 @@ def validate_files(
         price_status: str | None = None
 
         if doc is not None:
-            flagship_lines: frozenset[str] = frozenset()  # no cap above the line table is enabled
+            flagship_lines: frozenset[str] = frozenset()
             registrations: dict[str, Any] = {}
             prices: Mapping[str, tuple[int, int]] = supplied
             price_source: str | None = None
@@ -2988,6 +3078,21 @@ def validate_files(
                         errors.append(_error("unsafe_path", str(exc), source=label))
                     except (UnicodeDecodeError, ValueError, TypeError) as exc:
                         errors.append(_error("invalid_registration_file", str(exc), source=label))
+            if isinstance(doc, dict) and _needs_flagship(doc, prices) and not have_repository:
+                errors.append(
+                    _error(
+                        "flagship_manifest_unavailable",
+                        f"the flagship cap needs {FLAGSHIP_MANIFEST_PATH}, which is read only under "
+                        "--repo-root; pass --repo-root",
+                        source=label,
+                    )
+                )
+            elif isinstance(doc, dict) and _needs_flagship(doc, prices):
+                if flagship is None:
+                    flagship = load_flagship_lines(base_root, commit)
+                flagship_lines = flagship[0]
+                errors.extend(dict(err, source=label) for err in flagship[1])
+                manifest_state[label] = "approved" if commit is not None and not flagship[1] else "unapproved"
             errors.extend(
                 validate_authorization_document(
                     doc,
@@ -3026,7 +3131,13 @@ def validate_files(
                     commit_ref=commit_ref,
                     source=label,
                 )
-                errors.extend(git_errors)
+                # A revocation is held back until it is known which files are superseded.
+                held = [e for e in git_errors if e["code"] == "approval_revoked"]
+                errors.extend(e for e in git_errors if e not in held)
+                if git_info is not None:
+                    approval_errors[label] = held
+                else:
+                    errors.extend(held)
                 git_infos[label] = git_info
                 # The price source was in place when the authorization was committed.
                 if git_info is not None and price_status == "matched_repository":
@@ -3206,6 +3317,7 @@ def validate_files(
     _annotate_series(
         parsed_entries, file_results, recomputed, placed=placed, outsiders=outsiders
     )
+    _apply_superseded_approval(file_results, parsed_entries, approval_errors, named)
     # A superseded file checked without the file that releases money now must not exit 0.
     docs = dict(parsed_entries)
     current = {
@@ -3228,7 +3340,10 @@ def validate_files(
     file_results = [r for r in file_results if r["path"] in named]
     for result in file_results:
         _list_not_checked(
-            result, git_checked=verify_git_commit, records_read=result["path"] in records_read
+            result,
+            git_checked=verify_git_commit,
+            records_read=result["path"] in records_read,
+            manifest=manifest_state.get(result["path"]),
         )
         # An older commit, or one main does not have, cannot say what releases money now.
         at_head = history is not None and history["commit_is_main_head"]
@@ -3419,7 +3534,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--verify-git-commit",
         action="store_true",
-        help="Fail-closed check that each file is cleanly tracked, approved by the owner's GitHub comment, with authorized_at_utc <= commit and approval times. The commit must be on the first-parent chain of --main-ref; a shallow clone is refused, and so is a budget line one of whose authorization files that chain changes, deletes or renames.",
+        help="Fail-closed check that each file is cleanly tracked and each effective file is approved by the owner's GitHub comment (a superseded file checked together with the effective one may instead be revoked; that is reported in superseded_approval; a revocation names the path only, not the content, and that a revoked file is not rewritten rests on the history rule), with authorized_at_utc <= commit and approval times. The commit must be on the first-parent chain of --main-ref; a shallow clone is refused, and so is a budget line one of whose authorization files that chain changes, deletes or renames.",
     )
     parser.add_argument(
         "--main-ref",
