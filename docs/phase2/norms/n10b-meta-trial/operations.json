@@ -40,8 +40,9 @@
         "plan2:D-112"
       ],
       "common_order": [
+        "role_and_strict_parse",
         "replay",
-        "role_format",
+        "format_values",
         "instance_if_listed",
         "trial_exists_except_open_trial",
         "trial_stopped",
@@ -51,8 +52,9 @@
       "actions": {
         "open_trial": {
           "order": [
+            "role_and_strict_parse",
             "replay",
-            "role_format",
+            "format_values",
             "instance",
             "existing_trial",
             "sampling_record",
@@ -151,8 +153,9 @@
         },
         "open_world": {
           "order": [
+            "role_and_strict_parse",
             "replay",
-            "role_format",
+            "format_values",
             "instance",
             "trial_exists",
             "trial_stopped",
@@ -303,8 +306,9 @@
         },
         "register_improver": {
           "order": [
+            "role_and_strict_parse",
             "replay",
-            "role_format",
+            "format_values",
             "trial_exists",
             "trial_stopped",
             "world_of_trial",
@@ -354,8 +358,9 @@
         },
         "run_holdout": {
           "order": [
+            "role_and_strict_parse",
             "replay",
-            "role_format",
+            "format_values",
             "instance",
             "trial_exists",
             "trial_stopped",
@@ -468,8 +473,9 @@
         },
         "read_holdout": {
           "order": [
+            "role_and_strict_parse",
             "replay",
-            "role_format",
+            "format_values",
             "trial_exists",
             "read_condition"
           ],
@@ -498,8 +504,9 @@
         },
         "stop_trial": {
           "order": [
+            "role_and_strict_parse",
             "replay",
-            "role_format",
+            "format_values",
             "trial_exists",
             "trial_stopped"
           ],
@@ -556,8 +563,9 @@
         "plan2:D-123"
       ],
       "order": [
+        "role_and_strict_parse",
         "replay",
-        "role_format_world",
+        "format_values_and_world",
         "trial_stopped",
         "instance",
         "depth_and_group_limit",

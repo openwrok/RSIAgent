@@ -1,0 +1,387 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "rsia.budget_ledger_readout.v1",
+  "x-anchors": [
+    "plan2:D-121",
+    "plan2:D-79"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "budget_line",
+    "authorization_seq",
+    "authorization_sha256",
+    "read_at_utc",
+    "roots",
+    "settled_usd_micros",
+    "open_reserve_usd_micros"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.budget_ledger_readout.v1"
+    },
+    "budget_line": {
+      "enum": [
+        "B-10",
+        "B-13",
+        "B-14"
+      ]
+    },
+    "authorization_seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "authorization_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+      "maxLength": 64
+    },
+    "read_at_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z(?![\\s\\S])",
+      "maxLength": 20
+    },
+    "roots": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 12,
+      "items": {
+        "$ref": "#/$defs/root"
+      }
+    },
+    "settled_usd_micros": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "open_reserve_usd_micros": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "budget_line"
+        ],
+        "properties": {
+          "budget_line": {
+            "const": "B-14"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "roots": {
+            "anyOf": [
+              {
+                "minItems": 12,
+                "maxItems": 12
+              },
+              {
+                "minItems": 4,
+                "maxItems": 4
+              }
+            ],
+            "items": {
+              "properties": {
+                "open_calls": {
+                  "items": {
+                    "properties": {
+                      "call_id": {
+                        "not": {
+                          "type": "string",
+                          "pattern": "^mh-"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "roots": {
+            "maxItems": 1
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "root": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "billing_scope",
+        "basis",
+        "unreadable_reason",
+        "full_limit_counted_micros",
+        "ledger",
+        "as_of_ms",
+        "root_budget_id",
+        "currency",
+        "pricing_version",
+        "total_limit_micros",
+        "per_call_cap_micros",
+        "spent_micros",
+        "reserved_micros",
+        "stopped",
+        "limit_amend_count",
+        "open_calls_anchor",
+        "open_calls"
+      ],
+      "properties": {
+        "billing_scope": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:-]{1,128}(?![\\s\\S])",
+          "maxLength": 128,
+          "not": {
+            "pattern": "^smoke:"
+          }
+        },
+        "basis": {
+          "enum": [
+            "ledger",
+            "full_limit"
+          ]
+        },
+        "unreadable_reason": {},
+        "full_limit_counted_micros": {},
+        "ledger": {},
+        "as_of_ms": {},
+        "root_budget_id": {},
+        "currency": {},
+        "pricing_version": {},
+        "total_limit_micros": {},
+        "per_call_cap_micros": {},
+        "spent_micros": {},
+        "reserved_micros": {},
+        "stopped": {},
+        "limit_amend_count": {},
+        "open_calls_anchor": {},
+        "open_calls": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "call_id",
+              "state",
+              "reserved_micros",
+              "actual_cost_micros"
+            ],
+            "properties": {
+              "call_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "enum": [
+                  "reserved",
+                  "dispatched",
+                  "uncertain",
+                  "finalized"
+                ]
+              },
+              "reserved_micros": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "actual_cost_micros": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "basis"
+            ],
+            "properties": {
+              "basis": {
+                "const": "ledger"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unreadable_reason": {
+                "type": "null"
+              },
+              "full_limit_counted_micros": {
+                "type": "null"
+              },
+              "ledger": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "namespace",
+                  "engine_git_sha",
+                  "audit_genesis_digest"
+                ],
+                "properties": {
+                  "namespace": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "engine_git_sha": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "audit_genesis_digest": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+                        "maxLength": 64
+                      }
+                    ]
+                  }
+                }
+              },
+              "as_of_ms": {
+                "type": "integer"
+              },
+              "root_budget_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "currency": {
+                "const": "USD"
+              },
+              "pricing_version": {
+                "type": "string",
+                "minLength": 1
+              },
+              "total_limit_micros": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "per_call_cap_micros": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "spent_micros": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "reserved_micros": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "stopped": {
+                "const": true
+              },
+              "limit_amend_count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "open_calls_anchor": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "unreadable_reason": {
+                "type": "string",
+                "minLength": 1
+              },
+              "full_limit_counted_micros": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "ledger": {
+                "type": "null"
+              },
+              "as_of_ms": {
+                "type": "null"
+              },
+              "root_budget_id": {
+                "type": "null"
+              },
+              "currency": {
+                "type": "null"
+              },
+              "pricing_version": {
+                "type": "null"
+              },
+              "total_limit_micros": {
+                "type": "null"
+              },
+              "per_call_cap_micros": {
+                "type": "null"
+              },
+              "spent_micros": {
+                "type": "null"
+              },
+              "reserved_micros": {
+                "type": "null"
+              },
+              "stopped": {
+                "type": "null"
+              },
+              "limit_amend_count": {
+                "type": "null"
+              },
+              "open_calls_anchor": {
+                "type": "null"
+              },
+              "open_calls": {
+                "type": "array",
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "x-file": "ledger-readout-s<k>.json",
+  "x-dir": "reports/budget/<budget_line>/",
+  "x-note": "k 为被读那一份授权的序号；每份授权至多一个；由脚本读出生成，入库后不改",
+  "x-sources": [
+    "view.budget.summary（带 billing_scope）",
+    "budget.calls.list_open（逐页读完，anchor 一致）"
+  ],
+  "x-semantic-rules": [
+    "roots 与该份授权所列计费域一一对应，不多不少不重复；不读、不列 smoke 根",
+    "同一计费域不出现在两份读数里",
+    "authorization_sha256 = 对授权文件原始字节算 SHA-256；budget_line、authorization_seq 与路径一致",
+    "ledger 项：reserved、dispatched、uncertain 三态 reserved_micros 之和 = 根的 reserved_micros",
+    "ledger 项：非 null 的 call_id 不重复",
+    "G = 授权给该计费域的上限 − total_limit_micros，G 须 ≥0",
+    "已结算 = Σ spent_micros，超过授权上限也照实数",
+    "未决 = Σ 三态 max(reserved_micros, actual_cost_micros 或 reserved_micros) + min(G, limit_amend_count × smoke_per_call_cap)",
+    "smoke_per_call_cap 是单次烟测调用的上限，由实现按 plan2:D-121 注入；本 Schema 不含其数值，向量的 smoke_cap_usd_micros 是占位值",
+    "full_limit 项：只在裁决认定读不出后使用；计入已结算 0、未决 full_limit_counted_micros",
+    "full_limit 项：full_limit_counted_micros 不低于授权给该计费域的上限；校验结果列出该计费域与裁决编号",
+    "文件中两个合计 = 按上述重算值",
+    "下一份授权的两项累计额 = 以前各份读数两个合计之和（更正份与被更正份算一份，取最后一份的读数）",
+    "read_at_utc 须早于或等于下一份的 authorized_at_utc；读数先于下一份授权或与它同一提交入库，之后字节冻结",
+    "缺读数或任一项不成立：下一份授权无效，不得记为通过或未核",
+    "序列仅含一份授权时免读数"
+  ]
+}
