@@ -86,6 +86,7 @@ PYTHON_PATHS = (
     'scripts/test_non_rust_delivery.py',
     'scripts/test_owner_approval.py',
     'scripts/test_plan2_independent_review.py',
+    'scripts/test_pool_digest.py',
     'scripts/test_restore_backup.py',
     'scripts/test_sampler_sha256_rank.py',
     'scripts/test_signflip_descriptive.py',
