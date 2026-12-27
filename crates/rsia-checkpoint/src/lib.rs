@@ -7,13 +7,14 @@
 //!
 //! The contained program can write the worktree and everything in `.git`, so
 //! neither is believed, and neither holds anything of the tool's. Files are
-//! staged under a Git directory made in a private temporary directory, into an
+//! staged under a Git directory made in the state directory, into an
 //! empty index, with no attribute applied: the tree holds the bytes on disk and
 //! nothing the repository configures runs. What the later steps go by (the
 //! `pre` tree id, ignore rules, file system settings) is recorded by
-//! `capture-pre` in a state directory outside the repository. Every process
-//! able to write the worktree should have ended before a capture. Git 2.41 or
-//! later is required.
+//! `capture-pre` there too. The state directory is outside the repository; the
+//! caller keeps it out of the contained program's reach. Every process able to
+//! write the worktree should have ended before a capture. Git 2.41 or later is
+//! required.
 //!
 //! `rollback` puts the worktree back to the `pre` tree of a turn.
 //!
@@ -39,7 +40,7 @@ mod rollback;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use private::{Record, Rules, Scratch, outside, require_git, state_dir, verify_objects};
+use private::{Record, Rules, Scratch, require_git, state_dir, temporary_root, verify_objects};
 
 const MAX_PATCH_BYTES: usize = 1_048_576;
 
@@ -294,7 +295,10 @@ struct Worktree {
     top: PathBuf,
     /// Directories the contained program writes.
     contained: Vec<PathBuf>,
+    state: PathBuf,
     scratch_root: PathBuf,
+    /// Held while anything under `scratch_root` is in use.
+    _in_use: fs::File,
     filters_disabled: usize,
 }
 
@@ -318,14 +322,17 @@ fn open_worktree(dir: &OsStr) -> Result<Worktree, Failure> {
     let git_dir = path(&["rev-parse", "--absolute-git-dir"])?;
     let common = top.join(path(&["rev-parse", "--git-common-dir"])?);
     let contained = vec![top.clone(), git_dir, common];
-    let scratch_root = outside(&std::env::temp_dir(), &borrowed(&contained))?;
+    let state = state_dir(&top, &borrowed(&contained))?;
+    let (scratch_root, in_use) = temporary_root(&state)?;
     let filters_disabled = empty_repository_commands(&top)?;
     Ok(Worktree {
         filters_disabled,
         git: Git::at(&top),
         top,
         contained,
+        state,
         scratch_root,
+        _in_use: in_use,
     })
 }
 
@@ -522,8 +529,7 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
     if phase == "post" && !exists(&format!("{base}/pre"))? {
         return Err(fail(12, format!("{base}/pre does not exist")));
     }
-    let state = state_dir(&worktree.top, &borrowed(&worktree.contained))?;
-    let recorded = Record::path(&state, &base);
+    let recorded = Record::path(&worktree.state, &base);
     let before = match phase {
         "pre" => None,
         _ => Some(

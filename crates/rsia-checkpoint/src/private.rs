@@ -61,12 +61,14 @@ pub(super) fn outside(dir: &Path, contained: &[&Path]) -> Result<PathBuf, Failur
     Ok(resolved)
 }
 
+const PREFIX: &str = "rsia-checkpoint-";
+
 /// A new directory only this user can enter, removed when dropped.
 pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Scratch {
     pub(super) fn new(root: &Path) -> Result<Scratch, Failure> {
-        let path = root.join(format!("rsia-checkpoint-{}", random_name()?));
+        let path = root.join(format!("{PREFIX}{}", random_name()?));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
@@ -127,6 +129,66 @@ pub(super) fn state_dir(top: &Path, contained: &[&Path]) -> Result<PathBuf, Fail
     outside(&dir, contained)
 }
 
+/// Where the temporary directories of one worktree's runs are made: under its
+/// state directory, the one place that has to be out of the contained program's
+/// reach. What a killed run left there is removed when no run is under way. The
+/// lock is to be held for as long as the directory is used.
+pub(super) fn temporary_root(state: &Path) -> Result<(PathBuf, fs::File), Failure> {
+    let root = state.join("tmp");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .map_err(io)?;
+    let owner = fs::metadata(state).map_err(io)?.uid();
+    let found = fs::symlink_metadata(&root).map_err(io)?;
+    if !found.is_dir() || found.uid() != owner || found.mode() & 0o077 != 0 {
+        return Err(fail(
+            1,
+            format!(
+                "{} must be a directory of this user, mode 0700",
+                root.display()
+            ),
+        ));
+    }
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("lock"))
+        .map_err(io)?;
+    // Every run holds the lock shared: taking it alone means none is under way.
+    if lock.try_lock().is_ok() {
+        for entry in fs::read_dir(&root).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let name = entry.file_name();
+            let ours = name
+                .to_str()
+                .and_then(|n| n.strip_prefix(PREFIX))
+                .is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()));
+            let found = fs::symlink_metadata(entry.path()).map_err(io)?;
+            if ours && found.is_dir() && found.uid() == owner {
+                fs::remove_dir_all(entry.path()).map_err(io)?;
+            }
+        }
+        lock.unlock().map_err(io)?;
+    }
+    lock.lock_shared().map_err(io)?;
+    Ok((root, lock))
+}
+
+/// Whether the file system of the worktree takes names that differ in case for
+/// one, found without writing: `.git` answers to another spelling. A second
+/// entry made to answer has a name Git refuses to stage.
+fn folds_case(top: &Path) -> bool {
+    let id = |name: &str| {
+        fs::symlink_metadata(top.join(name))
+            .ok()
+            .map(|m| (m.dev(), m.ino()))
+    };
+    id(".git").is_some() && id(".git") == id(".GIT")
+}
+
 /// What Git is told about a repository, in place of what `.git` says.
 #[derive(Clone)]
 pub(super) struct Rules {
@@ -150,8 +212,10 @@ impl Rules {
                 value
             }))
         };
-        let mut core = String::new();
-        for key in ["filemode", "symlinks", "ignorecase", "precomposeunicode"] {
+        // Whether executable bits and case count is not the repository's to
+        // say: either could hide a change.
+        let mut core = format!("\tfilemode = true\n\tignorecase = {}\n", folds_case(top));
+        for key in ["symlinks", "precomposeunicode"] {
             if let Some(value) = value("--type=bool", &format!("core.{key}"))? {
                 core.push_str(&format!("\t{key} = {}\n", String::from_utf8_lossy(&value)));
             }

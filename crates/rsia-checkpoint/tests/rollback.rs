@@ -657,3 +657,18 @@ fn a_rewritten_object_is_not_written_back() {
     assert_eq!(code, 14, "{out}");
     assert_eq!(repo.untouched(), before);
 }
+
+#[test]
+fn a_turn_is_undone_whatever_the_repository_says_about_names_and_modes() {
+    let repo = Repo::new();
+    repo.git(&["config", "core.ignorecase", "true"]);
+    repo.git(&["config", "core.filemode", "false"]);
+    let start = repo.untouched();
+    let turn = repo.turn(|r| {
+        r.write("A.TXT", b"by the turn\n");
+        fs::set_permissions(r.root.join("a.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+    });
+    let (code, out) = repo.rollback(&turn);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(repo.untouched(), start);
+}

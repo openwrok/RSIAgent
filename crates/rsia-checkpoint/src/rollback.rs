@@ -30,7 +30,7 @@ use std::process::Stdio;
 
 use serde_json::{Value, json};
 
-use super::private::{Record, Scratch, outside, state_dir, verify_objects, write_new};
+use super::private::{Record, Scratch, outside, verify_objects, write_new};
 use super::{
     Failure, Git, Options, Report, Snapshot, Worktree, borrowed, differing_objects, fail, io,
     open_worktree, records, snapshot,
@@ -120,7 +120,7 @@ pub(super) fn rollback(options: &Options) -> Result<Report, Failure> {
     let request = Request::parse(options)?;
     let worktree = open_worktree(options.raw("--worktree")?)?;
     let git = &worktree.git;
-    let state = state_dir(&worktree.top, &borrowed(&worktree.contained))?;
+    let state = &worktree.state;
 
     // Held until the process ends, however it ends.
     let lock = fs::File::options()
@@ -134,7 +134,7 @@ pub(super) fn rollback(options: &Options) -> Result<Report, Failure> {
     }
 
     let base = request.pre_ref.trim_end_matches("/pre");
-    let recorded = Record::path(&state, base);
+    let recorded = Record::path(state, base);
     let record = Record::load(&recorded)?
         .ok_or_else(|| refuse(format!("there is no record of {base}/pre")))?;
     let tree_of = |name: &str| -> Result<String, Failure> {
@@ -226,7 +226,7 @@ pub(super) fn rollback(options: &Options) -> Result<Report, Failure> {
     }
 
     let plan = Plan::new(&worktree, &now, &record, &pre, changes)?;
-    let staging = staging_directory(&worktree, &state)?;
+    let staging = staging_directory(&worktree)?;
     let applied = plan.stage(&worktree, own, &staging.0).and_then(|staged| {
         if !resuming {
             let entry = json!({ "run": run, "staging": staging.0.to_str() });
@@ -264,12 +264,12 @@ pub(super) fn rollback(options: &Options) -> Result<Report, Failure> {
 }
 
 /// A private directory on the worktree's file system, so that what is in it can
-/// be moved into place: in the state directory, or else beside the worktree.
-fn staging_directory(worktree: &Worktree, state: &Path) -> Result<Scratch, Failure> {
+/// be moved into place: under the state directory, or else beside the worktree.
+fn staging_directory(worktree: &Worktree) -> Result<Scratch, Failure> {
     let device = |path: &Path| fs::metadata(path).map(|m| m.dev()).map_err(io);
     let top = device(&worktree.top)?;
-    if device(state)? == top {
-        return Scratch::new(state);
+    if device(&worktree.scratch_root)? == top {
+        return Scratch::new(&worktree.scratch_root);
     }
     let beside = worktree
         .top
@@ -787,7 +787,8 @@ impl Plan {
             // It may be gone already, or its place taken back by the pre tree;
             // the directories it emptied may still be there after a kill.
             if inside(&worktree.top, path)?.is_some_and(|m| !m.is_dir()) {
-                if content(&at(path))? != expected(&staged[path].post)? {
+                let post = expected(&staged[path].post)?;
+                if content(&at(path))? != post {
                     return Err(moved(path));
                 }
                 fs::remove_file(at(path)).map_err(io)?;
@@ -830,11 +831,12 @@ impl Plan {
             let Some(source) = &copies.pre else {
                 return Err(fail(1, "nothing was staged"));
             };
+            let (pre, post) = (content(source)?, expected(&copies.post)?);
             let found = content(&target)?;
-            if found.is_some() && found == content(source)? {
+            if found.is_some() && found == pre {
                 continue;
             }
-            if found != expected(&copies.post)? {
+            if found != post {
                 return Err(moved(path));
             }
             if found.is_some() {
