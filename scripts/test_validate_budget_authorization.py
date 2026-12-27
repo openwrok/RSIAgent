@@ -1608,7 +1608,7 @@ class ReauthorizationTests(_RepoCase):
         self.b05_series(self.GOOD_ROWS)
         report = self.assert_accepted()
         effective = {e["authorization_seq"]: e["effective"] for e in report["files"]}
-        self.assertEqual(effective, {1: False, 2: True})
+        self.assertEqual(effective, {1: False, 2: None})  # offline releases nothing
         sources = {e["authorization_seq"]: e["prior_totals_source"] for e in report["files"]}
         self.assertEqual(sources, {1: "first", 2: "dispatch_records"})
 
@@ -2168,7 +2168,7 @@ class RulingDefectTests(_RepoCase):
         newest = self.root / "eval/budget/budget-auth-a1-gold-s2.json"
         code, report = self.scan(str(newest))
         self.assertEqual(code, 0, report)
-        self.assertIs(report["files"][0]["effective"], True)
+        self.assertIsNone(report["files"][0]["effective"])  # not False, but offline cannot say True
         self.assertEqual(report["files"][0]["prior_totals_source"], "dispatch_records")
         report = vba.validate_files([first], price_snapshots=OLD_SNAPSHOTS)
         self.assertIsNone(report["files"][0]["effective"])
@@ -2255,7 +2255,8 @@ class RulingDefectTests(_RepoCase):
         return first, second, caps
 
     def effective_entry(self, report: dict) -> dict:
-        return next(e for e in report["files"] if e["effective"])
+        # Offline, the newest file is the one not ruled out.
+        return next(e for e in report["files"] if e["effective"] is not False)
 
     def test_defect_07_caps_are_not_applied_to_a_superseded_file(self) -> None:
         first, second, caps = self.b01_renewal_with_caps(900_000)
@@ -2408,7 +2409,7 @@ class RepositoryWideTests(_RepoCase):
         self.assertIsNone(report["files"][0]["effective"])
         self.assertIn("effective", report["files"][0]["not_checked"])
         _, report = self.scan(str(forged), str(first))
-        self.assertIs(self.entry(report, self.FIRST)["effective"], True)
+        self.assertIsNone(self.entry(report, self.FIRST)["effective"])  # not superseded by the outsider
         inside = write_json(self.root / "drafts/a.json", make_valid_doc("B-05"))
         first.unlink()
         _, report = self.scan(str(inside))
@@ -3647,7 +3648,7 @@ class CorrectionAndRerunTests(_LedgerCase):
         self.rerun_series(spent=room)
         report = self.assert_accepted()
         newest = next(e for e in report["files"] if e["authorization_seq"] == 2)
-        self.assertIs(newest["effective"], True)
+        self.assertIsNone(newest["effective"])
         self.rerun_series(spent=room + 1)
         self.assert_rejected("cumulative_cap")
 
@@ -3791,10 +3792,52 @@ class EffectiveFileTests(_RepoCase):
         self.commit()
         return github
 
-    def test_a_silent_newer_file_still_supersedes(self) -> None:
+    def only_entry(self, report: dict) -> dict:
+        self.assertEqual(len(report["files"]), 1)
+        return report["files"][0]
+
+    def test_a_silent_newer_file_stops_the_approved_one(self) -> None:
         github = self.b05()
+        first = str(self.root / self.FIRST)
         self.say(github, ("approve", self.FIRST))
-        self.assert_rejected("superseded_authorization", self.VERIFY, str(self.root / self.FIRST))
+        report = self.assert_rejected("successor_on_main", self.VERIFY, first)
+        entry = self.only_entry(report)
+        self.assertEqual(self.codes(report), {"successor_on_main"})
+        self.assertIs(entry["effective"], True)
+        self.assertEqual(entry["unapproved_successors"], [self.SECOND])
+        self.assertIn("deleted_approval_comments", entry["not_checked"])
+        newest = str(self.root / self.SECOND)
+        report = self.assert_rejected("approval_missing", self.VERIFY, newest)
+        self.assertNotIn("successor_on_main", self.codes(report))
+        self.assertIn("earlier_dispatch_after_totals", self.only_entry(report)["not_checked"])
+        self.say(github, ("approve", self.FIRST), ("approve", self.SECOND))
+        self.assert_accepted(self.VERIFY, newest)
+        self.assert_rejected("superseded_authorization", self.VERIFY, first)
+
+    def test_two_unapproved_files_do_not_supersede_each_other(self) -> None:
+        github = self.b05()
+        write_json(self.root / "eval/budget/budget-auth-a1-gold-s3.json",
+                   self.renew(self.root / self.SECOND, "B-05", 3, settled=0, limit_usd_micros=1_000_000))
+        self.commit()
+        self.say(github, ("approve", self.FIRST))
+        report = self.assert_rejected("approval_missing", self.VERIFY, str(self.root / self.SECOND))
+        self.assertNotIn("superseded_authorization", self.codes(report))
+
+    def test_a_deleted_approval_does_not_bring_the_older_file_back(self) -> None:
+        github = self.b05()
+        self.records("reports/budget/B-05", [row(2, 90)])
+        self.commit()
+        self.say(github, ("approve", self.FIRST))
+        self.assert_rejected("successor_on_main", self.VERIFY, str(self.root / self.FIRST))
+
+    def test_a_third_file_replaces_a_never_approved_second(self) -> None:
+        github = self.b05()
+        second = self.root / self.SECOND
+        third = "eval/budget/budget-auth-a1-gold-s3.json"
+        write_json(self.root / third, self.renew(second, "B-05", 3, settled=0, limit_usd_micros=1_000_000))
+        self.commit()
+        self.say(github, ("approve", self.FIRST), ("revoke", self.SECOND), ("approve", third))
+        self.assert_accepted(self.VERIFY, str(self.root / third))
 
     def test_revoked_newest_does_not_bring_the_older_back(self) -> None:
         github = self.b05()
@@ -3808,6 +3851,35 @@ class EffectiveFileTests(_RepoCase):
         self.say(github, ("approve", self.FIRST))
         github.comments.append(comment(f"please cancel {self.SECOND}", 9, "2027-07-09T00:00:00Z"))
         self.assert_rejected("superseded_authorization", self.VERIFY, str(self.root / self.FIRST))
+
+    def test_engine_file_that_was_read_does_not_stay(self) -> None:
+        github = self.git_repo(None)
+        first = self.put(make_valid_doc("B-10", billing_scope="a3:e1", limit_usd_micros=100))
+        self.put(self.renew(first, "B-10", 2, settled=0, billing_scope="a3:e2", limit_usd_micros=100))
+        self.reading_of(first)
+        self.commit()
+        rel = "eval/budget/budget-auth-a3-engine.json"
+        self.say(github, ("approve", rel))
+        self.assert_rejected("superseded_authorization", self.VERIFY, str(self.root / rel))
+
+    def reading_of(self, first: Path) -> None:
+        write_json(self.root / "reports/budget/B-10/ledger-readout-s1.json", {
+            "schema": "rsia.budget_ledger_readout.v1", "budget_line": "B-10", "authorization_seq": 1,
+            "authorization_sha256": hashlib.sha256(first.read_bytes()).hexdigest(), "read_at_utc": DEFAULT_TS,
+            "roots": [ledger_root("a3:e1", 100)], "settled_usd_micros": 0, "open_reserve_usd_micros": 0})
+
+    def test_only_a_run_that_read_an_approval_says_a_file_is_effective(self) -> None:
+        github = self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.records("reports/budget/B-05", [])
+        self.commit()
+        entry = self.assert_accepted()["files"][0]  # never approved
+        self.assertIsNone(entry["effective"])
+        self.assertLessEqual({"effective", "effective_needs_verify_git_commit"}, set(entry["not_checked"]))
+        self.say(github, ("approve", self.FIRST))
+        entry = self.assert_accepted(self.VERIFY)["files"][0]
+        self.assertIs(entry["effective"], True)
+        self.assertNotIn("effective", entry["not_checked"])
 
     # T0 ----------------------------------------------------------------
     G1 = "eval/gate0/g0-20270115-a/budget-auth-gate0-g0-20270115-a.json"
@@ -3829,13 +3901,61 @@ class EffectiveFileTests(_RepoCase):
     def test_t0_is_the_first_file_ever_approved(self) -> None:
         github = self.gate0()
         first = {"status": "set", "path": self.G1, "authorized_at_utc": "2027-05-01T00:00:00Z"}
-        second = {"status": "set", "path": self.G2, "authorized_at_utc": DEFAULT_TS}
         self.assertEqual(self.t0(github, ("approve", self.G1)), first)
         self.assertEqual(self.t0(github, ("approve", self.G1), ("approve", self.G2)), first)
         self.assertEqual(self.t0(github, ("approve", self.G1), ("revoke", self.G1), ("approve", self.G2)), first)
-        self.assertEqual(self.t0(github, ("approve", self.G2)), second)
-        self.assertEqual(self.t0(github, ("revoke", self.G1), ("approve", self.G2)), second)
-        self.assertEqual(self.t0(github)["status"], "not_set")
+        candidates = [
+            {"path": self.G1, "authorized_at_utc": "2027-05-01T00:00:00Z"},
+            {"path": self.G2, "authorized_at_utc": DEFAULT_TS},
+        ]
+        for statements in ((("approve", self.G2),), (("revoke", self.G1), ("approve", self.G2))):
+            with self.subTest(statements=len(statements)):
+                found = self.t0(github, *statements)
+                self.assertEqual((found["status"], found["authorized_at_utc"]), ("undetermined", None))
+                self.assertEqual(found["candidates"], candidates)
+        nothing = self.t0(github)
+        self.assertEqual(nothing["status"], "not_set")
+        self.assertEqual(nothing["not_checked"], ["deleted_approval_comments"])
+
+    def two_attempts(self, line: str) -> tuple:
+        """B-01 attempt 1 and an attempt-2 file of the given line, dated earlier."""
+        github = self.git_repo(None)
+        parts = parts_of(smoke=15_000_000, pilot=120_000_000, canary=6_720_000, main=578_280_000)
+        first = self.put(make_valid_doc("B-01", price_snapshot_sha256=BAL_SHA, parts=parts))
+        second = self.put(make_valid_doc(
+            line, price_snapshot_sha256=BAL_SHA, parts=parts, attempt=2,
+            registration_id="g0-20270301-b", authorized_at_utc="2027-05-01T00:00:00Z",
+        ), renewal=False)
+        self.records("reports/gate0/g0-20270115-a", [])
+        self.records("reports/gate0/g0-20270301-b", [])
+        self.commit()
+        return github, *(path.relative_to(self.root).as_posix() for path in (first, second))
+
+    def reports(self, *names: str) -> list:
+        """gate0_t0 of the full scan and of each run that names one of the files."""
+        runs = [self.scan(self.VERIFY)] + [self.scan(self.VERIFY, str(self.root / n)) for n in names]
+        return [report["gate0_t0"] for _, report in runs]
+
+    def test_a_later_attempt_on_b12_does_not_date_t0(self) -> None:
+        github, first, second = self.two_attempts("B-12")
+        self.say(github, ("approve", first), ("approve", second))
+        self.assert_accepted(self.VERIFY)
+        expected = {"status": "set", "path": first, "authorized_at_utc": DEFAULT_TS}
+        self.assertEqual(self.reports(first), [expected, expected])
+
+    def test_every_run_reads_every_b01_file(self) -> None:
+        # B-01 has attempt 1 only; a second attempt under that line is refused and still read.
+        github, first, second = self.two_attempts("B-01")
+        for statements, status in (
+            ((("approve", first), ("approve", second)), "set"),
+            ((("approve", second),), "undetermined"),
+        ):
+            with self.subTest(status=status):
+                self.say(github, *statements)
+                self.assertIn("invalid_attempt", self.codes(self.scan(self.VERIFY)[1]))
+                full, one, other = self.reports(first, second)
+                self.assertEqual((full["status"], one, other), (status, full, full))
+                self.assertEqual(full["path"], first if status == "set" else None)
 
     def test_t0_is_not_guessed(self) -> None:
         github = self.gate0()
