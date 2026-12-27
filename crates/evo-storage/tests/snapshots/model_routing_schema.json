@@ -1,0 +1,363 @@
+{
+ "model_routing_bindings": {
+  "sql": "CREATE TABLE model_routing_bindings (\n namespace TEXT NOT NULL,\n binding_seq INTEGER NOT NULL CHECK(binding_seq > 0),\n policy_digest TEXT NOT NULL,\n bound_by TEXT NOT NULL,\n bound_at_ms INTEGER NOT NULL CHECK(bound_at_ms >= 0),\n request_key TEXT NOT NULL CHECK(length(request_key) BETWEEN 1 AND 128),\n request_sha256 TEXT NOT NULL CHECK(length(request_sha256) = 64),\n PRIMARY KEY(namespace, binding_seq),\n UNIQUE(namespace, bound_by, request_key),\n FOREIGN KEY(namespace, policy_digest) REFERENCES model_routing_policies(namespace, policy_digest) ON DELETE RESTRICT\n)",
+  "columns": [
+   [
+    0,
+    "namespace",
+    "TEXT",
+    1,
+    null,
+    1,
+    0
+   ],
+   [
+    1,
+    "binding_seq",
+    "INTEGER",
+    1,
+    null,
+    2,
+    0
+   ],
+   [
+    2,
+    "policy_digest",
+    "TEXT",
+    1,
+    null,
+    0,
+    0
+   ],
+   [
+    3,
+    "bound_by",
+    "TEXT",
+    1,
+    null,
+    0,
+    0
+   ],
+   [
+    4,
+    "bound_at_ms",
+    "INTEGER",
+    1,
+    null,
+    0,
+    0
+   ],
+   [
+    5,
+    "request_key",
+    "TEXT",
+    1,
+    null,
+    0,
+    0
+   ],
+   [
+    6,
+    "request_sha256",
+    "TEXT",
+    1,
+    null,
+    0,
+    0
+   ]
+  ],
+  "indexes": [
+   {
+    "name": "sqlite_autoindex_model_routing_bindings_1",
+    "unique": 1,
+    "origin": "pk",
+    "partial": 0,
+    "keys": [
+     [
+      0,
+      "namespace",
+      0,
+      "BINARY"
+     ],
+     [
+      1,
+      "binding_seq",
+      0,
+      "BINARY"
+     ]
+    ]
+   },
+   {
+    "name": "sqlite_autoindex_model_routing_bindings_2",
+    "unique": 1,
+    "origin": "u",
+    "partial": 0,
+    "keys": [
+     [
+      0,
+      "namespace",
+      0,
+      "BINARY"
+     ],
+     [
+      1,
+      "bound_by",
+      0,
+      "BINARY"
+     ],
+     [
+      2,
+      "request_key",
+      0,
+      "BINARY"
+     ]
+    ]
+   }
+  ],
+  "foreign_keys": [
+   [
+    0,
+    0,
+    "model_routing_policies",
+    "namespace",
+    "namespace",
+    "NO ACTION",
+    "RESTRICT",
+    "NONE"
+   ],
+   [
+    0,
+    1,
+    "model_routing_policies",
+    "policy_digest",
+    "policy_digest",
+    "NO ACTION",
+    "RESTRICT",
+    "NONE"
+   ]
+  ]
+ },
+ "model_routing_policies": {
+  "sql": "CREATE TABLE model_routing_policies (\n namespace TEXT NOT NULL CHECK(length(namespace) BETWEEN 1 AND 128),\n policy_digest TEXT NOT NULL CHECK(length(policy_digest) = 64),\n policy_json TEXT NOT NULL CHECK(json_valid(policy_json) AND length(CAST(policy_json AS BLOB)) <= 16384),\n created_by TEXT NOT NULL,\n created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),\n PRIMARY KEY(namespace, policy_digest)\n)",
+  "columns": [
+   [
+    0,
+    "namespace",
+    "TEXT",
+    1,
+    null,
+    1,
+    0
+   ],
+   [
+    1,
+    "policy_digest",
+    "TEXT",
+    1,
+    null,
+    2,
+    0
+   ],
+   [
+    2,
+    "policy_json",
+    "TEXT",
+    1,
+    null,
+    0,
+    0
+   ],
+   [
+    3,
+    "created_by",
+    "TEXT",
+    1,
+    null,
+    0,
+    0
+   ],
+   [
+    4,
+    "created_at_ms",
+    "INTEGER",
+    1,
+    null,
+    0,
+    0
+   ]
+  ],
+  "indexes": [
+   {
+    "name": "sqlite_autoindex_model_routing_policies_1",
+    "unique": 1,
+    "origin": "pk",
+    "partial": 0,
+    "keys": [
+     [
+      0,
+      "namespace",
+      0,
+      "BINARY"
+     ],
+     [
+      1,
+      "policy_digest",
+      0,
+      "BINARY"
+     ]
+    ]
+   }
+  ],
+  "foreign_keys": []
+ },
+ "model_service_registrations": {
+  "sql": "CREATE TABLE model_service_registrations (\n namespace TEXT NOT NULL CHECK(length(namespace) BETWEEN 1 AND 128),\n service_id TEXT NOT NULL CHECK(length(service_id) BETWEEN 1 AND 64),\n revision INTEGER NOT NULL CHECK(revision IN (1, 2)),\n state TEXT NOT NULL CHECK(state IN ('active','retired')),\n registration_json TEXT NOT NULL CHECK(json_valid(registration_json) AND length(CAST(registration_json AS BLOB)) <= 16384),\n registration_digest TEXT NOT NULL CHECK(length(registration_digest) = 64),\n registered_by TEXT NOT NULL,\n registered_at_ms INTEGER NOT NULL CHECK(registered_at_ms >= 0),\n request_key TEXT NOT NULL CHECK(length(request_key) BETWEEN 1 AND 128),\n request_sha256 TEXT NOT NULL CHECK(length(request_sha256) = 64),\n PRIMARY KEY(namespace, service_id, revision),\n UNIQUE(namespace, registered_by, request_key),\n CHECK((revision = 1 AND state = 'active') OR (revision = 2 AND state = 'retired'))\n)",
+  "columns": [
+   [
+    0,
+    "namespace",
+    "TEXT",
+    1,
+    null,
+    1,
+    0
+   ],
+   [
+    1,
+    "service_id",
+    "TEXT",
+    1,
+    null,
+    2,
+    0
+   ],
+   [
+    2,
+    "revision",
+    "INTEGER",
+    1,
+    null,
+    3,
+    0
+   ],
+   [
+    3,
+    "state",
+    "TEXT",
+    1,
+    null,
+    0,
+    0
+   ],
+   [
+    4,
+    "registration_json",
+    "TEXT",
+    1,
+    null,
+    0,
+    0
+   ],
+   [
+    5,
+    "registration_digest",
+    "TEXT",
+    1,
+    null,
+    0,
+    0
+   ],
+   [
+    6,
+    "registered_by",
+    "TEXT",
+    1,
+    null,
+    0,
+    0
+   ],
+   [
+    7,
+    "registered_at_ms",
+    "INTEGER",
+    1,
+    null,
+    0,
+    0
+   ],
+   [
+    8,
+    "request_key",
+    "TEXT",
+    1,
+    null,
+    0,
+    0
+   ],
+   [
+    9,
+    "request_sha256",
+    "TEXT",
+    1,
+    null,
+    0,
+    0
+   ]
+  ],
+  "indexes": [
+   {
+    "name": "sqlite_autoindex_model_service_registrations_1",
+    "unique": 1,
+    "origin": "pk",
+    "partial": 0,
+    "keys": [
+     [
+      0,
+      "namespace",
+      0,
+      "BINARY"
+     ],
+     [
+      1,
+      "service_id",
+      0,
+      "BINARY"
+     ],
+     [
+      2,
+      "revision",
+      0,
+      "BINARY"
+     ]
+    ]
+   },
+   {
+    "name": "sqlite_autoindex_model_service_registrations_2",
+    "unique": 1,
+    "origin": "u",
+    "partial": 0,
+    "keys": [
+     [
+      0,
+      "namespace",
+      0,
+      "BINARY"
+     ],
+     [
+      1,
+      "registered_by",
+      0,
+      "BINARY"
+     ],
+     [
+      2,
+      "request_key",
+      0,
+      "BINARY"
+     ]
+    ]
+   }
+  ],
+  "foreign_keys": []
+ }
+}
