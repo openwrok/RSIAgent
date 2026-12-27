@@ -1349,6 +1349,516 @@
       "missing_window": "unknown",
       "group": "stage_a0a_author_local_only",
       "availability": "author_local_only"
+    },
+    {
+      "path": "out/a0a-v101/E02.ag135b_required_improver_baselines_v47_rerun_v101.log",
+      "record_id": "E02.ag135b_required_improver_baselines_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 1998,
+      "expected_sha256": "18f0726efddb5062f05f449e4349928f7f3031700929b981e397156f9df9e926",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E02.ag135b_required_improver_baselines_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E02.ag135b_required_improver_baselines_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E04.ag119_broker_close_before_refuse_v47_rerun_v101.log",
+      "record_id": "E04.ag119_broker_close_before_refuse_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 2888,
+      "expected_sha256": "ffacb2fde88c3002e813bbfdcfc01394198a1f78d479731ba06041e1dac5e70d",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E04.ag119_broker_close_before_refuse_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E04.ag119_broker_close_before_refuse_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E04.ag119_broker_bound_recovery_close_v47_rerun_v101.log",
+      "record_id": "E04.ag119_broker_bound_recovery_close_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 1755,
+      "expected_sha256": "ff5398ff0dcb3ca9e28cf2088baab0830938603ad73b68ef68aecfd380c601a6",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E04.ag119_broker_bound_recovery_close_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E04.ag119_broker_bound_recovery_close_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101.log",
+      "record_id": "E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 2773,
+      "expected_sha256": "9b6ac60f095ee90d369f699d0c56c1b31f4d6673a705b704f3d2ce9c3cd34e09",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E04.ag132_typed_predispatch_clock_floor_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E05.ag192_streaming_verdicts_v47_rerun_v101.log",
+      "record_id": "E05.ag192_streaming_verdicts_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 2679,
+      "expected_sha256": "baba022d6bd97de200300342968b41410f60cf1e157ff0eadba7f3d2f7af12c5",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E05.ag192_streaming_verdicts_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E05.ag192_streaming_verdicts_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E05.ag192_evaluator_plan_binding_v47_rerun_v101.log",
+      "record_id": "E05.ag192_evaluator_plan_binding_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 2191,
+      "expected_sha256": "d83810c5cc6a551a21a78fb9f44635e2a626cf6e9889cbb42c46138f41e1afd3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E05.ag192_evaluator_plan_binding_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E05.ag192_evaluator_plan_binding_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E06.ag169_local_fail_closed_boundary_v47_rerun_v101.log",
+      "record_id": "E06.ag169_local_fail_closed_boundary_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 2093,
+      "expected_sha256": "779947bf38d9ce9193b2195dac8e6b840ab9184b818dbb4f43bc8fad858779ec",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E06.ag169_local_fail_closed_boundary_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E06.ag169_local_fail_closed_boundary_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101.log",
+      "record_id": "E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 3187,
+      "expected_sha256": "235a5d87fdb5e1689abd048b74ae4c4c993ffd2fc84be832ccf0b1f14e206431",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E08.ag119_write_side_revocation_and_manifest_gate_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E09.ag171_recovery_counting_v47_rerun_v101.log",
+      "record_id": "E09.ag171_recovery_counting_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 2625,
+      "expected_sha256": "abd434e309fdabf1730c246e2b6db543e049956eb51469aba0a4dfe2efef1206",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E09.ag171_recovery_counting_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E09.ag171_recovery_counting_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E09.ag187_run_next_trusted_gate_v47_rerun_v101.log",
+      "record_id": "E09.ag187_run_next_trusted_gate_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 2297,
+      "expected_sha256": "3937c0842be41be7f58baa37ebe6f39716131cf8cab6f4b7bb64dda00b01632f",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E09.ag187_run_next_trusted_gate_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E09.ag187_run_next_trusted_gate_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E13.ag169_monitoring_current_boundary_v47_rerun_v101.log",
+      "record_id": "E13.ag169_monitoring_current_boundary_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 1526,
+      "expected_sha256": "8cbf121a0f369ed27b1c6f30b41dce2fe1d1983043da696e7e76c2084a1fc9fd",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E13.ag169_monitoring_current_boundary_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E13.ag169_monitoring_current_boundary_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E13.ag139_consolidation_trigger_v47_rerun_v101.log",
+      "record_id": "E13.ag139_consolidation_trigger_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 2504,
+      "expected_sha256": "d96cb8202af6073c4a101799a4be73a2cb52212d4b0b783659fb26dcb7521240",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E13.ag139_consolidation_trigger_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E13.ag139_consolidation_trigger_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E16.1.ag148_durable_import_v47_rerun_v101.log",
+      "record_id": "E16.1.ag148_durable_import_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 4087,
+      "expected_sha256": "2461775ffb9579ba5088d3869426bda5702d41e62223b0b0204bd02d312a7ebb",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E16.1.ag148_durable_import_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E16.1.ag148_durable_import_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E16.3.ag214_seed_install_management_v47_rerun_v101.log",
+      "record_id": "E16.3.ag214_seed_install_management_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 1924,
+      "expected_sha256": "4dec3f4d458f3c9f13803bf7892dc83b8d290209116e8e60073b3fb064053fbe",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E16.3.ag214_seed_install_management_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E16.3.ag214_seed_install_management_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E16.3.ag214_seed_install_recovery_v47_rerun_v101.log",
+      "record_id": "E16.3.ag214_seed_install_recovery_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 1354,
+      "expected_sha256": "9a0aa94306e108fe18fd07c6cc687b9f7af4d11f9818bb6c03d06b33bad4e37d",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E16.3.ag214_seed_install_recovery_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E16.3.ag214_seed_install_recovery_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E16.3.ag214_seed_install_compat_v47_rerun_v101.log",
+      "record_id": "E16.3.ag214_seed_install_compat_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 1841,
+      "expected_sha256": "5c73dadf15dd71235a4444ed5f8ec26781582316df5fe5f2e17d6ff2acc20c3c",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E16.3.ag214_seed_install_compat_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E16.3.ag214_seed_install_compat_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101.log",
+      "record_id": "E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101",
+      "field": "log_path",
+      "expected_bytes": 1534,
+      "expected_sha256": "1d9a59239fceda4712d59b8ffb654f1ec646fad0620e4b6b3dd14f0c3d3eb54b",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-source.tar.gz",
+      "record_id": "E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101",
+      "field": "input_ref",
+      "expected_bytes": 10245312,
+      "expected_sha256": "810118987b7d40a468a29ad5db7c760c445ed5c1b4f28e21b3e9fecf1edc61af",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
+    },
+    {
+      "path": "out/a0a-v101/rsia-v1.0.1-kernel-ci-run.json",
+      "record_id": "E16.4.ag169_local_store_rejection_boundary_v47_rerun_v101",
+      "field": "record_source",
+      "expected_bytes": 4568,
+      "expected_sha256": "635fc257e272bb9ba1d3805394c494eeaa846fdf30804204f326d31f92d62ef3",
+      "missing_window": "unknown",
+      "group": "v101_release_assets",
+      "availability": "release_asset:rsia-v1.0.1-kernel"
     }
   ]
 }
