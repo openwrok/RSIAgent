@@ -50,6 +50,8 @@ export function check(schema, value, path = '$') {
   return errors;
 }
 
-export function responseSchema(view) {
-  return JSON.parse(readFileSync(new URL(`${view}.response.schema.json`, NORMS), 'utf8'));
+export function normSchema(name) {
+  return JSON.parse(readFileSync(new URL(`${name}.schema.json`, NORMS), 'utf8'));
 }
+
+export const responseSchema = (view) => normSchema(`${view}.response`);

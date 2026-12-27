@@ -19,7 +19,7 @@ node frontend/hub/bff.mjs --observer-token-file <path>
 It refuses to start when `RSIA_ADMIN_TOKEN`, `RSIA_MANAGEMENT_TOKEN`,
 `RSIA_HOST_TOKEN`, `RSIA_EVALUATOR_TOKEN` or `RSIA_HTTP_TOKEN` is set.
 
-Test: `node --test frontend/hub/tests/bff.test.mjs`.
+Test: `node --test frontend/hub/tests/*.test.mjs`.
 `node frontend/hub/tests/mock-serve.mjs <port> <token>` stands in for serve
 during page work.
 
@@ -48,21 +48,25 @@ during page work.
   502 `upstream_too_large` (over 512 KiB).
 - 404, 405, 413, 500 and any other 502 have an empty body.
 
-## For command rendering (`render.mjs`)
+## Command rendering (`render.mjs`)
 
-Replace the body of `renderCommand`; `bff.mjs` needs no change.
+`POST /api/commands/render` takes `{"operation", "payload"}` and answers
+`{"command", "request_sha256"}`, or `{"error":{"code":"..."}}` with status 400:
+`invalid_input`, `operation_not_renderable`, `formal_channel_unconfigured` or
+`approval_material_incomplete`, checked in that order. A `release.*` payload
+has exactly the fields of its command and no `operation`.
 
-```
-renderCommand(rawBody, config) -> { status, body }
-```
+The function behind it, `renderCommand(rawBody, config)`, is pure: it takes the
+body bytes and the startup values, never the observer token, and runs nothing.
+Every value in a command line is quoted; the request is one line of canonical
+JSON in a quoted here-document.
 
-- `rawBody`: `Buffer`, as received, at most 72 KiB. Parsing it, including
-  duplicate keys and integer range, belongs to the renderer.
-- `config`: `{ rsiaUrl, namespace, formal }`, where `formal` is `null` or
-  `{ socket, authorityUid }`. The observer token is not passed.
-- `body`: an object sent as JSON (`null` for an empty body). Success is
-  `{ command, request_sha256 }`; errors are `{ error: { code } }`.
-- The function is synchronous and pure: no I/O and no command execution. A
-  thrown error becomes an empty 500.
+## For the page that shows a command
 
-Until it is implemented the route answers 501 with an empty body.
+- Send the request in the POST body only, never in the address.
+- Show `command` with `textContent`. The operator copies and runs it; it has no
+  trailing newline, so pasting does not run it.
+- Say beside it that a here-document body is kept in shell history. For
+  `findings.ack` the `note` is stored as a digest but appears there in clear.
+- A value may hold U+007F or bidirectional control characters, which a page or
+  terminal does not show plainly; mark them.
