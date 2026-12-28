@@ -5,7 +5,10 @@
     "plan2:RV-11",
     "plan2:RV-19",
     "plan2:H3-01",
-    "plan2:H3-06"
+    "plan2:H3-06",
+    "plan2:AM-54",
+    "plan2:D-95",
+    "plan2:H3-02"
   ],
   "per_kind_truncation": [
     {
@@ -337,5 +340,162 @@
       "as_of_ms": 1700604799000,
       "listed": false
     }
-  ]
+  ],
+  "capacity_near_limit": {
+    "x-note": "阈值含界；finding_key 按 finding-key 原像算",
+    "thresholds": [
+      {
+        "id": "skills-899",
+        "limit_name": "skills",
+        "used": 899,
+        "limit": 1000,
+        "month": "2026-12",
+        "listed": false
+      },
+      {
+        "id": "skills-900",
+        "limit_name": "skills",
+        "used": 900,
+        "limit": 1000,
+        "month": "2026-12",
+        "listed": true,
+        "severity": "warn",
+        "subject_id": "skills:instance",
+        "occurrence": "skills:instance:2026-12",
+        "finding_key": "06dc2d9d4c3ea7e186fdafeae7d5683a"
+      },
+      {
+        "id": "skills-989",
+        "limit_name": "skills",
+        "used": 989,
+        "limit": 1000,
+        "month": "2026-12",
+        "listed": true,
+        "severity": "warn",
+        "subject_id": "skills:instance",
+        "occurrence": "skills:instance:2026-12",
+        "finding_key": "06dc2d9d4c3ea7e186fdafeae7d5683a"
+      },
+      {
+        "id": "skills-990",
+        "limit_name": "skills",
+        "used": 990,
+        "limit": 1000,
+        "month": "2026-12",
+        "listed": true,
+        "severity": "critical",
+        "subject_id": "skills:instance",
+        "occurrence": "skills:instance:2026-12#critical",
+        "finding_key": "9e1142697843641dba0317063d0e04bc"
+      },
+      {
+        "id": "runs-9900-warn-only",
+        "limit_name": "runs",
+        "used": 9900,
+        "limit": 10000,
+        "month": "2026-12",
+        "listed": true,
+        "severity": "warn",
+        "subject_id": "runs:instance",
+        "occurrence": "runs:instance:2026-12",
+        "finding_key": "5f09568305d5475b895c1ef96970a627"
+      },
+      {
+        "id": "events-9900-warn-only",
+        "limit_name": "events",
+        "used": 9900,
+        "limit": 10000,
+        "month": "2026-12",
+        "listed": true,
+        "severity": "warn",
+        "subject_id": "events:instance",
+        "occurrence": "events:instance:2026-12",
+        "finding_key": "68e7d06f7a21ff5c4bd06683109753df"
+      }
+    ],
+    "after_revoke_cleanup": [
+      {
+        "id": "before-cleanup",
+        "limit_name": "skills",
+        "used": 900,
+        "limit": 1000,
+        "month": "2026-12",
+        "listed": true,
+        "severity": "warn",
+        "subject_id": "skills:instance",
+        "occurrence": "skills:instance:2026-12",
+        "finding_key": "06dc2d9d4c3ea7e186fdafeae7d5683a"
+      },
+      {
+        "id": "after-cleanup-next-call",
+        "limit_name": "skills",
+        "used": 899,
+        "limit": 1000,
+        "month": "2026-12",
+        "listed": false
+      }
+    ],
+    "warn_ack_not_carried": {
+      "acked_finding_key": "06dc2d9d4c3ea7e186fdafeae7d5683a",
+      "used": 990,
+      "limit": 1000,
+      "finding_key": "9e1142697843641dba0317063d0e04bc",
+      "acked": false
+    },
+    "month": [
+      {
+        "id": "same-month-first",
+        "limit_name": "skills",
+        "used": 900,
+        "limit": 1000,
+        "month": "2026-12",
+        "listed": true,
+        "severity": "warn",
+        "subject_id": "skills:instance",
+        "occurrence": "skills:instance:2026-12",
+        "finding_key": "06dc2d9d4c3ea7e186fdafeae7d5683a"
+      },
+      {
+        "id": "same-month-again",
+        "limit_name": "skills",
+        "used": 900,
+        "limit": 1000,
+        "month": "2026-12",
+        "listed": true,
+        "severity": "warn",
+        "subject_id": "skills:instance",
+        "occurrence": "skills:instance:2026-12",
+        "finding_key": "06dc2d9d4c3ea7e186fdafeae7d5683a"
+      },
+      {
+        "id": "next-month",
+        "limit_name": "skills",
+        "used": 900,
+        "limit": 1000,
+        "month": "2027-01",
+        "listed": true,
+        "severity": "warn",
+        "subject_id": "skills:instance",
+        "occurrence": "skills:instance:2027-01",
+        "finding_key": "2b2db336274818a8d4fe2a2832142045"
+      }
+    ],
+    "candidate_order": [
+      {
+        "id": "instance-before-banks",
+        "instance_listed": [
+          "runs",
+          "events",
+          "skills"
+        ],
+        "bank_listed_count": 70,
+        "acked_count": 0,
+        "candidate_count": 64,
+        "instance_in_candidates": 3,
+        "instance_in_returned": 3,
+        "returned_count": 14,
+        "truncated": true
+      }
+    ]
+  }
 }
