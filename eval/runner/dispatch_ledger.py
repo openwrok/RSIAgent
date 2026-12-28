@@ -48,6 +48,8 @@ import uuid
 ARM_RUN_SCHEMA = "rsia.arm_run.v1"
 CALL_UNIT_SCHEMA = "rsia.call_unit.v1"
 STOP_MARKER_SCHEMA = "rsia.dispatch_stop.v1"
+WAL_HEADER_SCHEMA = "rsia.dispatch_wal.v1"
+_STOP_MARKER_NAME_RE = re.compile(r"\A\.dispatch-stopped-s([1-9][0-9]*)\.json\Z")
 
 MONETARY_BUDGET_LINES = frozenset(
     {
@@ -595,7 +597,8 @@ def _fsync_dir(dir_path: Path) -> None:
 
 
 def _read_regular_bytes(path: Path) -> bytes:
-    fd = os.open(os.fsencode(str(path)), os.O_RDONLY | os.O_NOFOLLOW)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(os.fsencode(str(path)), flags)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -608,7 +611,7 @@ def _read_regular_bytes(path: Path) -> bytes:
             os.close(fd)
 
 
-def _create_empty_regular_fsync(path: Path) -> None:
+def _create_regular_with_bytes_fsync(path: Path, initial_bytes: bytes = b"") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(
         os.fsencode(str(path)),
@@ -616,6 +619,12 @@ def _create_empty_regular_fsync(path: Path) -> None:
         0o600,
     )
     try:
+        view = memoryview(initial_bytes)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError(f"short write creating {path.name}")
+            view = view[written:]
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -661,6 +670,55 @@ def _validate_wal_entry(obj: Any) -> None:
     if not isinstance(obj, dict):
         raise ValueError("WAL entry must be a JSON object")
     op = obj.get("op")
+    if op == "header":
+        if obj.get("schema") != WAL_HEADER_SCHEMA:
+            raise ValueError("invalid WAL header schema")
+        if (
+            type(obj.get("budget_line")) is not str
+            or obj["budget_line"] not in mp.X_PLANE_BUDGET_LINES
+        ):
+            raise ValueError("invalid budget_line in WAL header")
+        if not _is_pos_int(obj.get("authorization_seq")):
+            raise ValueError("invalid authorization_seq in WAL header")
+        return
+    if op == "open_seq":
+        if (
+            type(obj.get("budget_line")) is not str
+            or obj["budget_line"] not in mp.X_PLANE_BUDGET_LINES
+        ):
+            raise ValueError("invalid budget_line in WAL open_seq")
+        if not _is_pos_int(obj.get("authorization_seq")):
+            raise ValueError("invalid authorization_seq in WAL open_seq")
+        return
+    if op == "stopped":
+        if (
+            type(obj.get("budget_line")) is not str
+            or obj["budget_line"] not in mp.X_PLANE_BUDGET_LINES
+        ):
+            raise ValueError("invalid budget_line in WAL stopped")
+        if not _is_pos_int(obj.get("authorization_seq")):
+            raise ValueError("invalid authorization_seq in WAL stopped")
+        if type(obj.get("reason")) is not str or not obj["reason"]:
+            raise ValueError("invalid reason in WAL stopped")
+        return
+    if op == "correction":
+        if (
+            type(obj.get("arm_run_id")) is not str
+            or ARM_RUN_ID_RE.fullmatch(obj["arm_run_id"]) is None
+        ):
+            raise ValueError("invalid arm_run_id in WAL correction")
+        if (
+            not _is_nonneg_int(obj.get("attempt_no"))
+            or not _is_nonneg_int(obj.get("request_seq"))
+            or not _is_nonneg_int(obj.get("corrects_request_seq"))
+            or not _is_pos_int(obj.get("authorization_seq"))
+            or not _is_pos_int(obj.get("settled_usd_micros"))
+        ):
+            raise ValueError("invalid integer field in WAL correction")
+        part = obj.get("part")
+        if part is not None and (type(part) is not str or part not in DISPATCH_PARTS):
+            raise ValueError(f"invalid part in WAL correction: {part!r}")
+        return
     req_id = obj.get("request_id")
     if type(req_id) is not str or not req_id:
         raise ValueError("missing request_id")
@@ -704,21 +762,29 @@ def _parse_single_jsonl_line(raw_line: bytes, validator: Callable[[Any], None]) 
     return obj
 
 
-def _load_jsonl_with_torn_tail_repair(
+@dataclass(frozen=True)
+class _TailInspection:
+    rows: list[dict[str, Any]]
+    tail_state: str  # "clean", "complete_no_nl", "unparseable"
+    last_parsed: dict[str, Any] | None
+    prefix_len: int
+    raw: bytes
+
+
+def _inspect_jsonl_tail(
     path: Path, *, validator: Callable[[Any], None]
-) -> tuple[list[dict[str, Any]], bool, Path | None]:
-    """Read JSONL strictly; repair ONLY a torn final line after saving a fsynced backup."""
+) -> _TailInspection:
+    """Read-only inspection of JSONL file; NEVER modifies disk. Mid-file corruption raises immediately."""
     try:
         raw = _read_regular_bytes(path)
     except OSError as exc:
         raise LedgerDamagedError(f"cannot read {path.name}: {exc}") from exc
     if not raw:
-        return [], False, None
+        return _TailInspection(rows=[], tail_state="clean", last_parsed=None, prefix_len=0, raw=raw)
 
     has_trailing_nl = raw.endswith(b"\n")
     raw_lines = raw.split(b"\n")[:-1] if has_trailing_nl else raw.split(b"\n")
 
-    # Every non-final line MUST be strictly valid; mid-file corruption ALWAYS fails closed.
     valid_rows: list[dict[str, Any]] = []
     for idx, raw_line in enumerate(raw_lines[:-1], 1):
         try:
@@ -726,29 +792,35 @@ def _load_jsonl_with_torn_tail_repair(
         except (UnicodeDecodeError, ValueError) as exc:
             raise LedgerDamagedError(f"{path.name}:{idx}: mid-file corruption: {exc}") from exc
 
-    # Inspect the final line.
     last_line = raw_lines[-1]
-    last_is_valid = False
-    last_obj: dict[str, Any] | None = None
-    if has_trailing_nl:
-        try:
-            last_obj = _parse_single_jsonl_line(last_line, validator)
-            last_is_valid = True
-        except (UnicodeDecodeError, ValueError):
-            last_is_valid = False
-
-    if last_is_valid and last_obj is not None:
-        valid_rows.append(last_obj)
-        return valid_rows, False, None
-
-    # Only the last line is torn -> save full original backup, then truncate tail cleanly.
+    prefix_len = sum(len(line) + 1 for line in raw_lines[:-1])
     try:
-        backup_path = _write_backup_file_fsync(path, raw)
-        prefix_len = sum(len(line) + 1 for line in raw_lines[:-1])
-        _truncate_regular_fsync(path, prefix_len)
-    except OSError as exc:
-        raise LedgerDamagedError(f"failed to repair torn tail in {path.name}: {exc}") from exc
-    return valid_rows, True, backup_path
+        last_obj = _parse_single_jsonl_line(last_line, validator)
+    except (UnicodeDecodeError, ValueError):
+        return _TailInspection(
+            rows=valid_rows,
+            tail_state="unparseable",
+            last_parsed=None,
+            prefix_len=prefix_len,
+            raw=raw,
+        )
+
+    if has_trailing_nl:
+        valid_rows.append(last_obj)
+        return _TailInspection(
+            rows=valid_rows,
+            tail_state="clean",
+            last_parsed=None,
+            prefix_len=len(raw),
+            raw=raw,
+        )
+    return _TailInspection(
+        rows=valid_rows,
+        tail_state="complete_no_nl",
+        last_parsed=last_obj,
+        prefix_len=prefix_len,
+        raw=raw,
+    )
 
 
 def _load_jsonl_strict(path: Path) -> list[dict[str, Any]]:
@@ -760,17 +832,15 @@ def _load_jsonl_strict(path: Path) -> list[dict[str, Any]]:
         return []
     if not raw.endswith(b"\n"):
         raise LedgerDamagedError(f"truncated trailing line in {path.name}")
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise LedgerDamagedError(f"invalid UTF-8 in {path.name}: {exc}") from exc
+    raw_lines = raw.split(b"\n")[:-1]
     rows: list[dict[str, Any]] = []
-    for idx, line in enumerate(text.splitlines(), 1):
-        if not line.strip():
-            raise LedgerDamagedError(f"blank line {idx} in {path.name}")
+    for idx, raw_line in enumerate(raw_lines, 1):
+        if not raw_line or b"\r" in raw_line:
+            raise LedgerDamagedError(f"{path.name}:{idx}: blank or CR-terminated JSONL line")
         try:
-            obj = _strict_json_loads(line)
-        except ValueError as exc:
+            text = raw_line.decode("utf-8")
+            obj = _strict_json_loads(text)
+        except (UnicodeDecodeError, ValueError) as exc:
             raise LedgerDamagedError(f"{path.name}:{idx}: {exc}") from exc
         if not isinstance(obj, dict):
             raise LedgerDamagedError(f"{path.name}:{idx}: expected JSON object")
@@ -789,6 +859,100 @@ def load_dispatch_rows(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _load_wal_strict(path: Path) -> list[dict[str, Any]]:
+    rows = _load_jsonl_strict(path)
+    for idx, entry in enumerate(rows, 1):
+        try:
+            _validate_wal_entry(entry)
+        except ValueError as exc:
+            raise LedgerDamagedError(f"{path.name}:{idx}: {exc}") from exc
+    return rows
+
+
+def _read_and_validate_stop_marker(
+    marker_path: Path, *, expected_budget_line: str, expected_seq: int
+) -> dict[str, Any]:
+    if not marker_path.exists() and not marker_path.is_symlink():
+        raise LedgerStateError(
+            f"missing stop marker for authorization_seq {expected_seq}: {marker_path.name}"
+        )
+    try:
+        raw = _read_regular_bytes(marker_path)
+        obj = _strict_json_loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, LedgerDamagedError) as exc:
+        raise LedgerDamagedError(f"corrupt or symlinked stop marker: {exc}") from exc
+    if (
+        not isinstance(obj, dict)
+        or obj.get("schema") != STOP_MARKER_SCHEMA
+        or obj.get("budget_line") != expected_budget_line
+        or obj.get("authorization_seq") != expected_seq
+        or type(obj.get("reason")) is not str
+        or not obj["reason"]
+    ):
+        raise LedgerDamagedError(
+            f"invalid stop marker payload for authorization_seq {expected_seq}"
+        )
+    return obj
+
+
+def _acquire_dir_lock_handle(dir_path: Path, *, create_dir: bool) -> tuple[int, tuple[int, int], int]:
+    if create_dir:
+        dir_path.mkdir(parents=True, exist_ok=True)
+    elif not dir_path.is_dir():
+        raise LedgerDamagedError(f"ledger directory does not exist: {dir_path}")
+    lock_path = dir_path / ".dispatch-ledger.lock"
+    existed = lock_path.exists()
+    fd = os.open(
+        os.fsencode(str(lock_path)),
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise LedgerLockError("ledger lock path is not a regular file")
+        if not existed:
+            os.fsync(fd)
+            _fsync_dir(dir_path)
+        key = (st.st_dev, st.st_ino)
+        with _PROCESS_LOCK_GUARD:
+            if key in _PROCESS_HELD_LOCKS:
+                raise LedgerLockError(
+                    f"ledger directory already locked in this process: {dir_path}"
+                )
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise LedgerLockError(
+                        f"ledger directory is locked by another process: {dir_path}"
+                    ) from exc
+                raise
+            _PROCESS_HELD_LOCKS.add(key)
+        return fd, key, os.getpid()
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _release_dir_lock_handle(fd: int, key: tuple[int, int] | None, owner_pid: int) -> None:
+    """Release directory lock ONLY if called by the PID that acquired it (fork-safe)."""
+    is_owner = os.getpid() == owner_pid
+    if fd >= 0:
+        if is_owner:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if is_owner and key is not None:
+        with _PROCESS_LOCK_GUARD:
+            _PROCESS_HELD_LOCKS.discard(key)
+
+
 @dataclass(frozen=True)
 class PriorAuthorizationSpec:
     """Explicit prior authorization metadata from authorization files (never guessed)."""
@@ -796,16 +960,25 @@ class PriorAuthorizationSpec:
     authorization_seq: int
     dispatches_path: Path
     part_names: tuple[str, ...] = ()
+    inflight_log_path: Path | None = None
 
     def __post_init__(self) -> None:
         if not _is_pos_int(self.authorization_seq):
             raise ValueError("prior authorization_seq must be a positive integer")
         if not isinstance(self.dispatches_path, Path):
             raise ValueError("dispatches_path must be a Path")
+        if self.inflight_log_path is not None and not isinstance(self.inflight_log_path, Path):
+            raise ValueError("inflight_log_path must be a Path or None")
         if not isinstance(self.part_names, tuple) or any(
             type(p) is not str or p not in DISPATCH_PARTS for p in self.part_names
         ):
             raise ValueError(f"invalid prior part_names: {self.part_names!r}")
+
+    @property
+    def resolved_inflight_path(self) -> Path:
+        if self.inflight_log_path is not None:
+            return self.inflight_log_path
+        return self.dispatches_path.parent / "inflight.jsonl"
 
 
 @dataclass(frozen=True)
@@ -819,8 +992,6 @@ class HardStopConfig:
     smoke_per_call_ceiling_usd_micros: int = SMOKE_PER_CALL_CEILING_MAX_MICROS
     golden_trace_unit_ceiling_usd_micros: int = GOLDEN_TRACE_UNIT_CEILING_MAX_MICROS
     prior_authorizations: tuple[PriorAuthorizationSpec, ...] = ()
-    stop_marker_path: Path | None = None
-    lock_dir: Path | None = None
 
 
 @dataclass
@@ -915,16 +1086,14 @@ class HardStopDispatchLedger:
                 f"missing prior authorization specs for authorization_seq {missing}"
             )
 
+        if config.dispatches_path.parent.resolve() != config.inflight_log_path.parent.resolve():
+            raise ValueError("dispatches_path and inflight_log_path must reside in the same directory")
+
         self.config = config
         self._write_hook = _write_hook
+        self._ledger_dir = config.dispatches_path.parent
         self._stop_marker_path = (
-            config.stop_marker_path
-            if config.stop_marker_path is not None
-            else config.dispatches_path.parent
-            / f".dispatch-stopped-s{config.authorization_seq}.json"
-        )
-        self._lock_dir = (
-            config.lock_dir if config.lock_dir is not None else config.dispatches_path.parent
+            self._ledger_dir / f".dispatch-stopped-s{config.authorization_seq}.json"
         )
         self._lock = threading.Lock()
         self.backfill_done = False
@@ -942,49 +1111,43 @@ class HardStopDispatchLedger:
         self._next_seq_by_arm: dict[str, int] = {}
         self._attempt_no_by_arm: dict[str, int] = {}
         self._inflight: dict[str, _InflightEntry] = {}
+        self._stopped_settled_entries: dict[str, _InflightEntry] = {}
 
         self._dir_lock_fd: int = -1
         self._dir_lock_key: tuple[int, int] | None = None
+        self._dir_lock_pid: int = -1
+        self._prior_dir_locks: list[tuple[int, tuple[int, int], int]] = []
         self._pinned_dispatches: _PinnedFile | None = None
         self._pinned_inflight: _PinnedFile | None = None
 
-        self._acquire_directory_lock()
+        self._acquire_all_directory_locks()
 
-    def _acquire_directory_lock(self) -> None:
-        self._lock_dir.mkdir(parents=True, exist_ok=True)
-        lock_path = self._lock_dir / ".dispatch-ledger.lock"
-        existed = lock_path.exists()
-        fd = os.open(
-            os.fsencode(str(lock_path)),
-            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
-            0o600,
-        )
+    @property
+    def budget_line(self) -> str:
+        return self.config.budget_line
+
+    def _acquire_all_directory_locks(self) -> None:
+        current_dir_resolved = self._ledger_dir.resolve()
+        external_dirs_map: dict[Path, Path] = {}
+        for spec in self.config.prior_authorizations:
+            pdir = spec.dispatches_path.parent
+            pres = pdir.resolve()
+            if pres != current_dir_resolved and pres not in external_dirs_map:
+                external_dirs_map[pres] = pdir
+
+        # Acquire all distinct external prior dir locks FIRST (sorted) so a busy prior dir
+        # never leaves an orphan lock file in a fresh renewal directory, then lock current dir.
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise LedgerLockError("ledger lock path is not a regular file")
-            if not existed:
-                os.fsync(fd)
-                _fsync_dir(self._lock_dir)
-            key = (st.st_dev, st.st_ino)
-            with _PROCESS_LOCK_GUARD:
-                if key in _PROCESS_HELD_LOCKS:
-                    raise LedgerLockError(
-                        f"ledger directory already locked in this process: {self._lock_dir}"
-                    )
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError as exc:
-                    if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-                        raise LedgerLockError(
-                            f"ledger directory is locked by another process: {self._lock_dir}"
-                        ) from exc
-                    raise
-                _PROCESS_HELD_LOCKS.add(key)
+            for pres in sorted(external_dirs_map, key=str):
+                pdir = external_dirs_map[pres]
+                pfd, pkey, ppid = _acquire_dir_lock_handle(pdir, create_dir=False)
+                self._prior_dir_locks.append((pfd, pkey, ppid))
+            fd, key, pid = _acquire_dir_lock_handle(self._ledger_dir, create_dir=True)
             self._dir_lock_fd = fd
             self._dir_lock_key = key
+            self._dir_lock_pid = pid
         except Exception:
-            os.close(fd)
+            self.close()
             raise
 
     def __enter__(self) -> HardStopDispatchLedger:
@@ -1005,23 +1168,19 @@ class HardStopDispatchLedger:
         self._pinned_inflight = None
 
     def close(self) -> None:
-        """Close pinned file descriptors and release the exclusive directory lock."""
+        """Close pinned file descriptors and release locks owned by this PID (fork-safe)."""
         with self._lock:
             self._close_pinned_locked()
-            if self._dir_lock_fd >= 0:
-                try:
-                    fcntl.flock(self._dir_lock_fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                try:
-                    os.close(self._dir_lock_fd)
-                except OSError:
-                    pass
+            for pfd, pkey, ppid in self._prior_dir_locks:
+                _release_dir_lock_handle(pfd, pkey, ppid)
+            self._prior_dir_locks.clear()
+            if self._dir_lock_fd >= 0 or self._dir_lock_key is not None:
+                _release_dir_lock_handle(
+                    self._dir_lock_fd, self._dir_lock_key, self._dir_lock_pid
+                )
                 self._dir_lock_fd = -1
-            if self._dir_lock_key is not None:
-                with _PROCESS_LOCK_GUARD:
-                    _PROCESS_HELD_LOCKS.discard(self._dir_lock_key)
                 self._dir_lock_key = None
+                self._dir_lock_pid = -1
 
     def __del__(self) -> None:
         try:
@@ -1030,14 +1189,62 @@ class HardStopDispatchLedger:
             pass
 
     @classmethod
+    def _has_ledger_traces(cls, config: HardStopConfig) -> list[str]:
+        ledger_dir = config.dispatches_path.parent
+        traces: list[str] = []
+        for p in (config.dispatches_path, config.inflight_log_path):
+            if p.exists() or p.is_symlink():
+                traces.append(p.name)
+        if ledger_dir.is_dir():
+            for entry in ledger_dir.iterdir():
+                name = entry.name
+                if (
+                    name == ".dispatch-ledger.lock"
+                    or name in (config.dispatches_path.name, config.inflight_log_path.name)
+                    or name.startswith(".dispatch-stopped-s")
+                    or ".torn." in name
+                    or name.endswith(".bak")
+                    or name.endswith(".tmp")
+                ):
+                    if name not in traces:
+                        traces.append(name)
+        return sorted(traces)
+
+    @classmethod
     def initialize_new(
         cls,
         config: HardStopConfig,
         *,
         _write_hook: Callable[[str], None] | None = None,
     ) -> HardStopDispatchLedger:
-        """Explicit first-time ledger activation: creates dispatches.jsonl & inflight.jsonl with dir fsync."""
+        """Explicit first-time ledger activation in a clean directory with WAL header + dir fsync.
+
+        Refuses if ANY ledger trace exists in the directory or if any prior authorization
+        shares the same directory/file path (same-directory renewals must call recover()).
+        """
+        if config.dispatches_path.parent.resolve() != config.inflight_log_path.parent.resolve():
+            raise ValueError("dispatches_path and inflight_log_path must reside in the same directory")
+
+        current_dir_resolved = config.dispatches_path.parent.resolve()
+        current_file_resolved = config.dispatches_path.resolve()
+        for spec in config.prior_authorizations:
+            if (
+                spec.dispatches_path.resolve() == current_file_resolved
+                or spec.dispatches_path.parent.resolve() == current_dir_resolved
+            ):
+                raise LedgerStateError(
+                    "same-directory renewal shares prior path; call recover() instead of initialize_new()"
+                )
+
+        traces = cls._has_ledger_traces(config)
+        if traces:
+            raise LedgerStateError(
+                f"initialize_new refused: ledger traces already exist in directory: {traces}"
+            )
+
         ledger = cls(config, _write_hook=_write_hook)
+        created_d = False
+        created_i = False
         try:
             d_path = config.dispatches_path
             i_path = config.inflight_log_path
@@ -1045,11 +1252,45 @@ class HardStopDispatchLedger:
                 raise LedgerStateError(
                     "initialize_new requires non-existent dispatches.jsonl and inflight.jsonl"
                 )
-            _create_empty_regular_fsync(d_path)
-            _create_empty_regular_fsync(i_path)
+            # Verify external prior authorizations BEFORE creating files in the fresh directory.
+            with ledger._lock:
+                ledger._load_external_prior_files_locked()
+            header_line = (
+                json.dumps(
+                    {
+                        "op": "header",
+                        "schema": WAL_HEADER_SCHEMA,
+                        "budget_line": config.budget_line,
+                        "authorization_seq": config.authorization_seq,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+            _create_regular_with_bytes_fsync(d_path, b"")
+            created_d = True
+            _create_regular_with_bytes_fsync(i_path, header_line)
+            created_i = True
             ledger.recover()
             return ledger
         except Exception:
+            # Clean up only files newly created by this failed first-time activation
+            # (never touches any pre-existing directory because _has_ledger_traces was empty).
+            if created_d:
+                try:
+                    config.dispatches_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if created_i:
+                try:
+                    config.inflight_log_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            try:
+                (config.dispatches_path.parent / ".dispatch-ledger.lock").unlink(missing_ok=True)
+            except OSError:
+                pass
             ledger.close()
             raise
 
@@ -1148,6 +1389,23 @@ class HardStopDispatchLedger:
     def _persist_stop_marker_locked(self, reason: str) -> None:
         if self.damaged:
             raise LedgerDamagedError("ledger is damaged; cannot persist stop marker")
+        # Halt in-memory dispatches immediately even if subsequent disk persistence fails.
+        self.stopped = True
+        self.stop_reason = reason
+        # 1) Append durable stop record into WAL FIRST so restart stays stopped even if marker write fails/vanishes.
+        if self._pinned_inflight is not None:
+            self._append_pinned_jsonl_locked(
+                self._pinned_inflight,
+                {
+                    "op": "stopped",
+                    "budget_line": self.config.budget_line,
+                    "authorization_seq": self.config.authorization_seq,
+                    "reason": reason,
+                },
+                label="inflight.jsonl",
+                hook_stage="wal_stopped",
+            )
+        # 2) Atomically write + fsync + replace + dir-fsync the stop marker file.
         marker_path = self._stop_marker_path
         payload = (
             json.dumps(
@@ -1206,18 +1464,13 @@ class HardStopDispatchLedger:
         if not marker_path.exists() and not marker_path.is_symlink():
             return
         try:
-            raw = _read_regular_bytes(marker_path)
-            obj = _strict_json_loads(raw.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            self._fail_damaged_locked(f"corrupt or symlinked stop marker: {exc}")
-        if (
-            not isinstance(obj, dict)
-            or obj.get("schema") != STOP_MARKER_SCHEMA
-            or obj.get("authorization_seq") != self.config.authorization_seq
-            or type(obj.get("reason")) is not str
-            or not obj["reason"]
-        ):
-            self._fail_damaged_locked("invalid stop marker payload")
+            obj = _read_and_validate_stop_marker(
+                marker_path,
+                expected_budget_line=self.config.budget_line,
+                expected_seq=self.config.authorization_seq,
+            )
+        except LedgerError as exc:
+            self._fail_damaged_locked(str(exc))
         self.stopped = True
         self.stop_reason = obj["reason"]
 
@@ -1249,13 +1502,126 @@ class HardStopDispatchLedger:
         if not res.accepted:
             self._fail_damaged_locked(f"dispatch integrity failed: {res.failed_check}")
 
+    def _verify_rows_backed_by_wal_locked(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        begins_by_key: Mapping[tuple[str, int], Mapping[str, Any]],
+        correction_keys: set[tuple[str, int]],
+        *,
+        label: str,
+    ) -> None:
+        for idx, row in enumerate(rows, 1):
+            key = (row["arm_run_id"], row["request_seq"])
+            if "corrects_request_seq" in row:
+                target_key = (row["arm_run_id"], row["corrects_request_seq"])
+                if key not in correction_keys or target_key not in begins_by_key:
+                    self._fail_damaged_locked(
+                        f"{label}:{idx}: correction row {key!r} missing matching WAL record"
+                    )
+            else:
+                begin = begins_by_key.get(key)
+                if begin is None:
+                    self._fail_damaged_locked(
+                        f"{label}:{idx}: dispatch row {key!r} has no matching WAL begin entry"
+                    )
+                if (
+                    begin["attempt_no"] != row["attempt_no"]
+                    or begin["authorization_seq"] != row["authorization_seq"]
+                    or begin["part"] != row["part"]
+                ):
+                    self._fail_damaged_locked(
+                        f"{label}:{idx}: dispatch row {key!r} metadata disagrees with WAL begin"
+                    )
+
+    def _parse_wal_records_locked(
+        self, wal_entries: Sequence[Mapping[str, Any]], *, label: str
+    ) -> tuple[
+        dict[str, dict[str, Any]],
+        dict[tuple[str, int], dict[str, Any]],
+        set[str],
+        set[tuple[str, int]],
+        dict[int, str],
+        set[int],
+    ]:
+        if not wal_entries or wal_entries[0].get("op") != "header":
+            self._fail_damaged_locked(f"{label}: missing mandatory WAL header line")
+        hdr = wal_entries[0]
+        if (
+            hdr.get("schema") != WAL_HEADER_SCHEMA
+            or hdr.get("budget_line") != self.config.budget_line
+        ):
+            self._fail_damaged_locked(f"{label}: WAL header budget_line/schema mismatch")
+
+        begins: dict[str, dict[str, Any]] = {}
+        begins_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+        settled_ids: set[str] = set()
+        correction_keys: set[tuple[str, int]] = set()
+        stopped_by_seq: dict[int, str] = {}
+        seen_seqs: set[int] = {int(hdr["authorization_seq"])}
+
+        for idx, entry in enumerate(wal_entries, 1):
+            op = entry["op"]
+            if op == "header":
+                if idx != 1:
+                    self._fail_damaged_locked(f"{label}:{idx}: duplicate WAL header")
+                seen_seqs.add(int(entry["authorization_seq"]))
+            elif op == "open_seq":
+                if entry["budget_line"] != self.config.budget_line:
+                    self._fail_damaged_locked(f"{label}:{idx}: WAL open_seq budget_line mismatch")
+                seen_seqs.add(int(entry["authorization_seq"]))
+            elif op == "stopped":
+                if entry["budget_line"] != self.config.budget_line:
+                    self._fail_damaged_locked(f"{label}:{idx}: WAL stopped budget_line mismatch")
+                seq_val = int(entry["authorization_seq"])
+                stopped_by_seq[seq_val] = str(entry["reason"])
+                seen_seqs.add(seq_val)
+            elif op == "correction":
+                ck = (entry["arm_run_id"], entry["request_seq"])
+                correction_keys.add(ck)
+                seen_seqs.add(int(entry["authorization_seq"]))
+            elif op == "begin":
+                req_id = entry["request_id"]
+                if req_id in begins:
+                    self._fail_damaged_locked(
+                        f"{label}:{idx}: duplicate begin request_id {req_id!r}"
+                    )
+                key = (entry["arm_run_id"], entry["request_seq"])
+                if key in begins_by_key:
+                    self._fail_damaged_locked(
+                        f"{label}:{idx}: duplicate begin key {key!r}"
+                    )
+                begins[req_id] = dict(entry)
+                begins_by_key[key] = dict(entry)
+                seen_seqs.add(int(entry["authorization_seq"]))
+            elif op == "settled":
+                settled_ids.add(entry["request_id"])
+            else:
+                self._fail_damaged_locked(f"{label}:{idx}: unknown WAL op {op!r}")
+
+        return begins, begins_by_key, settled_ids, correction_keys, stopped_by_seq, seen_seqs
+
     def _load_external_prior_files_locked(self) -> tuple[list[dict[str, Any]], set[int]]:
-        """Load and verify all prior authorization dispatch files outside dispatches_path."""
+        """Strictly verify EVERY prior authorization (stop marker, zero unsettled WAL, no tail repair)."""
         current_resolved = self.config.dispatches_path.resolve()
         seqs_by_resolved: dict[Path, set[int]] = {current_resolved: {self.config.authorization_seq}}
-        path_for_resolved: dict[Path, Path] = {current_resolved: self.config.dispatches_path}
+        specs_by_resolved: dict[Path, list[PriorAuthorizationSpec]] = {}
 
         for spec in self.config.prior_authorizations:
+            # EVERY prior authorization (same-dir or external) MUST have a valid persisted stop marker!
+            prior_marker = (
+                spec.dispatches_path.parent / f".dispatch-stopped-s{spec.authorization_seq}.json"
+            )
+            try:
+                _read_and_validate_stop_marker(
+                    prior_marker,
+                    expected_budget_line=self.config.budget_line,
+                    expected_seq=spec.authorization_seq,
+                )
+            except LedgerError as exc:
+                self._fail_damaged_locked(
+                    f"prior authorization_seq {spec.authorization_seq} stop marker invalid/missing: {exc}"
+                )
+
             if not spec.dispatches_path.exists() and not spec.dispatches_path.is_symlink():
                 self._fail_damaged_locked(
                     f"prior dispatch file missing for authorization_seq {spec.authorization_seq}: "
@@ -1267,21 +1633,63 @@ class HardStopDispatchLedger:
                 )
             resolved = spec.dispatches_path.resolve()
             seqs_by_resolved.setdefault(resolved, set()).add(spec.authorization_seq)
-            path_for_resolved.setdefault(resolved, spec.dispatches_path)
+            specs_by_resolved.setdefault(resolved, []).append(spec)
 
         external_rows: list[dict[str, Any]] = []
         for resolved, seqs in sorted(seqs_by_resolved.items()):
             if resolved == current_resolved:
                 continue
-            p = path_for_resolved[resolved]
+            spec_group = specs_by_resolved[resolved]
+            d_file = spec_group[0].dispatches_path
+            i_file = spec_group[0].resolved_inflight_path
+            # Strict read ONLY — never modify or repair prior authorization files!
             try:
-                rows = load_dispatch_rows(p)
+                rows = load_dispatch_rows(d_file)
+                wal_entries = _load_wal_strict(i_file)
             except LedgerDamagedError as exc:
                 self._fail_damaged_locked(str(exc))
+
+            begins, begins_by_key, _settled_ids, correction_keys, _stopped_map, _seen_seqs = (
+                self._parse_wal_records_locked(wal_entries, label=str(i_file))
+            )
+            existing_keys = {(r["arm_run_id"], r["request_seq"]) for r in rows}
+            unsettled_prior = [
+                e for e in begins.values() if (e["arm_run_id"], e["request_seq"]) not in existing_keys
+            ]
+            if unsettled_prior:
+                self._fail_damaged_locked(
+                    f"prior authorization file {i_file} still has {len(unsettled_prior)} unsettled inflight entry(ies); "
+                    "prior authorization must recover() and stop_dispatch() before handoff"
+                )
+            self._verify_rows_backed_by_wal_locked(
+                rows, begins_by_key, correction_keys, label=str(d_file)
+            )
             self._validate_file_rows_locked(rows, seqs)
             external_rows.extend(rows)
 
         return external_rows, seqs_by_resolved[current_resolved]
+
+    def _check_no_newer_seq_traces_locked(
+        self,
+        d_rows: Sequence[Mapping[str, Any]],
+        wal_seen_seqs: set[int],
+    ) -> None:
+        cur_seq = self.config.authorization_seq
+        if self._ledger_dir.is_dir():
+            for entry in self._ledger_dir.iterdir():
+                m = _STOP_MARKER_NAME_RE.fullmatch(entry.name)
+                if m and int(m.group(1)) > cur_seq:
+                    raise LedgerStateError(
+                        f"cannot recover authorization_seq {cur_seq}: newer stop marker {entry.name} exists"
+                    )
+        if any(int(r["authorization_seq"]) > cur_seq for r in d_rows):
+            raise LedgerStateError(
+                f"cannot recover authorization_seq {cur_seq}: dispatches.jsonl contains newer authorization_seq"
+            )
+        if any(seq > cur_seq for seq in wal_seen_seqs):
+            raise LedgerStateError(
+                f"cannot recover authorization_seq {cur_seq}: inflight.jsonl contains newer authorization_seq"
+            )
 
     def _rebuild_counters_locked(
         self, current_rows: Sequence[Mapping[str, Any]], external_rows: Sequence[Mapping[str, Any]]
@@ -1315,7 +1723,7 @@ class HardStopDispatchLedger:
                 )
 
     def recover(self) -> list[dict[str, Any]]:
-        """Verify files, repair torn tail lines safely, and backfill unsettled WAL entries."""
+        """Verify files strictly, decide torn-tail eligibility BEFORE any disk mutation, and backfill."""
         with self._lock:
             if self._inflight:
                 raise LedgerStateError("cannot call recover() while requests are inflight")
@@ -1334,63 +1742,83 @@ class HardStopDispatchLedger:
             if not i_path.exists() or i_path.is_symlink():
                 self._fail_damaged_locked("inflight.jsonl is missing or a symlink")
 
-            external_rows, current_known_seqs = self._load_external_prior_files_locked()
+            # Strictly verify all prior authorizations (stop markers, zero unsettled WAL, no tail repair).
+            external_rows, _current_known_seqs = self._load_external_prior_files_locked()
 
-            # Load with torn-tail repair (mid-file corruption fails closed).
+            # PHASE 1: Read-only inspection (ZERO disk writes until every precondition succeeds!).
             try:
-                rows, d_repaired, d_bak = _load_jsonl_with_torn_tail_repair(
-                    d_path, validator=validate_dispatch_row
-                )
-                wal_entries, i_repaired, i_bak = _load_jsonl_with_torn_tail_repair(
-                    i_path, validator=_validate_wal_entry
-                )
+                d_insp = _inspect_jsonl_tail(d_path, validator=validate_dispatch_row)
+                i_insp = _inspect_jsonl_tail(i_path, validator=_validate_wal_entry)
             except LedgerDamagedError as exc:
                 self._fail_damaged_locked(str(exc))
 
-            if i_repaired:
-                self.escalations.append(
-                    {
-                        "reason": "torn_tail_repaired",
-                        "file": "inflight.jsonl",
-                        "backup": str(i_bak),
-                    }
+            rows = list(d_insp.rows)
+            wal_entries = list(i_insp.rows)
+
+            begins, begins_by_key, settled_ids, correction_keys, wal_stopped_map, wal_seen_seqs = (
+                self._parse_wal_records_locked(wal_entries, label="inflight.jsonl")
+            )
+
+            # Refuse recovering an older authorization_seq once any newer authorization_seq trace exists!
+            self._check_no_newer_seq_traces_locked(rows, wal_seen_seqs)
+
+            # During initial shared-directory handoff to authorization_seq > 1 (before open_seq is written),
+            # every existing line belongs to prior authorization(s): read strictly, NEVER repair prior torn tails!
+            if (
+                self.config.authorization_seq > 1
+                and self.config.authorization_seq not in wal_seen_seqs
+                and (d_insp.tail_state != "clean" or i_insp.tail_state != "clean")
+            ):
+                self._fail_damaged_locked(
+                    "prior authorization file has a torn tail; refusing to repair prior authorization during handoff"
                 )
-            if d_repaired:
-                self.escalations.append(
-                    {
-                        "reason": "torn_tail_repaired",
-                        "file": "dispatches.jsonl",
-                        "backup": str(d_bak),
-                    }
-                )
+
+            # Every existing dispatch row MUST be backed by its WAL entry.
+            self._verify_rows_backed_by_wal_locked(
+                rows, begins_by_key, correction_keys, label="dispatches.jsonl"
+            )
 
             existing_keys = {(r["arm_run_id"], r["request_seq"]) for r in rows}
-            begins: dict[str, dict[str, Any]] = {}
-            settled_ids: set[str] = set()
-            for idx, entry in enumerate(wal_entries, 1):
-                op = entry["op"]
-                req_id = entry["request_id"]
-                if op == "begin":
-                    if req_id in begins:
-                        self._fail_damaged_locked(
-                            f"inflight.jsonl:{idx}: duplicate begin request_id {req_id!r}"
-                        )
-                    begins[req_id] = entry
-                elif op == "settled":
-                    settled_ids.add(req_id)
-
             orphans = [
                 entry
                 for req_id, entry in begins.items()
                 if (entry["arm_run_id"], entry["request_seq"]) not in existing_keys
             ]
             orphans.sort(key=lambda e: (e["arm_run_id"], e["request_seq"]))
+            orphan_keys = {(e["arm_run_id"], e["request_seq"]): e for e in orphans}
 
-            # A torn tail in dispatches.jsonl MUST correspond to an unsettled WAL begin entry.
-            if d_repaired and not orphans:
+            # Same-dir prior authorization MUST NOT have unsettled inflight entries!
+            prior_orphans = [
+                e for e in orphans if e["authorization_seq"] < self.config.authorization_seq
+            ]
+            if prior_orphans:
                 self._fail_damaged_locked(
-                    "torn tail in dispatches.jsonl has no matching inflight WAL entry"
+                    "prior authorization has unsettled inflight entry in shared WAL; "
+                    "prior authorization must recover() and stop_dispatch() before handoff"
                 )
+
+            # Decide dispatches.jsonl tail repair eligibility STRICTLY BEFORE mutating disk!
+            if d_insp.tail_state == "complete_no_nl":
+                assert d_insp.last_parsed is not None
+                lp = d_insp.last_parsed
+                lp_key = (lp["arm_run_id"], lp["request_seq"])
+                matching_orphan = orphan_keys.get(lp_key)
+                if (
+                    matching_orphan is None
+                    or matching_orphan["attempt_no"] != lp["attempt_no"]
+                    or matching_orphan["authorization_seq"] != lp["authorization_seq"]
+                    or matching_orphan["part"] != lp["part"]
+                ):
+                    self._fail_damaged_locked(
+                        "complete trailing dispatch row missing newline has no matching unsettled WAL begin; "
+                        "refusing without mutating file"
+                    )
+            elif d_insp.tail_state == "unparseable":
+                if not orphans:
+                    self._fail_damaged_locked(
+                        "unparseable trailing line in dispatches.jsonl has no unsettled WAL begin; "
+                        "refusing without mutating file"
+                    )
 
             candidate_backfill: list[tuple[dict[str, Any], dict[str, Any]]] = []
             seen_orphan_keys: set[tuple[str, int]] = set()
@@ -1423,9 +1851,50 @@ class HardStopDispatchLedger:
                 [*external_rows, *rows, *(r for _, r in candidate_backfill)], all_known_seqs
             )
 
-            # Pin file descriptors now so backfill writes go through verified pinned handles.
+            # PHASE 2: All checks passed -> apply eligible torn-tail repairs (backup + truncate + dir fsync).
+            if i_insp.tail_state != "clean":
+                try:
+                    i_bak = _write_backup_file_fsync(i_path, i_insp.raw)
+                    _truncate_regular_fsync(i_path, i_insp.prefix_len)
+                except OSError as exc:
+                    self._fail_damaged_locked(f"failed to repair torn tail in inflight.jsonl: {exc}")
+                self.escalations.append(
+                    {
+                        "reason": "torn_tail_repaired",
+                        "file": "inflight.jsonl",
+                        "backup": str(i_bak),
+                    }
+                )
+            if d_insp.tail_state != "clean":
+                try:
+                    d_bak = _write_backup_file_fsync(d_path, d_insp.raw)
+                    _truncate_regular_fsync(d_path, d_insp.prefix_len)
+                except OSError as exc:
+                    self._fail_damaged_locked(f"failed to repair torn tail in dispatches.jsonl: {exc}")
+                self.escalations.append(
+                    {
+                        "reason": "torn_tail_repaired",
+                        "file": "dispatches.jsonl",
+                        "backup": str(d_bak),
+                    }
+                )
+
+            # Pin file descriptors now so backfill and open_seq writes use verified pinned handles.
             self._pinned_dispatches = self._open_and_pin_locked(d_path)
             self._pinned_inflight = self._open_and_pin_locked(i_path)
+
+            # Record open_seq in WAL for seq > 1 so smaller authorization_seqs can never recover() here again.
+            if self.config.authorization_seq not in wal_seen_seqs:
+                self._append_pinned_jsonl_locked(
+                    self._pinned_inflight,
+                    {
+                        "op": "open_seq",
+                        "budget_line": self.config.budget_line,
+                        "authorization_seq": self.config.authorization_seq,
+                    },
+                    label="inflight.jsonl",
+                    hook_stage="wal_open_seq",
+                )
 
             backfilled: list[dict[str, Any]] = []
             for entry, row in candidate_backfill:
@@ -1470,9 +1939,15 @@ class HardStopDispatchLedger:
                         hook_stage="recover_wal_settled",
                     )
 
+            # Apply durable stop state from WAL stopped record (even if stop marker file was lost/unwritten).
+            if self.config.authorization_seq in wal_stopped_map:
+                self.stopped = True
+                self.stop_reason = self.stop_reason or wal_stopped_map[self.config.authorization_seq]
+
             self._validate_file_rows_locked([*external_rows, *rows], all_known_seqs)
             self._rebuild_counters_locked(rows, external_rows)
             self._inflight.clear()
+            self._stopped_settled_entries.clear()
             self.backfill_done = True
             return backfilled
 
@@ -1498,6 +1973,15 @@ class HardStopDispatchLedger:
                     reason="authorization_stopped",
                 )
 
+            # Verify BOTH pinned files on disk BEFORE allowing any dispatch!
+            try:
+                self._verify_pinned_locked(self._pinned_dispatches, "dispatches.jsonl")
+                self._verify_pinned_locked(self._pinned_inflight, "inflight.jsonl")
+            except LedgerDamagedError:
+                return mp.PreForwardDecision(
+                    allowed=False, http_status=503, reason="dispatch_record_damaged"
+                )
+
             bound = getattr(ctx, "bound_context", None)
             if not isinstance(bound, mp.BoundDispatchContext):
                 return mp.PreForwardDecision(
@@ -1519,6 +2003,15 @@ class HardStopDispatchLedger:
             part = bound.part
             unit_kind = bound.unit_kind
             c_cap = bound.c_cap_usd_micros
+
+            # Enforce single-inflight-per-unit inside the ledger itself (not relying solely on proxy lock).
+            if any(e.arm_run_id == unit_id for e in self._inflight.values()):
+                return mp.PreForwardDecision(
+                    allowed=False,
+                    http_status=409,
+                    reason="arm_run_inflight_conflict",
+                    layers_hit=(),
+                )
 
             prev_attempt = self._attempt_no_by_arm.get(unit_id)
             if prev_attempt is not None and prev_attempt != attempt_no:
@@ -1690,10 +2183,86 @@ class HardStopDispatchLedger:
         settled_by: str,
         terminal_reason: str,
     ) -> None:
-        """Persist one settled dispatch row to dispatches.jsonl (only removes inflight after write)."""
+        """Persist one settled dispatch row (removes inflight only after write; appends delta if late actual > u)."""
         with self._lock:
-            entry = self._inflight.get(str(token))
+            tok = str(token)
+            entry = self._inflight.get(tok)
             if entry is None:
+                stopped_entry = self._stopped_settled_entries.pop(tok, None)
+                if stopped_entry is None:
+                    return
+                if settled_usd_micros > stopped_entry.u:
+                    delta = settled_usd_micros - stopped_entry.u
+                    self.escalations.append(
+                        {
+                            "reason": "late_actual_gt_reserve",
+                            "arm_run_id": stopped_entry.arm_run_id,
+                            "corrects_request_seq": stopped_entry.request_seq,
+                            "reserve_u": stopped_entry.u,
+                            "actual_usd_micros": settled_usd_micros,
+                            "delta_usd_micros": delta,
+                        }
+                    )
+                    if self.damaged:
+                        raise LedgerDamagedError(
+                            "ledger is damaged; cannot append late over-reserve correction row"
+                        )
+                    corr_seq = self._next_seq_by_arm.get(
+                        stopped_entry.arm_run_id, stopped_entry.request_seq + 1
+                    )
+                    corr_row = {
+                        "arm_run_id": stopped_entry.arm_run_id,
+                        "attempt_no": stopped_entry.attempt_no,
+                        "request_seq": corr_seq,
+                        "authorization_seq": stopped_entry.authorization_seq,
+                        "part": stopped_entry.part,
+                        "settled_usd_micros": delta,
+                        "settled_by": "reserve",
+                        "terminal_reason": "no_response",
+                        "corrects_request_seq": stopped_entry.request_seq,
+                    }
+                    try:
+                        validate_dispatch_row(corr_row)
+                        self._append_pinned_jsonl_locked(
+                            self._pinned_inflight,
+                            {
+                                "op": "correction",
+                                "arm_run_id": stopped_entry.arm_run_id,
+                                "attempt_no": stopped_entry.attempt_no,
+                                "request_seq": corr_seq,
+                                "corrects_request_seq": stopped_entry.request_seq,
+                                "authorization_seq": stopped_entry.authorization_seq,
+                                "part": stopped_entry.part,
+                                "settled_usd_micros": delta,
+                            },
+                            label="inflight.jsonl",
+                            hook_stage="wal_correction",
+                        )
+                        self._append_pinned_jsonl_locked(
+                            self._pinned_dispatches,
+                            corr_row,
+                            label="dispatches.jsonl",
+                            hook_stage="dispatch_correction",
+                        )
+                    except (ValueError, OSError, LedgerDamagedError) as exc:
+                        self.damaged = True
+                        self.stopped = True
+                        self.backfill_done = False
+                        self.escalations.append(
+                            {"reason": "dispatch_write_failed", "detail": str(exc)}
+                        )
+                        raise
+                    self._rows.append(corr_row)
+                    self._next_seq_by_arm[stopped_entry.arm_run_id] = corr_seq + 1
+                    if stopped_entry.authorization_seq == self.config.authorization_seq:
+                        self._settled_total_current += delta
+                        if stopped_entry.part is not None:
+                            self._settled_part_current[stopped_entry.part] = (
+                                self._settled_part_current.get(stopped_entry.part, 0) + delta
+                            )
+                    self._total_settled_by_unit[stopped_entry.arm_run_id] = (
+                        self._total_settled_by_unit.get(stopped_entry.arm_run_id, 0) + delta
+                    )
                 return
             try:
                 self._settle_entry_locked(
@@ -1708,10 +2277,10 @@ class HardStopDispatchLedger:
                 self.backfill_done = False
                 self.escalations.append({"reason": "dispatch_write_failed", "detail": str(exc)})
                 raise
-            self._inflight.pop(str(token), None)
+            self._inflight.pop(tok, None)
 
     def stop_dispatch(self, *, reason: str = "manual_stop") -> list[dict[str, Any]]:
-        """Persist durable stop marker, then settle inflight requests one-by-one removing only after write."""
+        """Persist durable stop marker + WAL stop record, then settle inflight one-by-one."""
         if type(reason) is not str or not reason:
             raise ValueError("stop reason must be a non-empty string")
         with self._lock:
@@ -1739,11 +2308,12 @@ class HardStopDispatchLedger:
                     )
                     raise
                 self._inflight.pop(entry.request_id, None)
+                self._stopped_settled_entries[entry.request_id] = entry
                 settled_rows.append(row)
             return settled_rows
 
     def prior_sum(self, target_seq: int | None = None) -> dict[str, int]:
-        """Return prior_settled and prior_open_reserve across the entire series for seq < target_seq."""
+        """Return prior_settled and prior_open_reserve ONLY after durable stop_dispatch()."""
         with self._lock:
             if self.damaged:
                 raise LedgerDamagedError("ledger is damaged; cannot compute prior_sum")
@@ -1753,8 +2323,19 @@ class HardStopDispatchLedger:
                 raise LedgerStateError(
                     "inflight requests exist: call stop_dispatch() before prior_sum()"
                 )
-            # Re-verify current pinned file is still intact on disk.
+            if not self.stopped:
+                raise LedgerStateError(
+                    "not_stopped: call stop_dispatch() before computing prior_sum()"
+                )
+            # Verify persisted stop marker on disk matches this budget_line and authorization_seq!
+            _read_and_validate_stop_marker(
+                self._stop_marker_path,
+                expected_budget_line=self.config.budget_line,
+                expected_seq=self.config.authorization_seq,
+            )
+            # Re-verify BOTH pinned files are intact on disk.
             self._verify_pinned_locked(self._pinned_dispatches, "dispatches.jsonl")
+            self._verify_pinned_locked(self._pinned_inflight, "inflight.jsonl")
             cutoff = (
                 self.config.authorization_seq + 1 if target_seq is None else target_seq
             )
