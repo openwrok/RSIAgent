@@ -26,7 +26,8 @@ effective as null, never true.
 A newer file on main also stops the one before it while it awaits its own
 approval (successor_on_main), so a deleted comment brings no earlier file back.
 A statement about an authorization path that main lacks refuses that budget line
-in a verifying run (owner_statement_path_not_on_main).
+in a verifying run (owner_statement_path_not_on_main), and reports no file of it
+as effective.
 A verifying run also reads the head of main from GitHub and refuses when the
 reference standing for main is another commit (main_ref_stale) or the head cannot
 be read (main_head_unavailable): a checkout that was not fetched releases nothing.
@@ -3670,13 +3671,18 @@ def _stale_main_errors(
     root: Path,
     main_commit: str,
     full_scan: bool,
-) -> None:
-    """Refuse the files of each budget line about which the owner knows more than main does."""
+) -> set[str]:
+    """Refuse the files of each budget line about which the owner knows more than main does.
+
+    Returns the results, by path, that this leaves without an effective file: the
+    refused ones, or all of them where the statements could not be checked.
+    """
     try:
         missing = _paths_missing_from_main(root, main_commit)
     except owner_approval.ApprovalError as exc:
         collection_errors.append(_error(exc.code, str(exc)))
-        return
+        return {result["path"] for result in file_results}
+    refused: set[str] = set()
     for path in missing:
         error = _error(
             "owner_statement_path_not_on_main",
@@ -3690,9 +3696,11 @@ def _stale_main_errors(
             if lines & authorization_lines(target["rel"]):
                 result["errors"].append(dict(error, source=result["path"]))
                 result["valid"] = False
+                refused.add(result["path"])
                 hit = True
         if hit:
             collection_errors.append(error)
+    return refused
 
 
 def _was_approved(root: Path, rel: str, digest: str) -> bool:
@@ -4857,6 +4865,7 @@ def validate_files(
         )
 
     history: dict[str, Any] | None = None
+    unsettled: set[str] = set()  # results about which the owner's statements refuse or were not checked
     if verify_git_commit:
         history = _apply_history(
             targets, file_results, collection_errors,
@@ -4864,7 +4873,7 @@ def validate_files(
             commit_ref=commit_ref, main_ref=main_ref, full_scan=full_scan,
         )
         if history is not None and history.get("main_commit"):
-            _stale_main_errors(
+            unsettled = _stale_main_errors(
                 targets, file_results, collection_errors,
                 root=base_root if have_repository else targets[0]["fpath"].resolve().parent,
                 main_commit=history["main_commit"], full_scan=full_scan,
@@ -5052,6 +5061,12 @@ def validate_files(
                 *result["not_checked"], "effective",
                 "effective_needs_the_head_of_main" if verify_git_commit else "effective_needs_verify_git_commit",
             ])
+        # A caller that reads effective alone must not release what the statements refuse.
+        if result["effective"] is True and result["path"] in unsettled:
+            result["effective"] = None
+            result["not_checked"] = sorted(
+                [*result["not_checked"], "effective", "effective_needs_the_owner_statements_on_main"]
+            )
     skipped = []
     if not check_paths:
         skipped.append("canonical_paths")
