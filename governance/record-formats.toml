@@ -390,6 +390,21 @@ not_a_format = [
 # is only a digest input, and cite a plan2 anchor.
 
 [[not_a_format_added]]
+name = "rsia.funnel_registration.v1"
+reason = "registration file committed to the repository; not a stored record"
+anchor = "plan2:P2-1"
+
+[[not_a_format_added]]
+name = "rsia.model_routing_policy.v1"
+reason = "instance configuration held in the model routing tables, not a record node"
+anchor = "plan2:AM-29"
+
+[[not_a_format_added]]
+name = "rsia.view_cursor.v1"
+reason = "version inside a paging cursor handed to the caller; nothing stores it"
+anchor = "plan2:H1-04"
+
+[[not_a_format_added]]
 name = "rsia.checkpoint.v1"
 reason = "report that the checkpoint command prints; nothing stores it"
 anchor = "plan2:D-37"
@@ -671,6 +686,10 @@ class = "digest_input"
 
 [[format]]
 schema = "rsia.memory_record_content.v1"
+class = "digest_input"
+
+[[format]]
+schema = "rsia.routing_price_set.v1"
 class = "digest_input"
 
 # The serving identity places (plan2:D-113), by the function that holds them.
