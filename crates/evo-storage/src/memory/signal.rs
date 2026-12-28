@@ -127,7 +127,7 @@ fn finish(mut text: String, max_bytes: usize) -> Option<String> {
 }
 
 /// NFC, no escape sequences or control characters, single spaces, trimmed.
-fn clean(raw: &str) -> String {
+pub fn clean(raw: &str) -> String {
     let composed: String = raw.nfc().collect();
     let mut out = String::with_capacity(composed.len());
     let mut chars = composed.chars().peekable();
