@@ -127,7 +127,7 @@ impl Fixture {
             let sql = format!(
                 "SELECT COUNT(*) FROM \"{table}\" WHERE instr(CAST(\"{column}\" AS TEXT),?)>0"
             );
-            let count: i64 = sqlx::query_scalar(&sql)
+            let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
                 .bind(TEXT)
                 .fetch_one(&mut connection)
                 .await

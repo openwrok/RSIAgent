@@ -40,8 +40,8 @@ async fn safe_no_checkpoint_config_roundtrip_matches_locked_sqlx() {
     println!(
         "AG150_LINKED_SQLITE rusqlite={rusqlite_version} sqlx={sqlx_version} source={rusqlite_source}"
     );
-    assert_eq!(rusqlite_version, "3.46.0");
-    assert_eq!(sqlx_version, "3.46.0");
+    assert_eq!(rusqlite_version, "3.54.1");
+    assert_eq!(sqlx_version, "3.54.1");
     assert_eq!(rusqlite_source, sqlx_source);
     sqlx_connection.close().await.expect("SQLx memory close");
     connection
