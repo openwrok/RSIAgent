@@ -80,7 +80,7 @@ async function setup(t) {
       response.end(JSON.stringify(body ?? RESPONSES[name]));
     };
   };
-  return { mock, bff, $, open, submit, press, pairs, answer, calls, settle };
+  return { mock, bff, document, $, open, submit, press, pairs, answer, calls, settle };
 }
 
 const page = (items, extra = {}) => ({ items, next_cursor: null, as_of_ms: 1, ...extra });
@@ -460,4 +460,211 @@ test('findings page omits acknowledge button for acked, non-ackable, or missing-
   await hub.open('Findings');
   assert.equal(hub.pairs(hub.$('items')).summary, markup);
   assert.equal(hub.$('items').find('script').length, 0);
+});
+
+test('findings page never reports incomplete or malformed responses as Nothing to show', async (t) => {
+  const hub = await setup(t);
+
+  await t.test('missing truncated_kinds and next_cursor fails', async () => {
+    hub.answer({ 'view.findings.list': { items: [] } });
+    await hub.open('Findings');
+    assert.match(hub.$('status').textContent, /^Request failed:/);
+    assert.equal(hub.$('status').className, 'error');
+    assert.notEqual(hub.$('status').textContent, 'Nothing to show');
+  });
+
+  await t.test('string truncated_kinds fails', async () => {
+    hub.answer({ 'view.findings.list': { items: [], next_cursor: null, as_of_ms: 1, truncated_kinds: 'budget_low' } });
+    await hub.open('Findings');
+    assert.match(hub.$('status').textContent, /^Request failed:/);
+    assert.equal(hub.$('status').className, 'error');
+  });
+
+  await t.test('empty items with non-empty truncated_kinds reports incomplete', async () => {
+    hub.answer({ 'view.findings.list': page([], { truncated_kinds: ['budget_low'] }) });
+    await hub.open('Findings');
+    assert.notEqual(hub.$('status').textContent, 'Nothing to show');
+    assert.match(hub.$('status').textContent, /incomplete/i);
+    assert.equal(hub.pairs(hub.$('summary'))['truncated kinds'], 'budget_low');
+  });
+
+  await t.test('empty items with next_cursor reports incomplete', async () => {
+    hub.answer({ 'view.findings.list': page([], { next_cursor: 'cur-next', truncated_kinds: [] }) });
+    await hub.open('Findings');
+    assert.notEqual(hub.$('status').textContent, 'Nothing to show');
+    assert.match(hub.$('status').textContent, /incomplete/i);
+    assert.equal(hub.$('pager').find('button').length, 1);
+  });
+
+  await t.test('complete empty response shows Nothing to show', async () => {
+    hub.answer({ 'view.findings.list': page([], { next_cursor: null, truncated_kinds: [] }) });
+    await hub.open('Findings');
+    assert.equal(hub.$('status').textContent, 'Nothing to show');
+    assert.equal(hub.$('status').className, '');
+  });
+
+  await t.test('non-empty items with truncation or next_cursor also marks status incomplete', async () => {
+    const one = RESPONSES['view.findings.list'].items[0];
+    hub.answer({ 'view.findings.list': page([one], { next_cursor: 'cur-2', truncated_kinds: ['budget_low'] }) });
+    await hub.open('Findings');
+    assert.match(hub.$('status').textContent, /^1 shown.*incomplete/i);
+  });
+});
+
+test('non-array items fails and failed pagination or re-query clears stale items', async (t) => {
+  const hub = await setup(t);
+
+  // items is not an array -> Request failed.
+  hub.answer({ 'view.jobs.list': { items: 'bad', next_cursor: null, as_of_ms: 1 } });
+  await hub.open('Jobs');
+  assert.match(hub.$('status').textContent, /^Request failed:/);
+  assert.equal(hub.$('status').className, 'error');
+  assert.equal(hub.$('items').children.length, 0);
+
+  // Load page 1 of Findings cleanly, then fail on Next page -> old list/summary/pager must clear.
+  const one = RESPONSES['view.findings.list'].items[0];
+  hub.answer({ 'view.findings.list': page([one], { next_cursor: 'cur-p2', truncated_kinds: ['budget_low'] }) });
+  await hub.open('Findings');
+  assert.equal(hub.$('items').children.length, 1);
+  assert.equal(hub.$('summary').children.length, 1);
+  assert.equal(hub.$('pager').children.length, 1);
+
+  hub.mock.override = (_req, res) => { res.writeHead(500); res.end('{"error":{"code":"internal"}}'); };
+  await hub.press(hub.$('pager'), 'Next page');
+  assert.equal(hub.$('status').textContent, 'Request failed: 500 internal');
+  assert.equal(hub.$('items').children.length, 0);
+  assert.equal(hub.$('summary').children.length, 0);
+  assert.equal(hub.$('pager').children.length, 0);
+
+  // Load page 1 again, then fail on re-query submit -> old list must clear.
+  hub.answer({ 'view.findings.list': page([one], { next_cursor: null, truncated_kinds: [] }) });
+  await hub.open('Findings');
+  assert.equal(hub.$('items').children.length, 1);
+  hub.mock.override = (_req, res) => { res.writeHead(503); res.end('{"error":{"code":"unavailable"}}'); };
+  await hub.submit({ severity: 'warn' });
+  assert.equal(hub.$('status').textContent, 'Request failed: 503 unavailable');
+  assert.equal(hub.$('items').children.length, 0);
+});
+
+test('late responses for success, failure, and command panel never overwrite newer state', async (t) => {
+  // 1 & 2: Late success and late failure on same view must not overwrite newer listing.
+  const hub = await setup(t);
+  const held = [];
+  let seq = 0;
+  hub.mock.override = (req, res) => {
+    const body = JSON.parse(req.body);
+    seq += 1;
+    if (body.severity === 'slow-ok') {
+      held.push(() => {
+        res.writeHead(200);
+        res.end(JSON.stringify(page([{ ...RESPONSES['view.findings.list'].items[0], finding_key: '1'.repeat(32) }], { truncated_kinds: [] })));
+      });
+    } else if (body.severity === 'slow-fail') {
+      held.push(() => {
+        res.writeHead(500);
+        res.end('{"error":{"code":"late_boom"}}');
+      });
+    } else {
+      res.writeHead(200);
+      res.end(JSON.stringify(page([{ ...RESPONSES['view.findings.list'].items[0], finding_key: '9'.repeat(32) }], { truncated_kinds: [] })));
+    }
+  };
+  await hub.open('Findings');
+  // Fire slow-ok first (do not settle), then fast newer query.
+  const inputs = hub.$('filters').find('input');
+  const sev = inputs.find((i) => i.name === 'severity');
+  sev.value = 'slow-ok';
+  hub.$('filters').onsubmit({ preventDefault() {} });
+  while (held.length < 1) await new Promise((r) => setTimeout(r, 5));
+  sev.value = 'fast';
+  hub.$('filters').onsubmit({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(hub.pairs(hub.$('items')).finding_key, '9'.repeat(32));
+  held.shift()();
+  await hub.settle();
+  assert.equal(hub.pairs(hub.$('items')).finding_key, '9'.repeat(32));
+  assert.equal(hub.$('status').textContent, '1 shown');
+
+  // Now fire slow-fail first, then fast newer query; releasing slow-fail must not overwrite status.
+  sev.value = 'slow-fail';
+  hub.$('filters').onsubmit({ preventDefault() {} });
+  while (held.length < 1) await new Promise((r) => setTimeout(r, 5));
+  sev.value = 'fast';
+  hub.$('filters').onsubmit({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(hub.$('status').textContent, '1 shown');
+  held.shift()();
+  await hub.settle();
+  assert.equal(hub.$('status').textContent, '1 shown');
+  assert.equal(hub.pairs(hub.$('items')).finding_key, '9'.repeat(32));
+  assert.ok(seq >= 4);
+
+  // 3: Late command render (both success and failure) must not overwrite a newer command panel.
+  const doc = fakeDocument(new URL('index.html', STATIC));
+  const pendingRenders = [];
+  let failStale = false;
+  const itemA = { ...RESPONSES['view.findings.list'].items[0], finding_key: 'a'.repeat(32) };
+  const itemB = { ...RESPONSES['view.findings.list'].items[0], finding_key: 'b'.repeat(32) };
+  const customFetch = (path, options) => {
+    if (path === '/api/view/view.findings.list') {
+      return Promise.resolve(new Response(JSON.stringify(page([itemA, itemB], { truncated_kinds: [] })), { status: 200 }));
+    }
+    if (path === '/api/commands/render') {
+      const req = JSON.parse(options.body);
+      if (req.payload.finding_key === 'a'.repeat(32)) {
+        const shouldFail = failStale;
+        return new Promise((resolve) => {
+          pendingRenders.push(() => resolve(shouldFail
+            ? new Response('{"error":{"code":"late_render_err"}}', { status: 500 })
+            : new Response(JSON.stringify({ command: 'STALE_CMD_A', request_sha256: '1'.repeat(64) }), { status: 200 })));
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ command: 'FRESH_CMD_B', request_sha256: '2'.repeat(64) }), { status: 200 }));
+    }
+    return Promise.resolve(new Response('{}', { status: 404 }));
+  };
+  start({ document: doc, fetch: customFetch });
+  doc.getElementById('views').children.find((n) => n.textContent === 'Findings').click();
+  await new Promise((r) => setTimeout(r, 10));
+  const ackButtons = doc.getElementById('items').find('button').filter((b) => b.textContent === 'Show acknowledge command');
+  assert.equal(ackButtons.length, 2);
+  // Click A (held success), then click B (completes immediately), then release A.
+  ackButtons[0].click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(pendingRenders.length, 1);
+  ackButtons[1].click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(doc.getElementById('command').textContent, /FRESH_CMD_B/);
+  pendingRenders.shift()();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(doc.getElementById('command').textContent, /FRESH_CMD_B/);
+  assert.ok(!doc.getElementById('command').textContent.includes('STALE_CMD_A'));
+
+  // Repeat with late command render failure: must also not overwrite FRESH_CMD_B.
+  failStale = true;
+  ackButtons[0].click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(pendingRenders.length, 1);
+  ackButtons[1].click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(doc.getElementById('command').textContent, /FRESH_CMD_B/);
+  pendingRenders.shift()();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(doc.getElementById('command').textContent, /FRESH_CMD_B/);
+  assert.ok(!doc.getElementById('command').textContent.includes('late_render_err'));
+});
+
+test('command panel receives focus, exposes live region, and wraps long digests', async (t) => {
+  const hub = await setup(t);
+  await hub.open('Findings');
+  assert.equal(hub.document.activeElement, null);
+  await hub.press(hub.$('items'), 'Show acknowledge command');
+  assert.equal(hub.document.activeElement, hub.$('command'));
+  assert.ok(hub.$('command').focused >= 1);
+
+  const html = readFileSync(new URL('index.html', STATIC), 'utf8');
+  assert.match(html, /<section[^>]*id="command"[^>]*tabindex="-1"/);
+  assert.match(html, /<section[^>]*id="command"[^>]*aria-live="polite"/);
+  const css = readFileSync(new URL('app.css', STATIC), 'utf8');
+  assert.match(css, /#command\s+p\s*\{[^}]*overflow-wrap:\s*anywhere/);
 });

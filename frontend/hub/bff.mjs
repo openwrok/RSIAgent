@@ -32,6 +32,8 @@ export const VIEWS = Object.freeze([
   'view.findings.list',
 ]);
 
+const ALLOWED_VIEWS = new Set(VIEWS);
+
 export const CREDENTIAL_VARIABLES = Object.freeze([
   'RSIA_ADMIN_TOKEN',
   'RSIA_MANAGEMENT_TOKEN',
@@ -279,13 +281,17 @@ function refuseRaw(socket, status) {
 }
 
 export function createBff({ listen, upstream, config, token, staticDir, render = renderCommand, upstreamMs = LIMITS.upstreamMs, views = VIEWS }) {
+  if (!Array.isArray(views) || views.some((name) => typeof name !== 'string' || !ALLOWED_VIEWS.has(name))) {
+    throw badArguments();
+  }
+  const allowedViews = Object.freeze([...new Set(views)]);
   const host = listen.host === '::1' ? '[::1]' : listen.host;
   const server = createServer({ requireHostHeader: false, requestTimeout: 30_000 });
   const authority = () => `${host}:${server.address().port}`;
   // A private agent: the global one can be pointed at a proxy by the
   // environment, which would hand the token to that proxy.
   const agent = new Agent({ keepAlive: false });
-  const state = { authority, upstream, config, token, staticDir, render, upstreamMs, agent, views };
+  const state = { authority, upstream, config, token, staticDir, render, upstreamMs, agent, views: allowedViews };
   server.on('request', (request, response) => {
     handle(state, request, response).catch(() => {
       // No details: they could quote the request or the token.

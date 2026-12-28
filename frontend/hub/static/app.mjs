@@ -113,8 +113,12 @@ export function start({ document, fetch }) {
         nodes.push(warning);
       }
       panel.replaceChildren(...nodes);
+      if (typeof panel.focus === 'function') panel.focus();
     } catch (error) {
-      if (mine === commandGeneration) panel.replaceChildren(element('p', `No command: ${error.message}`));
+      if (mine === commandGeneration) {
+        panel.replaceChildren(element('p', `No command: ${error.message}`));
+        if (typeof panel.focus === 'function') panel.focus();
+      }
     }
   }
 
@@ -260,6 +264,12 @@ export function start({ document, fetch }) {
     try {
       data = await post(`/api/view/${page.view}`, payload);
       if (!Array.isArray(data.items)) throw new Error('unexpected answer');
+      if (page.view === 'view.findings.list') {
+        const validKinds = Array.isArray(data.truncated_kinds)
+          && data.truncated_kinds.every((kind) => typeof kind === 'string');
+        const validCursor = data.next_cursor === null || filled(data.next_cursor);
+        if (!validKinds || !validCursor) throw new Error('unexpected answer');
+      }
     } catch (error) {
       if (mine === generation) status(`Request failed: ${error.message}`, true);
       return;
@@ -270,7 +280,20 @@ export function start({ document, fetch }) {
     if (filled(data.next_cursor)) {
       byId('pager').replaceChildren(button('Next page', () => load(page, { ...payload, cursor: data.next_cursor })));
     }
-    status(data.items.length ? `${data.items.length} shown` : 'Nothing to show');
+    if (page.view === 'view.findings.list') {
+      const hasTruncated = data.truncated_kinds.length > 0;
+      const hasMore = filled(data.next_cursor);
+      if (hasTruncated || hasMore) {
+        const reasons = [];
+        if (hasTruncated) reasons.push('some kinds are truncated');
+        if (hasMore) reasons.push('more pages available');
+        status(`${data.items.length} shown (incomplete: ${reasons.join('; ')})`);
+      } else {
+        status(data.items.length ? `${data.items.length} shown` : 'Nothing to show');
+      }
+    } else {
+      status(data.items.length ? `${data.items.length} shown` : 'Nothing to show');
+    }
   }
 
   function open(page) {

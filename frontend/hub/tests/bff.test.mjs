@@ -7,7 +7,7 @@ import { connect, createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CREDENTIAL_VARIABLES, FLAGS, H1_VIEWS, LIMITS, VIEWS, createBff, parseArgs, readObserverToken, startBff } from '../bff.mjs';
+import { CREDENTIAL_VARIABLES, FLAGS, H1_VIEWS, LIMITS, StartupError, VIEWS, createBff, parseArgs, readObserverToken, startBff } from '../bff.mjs';
 import { RESPONSES, startMockServe } from './mock-serve.mjs';
 import { check, responseSchema } from './schema-check.mjs';
 
@@ -277,6 +277,47 @@ test('H-1 view whitelist excludes view.findings.list while H-3 forwards it', asy
   assertSecurity(allowed);
   assert.deepEqual(h3.mock.requests.map((r) => `${r.method} ${r.url}`), ['POST /v1/manage/view.findings.list']);
   assert.equal(h3.mock.requests[0].headers.authorization, `Bearer ${TOKEN}`);
+});
+
+test('createBff/startBff refuse unknown or write view names and freeze the whitelist', async (t) => {
+  const dir = scratch(t);
+  writeFileSync(join(dir, 'token'), TOKEN, { mode: 0o600 });
+  const mock = await startMockServe({ token: TOKEN });
+  t.after(() => mock.close());
+  const argv = ['--listen', '127.0.0.1:0', '--rsia-url', mock.url, '--observer-token-file', join(dir, 'token')];
+  for (const badViews of [
+    ['findings.ack'],
+    ['view.jobs.list', 'release.approve'],
+    ['view.nonexistent'],
+    [''],
+    [123],
+    'view.jobs.list',
+  ]) {
+    assert.throws(
+      () => createBff({
+        listen: { host: '127.0.0.1', port: 0 },
+        upstream: { host: '127.0.0.1', port: 7788 },
+        config: { rsiaUrl: mock.url, namespace: 'default', formal: null },
+        token: TOKEN,
+        staticDir: dir,
+        views: badViews,
+      }),
+      (err) => err instanceof StartupError && err.code === 'bff_invalid_arguments',
+      String(badViews),
+    );
+    await assert.rejects(
+      () => startBff(argv, {}, { allowPortZero: true, views: badViews }),
+      (err) => err instanceof StartupError && err.code === 'bff_invalid_arguments',
+      String(badViews),
+    );
+  }
+  const mutable = ['view.jobs.list'];
+  const bff = await startBff(argv, {}, { allowPortZero: true, views: mutable });
+  t.after(() => bff.close());
+  mutable.push('findings.ack', 'view.findings.list');
+  assert.equal((await send(bff, { method: 'POST', path: '/api/view/findings.ack', body: '{}' })).status, 404);
+  assert.equal((await send(bff, { method: 'POST', path: '/api/view/view.findings.list', body: '{}' })).status, 404);
+  assert.equal((await send(bff, { method: 'POST', path: '/api/view/view.jobs.list', body: '{}' })).status, 200);
 });
 
 test('step 5: bodies over 16 KiB, and over 72 KiB for render, are refused', async (t) => {
