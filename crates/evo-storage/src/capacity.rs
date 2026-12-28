@@ -8,7 +8,7 @@ use evo_core::Result;
 use evo_core::capacity::CapacityItem;
 use serde::Deserialize;
 use serde_json::Value;
-use sqlx::{Row, Sqlite, Transaction};
+use sqlx::{Row, Sqlite, Transaction, sqlite::SqliteRow};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn digest(value: &Value) -> bool {
@@ -58,7 +58,10 @@ pub(crate) async fn lawfully_redacted(
         || value["schema_version"] != "rsia.redacted.v1"
         || !matches!(value["state"].as_str(), Some("source_revoked" | "revoked"))
         || !digest(&value["original_digest"])
-        || !value["original_schema"].is_string()
+        // A service run is bare content: its redaction keeps a null schema,
+        // which only a `content_redacted` event can prove below.
+        || !(value["original_schema"].is_string()
+            || (kind == "artifact" && value["original_schema"].is_null()))
         || !value["metadata"].is_object()
         || (kind != "replay_world" && value["id"].as_str() != Some(id))
         || (kind == "replay_world" && !value["historical_transitions"].is_array())
@@ -156,9 +159,50 @@ pub(crate) async fn lawfully_redacted(
     Ok(false)
 }
 
+macro_rules! schema {
+    () => {
+        "(CASE WHEN json_extract(body,'$.schema_version')='rsia.redacted.v1' \
+         THEN json_extract(body,'$.original_schema') ELSE json_extract(body,'$.schema_version') END)"
+    };
+}
+macro_rules! marker {
+    () => {
+        "json_extract(body,'$.schema_version') IS 'rsia.redacted.v1'"
+    };
+}
 /// The schema a row was written under, also after its content was redacted.
-const SCHEMA: &str = "(CASE WHEN json_extract(body,'$.schema_version')='rsia.redacted.v1' \
-     THEN json_extract(body,'$.original_schema') ELSE json_extract(body,'$.schema_version') END)";
+const SCHEMA: &str = schema!();
+
+// Each predicate and column is repeated verbatim in the capacity indexes of the
+// migration: SQLite uses a partial index only for the same expressions.
+const MARKER: &str = marker!();
+/// A skill-index row that is a staged package.
+const STAGED: &str = concat!(schema!(), " IS 'rsia.e16.staged_asset.v1'");
+/// A redacted service run keeps no `source`; the source selection, the other
+/// schema-less artifact that is redacted, keeps a `purpose`.
+const RUN_PREDICATE: &str = concat!(
+    "kind='run' OR (kind='artifact' AND ((json_extract(body,'$.schema_version') IS NULL \
+     AND json_extract(body,'$.source')='trusted_host_snapshot') OR (",
+    marker!(),
+    " AND (json_extract(body,'$.source')='trusted_host_snapshot' OR \
+     (json_extract(body,'$.original_schema') IS NULL \
+     AND json_extract(body,'$.metadata.purpose') IS NULL)))))"
+);
+const EVENT_PREDICATE: &str = concat!(
+    "kind='event' OR (kind='artifact' AND ",
+    schema!(),
+    " IN ('rsia.e16.import_result.v1','rsia.e16.import_result.v2','rsia.e16.import_result.v3'))"
+);
+const SKILL_PREDICATE: &str = concat!(
+    "(kind='candidate' AND (json_extract(body,'$.proposal.kind')='skill' \
+     OR json_extract(body,'$.schema_version')='rsia.redacted.v1')) OR (kind='artifact' AND ",
+    schema!(),
+    " IN ('rsia.release_candidate.v1','rsia.release_candidate.v2')) \
+     OR (kind='artifact' AND ",
+    schema!(),
+    "='rsia.e16.staged_asset.v1' AND COALESCE(json_extract(body,'$.metadata.payload.package_kind'),\
+     json_extract(body,'$.payload.package_kind'))='skill')"
+);
 /// The record kind of a typed envelope, also after its content was redacted.
 const RECORD_KIND: &str =
     "COALESCE(json_extract(body,'$.metadata.record_kind'),json_extract(body,'$.record_kind'))";
@@ -186,6 +230,27 @@ impl Occupant {
     }
 }
 
+/// The occupant a stored row is, or `None` once a lawful cleanup redacted it.
+async fn occupant(tx: &mut Transaction<'_, Sqlite>, row: &SqliteRow) -> Result<Option<Occupant>> {
+    let namespace: String = row.try_get("namespace").map_err(internal)?;
+    let kind: String = row.try_get("kind").map_err(internal)?;
+    let id: String = row.try_get("id").map_err(internal)?;
+    let owner: String = row.try_get("owner").map_err(internal)?;
+    let raw: String = row.try_get("body").map_err(internal)?;
+    let value = crate::lifecycle::parse_strict_json(&raw).ok();
+    if let Some(value) = &value
+        && value["schema_version"] == "rsia.redacted.v1"
+        && lawfully_redacted(tx, &namespace, &kind, &id, &owner, value).await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(Occupant {
+        namespace,
+        id,
+        value,
+    }))
+}
+
 /// Every row `filter` selects occupies capacity until a lawful cleanup has
 /// redacted it. Only the selected rows are read and parsed.
 async fn occupants(tx: &mut Transaction<'_, Sqlite>, filter: &str) -> Result<Vec<Occupant>> {
@@ -198,25 +263,105 @@ async fn occupants(tx: &mut Transaction<'_, Sqlite>, filter: &str) -> Result<Vec
     .map_err(internal)?;
     let mut occupants = Vec::with_capacity(rows.len());
     for row in rows {
-        let namespace: String = row.try_get("namespace").map_err(internal)?;
-        let kind: String = row.try_get("kind").map_err(internal)?;
-        let id: String = row.try_get("id").map_err(internal)?;
-        let owner: String = row.try_get("owner").map_err(internal)?;
-        let raw: String = row.try_get("body").map_err(internal)?;
-        let value = crate::lifecycle::parse_strict_json(&raw).ok();
-        if let Some(value) = &value
-            && value["schema_version"] == "rsia.redacted.v1"
-            && lawfully_redacted(tx, &namespace, &kind, &id, &owner, value).await?
-        {
-            continue;
-        }
-        occupants.push(Occupant {
-            namespace,
-            id,
-            value,
-        });
+        occupants.extend(occupant(tx, &row).await?);
     }
     Ok(occupants)
+}
+
+/// The identities `query` names whose stored rows still occupy, with their kind.
+async fn read_indexed(
+    tx: &mut Transaction<'_, Sqlite>,
+    query: String,
+) -> Result<Vec<(String, Occupant)>> {
+    // Audited: every query is built in this module from constants alone.
+    let rows: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal)?;
+    let mut occupants = Vec::with_capacity(rows.len());
+    for (namespace, kind, id) in rows {
+        let row = stored(tx, &namespace, &kind, &id).await?;
+        if let Some(occupant) = occupant(tx, &row).await? {
+            occupants.push((kind, occupant));
+        }
+    }
+    Ok(occupants)
+}
+
+async fn count(tx: &mut Transaction<'_, Sqlite>, query: String) -> Result<u64> {
+    // Audited: every query is built in this module from constants alone.
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(internal)?;
+    u64::try_from(count).map_err(|_| evo_core::Error::Internal)
+}
+
+// The marker is tested in HAVING: a `WHERE` term beyond the index predicate
+// makes SQLite load every body, and the scan is no longer covering.
+
+/// Run identities with an unmarked row.
+fn run_count_query() -> String {
+    format!(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM objects INDEXED BY objects_capacity_run \
+         WHERE {RUN_PREDICATE} GROUP BY namespace,id HAVING MIN({MARKER})=0)"
+    )
+}
+
+fn run_marked_query() -> String {
+    format!(
+        "SELECT namespace,kind,id FROM objects INDEXED BY objects_capacity_run \
+         WHERE {RUN_PREDICATE} GROUP BY namespace,id,kind HAVING MAX({MARKER})=1"
+    )
+}
+
+/// Unmarked event objects.
+fn event_count_query() -> String {
+    format!(
+        "SELECT COALESCE(SUM(kind='event' AND ({MARKER})=0),0) \
+         FROM objects INDEXED BY objects_capacity_event WHERE {EVENT_PREDICATE}"
+    )
+}
+
+/// The rows of the event index that need their body: import results, and
+/// marked event objects.
+fn event_read_query() -> String {
+    format!(
+        "SELECT namespace,kind,id FROM objects INDEXED BY objects_capacity_event \
+         WHERE {EVENT_PREDICATE} GROUP BY namespace,id,kind \
+         HAVING kind='artifact' OR MAX({MARKER})=1"
+    )
+}
+
+fn skill_query() -> String {
+    format!(
+        "SELECT namespace,kind,id,{MARKER} AS marked,{STAGED} AS staged \
+         FROM objects INDEXED BY objects_capacity_skill WHERE {SKILL_PREDICATE}"
+    )
+}
+
+/// Service and source runs, one per identity.
+async fn runs(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+    let mut used = count(tx, run_count_query()).await?;
+    let marked: BTreeSet<_> = read_indexed(tx, run_marked_query())
+        .await?
+        .into_iter()
+        .map(|(_, row)| (row.namespace, row.id))
+        .collect();
+    for (namespace, id) in marked {
+        // An unmarked row of the same identity is already counted.
+        let counted: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM objects INDEXED BY objects_capacity_run \
+             WHERE ({RUN_PREDICATE}) AND namespace=? AND id=? AND NOT ({MARKER}))"
+        )))
+        .bind(&namespace)
+        .bind(&id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(internal)?;
+        used += u64::from(counted == 0);
+    }
+    Ok(used)
 }
 
 fn distinct<'a>(ids: impl Iterator<Item = (&'a str, &'a str)>) -> u64 {
@@ -231,9 +376,6 @@ fn row_class(item: CapacityItem) -> Option<String> {
         format!("kind='artifact' AND {SCHEMA} IN ({schemas}) AND {RECORD_KIND}='{kind}'")
     };
     Some(match item {
-        Run => "kind='run' OR (kind='artifact' AND json_extract(body,'$.schema_version') IS NULL \
-                AND json_extract(body,'$.source')='trusted_host_snapshot')"
-            .into(),
         StagingPackage => artifact("'rsia.e16.staged_asset.v1'"),
         ManagementJobRecord => {
             format!(
@@ -279,65 +421,96 @@ fn row_class(item: CapacityItem) -> Option<String> {
 /// Event objects plus the events every import result version declares. A
 /// result whose count is unreadable occupies one event.
 async fn events(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
-    let objects = occupants(tx, "kind='event'").await?.len() as u64;
-    let results = occupants(
-        tx,
-        &format!(
-            "kind='artifact' AND {SCHEMA} IN ('rsia.e16.import_result.v1','rsia.e16.import_result.v2','rsia.e16.import_result.v3')"
-        ),
+    let mut used = count(tx, event_count_query()).await?;
+    for (kind, row) in read_indexed(tx, event_read_query()).await? {
+        let declared = if kind == "event" {
+            1
+        } else {
+            row.header()["payload"]["aggregate_summary"]["total_events"]
+                .as_u64()
+                .unwrap_or(1)
+        };
+        used = used.saturating_add(declared);
+    }
+    Ok(used)
+}
+
+/// The stored row `namespace`/`kind`/`id`.
+async fn stored(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    kind: &str,
+    id: &str,
+) -> Result<SqliteRow> {
+    sqlx::query(
+        "SELECT namespace,kind,id,owner,body FROM objects WHERE namespace=? AND kind=? AND id=?",
     )
-    .await?;
-    Ok(results.iter().fold(objects, |sum, result| {
-        let declared = result.header()["payload"]["aggregate_summary"]["total_events"].as_u64();
-        sum.saturating_add(declared.unwrap_or(1))
-    }))
+    .bind(namespace)
+    .bind(kind)
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal)
 }
 
 /// Skill births: Skill candidates (never Improver ones), release candidates
 /// and staged Skill packages. A staged projection proven by its edge from a
 /// Current release candidate is the same Skill.
 async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+    // Audited: the query is built in this module from constants alone.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(skill_query()))
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal)?;
     let mut ids = BTreeSet::new();
-    for row in occupants(
-        tx,
-        "kind='candidate' AND (json_extract(body,'$.proposal.kind')='skill' OR json_extract(body,'$.schema_version')='rsia.redacted.v1')",
-    )
-    .await?
-    {
-        ids.insert((row.namespace, format!("candidate:{}", row.id)));
-    }
-    let mut current = BTreeSet::new();
-    for row in occupants(
-        tx,
-        &format!(
-            "kind='artifact' AND {SCHEMA} IN ('rsia.release_candidate.v1','rsia.release_candidate.v2')"
-        ),
-    )
-    .await?
-    {
-        if row.value.as_ref().is_some_and(|v| v["schema_version"] != "rsia.redacted.v1") {
-            current.insert((row.namespace.clone(), row.id.clone()));
+    let mut unmarked_releases = BTreeSet::new();
+    let mut staged = Vec::new();
+    for row in rows {
+        let namespace: String = row.try_get("namespace").map_err(internal)?;
+        let kind: String = row.try_get("kind").map_err(internal)?;
+        let id: String = row.try_get("id").map_err(internal)?;
+        let marked: bool = row.try_get("marked").map_err(internal)?;
+        let is_staged = kind == "artifact"
+            && row
+                .try_get::<Option<bool>, _>("staged")
+                .map_err(internal)?
+                .unwrap_or(false);
+        let occupant = if marked || is_staged {
+            let row = stored(tx, &namespace, &kind, &id).await?;
+            let Some(occupant) = occupant(tx, &row).await? else {
+                continue;
+            };
+            Some(occupant)
+        } else {
+            None
+        };
+        ids.insert((namespace.clone(), format!("{kind}:{id}")));
+        if let (true, Some(occupant)) = (is_staged, occupant) {
+            staged.push(occupant);
+        } else if kind == "artifact" && !marked {
+            unmarked_releases.insert((namespace, id));
         }
-        ids.insert((row.namespace, format!("artifact:{}", row.id)));
     }
-    let staged = occupants(
-        tx,
-        &format!(
-            "kind='artifact' AND {SCHEMA}='rsia.e16.staged_asset.v1' AND COALESCE(\
-             json_extract(body,'$.metadata.payload.package_kind'),\
-             json_extract(body,'$.payload.package_kind'))='skill'"
-        ),
-    )
-    .await?;
     for row in staged {
-        ids.insert((row.namespace.clone(), format!("artifact:{}", row.id)));
         let Some(candidate) = row.header()["payload"]["candidate_ref"].as_str() else {
             continue;
         };
+        let release = (row.namespace.clone(), candidate.to_owned());
+        if !unmarked_releases.contains(&release) {
+            continue;
+        }
         let edge: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM dependencies WHERE namespace=? AND src_kind='artifact' AND src_id=? AND dst_kind='artifact' AND dst_id=?)")
             .bind(&row.namespace).bind(candidate).bind(&row.id).fetch_one(&mut **tx).await.map_err(internal)?;
-        if edge != 0 && current.contains(&(row.namespace.clone(), candidate.to_owned())) {
-            ids.remove(&(row.namespace.clone(), format!("artifact:{candidate}")));
+        if edge == 0 {
+            continue;
+        }
+        // Current only if its body parses strictly and is not redacted.
+        let body = stored(tx, &row.namespace, "artifact", candidate).await?;
+        let raw: String = body.try_get("body").map_err(internal)?;
+        if crate::lifecycle::parse_strict_json(&raw)
+            .is_ok_and(|v| v["schema_version"] != "rsia.redacted.v1")
+        {
+            ids.remove(&(release.0, format!("artifact:{candidate}")));
         }
     }
     Ok(ids.len() as u64)
@@ -881,6 +1054,7 @@ impl Session {
             )
             .await?
             .concurrent_dispatches),
+            Run => runs(&mut self.tx).await,
             ReplayWorld => replay_worlds(&mut self.tx).await,
             Event => events(&mut self.tx).await,
             Skill => skills(&mut self.tx).await,
@@ -945,3 +1119,7 @@ impl crate::Store {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "capacity_tests.rs"]
+mod tests;
