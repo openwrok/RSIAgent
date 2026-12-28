@@ -3,6 +3,11 @@ use super::*;
 
 pub(super) const OPERATIONS: [&str; 1] = ["budget.root.amend"];
 
-pub(super) fn dispatch(_ctx: &Context, _operation: &str) -> Result<()> {
+pub(super) async fn run(
+    _ctx: &Context,
+    _store: &Store,
+    _operation: &str,
+    _payload: Value,
+) -> Result<Value> {
     Err(Error::Invalid("management_operation_not_wired".into()))
 }

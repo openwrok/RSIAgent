@@ -14,6 +14,7 @@ use axum::{
 use evo_core::{
     Context, Error, Feedback, Inspect, Prepare, Proposal, Role, Validate, hash, identifier,
 };
+use evo_engine::dispatch::{ManagementOutcome, authorize_command, command_error_code};
 use evo_engine::evidence::StoredTraceAuthority;
 use evo_engine::release_store::{AppliedRequestMaterial, TrustedHostExecutionEvidence};
 use evo_engine::review::{ReviewRequest, ReviewResponse};
@@ -677,28 +678,45 @@ async fn management(
     ) {
         caller.require(&[Role::Admin])?;
     }
+    authorize_command(&caller, &operation)?;
     let body = parse_unique_value(&body, "invalid_management_payload")?;
     reject_body_identity(&body)?;
-    let result = state
+    let outcome = state
         .management
-        .submit_status_view(&caller, &operation, body)
+        .execute(&caller, &operation, body)
         .await
-        .map_err(|error| match error {
-            Error::Invalid(message) if message == "unknown_management_operation" => {
-                HttpError::new(StatusCode::BAD_REQUEST, "unknown_management_operation")
+        .map_err(|error| {
+            if let Some((status, code)) = command_error_code(&operation, &error) {
+                return HttpError::new(command_status(status), code);
             }
-            Error::Invalid(message) if message == "management_operation_plane_mismatch" => {
-                HttpError::new(
-                    StatusCode::BAD_REQUEST,
-                    "management_operation_plane_mismatch",
-                )
+            match error {
+                Error::Invalid(message) if message == "unknown_management_operation" => {
+                    HttpError::new(StatusCode::BAD_REQUEST, "unknown_management_operation")
+                }
+                Error::Invalid(message) if message == "management_operation_plane_mismatch" => {
+                    HttpError::new(
+                        StatusCode::BAD_REQUEST,
+                        "management_operation_plane_mismatch",
+                    )
+                }
+                Error::Invalid(message) if message == "management_operation_not_wired" => {
+                    HttpError::new(StatusCode::BAD_REQUEST, "management_operation_not_wired")
+                }
+                error => error.into(),
             }
-            Error::Invalid(message) if message == "management_operation_not_wired" => {
-                HttpError::new(StatusCode::BAD_REQUEST, "management_operation_not_wired")
-            }
-            error => error.into(),
         })?;
-    to_json(result)
+    match outcome {
+        ManagementOutcome::Job(view) => to_json(view),
+        ManagementOutcome::Command(result) => Ok(Json(result)),
+    }
+}
+
+/// The two statuses a registered command code has.
+fn command_status(status: u16) -> StatusCode {
+    match status {
+        400 => StatusCode::BAD_REQUEST,
+        _ => StatusCode::CONFLICT,
+    }
 }
 
 async fn management_status(
