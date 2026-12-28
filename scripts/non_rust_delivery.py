@@ -119,7 +119,7 @@ WORKFLOW = (
     "name: Non-Rust delivery\non:\n  push:\n    branches: [main]\n    paths: ['frontend/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  pull_request:\n    paths: ['frontend/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  frontend:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    env:\n      PYTHONOPTIMIZE: '0'\n      PYTHONDONTWRITEBYTECODE: '1'\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065\n        with:\n          python-version: '3.12'\n      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38\n        with:\n          node-version: '26.10.0'\n          package-manager-cache: false\n      - name: Non-Rust commands and complete console receipt\n        run: python3 -B scripts/non_rust_delivery.py\n"
     # macOS ships zsh, so this job downloads nothing to get it; it runs one file.
     "  zsh-round-trip:\n"
-    "    runs-on: macos-15\n"
+    "    runs-on: macos-15-intel\n"
     "    timeout-minutes: 10\n"
     "    env:\n"
     "      RSIA_REQUIRE_ZSH: '1'\n"
@@ -250,7 +250,7 @@ def declaration():
         "python_version": "3.12",
         "zsh_job": {
             "job": "zsh-round-trip",
-            "runs_on": "macos-15",
+            "runs_on": "macos-15-intel",
             "command": ["node", "--test", "frontend/hub/tests/render.test.mjs"],
             "evidence": "that job's own log, with the zsh version; not part of the frontend receipt",
         },
