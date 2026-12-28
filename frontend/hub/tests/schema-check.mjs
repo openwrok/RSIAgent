@@ -34,6 +34,7 @@ export function check(schema, value, path = '$') {
     if (schema.maximum !== undefined && value > schema.maximum) fail('maximum');
   }
   if (type === 'array') {
+    if (schema.minItems !== undefined && value.length < schema.minItems) fail('minItems');
     if (schema.maxItems !== undefined && value.length > schema.maxItems) fail('maxItems');
     if (schema.items) value.forEach((item, i) => errors.push(...check(schema.items, item, `${path}[${i}]`)));
   }
