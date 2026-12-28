@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import copy
 import dataclasses
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
 import io
@@ -4078,6 +4079,78 @@ class EffectiveFileTests(_RepoCase):
         entry = self.assert_accepted(self.VERIFY)["files"][0]
         self.assertIs(entry["effective"], True)
         self.assertNotIn("effective", entry["not_checked"])
+
+    # The 14-day check counted from T0 ----------------------------------
+    T0_WINDOW = "--require-t0-window"
+    NOW = datetime(2027, 6, 1, tzinfo=timezone.utc)
+
+    def at(self, **before) -> str:
+        return (self.NOW - timedelta(**before)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def fault(self, status: str, at: str | None = None, *candidates: str | None) -> str | None:
+        t0 = {"status": status, "path": None, "authorized_at_utc": at}
+        if candidates:
+            t0["candidates"] = [{"path": str(n), "authorized_at_utc": c} for n, c in enumerate(candidates)]
+        return vba._t0_window_fault(t0, self.NOW)
+
+    def test_t0_window_of_a_set_date_ends_at_14_days(self) -> None:
+        self.assertIsNone(self.fault("set", self.at()))
+        self.assertIsNone(self.fault("set", self.at(days=14, seconds=-1)))
+        for before in ({"days": 14}, {"days": 14, "seconds": 1}):
+            with self.subTest(before):
+                self.assertIn("14 days or more", self.fault("set", self.at(**before)))
+        self.assertIn("future", self.fault("set", self.at(seconds=-1)))
+        self.assertIsNotNone(self.fault("set", None))
+
+    def test_t0_window_of_an_undetermined_date_counts_from_the_earliest_candidate(self) -> None:
+        fresh, stale = self.at(days=1), self.at(days=14)
+        self.assertIsNone(self.fault("undetermined", None, fresh, self.at(days=13)))
+        for candidates in ((stale, fresh), (fresh, stale)):
+            with self.subTest(candidates=candidates):
+                self.assertIn("14 days or more", self.fault("undetermined", None, *candidates))
+        self.assertIsNone(self.fault("undetermined", None, self.at(days=14, seconds=-1)))
+        for candidates in ((None,), (fresh, None), (fresh, "soon")):
+            with self.subTest(candidates=candidates):
+                self.assertIn("without a date", self.fault("undetermined", None, *candidates))
+        self.assertIn("future", self.fault("undetermined", None, fresh, self.at(seconds=-1)))
+        self.assertIn("no candidate", self.fault("undetermined"))
+
+    def test_t0_window_of_no_t0(self) -> None:
+        self.assertIsNone(self.fault("not_set"))
+        self.assertIsNotNone(vba._t0_window_fault(None, self.NOW))
+        self.assertIsNotNone(self.fault("something_else", self.at()))
+
+    def window(self, now: str, *extra: str) -> tuple[int, dict]:
+        with patch.object(vba, "_utc_now", return_value=vba.parse_iso_utc(now)):
+            return self.scan(*extra)
+
+    def test_t0_window_option_changes_only_the_exit_code(self) -> None:
+        github = self.gate0()
+        self.say(github, ("approve", self.G1), ("approve", self.G2))
+        plain_code, plain = self.scan(self.VERIFY)
+        self.assertEqual(plain_code, 0, plain)
+        self.assertEqual(plain["gate0_t0"]["authorized_at_utc"], "2027-05-01T00:00:00Z")
+        for now, expected in (("2027-05-14T23:59:59Z", 0), ("2027-05-15T00:00:00Z", 1),
+                              ("2027-04-30T23:59:59Z", 1)):
+            with self.subTest(now):
+                self.assertEqual(self.window(now, self.VERIFY, self.T0_WINDOW), (expected, plain))
+                self.assertEqual(self.window(now, self.VERIFY), (0, plain))
+
+    def test_t0_window_option_keeps_a_refused_run_refused(self) -> None:
+        github = self.gate0()
+        self.say(github)  # nothing approved: T0 is not set, and the run is refused
+        code, report = self.window("2027-05-02T00:00:00Z", self.VERIFY, self.T0_WINDOW)
+        self.assertEqual((code, report["valid"], report["gate0_t0"]["status"]), (1, False, "not_set"))
+
+    def test_t0_window_option_needs_the_approvals(self) -> None:
+        for args in (["--repo-root", ".", self.T0_WINDOW], [self.T0_WINDOW, "--check-history"]):
+            with self.subTest(args=args):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                    vba.main(args)
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn(self.T0_WINDOW, stderr.getvalue())
+        self.assertIn(self.T0_WINDOW, vba.build_arg_parser().format_help())
 
     # T0 ----------------------------------------------------------------
     G1 = "eval/gate0/g0-20270115-a/budget-auth-gate0-g0-20270115-a.json"

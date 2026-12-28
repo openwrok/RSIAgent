@@ -58,7 +58,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -3868,6 +3868,42 @@ def _gate0_t0(
     return answer("not_set", not_checked=["deleted_approval_comments"])
 
 
+T0_WINDOW = timedelta(days=14)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _t0_window_fault(t0: Mapping[str, Any] | None, now: datetime) -> str | None:
+    """Why the 14-day check counted from the report's gate0_t0 does not pass; None if it does.
+
+    An undetermined T0 counts from the earliest candidate. A T0 that is not set has
+    not started the 14 days; a report without gate0_t0 says nothing and does not pass.
+    """
+    if t0 is None:
+        return "the report has no gate0_t0"
+    status = t0.get("status")
+    if status == "not_set":
+        return None
+    if status == "set":
+        dates = [t0.get("authorized_at_utc")]
+    elif status == "undetermined":
+        dates = [candidate.get("authorized_at_utc") for candidate in t0.get("candidates") or ()]
+    else:
+        return f"unknown gate0_t0 status {status!r}"
+    if not dates:
+        return "T0 is undetermined and there is no candidate to count from"
+    parsed = [parse_iso_utc(value) for value in dates]
+    if None in parsed:
+        return "T0 may be a file without a date"
+    if max(parsed) > now:
+        return "authorized_at_utc is in the future"
+    if now - min(parsed) >= T0_WINDOW:
+        return f"14 days or more since {min(parsed):%Y-%m-%dT%H:%M:%SZ}; stop and report"
+    return None
+
+
 def _never_approved_successors(
     groups: Mapping[Any, Sequence[tuple[str, Mapping[str, Any]]]],
     approval_codes: Mapping[str, set[str]],
@@ -5397,6 +5433,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Fail-closed check that each file is cleanly tracked and each effective file is approved by the owner's GitHub comment (a superseded file checked together with the effective one may instead be revoked; that is reported in superseded_approval; a revocation names the path only, not the content, and that a revoked file is not rewritten rests on the history rule), with authorized_at_utc <= commit and approval times. The commit must be on the first-parent chain of --main-ref, and --main-ref must be at the commit GitHub gives for main (read with gh; a run that cannot read it is refused); a shallow clone is refused, and so is a budget line one of whose authorization files that chain changes, deletes or renames, or about one of whose authorization paths, absent from --main-ref, the owner made a statement.",
     )
     parser.add_argument(
+        "--require-t0-window",
+        action="store_true",
+        help=(
+            "Also exit 1 unless the 14 days counted from T0 (gate0_t0 in the report) are still running: "
+            "less than 14 days since its authorized_at_utc (exactly 14 is expired), or since the earliest "
+            "candidate where T0 is undetermined. A T0 that is not set passes; no usable candidate, a "
+            "candidate without a date, a future date or a report without gate0_t0 does not. The reason "
+            "goes to stderr; the report is unchanged. Needs --verify-git-commit."
+        ),
+    )
+    parser.add_argument(
         "--main-ref",
         default=None,
         help=f"The reference that stands for main under --verify-git-commit (default: {DEFAULT_MAIN_REF}).",
@@ -5428,14 +5475,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.check_history is not None:
-        if args.files or args.verify_git_commit or args.require_caps:
-            parser.error("--check-history takes no files, --verify-git-commit or --require-caps")
+        if args.files or args.verify_git_commit or args.require_caps or args.require_t0_window:
+            parser.error(
+                "--check-history takes no files, --verify-git-commit, --require-caps or --require-t0-window"
+            )
         report = check_history(args.repo_root or ".", args.check_history)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0 if report["valid"] else 1
 
     if args.main_ref is not None and not args.verify_git_commit:
         parser.error("--main-ref requires --verify-git-commit")
+    if args.require_t0_window and not args.verify_git_commit:
+        parser.error("--require-t0-window requires --verify-git-commit")
     main_ref = args.main_ref if args.main_ref is not None else DEFAULT_MAIN_REF
 
     if not args.files and args.repo_root is None:
@@ -5500,7 +5551,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     print(json.dumps(report, indent=2, sort_keys=True))
-    return 0 if report["valid"] else 1
+    passed = report["valid"]
+    if args.require_t0_window:
+        fault = _t0_window_fault(report.get("gate0_t0"), _utc_now())
+        if fault is not None:
+            print(f"--require-t0-window: {fault}", file=sys.stderr)
+            passed = False
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
