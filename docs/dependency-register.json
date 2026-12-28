@@ -123,11 +123,11 @@
           "manifest": "apps/rsia/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "4",
             "features": [
               "derive",
               "env"
-            ]
+            ],
+            "version": "4"
           }
         }
       ],
@@ -144,11 +144,11 @@
         {
           "alias": "flate2",
           "declaration": {
-            "version": "=1.1.10",
             "default-features": false,
             "features": [
               "zlib-rs"
-            ]
+            ],
+            "version": "=1.1.10"
           },
           "default_features": false,
           "features": [
@@ -208,13 +208,13 @@
           "manifest": "apps/rsia/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "0.12",
             "default-features": false,
             "features": [
               "json",
               "rustls-tls",
               "stream"
-            ]
+            ],
+            "version": "0.12"
           }
         },
         {
@@ -232,13 +232,13 @@
           "manifest": "crates/evo-bridge/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "0.12",
             "default-features": false,
             "features": [
               "json",
               "rustls-tls",
               "stream"
-            ]
+            ],
+            "version": "0.12"
           }
         },
         {
@@ -256,13 +256,13 @@
           "manifest": "crates/evo-engine/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "0.12",
             "default-features": false,
             "features": [
               "json",
               "rustls-tls",
               "stream"
-            ]
+            ],
+            "version": "0.12"
           }
         },
         {
@@ -280,13 +280,13 @@
           "manifest": "crates/evo-http/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "0.12",
             "default-features": false,
             "features": [
               "json",
               "rustls-tls",
               "stream"
-            ]
+            ],
+            "version": "0.12"
           }
         }
       ],
@@ -315,13 +315,13 @@
           "manifest": "apps/rsia/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "=3.9.0",
             "default-features": false,
             "features": [
               "server",
               "macros",
               "transport-io"
-            ]
+            ],
+            "version": "=3.9.0"
           }
         },
         {
@@ -339,13 +339,13 @@
           "manifest": "crates/evo-bridge/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "=3.9.0",
             "default-features": false,
             "features": [
               "server",
               "macros",
               "transport-io"
-            ]
+            ],
+            "version": "=3.9.0"
           }
         },
         {
@@ -363,13 +363,13 @@
           "manifest": "crates/evo-http/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "=3.9.0",
             "default-features": false,
             "features": [
               "server",
               "macros",
               "transport-io"
-            ]
+            ],
+            "version": "=3.9.0"
           }
         },
         {
@@ -387,22 +387,22 @@
           "manifest": "crates/evo-mcp-schema/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "=3.9.0",
             "default-features": false,
             "features": [
               "server",
               "macros",
               "transport-io"
-            ]
+            ],
+            "version": "=3.9.0"
           }
         },
         {
           "alias": "rmcp",
           "declaration": {
-            "workspace": true,
             "features": [
               "client"
-            ]
+            ],
+            "workspace": true
           },
           "default_features": false,
           "features": [
@@ -415,13 +415,13 @@
           "manifest": "crates/evo-mcp/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "=3.9.0",
             "default-features": false,
             "features": [
               "server",
               "macros",
               "transport-io"
-            ]
+            ],
+            "version": "=3.9.0"
           }
         },
         {
@@ -439,13 +439,13 @@
           "manifest": "crates/evo-mcp/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "=3.9.0",
             "default-features": false,
             "features": [
               "server",
               "macros",
               "transport-io"
-            ]
+            ],
+            "version": "=3.9.0"
           }
         }
       ],
@@ -462,8 +462,8 @@
         {
           "alias": "rusqlite",
           "declaration": {
-            "version": "=0.41.1",
-            "default-features": false
+            "default-features": false,
+            "version": "=0.41.1"
           },
           "default_features": false,
           "features": [],
@@ -486,11 +486,11 @@
         {
           "alias": "rustix",
           "declaration": {
-            "version": "=1.1.5",
             "features": [
               "fs",
               "process"
-            ]
+            ],
+            "version": "=1.1.5"
           },
           "default_features": true,
           "features": [
@@ -549,10 +549,10 @@
           "manifest": "crates/evo-bridge/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "1",
             "features": [
               "derive"
-            ]
+            ],
+            "version": "1"
           }
         },
         {
@@ -568,10 +568,10 @@
           "manifest": "crates/evo-core/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "1",
             "features": [
               "derive"
-            ]
+            ],
+            "version": "1"
           }
         },
         {
@@ -587,10 +587,10 @@
           "manifest": "crates/evo-core/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "1",
             "features": [
               "derive"
-            ]
+            ],
+            "version": "1"
           }
         },
         {
@@ -606,10 +606,10 @@
           "manifest": "crates/evo-engine/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "1",
             "features": [
               "derive"
-            ]
+            ],
+            "version": "1"
           }
         },
         {
@@ -625,10 +625,10 @@
           "manifest": "crates/evo-http/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "1",
             "features": [
               "derive"
-            ]
+            ],
+            "version": "1"
           }
         },
         {
@@ -644,10 +644,10 @@
           "manifest": "crates/evo-mcp/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "1",
             "features": [
               "derive"
-            ]
+            ],
+            "version": "1"
           }
         },
         {
@@ -663,10 +663,10 @@
           "manifest": "crates/evo-storage/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "1",
             "features": [
               "derive"
-            ]
+            ],
+            "version": "1"
           }
         }
       ],
@@ -887,7 +887,6 @@
           "manifest": "crates/evo-storage/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "=0.9.1",
             "default-features": false,
             "features": [
               "runtime-tokio",
@@ -895,7 +894,8 @@
               "sqlite-unlock-notify",
               "migrate",
               "macros"
-            ]
+            ],
+            "version": "=0.9.1"
           }
         }
       ],
@@ -1016,10 +1016,10 @@
           "manifest": "apps/rsia/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "1",
             "features": [
               "full"
-            ]
+            ],
+            "version": "1"
           }
         },
         {
@@ -1035,10 +1035,10 @@
           "manifest": "crates/evo-bridge/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "1",
             "features": [
               "full"
-            ]
+            ],
+            "version": "1"
           }
         },
         {
@@ -1054,10 +1054,10 @@
           "manifest": "crates/evo-engine/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "1",
             "features": [
               "full"
-            ]
+            ],
+            "version": "1"
           }
         },
         {
@@ -1073,10 +1073,10 @@
           "manifest": "crates/evo-http/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "1",
             "features": [
               "full"
-            ]
+            ],
+            "version": "1"
           }
         },
         {
@@ -1092,10 +1092,10 @@
           "manifest": "crates/evo-mcp/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "1",
             "features": [
               "full"
-            ]
+            ],
+            "version": "1"
           }
         },
         {
@@ -1111,10 +1111,10 @@
           "manifest": "crates/evo-storage/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "1",
             "features": [
               "full"
-            ]
+            ],
+            "version": "1"
           }
         }
       ],
@@ -1141,10 +1141,10 @@
           "manifest": "apps/rsia/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "0.7",
             "features": [
               "rt"
-            ]
+            ],
+            "version": "0.7"
           }
         },
         {
@@ -1160,10 +1160,10 @@
           "manifest": "crates/evo-bridge/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "0.7",
             "features": [
               "rt"
-            ]
+            ],
+            "version": "0.7"
           }
         },
         {
@@ -1179,10 +1179,10 @@
           "manifest": "crates/evo-engine/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "0.7",
             "features": [
               "rt"
-            ]
+            ],
+            "version": "0.7"
           }
         },
         {
@@ -1198,10 +1198,10 @@
           "manifest": "crates/evo-http/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "0.7",
             "features": [
               "rt"
-            ]
+            ],
+            "version": "0.7"
           }
         },
         {
@@ -1217,10 +1217,10 @@
           "manifest": "crates/evo-mcp/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "0.7",
             "features": [
               "rt"
-            ]
+            ],
+            "version": "0.7"
           }
         }
       ],
@@ -1248,11 +1248,11 @@
           "manifest": "crates/evo-http/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "0.5",
             "features": [
               "util",
               "limit"
-            ]
+            ],
+            "version": "0.5"
           }
         }
       ],
@@ -1280,11 +1280,11 @@
           "manifest": "crates/evo-http/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "0.6",
             "features": [
               "limit",
               "trace"
-            ]
+            ],
+            "version": "0.6"
           }
         }
       ],
@@ -1370,10 +1370,10 @@
           "manifest": "apps/rsia/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "0.3",
             "features": [
               "env-filter"
-            ]
+            ],
+            "version": "0.3"
           }
         }
       ],
@@ -1421,10 +1421,10 @@
           "manifest": "crates/evo-core/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "1",
             "features": [
               "v4"
-            ]
+            ],
+            "version": "1"
           }
         },
         {
@@ -1440,10 +1440,10 @@
           "manifest": "crates/evo-storage/Cargo.toml",
           "target": null,
           "workspace_declaration": {
-            "version": "1",
             "features": [
               "v4"
-            ]
+            ],
+            "version": "1"
           }
         }
       ],
@@ -1458,14 +1458,14 @@
     "cargo_lock_sha256": "c2b296a0a60b97538c4e10e805e68bf629b99841d89f597130144f9dd50e8427",
     "manifests": {
       "Cargo.toml": "8f8ad1fafb93be0a211f1ee74a2e2fbec674dbbf4f1de3b89d3432dfcc4fd063",
-      "apps/rsia/Cargo.toml": "709d1d9fdd4355b78f61428ee05aa9c154e2ee1549e297fe186dc96a9d9a5912",
       "apps/rsia-bench/Cargo.toml": "0f0ff9fc6c7f04520412f21621f518e9fe1a2826c076c91a04800e1d35a8124d",
+      "apps/rsia/Cargo.toml": "709d1d9fdd4355b78f61428ee05aa9c154e2ee1549e297fe186dc96a9d9a5912",
       "crates/evo-bridge/Cargo.toml": "86fa8a96f293d7f5a265a6567e600fff8db87203b0150915f3267b2ba4fad775",
       "crates/evo-core/Cargo.toml": "1e53067bdd36e742e729d53b757c090df1ee30b599da58627dcfd1f471fad371",
       "crates/evo-engine/Cargo.toml": "f113680f8179d1b8089df666e6d6aa8b4034cab65575e340ee153b8c9afd7d73",
       "crates/evo-http/Cargo.toml": "d75104c7dc6eb959f820df2c40e5d470166fe003fc2d4cdd3086bf90f463dc68",
-      "crates/evo-mcp/Cargo.toml": "733aa65f247ea23431aa5da8accf0f7cd02144d4dd3be7d5282b0caf9614d0bf",
       "crates/evo-mcp-schema/Cargo.toml": "3d410d4f3b0a2c01fa65f3cb5172de9f83612ff3d4a0e78e90588b2fdcc08821",
+      "crates/evo-mcp/Cargo.toml": "733aa65f247ea23431aa5da8accf0f7cd02144d4dd3be7d5282b0caf9614d0bf",
       "crates/evo-storage/Cargo.toml": "0ee7dfe6949cee028508f5b2f121cbdcab4edf3b240245d1613f1cde62a29a6d",
       "crates/rsia-checkpoint/Cargo.toml": "81af9cafeb6d0b521821b3b33d6d9d9e2800c72125b198f8f40fe10cbdf6357a"
     }
