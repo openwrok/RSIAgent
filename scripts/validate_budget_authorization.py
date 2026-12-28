@@ -1438,7 +1438,10 @@ def _validate_billing_scopes_field(
         or set(budget) != META_BUDGET_KEYS
         or budget["budget_line"] != "B-14"
         or not all(is_exact_int(budget[key]) for key in META_BUDGET_KEYS - {"budget_line"})
-        or (budget["search_micros"], budget["holdout_meta_micros"]) != (amounts.get("search"), amounts.get("holdout_meta"))
+    ):
+        add("registration_budget_invalid", "budget of the registration file is malformed")
+    elif (
+        (budget["search_micros"], budget["holdout_meta_micros"]) != (amounts.get("search"), amounts.get("holdout_meta"))
         or (budget["per_group_micros"], budget["per_stream_meta_micros"]) != (items["search"], items["holdout_meta"])
     ):
         add("registration_budget_mismatch", "budget of the registration file differs from the parts and item limits")
@@ -4144,6 +4147,7 @@ def _apply_superseded_approval(
             key=lambda p: _seq_of(docs[p]),
         )
         held: dict[str, list[dict[str, Any]]] = {}
+        unreadable: set[str] = set()  # never tolerated; a rerun may not copy from these either
         for path in members:
             if by_path[path]["effective"] is not False or _seq_of(docs[path]) >= _seq_of(docs[top]):
                 continue
@@ -4155,6 +4159,8 @@ def _apply_superseded_approval(
                 continue
             unused = usage.get(path, _Usage()).unused
             allowed = SUPERSEDED_VALUE_FAULTS | (SUPERSEDED_PRICE_FAULTS if unused else frozenset())
+            if any(e["code"] == "registration_budget_invalid" for e in faults(path)):
+                unreadable.add(path)
             found = [e for e in faults(path) if e["code"] in allowed]
             if found:
                 held[path] = found
@@ -4203,10 +4209,10 @@ def _apply_superseded_approval(
             if original is None:
                 continue
             tainted = sorted(
-                other for other, found in held.items()
+                other for other in held.keys() | unreadable
                 if docs[other].get("registration_id") == original
                 and _seq_of(docs[other]) < _seq_of(docs[path])
-                and _WRONG_LIMIT_CODES & {e["code"] for e in found}
+                and (other in unreadable or _WRONG_LIMIT_CODES & {e["code"] for e in held[other]})
             )
             if tainted:
                 by_path[path]["errors"].append(_error(
@@ -4835,12 +4841,17 @@ def validate_files(
                     then_at = git_info["modifying_commit"]
                     reg_id = doc.get("registration_id")
                     rel = f"eval/registrations/{reg_id}.json"
-                    if supplement is not None and _git_blob(base_root, then_at, rel) != _read_repo_file(base_root, rel):
-                        errors.append(_error(
-                            "registration_late",
-                            f"{rel} did not hold these bytes when the authorization was committed",
-                            source=label,
-                        ))
+                    if supplement is not None:
+                        blob = _git_blob(base_root, then_at, rel)
+                        if blob != _read_repo_file(base_root, rel):
+                            errors.append(_error(
+                                "registration_late",
+                                f"{rel} was not in the repository when the authorization was committed; "
+                                "this cannot be cured in place" if blob is None else
+                                f"{rel} changed after the authorization was committed: "
+                                "it did not hold these bytes then",
+                                source=label,
+                            ))
                     # The file names an original B-14 registration, not its bytes: the scopes and
                     # budget it is checked against are those that came in with the authorization.
                     now = registrations.get(reg_id) if is_valid_registration_id(reg_id) else None

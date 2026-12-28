@@ -3757,6 +3757,28 @@ class CorrectionAndRerunTests(_LedgerCase):
                     write_json(path, dict(good, budget=dict(good["budget"], **{key: good["budget"][key] + delta})))
                     self.assert_rejected("registration_budget_mismatch")
 
+    def test_a_malformed_registration_budget_has_its_own_code(self) -> None:
+        self.first()
+        path = self.root / f"eval/registrations/{self.REG}.json"
+        good = meta_registration(self.REG)
+        budget = good["budget"]
+        malformed = (
+            ("not an object", [budget]),
+            ("missing key", {k: v for k, v in budget.items() if k != "search_micros"}),
+            ("extra key", dict(budget, note=1)),
+            ("wrong line", dict(budget, budget_line="B-05")),
+            ("text", dict(budget, search_micros=str(budget["search_micros"]))),
+            ("boolean", dict(budget, per_group_micros=True)),
+        )
+        for name, value in malformed:
+            with self.subTest(name):
+                write_json(path, dict(good, budget=value))
+                codes = self.codes(self.assert_rejected("registration_budget_invalid"))
+                self.assertNotIn("registration_budget_mismatch", codes)
+        write_json(path, dict(good, budget=dict(budget, search_micros=-1)))
+        self.assertNotIn("registration_budget_invalid",
+                         self.codes(self.assert_rejected("registration_budget_mismatch")))
+
     def supplement(self, registration_id: str = RERUN, *, stream_seq: int = 1, prefix: str = "r",
                    **overrides) -> Path:
         original = (self.root / f"eval/registrations/{self.REG}.json").read_bytes()
@@ -3888,6 +3910,23 @@ class CorrectionAndRerunTests(_LedgerCase):
         self.rerun(second, 3, settled=6)
         self.assert_rejected("ledger_prior_totals")
 
+    def late_messages(self, report: dict) -> list:
+        return [e["message"] for f in report["files"] for e in f["errors"] if e["code"] == "registration_late"]
+
+    def test_a_late_rerun_registration_says_it_cannot_be_cured_in_place(self) -> None:
+        github = self.git_repo(None)
+        first = self.first()
+        self.reading(first, self.roots(), settled=0, open_reserve=0)
+        self.rerun(first)
+        self.commit()
+        self.supplement()
+        self.commit()
+        self.approve_all(github, self.FIRST, "eval/budget/budget-auth-a4-s2.json")
+        messages = self.late_messages(self.assert_rejected("registration_late", "--verify-git-commit"))
+        self.assertIn(f"eval/registrations/{self.RERUN}.json was not in the repository when the "
+                      "authorization was committed; this cannot be cured in place", messages)
+        self.assertFalse([m for m in messages if "changed after" in m])
+
     def test_rerun_registration_is_committed_no_later_than_the_rerun(self) -> None:
         github = self.git_repo(None)
         self.rerun_series()
@@ -3897,7 +3936,10 @@ class CorrectionAndRerunTests(_LedgerCase):
         path = self.root / f"eval/registrations/{self.RERUN}.json"
         path.write_text(path.read_text() + "\n", encoding="utf-8")
         self.commit()
-        self.assert_rejected("registration_late", "--verify-git-commit")
+        messages = self.late_messages(self.assert_rejected("registration_late", "--verify-git-commit"))
+        self.assertIn(f"eval/registrations/{self.RERUN}.json changed after the authorization was committed: "
+                      "it did not hold these bytes then", messages)
+        self.assertFalse([m for m in messages if "was not in the repository" in m])
 
     def test_holdout_call_ids_are_not_written(self) -> None:
         first = self.first()
@@ -4920,6 +4962,7 @@ class SupersededToleranceTests(_LedgerCase):
     def test_a_rerun_is_held_to_the_limits_of_its_original_not_its_totals(self) -> None:
         for code_name, copied in (("prior_totals", True), ("ledger_prior_totals", True),
                                   ("authorized_at_after_commit", True), ("registration_budget_mismatch", False),
+                                  ("registration_budget_invalid", False),
                                   ("billing_scope_split_mismatch", False), ("limit_exceeds_line_cap", False)):
             with self.subTest(code_name):
                 docs = {
