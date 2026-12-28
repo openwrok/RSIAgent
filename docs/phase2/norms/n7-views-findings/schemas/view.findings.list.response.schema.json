@@ -192,8 +192,7 @@
                     "rollback_recorded",
                     "job_blocked",
                     "recall_silent",
-                    "capture_silent",
-                    "capacity_near_limit"
+                    "capture_silent"
                   ]
                 }
               }
@@ -204,6 +203,59 @@
                   "enum": [
                     "warn"
                   ]
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "capacity_near_limit"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "if": {
+                "required": [
+                  "subject_id",
+                  "occurrence"
+                ],
+                "properties": {
+                  "subject_id": {
+                    "pattern": "^skills:"
+                  },
+                  "occurrence": {
+                    "pattern": "#critical$"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "severity": {
+                    "enum": [
+                      "critical"
+                    ]
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "severity": {
+                    "enum": [
+                      "warn"
+                    ]
+                  },
+                  "occurrence": {
+                    "not": {
+                      "pattern": "#critical$"
+                    }
+                  }
                 }
               }
             }
