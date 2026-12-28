@@ -1,6 +1,8 @@
 //! The write transaction of one trace ingest (plan2:D-63, plan2:D-64,
 //! plan2:A1-05, plan2:A1-13, plan2:RV-66).
-use evo_core::capacity::CapacityLimits;
+use evo_core::capacity::{
+    CapacityLimits, MAX_CODE_ROUND_PATCH_BYTES, MAX_CODE_ROUNDS, MAX_CODE_THREADS,
+};
 use evo_core::clock::Clock;
 use evo_core::{Context, Error, Role};
 use evo_storage::Store;
@@ -8,8 +10,10 @@ use evo_storage::memory::banks::{
     ArchiveBankRequest, ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind,
 };
 use evo_storage::memory::error::MemoryError;
-use evo_storage::memory::ids::{content_sha256, extracted_record_id, lineage_id};
-use evo_storage::memory::ingest::{IngestCandidate, IngestInput, IngestResponse, IngestStatus};
+use evo_storage::memory::ids::{content_sha256, extracted_record_id, lineage_id, thread_id};
+use evo_storage::memory::ingest::{
+    CodeRoundInput, IngestCandidate, IngestInput, IngestResponse, IngestStatus,
+};
 use evo_storage::sqlx::{self, Connection, SqliteConnection};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -134,6 +138,7 @@ fn input(f: &Fixture, ingest_id: &str, candidates: Vec<IngestCandidate>) -> Inge
         redactions: BTreeMap::new(),
         gap_reasons: Vec::new(),
         candidates,
+        code_round: None,
     }
 }
 
@@ -727,4 +732,311 @@ async fn sixteen_candidates_and_a_mixed_sequence_keep_the_counters_true() {
         Vec::<String>::new()
     );
     counters_match(&f).await;
+}
+
+fn round(step_key: &str) -> CodeRoundInput {
+    CodeRoundInput {
+        step_key: step_key.into(),
+        pre_tree_sha: "1".repeat(40),
+        post_tree_sha: "2".repeat(40),
+        worktree_side: "none".into(),
+        worktree_state_sha256: None,
+        patch: "@@ -1 +1 @@".into(),
+        original_patch_sha256: "c".repeat(64),
+        redacted_patch_sha256: None,
+        exact_replayable: true,
+        gap_reasons: Vec::new(),
+    }
+}
+
+fn with_round(
+    f: &Fixture,
+    ingest_id: &str,
+    step_key: &str,
+    candidates: Vec<IngestCandidate>,
+) -> IngestInput {
+    let mut out = input(f, ingest_id, candidates);
+    out.code_round = Some(round(step_key));
+    out
+}
+
+/// Threads and rounds, as `[threads, rounds]`.
+async fn code_rows(f: &Fixture) -> [String; 2] {
+    let count = "SELECT CAST(COUNT(*) AS TEXT) FROM";
+    [
+        texts(f, &format!("{count} code_threads")).await.remove(0),
+        texts(f, &format!("{count} code_rounds")).await.remove(0),
+    ]
+}
+
+fn skipped(response: &IngestResponse) {
+    assert_eq!(response.thread_id, None);
+    assert_eq!(response.round_seq, None);
+    assert_eq!(response.gap_reasons, ["code_round_skipped"]);
+}
+
+#[tokio::test]
+async fn rounds_of_one_step_share_a_thread_and_another_step_opens_one() {
+    let f = fixture().await;
+    let mut first = with_round(&f, "i1", "step-a", vec![candidate(1, "a")]);
+    first.candidates.push(candidate(2, "b"));
+    let attached = first.code_round.as_mut().unwrap();
+    attached.worktree_side = "pre".into();
+    attached.worktree_state_sha256 = Some("d".repeat(64));
+    attached.gap_reasons = vec!["untracked_skipped".into()];
+    let one = ingest(&f, &first).await;
+    let thread = thread_id(&f.bank, "run1", "step-a").unwrap();
+    assert_eq!(one.thread_id.as_ref(), Some(&thread));
+    assert_eq!(one.round_seq, Some(1));
+    // The round's own gaps belong to the round, not to the response.
+    assert!(one.gap_reasons.is_empty());
+    assert_eq!(
+        texts(
+            &f,
+            "SELECT json_array(thread_id,bank_id,run_id,step_key,scope_id,state) FROM code_threads"
+        )
+        .await,
+        [json!([thread, f.bank, "run1", "step-a", "project", "open"]).to_string()]
+    );
+    assert_eq!(
+        texts(&f, "SELECT json_array(thread_id,bank_id,round_seq,record_id,pre_tree_sha,post_tree_sha,worktree_side,worktree_state_sha256,original_patch_sha256,redacted_patch_sha256,CAST(patch_blob AS TEXT),exact_replayable,json(gap_reasons_json)) FROM code_rounds").await,
+        [json!([thread, f.bank, 1, one.records[0].record_id, "1".repeat(40), "2".repeat(40), "pre",
+            "d".repeat(64), "c".repeat(64), null, "@@ -1 +1 @@", 1, ["untracked_skipped"]])
+        .to_string()]
+    );
+
+    // The first candidate repeats the active version, so the second one is first.
+    let next = with_round(
+        &f,
+        "i2",
+        "step-a",
+        vec![candidate(1, "a"), candidate(3, "c")],
+    );
+    let two = ingest(&f, &next).await;
+    assert_eq!(two.thread_id.as_ref(), Some(&thread));
+    assert_eq!(two.round_seq, Some(2));
+    let none = ingest(&f, &with_round(&f, "i3", "step-a", vec![candidate(1, "a")])).await;
+    assert_eq!(none.status, IngestStatus::NoCandidates);
+    assert_eq!(none.round_seq, Some(3));
+    let other = ingest(&f, &with_round(&f, "i4", "step-b", Vec::new())).await;
+    assert_eq!(other.round_seq, Some(1));
+    assert_ne!(other.thread_id.as_ref(), Some(&thread));
+    assert_eq!(
+        texts(&f, "SELECT json_array(round_seq,record_id) FROM code_rounds r JOIN code_threads t USING(thread_id) ORDER BY step_key,round_seq").await,
+        [
+            json!([1, one.records[0].record_id]).to_string(),
+            json!([2, two.records[0].record_id]).to_string(),
+            json!([3, null]).to_string(),
+            json!([1, null]).to_string(),
+        ]
+    );
+    assert_eq!(code_rows(&f).await, ["2", "4"]);
+}
+
+#[tokio::test]
+async fn an_ingest_without_an_attachment_stores_no_thread_or_round() {
+    let f = fixture().await;
+    let response = ingest(&f, &input(&f, "i1", vec![candidate(1, "a")])).await;
+    assert_eq!((response.thread_id, response.round_seq), (None, None));
+    assert_eq!(code_rows(&f).await, ["0", "0"]);
+}
+
+#[tokio::test]
+async fn an_existing_thread_is_kept_as_it_is_whatever_its_scope_or_state() {
+    let f = fixture().await;
+    ingest(&f, &with_round(&f, "i1", "s", Vec::new())).await;
+    execute(&f, "UPDATE code_threads SET state='closed'").await;
+    let mut next = with_round(&f, "i2", "s", Vec::new());
+    next.scope_id = "sess:one".into();
+    assert_eq!(ingest(&f, &next).await.round_seq, Some(2));
+    assert_eq!(
+        texts(&f, "SELECT json_array(scope_id,state) FROM code_threads").await,
+        [json!(["project", "closed"]).to_string()]
+    );
+}
+
+#[tokio::test]
+async fn a_replay_returns_the_thread_and_round_and_adds_none() {
+    let f = fixture().await;
+    let first_input = with_round(&f, "i1", "s", vec![candidate(1, "a")]);
+    let mut expected = ingest(&f, &first_input).await;
+    ingest(&f, &with_round(&f, "i2", "s", Vec::new())).await;
+    let before = state(&f).await;
+    expected.replayed = true;
+    assert_eq!(ingest(&f, &first_input).await, expected);
+    assert_eq!(expected.round_seq, Some(1));
+    assert!(expected.thread_id.is_some());
+    assert_eq!(state(&f).await, before);
+}
+
+async fn prefill_threads(f: &Fixture, count: u64) {
+    execute(
+        f,
+        &format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{count})
+             INSERT INTO code_threads(thread_id,bank_id,run_id,step_key,scope_id,state,created_at_ms)
+             SELECT 'thr_'||printf('%032d',i),'{}','seed','s'||i,'project','open',0 FROM n",
+            f.bank
+        ),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_full_thread_table_skips_new_threads_only() {
+    let f = fixture().await;
+    prefill_threads(&f, MAX_CODE_THREADS - 1).await;
+    let last = ingest(&f, &with_round(&f, "i1", "last", Vec::new())).await;
+    assert_eq!(last.round_seq, Some(1));
+    let over = ingest(
+        &f,
+        &with_round(&f, "i2", "over", vec![candidate(1, "kept")]),
+    )
+    .await;
+    skipped(&over);
+    assert_eq!(over.records.len(), 1);
+    let again = ingest(&f, &with_round(&f, "i3", "last", Vec::new())).await;
+    assert_eq!(again.round_seq, Some(2));
+    assert_eq!(
+        code_rows(&f).await,
+        [MAX_CODE_THREADS.to_string(), "2".into()]
+    );
+}
+
+#[tokio::test]
+async fn a_bank_full_of_rounds_skips_the_round_and_leaves_no_new_thread() {
+    let f = fixture().await;
+    ingest(&f, &with_round(&f, "i1", "s", Vec::new())).await;
+    execute(
+        &f,
+        &format!(
+            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<{})
+             INSERT INTO code_rounds(thread_id,bank_id,round_seq,pre_tree_sha,post_tree_sha,
+               original_patch_sha256,exact_replayable,gap_reasons_json,recorded_at_ms)
+             SELECT thread_id,bank_id,i,'1','2','{}',1,'[]',0 FROM n, code_threads",
+            MAX_CODE_ROUNDS - 1,
+            "c".repeat(64)
+        ),
+    )
+    .await;
+    let last = ingest(&f, &with_round(&f, "i2", "s", Vec::new())).await;
+    assert_eq!(last.round_seq, Some(MAX_CODE_ROUNDS));
+    for (ingest_id, step) in [("i3", "s"), ("i4", "new")] {
+        let over = with_round(&f, ingest_id, step, vec![candidate(1, ingest_id)]);
+        let over = ingest(&f, &over).await;
+        skipped(&over);
+        assert_eq!(over.records.len(), 1);
+    }
+    assert_eq!(
+        code_rows(&f).await,
+        ["1".into(), MAX_CODE_ROUNDS.to_string()]
+    );
+}
+
+#[tokio::test]
+async fn a_patch_over_the_byte_limit_is_not_stored() {
+    let f = fixture().await;
+    let mut fits = with_round(&f, "i1", "s", Vec::new());
+    fits.code_round.as_mut().unwrap().patch = "x".repeat(MAX_CODE_ROUND_PATCH_BYTES);
+    assert_eq!(ingest(&f, &fits).await.round_seq, Some(1));
+    for (ingest_id, step) in [("i2", "s"), ("i3", "new")] {
+        let mut over = with_round(&f, ingest_id, step, vec![candidate(1, ingest_id)]);
+        over.code_round.as_mut().unwrap().patch = "x".repeat(MAX_CODE_ROUND_PATCH_BYTES + 1);
+        let response = ingest(&f, &over).await;
+        skipped(&response);
+        assert_eq!(response.records.len(), 1);
+    }
+    assert_eq!(code_rows(&f).await, ["1", "1"]);
+    assert_eq!(
+        texts(
+            &f,
+            "SELECT CAST(length(patch_blob) AS TEXT) FROM code_rounds"
+        )
+        .await,
+        [MAX_CODE_ROUND_PATCH_BYTES.to_string()]
+    );
+}
+
+#[tokio::test]
+async fn a_redacted_patch_keeps_both_digests_and_is_not_replayable() {
+    let f = fixture().await;
+    let mut redacted = with_round(&f, "i1", "s", Vec::new());
+    let attached = redacted.code_round.as_mut().unwrap();
+    attached.patch = "+[REDACTED:token]".into();
+    attached.redacted_patch_sha256 = Some("e".repeat(64));
+    attached.exact_replayable = false;
+    attached.worktree_side = "post".into();
+    attached.worktree_state_sha256 = Some("d".repeat(64));
+    ingest(&f, &redacted).await;
+    assert_eq!(
+        texts(&f, "SELECT json_array(original_patch_sha256,redacted_patch_sha256,exact_replayable,CAST(patch_blob AS TEXT),worktree_side) FROM code_rounds").await,
+        [json!(["c".repeat(64), "e".repeat(64), 0, "+[REDACTED:token]", "post"]).to_string()]
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_attachment_is_refused_before_any_write() {
+    let f = fixture().await;
+    let bad: [fn(&mut CodeRoundInput); 11] = [
+        |r| r.step_key = String::new(),
+        |r| r.step_key = "k".repeat(129),
+        |r| r.worktree_side = "both".into(),
+        |r| r.worktree_side = "pre".into(),
+        |r| r.worktree_state_sha256 = Some("d".repeat(64)),
+        |r| r.original_patch_sha256 = "c".repeat(63),
+        |r| r.original_patch_sha256 = "C".repeat(64),
+        |r| r.original_patch_sha256 = "g".repeat(64),
+        |r| {
+            r.worktree_side = "post".into();
+            r.worktree_state_sha256 = Some("d".repeat(65));
+        },
+        |r| {
+            r.exact_replayable = false;
+            r.redacted_patch_sha256 = Some("e".into());
+        },
+        |r| r.redacted_patch_sha256 = Some("e".repeat(64)),
+    ];
+    for spoil in bad {
+        let mut wrong = with_round(&f, "i1", "s", vec![candidate(1, "a")]);
+        spoil(wrong.code_round.as_mut().unwrap());
+        assert!(matches!(
+            store_error(&f, &host("n"), &wrong).await,
+            Error::Invalid(_)
+        ));
+    }
+    let long = with_round(&f, "i1", &"键".repeat(128), Vec::new());
+    assert_eq!(ingest(&f, &long).await.round_seq, Some(1));
+}
+
+#[tokio::test]
+async fn a_revoked_old_version_about_to_be_inherited_refuses_the_whole_write() {
+    let f = fixture().await;
+    run(&f, "run2", json!({"host_class": "claude"})).await;
+    let mut old = input(&f, "i1", vec![candidate(1, "old")]);
+    old.run_id = "run2".into();
+    ingest(&f, &old).await;
+    run(&f, "gone", json!({"schema_version": "rsia.redacted.v1"})).await;
+    chain(&f, &["run2", "gone"]).await;
+    let next = with_round(
+        &f,
+        "i2",
+        "s",
+        vec![candidate(2, "new"), candidate(1, "newer")],
+    );
+    refused(&f, &next, "source_revoked").await;
+}
+
+#[tokio::test]
+async fn a_response_over_the_byte_limit_refuses_the_whole_write() {
+    let f = fixture().await;
+    let mut long = with_round(&f, "i1", "s", vec![candidate(1, "a")]);
+    long.gap_reasons = (0..1_000)
+        .map(|n| format!("orphan_tool_result:{n:060}"))
+        .collect();
+    assert!(matches!(
+        store_error(&f, &host("n"), &long).await,
+        Error::Invalid(_)
+    ));
+    long.gap_reasons.truncate(500);
+    assert_eq!(ingest(&f, &long).await.round_seq, Some(1));
 }
