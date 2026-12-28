@@ -17,6 +17,7 @@ pub mod holdout;
 pub mod import_fixture;
 pub mod improver;
 pub mod management_registry;
+pub mod memory_policy;
 pub mod model_protocol;
 pub mod optimization;
 pub mod prepare_contract;
