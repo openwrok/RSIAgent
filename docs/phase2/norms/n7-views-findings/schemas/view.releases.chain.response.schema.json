@@ -11,6 +11,7 @@
     "plan2:UV-37",
     "plan2:UV-42"
   ],
+  "x-note": "dev_channel 标注尚未收录，见 OQ-32",
   "type": "object",
   "required": [
     "items",

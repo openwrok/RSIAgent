@@ -1,0 +1,72 @@
+{
+  "schema": "rsia.norms.ingest_outcome_vectors.v1",
+  "x-note": "一次抽取写入里各候选去向的条数，到整次结果。闭包超限、旧版本置换冲突、身份与纪元等先行拒绝的情形不在此列",
+  "x-anchors": [
+    "plan2:RV-66",
+    "plan2:A1-13"
+  ],
+  "cases": [
+    {
+      "name": "all_new_all_skipped",
+      "input": {
+        "written": 0,
+        "skipped_by_active_limit": 3,
+        "unwritten_for_other_reasons": 0
+      },
+      "expect": {
+        "http_status": 409,
+        "code": "memory_capacity_exceeded",
+        "writes": 0
+      }
+    },
+    {
+      "name": "skipped_with_unchanged",
+      "input": {
+        "written": 0,
+        "skipped_by_active_limit": 1,
+        "unwritten_for_other_reasons": 2
+      },
+      "expect": {
+        "http_status": 409,
+        "code": "memory_capacity_exceeded",
+        "writes": 0
+      }
+    },
+    {
+      "name": "skipped_but_one_replaced_old",
+      "input": {
+        "written": 1,
+        "skipped_by_active_limit": 2,
+        "unwritten_for_other_reasons": 0
+      },
+      "expect": {
+        "http_status": 200,
+        "status": "committed"
+      }
+    },
+    {
+      "name": "all_unchanged",
+      "input": {
+        "written": 0,
+        "skipped_by_active_limit": 0,
+        "unwritten_for_other_reasons": 3
+      },
+      "expect": {
+        "http_status": 200,
+        "status": "no_candidates"
+      }
+    },
+    {
+      "name": "nothing_extracted",
+      "input": {
+        "written": 0,
+        "skipped_by_active_limit": 0,
+        "unwritten_for_other_reasons": 0
+      },
+      "expect": {
+        "http_status": 200,
+        "status": "no_candidates"
+      }
+    }
+  ]
+}

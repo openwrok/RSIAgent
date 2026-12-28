@@ -51,10 +51,10 @@
           "refusal_state": "lease_expiring"
         },
         "other_checks": [
-          "派发之前的采样许可核对要过（require_new_dispatch_sampling）",
+          "派发之前的采样授权检查要过（require_new_dispatch_sampling）",
           "投影出的工具表须与宿主登记里的快照一致",
           {
-            "check": "采样许可核对不过",
+            "check": "采样授权检查不过",
             "basis": "ruled",
             "error": "formal_state_conflict",
             "writes": 0,
