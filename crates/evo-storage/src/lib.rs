@@ -3220,7 +3220,22 @@ pub(crate) async fn upstream_rows_in_tx(
 
 impl Store {
     pub async fn open(path: &Path) -> Result<Self> {
-        Self::open_with(path, Clock::process(), CapacityLimits::default()).await
+        let clock = Clock::process();
+        let limits = CapacityLimits::default();
+        let (root, opts) = Self::prepare_open(path, &clock).await?;
+        // One connection serializes state transitions, including read/modify/write budget transactions.
+        // Production entry points hold a shared data-directory OS lock until close.
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(opts);
+        // Retain the pool even when connecting/migrating fails. Dropping its
+        // last handle does not await background connection shutdown, so it
+        // must be explicitly closed before the caller releases its OS guard.
+        if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
+            pool.close().await;
+            return Err(internal(error));
+        }
+        Self::finish_open(pool, root, clock, limits).await
     }
 
     /// A store with its own time source and bounds (plan2:P1-3, plan2:D-77).
@@ -3230,10 +3245,20 @@ impl Store {
         clock: Clock,
         limits: CapacityLimits,
     ) -> Result<Self> {
-        Self::open_with(path, clock, limits).await
+        let (root, opts) = Self::prepare_open(path, &clock).await?;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(opts);
+        if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
+            pool.close().await;
+            return Err(internal(error));
+        }
+        Self::finish_open(pool, root, clock, limits).await
     }
 
-    async fn open_with(path: &Path, clock: Clock, limits: CapacityLimits) -> Result<Self> {
+    /// Everything that precedes the pool: the floor check, the data files and
+    /// the connect options.
+    async fn prepare_open(path: &Path, clock: &Clock) -> Result<(PathBuf, SqliteConnectOptions)> {
         let root = local_data_directory(path);
         // V110.d: an existing database is held against the clock before
         // mkdir, staging cleanup or migration may write anything.
@@ -3273,18 +3298,15 @@ impl Store {
             .synchronous(SqliteSynchronous::Full)
             .busy_timeout(Duration::from_secs(5))
             .disable_statement_logging();
-        // One connection serializes state transitions, including read/modify/write budget transactions.
-        // Production entry points hold a shared data-directory OS lock until close.
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_lazy_with(opts);
-        // Retain the pool even when connecting/migrating fails. Dropping its
-        // last handle does not await background connection shutdown, so it
-        // must be explicitly closed before the caller releases its OS guard.
-        if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
-            pool.close().await;
-            return Err(internal(error));
-        }
+        Ok((root, opts))
+    }
+
+    async fn finish_open(
+        pool: SqlitePool,
+        root: PathBuf,
+        clock: Clock,
+        limits: CapacityLimits,
+    ) -> Result<Self> {
         // Again after migration, which records its own installed_on. A refused
         // floor closes the pool the same way before the caller sees the error.
         let admitted = async {
