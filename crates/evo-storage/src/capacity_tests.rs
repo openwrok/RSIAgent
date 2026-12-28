@@ -59,6 +59,8 @@ async fn every_capacity_query_searches_its_partial_index() {
         (event_count_query(), "objects_capacity_event"),
         (event_read_query(), "objects_capacity_event"),
         (skill_query(), "objects_capacity_skill"),
+        (run_bound_query(), "objects_capacity_run"),
+        (skill_bound_query(), "objects_capacity_skill"),
     ] {
         let plan: Vec<String> =
             sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")))
@@ -286,6 +288,96 @@ async fn judged_alike(tx: &mut Transaction<'_, Sqlite>) -> Vec<(String, String, 
     marked
 }
 
+/// The count of `Run` or `Skill` with every row judged alone by
+/// `lawfully_redacted`, nothing read set-wise or from an index expression.
+async fn row_by_row(tx: &mut Transaction<'_, Sqlite>, item: I) -> u64 {
+    let predicate = match item {
+        I::Run => RUN_PREDICATE,
+        I::Skill => SKILL_PREDICATE,
+        _ => unreachable!(),
+    };
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT namespace,kind,id,owner,body FROM objects WHERE {predicate}"
+    )))
+    .fetch_all(&mut **tx)
+    .await
+    .unwrap();
+    let mut ids = BTreeSet::new();
+    let mut releases = BTreeSet::new();
+    let mut staged = Vec::new();
+    for row in rows {
+        let namespace: String = row.get("namespace");
+        let kind: String = row.get("kind");
+        let id: String = row.get("id");
+        let value = crate::lifecycle::parse_strict_json(row.get("body")).unwrap_or_default();
+        let marked = value["schema_version"] == "rsia.redacted.v1";
+        if marked
+            && lawfully_redacted(tx, &namespace, &kind, &id, row.get("owner"), &value)
+                .await
+                .unwrap()
+        {
+            continue;
+        }
+        if item == I::Run {
+            ids.insert((namespace, id));
+            continue;
+        }
+        ids.insert((namespace.clone(), format!("{kind}:{id}")));
+        let (schema, header) = if marked {
+            (&value["original_schema"], &value["metadata"])
+        } else {
+            (&value["schema_version"], &value)
+        };
+        if kind == "artifact" && schema == "rsia.e16.staged_asset.v1" {
+            if let Some(candidate) = header["payload"]["candidate_ref"].as_str() {
+                staged.push((namespace, candidate.to_owned(), id));
+            }
+        } else if kind == "artifact" && !marked {
+            releases.insert((namespace, id));
+        }
+    }
+    for (namespace, candidate, package) in staged {
+        let edge: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM dependencies WHERE namespace=? AND src_kind='artifact' AND src_id=? AND dst_kind='artifact' AND dst_id=?)")
+            .bind(&namespace).bind(&candidate).bind(&package).fetch_one(&mut **tx).await.unwrap();
+        if edge == 1 && releases.contains(&(namespace.clone(), candidate.clone())) {
+            ids.remove(&(namespace, format!("artifact:{candidate}")));
+        }
+    }
+    ids.len() as u64
+}
+
+async fn bound_of(tx: &mut Transaction<'_, Sqlite>, item: I) -> u64 {
+    let query = match item {
+        I::Run => run_bound_query(),
+        I::Skill => skill_bound_query(),
+        _ => unreachable!(),
+    };
+    count(tx, query).await.unwrap()
+}
+
+/// How an admission was answered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answer {
+    ByBound,
+    ByCount,
+    Refused(u64),
+}
+
+async fn answer(session: &mut Session, item: I, limit: u64, delta: u64) -> Answer {
+    match session.admit_within(item, limit, delta).await {
+        Ok(true) => Answer::ByBound,
+        Ok(false) => Answer::ByCount,
+        Err(evo_core::Error::Capacity(conflict)) => {
+            assert_eq!(
+                (conflict.item, conflict.limit, conflict.delta),
+                (item, limit, delta)
+            );
+            Answer::Refused(conflict.used)
+        }
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
 async fn write(
     store: &Store,
     ctx: &Context,
@@ -328,6 +420,12 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
     let (mut revocations, mut freed_something) = (0, 0);
     let mut previous = (0, 0, 0);
     let mut seen = BTreeSet::new();
+    // Limits are drawn apart, so they do not steer the history.
+    let mut limits = Random(0xb0d);
+    // Small enough that the history crosses it: answers under this limit by the
+    // bound, by the exact count and refused, for runs and for skills.
+    const SMALL: u64 = 40;
+    let mut answered = [[0; 3]; 2];
     for step in 0..1_000 {
         let n = random.below(2);
         let ctx = &namespaces[n];
@@ -509,6 +607,33 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
             session.capacity_used(I::Skill).await.unwrap(),
         );
         assert_eq!(indexed, model.counts(), "step {step}");
+        for (slot, item, exact) in [(0, I::Run, indexed.0), (1, I::Skill, indexed.2)] {
+            let used = row_by_row(&mut session.tx, item).await;
+            assert_eq!(used, exact, "step {step} {item}");
+            let bound = bound_of(&mut session.tx, item).await;
+            assert!(bound >= used, "step {step} {item}: {bound} < {used}");
+            let delta = 1 + limits.below(2) as u64;
+            // The small limit, and one at each edge of the count and the bound.
+            let near = |at: u64, random: &mut Random| at + delta - random.below(2) as u64;
+            for limit in [SMALL, near(used, &mut limits), near(bound, &mut limits)] {
+                let expected = if used + delta > limit {
+                    Answer::Refused(used)
+                } else if bound + delta <= limit {
+                    Answer::ByBound
+                } else {
+                    Answer::ByCount
+                };
+                let got = answer(&mut session, item, limit, delta).await;
+                assert_eq!(got, expected, "step {step} {item} limit {limit}");
+                if limit == SMALL {
+                    answered[slot][match got {
+                        Answer::ByBound => 0,
+                        Answer::ByCount => 1,
+                        Answer::Refused(_) => 2,
+                    }] += 1;
+                }
+            }
+        }
         if step % 100 == 99 {
             judged_alike(&mut session.tx).await;
         }
@@ -523,6 +648,76 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
         "{revocations} {freed_something}"
     );
     assert_eq!(seen.len(), 6, "{seen:?}");
+    assert!(
+        answered.iter().flatten().all(|&times| times > 0),
+        "{answered:?}"
+    );
+}
+
+#[tokio::test]
+async fn admission_takes_the_bound_only_when_it_fits_and_refuses_only_on_the_count() {
+    use Answer::*;
+    let (_dir, store) = database().await;
+    let ctx = admin("a");
+    put(&store, &ctx, "run", "source", &source_body("source")).await;
+    for id in ["cleaned-0", "cleaned-1", "cleaned-2", "live-0", "live-1"] {
+        put(&store, &ctx, "artifact", id, &service_body(id)).await;
+        if id.starts_with("cleaned") {
+            edge(&store, &ctx, id, "run", "source").await;
+        }
+    }
+    revoke(&store, &ctx, "source").await;
+    // A staged projection of a current release candidate: two rows, one skill.
+    let candidate = json!({"id":"candidate","schema_version":"rsia.release_candidate.v2"});
+    put(&store, &ctx, "artifact", "candidate", &candidate).await;
+    let staged = json!({"id":"staged","schema_version":"rsia.e16.staged_asset.v1",
+        "payload":{"package_kind":"skill","candidate_ref":"candidate"}});
+    put(&store, &ctx, "artifact", "staged", &staged).await;
+    edge(&store, &ctx, "candidate", "artifact", "staged").await;
+
+    let mut session = store.session().await.unwrap();
+    for (item, used, bound) in [(I::Run, 2, 5), (I::Skill, 1, 2)] {
+        assert_eq!(session.capacity_used(item).await.unwrap(), used);
+        assert_eq!(bound_of(&mut session.tx, item).await, bound);
+        for (limit, expected) in [
+            (bound + 1, ByBound),
+            (bound, ByCount),
+            (used + 1, ByCount),
+            (used, Refused(used)),
+            (used - 1, Refused(used)),
+        ] {
+            let got = answer(&mut session, item, limit, 1).await;
+            assert_eq!(got, expected, "{item} limit {limit}");
+        }
+    }
+}
+
+/// An archived service run is not a run, so it never pushes the bound up.
+#[tokio::test]
+async fn an_archived_service_run_is_outside_the_run_index_and_its_bound() {
+    let (_dir, store) = database().await;
+    let ctx = admin("a");
+    put(&store, &ctx, "artifact", "live", &service_body("live")).await;
+    put(&store, &ctx, "artifact", "old", &service_body("old")).await;
+    let archive = json!({"schema_version":"rsia.service_run_archive.v1","id":"old",
+        "owner":"admin","snapshot_id":"snapshot","created_at":1,
+        "original_sha256":hash(b"x"),"archived_at":2});
+    put(&store, &ctx, "artifact", "old", &archive).await;
+    let mut session = store.session().await.unwrap();
+    let indexed: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM objects INDEXED BY objects_capacity_run WHERE {RUN_PREDICATE}"
+    )))
+    .fetch_all(&mut *session.tx)
+    .await
+    .unwrap();
+    assert_eq!(indexed, ["live"]);
+    let marked = sqlx::query(sqlx::AssertSqlSafe(run_marked_query()))
+        .fetch_all(&mut *session.tx)
+        .await
+        .unwrap();
+    assert!(marked.is_empty());
+    assert_eq!(bound_of(&mut session.tx, I::Run).await, 1);
+    assert_eq!(answer(&mut session, I::Run, 2, 1).await, Answer::ByBound);
 }
 
 /// Steps a revocation one edge at a time until `done`.
@@ -713,42 +908,47 @@ async fn counting_ten_thousand_runs_with_large_bodies() {
     println!("run count median {:?} p99 {:?}", samples[100], samples[197]);
 }
 
-/// Cleaned service runs stay for ever: the count reads them on every admission.
+/// A store with `cleaned` lawfully cleaned service runs, `others` cleaned
+/// ordinary artifacts and `live` service runs.
+async fn beside_cleaned(cleaned: usize, others: usize, live: usize) -> (tempfile::TempDir, Store) {
+    let (dir, store) = database().await;
+    let ctx = admin("a");
+    put(&store, &ctx, "run", "source", &source_body("source")).await;
+    let mut session = store.session().await.unwrap();
+    let runs = (0..cleaned + live).map(|index| {
+        let id = format!("run-{index}");
+        let body = service_body(&id);
+        (id, body, index < cleaned)
+    });
+    let others = (0..others).map(|index| {
+        let id = format!("input-{index}");
+        let body = json!({"id":id,"schema_version":"rsia.management_private_input.v1"});
+        (id, body, true)
+    });
+    for (id, body, reached) in runs.chain(others) {
+        session
+            .put(&ctx, "artifact", &id, ctx.actor(), &body)
+            .await
+            .unwrap();
+        if reached {
+            session
+                .put_edge(&ctx, "artifact", &id, "run", "source")
+                .await
+                .unwrap();
+        }
+    }
+    session.commit().await.unwrap();
+    revoke(&store, &ctx, "source").await;
+    (dir, store)
+}
+
+/// Cleaned service runs stay for ever: the exact count reads them.
 /// Ordinary cleaned artifacts add frontier rows and events beside them.
 #[tokio::test]
 #[ignore = "timing report"]
 async fn counting_ten_thousand_runs_beside_cleaned_ones() {
     for (cleaned, others) in [(2_000, 0), (2_000, 2_000), (8_000, 0)] {
-        let (_dir, store) = database().await;
-        let ctx = admin("a");
-        put(&store, &ctx, "run", "source", &source_body("source")).await;
-        let mut session = store.session().await.unwrap();
-        let runs = (0..cleaned + 10_000).map(|index| {
-            let id = format!("run-{index}");
-            let body = json!({"id":id,"owner":"admin","goal":"goal","snapshot_id":"snapshot",
-                "improver_version":"i0","capabilities":[],"status":"prepared",
-                "source":"trusted_host_snapshot","created_at":1});
-            (id, body, index < cleaned)
-        });
-        let others = (0..others).map(|index| {
-            let id = format!("input-{index}");
-            let body = json!({"id":id,"schema_version":"rsia.management_private_input.v1"});
-            (id, body, true)
-        });
-        for (id, body, reached) in runs.chain(others) {
-            session
-                .put(&ctx, "artifact", &id, ctx.actor(), &body)
-                .await
-                .unwrap();
-            if reached {
-                session
-                    .put_edge(&ctx, "artifact", &id, "run", "source")
-                    .await
-                    .unwrap();
-            }
-        }
-        session.commit().await.unwrap();
-        revoke(&store, &ctx, "source").await;
+        let (_dir, store) = beside_cleaned(cleaned, others, 10_000).await;
         let mut session = store.session().await.unwrap();
         let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM revoke_cleanup_events")
             .fetch_one(&mut *session.tx)
@@ -765,5 +965,36 @@ async fn counting_ten_thousand_runs_beside_cleaned_ones() {
             "run count, {cleaned} cleaned, {events} events: median {:?} p99 {:?}",
             samples[100], samples[197]
         );
+    }
+}
+
+/// Admission of one run, answered by the index bound and, beside it, by the
+/// exact count. These sizes are past the item's own limit, so the test passes
+/// its own: one above the bound, then the bound itself.
+/// `cargo test --release -p evo-storage --lib -- --ignored admitting_one_run --nocapture`
+#[tokio::test]
+#[ignore = "timing report"]
+async fn admitting_one_run_beside_cleaned_ones() {
+    for (cleaned, others, live) in [(2_000, 0, 0), (2_000, 0, 7_000), (2_000, 2_000, 7_000)] {
+        let (_dir, store) = beside_cleaned(cleaned, others, live).await;
+        let mut session = store.session().await.unwrap();
+        let bound = (cleaned + live) as u64;
+        assert_eq!(bound_of(&mut session.tx, I::Run).await, bound);
+        for (path, limit, expected) in [
+            ("bound", bound + 1, Answer::ByBound),
+            ("exact", bound, Answer::ByCount),
+        ] {
+            let mut samples = Vec::new();
+            for _ in 0..200 {
+                let start = Instant::now();
+                assert_eq!(answer(&mut session, I::Run, limit, 1).await, expected);
+                samples.push(start.elapsed());
+            }
+            samples.sort();
+            println!(
+                "admit one run by {path}, {cleaned} cleaned, {others} other cleaned, {live} live: median {:?} p99 {:?}",
+                samples[100], samples[197]
+            );
+        }
     }
 }

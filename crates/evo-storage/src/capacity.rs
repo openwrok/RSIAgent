@@ -478,6 +478,21 @@ fn skill_query() -> String {
     )
 }
 
+/// Every identity in the run index, marked or not: never fewer than `runs`.
+fn run_bound_query() -> String {
+    format!(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM objects INDEXED BY objects_capacity_run \
+         WHERE {RUN_PREDICATE} GROUP BY namespace,id)"
+    )
+}
+
+/// Every row in the skill index: never fewer than `skills`.
+fn skill_bound_query() -> String {
+    format!(
+        "SELECT COUNT(*) FROM objects INDEXED BY objects_capacity_skill WHERE {SKILL_PREDICATE}"
+    )
+}
+
 /// Service and source runs, one per identity.
 async fn runs(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
     let mut used = count(tx, run_count_query()).await?;
@@ -1225,11 +1240,31 @@ impl Session {
     pub async fn admit_capacity(&mut self, intent: &[(CapacityItem, u64)]) -> Result<()> {
         for &(item, delta) in intent {
             if delta != 0 {
-                let used = self.capacity_used(item).await?;
-                item.admit(used, delta)?;
+                self.admit_within(item, item.limit(), delta).await?;
             }
         }
         Ok(())
+    }
+
+    /// Admits `delta` more of `item`, whose limit only a test passes otherwise.
+    /// A run or skill whose index bound fits is admitted without proving any
+    /// cleanup; anything else, so every refusal, is decided on the exact count.
+    /// Returns whether the bound answered.
+    async fn admit_within(&mut self, item: CapacityItem, limit: u64, delta: u64) -> Result<bool> {
+        let bound = match item {
+            CapacityItem::Run => Some(run_bound_query()),
+            CapacityItem::Skill => Some(skill_bound_query()),
+            _ => None,
+        };
+        if let Some(query) = bound {
+            let bound = count(&mut self.tx, query).await?;
+            if item.admit_within(limit, bound, delta).is_ok() {
+                return Ok(true);
+            }
+        }
+        let used = self.capacity_used(item).await?;
+        item.admit_within(limit, used, delta)?;
+        Ok(false)
     }
 }
 
