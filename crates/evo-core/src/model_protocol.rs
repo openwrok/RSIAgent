@@ -2,6 +2,7 @@
 //! grant no registration, budget, dispatch, or provider capability.
 use crate::contract::RunProjection;
 use crate::optimization::{ModelInputRole, ModelRequest};
+use crate::routing::SamplingProfile;
 use crate::{Error, Result, canonical_fingerprint, identifier, text};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -41,6 +42,18 @@ pub struct ChatProviderProjectionInput {
     pub sampling_profile: SamplingProfileId,
 }
 
+/// The projection input of a routed service. Its profiles are those of the
+/// routing policy, a wider set than formal registration accepts, so the two
+/// types stay apart.
+#[derive(Debug, Clone)]
+pub struct RoutedChatProjectionInput {
+    pub model_digest: String,
+    pub provider_model: String,
+    pub max_output_tokens: u32,
+    pub protocol_id: ModelProtocolId,
+    pub sampling_profile: SamplingProfile,
+}
+
 /// Only the shared projectors can construct this immutable output. The exact
 /// bytes, rather than a separately reconstructed JSON body, are sent.
 #[derive(Debug, Clone)]
@@ -73,10 +86,36 @@ pub fn sampling_projection_v1(profile: SamplingProfileId) -> SamplingProjectionV
 }
 
 pub fn sampling_digest_v1(protocol: ModelProtocolId, profile: SamplingProfileId) -> Result<String> {
+    fingerprint_sampling(protocol, &sampling_projection_v1(profile))
+}
+
+/// `None` leaves `temperature` to the vendor (plan2:AM-29).
+fn routed_temperature(profile: SamplingProfile) -> Option<u32> {
+    match profile {
+        SamplingProfile::TemperatureZeroV1 => {
+            Some(sampling_projection_v1(SamplingProfileId::TemperatureZeroV1).temperature)
+        }
+        SamplingProfile::VendorDefaultV1 => None,
+    }
+}
+
+/// The `sampling_digest` that a request for this routing profile is frozen with.
+pub fn routed_sampling_digest_v1(
+    protocol: ModelProtocolId,
+    profile: SamplingProfile,
+) -> Result<String> {
+    let mut sampling = serde_json::Map::new();
+    if let Some(temperature) = routed_temperature(profile) {
+        sampling.insert("temperature".into(), temperature.into());
+    }
+    fingerprint_sampling(protocol, &sampling)
+}
+
+fn fingerprint_sampling(protocol: ModelProtocolId, sampling: &impl Serialize) -> Result<String> {
     canonical_fingerprint(&json!({
         "algorithm_version": "rsia.chat_sampling.sha256.cjson.v1",
         "protocol_id": protocol,
-        "sampling": sampling_projection_v1(profile),
+        "sampling": sampling,
         "schema_version": "rsia.chat_sampling_projection.v1",
     }))
 }
@@ -122,47 +161,67 @@ pub fn verify_registered_chat_wire_v1_snapshot(
     Ok(())
 }
 
+struct PayloadFields<'a> {
+    model_digest: &'a str,
+    provider_model: &'a str,
+    max_output_tokens: u32,
+    protocol_id: ModelProtocolId,
+    temperature: Option<u32>,
+    sampling_digest: String,
+}
+
 fn build_chat_payload_v1(
-    provider: &ChatProviderProjectionInput,
+    fields: PayloadFields<'_>,
     messages: Vec<Value>,
 ) -> Result<ProjectedChatRequest> {
-    digest(&provider.model_digest)?;
-    identifier(&provider.provider_model)?;
-    if provider.max_output_tokens == 0 || provider.max_output_tokens > 32768 || messages.is_empty()
-    {
+    digest(fields.model_digest)?;
+    identifier(fields.provider_model)?;
+    if fields.max_output_tokens == 0 || fields.max_output_tokens > 32768 || messages.is_empty() {
         return Err(Error::Invalid("invalid chat projection bounds".into()));
     }
-    let payload = json!({
-        "model": provider.provider_model,
+    let mut payload = json!({
+        "model": fields.provider_model,
         "messages": messages,
-        "max_tokens": provider.max_output_tokens,
-        "temperature": sampling_projection_v1(provider.sampling_profile).temperature,
+        "max_tokens": fields.max_output_tokens,
     });
+    if let Some(temperature) = fields.temperature {
+        payload["temperature"] = temperature.into();
+    }
     let payload_digest = canonical_fingerprint(&json!({
         "algorithm_version": "rsia.chat_payload.sha256.cjson.v1",
         "payload": payload,
-        "protocol_id": provider.protocol_id,
+        "protocol_id": fields.protocol_id,
         "schema_version": "rsia.chat_payload_projection.v1",
     }))?;
     Ok(ProjectedChatRequest {
         wire_utf8: serde_json::to_vec(&payload).map_err(|_| Error::Internal)?,
-        sampling_digest: sampling_digest_v1(provider.protocol_id, provider.sampling_profile)?,
+        sampling_digest: fields.sampling_digest,
         payload_digest,
-        protocol_id: provider.protocol_id,
+        protocol_id: fields.protocol_id,
     })
 }
 
-pub fn project_bound_chat_v1(
+fn registered_fields(provider: &ChatProviderProjectionInput) -> Result<PayloadFields<'_>> {
+    Ok(PayloadFields {
+        model_digest: &provider.model_digest,
+        provider_model: &provider.provider_model,
+        max_output_tokens: provider.max_output_tokens,
+        protocol_id: provider.protocol_id,
+        temperature: Some(sampling_projection_v1(provider.sampling_profile).temperature),
+        sampling_digest: sampling_digest_v1(provider.protocol_id, provider.sampling_profile)?,
+    })
+}
+
+/// Projects a frozen request, refusing one frozen for another model or sampling.
+fn project_request(
     request: &ModelRequest,
-    provider: &ChatProviderProjectionInput,
+    fields: PayloadFields<'_>,
 ) -> Result<ProjectedChatRequest> {
     request.validate()?;
-    if request.model_digest != provider.model_digest {
+    if request.model_digest != fields.model_digest {
         return Err(Error::Forbidden);
     }
-    if request.sampling_digest
-        != sampling_digest_v1(provider.protocol_id, provider.sampling_profile)?
-    {
+    if request.sampling_digest != fields.sampling_digest {
         return Err(Error::Conflict("model_sampling_projection_mismatch".into()));
     }
     let messages = request
@@ -178,7 +237,34 @@ pub fn project_bound_chat_v1(
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    build_chat_payload_v1(provider, messages)
+    build_chat_payload_v1(fields, messages)
+}
+
+pub fn project_bound_chat_v1(
+    request: &ModelRequest,
+    provider: &ChatProviderProjectionInput,
+) -> Result<ProjectedChatRequest> {
+    project_request(request, registered_fields(provider)?)
+}
+
+pub fn project_routed_chat_v1(
+    request: &ModelRequest,
+    provider: &RoutedChatProjectionInput,
+) -> Result<ProjectedChatRequest> {
+    project_request(
+        request,
+        PayloadFields {
+            model_digest: &provider.model_digest,
+            provider_model: &provider.provider_model,
+            max_output_tokens: provider.max_output_tokens,
+            protocol_id: provider.protocol_id,
+            temperature: routed_temperature(provider.sampling_profile),
+            sampling_digest: routed_sampling_digest_v1(
+                provider.protocol_id,
+                provider.sampling_profile,
+            )?,
+        },
+    )
 }
 
 pub fn project_formal_chat_v1(
@@ -193,7 +279,7 @@ pub fn project_formal_chat_v1(
         messages.push(message(ChatRole::System, instruction)?);
     }
     messages.push(message(ChatRole::User, task_input_utf8)?);
-    build_chat_payload_v1(provider, messages)
+    build_chat_payload_v1(registered_fields(provider)?, messages)
 }
 
 pub fn verify_projection_v1(
@@ -212,4 +298,113 @@ pub fn verify_projection_v1(
         return Err(Error::Conflict("model_payload_projection_mismatch".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evidence::Purpose;
+    use crate::hash;
+    use crate::optimization::{ModelInputPart, ModelRequestContext, ModelStage};
+    use crate::skill_edit::EvidenceRef;
+
+    const PROTOCOL: ModelProtocolId = ModelProtocolId::ChatCompletionsNonstreamV1;
+
+    fn request(sampling: SamplingProfile) -> ModelRequest {
+        ModelRequest::build(
+            ModelRequestContext {
+                request_id: "request".into(),
+                namespace: "n".into(),
+                purpose: Purpose::Development,
+                stage: ModelStage::ReflectFailure,
+                episode_id: "episode".into(),
+                step: 1,
+                attempt: 1,
+                parent_skill_digest: hash(b"parent"),
+                bundle_digest: hash(b"bundle"),
+                source_closure: vec![EvidenceRef {
+                    id: "run".into(),
+                    digest: hash(b"source"),
+                }],
+                model_digest: hash(b"model"),
+                tools_digest: hash(b"tools"),
+                rules_digest: hash(b"rules"),
+                sampling_digest: routed_sampling_digest_v1(PROTOCOL, sampling).unwrap(),
+                revoke_watermark: 0,
+                max_suggestions: 2,
+            },
+            vec![ModelInputPart {
+                role: ModelInputRole::User,
+                label: "task".into(),
+                content: "U".into(),
+            }],
+        )
+        .unwrap()
+    }
+
+    fn routed(sampling_profile: SamplingProfile) -> RoutedChatProjectionInput {
+        RoutedChatProjectionInput {
+            model_digest: hash(b"model"),
+            provider_model: "registered-model".into(),
+            max_output_tokens: 128,
+            protocol_id: PROTOCOL,
+            sampling_profile,
+        }
+    }
+
+    #[test]
+    fn temperature_zero_is_byte_identical_on_both_paths() {
+        let zero = SamplingProfile::TemperatureZeroV1;
+        let request = request(zero);
+        let registered = project_bound_chat_v1(
+            &request,
+            &ChatProviderProjectionInput {
+                model_digest: hash(b"model"),
+                provider_model: "registered-model".into(),
+                max_output_tokens: 128,
+                protocol_id: PROTOCOL,
+                sampling_profile: SamplingProfileId::TemperatureZeroV1,
+            },
+        )
+        .unwrap();
+        let projected = project_routed_chat_v1(&request, &routed(zero)).unwrap();
+        assert_eq!(projected.wire_utf8(), registered.wire_utf8());
+        assert_eq!(projected.payload_digest(), registered.payload_digest());
+        assert_eq!(projected.sampling_digest(), registered.sampling_digest());
+        assert_eq!(
+            routed_sampling_digest_v1(PROTOCOL, zero).unwrap(),
+            sampling_digest_v1(PROTOCOL, SamplingProfileId::TemperatureZeroV1).unwrap()
+        );
+    }
+
+    #[test]
+    fn vendor_default_has_empty_sampling_and_is_bound_to_its_digest() {
+        let vendor = SamplingProfile::VendorDefaultV1;
+        let expected = canonical_fingerprint(&json!({
+            "algorithm_version": "rsia.chat_sampling.sha256.cjson.v1",
+            "protocol_id": PROTOCOL,
+            "sampling": {},
+            "schema_version": "rsia.chat_sampling_projection.v1",
+        }))
+        .unwrap();
+        assert_eq!(
+            routed_sampling_digest_v1(PROTOCOL, vendor).unwrap(),
+            expected
+        );
+        let projected = project_routed_chat_v1(&request(vendor), &routed(vendor)).unwrap();
+        assert_eq!(projected.sampling_digest(), expected);
+        let body: Value = serde_json::from_slice(projected.wire_utf8()).unwrap();
+        assert_eq!(body.as_object().unwrap().len(), 3);
+        assert!(body.get("temperature").is_none());
+        assert!(matches!(
+            project_routed_chat_v1(&request(SamplingProfile::TemperatureZeroV1), &routed(vendor)),
+            Err(Error::Conflict(code)) if code == "model_sampling_projection_mismatch"
+        ));
+        let mut other = routed(vendor);
+        other.model_digest = hash(b"other-model");
+        assert!(matches!(
+            project_routed_chat_v1(&request(vendor), &other),
+            Err(Error::Forbidden)
+        ));
+    }
 }

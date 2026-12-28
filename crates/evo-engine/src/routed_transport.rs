@@ -1,4 +1,5 @@
-//! The engine-plane transport of one registered model service (plan2:AM-28).
+//! The engine-plane transport of one registered model service (plan2:AM-49,
+//! plan2:AM-29).
 //!
 //! An instance serves one service and one sampling profile. Everything that can
 //! refuse a send without a request leaving the process is judged when it is
@@ -10,7 +11,7 @@ use crate::model::ModelExecutionProvenance;
 use crate::service_registration::verify_stored_registration;
 use async_trait::async_trait;
 use evo_core::model_protocol::{
-    ChatProviderProjectionInput, ModelProtocolId, SamplingProfileId, project_bound_chat_v1,
+    ModelProtocolId, RoutedChatProjectionInput, project_routed_chat_v1,
 };
 use evo_core::optimization::ModelRequest;
 use evo_core::routing::SamplingProfile;
@@ -34,7 +35,7 @@ pub struct RoutedServiceTransport {
     timeout_ms: u64,
     input_micros_per_mtok: u64,
     output_micros_per_mtok: u64,
-    projection: ChatProviderProjectionInput,
+    projection: RoutedChatProjectionInput,
     /// The price version of the root budget that the calls are charged to.
     pricing_version: String,
     /// Empty for a loopback service.
@@ -81,12 +82,8 @@ impl RoutedServiceTransport {
         {
             return Err(Error::Invalid("sampling_profile_unsupported".into()));
         }
-        let sampling_profile = match sampling {
-            SamplingProfile::TemperatureZeroV1 => SamplingProfileId::TemperatureZeroV1,
-            // The shared projector cannot leave `temperature` out, so this
-            // profile cannot be sent as declared.
-            SamplingProfile::VendorDefaultV1 => return Err(Error::Forbidden),
-        };
+        // Registration allows a wider model name than the projector sends.
+        identifier(&stored.model).map_err(|_| Error::Invalid("routing_service_invalid".into()))?;
         let price: Price = serde_json::from_value(stored.price).map_err(|_| Error::Internal)?;
         let fields: SendingFields =
             serde_json::from_str(&registration.registration_json).map_err(|_| Error::Internal)?;
@@ -103,13 +100,13 @@ impl RoutedServiceTransport {
             timeout_ms: stored.timeout_ms,
             input_micros_per_mtok: price.input_micros_per_mtok,
             output_micros_per_mtok: price.output_micros_per_mtok,
-            projection: ChatProviderProjectionInput {
+            projection: RoutedChatProjectionInput {
                 model_digest: stored.model_digest,
                 provider_model: stored.model.clone(),
                 max_output_tokens: u32::try_from(stored.max_output_tokens)
                     .map_err(|_| Error::Internal)?,
                 protocol_id: ModelProtocolId::ChatCompletionsNonstreamV1,
-                sampling_profile,
+                sampling_profile: sampling,
             },
             provider_model: stored.model,
             pricing_version: pricing_version.to_owned(),
@@ -136,7 +133,7 @@ impl ModelTransport for RoutedServiceTransport {
         request.validate()?;
         crate::broker::require_registered_model_dispatch(request, dispatch_id)?;
         // Refuses a request frozen for another model or sampling.
-        let projected = project_bound_chat_v1(request, &self.projection)?;
+        let projected = project_routed_chat_v1(request, &self.projection)?;
         let response = send_bounded_chat(BoundedChatCall {
             endpoint: &self.endpoint,
             credential: &self.credential,

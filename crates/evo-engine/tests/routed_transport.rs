@@ -1,7 +1,7 @@
 //! One registered service against loopback fixtures: no external provider and
 //! no paid dispatch.
 use evo_core::evidence::Purpose;
-use evo_core::model_protocol::{ModelProtocolId, SamplingProfileId, sampling_digest_v1};
+use evo_core::model_protocol::{ModelProtocolId, routed_sampling_digest_v1};
 use evo_core::optimization::{
     ModelInputPart, ModelInputRole, ModelRequest, ModelRequestContext, ModelStage,
 };
@@ -112,12 +112,28 @@ fn answer(model: &str, finish_reason: &str) -> String {
 }
 
 fn registration_of(endpoint: &str, key: Option<&str>, code: &str) -> ServiceRegistration {
+    registration_with(
+        endpoint,
+        key,
+        code,
+        "fixture-model",
+        &["temperature_zero_v1", "vendor_default_v1"],
+    )
+}
+
+fn registration_with(
+    endpoint: &str,
+    key: Option<&str>,
+    code: &str,
+    model: &str,
+    sampling_support: &[&str],
+) -> ServiceRegistration {
     let mut payload = json!({
         "request_key": "register-1",
         "service_id": "service-a",
         "protocol": "chat_completions_nonstream_v1",
         "endpoint": endpoint,
-        "model": "fixture-model",
+        "model": model,
         "credential_kind": if key.is_some() { "console_api_key" } else { "local_loopback" },
         "credential_environment_key": key,
         "credential_principal": "fixture-account",
@@ -125,7 +141,7 @@ fn registration_of(endpoint: &str, key: Option<&str>, code: &str) -> ServiceRegi
         "timeout_ms": 5_000,
         "price": {"currency": "USD", "input_micros_per_mtok": 1_500_000,
                   "output_micros_per_mtok": 2_000_000},
-        "sampling_support": ["temperature_zero_v1", "vendor_default_v1"],
+        "sampling_support": sampling_support,
         "declared_default_effort": null,
     });
     if key.is_some() {
@@ -150,15 +166,25 @@ fn registration(endpoint: &str) -> ServiceRegistration {
 }
 
 fn transport(registration: &ServiceRegistration) -> evo_core::Result<RoutedServiceTransport> {
-    RoutedServiceTransport::new(
-        "ns-a",
-        registration,
-        SamplingProfile::TemperatureZeroV1,
-        PRICING,
-    )
+    transport_for(registration, SamplingProfile::TemperatureZeroV1)
+}
+
+fn transport_for(
+    registration: &ServiceRegistration,
+    sampling: SamplingProfile,
+) -> evo_core::Result<RoutedServiceTransport> {
+    RoutedServiceTransport::new("ns-a", registration, sampling, PRICING)
+}
+
+fn sampling_digest(sampling: SamplingProfile) -> String {
+    routed_sampling_digest_v1(ModelProtocolId::ChatCompletionsNonstreamV1, sampling).unwrap()
 }
 
 fn request(model_digest: &str) -> ModelRequest {
+    request_with(model_digest, SamplingProfile::TemperatureZeroV1)
+}
+
+fn request_with(model_digest: &str, sampling: SamplingProfile) -> ModelRequest {
     ModelRequest::build(
         ModelRequestContext {
             request_id: "request-1".into(),
@@ -177,11 +203,7 @@ fn request(model_digest: &str) -> ModelRequest {
             model_digest: model_digest.into(),
             tools_digest: hash(b"tools"),
             rules_digest: hash(b"rules"),
-            sampling_digest: sampling_digest_v1(
-                ModelProtocolId::ChatCompletionsNonstreamV1,
-                SamplingProfileId::TemperatureZeroV1,
-            )
-            .unwrap(),
+            sampling_digest: sampling_digest(sampling),
             revoke_watermark: 0,
             max_suggestions: 4,
         },
@@ -338,6 +360,57 @@ async fn a_completion_is_sent_once_and_priced_from_the_registration() {
     assert_eq!(calls[0].actual_cost_micros, Some(15));
 }
 
+/// The body of the one request that a completed dispatch sends.
+async fn sent_body(sampling: SamplingProfile) -> Value {
+    let fixture = Fixture::new(Reply::Json(answer("fixture-model", "stop")));
+    let transport = transport_for(&registration(&fixture.endpoint), sampling).unwrap();
+    let request = request_with(transport.model_digest(), sampling);
+    let (_dir, _store, broker) = broker(transport, 10 * CAP).await;
+    let response = broker.dispatch(request).await.unwrap();
+    assert!(
+        matches!(response, ModelResponse::Completed { .. }),
+        "{response:?}"
+    );
+    assert_eq!(fixture.count(), 1);
+    let sent = fixture.requests.lock().unwrap()[0].clone();
+    serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+#[tokio::test]
+async fn the_vendor_default_profile_sends_no_temperature() {
+    let mut zero = sent_body(SamplingProfile::TemperatureZeroV1).await;
+    let vendor = sent_body(SamplingProfile::VendorDefaultV1).await;
+    assert!(!vendor.as_object().unwrap().contains_key("temperature"));
+    zero.as_object_mut().unwrap().remove("temperature");
+    assert_eq!(vendor, zero);
+    assert_ne!(
+        sampling_digest(SamplingProfile::VendorDefaultV1),
+        sampling_digest(SamplingProfile::TemperatureZeroV1)
+    );
+}
+
+#[tokio::test]
+async fn a_request_frozen_for_the_other_profile_is_not_sent() {
+    for (serving, frozen) in [
+        (
+            SamplingProfile::TemperatureZeroV1,
+            SamplingProfile::VendorDefaultV1,
+        ),
+        (
+            SamplingProfile::VendorDefaultV1,
+            SamplingProfile::TemperatureZeroV1,
+        ),
+    ] {
+        let fixture = Fixture::new(Reply::Json(answer("fixture-model", "stop")));
+        let transport = transport_for(&registration(&fixture.endpoint), serving).unwrap();
+        let request = request_with(transport.model_digest(), frozen);
+        let (_dir, _store, broker) = broker(transport, 10 * CAP).await;
+        let response = broker.dispatch(request).await.unwrap();
+        assert!(!matches!(response, ModelResponse::Completed { .. }));
+        assert_eq!(fixture.count(), 0);
+    }
+}
+
 #[tokio::test]
 async fn a_redirect_is_not_followed() {
     let target = Fixture::new(Reply::Json(answer("fixture-model", "stop")));
@@ -432,15 +505,34 @@ fn a_registration_that_must_not_send_builds_no_transport() {
     let mut tampered = registration(&fixture.endpoint);
     tampered.registration_digest = hash(b"other bytes");
     assert!(matches!(transport(&tampered), Err(Error::Internal)));
-    // The shared projector always sends `temperature`.
+    for (support, asked) in [
+        ("temperature_zero_v1", SamplingProfile::VendorDefaultV1),
+        ("vendor_default_v1", SamplingProfile::TemperatureZeroV1),
+    ] {
+        let only = registration_with(
+            &fixture.endpoint,
+            None,
+            &transport_code_digest(),
+            "fixture-model",
+            &[support],
+        );
+        assert!(matches!(
+            transport_for(&only, asked),
+            Err(Error::Invalid(code)) if code == "sampling_profile_unsupported"
+        ));
+    }
+    // The projector accepts only an identifier as the model name, so a wider
+    // registered name is refused before anything can be reserved.
+    let wide = registration_with(
+        &fixture.endpoint,
+        None,
+        &transport_code_digest(),
+        "org/model",
+        &["temperature_zero_v1"],
+    );
     assert!(matches!(
-        RoutedServiceTransport::new(
-            "ns-a",
-            &registration(&fixture.endpoint),
-            SamplingProfile::VendorDefaultV1,
-            PRICING,
-        ),
-        Err(Error::Forbidden)
+        transport(&wide),
+        Err(Error::Invalid(code)) if code == "routing_service_invalid"
     ));
     assert_eq!(fixture.count(), 0);
 }
