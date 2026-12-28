@@ -1318,6 +1318,17 @@
       ]
     },
     {
+      "id": "N6-P1",
+      "topic": "默认采样档的发送写法与摘要",
+      "result": "请求体不带 temperature；采样摘要写明档名；另一档不变",
+      "ids": [
+        "n6:n6-q19"
+      ],
+      "files": [
+        "n6-control-plane/vectors/sampling-projection.json"
+      ]
+    },
+    {
       "id": "N7-P1",
       "topic": "候选差异视图的字段与截断",
       "result": "文件全部列出，只截正文；增减字节含行尾换行，按未截断的差异计",
