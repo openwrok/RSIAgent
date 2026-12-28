@@ -297,3 +297,48 @@ fn an_out_of_range_policy_cannot_be_compiled() {
     });
     assert!(matches!(result, Err(Error::Invalid(_))));
 }
+
+/// The refusal message of a V4 content proof over a V4 parent.
+fn parent_conflict(
+    profile: Profile,
+    parent: ResolvedBundleV4,
+    baseline: FrozenCompilerProfileContentV2,
+) -> String {
+    match CompleteProfileContentProofV4::from_content(
+        profile,
+        ParentContentV4::BundleV4(parent),
+        baseline,
+    ) {
+        Err(Error::Conflict(message)) => message,
+        Err(other) => panic!("unexpected error {other}"),
+        Ok(_) => panic!("the parent was accepted"),
+    }
+}
+
+#[test]
+fn a_parent_other_than_the_named_one_is_not_accepted() {
+    let replay = vector!("g6-v4-parent-v4-child")["input"]["replay"].clone();
+    let parent: ResolvedBundleV4 = take(&replay["parent"]["bundle"]);
+    let mut profile: Profile = take(&replay["profile"]);
+    profile.parent_digest = hash(b"another parent");
+    assert_eq!(
+        parent_conflict(profile, parent, baseline(&replay["baseline"])),
+        "parent content digest mismatch"
+    );
+}
+
+#[test]
+fn a_parent_of_another_profile_is_not_accepted() {
+    let replay = vector!("g6-v4-parent-v4-child")["input"]["replay"].clone();
+    let mut parent: ResolvedBundleV4 = take(&replay["parent"]["bundle"]);
+    // The parent stays valid and the profile names it; only its owner differs.
+    parent.profile_id.push_str("-other");
+    parent.digest = resolved_bundle_digest_v4(&parent).unwrap();
+    validate_resolved_bundle_v4(&parent).unwrap();
+    let mut profile: Profile = take(&replay["profile"]);
+    profile.parent_digest = parent.digest.clone();
+    assert_eq!(
+        parent_conflict(profile, parent, baseline(&replay["baseline"])),
+        "parent bundle profile mismatch"
+    );
+}
