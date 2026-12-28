@@ -318,8 +318,6 @@ pub const MAX_TAINT_TRACE_ITEMS: usize = 10_000;
 pub const MAX_STEP_SOURCE_RUNS: usize = 16;
 pub const MAX_LINEAGE_DEPTH: u64 = 16;
 pub const MAX_LINEAGE_SOURCES: usize = 256;
-/// A skill body, counted in UTF-16 code units.
-pub const MAX_SKILL_BODY_UTF16: usize = 4_400;
 
 /// The limits a `memory_capacity_exceeded` refusal can name in `details.limit_name`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

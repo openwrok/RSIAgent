@@ -10,7 +10,8 @@
       "asserts": [
         "with the count one below 100, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -22,7 +23,8 @@
         "details.limit_name is bank_count",
         "no row is written"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -32,7 +34,8 @@
       "asserts": [
         "at 1999 active records a new signal is written"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -43,7 +46,20 @@
         "at 2000 a superseding candidate is written and a new signal is skipped as active_capacity_skipped",
         "if only new signals remain: 409 memory_capacity_exceeded, limit_name active_records_shared, zero writes"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "active_shared_records_is_refused_when_other_skips_leave_nothing_to_write",
+      "asserts": [
+        "at 2000, new signals together with candidates left unwritten for another reason (byte-identical to the old version), nothing written in total: 409 memory_capacity_exceeded, limit_name active_records_shared",
+        "zero writes"
+      ],
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -53,7 +69,8 @@
       "asserts": [
         "with the count one below 1000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -61,10 +78,12 @@
       "file": "crates/evo-storage/tests/memory_capacity.rs",
       "function": "active_session_records_is_refused_at_the_limit",
       "asserts": [
-        "at 1000 a new signal in the session layer is refused with limit_name active_records_session",
+        "at 1000, on a directly built run with a session_id, a superseding candidate is written and a new signal is skipped as active_capacity_skipped",
+        "if only new signals remain: 409 memory_capacity_exceeded, limit_name active_records_session, zero writes",
         "a project-layer write still succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -74,7 +93,8 @@
       "asserts": [
         "with the count one below 500000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -86,7 +106,8 @@
         "details.limit_name is records_total",
         "no row is written"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -96,7 +117,8 @@
       "asserts": [
         "with the count one below 1000000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -104,10 +126,22 @@
       "file": "crates/evo-storage/tests/memory_capacity.rs",
       "function": "memory_diff_events_is_refused_at_the_limit",
       "asserts": [
-        "at 1000000 an ingest answers 409 memory_capacity_exceeded, limit_name diff_events, zero writes",
-        "memory.records.archive and memory.cleanup.run still complete and count their events"
+        "at 1000000 an ingest answers 409 memory_capacity_exceeded, limit_name diff_events, zero writes"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_archive_and_cleanup_complete_at_the_event_bound",
+      "asserts": [
+        "at 1000000 events memory.records.archive and memory.cleanup.run still complete",
+        "their events, revocation cleanup events included, are written and counted"
+      ],
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -117,7 +151,32 @@
       "asserts": [
         "a successor whose closure is within 9000 nodes inherits the old version"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "record_upstream_closure_restarts_the_lineage_on_ingest",
+      "asserts": [
+        "over 9000 nodes ingest_trace writes the record without inheriting the old version",
+        "gap_reasons records lineage_restarted"
+      ],
+      "state": "planned",
+      "stage": "A-1"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "record_upstream_closure_restarts_the_lineage_on_promotion",
+      "asserts": [
+        "over 9000 nodes promote_scope writes the copy without inheriting and its promoted[] entry has lineage_restarted true",
+        "still over the bound without inheriting: 409 memory_closure_limit, zero writes"
+      ],
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -125,9 +184,11 @@
       "file": "crates/evo-storage/tests/memory_capacity.rs",
       "function": "record_upstream_closure_is_refused_at_the_limit",
       "asserts": [
-        "over 9000 nodes the record is written without inheriting and lineage_restarted is reported"
+        "a human correction over 9000 nodes answers 409 memory_closure_limit with zero writes",
+        "after memory.records.archive of that lineage the same correction succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -137,7 +198,8 @@
       "asserts": [
         "with the count one below 100, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -149,7 +211,8 @@
         "details.limit_name is snapshots_live",
         "no row is written"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -159,7 +222,8 @@
       "asserts": [
         "with the count one below 10000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -171,7 +235,31 @@
         "details.limit_name is snapshots_total",
         "no row is written"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-2"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-engine/tests/memory_cleanup.rs",
+      "function": "expired_snapshots_cited_by_receipts_are_all_deleted",
+      "asserts": [
+        "10000 expired snapshots still cited by memory_recall_receipts.snapshot_id are all deleted by memory.cleanup.run",
+        "no foreign key error"
+      ],
+      "state": "planned",
+      "stage": "A-1"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-engine/tests/memory_cleanup.rs",
+      "function": "a_new_snapshot_succeeds_after_the_expired_ones_are_deleted",
+      "asserts": [
+        "after that cleanup a new snapshot is created"
+      ],
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -181,7 +269,8 @@
       "asserts": [
         "with the count one below 50000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -193,7 +282,8 @@
         "details.limit_name is promotions",
         "no row is written"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -203,7 +293,8 @@
       "asserts": [
         "with the count one below 50000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -215,7 +306,8 @@
         "details.limit_name is ingests",
         "no row is written"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -225,7 +317,8 @@
       "asserts": [
         "spans of 16384 bytes are stored whole"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -235,7 +328,8 @@
       "asserts": [
         "longer spans are truncated deterministically and echo_spans_truncated is 1"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -245,7 +339,8 @@
       "asserts": [
         "with the count one below 20000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -255,7 +350,8 @@
       "asserts": [
         "at 20000 the write succeeds, no patch is stored and code_round_skipped is reported"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -265,7 +361,8 @@
       "asserts": [
         "with the count one below 20000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -275,7 +372,8 @@
       "asserts": [
         "at 20000 the write succeeds, no patch is stored and code_round_skipped is reported"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -285,7 +383,8 @@
       "asserts": [
         "a patch of 1048576 bytes is stored"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -295,7 +394,8 @@
       "asserts": [
         "a patch one byte longer is not stored"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -305,7 +405,8 @@
       "asserts": [
         "with the count one below 100000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -317,7 +418,8 @@
         "details.limit_name is recall_receipts",
         "no row is written"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -327,7 +429,8 @@
       "asserts": [
         "a receipt with 55 items is stored"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -337,7 +440,8 @@
       "asserts": [
         "no receipt ever holds 56 items"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -348,7 +452,43 @@
         "maximal fields yield at most 5712 posting rows",
         "there is no separate refusal"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_bank_counters_equal_the_row_counts",
+      "asserts": [
+        "before and after each A-1 case the three counter columns of memory_banks equal the actual row counts",
+        "the query log shows no COUNT(*) on memory tables inside the write transaction"
+      ],
+      "state": "planned",
+      "stage": "A-1"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_bank_counters_hold_around_snapshot_promotion_and_correction",
+      "asserts": [
+        "before and after each A-2 case the three counter columns of memory_banks equal the actual row counts",
+        "the query log shows no COUNT(*) on memory tables inside the write transaction"
+      ],
+      "state": "planned",
+      "stage": "A-2"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_tables_are_deleted_from_only_on_the_three_paths",
+      "asserts": [
+        "rows of the new memory and routing tables are removed only by the three deletion paths and postings upkeep"
+      ],
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -359,7 +499,8 @@
         "at the present bound of 1000 the last run is admitted",
         "the next one is refused with zero writes"
       ],
-      "state": "present"
+      "state": "present",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-50",
@@ -367,10 +508,11 @@
       "file": "crates/evo-engine/tests/service.rs",
       "function": "run_ten_thousand_is_admitted_from_one_below",
       "asserts": [
-        "with 9999 runs a new key prepares",
+        "on a throwaway instance with 9999 runs a new key prepares",
         "a replayed key still succeeds at the bound"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-50",
@@ -381,7 +523,8 @@
         "run 10001 answers 409 conflict",
         "nothing is written"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -392,7 +535,8 @@
         "an import filling the bound to exactly 10000 is admitted",
         "one more event is refused"
       ],
-      "state": "present"
+      "state": "present",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-50",
@@ -402,7 +546,8 @@
       "asserts": [
         "with the count one below 200000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-50",
@@ -413,7 +558,8 @@
         "at 200000 the submit answers 409 service_run_archive_capacity_exceeded with zero writes",
         "a job reaching the bound midway archives only the remaining room and ends blocked"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     },
     {
       "clause": "plan2:AM-07",
@@ -423,7 +569,8 @@
       "asserts": [
         "with the count one below 50000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -435,7 +582,8 @@
         "details.limit_name is acceptances",
         "no row is written"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -445,7 +593,8 @@
       "asserts": [
         "with the count one below 1000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -456,7 +605,8 @@
         "the 1001st enable answers 409 memory_capacity_exceeded, limit_name policy_enablements",
         "disable still succeeds"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-2"
     },
     {
       "clause": "plan2:AM-07",
@@ -481,7 +631,7 @@
     },
     {
       "clause": "plan2:AM-07",
-      "acceptance": null,
+      "acceptance": "plan2:H3-04",
       "file": "crates/evo-engine/tests/findings_ack.rs",
       "function": "finding_acks_is_accepted_just_below_the_limit",
       "asserts": [
@@ -491,12 +641,23 @@
     },
     {
       "clause": "plan2:AM-07",
-      "acceptance": null,
+      "acceptance": "plan2:H3-04",
       "file": "crates/evo-engine/tests/findings_ack.rs",
-      "function": "finding_acks_is_refused_at_the_limit",
+      "function": "finding_acks_at_the_limit_drops_stale_records_and_is_accepted",
       "asserts": [
-        "at 10000, one more write answers 409 finding_ack_capacity_exceeded",
-        "no row is written"
+        "with 10000 records stored, 9990 of them outside the present candidate set, the 10001st acknowledgement succeeds",
+        "the same write transaction first deletes those 9990 and keeps the rest"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:H3-04",
+      "file": "crates/evo-engine/tests/findings_ack.rs",
+      "function": "finding_acks_is_refused_when_every_record_is_still_a_candidate",
+      "asserts": [
+        "with the bound set to 8 by the test constructor and 8 records all in the present candidate set, one more answers 409 finding_ack_capacity_exceeded",
+        "zero writes"
       ],
       "state": "planned"
     },
@@ -930,7 +1091,7 @@
       "file": "crates/evo-engine/tests/exploration_v41.rs",
       "function": "step_source_runs_is_accepted_just_below_the_limit",
       "asserts": [
-        "with the count one below 16, one more write succeeds"
+        "a source selection of 16 run ids is accepted"
       ],
       "state": "planned"
     },
@@ -950,7 +1111,7 @@
       "file": "crates/evo-engine/tests/exploration_v41.rs",
       "function": "reflection_batch_traces_is_accepted_just_below_the_limit",
       "asserts": [
-        "with the count one below 8, one more write succeeds"
+        "8 traces in the failure batch and 8 in the success batch are accepted"
       ],
       "state": "planned"
     },
@@ -960,7 +1121,7 @@
       "file": "crates/evo-engine/tests/exploration_v41.rs",
       "function": "reflection_batch_traces_is_refused_at_the_limit",
       "asserts": [
-        "9 traces in one batch answer 400 invalid_input with details.limit_name reflection_batch_traces"
+        "9 traces in one batch answer 400 invalid_input with details.limit_name reflection_batch_traces and zero writes"
       ],
       "state": "planned"
     },
@@ -970,7 +1131,7 @@
       "file": "crates/evo-engine/tests/exploration_v41.rs",
       "function": "lineage_depth_is_accepted_just_below_the_limit",
       "asserts": [
-        "with the count one below 16, one more write succeeds"
+        "a parent at generation 15 gives a candidate at generation 16"
       ],
       "state": "planned"
     },
@@ -980,7 +1141,8 @@
       "file": "crates/evo-engine/tests/exploration_v41.rs",
       "function": "lineage_depth_is_refused_at_the_limit",
       "asserts": [
-        "a parent at generation 15 passes; at 16 the step answers 409 lineage_limit_exceeded, limit_name lineage_depth"
+        "a parent at generation 16 makes the step answer 409 lineage_limit_exceeded, limit_name lineage_depth",
+        "zero writes and zero reservations"
       ],
       "state": "planned"
     },
@@ -990,7 +1152,7 @@
       "file": "crates/evo-engine/tests/exploration_v41.rs",
       "function": "lineage_sources_is_accepted_just_below_the_limit",
       "asserts": [
-        "with the count one below 256, one more write succeeds"
+        "a step control with 256 sources is accepted"
       ],
       "state": "planned"
     },
@@ -1000,7 +1162,8 @@
       "file": "crates/evo-engine/tests/exploration_v41.rs",
       "function": "lineage_sources_is_refused_at_the_limit",
       "asserts": [
-        "256 sources pass; 257 answer 409 lineage_limit_exceeded, limit_name lineage_sources"
+        "257 sources answer 409 lineage_limit_exceeded, limit_name lineage_sources",
+        "zero writes and zero reservations"
       ],
       "state": "planned"
     },
@@ -1165,7 +1328,9 @@
       "file": "crates/evo-http/tests/health_v1.rs",
       "function": "phase_two_names_are_refused_over_http_without_writing",
       "asserts": [
-        "phase-two names, health.read and restore.scrub included, are not manage operations",
+        "each of the 30 dispatch names answers 400 management_operation_not_wired, the others 400 management_operation_plane_mismatch",
+        "agent and host tokens get 403 forbidden on the view names",
+        "health.read is not an admin operation",
         "nothing is written"
       ],
       "state": "present"
@@ -1445,7 +1610,8 @@
         "after archiving one more run is admitted",
         "an unarchived run still counts"
       ],
-      "state": "planned"
+      "state": "planned",
+      "stage": "A-1"
     }
   ]
 }

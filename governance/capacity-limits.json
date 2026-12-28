@@ -30,7 +30,8 @@
       "freed_by": "memory.cleanup.run with idle_archive_after_days.",
       "tests": [
         "active_shared_records_is_accepted_just_below_the_limit",
-        "active_shared_records_is_refused_at_the_limit"
+        "active_shared_records_is_refused_at_the_limit",
+        "active_shared_records_is_refused_when_other_skips_leave_nothing_to_write"
       ]
     },
     {
@@ -69,14 +70,15 @@
       "scope": "bank",
       "limit": 1000000,
       "constant": "MAX_MEMORY_DIFF_EVENTS",
-      "on_full": "409 memory_capacity_exceeded",
+      "on_full": "409 memory_capacity_exceeded; cleanup, archive and revocation events are still written at the bound",
       "limit_name": "diff_events",
       "days_one_identity": 2083,
       "days_eight_identities": 260,
       "freed_by": "Archive the bank and start a new one; no in-place deletion.",
       "tests": [
         "memory_diff_events_is_accepted_just_below_the_limit",
-        "memory_diff_events_is_refused_at_the_limit"
+        "memory_diff_events_is_refused_at_the_limit",
+        "memory_archive_and_cleanup_complete_at_the_event_bound"
       ]
     },
     {
@@ -92,6 +94,8 @@
       "freed_by": "Archive the lineage, then write again.",
       "tests": [
         "record_upstream_closure_is_accepted_just_below_the_limit",
+        "record_upstream_closure_restarts_the_lineage_on_ingest",
+        "record_upstream_closure_restarts_the_lineage_on_promotion",
         "record_upstream_closure_is_refused_at_the_limit"
       ]
     },
@@ -124,7 +128,9 @@
       "freed_by": "memory.cleanup.run deletes expired snapshots.",
       "tests": [
         "total_snapshots_is_accepted_just_below_the_limit",
-        "total_snapshots_is_refused_at_the_limit"
+        "total_snapshots_is_refused_at_the_limit",
+        "expired_snapshots_cited_by_receipts_are_all_deleted",
+        "a_new_snapshot_succeeds_after_the_expired_ones_are_deleted"
       ]
     },
     {
@@ -277,6 +283,8 @@
       "limit_name": null,
       "days_one_identity": 454,
       "days_eight_identities": 56,
+      "days_one_identity_archived": 4630,
+      "days_eight_identities_archived": 315,
       "freed_by": "memory.cleanup.run with run_archive_after_days for service runs; revocation cleanup for trace runs.",
       "tests": [
         "prepare_refuses_the_run_past_mvp_capacity_and_writes_nothing",
@@ -366,7 +374,7 @@
       "scope": "instance",
       "limit": 10000,
       "constant": "MAX_FINDING_ACKS",
-      "on_full": "409 finding_ack_capacity_exceeded",
+      "on_full": "the same write transaction first deletes acknowledgements whose finding is not in the present candidate set; 409 finding_ack_capacity_exceeded only if the bound is still reached",
       "limit_name": null,
       "days_one_identity": null,
       "days_eight_identities": null,
@@ -374,7 +382,8 @@
       "freed_by": "Records outside the current candidate set are dropped first.",
       "tests": [
         "finding_acks_is_accepted_just_below_the_limit",
-        "finding_acks_is_refused_at_the_limit"
+        "finding_acks_at_the_limit_drops_stale_records_and_is_accepted",
+        "finding_acks_is_refused_when_every_record_is_still_a_candidate"
       ]
     },
     {
