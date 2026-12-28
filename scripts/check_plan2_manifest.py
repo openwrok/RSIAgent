@@ -23,12 +23,14 @@ import plan2_manifest_lib as lib
 from owner_approval import ApprovalError
 
 # A tail that does not start with a letter or digit is a placeholder or no reference at all.
-_ALNUM = "A-Za-z0-9０-９Ａ-Ｚａ-ｚ"
-REFERENCE_RE = re.compile(rf"plan2:([{_ALNUM}][{_ALNUM}-]*)")
+# Digits are those of any script (\d), letters the ASCII and full-width ones.
+_ALNUM = r"A-Za-zＡ-Ｚａ-ｚ\d"
+# The look-ahead takes no text, so a `plan2:` inside another's tail is looked at too.
+REFERENCE_RE = re.compile(rf"plan2:(?=([{_ALNUM}][{_ALNUM}-]*))")
 # Only clause families are looked up: `plan2:` also prefixes work-item and record numbers,
 # and these are all the shapes of those.
-CLAUSE_RE = re.compile(rf"({lib.ID_PATTERN})(?![A-Za-z0-9])")
-NUMBER_RE = re.compile(r"(?:P[0-9]-[0-9]+|(?:AS|B|ER|K|RV|UV)-[0-9]{2,}|[AH]-[0-9])(?![A-Za-z0-9])")
+CLAUSE_RE = re.compile(rf"({lib.ID_PATTERN})(?![{_ALNUM}])")
+NUMBER_RE = re.compile(rf"(?:P[0-9]-[0-9]+|(?:AS|B|ER|K|RV|UV)-[0-9]{{2,}}|[AH]-[0-9])(?![{_ALNUM}])")
 
 
 def repository_references(repo_root: Path) -> list[tuple[str, str]]:

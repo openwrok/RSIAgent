@@ -72,8 +72,17 @@ def _family(item: str) -> tuple[str, int]:
     return match.group(1), int(match.group(2))
 
 
+def _require_ascii_digits(first: str, second: str) -> None:
+    """The patterns here read ASCII digits only and would pass over any other."""
+    for label, text in (("first", first), ("second", second)):
+        for number, line in enumerate(text.split("\n"), 1):
+            if any(char.isdecimal() and not char.isascii() for char in line):
+                raise ManifestError(f"the {label} document, line {number}, has a non-ASCII digit")
+
+
 def definitions(first: str, second: str) -> dict[str, tuple[int, str]]:
     """id -> (index of its document, definition text)."""
+    _require_ascii_digits(first, second)
     first_lines, second_lines = first.split("\n"), second.split("\n")
     found: dict[str, tuple[int, str]] = {}
     for number, line in enumerate(first_lines):
