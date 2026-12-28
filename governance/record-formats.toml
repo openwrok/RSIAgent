@@ -390,6 +390,21 @@ not_a_format = [
 # is only a digest input, and cite a plan2 anchor.
 
 [[not_a_format_added]]
+name = "rsia.checkpoint.v1"
+reason = "report that the checkpoint command prints; nothing stores it"
+anchor = "plan2:D-37"
+
+[[not_a_format_added]]
+name = "rsia.diff_verify.v1"
+reason = "report that the checkpoint command prints; nothing stores it"
+anchor = "plan2:D-37"
+
+[[not_a_format_added]]
+name = "rsia.rollback.v1"
+reason = "report that the checkpoint command prints; nothing stores it"
+anchor = "plan2:D-37"
+
+[[not_a_format_added]]
 name = "rsia.bundle_compiler.v4"
 reason = "compiler version string inside a V4 bundle record, not a record of its own"
 anchor = "plan2:AM-48"
@@ -626,6 +641,38 @@ schema = "rsia.resolved_bundle.v4"
 class = "nested"
 owner = ["rsia.release_candidate.v3", "rsia.authenticated_bundle.v4"]
 
+[[format]]
+schema = "rsia.memory_lineage.v1"
+class = "digest_input"
+
+[[format]]
+schema = "rsia.memory_record.v1"
+class = "digest_input"
+
+[[format]]
+schema = "rsia.memory_promoted_version.v1"
+class = "digest_input"
+
+[[format]]
+schema = "rsia.memory_corrected_version.v1"
+class = "digest_input"
+
+[[format]]
+schema = "rsia.code_thread.v1"
+class = "digest_input"
+
+[[format]]
+schema = "rsia.memory_snapshot.v1"
+class = "digest_input"
+
+[[format]]
+schema = "rsia.memory_recall_receipt.v1"
+class = "digest_input"
+
+[[format]]
+schema = "rsia.memory_record_content.v1"
+class = "digest_input"
+
 # The serving identity places (plan2:D-113), by the function that holds them.
 # 17-19 are role checks found by reading; the search does not produce them.
 [[serving_place]]
@@ -734,16 +781,20 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::record_operator_action" = 5
 "crates/evo-engine/src/formal_authority.rs::require_principal_action" = 2
 "crates/evo-engine/src/formal_authority.rs::serve_owned" = 1
+"crates/evo-engine/src/formal_authority.rs::shared_fields" = 6
 "crates/evo-engine/src/formal_authority.rs::struct IndependentGradeCapture" = 5
 "crates/evo-engine/src/formal_authority.rs::struct PrincipalSetObservation" = 4
 "crates/evo-engine/src/formal_authority.rs::struct RegisteredFormalHost" = 5
 "crates/evo-engine/src/formal_authority.rs::struct RegisteredFormalHostV2" = 5
+"crates/evo-engine/src/formal_authority.rs::struct RegisteredFormalHostV3" = 5
 "crates/evo-engine/src/formal_authority.rs::struct RegisteredFormalHostView" = 5
 "crates/evo-engine/src/formal_authority.rs::validate" = 8
-"crates/evo-engine/src/formal_authority.rs::validate_content" = 8
+"crates/evo-engine/src/formal_authority.rs::validate_content" = 2
+"crates/evo-engine/src/formal_authority.rs::validate_fields" = 8
 "crates/evo-engine/src/formal_authority.rs::validate_in_session" = 2
-"crates/evo-engine/src/formal_authority.rs::validate_loaded" = 3
 "crates/evo-engine/src/formal_authority.rs::validate_optimizer_in_session" = 2
+"crates/evo-engine/src/formal_authority.rs::validate_pairing" = 3
+"crates/evo-engine/src/formal_authority.rs::validate_serving_host" = 1
 
 # Code that lists which kinds of source can be revoked (plan2:D-90).
 [[inventory]]
@@ -786,8 +837,8 @@ pattern = '''ResolvedBundleV3\b|AuthenticatedBundleRecordV3\b|BUNDLE_COMPILER_VE
 "crates/evo-core/src/contract.rs::compile_complete_bundle_v3" = 1
 "crates/evo-core/src/contract.rs::const BUNDLE_COMPILER_VERSION_V3" = 1
 "crates/evo-core/src/contract.rs::enum ParentContentV3" = 1
+"crates/evo-core/src/contract.rs::enum ParentContentV4" = 1
 "crates/evo-core/src/contract.rs::explicit_field_source_v3" = 1
-"crates/evo-core/src/contract.rs::origin_map_v3" = 1
 "crates/evo-core/src/contract.rs::replay_complete_resolved_bundle_v3" = 1
 "crates/evo-core/src/contract.rs::replay_patches_v3" = 1
 "crates/evo-core/src/contract.rs::replay_resolved_bundle_v3" = 1
