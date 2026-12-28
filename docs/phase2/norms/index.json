@@ -1,8 +1,8 @@
 {
   "source": {
     "spec_sha256": [
-      "21616345bede5a9bf3cd8189efd348c0fe17c645e84853bd3a9cc6be8122650f",
-      "8c2f52ff6c61dea925fc2a14c075bd55add90323346b3e812d6c4ec4bc31aa52"
+      "793fa2e7d53ccd52f8a9b826bd40c0de52c0c7a940a203f7329b7b808f60315f",
+      "9e798e562952a8dfb11630aba8d273ecde1a62fde2c903ce6d78c5e0e3611aae"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -549,7 +549,8 @@
         "n10a-dev-channel/schemas/evolve-cycle-result.v1.schema.json",
         "n10a-dev-channel/schemas/optimization-step.result.schema.json",
         "n10a-dev-channel/vectors/derivations.json",
-        "n10a-dev-channel/vectors/schema-cases.json"
+        "n10a-dev-channel/vectors/schema-cases.json",
+        "n10a-dev-channel/vectors/evolve-poll.json"
       ],
       "status": "candidate",
       "pending": []
@@ -673,7 +674,8 @@
         "n4-http-routes/schemas/memory-promotion.request.schema.json",
         "n4-http-routes/schemas/memory-promotion.response.schema.json",
         "n4-http-routes/vectors/prepare-v2-payload-hash.json",
-        "n4-http-routes/vectors/snapshot-request-digest.json"
+        "n4-http-routes/vectors/snapshot-request-digest.json",
+        "n4-http-routes/vectors/ingest-outcome.json"
       ],
       "status": "partial",
       "pending": [
@@ -920,10 +922,16 @@
       ],
       "files": [
         "n5-memory-manage-ops/vectors/echo-stripping.json",
-        "n5-memory-manage-ops/schemas/echo-spans.schema.json"
+        "n5-memory-manage-ops/schemas/echo-spans.schema.json",
+        "n5-memory-manage-ops/extraction-rules.json",
+        "n4-http-routes/schemas/host-trace.request-constraints.schema.json",
+        "n4-http-routes/vectors/host-trace-echo-tags.json",
+        "n8-client-local-formats/vectors/trusted-trace.json"
       ],
-      "status": "candidate",
-      "pending": []
+      "status": "partial",
+      "pending": [
+        "n5:N5-P08"
+      ]
     },
     {
       "no": 33,
@@ -1016,6 +1024,7 @@
         "n9-evidence-interfaces/schemas/arm-run-id-preimage.schema.json",
         "n9-evidence-interfaces/schemas/dispatch-record.schema.json",
         "n9-evidence-interfaces/schemas/outcome-row.schema.json",
+        "n9-evidence-interfaces/vectors/outcome-row.json",
         "n9-evidence-interfaces/vectors/arm-run-id.json",
         "n9-evidence-interfaces/vectors/sample-unit-cal1.json",
         "n9-evidence-interfaces/vectors/host-config-digest.json",
@@ -1064,7 +1073,8 @@
       ],
       "status": "partial",
       "pending": [
-        "n9:N9-P1"
+        "n9:N9-P1",
+        "n9:N9-P3"
       ]
     }
   ],
@@ -1077,7 +1087,7 @@
         "plan2:D-113"
       ],
       "status": "met",
-      "reason": "索引内段落均有审定结论，所涉登记行均已写回，改后正文已获批准。文本冻结另见下列各行。",
+      "reason": "索引内段落均有审定结论，所涉登记行均已写回。写回后的正文怎样生效、审阅等级记什么，见规范页眉与清单的 review，本行不另说。文本冻结另见下列各行。",
       "tasks": [
         "N10a",
         "N10b",
@@ -1250,7 +1260,7 @@
         "plan2:P0-9"
       ],
       "status": "met",
-      "reason": "已完成，结果已处理。",
+      "reason": "2026-12-26 对较早一稿的两份正文做过四轮，结果已处理。此后改过的文字没有重做，所以这项复核不是对绑定的文本做的。它是 AI 工具做的，不是自然人审阅，不改变审阅等级。",
       "tasks": []
     },
     {
@@ -1289,7 +1299,7 @@
     },
     {
       "id": "N10C-P1",
-      "topic": "prepare_execution 采样许可核对不过时的状态值",
+      "topic": "prepare_execution 采样授权检查不过时的状态值",
       "result": "按原因取已有的值，不新增",
       "ids": [
         "n10c:n10c-q25"
@@ -1444,6 +1454,16 @@
       ],
       "package": "n8-client-local-formats",
       "id": "n8-P11"
+    },
+    {
+      "task": [
+        "A-1"
+      ],
+      "acceptance": [
+        "A1-21"
+      ],
+      "package": "n8-client-local-formats",
+      "id": "n8-P12"
     },
     {
       "task": [
@@ -1634,6 +1654,16 @@
     },
     {
       "task": [
+        "A-2"
+      ],
+      "acceptance": [
+        "A2-07"
+      ],
+      "package": "n5-memory-manage-ops",
+      "id": "N5-P08"
+    },
+    {
+      "task": [
         "H-1"
       ],
       "acceptance": [
@@ -1694,6 +1724,16 @@
     },
     {
       "task": [
+        "A-3"
+      ],
+      "acceptance": [
+        "A3-11"
+      ],
+      "package": "n7-views-findings",
+      "id": "N7-P6"
+    },
+    {
+      "task": [
         "P2-7"
       ],
       "acceptance": [
@@ -1732,6 +1772,21 @@
       ],
       "package": "n9-evidence-interfaces",
       "id": "N9-P2"
+    },
+    {
+      "task": [
+        "A-2",
+        "A-3"
+      ],
+      "acceptance": [
+        "G0-15",
+        "A2-03",
+        "A3-03"
+      ],
+      "package": "n9-evidence-interfaces",
+      "id": "N9-P3",
+      "acceptance_note": "删除与期限不等格式：到期照现列的键出回执、按时删除",
+      "task_note": "Gate 0 的处置也用删除回执，本表不把 Gate 0 列作任务，见 G0-15"
     },
     {
       "task": [

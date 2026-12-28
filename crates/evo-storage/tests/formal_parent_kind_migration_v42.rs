@@ -174,7 +174,7 @@ async fn snapshot(connection: &mut SqliteConnection) -> Snapshot {
             "SELECT {expressions} FROM {} ORDER BY {expressions}",
             quoted_identifier(&table)
         );
-        let rows = sqlx::query(&statement)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(statement))
             .fetch_all(&mut *connection)
             .await
             .unwrap();

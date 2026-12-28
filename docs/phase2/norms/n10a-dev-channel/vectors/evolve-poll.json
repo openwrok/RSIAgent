@@ -1,0 +1,146 @@
+{
+  "x-anchors": [
+    "plan2:D-99",
+    "plan2:AM-56"
+  ],
+  "note": "状态轮询的处置；job_known 为假指得知作业存在之前；没有 exit 的项不在此核退出码",
+  "cases": [
+    {
+      "name": "setup_409",
+      "input": {
+        "command": "setup",
+        "job_known": true,
+        "event": "http_409",
+        "total_exceeded": false
+      },
+      "expected": {
+        "action": "continue"
+      }
+    },
+    {
+      "name": "setup_connection_failure",
+      "input": {
+        "command": "setup",
+        "job_known": true,
+        "event": "connection_failure",
+        "total_exceeded": false
+      },
+      "expected": {
+        "action": "continue"
+      }
+    },
+    {
+      "name": "setup_409_past_total",
+      "input": {
+        "command": "setup",
+        "job_known": true,
+        "event": "http_409",
+        "total_exceeded": true
+      },
+      "expected": {
+        "action": "stop",
+        "exit": 5
+      }
+    },
+    {
+      "name": "setup_connection_failure_past_total",
+      "input": {
+        "command": "setup",
+        "job_known": true,
+        "event": "connection_failure",
+        "total_exceeded": true
+      },
+      "expected": {
+        "action": "stop",
+        "exit": 5
+      }
+    },
+    {
+      "name": "setup_other_error",
+      "input": {
+        "command": "setup",
+        "job_known": true,
+        "event": "other_error_response",
+        "total_exceeded": false
+      },
+      "expected": {
+        "action": "stop"
+      }
+    },
+    {
+      "name": "cycle_409",
+      "input": {
+        "command": "cycle",
+        "job_known": true,
+        "event": "http_409",
+        "total_exceeded": false
+      },
+      "expected": {
+        "action": "continue"
+      }
+    },
+    {
+      "name": "cycle_connection_failure",
+      "input": {
+        "command": "cycle",
+        "job_known": true,
+        "event": "connection_failure",
+        "total_exceeded": false
+      },
+      "expected": {
+        "action": "continue"
+      }
+    },
+    {
+      "name": "cycle_409_past_total",
+      "input": {
+        "command": "cycle",
+        "job_known": true,
+        "event": "http_409",
+        "total_exceeded": true
+      },
+      "expected": {
+        "action": "stop",
+        "exit": 5
+      }
+    },
+    {
+      "name": "cycle_connection_failure_past_total",
+      "input": {
+        "command": "cycle",
+        "job_known": true,
+        "event": "connection_failure",
+        "total_exceeded": true
+      },
+      "expected": {
+        "action": "stop",
+        "exit": 5
+      }
+    },
+    {
+      "name": "cycle_other_error",
+      "input": {
+        "command": "cycle",
+        "job_known": true,
+        "event": "other_error_response",
+        "total_exceeded": false
+      },
+      "expected": {
+        "action": "stop"
+      }
+    },
+    {
+      "name": "cycle_unreachable_before_job_known",
+      "input": {
+        "command": "cycle",
+        "job_known": false,
+        "event": "connection_failure",
+        "total_exceeded": false
+      },
+      "expected": {
+        "action": "stop",
+        "exit": 3
+      }
+    }
+  ]
+}

@@ -217,14 +217,16 @@ pub async fn occurrence_floor_millis(conn: &mut SqliteConnection) -> Result<Opti
                 "CAST(strftime('%s',v) AS INTEGER)*1000",
             ),
         };
-        let row = sqlx::query(&format!(
+        // Audited: every interpolated part comes from the `&'static str` fields of
+        // a registry entry or from a number; no stored or request text reaches it.
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(SUM(CASE WHEN t IS NULL OR t='null' THEN {absent}
                                       WHEN {valid} THEN 0 ELSE 1 END),0) AS invalid,
                     MAX(CASE WHEN {valid} THEN {millis} END) AS floor
                FROM (SELECT {type_of} AS t, {value} AS v FROM {table} WHERE {selector})",
             absent = i64::from(!entry.nullable),
             table = entry.table,
-        ))
+        )))
         .fetch_one(&mut *conn)
         .await
         .map_err(crate::internal)?;
