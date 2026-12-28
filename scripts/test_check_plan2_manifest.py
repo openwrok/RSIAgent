@@ -240,10 +240,49 @@ class ManifestTest(Base):
         self.assertEqual(code, 1)
         self.assertIn("note.md: plan2:AM-09", text)
 
-    def test_self_review_needs_72_hours_and_the_owner(self):
+    def test_a_waived_review_is_for_one_version_and_names_nobody(self):
+        waived = {"plan2_version": "v3.3.7", "level": "waived", "reviewer": None, "reviewed_at_utc": None}
+        manifest = self.generate(**waived)
+        self.assertEqual(manifest["review"]["level"], "waived")
+        self.assertIsNone(manifest["review"]["reviewer"])
+        self.assertIsNone(manifest["review"]["reviewed_at_utc"])
+        for bodies in (True, False):
+            code, text = self.check(bodies)
+            self.assertEqual(code, 0, text)
+        self.assertIn("| `review_level` | `waived` |", gen_ledger.render_plan2(gen_ledger._load_plan2(self.root)))
+
+    def test_a_waived_review_is_otherwise_refused(self):
+        waived = {"plan2_version": "v3.3.7", "level": "waived", "reviewer": None, "reviewed_at_utc": None}
+        for change, message in (
+            ({"plan2_version": "v3.3.8"}, "valid for v3.3.7 only"),
+            ({"reviewer": oa.OWNER_ID}, "no reviewer and no review time"),
+            ({"reviewed_at_utc": "2027-01-04T00:00:00Z"}, "no reviewer and no review time"),
+        ):
+            code, text = self.run_tool(
+                generator, *self.arguments(), "--review", str(self.review_input(**{**waived, **change}))
+            )
+            self.assertEqual(code, 1, change)
+            self.assertIn(message, text)
+
+    def test_the_other_levels_need_a_reviewer_and_a_review_time(self):
+        for level in ("self", "independent"):
+            for change, message in (
+                ({"reviewer": None}, "review.reviewer must be"),
+                ({"reviewed_at_utc": None}, "review.reviewed_at_utc must be"),
+            ):
+                review = {"plan2_version": "v3.3.7", "level": level, **change}
+                if level == "independent" and "reviewer" not in change:
+                    review["reviewer"] = REVIEWER
+                code, text = self.run_tool(generator, *self.arguments(), "--review", str(self.review_input(**review)))
+                self.assertEqual(code, 1, review)
+                self.assertIn(message, text)
+
+    def test_self_review_is_after_the_freeze_and_by_the_owner(self):
+        for reviewed in ("2027-01-03T23:59:59Z", "2027-01-01T00:00:00Z"):
+            self.generate(reviewed_at_utc=reviewed)
+        (self.root / lib.MANIFEST_PATH).unlink()
         for change in (
-            {"reviewed_at_utc": "2027-01-03T23:59:59Z"},
-            {"reviewed_at_utc": "2026-12-31T00:00:00Z"},
+            {"reviewed_at_utc": "2026-12-31T23:59:59Z"},
             {"reviewer": REVIEWER},
             {"level": "independent"},
         ):
