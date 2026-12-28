@@ -55,6 +55,16 @@ jobs:
         run: python3 scripts/check_private_refs.py
       - name: Phase-2 pin manifest
         run: python3 scripts/check_plan2_manifest.py
+      - name: Bridge dependency boundary
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cargo tree --locked -p evo-bridge -e normal --target all --prefix none > out/bridge-tree.txt
+          grep -q '^evo-bridge ' out/bridge-tree.txt
+          if grep -E '^(evo-storage|evo-engine|sqlx(-[a-z]+)?) ' out/bridge-tree.txt; then
+            echo 'evo-bridge must not depend on storage, engine or sqlx (plan2:MT-16)'
+            exit 1
+          fi
       - name: Format check
         id: format
         continue-on-error: true
