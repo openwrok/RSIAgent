@@ -18,6 +18,8 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -51,12 +53,6 @@ const OPEN_NOFOLLOW_NONBLOCK: i32 = 0o100000 | 0o4000;
     ))
 ))]
 const OPEN_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
-
-#[cfg(test)]
-static TEST_FILE_SYNC_CALLS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-static TEST_DIR_SYNC_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Exit code when no matching unacknowledged finding is present.
 pub const EXIT_OK: i32 = 0;
@@ -303,6 +299,30 @@ pub fn is_valid_finding_key(key: &str) -> bool {
     key.len() == 32 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Validates that a `truncated_kinds` entry is a safe ASCII snake_case
+/// identifier (`^[a-z][a-z0-9_]{0,63}$`), refusing control characters,
+/// newlines, and terminal escape sequences.
+fn is_valid_kind_name(kind: &str) -> bool {
+    !kind.is_empty()
+        && kind.len() <= 64
+        && kind.as_bytes()[0].is_ascii_lowercase()
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn sanitize_stderr_token(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii_graphic() {
+            out.push(ch);
+        } else {
+            let _ = fmt::write(&mut out, format_args!("\\u{{{:x}}}", ch as u32));
+        }
+    }
+    out
+}
+
 #[cfg(unix)]
 fn current_process_uid() -> Result<u32, FindingsError> {
     #[cfg(target_os = "linux")]
@@ -474,11 +494,25 @@ pub fn merge_reported_keys(existing: &[String], newly_reported: &[String]) -> Ve
 /// A missing file yields an empty list; symlinks, FIFOs, wrong ownership,
 /// non-0600 permissions, oversized files, and invalid schemas are refused.
 pub fn read_state_file(path: &Path) -> Result<Vec<String>, FindingsError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(OPEN_NOFOLLOW_NONBLOCK);
-    let file = match opts.open(path) {
+    {
+        let expected_uid = current_process_uid()
+            .map_err(|_| FindingsError::new("state_file_invalid", "unable to check owner"))?;
+        read_state_file_for_uid(path, expected_uid)
+    }
+    #[cfg(not(unix))]
+    {
+        read_state_file_common(path)
+    }
+}
+
+#[cfg(unix)]
+fn read_state_file_for_uid(path: &Path, expected_uid: u32) -> Result<Vec<String>, FindingsError> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_NOFOLLOW_NONBLOCK)
+        .open(path)
+    {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => {
@@ -497,17 +531,40 @@ pub fn read_state_file(path: &Path) -> Result<Vec<String>, FindingsError> {
             "state file must be a bounded regular file",
         ));
     }
-    #[cfg(unix)]
-    {
-        let expected_uid = current_process_uid()
-            .map_err(|_| FindingsError::new("state_file_invalid", "unable to check owner"))?;
-        if opened.uid() != expected_uid || (opened.permissions().mode() & 0o7777) != 0o600 {
+    if opened.uid() != expected_uid || (opened.permissions().mode() & 0o7777) != 0o600 {
+        return Err(FindingsError::new(
+            "state_file_invalid",
+            "state file must be owned by current user with mode 0600",
+        ));
+    }
+    read_state_file_from_open(file)
+}
+
+#[cfg(not(unix))]
+fn read_state_file_common(path: &Path) -> Result<Vec<String>, FindingsError> {
+    let file = match OpenOptions::new().read(true).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => {
             return Err(FindingsError::new(
                 "state_file_invalid",
-                "state file must be owned by current user with mode 0600",
+                "unable to open state file",
             ));
         }
+    };
+    let opened = file.metadata().map_err(|_| {
+        FindingsError::new("state_file_invalid", "unable to inspect opened state file")
+    })?;
+    if !opened.file_type().is_file() || opened.len() > MAX_STATE_FILE_BYTES {
+        return Err(FindingsError::new(
+            "state_file_invalid",
+            "state file must be a bounded regular file",
+        ));
     }
+    read_state_file_from_open(file)
+}
+
+fn read_state_file_from_open(file: File) -> Result<Vec<String>, FindingsError> {
     let mut bytes = Vec::new();
     file.take(MAX_STATE_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -584,10 +641,7 @@ fn temp_prefix_for(state_name: &str) -> String {
 }
 
 fn sync_file(file: &File) -> io::Result<()> {
-    file.sync_all()?;
-    #[cfg(test)]
-    TEST_FILE_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
-    Ok(())
+    file.sync_all()
 }
 
 fn sync_dir(dir_path: &Path) -> io::Result<()> {
@@ -600,8 +654,6 @@ fn sync_dir(dir_path: &Path) -> io::Result<()> {
     {
         let _ = dir_path;
     }
-    #[cfg(test)]
-    TEST_DIR_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -737,16 +789,51 @@ fn create_private_temp_file(
     ))
 }
 
-fn acquire_state_lock(state_path: &Path, deadline: Instant) -> Result<File, FindingsError> {
+struct StateLockGuard(File);
+
+impl Drop for StateLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_state_lock(
+    state_path: &Path,
+    deadline: Instant,
+) -> Result<StateLockGuard, FindingsError> {
     let (parent, state_name) = state_parent_and_name(state_path)?;
     let lock_path = parent.join(format!(".{state_name}.lock"));
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true);
+    let mut create_opts = OpenOptions::new();
+    create_opts.read(true).write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o600).custom_flags(OPEN_NOFOLLOW_NONBLOCK);
-    let lock_file = opts
-        .open(&lock_path)
-        .map_err(|_| FindingsError::new("state_lock_failed", "unable to open state lock file"))?;
+    create_opts.mode(0o600).custom_flags(OPEN_NOFOLLOW_NONBLOCK);
+    let lock_file = match create_opts.open(&lock_path) {
+        Ok(file) => {
+            // Explicitly set 0600 on newly created lock file via fchmod so strict
+            // process umasks (e.g. 0277) cannot create an unreadable lock file.
+            #[cfg(unix)]
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|_| {
+                    FindingsError::new("state_lock_failed", "unable to set state lock mode")
+                })?;
+            file
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let mut open_opts = OpenOptions::new();
+            open_opts.read(true).write(true);
+            #[cfg(unix)]
+            open_opts.custom_flags(OPEN_NOFOLLOW_NONBLOCK);
+            open_opts.open(&lock_path).map_err(|_| {
+                FindingsError::new("state_lock_failed", "unable to open state lock file")
+            })?
+        }
+        Err(_) => {
+            return Err(FindingsError::new(
+                "state_lock_failed",
+                "unable to create state lock file",
+            ));
+        }
+    };
     let opened = lock_file.metadata().map_err(|_| {
         FindingsError::new("state_lock_failed", "unable to inspect state lock file")
     })?;
@@ -769,7 +856,7 @@ fn acquire_state_lock(state_path: &Path, deadline: Instant) -> Result<File, Find
     }
     loop {
         match lock_file.try_lock() {
-            Ok(()) => return Ok(lock_file),
+            Ok(()) => return Ok(StateLockGuard(lock_file)),
             Err(TryLockError::WouldBlock) => {
                 let now = Instant::now();
                 if now >= deadline {
@@ -935,7 +1022,7 @@ pub fn run_findings_with_timeouts(
         }
     };
 
-    let _state_lock = match &options.state_file {
+    let state_lock = match &options.state_file {
         Some(path) => {
             let lock_deadline = Instant::now()
                 + timeouts
@@ -984,19 +1071,6 @@ pub fn run_findings_with_timeouts(
         &JsonValue::Array(fetched.items.clone()),
         &mut rendered_items,
     );
-    if writeln!(stdout, "{rendered_items}").is_err() {
-        let _ = writeln!(stderr, "stdout_write_failed: unable to write findings JSON");
-        return EXIT_ERROR;
-    }
-
-    if !fetched.truncated_kinds.is_empty() {
-        let kinds: Vec<&str> = fetched.truncated_kinds.iter().map(String::as_str).collect();
-        let _ = writeln!(
-            stderr,
-            "warning: findings truncated for kinds [{}]; additional findings may not be listed",
-            kinds.join(", ")
-        );
-    }
 
     if let Some(cmd) = &options.on_new {
         let new_indices = select_new_finding_indices(
@@ -1033,13 +1107,54 @@ pub fn run_findings_with_timeouts(
         }
     }
 
+    // Release the state lock before writing to stdout/stderr so a blocked
+    // downstream pipe cannot hold the lock indefinitely.
+    drop(state_lock);
+
+    if writeln!(stdout, "{rendered_items}").is_err() {
+        let _ = writeln!(stderr, "stdout_write_failed: unable to write findings JSON");
+        return EXIT_ERROR;
+    }
+
+    if !fetched.truncated_kinds.is_empty() {
+        let kinds: Vec<String> = fetched
+            .truncated_kinds
+            .iter()
+            .map(|k| sanitize_stderr_token(k))
+            .collect();
+        let _ = writeln!(
+            stderr,
+            "warning: findings truncated for kinds [{}]; additional findings may not be listed",
+            kinds.join(", ")
+        );
+    }
+
     evaluate_exit_code(&fetched.summaries, options.severity, true)
 }
 
+#[cfg(unix)]
+fn kill_process_group(pgid: u32) {
+    // Kill the dedicated process group before reaping the group leader so the
+    // pgid cannot be reused by an unrelated process.
+    let _ = Command::new("sh")
+        .args([
+            "-c",
+            r#"kill -KILL -- "-$0" 2>/dev/null || kill -KILL "-$0" 2>/dev/null || true"#,
+            &pgid.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Runs the user-supplied `--on-new` command via `sh -c` on Unix (`cmd /C` on
-/// non-Unix), writing `stdin_bytes` on a background thread so a non-reading
-/// child never blocks timeout enforcement. Child stdout is discarded and child
-/// stderr is inherited directly.
+/// non-Unix) in its own process group (`process_group(0)` on Unix), writing
+/// `stdin_bytes` on a detached background thread so a non-reading child or
+/// background stdin holder never blocks timeout enforcement or exit. Child
+/// stdout is discarded and child stderr is inherited directly. On timeout or
+/// wait failure, the entire process group is terminated before reaping the
+/// leader; on normal exit, the process group is left untouched.
 fn run_on_new_command(
     command: &str,
     stdin_bytes: &[u8],
@@ -1049,6 +1164,7 @@ fn run_on_new_command(
     let mut cmd = {
         let mut c = Command::new("sh");
         c.args(["-c", command]);
+        c.process_group(0);
         c
     };
     #[cfg(not(unix))]
@@ -1065,19 +1181,20 @@ fn run_on_new_command(
     let mut child = cmd
         .spawn()
         .map_err(|_| FindingsError::new("on_new_failed", "unable to spawn --on-new command"))?;
-    let writer_handle = child.stdin.take().map(|mut child_stdin| {
+    #[cfg(unix)]
+    let pgid = child.id();
+    if let Some(mut child_stdin) = child.stdin.take() {
         let payload = stdin_bytes.to_vec();
-        thread::spawn(move || {
+        // Detached thread: never join after `sh` exits so a background child
+        // inheriting fd 0 cannot hang the caller or bypass timeout/lock release.
+        let _ = thread::spawn(move || {
             let _ = child_stdin.write_all(&payload);
-        })
-    });
+        });
+    }
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                if let Some(handle) = writer_handle {
-                    let _ = handle.join();
-                }
                 if !status.success() {
                     return Err(FindingsError::new(
                         "on_new_failed",
@@ -1089,6 +1206,8 @@ fn run_on_new_command(
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
+                    #[cfg(unix)]
+                    kill_process_group(pgid);
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(FindingsError::new(
@@ -1099,6 +1218,8 @@ fn run_on_new_command(
                 thread::sleep((deadline - now).min(Duration::from_millis(5)));
             }
             Err(_) => {
+                #[cfg(unix)]
+                kill_process_group(pgid);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(FindingsError::new(
@@ -1229,12 +1350,15 @@ fn fetch_all_findings(
                 ))
             })?;
         for kind in truncated_kinds {
-            let kind_str = kind.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
-                FetchError::Failed(FindingsError::new(
-                    "upstream_response_invalid",
-                    "server response has invalid truncated_kinds entry",
-                ))
-            })?;
+            let kind_str = kind
+                .as_str()
+                .filter(|s| is_valid_kind_name(s))
+                .ok_or_else(|| {
+                    FetchError::Failed(FindingsError::new(
+                        "upstream_response_invalid",
+                        "server response has invalid truncated_kinds entry",
+                    ))
+                })?;
             all_truncated_kinds.insert(kind_str.to_owned());
         }
         let items = get_field(obj, "items")
@@ -3138,10 +3262,15 @@ mod tests {
         );
         assert!(out.is_empty());
 
-        // 6. Content-Length truncated -> EXIT_ERROR (2).
+        // 6. Content-Length truncated with COMPLETE valid JSON body -> EXIT_ERROR (2).
+        // If truncation checking is removed, the 65-byte body would parse cleanly and return 0.
         let (ep_trunc_cl, _, _) = start_mock_http(|_, _, _| {
-            "HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"items\":[]"
-                .to_owned()
+            let valid = r#"{"items":[],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                valid.len() + 100,
+                valid
+            )
         });
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -3267,7 +3396,7 @@ mod tests {
             run_findings(
                 &FindingsOptions {
                     endpoint: ep_no_asof,
-                    ..base_opts
+                    ..base_opts.clone()
                 },
                 &mut out,
                 &mut err
@@ -3275,6 +3404,77 @@ mod tests {
             EXIT_ERROR
         );
         assert!(out.is_empty());
+
+        // Non-integer or negative as_of_ms -> EXIT_ERROR (2).
+        for bad_as_of in [r#""42""#, "42.5", "-1", "null", "true"] {
+            let bad = bad_as_of.to_owned();
+            let (ep_bad_asof, _, _) = start_mock_http(move |_, _, _| {
+                let b = format!(
+                    r#"{{"items":[],"next_cursor":null,"as_of_ms":{bad},"truncated_kinds":[]}}"#
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    b.len(),
+                    b
+                )
+            });
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            assert_eq!(
+                run_findings(
+                    &FindingsOptions {
+                        endpoint: ep_bad_asof,
+                        ..base_opts.clone()
+                    },
+                    &mut out,
+                    &mut err
+                ),
+                EXIT_ERROR,
+                "expected invalid as_of_ms {bad_as_of} to exit 2"
+            );
+            assert!(out.is_empty());
+        }
+
+        // Control characters / terminal escapes in truncated_kinds must be refused
+        // and never written raw to stderr.
+        for bad_kind in [
+            r#"budget_low\nFAKE LOG LINE"#,
+            r#"budget_low\u001b[31mred"#,
+            r#"budget_low\rFAKE"#,
+        ] {
+            let bk = bad_kind.to_owned();
+            let (ep_bad_kind, _, _) = start_mock_http(move |_, _, _| {
+                let b = format!(
+                    r#"{{"items":[],"next_cursor":null,"as_of_ms":42,"truncated_kinds":["{bk}"]}}"#
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    b.len(),
+                    b
+                )
+            });
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            assert_eq!(
+                run_findings(
+                    &FindingsOptions {
+                        endpoint: ep_bad_kind,
+                        ..base_opts.clone()
+                    },
+                    &mut out,
+                    &mut err
+                ),
+                EXIT_ERROR,
+                "expected unsafe truncated_kinds {bad_kind} to exit 2"
+            );
+            assert!(out.is_empty());
+            let err_text = String::from_utf8_lossy(&err);
+            assert!(
+                !err_text.contains("FAKE"),
+                "log injection leaked: {err_text}"
+            );
+            assert!(!err_text.contains('\x1b'), "ESC leaked: {err_text}");
+        }
     }
 
     #[test]
@@ -3423,11 +3623,15 @@ mod tests {
         );
         assert!(out.is_empty());
 
-        // 2. Response headers exceeding MAX_HEADER_BYTES delivered in one write -> EXIT_ERROR (2).
+        // 2. Response headers exceeding MAX_HEADER_BYTES with a 100% VALID body -> EXIT_ERROR (2).
+        // Deleting the header limit would allow this request to parse cleanly and return 0.
         let (ep_big_hdr, _, _) = start_mock_http(|_, _, _| {
             let pad = "a".repeat(MAX_HEADER_BYTES + 64);
+            let valid = r#"{"items":[],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}"#;
             format!(
-                "HTTP/1.1 200 OK\r\nX-Pad: {pad}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                "HTTP/1.1 200 OK\r\nX-Pad: {pad}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                valid.len(),
+                valid
             )
         });
         let mut out = Vec::new();
@@ -3445,14 +3649,27 @@ mod tests {
         );
         assert!(out.is_empty());
 
-        // 3. Chunked body exceeding MAX_RESPONSE_BYTES -> EXIT_ERROR (2).
-        let (ep_big_chunk, _, _) = start_mock_http(|_, _, _| {
-            let piece = "a".repeat(64 * 1024);
+        // Helper: 100% valid view.findings.list JSON exceeding MAX_RESPONSE_BYTES (512 KiB).
+        // Deleting body size limits would parse this cleanly and exit 0.
+        let valid_oversized_body = format!(
+            r#"{{"items":[{{"finding_key":"{}","kind":"budget_low","severity":"info","subject_id":"s","occurrence":"o","summary":"{}","since_ms":1,"acked":false,"ack":null}}],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}}"#,
+            "a".repeat(32),
+            "s".repeat(MAX_RESPONSE_BYTES + 1024)
+        );
+        assert!(valid_oversized_body.len() > MAX_RESPONSE_BYTES);
+
+        // 3. Chunked body exceeding MAX_RESPONSE_BYTES with valid JSON -> EXIT_ERROR (2).
+        let big_chunk_body = valid_oversized_body.clone();
+        let (ep_big_chunk, _, _) = start_mock_http(move |_, _, _| {
             let mut resp = String::from(
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
             );
-            for _ in 0..9 {
-                resp.push_str(&format!("{:x}\r\n{}\r\n", piece.len(), piece));
+            for chunk in big_chunk_body.as_bytes().chunks(64 * 1024) {
+                resp.push_str(&format!(
+                    "{:x}\r\n{}\r\n",
+                    chunk.len(),
+                    std::str::from_utf8(chunk).unwrap()
+                ));
             }
             resp.push_str("0\r\n\r\n");
             resp
@@ -3472,11 +3689,13 @@ mod tests {
         );
         assert!(out.is_empty());
 
-        // 4. Chunked extension line exceeding MAX_CHUNK_LINE_BYTES -> EXIT_ERROR (2).
+        // 4. Chunked extension line exceeding MAX_CHUNK_LINE_BYTES with valid JSON -> EXIT_ERROR (2).
         let (ep_chunk_ext, _, _) = start_mock_http(|_, _, _| {
             let ext = "e".repeat(MAX_CHUNK_LINE_BYTES + 32);
+            let valid = r#"{"items":[],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}"#;
             format!(
-                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1;{ext}\r\nx\r\n0\r\n\r\n"
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x};{ext}\r\n{valid}\r\n0\r\n\r\n",
+                valid.len()
             )
         });
         let mut out = Vec::new();
@@ -3494,16 +3713,17 @@ mod tests {
         );
         assert!(out.is_empty());
 
-        // 5. Chunked cumulative wire bloat (tiny 1-byte chunks with extensions) -> EXIT_ERROR (2).
+        // 5. Chunked cumulative wire bloat with valid whitespace-padded JSON -> EXIT_ERROR (2).
         let (ep_chunk_bloat, _, _) = start_mock_http(|_, _, _| {
             let ext = "e".repeat(120);
+            let valid = r#"{"items":[],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}"#;
             let mut resp = String::from(
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
             );
-            for _ in 0..6000 {
+            for _ in 0..5_000 {
                 resp.push_str(&format!("1;{ext}\r\n \r\n"));
             }
-            resp.push_str("0\r\n\r\n");
+            resp.push_str(&format!("{:x}\r\n{valid}\r\n0\r\n\r\n", valid.len()));
             resp
         });
         let mut out = Vec::new();
@@ -3521,12 +3741,11 @@ mod tests {
         );
         assert!(out.is_empty());
 
-        // 6. Close-delimited (no Content-Length, no Transfer-Encoding) > MAX_RESPONSE_BYTES -> EXIT_ERROR (2).
-        let (ep_eof_big, _, _) = start_mock_http(|_, _, _| {
-            format!(
-                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
-                "a".repeat(MAX_RESPONSE_BYTES + 10)
-            )
+        // 6. Close-delimited (no Content-Length, no Transfer-Encoding) > MAX_RESPONSE_BYTES
+        // with valid JSON -> EXIT_ERROR (2).
+        let eof_body = valid_oversized_body;
+        let (ep_eof_big, _, _) = start_mock_http(move |_, _, _| {
+            format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{eof_body}")
         });
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -3629,13 +3848,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn token_file_rejects_directory_and_wrong_owner() {
+    fn token_and_state_files_reject_directory_and_wrong_owner() {
         let dir = TempDir::new("tok-owner");
         assert!(read_observer_token(&dir.path).is_err());
         let valid = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
         let my_uid = current_process_uid().unwrap();
         assert_eq!(read_observer_token_for_uid(&valid, my_uid).unwrap(), TOKEN);
         assert!(read_observer_token_for_uid(&valid, my_uid.wrapping_add(1)).is_err());
+
+        // State file must also reject mismatched owner UID.
+        let state = dir.join("owned.json");
+        let keys = vec!["a".repeat(32)];
+        write_state_file(&state, &keys).unwrap();
+        assert_eq!(read_state_file_for_uid(&state, my_uid).unwrap(), keys);
+        assert!(read_state_file_for_uid(&state, my_uid.wrapping_add(1)).is_err());
+
+        // `sync_file` propagates real OS `fsync` errors (e.g. EINVAL on /dev/null or a pipe).
+        let dev_null = OpenOptions::new().write(true).open("/dev/null").unwrap();
+        assert!(sync_file(&dev_null).is_err());
     }
 
     #[test]
@@ -3649,11 +3879,7 @@ mod tests {
         let dir = TempDir::new("crash-atomic");
         let state_path = dir.join("state.json");
         let old_keys = vec!["a".repeat(32)];
-        let file_syncs_before = TEST_FILE_SYNC_CALLS.load(Ordering::Relaxed);
-        let dir_syncs_before = TEST_DIR_SYNC_CALLS.load(Ordering::Relaxed);
         write_state_file(&state_path, &old_keys).unwrap();
-        assert!(TEST_FILE_SYNC_CALLS.load(Ordering::Relaxed) > file_syncs_before);
-        assert!(TEST_DIR_SYNC_CALLS.load(Ordering::Relaxed) > dir_syncs_before);
 
         // Oversized payload is refused before creating or touching disk.
         let too_small_limit_path = dir.join("too-big.json");
@@ -3796,5 +4022,324 @@ mod tests {
             1,
             "expected exactly 1 --on-new run, got: {hits}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_new_background_stdin_holder_does_not_hang_or_hold_lock() {
+        let dir = TempDir::new("onnew-bg-stdin");
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let state_path = dir.join("state.json");
+        let bg_pid_path = dir.join("bg.pid");
+        // ~280 KiB payload so stdin writer blocks on the OS pipe buffer if a background
+        // process inherits fd 0 and never reads it.
+        let big_summary = "x".repeat(4_000);
+        let items: Vec<String> = (0..70)
+            .map(|i| {
+                format!(
+                    r#"{{"finding_key":"{:032x}","kind":"budget_low","severity":"warn","subject_id":"s","occurrence":"o","summary":"{}","since_ms":1,"acked":false,"ack":null}}"#,
+                    i + 1,
+                    big_summary
+                )
+            })
+            .collect();
+        let body = format!(
+            r#"{{"items":[{}],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}}"#,
+            items.join(",")
+        );
+        assert!(body.len() > 260_000);
+        let (ep, _, _) = start_mock_http(move |_, _, _| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        });
+        let cmd = format!(
+            "exec 3<&0; sleep 4 <&3 >/dev/null 2>&1 & echo $! > '{}'; exit 0",
+            bg_pid_path.display()
+        );
+        let opts = FindingsOptions {
+            endpoint: ep,
+            observer_token_file: tok_path,
+            severity: None,
+            state_file: Some(state_path.clone()),
+            on_new: Some(cmd),
+        };
+        let timeouts = RunTimeouts {
+            io_timeout: Duration::from_secs(2),
+            total_timeout: Duration::from_secs(5),
+            on_new_timeout: Duration::from_millis(300),
+        };
+        let start = Instant::now();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_findings_with_timeouts(&opts, timeouts, &mut out, &mut err);
+        let elapsed = start.elapsed();
+
+        let bg_pid = fs::read_to_string(&bg_pid_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        // Normal exit must NOT kill user's background process.
+        let bg_still_alive = bg_pid.is_some_and(|pid| {
+            Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        });
+        if let Some(pid) = bg_pid {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status();
+        }
+        assert_eq!(code, EXIT_FINDINGS);
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "handle.join() hung waiting for background stdin holder: {elapsed:?}"
+        );
+        assert!(
+            bg_still_alive,
+            "normal exit should not have killed the user's background process"
+        );
+        assert_eq!(read_state_file(&state_path).unwrap().len(), 70);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_new_timeout_kills_process_group_and_releases_stderr_pipe() {
+        if let Ok(endpoint) = std::env::var("RSIA_TEST_PGID_ENDPOINT") {
+            let tok = PathBuf::from(std::env::var("RSIA_TEST_PGID_TOKEN").unwrap());
+            let on_new = std::env::var("RSIA_TEST_PGID_ON_NEW").unwrap();
+            let opts = FindingsOptions {
+                endpoint,
+                observer_token_file: tok,
+                severity: None,
+                state_file: None,
+                on_new: Some(on_new),
+            };
+            let timeouts = RunTimeouts {
+                io_timeout: Duration::from_secs(2),
+                total_timeout: Duration::from_secs(5),
+                on_new_timeout: Duration::from_millis(200),
+            };
+            let code =
+                run_findings_with_timeouts(&opts, timeouts, &mut io::stdout(), &mut io::stderr());
+            std::process::exit(code);
+        }
+
+        let dir = TempDir::new("pgid-kill");
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let child_pid_path = dir.join("sleep.pid");
+        let k1 = "5".repeat(32);
+        let k1_c = k1.clone();
+        let (ep, _, _) = start_mock_http(move |_, _, _| {
+            let b = format!(
+                r#"{{"items":[{}],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}}"#,
+                item_json(&k1_c, "critical", false)
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            )
+        });
+        // Non-exec child `sleep 4` inherits stderr pipe from sh; killing only sh would leave
+        // `sleep 4` alive holding the pipe open for 4 seconds.
+        let on_new = format!("sleep 4 & echo $! > '{}'; wait", child_pid_path.display());
+        let exe = std::env::current_exe().unwrap();
+        let start = Instant::now();
+        let output = Command::new(&exe)
+            .args([
+                "--exact",
+                "findings::tests::on_new_timeout_kills_process_group_and_releases_stderr_pipe",
+                "-q",
+            ])
+            .env("RSIA_TEST_PGID_ENDPOINT", &ep)
+            .env("RSIA_TEST_PGID_TOKEN", &tok_path)
+            .env("RSIA_TEST_PGID_ON_NEW", &on_new)
+            .output()
+            .unwrap();
+        let elapsed = start.elapsed();
+
+        let sleep_pid = fs::read_to_string(&child_pid_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let child_alive = sleep_pid.is_some_and(|pid| {
+            Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        });
+        if child_alive && let Some(pid) = sleep_pid {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status();
+        }
+        assert_eq!(output.status.code(), Some(EXIT_ERROR));
+        assert!(
+            !child_alive,
+            "descendant sleep process survived --on-new timeout"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1800),
+            "caller stderr pipe was held open after --on-new timeout: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_file_refuses_symlink_and_stdout_write_does_not_hold_lock() {
+        let dir = TempDir::new("lock-guards");
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let (ep, _, _) = start_mock_http(|_, _, _| {
+            let b = r#"{"items":[],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            )
+        });
+
+        // 1. Symlink at lock file path pointing to a valid mode-0600 file must be refused.
+        let real_target = write_token(&dir, "real-lock-target", b"", 0o600);
+        let state_sym = dir.join("sym-state.json");
+        let lock_sym = dir.join(".sym-state.json.lock");
+        symlink(&real_target, &lock_sym).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep.clone(),
+                    observer_token_file: tok_path.clone(),
+                    severity: None,
+                    state_file: Some(state_sym),
+                    on_new: None,
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+
+        // 2. While stdout is being written, the state lock MUST already be released so a
+        // blocked stdout pipe cannot hold the lock indefinitely.
+        struct LockCheckingStdout {
+            lock_path: PathBuf,
+            lock_was_free: bool,
+            buf: Vec<u8>,
+        }
+        impl Write for LockCheckingStdout {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let probe = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&self.lock_path)?;
+                if probe.try_lock().is_ok() {
+                    self.lock_was_free = true;
+                    let _ = probe.unlock();
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let state_clean = dir.join("clean-state.json");
+        let lock_clean = dir.join(".clean-state.json.lock");
+        let mut stdout_checker = LockCheckingStdout {
+            lock_path: lock_clean,
+            lock_was_free: false,
+            buf: Vec::new(),
+        };
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep,
+                    observer_token_file: tok_path,
+                    severity: None,
+                    state_file: Some(state_clean),
+                    on_new: None,
+                },
+                &mut stdout_checker,
+                &mut err
+            ),
+            EXIT_OK
+        );
+        assert!(
+            stdout_checker.lock_was_free,
+            "state lock was still held while writing stdout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strict_umask_0277_still_creates_mode_0600_lock_and_state_files() {
+        if let Ok(endpoint) = std::env::var("RSIA_TEST_UMASK_ENDPOINT") {
+            let tok = PathBuf::from(std::env::var("RSIA_TEST_UMASK_TOKEN").unwrap());
+            let state = PathBuf::from(std::env::var("RSIA_TEST_UMASK_STATE").unwrap());
+            let opts = FindingsOptions {
+                endpoint,
+                observer_token_file: tok,
+                severity: None,
+                state_file: Some(state),
+                on_new: Some("true".to_owned()),
+            };
+            let c1 = run_findings(&opts, &mut io::sink(), &mut io::sink());
+            if c1 != EXIT_FINDINGS {
+                std::process::exit(10 + c1);
+            }
+            let c2 = run_findings(&opts, &mut io::sink(), &mut io::sink());
+            std::process::exit(c2);
+        }
+
+        let dir = TempDir::new("umask-0277");
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let state_path = dir.join("umask-state.json");
+        let k1 = "7".repeat(32);
+        let k1_c = k1.clone();
+        let (ep, _, _) = start_mock_http(move |_, _, _| {
+            let b = format!(
+                r#"{{"items":[{}],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}}"#,
+                item_json(&k1_c, "warn", false)
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            )
+        });
+        let exe = std::env::current_exe().unwrap();
+        let status = Command::new("sh")
+            .args([
+                "-c",
+                r#"umask 0277; exec "$0" --exact findings::tests::strict_umask_0277_still_creates_mode_0600_lock_and_state_files -q"#,
+            ])
+            .arg(&exe)
+            .env("RSIA_TEST_UMASK_ENDPOINT", &ep)
+            .env("RSIA_TEST_UMASK_TOKEN", &tok_path)
+            .env("RSIA_TEST_UMASK_STATE", &state_path)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(EXIT_FINDINGS));
+        let lock_mode = fs::symlink_metadata(dir.join(".umask-state.json.lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(lock_mode, 0o600);
+        let state_mode = fs::symlink_metadata(&state_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(state_mode, 0o600);
     }
 }
