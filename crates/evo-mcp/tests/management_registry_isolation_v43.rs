@@ -25,12 +25,12 @@ fn actual_router_output_is_exactly_the_four_model_tools() {
     assert_eq!(model_tools(), &MODEL_TOOLS[..]);
 }
 
-/// C/V100.a: the management catalog (75) and the model tools never intersect;
+/// C/V100.a: the management catalog (109) and the model tools never intersect;
 /// management names never appear in any tool descriptor.
 #[test]
 fn management_catalog_is_disjoint_from_model_tools() {
     let all = management_registry::all_names();
-    assert_eq!(all.len(), 75);
+    assert_eq!(all.len(), 109);
     for &name in all {
         assert!(
             !MODEL_TOOLS.contains(&name),
@@ -57,7 +57,7 @@ fn management_catalog_is_disjoint_from_model_tools() {
 /// else — including near misses and control-family wildcards — is an unknown
 /// model tool, never silently allowed.
 #[test]
-fn reject_if_admin_refuses_all_73_registered_names_only() {
+fn reject_if_admin_refuses_all_109_registered_names_only() {
     for &name in management_registry::all_names() {
         let error = reject_if_admin(name).unwrap_err();
         assert!(
@@ -89,10 +89,11 @@ fn reject_if_admin_refuses_all_73_registered_names_only() {
 #[test]
 fn admin_ops_is_the_dispatch_projection_and_excludes_formal_and_offline() {
     assert_eq!(admin_ops(), management_registry::dispatch_names());
-    assert_eq!(admin_ops().len(), 61);
+    assert_eq!(admin_ops().len(), 91);
     for &name in management_registry::formal_names()
         .iter()
         .chain(management_registry::offline_names().iter())
+        .chain(management_registry::health_names().iter())
     {
         assert!(!admin_ops().contains(&name), "{name}");
     }

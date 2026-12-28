@@ -51,6 +51,10 @@ jobs:
       - name: Dependency primary evidence
         id: dependency_primary
         run: python3 scripts/check_dependency_register.py
+      - name: Private draft references
+        run: python3 scripts/check_private_refs.py
+      - name: Phase-2 pin manifest
+        run: python3 scripts/check_plan2_manifest.py
       - name: Format check
         id: format
         continue-on-error: true

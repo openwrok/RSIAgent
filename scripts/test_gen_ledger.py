@@ -1,4 +1,4 @@
-"""Unit tests for deterministic machine ledger generation & drift checks (01 §2.2.1)."""
+"""Unit tests for deterministic machine ledger generation & drift checks (plan2:D-91)."""
 from __future__ import annotations
 
 import json

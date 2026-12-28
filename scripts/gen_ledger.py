@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic machine-generated ledger for Stage A-0a (01 §2.2.1).
+"""Deterministic machine-generated ledger for Stage A-0a (plan2:D-91).
 
 Human edits live exclusively in `governance/decisions.toml`.
 This script deterministically generates:
@@ -21,6 +21,8 @@ import sys
 import tomllib
 from pathlib import Path
 from typing import Any
+
+import plan2_manifest_lib as plan2
 
 LEDGER_SCHEMA = "rsia.generated_ledger.v1"
 DECISIONS_SCHEMA = "rsia.governance_decisions.v1"
@@ -346,7 +348,7 @@ def build_ledger(repo_root: Path) -> dict[str, Any]:
 
     v121_v123 = [v for v in v_items if v["id"] in {"V121", "V122", "V123"}]
 
-    return {
+    ledger = {
         "schema_version": LEDGER_SCHEMA,
         "machine_states": list(MACHINE_STATES),
         "release": release,
@@ -377,6 +379,48 @@ def build_ledger(repo_root: Path) -> dict[str, Any]:
         "v121_v123": v121_v123,
         "e_tasks": e_tasks,
     }
+    pin = _load_plan2(repo_root)
+    if pin is not None:
+        ledger["phase2"] = pin
+    return ledger
+
+
+def _load_plan2(repo_root: Path) -> dict[str, Any] | None:
+    """The phase-2 pin (plan2:D-91), absent before the binding change adds it."""
+    path = repo_root / plan2.MANIFEST_PATH
+    if not path.is_file():
+        return None
+    raw = path.read_bytes()
+    try:
+        manifest = plan2.parse_json(raw)
+        plan2.check_format(manifest)
+    except plan2.ManifestError as error:
+        raise LedgerError(f"invalid {plan2.MANIFEST_PATH}: {error}") from error
+    return {
+        "manifest_sha256": _sha256_bytes(raw),
+        "plan2_version": manifest["plan2_version"],
+        "v47_sha256": manifest["v47_sha256"],
+        "review_level": manifest["review"]["level"],
+        "files": manifest["files"],
+        "clause_index": manifest["clauses"],
+    }
+
+
+def render_plan2(pin: dict[str, Any]) -> list[str]:
+    lines = [
+        "",
+        f"## 8. Phase-2 Plan Pin (`{plan2.MANIFEST_PATH}`)",
+        "",
+        "| Field | Value |",
+        "| --- | --- |",
+    ]
+    for key in ("plan2_version", "review_level", "manifest_sha256", "v47_sha256"):
+        lines.append(f"| `{key}` | `{pin[key]}` |")
+    for entry in pin["files"]:
+        lines.append(f"| `{entry['name']}` | `{entry['sha256']}` ({entry['bytes']} bytes) |")
+    lines.extend(["", "## 9. Phase-2 Clause Index", "", "| ID | File | Definition SHA-256 |", "| --- | --- | --- |"])
+    lines.extend(f"| `{c['id']}` | `{c['file']}` | `{c['sha256']}` |" for c in pin["clause_index"])
+    return lines
 
 
 def render_json(ledger: dict[str, Any]) -> str:
@@ -489,6 +533,9 @@ def render_markdown(ledger: dict[str, Any]) -> str:
         lines.append(
             f"| `{e['id']}` | `{e['state']}` | `{e['support_scope_status']}` | {e['active_evidence_count']} |"
         )
+
+    if "phase2" in ledger:
+        lines.extend(render_plan2(ledger["phase2"]))
 
     lines.append("")
     return "\n".join(lines)

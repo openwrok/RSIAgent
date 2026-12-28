@@ -1,10 +1,10 @@
 //! AG-136 engine boundary controls (plan §6.1.2 L726–774, V100.a L2215).
 //!
-//! The registry projection widens `admin_ops` to the 61 dispatch names, and
+//! The registry projection widens `admin_ops` to the 91 dispatch names, and
 //! `classify` consumes it. These tests pin the boundary the card requires:
 //! newly registered dispatch names classify as Admin but stay fail-closed at
 //! the dispatcher's unchanged unknown-operation default with zero writes; the
-//! formal 13 and offline 1 never enter `admin_ops` or classify Admin; the old
+//! formal 14 and offline 3 never enter `admin_ops` or classify Admin; the old
 //! seven handlers keep their real role guards; and `control.review` never
 //! becomes a management job through `submit`.
 use evo_core::contract::admin_ops;
@@ -36,10 +36,10 @@ fn classify_projects_every_registered_dispatch_name_to_the_admin_surface() {
             "{name} must classify Admin on this head"
         );
     }
-    // A (core side): admin_ops is exactly the 61-name dispatch projection and
+    // A (core side): admin_ops is exactly the 91-name dispatch projection and
     // contains the consolidation pair the parent lacked.
     assert_eq!(admin_ops(), management_registry::dispatch_names());
-    assert_eq!(admin_ops().len(), 61);
+    assert_eq!(admin_ops().len(), 91);
     assert!(admin_ops().contains(&"consolidation.trigger"));
     assert!(admin_ops().contains(&"consolidation.run"));
     assert!(admin_ops().contains(&REVIEW_OPERATION));
@@ -48,7 +48,7 @@ fn classify_projects_every_registered_dispatch_name_to_the_admin_surface() {
     }
 }
 
-/// C: the formal 13 and offline 1 are neither admin_ops nor classify Admin,
+/// C: the formal 14 and offline 3 are neither admin_ops nor classify Admin,
 /// and off-table dynamic names stay unknown.
 #[test]
 fn formal_and_offline_names_never_enter_admin_ops_or_classify() {
@@ -56,7 +56,7 @@ fn formal_and_offline_names_never_enter_admin_ops_or_classify() {
         assert!(!admin_ops().contains(&name), "{name}");
         assert!(classify(name).is_err(), "{name}");
     }
-    assert_eq!(management_registry::formal_names().len(), 13);
+    assert_eq!(management_registry::formal_names().len(), 14);
     for name in ["formal.execute", "formal.grade", "restore"] {
         assert!(!admin_ops().contains(&name), "{name}");
         let error = classify(name).unwrap_err();
@@ -235,6 +235,7 @@ async fn submit_stays_fail_closed_with_zero_writes_for_registered_but_unimplemen
                 // drift-only range: its Host entry and same-session registered
                 // control source are not implemented here.
                 ("monitoring.environment.record", _) => "management_operation_not_wired",
+                _ if entry.plan2_clause.is_some() => "management_operation_not_wired",
                 (_, ExecutionKind::AsyncJob) => "management_operation_not_wired",
                 _ => "management operation requires dedicated route",
             }),
@@ -255,11 +256,12 @@ async fn submit_stays_fail_closed_with_zero_writes_for_registered_but_unimplemen
         "zero writes"
     );
 
-    // The formal 13 and restore also fail closed through the dispatcher path
+    // The formal, offline and health names also fail closed through the dispatcher path
     // (they are not classify Admin, so management submit refuses their plane).
     for &name in management_registry::formal_names()
         .iter()
         .chain(management_registry::offline_names().iter())
+        .chain(management_registry::health_names().iter())
     {
         let error = dispatcher
             .submit(&admin, name, json!({"request_key": "boundary"}))
@@ -417,17 +419,74 @@ async fn the_old_seven_handlers_keep_their_real_role_guards() {
     );
 }
 
-/// The one sync view is registered as such, and nothing else claims that
-/// execution kind (E, engine-side syncview check).
+/// The one phase-1 sync view is registered as such; the only other holders of
+/// that execution kind are the phase-2 views and the health probe (E,
+/// engine-side syncview check).
 #[test]
-fn exactly_one_registered_operation_is_the_sync_readonly_view() {
+fn the_sync_readonly_views_are_review_the_views_and_health() {
     let views: Vec<_> = MANAGEMENT_CATALOG
         .iter()
         .filter(|entry| entry.execution == ExecutionKind::SyncReadonlyView)
         .collect();
-    assert_eq!(views.len(), 1);
-    assert_eq!(views[0].name, REVIEW_OPERATION);
-    assert_eq!(views[0].table_line, 841);
+    let phase1: Vec<_> = views
+        .iter()
+        .filter(|entry| entry.plan2_clause.is_none())
+        .collect();
+    assert_eq!(phase1.len(), 1);
+    assert_eq!(phase1[0].name, REVIEW_OPERATION);
+    assert_eq!(phase1[0].table_line, Some(845));
+    let phase2: Vec<_> = views
+        .iter()
+        .filter(|entry| entry.plan2_clause.is_some())
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(phase2.len(), 14);
+    assert!(
+        phase2
+            .iter()
+            .all(|name| name.starts_with("view.") || *name == "health.read")
+    );
+}
+
+/// The views check the role before reporting that they are not wired; every
+/// refusal leaves no row behind (plan2:A0A-10, plan2:AM-27).
+#[tokio::test]
+async fn unwired_views_refuse_agent_and_host_before_not_wired() {
+    let (_guard, store) = store().await;
+    let admin = Context::new("boundary", "admin", Role::Admin).unwrap();
+    let evaluator = Context::new("boundary", "evaluator", Role::Evaluator).unwrap();
+    let dispatcher =
+        ManagementDispatcher::new(store.clone(), vec![admin.clone(), evaluator.clone()]).unwrap();
+    let views: Vec<_> = MANAGEMENT_CATALOG
+        .iter()
+        .filter(|entry| entry.name.starts_with("view."))
+        .collect();
+    assert_eq!(views.len(), 13);
+    for entry in views {
+        for role in [Role::Agent, Role::Host] {
+            let caller = Context::new("boundary", "caller", role).unwrap();
+            let error = dispatcher
+                .submit(&caller, entry.name, json!({}))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::Forbidden),
+                "{}: {error:?}",
+                entry.name
+            );
+        }
+        for caller in [&admin, &evaluator] {
+            let error = dispatcher
+                .submit(caller, entry.name, json!({}))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, Error::Invalid(m) if m == "management_operation_not_wired"),
+                "{}: {error:?}",
+                entry.name
+            );
+        }
+    }
 }
 
 /// Positive control for the imported names: `import.register` and

@@ -1,4 +1,4 @@
-"""Unit tests for the transparent fail-closed RustSec vulnerability gate (Arbiter Ruling #6)."""
+"""Unit tests for the transparent fail-closed RustSec vulnerability gate (v4.7 §16.7)."""
 from __future__ import annotations
 
 import json

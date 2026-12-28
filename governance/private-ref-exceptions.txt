@@ -1,0 +1,3 @@
+# path<TAB>sha256 of the line<TAB>reason (plan2:A0A-09)
+docs/implementation-ledger.md	5201d9e1421845101c6b0c0c93af5da55beb34d6afc24507a60af281ee30a32f	v4.7 task E01 section numbers, matched by mistake
+reports/support-scope.json	32a76375afaa9d4ef33c0a9c35c99f7946bff39f46693c57abbcae4249903868	frozen record pinned by two checkers

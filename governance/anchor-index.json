@@ -1,0 +1,241 @@
+{
+  "schema": "rsia.anchor_index.v1",
+  "v47_sha256": "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df",
+  "rows": [
+    {
+      "line": 815,
+      "names": [
+        "experiment.register",
+        "evaluation.start",
+        "evaluation.status"
+      ]
+    },
+    {
+      "line": 816,
+      "names": [
+        "exploration.start",
+        "replay.run",
+        "meta.start"
+      ]
+    },
+    {
+      "line": 817,
+      "names": [
+        "curriculum.step"
+      ]
+    },
+    {
+      "line": 818,
+      "names": [
+        "job.status",
+        "job.cancel"
+      ]
+    },
+    {
+      "line": 819,
+      "names": [
+        "exploration.step"
+      ]
+    },
+    {
+      "line": 820,
+      "names": [
+        "optimization.step"
+      ]
+    },
+    {
+      "line": 821,
+      "names": [
+        "practice.register",
+        "practice.run",
+        "skill_group.run"
+      ]
+    },
+    {
+      "line": 822,
+      "names": [
+        "development.control.register"
+      ]
+    },
+    {
+      "line": 823,
+      "names": [
+        "development.probe_compose.enable",
+        "development.probe_compose.disable"
+      ]
+    },
+    {
+      "line": 824,
+      "names": [
+        "consolidation.trigger",
+        "consolidation.run"
+      ]
+    },
+    {
+      "line": 825,
+      "names": [
+        "curriculum.register",
+        "curriculum.record_cycle",
+        "curriculum.proposal",
+        "curriculum.select",
+        "curriculum.record_applied_asset"
+      ]
+    },
+    {
+      "line": 826,
+      "names": [
+        "monitoring.environment.record",
+        "monitoring.drift.record"
+      ]
+    },
+    {
+      "line": 827,
+      "names": [
+        "source.revoke",
+        "cleanup.continue"
+      ]
+    },
+    {
+      "line": 828,
+      "names": [
+        "budget.root.authorize",
+        "budget.stage_plan.bind",
+        "budget.calls.list_open",
+        "budget.call.reconcile"
+      ]
+    },
+    {
+      "line": 829,
+      "names": [
+        "host_surface.register"
+      ]
+    },
+    {
+      "line": 830,
+      "names": [
+        "import.register",
+        "import.execute"
+      ]
+    },
+    {
+      "line": 831,
+      "names": [
+        "asset.stage",
+        "asset.abort",
+        "asset.handoff",
+        "export.prepare",
+        "export.complete",
+        "export.abort",
+        "trace.export"
+      ]
+    },
+    {
+      "line": 832,
+      "names": [
+        "seed.install",
+        "seed.reset_stage"
+      ]
+    },
+    {
+      "line": 833,
+      "names": [
+        "replay_economics.register",
+        "replay_economics.start",
+        "replay_economics.status",
+        "replay_economics.cancel"
+      ]
+    },
+    {
+      "line": 834,
+      "names": [
+        "backup.create"
+      ]
+    },
+    {
+      "line": 835,
+      "names": [
+        "formal.host.bootstrap",
+        "formal.provider.register",
+        "formal.meter.register",
+        "evaluation.control.register"
+      ]
+    },
+    {
+      "line": 836,
+      "names": [
+        "release.approve",
+        "release.canary",
+        "release.activate",
+        "release.rollback"
+      ]
+    },
+    {
+      "line": 837,
+      "names": [
+        "formal.execute",
+        "formal.grade",
+        "formal.cost",
+        "formal.capture_cost",
+        "formal.finalize"
+      ]
+    },
+    {
+      "line": 838,
+      "names": [
+        "repair_template.register"
+      ]
+    },
+    {
+      "line": 839,
+      "names": [
+        "service.register"
+      ]
+    },
+    {
+      "line": 840,
+      "names": [
+        "direction_hint.register"
+      ]
+    },
+    {
+      "line": 841,
+      "names": [
+        "safe_baseline.register"
+      ]
+    },
+    {
+      "line": 842,
+      "names": [
+        "routing.preference.decide",
+        "routing.capability.review",
+        "diagnostic.resolve"
+      ]
+    },
+    {
+      "line": 843,
+      "names": [
+        "emergency.stop"
+      ]
+    },
+    {
+      "line": 844,
+      "names": [
+        "ticket.void",
+        "holdout.epoch.close",
+        "anchor.version.register"
+      ]
+    },
+    {
+      "line": 845,
+      "names": [
+        "control.review"
+      ]
+    },
+    {
+      "line": 846,
+      "names": [
+        "restore"
+      ]
+    }
+  ]
+}
