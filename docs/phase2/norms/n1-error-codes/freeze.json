@@ -2,8 +2,8 @@
   "task": "n1-error-codes",
   "source": {
     "spec_sha256": [
-      "21616345bede5a9bf3cd8189efd348c0fe17c645e84853bd3a9cc6be8122650f",
-      "8c2f52ff6c61dea925fc2a14c075bd55add90323346b3e812d6c4ec4bc31aa52"
+      "793fa2e7d53ccd52f8a9b826bd40c0de52c0c7a940a203f7329b7b808f60315f",
+      "9e798e562952a8dfb11630aba8d273ecde1a62fde2c903ce6d78c5e0e3611aae"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },

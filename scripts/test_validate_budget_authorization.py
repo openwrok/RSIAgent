@@ -4943,7 +4943,8 @@ VECTOR_NAMES = {
             meta_four_full_eight_ledger correction_first correction_price_digest_only
             wrong_one_neither_corrected_nor_read corrected_after_readout correction_not_adjacent
             correction_of_rerun correction_totals_count_corrected_one
-            abandoned_rerun_placeholder_then_next placeholder_b10_then_new_scope
+            abandoned_rerun_placeholder_then_next
+            abandoned_rerun_same_position_again placeholder_b10_then_new_scope
             placeholder_not_stopped
         """,
         "recheck": """
@@ -5020,12 +5021,6 @@ REFUSED_UNDER_ANOTHER_CHECK = {
     "original_search_part_differs": {"billing_scope_split_mismatch", "part_formula_mismatch"},
     "original_meta_item_differs": {"billing_scope_split_mismatch"},
 }
-
-# The pack accepts a second rerun of stream position 0 after the first one was
-# given up on a placeholder reading.  Each position is rerun at most once, and the
-# rule's own passing example is a rerun of another position: the pack is to be
-# corrected later.  The test asserts the refusal and runs the case on position 1.
-RERUN_OF_A_GIVEN_UP_POSITION = "abandoned_rerun_placeholder_then_next"
 
 # A correction may fix a wrong price snapshot digest.  The corrected file keeps its
 # own price fault, which is listed rather than fatal once a later file supersedes
@@ -5475,17 +5470,6 @@ class EngineSeriesVectorTests(_VectorCase):
         for case in self.cases("ledger-readout-prior.json", "cases"):
             with self.subTest(case=case["name"]):
                 expected = case["expected"]
-                if case["name"] == RERUN_OF_A_GIVEN_UP_POSITION:
-                    self.assertTrue(expected["accepted"])
-                    self.assertEqual(self.ledger_case(case)[0], {"supplement_stream_reused"})
-                    moved = json.loads(json.dumps(case))
-                    texts = moved["input"]["authorizations_utf8"]
-                    third = json.loads(texts[2])
-                    for item in third["billing_scopes"]:
-                        item["stream"] = 1
-                    texts[2] = json.dumps(third)
-                    self.assertEqual(self.ledger_case(moved)[0], set())
-                    continue
                 codes, report = self.ledger_case(case)
                 if case["name"] == CORRECTED_PRICE_DIGEST:
                     self.assertTrue(expected["accepted"])

@@ -20,7 +20,7 @@
       "principal": "principals.grader",
       "os_user": "UID_GRADER",
       "socket_role": "evaluator",
-      "does": "登记控制与留出、签票、评分、终结"
+      "does": "登记控制与留出、签票、评分确认、终结"
     },
     {
       "control_field": "proposer_actor",
