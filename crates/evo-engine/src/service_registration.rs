@@ -17,6 +17,8 @@ const CREDENTIAL_KINDS: [&str; 3] = ["console_api_key", "cloud_provider", "local
 const LOOPBACK_KIND: &str = "local_loopback";
 const SAMPLING_PROFILES: [&str; 2] = ["vendor_default_v1", "temperature_zero_v1"];
 const MAX_PRICE: u64 = 1_000_000_000_000;
+// The stored column's limit.
+const MAX_REGISTRATION_BYTES: usize = 16_384;
 const SMOKE_INPUT_TOKENS: u128 = 200;
 const SMOKE_OUTPUT_TOKENS: u128 = 16;
 const MAX_SMOKE_COST_MICROS: u64 = 5_000_000;
@@ -80,6 +82,13 @@ fn bounded(value: &Value, max: usize) -> Result<&str> {
         .as_str()
         .filter(|text| (1..=max).contains(&text.len()))
         .ok_or_else(invalid)
+}
+
+/// A bounded string without control characters.
+fn printable(value: &Value, max: usize) -> Result<&str> {
+    let text = bounded(value, max)?;
+    require(!text.chars().any(char::is_control))?;
+    Ok(text)
 }
 
 fn integer(value: &Value, min: u64, max: u64) -> Result<u64> {
@@ -176,8 +185,8 @@ pub fn parse_service_register_request(payload: &Value) -> Result<ServiceRegister
     let service_id = service_id(object)?;
     require(object["protocol"] == PROTOCOL)?;
     let loopback = loopback_endpoint(bounded(&object["endpoint"], 512)?)?;
-    bounded(&object["model"], 128)?;
-    bounded(&object["credential_principal"], 128)?;
+    printable(&object["model"], 128)?;
+    printable(&object["credential_principal"], 128)?;
     integer(&object["max_output_tokens"], 1, 32_768)?;
     integer(&object["timeout_ms"], 1_000, 600_000)?;
 
@@ -231,17 +240,20 @@ pub fn parse_service_register_request(payload: &Value) -> Result<ServiceRegister
     let mut fields = object.clone();
     fields.remove("request_key");
     fields.remove("parent_billing_scope");
-    Ok(ServiceRegisterRequest::Register(Box::new(
-        ServiceDescription {
-            request_key,
-            request_sha256,
-            service_id,
-            fields,
-            input_micros_per_mtok,
-            output_micros_per_mtok,
-            parent_billing_scope,
-        },
-    )))
+    let description = ServiceDescription {
+        request_key,
+        request_sha256,
+        service_id,
+        fields,
+        input_micros_per_mtok,
+        output_micros_per_mtok,
+        parent_billing_scope,
+    };
+    // The namespace is not part of the stored body, and every derived value has
+    // a fixed length, so the size is already known here.
+    let record = registration_record("", &description, &transport_code_digest())?;
+    require(record.registration_json.len() <= MAX_REGISTRATION_BYTES)?;
+    Ok(ServiceRegisterRequest::Register(Box::new(description)))
 }
 
 /// The digest of the sending code in this build (plan2:RV-134).

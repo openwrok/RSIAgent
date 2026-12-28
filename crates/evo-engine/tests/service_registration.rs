@@ -456,6 +456,24 @@ async fn a_loopback_registration_is_bindable_and_keeps_its_name() {
     );
 }
 
+#[test]
+fn a_model_digest_other_than_the_stored_one_fails_verification() {
+    let ServiceRegisterRequest::Register(description) = accepted(&loopback()) else {
+        panic!("not a registration");
+    };
+    let record = registration_record(NS, &description, BUILD).unwrap();
+    let stored = ServiceRegistration {
+        registration_json: record.registration_json,
+        registration_digest: record.registration_digest,
+        model_digest: hash(b"other"),
+        retired: false,
+    };
+    assert!(matches!(
+        verify_stored_registration(NS, &stored),
+        Err(Error::Internal)
+    ));
+}
+
 #[tokio::test]
 async fn a_stored_registration_of_another_build_verifies_but_is_not_current() {
     let ServiceRegisterRequest::Register(description) = accepted(&loopback()) else {
@@ -496,11 +514,98 @@ async fn refusals_before_the_row_follow_the_order_and_write_nothing() {
         .await,
         "service_already_registered",
     );
-    // A remote endpoint needs the smoke test, which this path does not send.
-    let remote = with(remote(), "service_id", json!("svc-remote"));
-    assert!(apply(&store, &remote).await.is_err());
-    assert!(matches!(
-        apply(&store, &retire("r", "svc-remote")).await,
-        Err(Error::NotFound)
-    ));
+}
+
+#[tokio::test]
+async fn a_remote_registration_is_internal_here_and_writes_nothing() {
+    let (_dir, store) = open().await;
+    apply(&store, &loopback()).await.unwrap();
+    let audited = store.verify_audit(&admin(NS)).await.unwrap();
+    // A fresh key and id, so only the missing smoke test stands in the way.
+    let remote = with(
+        with(remote(), "service_id", json!("svc-remote")),
+        "request_key",
+        json!("reg-remote"),
+    );
+    assert!(matches!(apply(&store, &remote).await, Err(Error::Internal)));
+    assert_eq!(store.verify_audit(&admin(NS)).await.unwrap(), audited);
+    let mut session = store.session().await.unwrap();
+    session
+        .check_service_admissible(&admin(NS), "svc-remote")
+        .await
+        .unwrap();
+    assert!(
+        session
+            .current_routing_binding(&admin(NS))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn control_characters_are_refused_in_the_model_and_the_principal() {
+    for key in ["model", "credential_principal"] {
+        for text in ["a\nb", "a\0b", "a\u{7f}b", "a\u{85}b"] {
+            refused(&with(loopback(), key, json!(text)), "invalid_input");
+        }
+        for text in ["org/model", "two words", "中文"] {
+            accepted(&with(loopback(), key, json!(text)));
+        }
+    }
+}
+
+/// A loopback registration with `repeats` sampling entries.
+fn repeated(repeats: usize) -> Value {
+    with(
+        loopback(),
+        "sampling_support",
+        json!(vec!["vendor_default_v1"; repeats]),
+    )
+}
+
+fn stored_length(body: &Value) -> usize {
+    let ServiceRegisterRequest::Register(description) = accepted(body) else {
+        panic!("not a registration");
+    };
+    registration_record(NS, &description, &transport_code_digest())
+        .unwrap()
+        .registration_json
+        .len()
+}
+
+#[tokio::test]
+async fn a_registration_too_large_to_store_is_refused_at_parse() {
+    let (_dir, store) = open().await;
+    apply(&store, &repeated(700)).await.unwrap();
+    refused(&repeated(800), "invalid_input");
+
+    // Exactly the limit: whole entries first, then a longer principal.
+    let one = stored_length(&repeated(1));
+    let entry = stored_length(&repeated(2)) - one;
+    let room = 16_384 - one;
+    let largest = repeated(1 + room / entry);
+    let principal = "example-account".len() + room % entry;
+    let exact = with(
+        largest.clone(),
+        "credential_principal",
+        json!("p".repeat(principal)),
+    );
+    assert_eq!(stored_length(&exact), 16_384);
+    refused(
+        &with(
+            largest,
+            "credential_principal",
+            json!("p".repeat(principal + 1)),
+        ),
+        "invalid_input",
+    );
+    // A second id of the same length, so the body is still at the limit.
+    let exact = with(
+        with(exact, "service_id", json!("svc-exact")),
+        "request_key",
+        json!("reg-exact"),
+    );
+    assert_eq!(stored_length(&exact), 16_384);
+    apply(&store, &exact).await.unwrap();
 }

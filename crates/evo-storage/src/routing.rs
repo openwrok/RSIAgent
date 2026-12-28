@@ -112,7 +112,9 @@ pub struct StoredRegistration {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Price {
+    currency: String,
     input_micros_per_mtok: u64,
     output_micros_per_mtok: u64,
 }
@@ -158,11 +160,12 @@ async fn load_service(
     service_id: &str,
 ) -> Result<Option<LoadedService>> {
     let Some(row) = sqlx::query(
-        "SELECT registration_json,registration_digest,
-                EXISTS(SELECT 1 FROM model_service_registrations
-                        WHERE namespace=?1 AND service_id=?2 AND revision=2) AS retired
-           FROM model_service_registrations
-          WHERE namespace=?1 AND service_id=?2 AND revision=1",
+        "SELECT a.registration_json,a.registration_digest,
+                r.registration_json AS retired_json,r.registration_digest AS retired_digest
+           FROM model_service_registrations AS a
+           LEFT JOIN model_service_registrations AS r
+             ON r.namespace=a.namespace AND r.service_id=a.service_id AND r.revision=2
+          WHERE a.namespace=? AND a.service_id=? AND a.revision=1",
     )
     .bind(namespace)
     .bind(service_id)
@@ -174,11 +177,26 @@ async fn load_service(
     };
     let registration_json: String = row.try_get("registration_json").map_err(internal)?;
     let registration_digest: String = row.try_get("registration_digest").map_err(internal)?;
-    let retired: bool = row.try_get("retired").map_err(internal)?;
+    let retired_json: Option<String> = row.try_get("retired_json").map_err(internal)?;
+    let retired_digest: Option<String> = row.try_get("retired_digest").map_err(internal)?;
+    // A retirement repeats both stored columns byte for byte.
+    if retired_json
+        .as_ref()
+        .is_some_and(|json| *json != registration_json)
+        || retired_digest
+            .as_ref()
+            .is_some_and(|digest| *digest != registration_digest)
+    {
+        return Err(Error::Internal);
+    }
+    let retired = retired_json.is_some();
     let stored = check_registration(namespace, &registration_json, &registration_digest)
         .filter(|stored| stored.service_id == service_id)
         .ok_or(Error::Internal)?;
     let price: Price = serde_json::from_value(stored.price).map_err(internal)?;
+    if price.currency != "USD" {
+        return Err(Error::Internal);
+    }
     Ok(Some(LoadedService {
         record: ServiceRegistration {
             registration_json,

@@ -198,6 +198,47 @@ async fn rows(fixture: &Fixture) -> [i64; 4] {
     counts
 }
 
+/// One row written past the storage checks; the tables only forbid changes.
+async fn forge_service(fixture: &Fixture, id: &str, revision: i64, body: &str, digest: &str) {
+    let state = if revision == 1 { "active" } else { "retired" };
+    let mut connection = raw(fixture).await;
+    sqlx::query(
+        "INSERT INTO model_service_registrations
+         VALUES(?,?,?,?,?,?,'forger',0,?,?)",
+    )
+    .bind(NS)
+    .bind(id)
+    .bind(revision)
+    .bind(state)
+    .bind(body)
+    .bind(digest)
+    .bind(format!("forge-{id}-{revision}"))
+    .bind(hash(id.as_bytes()))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    connection.close().await.unwrap();
+}
+
+/// A policy row under `digest`, whatever the policy's own digest is.
+async fn forge_policy(fixture: &Fixture, digest: &str, policy: &Value) {
+    let mut connection = raw(fixture).await;
+    sqlx::query("INSERT INTO model_routing_policies VALUES(?,?,?,'forger',0)")
+        .bind(NS)
+        .bind(digest)
+        .bind(serde_json::to_string(policy).unwrap())
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+}
+
+async fn current_is_internal(store: &Store) {
+    let mut session = store.session().await.unwrap();
+    let found = session.current_routing_binding(&admin()).await;
+    assert!(matches!(found, Err(Error::Internal)), "{found:?}");
+}
+
 /// Valid registrations written in one transaction, retired ones with both rows.
 async fn seed_services(fixture: &Fixture, prefix: &str, count: usize, retired: bool) {
     let mut connection = raw(fixture).await;
@@ -705,4 +746,142 @@ async fn retiring_is_never_blocked_by_the_active_limit() {
         retire(store, &admin(), id).await.unwrap();
     }
     register(store, &admin(), "over", 1).await.unwrap();
+}
+
+#[tokio::test]
+async fn another_actor_reusing_a_request_key_makes_a_new_request() {
+    let fixture = fixture().await;
+    let store = &fixture.store;
+    register(store, &admin(), "svc-a", 3).await.unwrap();
+    let a = policy(NS, "svc-a");
+    bind(store, "k1", 0, &a).await.unwrap();
+    let second = ctx(NS, "admin-2", Role::Admin);
+    conflict(
+        bind_as(store, &second, &payload("k1", 0, &a), BUILD).await,
+        "routing_binding_conflict",
+    );
+    let response = bind_as(store, &second, &payload("k1", 1, &a), BUILD)
+        .await
+        .unwrap();
+    assert_eq!((response.binding_seq, response.replayed), (2, false));
+}
+
+#[tokio::test]
+async fn a_policy_row_under_another_digest_is_not_read() {
+    let fixture = fixture().await;
+    let digest = hash(b"not the policy");
+    forge_policy(&fixture, &digest, &policy(NS, "svc-a")).await;
+    let mut session = fixture.store.session().await.unwrap();
+    let found = session.routing_policy(&admin(), &digest).await;
+    assert!(matches!(found, Err(Error::Internal)), "{found:?}");
+}
+
+#[tokio::test]
+async fn a_row_filed_under_another_service_id_is_not_used() {
+    let fixture = fixture().await;
+    let (body, digest) = registration(NS, "svc-body", 3, &["vendor_default_v1"]);
+    forge_service(&fixture, "svc-column", 1, &body, &digest).await;
+    let bound = bind(&fixture.store, "k", 0, &policy(NS, "svc-column")).await;
+    assert!(matches!(bound, Err(Error::Internal)), "{bound:?}");
+}
+
+#[tokio::test]
+async fn a_current_binding_without_its_registration_is_not_read() {
+    let fixture = fixture().await;
+    let policy = policy(NS, "svc-none");
+    let digest = canonical_fingerprint(&policy).unwrap();
+    forge_policy(&fixture, &digest, &policy).await;
+    let mut connection = raw(&fixture).await;
+    sqlx::query("INSERT INTO model_routing_bindings VALUES(?,1,?,'forger',0,'k',?)")
+        .bind(NS)
+        .bind(&digest)
+        .bind(hash(b"request"))
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    current_is_internal(&fixture.store).await;
+}
+
+/// Binds to a forged registration whose digests follow from its bytes, so only
+/// the edited price is wrong.
+async fn forged_price(edit: fn(&mut Value)) {
+    let fixture = fixture().await;
+    let (body, _) = registration(NS, "svc-a", 3, &["vendor_default_v1"]);
+    let mut stored: Value = serde_json::from_str(&body).unwrap();
+    edit(&mut stored["price"]);
+    stored["model_digest"] =
+        json!(evo_storage::routing::model_identity_digest(NS, &stored).unwrap());
+    let body = serde_json::to_string(&stored).unwrap();
+    forge_service(&fixture, "svc-a", 1, &body, &hash(body.as_bytes())).await;
+    let bound = bind(&fixture.store, "k", 0, &policy(NS, "svc-a")).await;
+    assert!(matches!(bound, Err(Error::Internal)), "{bound:?}");
+}
+
+#[tokio::test]
+async fn a_stored_price_with_an_extra_key_is_not_used() {
+    forged_price(|price| price["cache_micros_per_mtok"] = json!(1)).await;
+}
+
+#[tokio::test]
+async fn a_stored_price_in_another_currency_is_not_used() {
+    forged_price(|price| price["currency"] = json!("EUR")).await;
+}
+
+/// Binds `svc-a`, then forges its retirement row from the stored columns.
+async fn forged_retirement(edit: fn(String, String) -> (String, String)) {
+    let fixture = fixture().await;
+    let store = &fixture.store;
+    register(store, &admin(), "svc-a", 3).await.unwrap();
+    let a = policy(NS, "svc-a");
+    bind(store, "k1", 0, &a).await.unwrap();
+    let (body, digest) = registration(NS, "svc-a", 3, &["vendor_default_v1"]);
+    let (body, digest) = edit(body, digest);
+    forge_service(&fixture, "svc-a", 2, &body, &digest).await;
+    current_is_internal(store).await;
+    let before = rows(&fixture).await;
+    let bound = bind(store, "k2", 1, &a).await;
+    assert!(matches!(bound, Err(Error::Internal)), "{bound:?}");
+    assert_eq!(rows(&fixture).await, before);
+}
+
+#[tokio::test]
+async fn a_retirement_row_with_another_body_is_not_used() {
+    forged_retirement(|_, digest| ("{}".into(), digest)).await;
+}
+
+#[tokio::test]
+async fn a_retirement_row_with_another_digest_is_not_used() {
+    forged_retirement(|body, _| (body, hash(b"{}"))).await;
+}
+
+#[tokio::test]
+async fn a_used_request_key_does_not_register_again() {
+    let fixture = fixture().await;
+    let store = &fixture.store;
+    register(store, &admin(), "svc-a", 3).await.unwrap();
+    let before = rows(&fixture).await;
+    let (body, digest) = registration(NS, "svc-b", 3, &["vendor_default_v1"]);
+    conflict(
+        insert(store, &admin(), "svc-b", "register-svc-a", &body, &digest).await,
+        "request_key_payload_mismatch",
+    );
+    assert_eq!(rows(&fixture).await, before);
+}
+
+#[tokio::test]
+async fn a_used_request_key_does_not_retire() {
+    let fixture = fixture().await;
+    let store = &fixture.store;
+    register(store, &admin(), "svc-a", 3).await.unwrap();
+    let before = rows(&fixture).await;
+    let mut session = store.session().await.unwrap();
+    conflict(
+        session
+            .retire_service_registration(&admin(), "svc-a", "register-svc-a", &hash(b"retire"), NOW)
+            .await,
+        "request_key_payload_mismatch",
+    );
+    session.commit().await.unwrap();
+    assert_eq!(rows(&fixture).await, before);
 }
