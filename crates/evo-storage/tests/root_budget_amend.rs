@@ -7,7 +7,8 @@ use evo_storage::Store;
 use evo_storage::budget::{
     BudgetCallFence, BudgetCallRecord, BudgetCallReservation, BudgetCallState,
     BudgetPreDispatchRefusal, BudgetStage, RootBudgetAmendRequest, RootBudgetAmendResponse,
-    RootBudgetAuthorization, RootStagePlanBindRequest, UsageCharge, parse_root_budget_amend,
+    RootBudgetAuthorization, RootBudgetUnresolvedReason, RootStagePlanBindRequest, UsageCharge,
+    parse_root_budget_amend,
 };
 use serde_json::{Value, json};
 use sqlx::{Connection, Row, SqliteConnection};
@@ -144,6 +145,41 @@ impl Fixture {
         self.store
             .reserve_budget_call(&worker(), &reservation(call_id, amount))
             .await
+    }
+
+    async fn dispatched(&self, call_id: &str, amount: i64) -> BudgetCallRecord {
+        let call = self.reserve(call_id, amount).await.unwrap();
+        self.store
+            .begin_budget_dispatch(&worker(), &fence(&call))
+            .await
+            .unwrap();
+        call
+    }
+
+    async fn settle(&self, call: &BudgetCallRecord, amount: i64) {
+        let charge = UsageCharge {
+            provider_request_id: format!("provider-{}", call.call_id),
+            usage_record_id: format!("usage-{}", call.call_id),
+            ..charge(amount)
+        };
+        self.store
+            .finalize_budget_call(&worker(), &fence(call), &charge)
+            .await
+            .unwrap();
+    }
+
+    /// Call ids the monetary snapshot reports as cost overruns.
+    async fn overruns(&self, scope: &str) -> Vec<String> {
+        let mut session = self.store.session().await.unwrap();
+        session
+            .root_budget_monetary_snapshot(&admin(), scope)
+            .await
+            .unwrap()
+            .unresolved
+            .into_iter()
+            .filter(|issue| issue.reason == RootBudgetUnresolvedReason::CallCostOverrun)
+            .map(|issue| issue.call_id.unwrap())
+            .collect()
     }
 
     async fn root(&self) -> (i64, i64) {
@@ -738,5 +774,119 @@ async fn an_uncommitted_amendment_leaves_no_trace() {
             .unwrap();
         drop(session);
         assert_eq!(fixture.witness().await, before);
+    }
+}
+
+#[tokio::test]
+async fn the_total_cannot_drop_below_what_is_already_settled() {
+    let fixture = Fixture::new().await;
+    let call = fixture.dispatched("c1", 60).await;
+    fixture.settle(&call, 60).await;
+    fixture
+        .assert_refused(&admin(), &tighten("k", Some(59), Some(50)), "invalid_input")
+        .await;
+    fixture
+        .amend(&tighten("k", Some(60), Some(50)))
+        .await
+        .unwrap();
+    assert_eq!(fixture.root().await, (60, 50));
+}
+
+#[tokio::test]
+async fn a_charge_above_its_reservation_is_an_overrun_with_or_without_tightening() {
+    for tightened in [true, false] {
+        let fixture = Fixture::new().await;
+        let call = fixture.dispatched("over", 80).await;
+        if tightened {
+            fixture
+                .amend(&tighten("k", Some(200), Some(20)))
+                .await
+                .unwrap();
+        }
+        assert!(fixture.overruns(SCOPE).await.is_empty(), "{tightened}");
+        fixture.settle(&call, 90).await;
+        assert_eq!(fixture.overruns(SCOPE).await, ["over"], "{tightened}");
+    }
+}
+
+#[tokio::test]
+async fn overruns_are_judged_against_the_cap_before_the_first_tightening() {
+    let fixture = Fixture::new().await;
+    let call = fixture.dispatched("c1", 80).await;
+    fixture.amend(&tighten("k1", None, Some(50))).await.unwrap();
+    fixture.amend(&tighten("k2", None, Some(40))).await.unwrap();
+    fixture.settle(&call, 80).await;
+    assert!(fixture.overruns(SCOPE).await.is_empty());
+}
+
+#[tokio::test]
+async fn equal_actor_and_key_in_two_namespaces_are_separate_requests() {
+    let fixture = Fixture::new().await;
+    let (here, there) = (
+        ctx("ns-a", "admin", Role::Admin),
+        ctx("ns-b", "admin", Role::Admin),
+    );
+    let first_payload = tighten("k", Some(900), None);
+    let second_payload = tighten("k", Some(800), None);
+    let first = fixture.amend_as(&here, &first_payload).await.unwrap();
+    let second = fixture.amend_as(&there, &second_payload).await.unwrap();
+    assert!(!second.replayed);
+    assert_eq!(
+        (second.total_limit_micros, second.limit_amend_count),
+        (800, 2)
+    );
+    for (who, payload, result) in [
+        (&here, first_payload, first),
+        (&there, second_payload, second),
+    ] {
+        assert_eq!(
+            fixture.amend_as(who, &payload).await.unwrap(),
+            RootBudgetAmendResponse {
+                replayed: true,
+                ..result
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_scope_is_not_found_before_replay_and_values() {
+    let fixture = Fixture::new().await;
+    let mut foreign = authorization("foreign", 1_000, 100);
+    foreign.allowed_namespaces = vec!["ns-b".into()];
+    fixture
+        .store
+        .authorize_root_budget(&ctx("ns-b", "admin-b", Role::Admin), &foreign)
+        .await
+        .unwrap();
+    fixture.amend(&tighten("k", Some(900), None)).await.unwrap();
+    for scope in ["absent", "foreign"] {
+        // The key is already recorded for this caller and the values are invalid.
+        let mut payload = tighten("k", Some(-1), None);
+        payload["billing_scope"] = json!(scope);
+        fixture
+            .assert_refused(&admin(), &payload, "not_found")
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_first_amendment_without_a_readable_old_cap_fails_the_snapshot() {
+    for details in [json!({}), json!({"old_per_call_cap": "100"})] {
+        let fixture = Fixture::new().await;
+        assert!(fixture.overruns(SCOPE).await.is_empty());
+        let mut sql = fixture.sql().await;
+        sqlx::query(
+            "INSERT INTO root_budget_events(billing_scope,call_id,event_kind,event_at,details)
+             VALUES(?,NULL,'limit_amend',5,?)",
+        )
+        .bind(SCOPE)
+        .bind(details.to_string())
+        .execute(&mut sql)
+        .await
+        .unwrap();
+        let mut session = fixture.store.session().await.unwrap();
+        let result = session.root_budget_monetary_snapshot(&admin(), SCOPE).await;
+        assert!(matches!(result, Err(Error::Internal)), "{details}");
     }
 }
