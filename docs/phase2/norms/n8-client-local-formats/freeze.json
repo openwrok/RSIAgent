@@ -2,8 +2,8 @@
   "task": "n8-client-local-formats",
   "source": {
     "spec_sha256": [
-      "21616345bede5a9bf3cd8189efd348c0fe17c645e84853bd3a9cc6be8122650f",
-      "8c2f52ff6c61dea925fc2a14c075bd55add90323346b3e812d6c4ec4bc31aa52"
+      "793fa2e7d53ccd52f8a9b826bd40c0de52c0c7a940a203f7329b7b808f60315f",
+      "9e798e562952a8dfb11630aba8d273ecde1a62fde2c903ce6d78c5e0e3611aae"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -11,7 +11,7 @@
     {
       "id": "n8-cli",
       "path": "cli.json",
-      "sha256": "ee94e47720aa58314a56fb6ab1f1643de58000b01d08116d3fbe2fe605b75297",
+      "sha256": "20daf13d0a4e9e05da3d800a375ace1fac1df9c7fc2fdf993fc21c24ada56bbf",
       "anchors": [
         "plan2:AM-22",
         "plan2:AM-24",
@@ -45,7 +45,8 @@
         "plan2:RV-81",
         "plan2:AM-59",
         "plan2:D-112",
-        "plan2:D-119"
+        "plan2:D-119",
+        "plan2:AM-32"
       ],
       "target_path": "governance/client-cli.json",
       "status": "candidate",
@@ -162,7 +163,7 @@
     {
       "id": "n8-trusted-trace-submission-schema",
       "path": "schemas/trusted-trace-submission.schema.json",
-      "sha256": "1d7c7b9bdf2147a24cecced444769afdff38b819dc8845baa2c37209bef3f4b2",
+      "sha256": "23432c4bdf30c118b766694ffc53a73311a787f2290b242c77089318b25af6fc",
       "anchors": [
         "plan2:D-97",
         "plan2:D-115",
@@ -172,7 +173,8 @@
         "plan2:RV-80",
         "plan2:AM-57",
         "plan2:D-120",
-        "plan2:D-121"
+        "plan2:D-121",
+        "plan2:AM-32"
       ],
       "target_path": "conformance-vectors/client-local-formats/schemas/trusted-trace-submission.schema.json",
       "status": "candidate",
@@ -184,7 +186,7 @@
     {
       "id": "n8-capture-batching",
       "path": "vectors/capture-batching.json",
-      "sha256": "0c16d792544b67496b369e59bc24b6258ccc6d7f7e040e213c6d2ac7ed18018b",
+      "sha256": "448039929bdb47706afed761843b73d0f80c9ac93459b24a96295c28ec8131db",
       "anchors": [
         "plan2:RV-80",
         "plan2:D-115"
@@ -234,12 +236,13 @@
     {
       "id": "n8-findings-cli",
       "path": "vectors/findings-cli.json",
-      "sha256": "adf4eaca3162f8e4bc8adfd3d835724f2de1adb521ef8f64322f69d54112cdb0",
+      "sha256": "b2741bf1ebc33bc8c30c6959962eacbf23406e42b003d42c2eec6f4497d48479",
       "anchors": [
         "plan2:AM-54",
         "plan2:D-95",
         "plan2:D-111",
-        "plan2:H3-05"
+        "plan2:H3-05",
+        "plan2:H3-06"
       ],
       "target_path": "conformance-vectors/client-local-formats/vectors/findings-cli.json",
       "status": "candidate",
@@ -286,10 +289,11 @@
     {
       "id": "n8-path-normalization",
       "path": "vectors/path-normalization.json",
-      "sha256": "6e2c60e25cba951f8dea7f3e2085d300f233a96dda2955a5ba72233869e4e349",
+      "sha256": "a7f45efb3190cad0fdcbedc3a70de19348165f2379043d30ff5351161ac856a8",
       "anchors": [
         "plan2:AM-24",
-        "plan2:AM-42"
+        "plan2:AM-42",
+        "plan2:AM-32"
       ],
       "target_path": "conformance-vectors/client-local-formats/vectors/path-normalization.json",
       "status": "candidate",
@@ -414,7 +418,7 @@
     {
       "id": "n8-trusted-trace",
       "path": "vectors/trusted-trace.json",
-      "sha256": "33b5a9789da523836a697749d9e3d64706bab15d4172da97d9529f761d459498",
+      "sha256": "6fd90a088b32e0e2c4a7e3ea18f175db5422b65ef687fa14e1616463ba76f9b8",
       "anchors": [
         "plan2:D-97",
         "plan2:D-115",
@@ -423,7 +427,9 @@
         "plan2:RV-75",
         "plan2:AM-57",
         "plan2:D-120",
-        "plan2:D-121"
+        "plan2:D-121",
+        "plan2:AM-32",
+        "plan2:A2-12"
       ],
       "target_path": "conformance-vectors/client-local-formats/vectors/trusted-trace.json",
       "status": "candidate",
@@ -469,11 +475,12 @@
     {
       "id": "n8-capture-event-line-schema",
       "path": "schemas/capture-event-line.schema.json",
-      "sha256": "80e46ed5f858cd2cc9d42a8ea0446b065ee37f46576f820a75d8bb37470fb065",
+      "sha256": "c6bc57700edc0111b0776fb68ed889e5654500a006e3a6d992090f831842263d",
       "anchors": [
         "plan2:D-97",
         "plan2:D-120",
-        "plan2:D-121"
+        "plan2:D-121",
+        "plan2:AM-32"
       ],
       "target_path": "conformance-vectors/client-local-formats/schemas/capture-event-line.schema.json",
       "status": "candidate",
@@ -519,7 +526,7 @@
   "pending": [
     {
       "id": "n8-P01",
-      "reason": "claude-code 以外 6 个点名工具的 mcp-config 输出格式未收录；codex 已定的一项设置值见 cli.json 的 named_tool_settings",
+      "reason": "claude-code 以外 6 个点名工具的 mcp-config 输出格式未收录；各工具哪个钩子调用 rsia capture 的哪个 --phase（含 start）随该格式一并收录，其中 codex、opencode、antigravity、cursor、pi 还有待实测的项；codex 已定的一项设置值见 cli.json 的 named_tool_settings",
       "blocked_by": "任务 plan2:P2-8；验收 plan2:A2-27"
     },
     {
@@ -557,6 +564,11 @@
       "id": "n8-P11",
       "reason": "antigravity 与 cursor 的取回钩子标准输出外壳未给出；antigravity 的 Stop 钩子 decision 取值也未给出",
       "blocked_by": "任务 plan2:P2-8；验收 plan2:A2-27"
+    },
+    {
+      "id": "n8-P12",
+      "reason": "升级快照到顶提示无向量：输出字段名留给实现",
+      "blocked_by": "任务 plan2:A-1；验收 plan2:A1-21"
     }
   ],
   "open_questions": [
@@ -663,7 +675,7 @@
         "JCS",
         "固定键序"
       ],
-      "handled_as": "事件行十键、缓冲行九键，均为 JCS 加 LF；条文另有一处仍写未定，以本包为准",
+      "handled_as": "事件行十键、缓冲行九键，均为 JCS 加 LF",
       "resolution": "determined"
     },
     {
@@ -810,8 +822,8 @@
         "扩展另调 flush",
         "event 阶段联网"
       ],
-      "handled_as": "pi 不约束",
-      "resolution": "not_frozen"
+      "handled_as": "pi 处理 tool_result 时追加缓冲后做阈值检查，达到即联网写一批，回合末检查点不更新",
+      "resolution": "determined"
     },
     {
       "id": "n8-Q20a",
@@ -1098,6 +1110,20 @@
         "合同固定"
       ],
       "handled_as": "留给实现该命令的 PR（A-1），A1-21 之前回填",
+      "resolution": "determined"
+    },
+    {
+      "id": "n8-Q40",
+      "anchors": [
+        "plan2:AM-24",
+        "plan2:AM-32"
+      ],
+      "question": "路径替换跳过包裹时，大小写或 NFKC 变体的开始与闭合标签是否算数未写",
+      "readings": [
+        "只认字面标签",
+        "按折叠后匹配"
+      ],
+      "handled_as": "只认逐字节相同的标签",
       "resolution": "determined"
     }
   ],

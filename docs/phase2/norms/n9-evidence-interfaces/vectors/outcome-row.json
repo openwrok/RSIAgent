@@ -1,0 +1,471 @@
+{
+  "anchors": [
+    "plan2:D-116",
+    "plan2:RV-101"
+  ],
+  "note": "标识与数值全部为合成占位；只核 part 随 budget_line 限定与 subtasks 子项的必带键",
+  "cases": [
+    {
+      "name": "itemized_with_part",
+      "schema_file": "schemas/outcome-row.schema.json",
+      "input": {
+        "repo": "syn/repo",
+        "cluster_id": "syn-c1",
+        "arm": "syn-arm",
+        "run_index": 0,
+        "arm_run_id": "00000000000000000000000000000000",
+        "y": 1,
+        "truncation_reason": "none",
+        "token_cap_exceeded": false,
+        "usage_incomplete_requests": 0,
+        "over_reserve_requests": 0,
+        "unclassified_usage_requests": 0,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "usage_by_category": {
+          "input": 1,
+          "output": 1
+        },
+        "cost_usd_micros": 1,
+        "latency_ms": 1,
+        "invalid_reason": "",
+        "budget_line": "B-01",
+        "part": "main",
+        "subtasks": [
+          {
+            "subtask_id": "syn-s1",
+            "passed": true,
+            "delivered_items": 0,
+            "delivered_bytes": 0
+          }
+        ],
+        "moved_paths": [],
+        "host_config_paths_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "valid": true
+    },
+    {
+      "name": "itemized_null_part",
+      "schema_file": "schemas/outcome-row.schema.json",
+      "input": {
+        "repo": "syn/repo",
+        "cluster_id": "syn-c1",
+        "arm": "syn-arm",
+        "run_index": 0,
+        "arm_run_id": "00000000000000000000000000000000",
+        "y": 1,
+        "truncation_reason": "none",
+        "token_cap_exceeded": false,
+        "usage_incomplete_requests": 0,
+        "over_reserve_requests": 0,
+        "unclassified_usage_requests": 0,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "usage_by_category": {
+          "input": 1,
+          "output": 1
+        },
+        "cost_usd_micros": 1,
+        "latency_ms": 1,
+        "invalid_reason": "",
+        "budget_line": "B-01",
+        "part": null,
+        "subtasks": [
+          {
+            "subtask_id": "syn-s1",
+            "passed": true,
+            "delivered_items": 0,
+            "delivered_bytes": 0
+          }
+        ],
+        "moved_paths": [],
+        "host_config_paths_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "valid": false
+    },
+    {
+      "name": "plain_line_null_part",
+      "schema_file": "schemas/outcome-row.schema.json",
+      "input": {
+        "repo": "syn/repo",
+        "cluster_id": "syn-c1",
+        "arm": "syn-arm",
+        "run_index": 0,
+        "arm_run_id": "00000000000000000000000000000000",
+        "y": 1,
+        "truncation_reason": "none",
+        "token_cap_exceeded": false,
+        "usage_incomplete_requests": 0,
+        "over_reserve_requests": 0,
+        "unclassified_usage_requests": 0,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "usage_by_category": {
+          "input": 1,
+          "output": 1
+        },
+        "cost_usd_micros": 1,
+        "latency_ms": 1,
+        "invalid_reason": "",
+        "budget_line": "B-08",
+        "part": null,
+        "subtasks": [
+          {
+            "subtask_id": "syn-s1",
+            "passed": true,
+            "delivered_items": 0,
+            "delivered_bytes": 0
+          }
+        ],
+        "moved_paths": [],
+        "host_config_paths_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "valid": true
+    },
+    {
+      "name": "plain_line_with_part",
+      "schema_file": "schemas/outcome-row.schema.json",
+      "input": {
+        "repo": "syn/repo",
+        "cluster_id": "syn-c1",
+        "arm": "syn-arm",
+        "run_index": 0,
+        "arm_run_id": "00000000000000000000000000000000",
+        "y": 1,
+        "truncation_reason": "none",
+        "token_cap_exceeded": false,
+        "usage_incomplete_requests": 0,
+        "over_reserve_requests": 0,
+        "unclassified_usage_requests": 0,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "usage_by_category": {
+          "input": 1,
+          "output": 1
+        },
+        "cost_usd_micros": 1,
+        "latency_ms": 1,
+        "invalid_reason": "",
+        "budget_line": "B-08",
+        "part": "main",
+        "subtasks": [
+          {
+            "subtask_id": "syn-s1",
+            "passed": true,
+            "delivered_items": 0,
+            "delivered_bytes": 0
+          }
+        ],
+        "moved_paths": [],
+        "host_config_paths_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "valid": false
+    },
+    {
+      "name": "subtask_empty_object",
+      "schema_file": "schemas/outcome-row.schema.json",
+      "input": {
+        "repo": "syn/repo",
+        "cluster_id": "syn-c1",
+        "arm": "syn-arm",
+        "run_index": 0,
+        "arm_run_id": "00000000000000000000000000000000",
+        "y": 1,
+        "truncation_reason": "none",
+        "token_cap_exceeded": false,
+        "usage_incomplete_requests": 0,
+        "over_reserve_requests": 0,
+        "unclassified_usage_requests": 0,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "usage_by_category": {
+          "input": 1,
+          "output": 1
+        },
+        "cost_usd_micros": 1,
+        "latency_ms": 1,
+        "invalid_reason": "",
+        "budget_line": "B-01",
+        "part": "main",
+        "subtasks": [
+          {}
+        ],
+        "moved_paths": [],
+        "host_config_paths_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "valid": false
+    },
+    {
+      "name": "subtask_missing_delivered_bytes",
+      "schema_file": "schemas/outcome-row.schema.json",
+      "input": {
+        "repo": "syn/repo",
+        "cluster_id": "syn-c1",
+        "arm": "syn-arm",
+        "run_index": 0,
+        "arm_run_id": "00000000000000000000000000000000",
+        "y": 1,
+        "truncation_reason": "none",
+        "token_cap_exceeded": false,
+        "usage_incomplete_requests": 0,
+        "over_reserve_requests": 0,
+        "unclassified_usage_requests": 0,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "usage_by_category": {
+          "input": 1,
+          "output": 1
+        },
+        "cost_usd_micros": 1,
+        "latency_ms": 1,
+        "invalid_reason": "",
+        "budget_line": "B-01",
+        "part": "main",
+        "subtasks": [
+          {
+            "subtask_id": "syn-s1",
+            "passed": true,
+            "delivered_items": 0
+          }
+        ],
+        "moved_paths": [],
+        "host_config_paths_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "valid": false
+    },
+    {
+      "name": "itemized_with_part",
+      "schema_file": "schemas/outcome-row-l1l2.schema.json",
+      "input": {
+        "repo": "syn/repo",
+        "cluster_id": "syn-c1",
+        "arm": "syn-arm",
+        "run_index": 0,
+        "arm_run_id": "00000000000000000000000000000000",
+        "y": 1,
+        "truncation_reason": "none",
+        "token_cap_exceeded": false,
+        "usage_incomplete_requests": 0,
+        "over_reserve_requests": 0,
+        "unclassified_usage_requests": 0,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "usage_by_category": {
+          "input": 1,
+          "output": 1
+        },
+        "cost_usd_micros": 1,
+        "latency_ms": 1,
+        "invalid_reason": "",
+        "budget_line": "B-07",
+        "part": "arms",
+        "subtasks": [
+          {
+            "subtask_id": "syn-s1",
+            "passed": true,
+            "delivered_items": 0,
+            "delivered_bytes": 0
+          }
+        ],
+        "moved_paths": [],
+        "host_config_paths_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "candidate_id": null
+      },
+      "valid": true
+    },
+    {
+      "name": "itemized_null_part",
+      "schema_file": "schemas/outcome-row-l1l2.schema.json",
+      "input": {
+        "repo": "syn/repo",
+        "cluster_id": "syn-c1",
+        "arm": "syn-arm",
+        "run_index": 0,
+        "arm_run_id": "00000000000000000000000000000000",
+        "y": 1,
+        "truncation_reason": "none",
+        "token_cap_exceeded": false,
+        "usage_incomplete_requests": 0,
+        "over_reserve_requests": 0,
+        "unclassified_usage_requests": 0,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "usage_by_category": {
+          "input": 1,
+          "output": 1
+        },
+        "cost_usd_micros": 1,
+        "latency_ms": 1,
+        "invalid_reason": "",
+        "budget_line": "B-07",
+        "part": null,
+        "subtasks": [
+          {
+            "subtask_id": "syn-s1",
+            "passed": true,
+            "delivered_items": 0,
+            "delivered_bytes": 0
+          }
+        ],
+        "moved_paths": [],
+        "host_config_paths_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "candidate_id": null
+      },
+      "valid": false
+    },
+    {
+      "name": "plain_line_null_part",
+      "schema_file": "schemas/outcome-row-l1l2.schema.json",
+      "input": {
+        "repo": "syn/repo",
+        "cluster_id": "syn-c1",
+        "arm": "syn-arm",
+        "run_index": 0,
+        "arm_run_id": "00000000000000000000000000000000",
+        "y": 1,
+        "truncation_reason": "none",
+        "token_cap_exceeded": false,
+        "usage_incomplete_requests": 0,
+        "over_reserve_requests": 0,
+        "unclassified_usage_requests": 0,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "usage_by_category": {
+          "input": 1,
+          "output": 1
+        },
+        "cost_usd_micros": 1,
+        "latency_ms": 1,
+        "invalid_reason": "",
+        "budget_line": "B-06",
+        "part": null,
+        "subtasks": [
+          {
+            "subtask_id": "syn-s1",
+            "passed": true,
+            "delivered_items": 0,
+            "delivered_bytes": 0
+          }
+        ],
+        "moved_paths": [],
+        "host_config_paths_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "candidate_id": "syn-cand"
+      },
+      "valid": true
+    },
+    {
+      "name": "plain_line_with_part",
+      "schema_file": "schemas/outcome-row-l1l2.schema.json",
+      "input": {
+        "repo": "syn/repo",
+        "cluster_id": "syn-c1",
+        "arm": "syn-arm",
+        "run_index": 0,
+        "arm_run_id": "00000000000000000000000000000000",
+        "y": 1,
+        "truncation_reason": "none",
+        "token_cap_exceeded": false,
+        "usage_incomplete_requests": 0,
+        "over_reserve_requests": 0,
+        "unclassified_usage_requests": 0,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "usage_by_category": {
+          "input": 1,
+          "output": 1
+        },
+        "cost_usd_micros": 1,
+        "latency_ms": 1,
+        "invalid_reason": "",
+        "budget_line": "B-06",
+        "part": "arms",
+        "subtasks": [
+          {
+            "subtask_id": "syn-s1",
+            "passed": true,
+            "delivered_items": 0,
+            "delivered_bytes": 0
+          }
+        ],
+        "moved_paths": [],
+        "host_config_paths_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "candidate_id": "syn-cand"
+      },
+      "valid": false
+    },
+    {
+      "name": "subtask_empty_object",
+      "schema_file": "schemas/outcome-row-l1l2.schema.json",
+      "input": {
+        "repo": "syn/repo",
+        "cluster_id": "syn-c1",
+        "arm": "syn-arm",
+        "run_index": 0,
+        "arm_run_id": "00000000000000000000000000000000",
+        "y": 1,
+        "truncation_reason": "none",
+        "token_cap_exceeded": false,
+        "usage_incomplete_requests": 0,
+        "over_reserve_requests": 0,
+        "unclassified_usage_requests": 0,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "usage_by_category": {
+          "input": 1,
+          "output": 1
+        },
+        "cost_usd_micros": 1,
+        "latency_ms": 1,
+        "invalid_reason": "",
+        "budget_line": "B-07",
+        "part": "arms",
+        "subtasks": [
+          {}
+        ],
+        "moved_paths": [],
+        "host_config_paths_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "candidate_id": null
+      },
+      "valid": false
+    },
+    {
+      "name": "subtask_missing_delivered_bytes",
+      "schema_file": "schemas/outcome-row-l1l2.schema.json",
+      "input": {
+        "repo": "syn/repo",
+        "cluster_id": "syn-c1",
+        "arm": "syn-arm",
+        "run_index": 0,
+        "arm_run_id": "00000000000000000000000000000000",
+        "y": 1,
+        "truncation_reason": "none",
+        "token_cap_exceeded": false,
+        "usage_incomplete_requests": 0,
+        "over_reserve_requests": 0,
+        "unclassified_usage_requests": 0,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "usage_by_category": {
+          "input": 1,
+          "output": 1
+        },
+        "cost_usd_micros": 1,
+        "latency_ms": 1,
+        "invalid_reason": "",
+        "budget_line": "B-07",
+        "part": "arms",
+        "subtasks": [
+          {
+            "subtask_id": "syn-s1",
+            "passed": true,
+            "delivered_items": 0
+          }
+        ],
+        "moved_paths": [],
+        "host_config_paths_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "candidate_id": null
+      },
+      "valid": false
+    }
+  ]
+}

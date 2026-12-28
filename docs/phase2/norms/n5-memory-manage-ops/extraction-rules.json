@@ -4,7 +4,9 @@
     "plan2:D-64",
     "plan2:RV-69",
     "plan2:RV-66",
-    "plan2:D-121"
+    "plan2:D-121",
+    "plan2:AM-32",
+    "plan2:A2-07"
   ],
   "processing_order": [
     "tripwire_detect_raw_bytes",
@@ -60,6 +62,33 @@
       "workspace_diff_attachment.diff"
     ],
     "redaction_marker": "[REDACTED:<rule_id>]"
+  },
+  "echo_strip_diff": {
+    "field": "workspace_diff_attachment.diff",
+    "rules": "与事件字段相同的 4 步，逐文件补丁段处理",
+    "line_break": "LF",
+    "section_start": "diff --git ",
+    "section_start_at": [
+      "diff_start",
+      "after_LF"
+    ],
+    "event_end": "标签所在文件补丁段末尾（下一个段起点之前；没有则到 diff 末尾）",
+    "residual": "本段从标签起丢弃，紧挨下一段起点之前的 LF 保留；其后各段保留并各自再查",
+    "close_without_open_in_section": "本段整段丢弃，连同段末 LF",
+    "when_bytes_removed": {
+      "record": [
+        "original_patch_sha256",
+        "redacted_patch_sha256"
+      ],
+      "redacted_digest_after": [
+        "echo_strip",
+        "tripwire_redact"
+      ],
+      "exact_replayable": 0
+    },
+    "span_records": false,
+    "gap_reasons": false,
+    "vectors": "vectors/echo-stripping.json#diff_cases"
   },
   "summary_templates": {
     "fix": "fix: <subject> | was: <qualifier> | changed: <paths>",
