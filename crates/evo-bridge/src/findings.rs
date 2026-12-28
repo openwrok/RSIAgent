@@ -46,8 +46,8 @@ const VIEW_PAGE_SIZE: usize = 50;
 const MAX_JSON_DEPTH: usize = 64;
 /// The only server endpoint this client calls.
 const FINDINGS_VIEW_PATH: &str = "/v1/manage/view.findings.list";
-/// Schema tag stored in `--state-file`.
-const STATE_SCHEMA: &str = "rsia.findings_cli_state.v1";
+/// Local state file format version stored in `--state-file`.
+const STATE_VERSION: &str = "1";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -411,13 +411,13 @@ pub fn read_state_file(path: &Path) -> Result<Vec<String>, FindingsError> {
             "state file has unexpected keys",
         ));
     }
-    let schema = get_field(obj, "schema")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| FindingsError::new("state_file_invalid", "missing state file schema"))?;
-    if schema != STATE_SCHEMA {
+    let version = get_field(obj, "version")
+        .and_then(JsonValue::as_number)
+        .ok_or_else(|| FindingsError::new("state_file_invalid", "missing state file version"))?;
+    if version != STATE_VERSION {
         return Err(FindingsError::new(
             "state_file_invalid",
-            "unsupported state file schema",
+            "unsupported state file version",
         ));
     }
     let raw_keys = get_field(obj, "reported_keys")
@@ -474,8 +474,8 @@ pub fn write_state_file(path: &Path, keys: &[String]) -> Result<(), FindingsErro
     let doc = JsonValue::Object(vec![
         ("reported_keys".to_owned(), JsonValue::Array(json_keys)),
         (
-            "schema".to_owned(),
-            JsonValue::String(STATE_SCHEMA.to_owned()),
+            "version".to_owned(),
+            JsonValue::Number(STATE_VERSION.to_owned()),
         ),
     ]);
     let mut payload = String::new();
@@ -1095,6 +1095,13 @@ enum JsonValue {
 }
 
 impl JsonValue {
+    fn as_number(&self) -> Option<&str> {
+        match self {
+            Self::Number(n) => Some(n.as_str()),
+            _ => None,
+        }
+    }
+
     fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
