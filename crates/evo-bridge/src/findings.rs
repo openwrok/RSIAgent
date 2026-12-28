@@ -1,25 +1,62 @@
 //! Out-of-session observer client behind `rsia findings` (plan2:AM-54,
 //! plan2:AM-56, plan2:D-95, plan2:D-111, plan2:H3-05).
 //!
-//! Reads `POST /v1/manage/view.findings.list` over loopback HTTP using the
-//! observer token file, prints `items` JSON to stdout, optionally invokes a
-//! user-supplied `--on-new` command once with newly seen unacknowledged
-//! findings on stdin, and persists reported `finding_key` values in a
-//! mode-0600 bounded state file written atomically via temporary file + rename.
-//! Never calls `findings.ack`, never installs schedules, and depends on the
-//! Rust standard library only.
+//! Reads `POST /v1/manage/view.findings.list` over loopback HTTP using an
+//! observer token file opened with `O_NOFOLLOW | O_NONBLOCK`, prints `items`
+//! JSON to stdout, optionally invokes a user-supplied `--on-new` command once
+//! via `sh -c` (on Unix; `cmd /C` on non-Unix) with newly seen unacknowledged
+//! findings JSON on stdin, child stdout discarded, and child stderr inherited,
+//! and persists reported `finding_key` values in a locked mode-0600 bounded
+//! state file written atomically via temporary file, file fsync, rename, and
+//! parent directory fsync. Never calls `findings.ack`, never installs
+//! schedules, and depends on the Rust standard library only.
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const OPEN_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const OPEN_NOFOLLOW_NONBLOCK: i32 = 0o100000 | 0o4000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const OPEN_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
+
+#[cfg(test)]
+static TEST_FILE_SYNC_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_DIR_SYNC_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Exit code when no matching unacknowledged finding is present.
 pub const EXIT_OK: i32 = 0;
@@ -90,6 +127,8 @@ pub struct FindingsOptions {
     pub observer_token_file: PathBuf,
     pub severity: Option<SeverityFilter>,
     pub state_file: Option<PathBuf>,
+    /// User-supplied command executed via `sh -c` on Unix (`cmd /C` on non-Unix)
+    /// when newly seen matching unacknowledged findings appear.
     pub on_new: Option<String>,
 }
 
@@ -258,29 +297,101 @@ pub fn parse_loopback_endpoint(endpoint: &str) -> Result<(SocketAddr, String), F
     Ok((SocketAddr::new(ip, port), authority.to_owned()))
 }
 
-/// Reads and validates the observer token file: regular non-symlink file, mode
-/// 0600 on Unix, UTF-8, at most one trailing LF stripped, 16..=4096 bytes, no
-/// control characters. Never quotes token contents in errors.
+/// Validates that a `finding_key` matches the 32-character lowercase hex
+/// contract format (`^[0-9a-f]{32}$`).
+pub fn is_valid_finding_key(key: &str) -> bool {
+    key.len() == 32 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(unix)]
+fn current_process_uid() -> Result<u32, FindingsError> {
+    #[cfg(target_os = "linux")]
+    if let Ok(meta) = fs::metadata("/proc/self") {
+        return Ok(meta.uid());
+    }
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let probe = base.join(format!(".rsia-findings-uid-probe.{pid}.{seq}"));
+        let opened = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&probe);
+        match opened {
+            Ok(file) => {
+                let uid = file.metadata().map(|m| m.uid());
+                drop(file);
+                let _ = fs::remove_file(&probe);
+                return uid.map_err(|_| {
+                    FindingsError::new("observer_token_invalid", "unable to determine process uid")
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
+        }
+    }
+    Err(FindingsError::new(
+        "observer_token_invalid",
+        "unable to determine process uid",
+    ))
+}
+
+/// Reads and validates the observer token file: opened directly with
+/// `O_NOFOLLOW | O_NONBLOCK` on Unix, then checked on the opened descriptor for
+/// regular file type, current-user ownership, mode 0600, UTF-8, at most one
+/// trailing LF stripped, 16..=4096 bytes, and no control characters. Never
+/// quotes token contents in errors.
 pub fn read_observer_token(path: &Path) -> Result<String, FindingsError> {
+    #[cfg(unix)]
+    {
+        let expected_uid = current_process_uid()?;
+        read_observer_token_for_uid(path, expected_uid)
+    }
+    #[cfg(not(unix))]
+    {
+        read_observer_token_common(path)
+    }
+}
+
+#[cfg(unix)]
+fn read_observer_token_for_uid(path: &Path, expected_uid: u32) -> Result<String, FindingsError> {
+    let invalid = || FindingsError::new("observer_token_invalid", "observer token file is invalid");
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_NOFOLLOW_NONBLOCK)
+        .open(path)
+        .map_err(|_| invalid())?;
+    let opened = file.metadata().map_err(|_| invalid())?;
+    if !opened.file_type().is_file()
+        || opened.uid() != expected_uid
+        || (opened.permissions().mode() & 0o7777) != 0o600
+        || opened.len() > 4097
+    {
+        return Err(invalid());
+    }
+    read_observer_token_from_file(file, opened.len())
+}
+
+#[cfg(not(unix))]
+fn read_observer_token_common(path: &Path) -> Result<String, FindingsError> {
     let invalid = || FindingsError::new("observer_token_invalid", "observer token file is invalid");
     let meta = fs::symlink_metadata(path).map_err(|_| invalid())?;
     if !meta.file_type().is_file() || meta.len() > 4097 {
         return Err(invalid());
     }
-    #[cfg(unix)]
-    if (meta.permissions().mode() & 0o7777) != 0o600 {
-        return Err(invalid());
-    }
     let file = File::open(path).map_err(|_| invalid())?;
     let opened = file.metadata().map_err(|_| invalid())?;
-    if !opened.is_file() || opened.len() > 4097 {
+    if !opened.file_type().is_file() || opened.len() > 4097 {
         return Err(invalid());
     }
-    #[cfg(unix)]
-    if (opened.permissions().mode() & 0o7777) != 0o600 {
-        return Err(invalid());
-    }
-    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    read_observer_token_from_file(file, opened.len())
+}
+
+fn read_observer_token_from_file(file: File, opened_len: u64) -> Result<String, FindingsError> {
+    let invalid = || FindingsError::new("observer_token_invalid", "observer token file is invalid");
+    let mut bytes = Vec::with_capacity(opened_len as usize);
     file.take(4098)
         .read_to_end(&mut bytes)
         .map_err(|_| invalid())?;
@@ -360,34 +471,43 @@ pub fn merge_reported_keys(existing: &[String], newly_reported: &[String]) -> Ve
 }
 
 /// Reads previously reported `finding_key` entries from `--state-file`.
-/// A missing file yields an empty list; symlinks, non-0600 permissions,
-/// oversized files, and invalid schemas are refused.
+/// A missing file yields an empty list; symlinks, FIFOs, wrong ownership,
+/// non-0600 permissions, oversized files, and invalid schemas are refused.
 pub fn read_state_file(path: &Path) -> Result<Vec<String>, FindingsError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(OPEN_NOFOLLOW_NONBLOCK);
+    let file = match opts.open(path) {
+        Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => {
             return Err(FindingsError::new(
                 "state_file_invalid",
-                "unable to inspect state file",
+                "unable to open state file",
             ));
         }
     };
-    if !meta.file_type().is_file() || meta.len() > MAX_STATE_FILE_BYTES {
+    let opened = file.metadata().map_err(|_| {
+        FindingsError::new("state_file_invalid", "unable to inspect opened state file")
+    })?;
+    if !opened.file_type().is_file() || opened.len() > MAX_STATE_FILE_BYTES {
         return Err(FindingsError::new(
             "state_file_invalid",
             "state file must be a bounded regular file",
         ));
     }
     #[cfg(unix)]
-    if (meta.permissions().mode() & 0o7777) != 0o600 {
-        return Err(FindingsError::new(
-            "state_file_invalid",
-            "state file must have mode 0600",
-        ));
+    {
+        let expected_uid = current_process_uid()
+            .map_err(|_| FindingsError::new("state_file_invalid", "unable to check owner"))?;
+        if opened.uid() != expected_uid || (opened.permissions().mode() & 0o7777) != 0o600 {
+            return Err(FindingsError::new(
+                "state_file_invalid",
+                "state file must be owned by current user with mode 0600",
+            ));
+        }
     }
-    let file = File::open(path)
-        .map_err(|_| FindingsError::new("state_file_invalid", "unable to open state file"))?;
     let mut bytes = Vec::new();
     file.take(MAX_STATE_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -435,10 +555,10 @@ pub fn read_state_file(path: &Path) -> Result<Vec<String>, FindingsError> {
         let key = entry.as_str().ok_or_else(|| {
             FindingsError::new("state_file_invalid", "reported_keys must hold strings")
         })?;
-        if key.is_empty() || !seen.insert(key) {
+        if !is_valid_finding_key(key) || !seen.insert(key) {
             return Err(FindingsError::new(
                 "state_file_invalid",
-                "reported_keys must be nonempty unique strings",
+                "reported_keys must be unique 32-hex finding keys",
             ));
         }
         keys.push(key.to_owned());
@@ -446,14 +566,71 @@ pub fn read_state_file(path: &Path) -> Result<Vec<String>, FindingsError> {
     Ok(keys)
 }
 
-/// Atomically writes `keys` (capped at `MAX_STATE_KEYS`) to `path` with mode
-/// `0600` by writing to a sibling temporary file, fsyncing, and renaming.
+fn state_parent_and_name(path: &Path) -> Result<(&Path, String), FindingsError> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| FindingsError::new("state_file_invalid", "state file path has no name"))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok((parent, name.to_owned()))
+}
+
+fn temp_prefix_for(state_name: &str) -> String {
+    format!(".{state_name}.rsia-findings.tmp.")
+}
+
+fn sync_file(file: &File) -> io::Result<()> {
+    file.sync_all()?;
+    #[cfg(test)]
+    TEST_FILE_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+fn sync_dir(dir_path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = File::open(dir_path)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir_path;
+    }
+    #[cfg(test)]
+    TEST_DIR_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Atomically writes `keys` (capped at `MAX_STATE_KEYS` and `MAX_STATE_FILE_BYTES`)
+/// to `path` with mode `0600` by writing to a sibling temporary file, fsyncing
+/// the file, renaming into place, and fsyncing the parent directory.
 pub fn write_state_file(path: &Path, keys: &[String]) -> Result<(), FindingsError> {
+    write_state_file_with_limit(path, keys, MAX_STATE_FILE_BYTES)
+}
+
+fn write_state_file_with_limit(
+    path: &Path,
+    keys: &[String],
+    max_bytes: u64,
+) -> Result<(), FindingsError> {
     if keys.len() > MAX_STATE_KEYS {
         return Err(FindingsError::new(
             "state_file_invalid",
             "cannot store more than 1000 keys",
         ));
+    }
+    let mut seen = BTreeSet::new();
+    for key in keys {
+        if !is_valid_finding_key(key) || !seen.insert(key.as_str()) {
+            return Err(FindingsError::new(
+                "state_file_invalid",
+                "reported_keys must be unique 32-hex finding keys",
+            ));
+        }
     }
     if let Ok(meta) = fs::symlink_metadata(path)
         && !meta.file_type().is_file()
@@ -463,10 +640,7 @@ pub fn write_state_file(path: &Path, keys: &[String]) -> Result<(), FindingsErro
             "state file target is not a regular file",
         ));
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let (parent, state_name) = state_parent_and_name(path)?;
     let mut json_keys = Vec::with_capacity(keys.len());
     for key in keys {
         json_keys.push(JsonValue::String(key.clone()));
@@ -481,11 +655,30 @@ pub fn write_state_file(path: &Path, keys: &[String]) -> Result<(), FindingsErro
     let mut payload = String::new();
     write_json(&doc, &mut payload);
     payload.push('\n');
+    if payload.len() as u64 > max_bytes {
+        return Err(FindingsError::new(
+            "state_file_invalid",
+            "serialized state file exceeds size limit",
+        ));
+    }
 
-    let (tmp_path, mut tmp_file) = create_private_temp_file(parent)?;
+    let (tmp_path, mut tmp_file) = create_private_temp_file(parent, &state_name)?;
     let write_res = (|| -> io::Result<()> {
-        tmp_file.write_all(payload.as_bytes())?;
-        tmp_file.sync_all()?;
+        let bytes = payload.as_bytes();
+        #[cfg(test)]
+        if let Ok(ready_path) = std::env::var("RSIA_TEST_CRASH_READY_FILE") {
+            let half = bytes.len() / 2;
+            tmp_file.write_all(&bytes[..half])?;
+            tmp_file.flush()?;
+            let _ = fs::write(ready_path, b"ready");
+            thread::sleep(Duration::from_secs(30));
+            tmp_file.write_all(&bytes[half..])?;
+        } else {
+            tmp_file.write_all(bytes)?;
+        }
+        #[cfg(not(test))]
+        tmp_file.write_all(bytes)?;
+        sync_file(&tmp_file)?;
         #[cfg(unix)]
         tmp_file.set_permissions(fs::Permissions::from_mode(0o600))?;
         Ok(())
@@ -505,18 +698,28 @@ pub fn write_state_file(path: &Path, keys: &[String]) -> Result<(), FindingsErro
             "failed renaming temporary state file into place",
         ));
     }
+    if sync_dir(parent).is_err() {
+        return Err(FindingsError::new(
+            "state_file_write_failed",
+            "failed syncing parent directory after renaming state file",
+        ));
+    }
     Ok(())
 }
 
-fn create_private_temp_file(parent: &Path) -> Result<(PathBuf, File), FindingsError> {
+fn create_private_temp_file(
+    parent: &Path,
+    state_name: &str,
+) -> Result<(PathBuf, File), FindingsError> {
     let pid = std::process::id();
+    let prefix = temp_prefix_for(state_name);
     for _ in 0..32 {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".rsia-findings-state.{pid}.{seq}.tmp"));
+        let candidate = parent.join(format!("{prefix}{pid}.{seq}"));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(OPEN_NOFOLLOW_NONBLOCK);
         match opts.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -534,19 +737,186 @@ fn create_private_temp_file(parent: &Path) -> Result<(PathBuf, File), FindingsEr
     ))
 }
 
-/// Runs `rsia findings` end to end with the default 4-second HTTP timeout.
+fn acquire_state_lock(state_path: &Path, deadline: Instant) -> Result<File, FindingsError> {
+    let (parent, state_name) = state_parent_and_name(state_path)?;
+    let lock_path = parent.join(format!(".{state_name}.lock"));
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(OPEN_NOFOLLOW_NONBLOCK);
+    let lock_file = opts
+        .open(&lock_path)
+        .map_err(|_| FindingsError::new("state_lock_failed", "unable to open state lock file"))?;
+    let opened = lock_file.metadata().map_err(|_| {
+        FindingsError::new("state_lock_failed", "unable to inspect state lock file")
+    })?;
+    if !opened.file_type().is_file() {
+        return Err(FindingsError::new(
+            "state_lock_failed",
+            "state lock path is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let expected_uid = current_process_uid()
+            .map_err(|_| FindingsError::new("state_lock_failed", "unable to check lock owner"))?;
+        if opened.uid() != expected_uid || (opened.permissions().mode() & 0o7777) != 0o600 {
+            return Err(FindingsError::new(
+                "state_lock_failed",
+                "state lock file must be owned by current user with mode 0600",
+            ));
+        }
+    }
+    loop {
+        match lock_file.try_lock() {
+            Ok(()) => return Ok(lock_file),
+            Err(TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(FindingsError::new(
+                        "state_lock_timeout",
+                        "timed out waiting for state file lock",
+                    ));
+                }
+                thread::sleep((deadline - now).min(Duration::from_millis(10)));
+            }
+            Err(TryLockError::Error(_)) => {
+                return Err(FindingsError::new(
+                    "state_lock_failed",
+                    "unable to lock state file",
+                ));
+            }
+        }
+    }
+}
+
+fn cleanup_leftover_temp_files(state_path: &Path) {
+    let Ok((parent, state_name)) = state_parent_and_name(state_path) else {
+        return;
+    };
+    let prefix = temp_prefix_for(&state_name);
+    #[cfg(unix)]
+    let expected_uid = match current_process_uid() {
+        Ok(uid) => uid,
+        Err(_) => return,
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(&prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        if meta.uid() != expected_uid {
+            continue;
+        }
+        let _ = fs::remove_file(&path);
+    }
+}
+
+/// Default per-I/O socket timeout for HTTP operations.
+pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(4);
+/// Default total wall-clock timeout for a full `rsia findings` HTTP fetch across all pages.
+pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default timeout for a single `--on-new` child command invocation.
+pub const DEFAULT_ON_NEW_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum length of a single HTTP chunk-size line (including extensions).
+const MAX_CHUNK_LINE_BYTES: usize = 256;
+/// Maximum cumulative wire bytes accepted while decoding a chunked response.
+const MAX_CHUNKED_WIRE_BYTES: usize = MAX_RESPONSE_BYTES + 64 * 1024;
+
+/// Usage and behavior documentation for `rsia findings` (plan2:H3-05).
+pub const HELP_TEXT: &str = concat!(
+    "Usage: rsia findings --endpoint <url> --observer-token-file <path> ",
+    "[--severity warn|critical] [--state-file <path>] [--on-new <command>]\n\n",
+    "Queries POST /v1/manage/view.findings.list on a loopback endpoint only ",
+    "(http://127.0.0.1:<port> or http://[::1]:<port>) and writes items JSON to stdout.\n\n",
+    "Options:\n",
+    "  --endpoint <url>             Loopback HTTP origin of rsia serve.\n",
+    "  --observer-token-file <path> Mode-0600 regular file owned by current user.\n",
+    "  --severity <warn|critical>   Threshold for exit code 1 and --on-new.\n",
+    "                               Default (and --severity warn): unacked warn or critical.\n",
+    "                               --severity critical: unacked critical only.\n",
+    "  --state-file <path>          Mode-0600 locked JSON state file (version 1, up to 1,000\n",
+    "                               keys, oldest-first eviction, updated only when --on-new\n",
+    "                               exits 0).\n",
+    "  --on-new <command>           Executed once via `sh -c` (Unix) when unseen matching\n",
+    "                               unacked findings exist, with their JSON on stdin, stdout\n",
+    "                               discarded, stderr inherited, and a 30s timeout.\n\n",
+    "Exit codes:\n",
+    "  0  No matching unacknowledged findings.\n",
+    "  1  At least one matching unacknowledged finding is present.\n",
+    "  2  Invalid arguments, token/state/HTTP/format error, or --on-new failure/timeout.\n",
+    "  3  Server unreachable or total request timeout exceeded.\n"
+);
+
+/// Returns the `--help` text for `rsia findings`.
+pub fn help_text() -> &'static str {
+    HELP_TEXT
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunTimeouts {
+    pub io_timeout: Duration,
+    pub total_timeout: Duration,
+    pub on_new_timeout: Duration,
+}
+
+impl Default for RunTimeouts {
+    fn default() -> Self {
+        Self {
+            io_timeout: DEFAULT_IO_TIMEOUT,
+            total_timeout: DEFAULT_TOTAL_TIMEOUT,
+            on_new_timeout: DEFAULT_ON_NEW_TIMEOUT,
+        }
+    }
+}
+
+/// Runs `rsia findings` end to end with the default timeouts.
 pub fn run_findings(
     options: &FindingsOptions,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    run_findings_with_timeout(options, Duration::from_secs(4), stdout, stderr)
+    run_findings_with_timeouts(options, RunTimeouts::default(), stdout, stderr)
 }
 
 /// Runs `rsia findings` end to end with a caller-specified transport timeout.
 pub fn run_findings_with_timeout(
     options: &FindingsOptions,
     timeout: Duration,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    run_findings_with_timeouts(
+        options,
+        RunTimeouts {
+            io_timeout: timeout,
+            total_timeout: timeout.max(DEFAULT_TOTAL_TIMEOUT),
+            on_new_timeout: DEFAULT_ON_NEW_TIMEOUT,
+        },
+        stdout,
+        stderr,
+    )
+}
+
+/// Runs `rsia findings` end to end with caller-specified I/O, total HTTP, and
+/// `--on-new` timeouts.
+pub fn run_findings_with_timeouts(
+    options: &FindingsOptions,
+    timeouts: RunTimeouts,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
@@ -564,6 +934,26 @@ pub fn run_findings_with_timeout(
             return EXIT_ERROR;
         }
     };
+
+    let _state_lock = match &options.state_file {
+        Some(path) => {
+            let lock_deadline = Instant::now()
+                + timeouts
+                    .total_timeout
+                    .saturating_add(timeouts.on_new_timeout);
+            let lock = match acquire_state_lock(path, lock_deadline) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    let _ = writeln!(stderr, "{err}");
+                    return EXIT_ERROR;
+                }
+            };
+            cleanup_leftover_temp_files(path);
+            Some(lock)
+        }
+        None => None,
+    };
+
     let reported_before = match &options.state_file {
         Some(path) => match read_state_file(path) {
             Ok(keys) => Some(keys),
@@ -575,7 +965,9 @@ pub fn run_findings_with_timeout(
         None => None,
     };
 
-    let (items_json, summaries) = match fetch_all_findings(addr, &host, &token, timeout) {
+    let fetch_deadline = Instant::now() + timeouts.total_timeout;
+    let fetched = match fetch_all_findings(addr, &host, &token, timeouts.io_timeout, fetch_deadline)
+    {
         Ok(result) => result,
         Err(FetchError::Unreachable) => {
             let _ = writeln!(stderr, "serve_unreachable: failed to reach rsia serve");
@@ -588,31 +980,48 @@ pub fn run_findings_with_timeout(
     };
 
     let mut rendered_items = String::new();
-    write_json(&JsonValue::Array(items_json.clone()), &mut rendered_items);
+    write_json(
+        &JsonValue::Array(fetched.items.clone()),
+        &mut rendered_items,
+    );
     if writeln!(stdout, "{rendered_items}").is_err() {
         let _ = writeln!(stderr, "stdout_write_failed: unable to write findings JSON");
         return EXIT_ERROR;
     }
 
+    if !fetched.truncated_kinds.is_empty() {
+        let kinds: Vec<&str> = fetched.truncated_kinds.iter().map(String::as_str).collect();
+        let _ = writeln!(
+            stderr,
+            "warning: findings truncated for kinds [{}]; additional findings may not be listed",
+            kinds.join(", ")
+        );
+    }
+
     if let Some(cmd) = &options.on_new {
-        let new_indices =
-            select_new_finding_indices(&summaries, options.severity, reported_before.as_deref());
+        let new_indices = select_new_finding_indices(
+            &fetched.summaries,
+            options.severity,
+            reported_before.as_deref(),
+        );
         if !new_indices.is_empty() {
             let new_items: Vec<JsonValue> = new_indices
                 .iter()
-                .map(|&idx| items_json[idx].clone())
+                .map(|&idx| fetched.items[idx].clone())
                 .collect();
             let mut stdin_json = String::new();
             write_json(&JsonValue::Array(new_items), &mut stdin_json);
             stdin_json.push('\n');
-            if let Err(err) = run_on_new_command(cmd, stdin_json.as_bytes()) {
+            if let Err(err) =
+                run_on_new_command(cmd, stdin_json.as_bytes(), timeouts.on_new_timeout)
+            {
                 let _ = writeln!(stderr, "{err}");
                 return EXIT_ERROR;
             }
             if let Some(state_path) = &options.state_file {
                 let newly_reported: Vec<String> = new_indices
                     .iter()
-                    .map(|&idx| summaries[idx].finding_key.clone())
+                    .map(|&idx| fetched.summaries[idx].finding_key.clone())
                     .collect();
                 let merged =
                     merge_reported_keys(reported_before.as_deref().unwrap_or(&[]), &newly_reported);
@@ -624,10 +1033,18 @@ pub fn run_findings_with_timeout(
         }
     }
 
-    evaluate_exit_code(&summaries, options.severity, true)
+    evaluate_exit_code(&fetched.summaries, options.severity, true)
 }
 
-fn run_on_new_command(command: &str, stdin_bytes: &[u8]) -> Result<(), FindingsError> {
+/// Runs the user-supplied `--on-new` command via `sh -c` on Unix (`cmd /C` on
+/// non-Unix), writing `stdin_bytes` on a background thread so a non-reading
+/// child never blocks timeout enforcement. Child stdout is discarded and child
+/// stderr is inherited directly.
+fn run_on_new_command(
+    command: &str,
+    stdin_bytes: &[u8],
+    timeout: Duration,
+) -> Result<(), FindingsError> {
     #[cfg(unix)]
     let mut cmd = {
         let mut c = Command::new("sh");
@@ -640,26 +1057,57 @@ fn run_on_new_command(command: &str, stdin_bytes: &[u8]) -> Result<(), FindingsE
         c.args(["/C", command]);
         c
     };
-    // Keep child stdout isolated so user command output never corrupts findings JSON.
+    // Keep child stdout isolated so user command output never corrupts findings JSON,
+    // while letting child stderr flow directly through to the caller.
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::inherit());
     let mut child = cmd
         .spawn()
         .map_err(|_| FindingsError::new("on_new_failed", "unable to spawn --on-new command"))?;
-    if let Some(mut child_stdin) = child.stdin.take() {
-        let _ = child_stdin.write_all(stdin_bytes);
+    let writer_handle = child.stdin.take().map(|mut child_stdin| {
+        let payload = stdin_bytes.to_vec();
+        thread::spawn(move || {
+            let _ = child_stdin.write_all(&payload);
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if let Some(handle) = writer_handle {
+                    let _ = handle.join();
+                }
+                if !status.success() {
+                    return Err(FindingsError::new(
+                        "on_new_failed",
+                        "the --on-new command exited with a non-zero status",
+                    ));
+                }
+                return Ok(());
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(FindingsError::new(
+                        "on_new_timeout",
+                        "the --on-new command timed out",
+                    ));
+                }
+                thread::sleep((deadline - now).min(Duration::from_millis(5)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(FindingsError::new(
+                    "on_new_failed",
+                    "unable to wait for --on-new command",
+                ));
+            }
+        }
     }
-    let status = child
-        .wait()
-        .map_err(|_| FindingsError::new("on_new_failed", "unable to wait for --on-new command"))?;
-    if !status.success() {
-        return Err(FindingsError::new(
-            "on_new_failed",
-            "the --on-new command exited with a non-zero status",
-        ));
-    }
-    Ok(())
 }
 
 enum FetchError {
@@ -667,14 +1115,48 @@ enum FetchError {
     Failed(FindingsError),
 }
 
+struct FetchedFindings {
+    items: Vec<JsonValue>,
+    summaries: Vec<FindingSummary>,
+    truncated_kinds: BTreeSet<String>,
+}
+
+fn remaining_budget(deadline: Instant, io_timeout: Duration) -> Result<Duration, FetchError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(FetchError::Unreachable);
+    }
+    Ok((deadline - now).min(io_timeout))
+}
+
+fn json_contains_secret(value: &JsonValue, secret: &str) -> bool {
+    if secret.is_empty() {
+        return false;
+    }
+    match value {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => false,
+        JsonValue::String(s) => s.contains(secret),
+        JsonValue::Array(items) => items.iter().any(|v| json_contains_secret(v, secret)),
+        JsonValue::Object(entries) => entries
+            .iter()
+            .any(|(k, v)| k.contains(secret) || json_contains_secret(v, secret)),
+    }
+}
+
+fn is_nonneg_json_int(num: &str) -> bool {
+    !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) && num.parse::<u64>().is_ok()
+}
+
 fn fetch_all_findings(
     addr: SocketAddr,
     host: &str,
     token: &str,
-    timeout: Duration,
-) -> Result<(Vec<JsonValue>, Vec<FindingSummary>), FetchError> {
+    io_timeout: Duration,
+    deadline: Instant,
+) -> Result<FetchedFindings, FetchError> {
     let mut all_items = Vec::new();
     let mut all_summaries = Vec::new();
+    let mut all_truncated_kinds = BTreeSet::new();
     let mut cursor: Option<String> = None;
     let mut seen_cursors = BTreeSet::new();
 
@@ -693,11 +1175,11 @@ fn fetch_all_findings(
                 write_json(&JsonValue::Object(fields), &mut body);
             }
         }
-        let raw = post_view_page(addr, host, token, body.as_bytes(), timeout)?;
+        let raw = post_view_page(addr, host, token, body.as_bytes(), io_timeout, deadline)?;
         if contains_subslice(&raw, token.as_bytes()) {
             return Err(FetchError::Failed(FindingsError::new(
                 "upstream_response_invalid",
-                "server response echoed observer credential",
+                "server response rejected",
             )));
         }
         let text = std::str::from_utf8(&raw).map_err(|_| {
@@ -712,12 +1194,49 @@ fn fetch_all_findings(
                 "server response is not valid JSON",
             ))
         })?;
+        if json_contains_secret(&parsed, token) {
+            return Err(FetchError::Failed(FindingsError::new(
+                "upstream_response_invalid",
+                "server response rejected",
+            )));
+        }
         let obj = parsed.as_object().ok_or_else(|| {
             FetchError::Failed(FindingsError::new(
                 "upstream_response_invalid",
                 "server response must be a JSON object",
             ))
         })?;
+        let as_of_ms = get_field(obj, "as_of_ms")
+            .and_then(JsonValue::as_number)
+            .ok_or_else(|| {
+                FetchError::Failed(FindingsError::new(
+                    "upstream_response_invalid",
+                    "server response missing as_of_ms",
+                ))
+            })?;
+        if !is_nonneg_json_int(as_of_ms) {
+            return Err(FetchError::Failed(FindingsError::new(
+                "upstream_response_invalid",
+                "server response has invalid as_of_ms",
+            )));
+        }
+        let truncated_kinds = get_field(obj, "truncated_kinds")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| {
+                FetchError::Failed(FindingsError::new(
+                    "upstream_response_invalid",
+                    "server response missing truncated_kinds",
+                ))
+            })?;
+        for kind in truncated_kinds {
+            let kind_str = kind.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                FetchError::Failed(FindingsError::new(
+                    "upstream_response_invalid",
+                    "server response has invalid truncated_kinds entry",
+                ))
+            })?;
+            all_truncated_kinds.insert(kind_str.to_owned());
+        }
         let items = get_field(obj, "items")
             .and_then(JsonValue::as_array)
             .ok_or_else(|| {
@@ -742,7 +1261,13 @@ fn fetch_all_findings(
             }
         };
         match next_cursor {
-            None => return Ok((all_items, all_summaries)),
+            None => {
+                return Ok(FetchedFindings {
+                    items: all_items,
+                    summaries: all_summaries,
+                    truncated_kinds: all_truncated_kinds,
+                });
+            }
             Some(next) => {
                 if !seen_cursors.insert(next.clone()) {
                     return Err(FetchError::Failed(FindingsError::new(
@@ -764,13 +1289,13 @@ fn parse_finding_summary(item: &JsonValue) -> Result<FindingSummary, FindingsErr
     let invalid = || {
         FindingsError::new(
             "upstream_response_invalid",
-            "finding item is missing required fields",
+            "finding item is missing or has invalid required fields",
         )
     };
     let obj = item.as_object().ok_or_else(invalid)?;
     let finding_key = get_field(obj, "finding_key")
         .and_then(JsonValue::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_valid_finding_key(s))
         .ok_or_else(invalid)?;
     let severity = get_field(obj, "severity")
         .and_then(JsonValue::as_str)
@@ -786,66 +1311,93 @@ fn parse_finding_summary(item: &JsonValue) -> Result<FindingSummary, FindingsErr
     })
 }
 
+fn read_with_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    io_timeout: Duration,
+    deadline: Instant,
+) -> Result<usize, FetchError> {
+    loop {
+        let budget = remaining_budget(deadline, io_timeout)?;
+        let _ = stream.set_read_timeout(Some(budget));
+        match stream.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(FetchError::Unreachable),
+        }
+    }
+}
+
+fn write_all_with_deadline(
+    stream: &mut TcpStream,
+    mut bytes: &[u8],
+    io_timeout: Duration,
+    deadline: Instant,
+) -> Result<(), FetchError> {
+    while !bytes.is_empty() {
+        let budget = remaining_budget(deadline, io_timeout)?;
+        let _ = stream.set_write_timeout(Some(budget));
+        match stream.write(bytes) {
+            Ok(0) => return Err(FetchError::Unreachable),
+            Ok(n) => bytes = &bytes[n..],
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(FetchError::Unreachable),
+        }
+    }
+    Ok(())
+}
+
 fn post_view_page(
     addr: SocketAddr,
     host: &str,
     token: &str,
     body: &[u8],
-    timeout: Duration,
+    io_timeout: Duration,
+    deadline: Instant,
 ) -> Result<Vec<u8>, FetchError> {
+    let connect_budget = remaining_budget(deadline, io_timeout)?;
     let mut stream =
-        TcpStream::connect_timeout(&addr, timeout).map_err(|_| FetchError::Unreachable)?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+        TcpStream::connect_timeout(&addr, connect_budget).map_err(|_| FetchError::Unreachable)?;
 
     let request = format!(
         "POST {FINDINGS_VIEW_PATH} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream
-        .write_all(request.as_bytes())
-        .and_then(|_| stream.write_all(body))
-        .and_then(|_| stream.flush())
-        .map_err(|_| FetchError::Unreachable)?;
+    write_all_with_deadline(&mut stream, request.as_bytes(), io_timeout, deadline)?;
+    write_all_with_deadline(&mut stream, body, io_timeout, deadline)?;
+    let _ = stream.flush();
 
-    // Read headers bounded by MAX_HEADER_BYTES.
+    // Read headers bounded strictly by MAX_HEADER_BYTES.
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     let header_end = loop {
         if let Some(pos) = find_subslice(&raw, b"\r\n\r\n") {
+            if pos > MAX_HEADER_BYTES {
+                return Err(FetchError::Failed(FindingsError::new(
+                    "upstream_response_invalid",
+                    "server response headers exceed size limit",
+                )));
+            }
             break pos;
         }
-        if raw.len() >= MAX_HEADER_BYTES {
+        if raw.len() > MAX_HEADER_BYTES + 4 {
             return Err(FetchError::Failed(FindingsError::new(
                 "upstream_response_invalid",
                 "server response headers exceed size limit",
             )));
         }
-        match stream.read(&mut buf) {
-            Ok(0) => {
-                return if raw.is_empty() {
-                    Err(FetchError::Unreachable)
-                } else {
-                    Err(FetchError::Failed(FindingsError::new(
-                        "upstream_response_invalid",
-                        "server closed connection before response headers completed",
-                    )))
-                };
-            }
-            Ok(n) => raw.extend_from_slice(&buf[..n]),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::TimedOut
-                        | io::ErrorKind::WouldBlock
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionAborted
-                ) =>
-            {
-                return Err(FetchError::Unreachable);
-            }
-            Err(_) => return Err(FetchError::Unreachable),
+        let n = read_with_deadline(&mut stream, &mut buf, io_timeout, deadline)?;
+        if n == 0 {
+            return if raw.is_empty() {
+                Err(FetchError::Unreachable)
+            } else {
+                Err(FetchError::Failed(FindingsError::new(
+                    "upstream_response_invalid",
+                    "server closed connection before response headers completed",
+                )))
+            };
         }
+        raw.extend_from_slice(&buf[..n]);
     };
 
     let header_text = std::str::from_utf8(&raw[..header_end]).map_err(|_| {
@@ -875,6 +1427,7 @@ fn post_view_page(
     }
 
     let mut content_length: Option<usize> = None;
+    let mut transfer_encoding_seen = false;
     let mut chunked = false;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
@@ -886,20 +1439,24 @@ fn post_view_page(
         let name = name.trim();
         let value = value.trim();
         if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err(FetchError::Failed(FindingsError::new(
+                    "upstream_response_invalid",
+                    "duplicate Content-Length header",
+                )));
+            }
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(FetchError::Failed(FindingsError::new(
+                    "upstream_response_invalid",
+                    "invalid Content-Length header",
+                )));
+            }
             let parsed: usize = value.parse().map_err(|_| {
                 FetchError::Failed(FindingsError::new(
                     "upstream_response_invalid",
                     "invalid Content-Length header",
                 ))
             })?;
-            if let Some(prev) = content_length
-                && prev != parsed
-            {
-                return Err(FetchError::Failed(FindingsError::new(
-                    "upstream_response_invalid",
-                    "conflicting Content-Length headers",
-                )));
-            }
             if parsed > MAX_RESPONSE_BYTES {
                 return Err(FetchError::Failed(FindingsError::new(
                     "upstream_too_large",
@@ -907,22 +1464,38 @@ fn post_view_page(
                 )));
             }
             content_length = Some(parsed);
-        } else if name.eq_ignore_ascii_case("transfer-encoding")
-            && value
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
-        {
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if transfer_encoding_seen {
+                return Err(FetchError::Failed(FindingsError::new(
+                    "upstream_response_invalid",
+                    "duplicate Transfer-Encoding header",
+                )));
+            }
+            transfer_encoding_seen = true;
+            if !value.eq_ignore_ascii_case("chunked") {
+                return Err(FetchError::Failed(FindingsError::new(
+                    "upstream_response_invalid",
+                    "unsupported Transfer-Encoding header",
+                )));
+            }
             chunked = true;
         }
     }
 
+    if content_length.is_some() && transfer_encoding_seen {
+        return Err(FetchError::Failed(FindingsError::new(
+            "upstream_response_invalid",
+            "conflicting Content-Length and Transfer-Encoding headers",
+        )));
+    }
+
     let remainder = raw[header_end + 4..].to_vec();
     if chunked {
-        read_chunked_body(&mut stream, remainder)
+        read_chunked_body(&mut stream, remainder, io_timeout, deadline)
     } else if let Some(expected) = content_length {
-        read_exact_bounded_body(&mut stream, remainder, expected)
+        read_exact_bounded_body(&mut stream, remainder, expected, io_timeout, deadline)
     } else {
-        read_eof_bounded_body(&mut stream, remainder)
+        read_eof_bounded_body(&mut stream, remainder, io_timeout, deadline)
     }
 }
 
@@ -944,6 +1517,8 @@ fn read_exact_bounded_body(
     stream: &mut TcpStream,
     mut body: Vec<u8>,
     expected: usize,
+    io_timeout: Duration,
+    deadline: Instant,
 ) -> Result<Vec<u8>, FetchError> {
     if body.len() > expected {
         return Err(FetchError::Failed(FindingsError::new(
@@ -954,21 +1529,24 @@ fn read_exact_bounded_body(
     let mut buf = [0u8; 4096];
     while body.len() < expected {
         let want = (expected - body.len()).min(buf.len());
-        match stream.read(&mut buf[..want]) {
-            Ok(0) => {
-                return Err(FetchError::Failed(FindingsError::new(
-                    "upstream_response_invalid",
-                    "server closed connection before Content-Length bytes arrived",
-                )));
-            }
-            Ok(n) => body.extend_from_slice(&buf[..n]),
-            Err(_) => return Err(FetchError::Unreachable),
+        let n = read_with_deadline(stream, &mut buf[..want], io_timeout, deadline)?;
+        if n == 0 {
+            return Err(FetchError::Failed(FindingsError::new(
+                "upstream_response_invalid",
+                "server closed connection before Content-Length bytes arrived",
+            )));
         }
+        body.extend_from_slice(&buf[..n]);
     }
     Ok(body)
 }
 
-fn read_eof_bounded_body(stream: &mut TcpStream, mut body: Vec<u8>) -> Result<Vec<u8>, FetchError> {
+fn read_eof_bounded_body(
+    stream: &mut TcpStream,
+    mut body: Vec<u8>,
+    io_timeout: Duration,
+    deadline: Instant,
+) -> Result<Vec<u8>, FetchError> {
     if body.len() > MAX_RESPONSE_BYTES {
         return Err(FetchError::Failed(FindingsError::new(
             "upstream_too_large",
@@ -977,56 +1555,80 @@ fn read_eof_bounded_body(stream: &mut TcpStream, mut body: Vec<u8>) -> Result<Ve
     }
     let mut buf = [0u8; 4096];
     loop {
-        match stream.read(&mut buf) {
-            Ok(0) => return Ok(body),
-            Ok(n) => {
-                body.extend_from_slice(&buf[..n]);
-                if body.len() > MAX_RESPONSE_BYTES {
-                    return Err(FetchError::Failed(FindingsError::new(
-                        "upstream_too_large",
-                        "server response exceeds 512 KiB",
-                    )));
-                }
-            }
-            Err(_) => return Err(FetchError::Unreachable),
+        let n = read_with_deadline(stream, &mut buf, io_timeout, deadline)?;
+        if n == 0 {
+            return Ok(body);
+        }
+        body.extend_from_slice(&buf[..n]);
+        if body.len() > MAX_RESPONSE_BYTES {
+            return Err(FetchError::Failed(FindingsError::new(
+                "upstream_too_large",
+                "server response exceeds 512 KiB",
+            )));
         }
     }
 }
 
-fn read_chunked_body(stream: &mut TcpStream, mut wire: Vec<u8>) -> Result<Vec<u8>, FetchError> {
+fn read_chunked_body(
+    stream: &mut TcpStream,
+    mut wire: Vec<u8>,
+    io_timeout: Duration,
+    deadline: Instant,
+) -> Result<Vec<u8>, FetchError> {
+    if wire.len() > MAX_CHUNKED_WIRE_BYTES {
+        return Err(FetchError::Failed(FindingsError::new(
+            "upstream_too_large",
+            "chunked response exceeds wire size limit",
+        )));
+    }
     let mut out = Vec::new();
     let mut pos = 0usize;
+    let mut total_wire = wire.len();
     let mut buf = [0u8; 4096];
-    let mut ensure =
-        |stream: &mut TcpStream, wire: &mut Vec<u8>, need: usize| -> Result<(), FetchError> {
-            while wire.len() < need {
-                match stream.read(&mut buf) {
-                    Ok(0) => {
-                        return Err(FetchError::Failed(FindingsError::new(
-                            "upstream_response_invalid",
-                            "truncated chunked body",
-                        )));
-                    }
-                    Ok(n) => wire.extend_from_slice(&buf[..n]),
-                    Err(_) => return Err(FetchError::Unreachable),
-                }
+    let mut ensure = |stream: &mut TcpStream,
+                      wire: &mut Vec<u8>,
+                      total_wire: &mut usize,
+                      need: usize|
+     -> Result<(), FetchError> {
+        while wire.len() < need {
+            let n = read_with_deadline(stream, &mut buf, io_timeout, deadline)?;
+            if n == 0 {
+                return Err(FetchError::Failed(FindingsError::new(
+                    "upstream_response_invalid",
+                    "truncated chunked body",
+                )));
             }
-            Ok(())
-        };
+            *total_wire = total_wire.saturating_add(n);
+            if *total_wire > MAX_CHUNKED_WIRE_BYTES {
+                return Err(FetchError::Failed(FindingsError::new(
+                    "upstream_too_large",
+                    "chunked response exceeds wire size limit",
+                )));
+            }
+            wire.extend_from_slice(&buf[..n]);
+        }
+        Ok(())
+    };
 
     loop {
         let line_end = loop {
             if let Some(rel) = find_subslice(&wire[pos..], b"\r\n") {
+                if rel > MAX_CHUNK_LINE_BYTES {
+                    return Err(FetchError::Failed(FindingsError::new(
+                        "upstream_response_invalid",
+                        "chunk size line exceeds limit",
+                    )));
+                }
                 break pos + rel;
             }
-            if wire.len() - pos > 1024 {
+            if wire.len() - pos > MAX_CHUNK_LINE_BYTES + 2 {
                 return Err(FetchError::Failed(FindingsError::new(
                     "upstream_response_invalid",
-                    "chunk size line too long",
+                    "chunk size line exceeds limit",
                 )));
             }
             let target = wire.len() + 1;
-            ensure(stream, &mut wire, target)?;
+            ensure(stream, &mut wire, &mut total_wire, target)?;
         };
         let size_line = std::str::from_utf8(&wire[pos..line_end]).map_err(|_| {
             FetchError::Failed(FindingsError::new(
@@ -1049,7 +1651,32 @@ fn read_chunked_body(stream: &mut TcpStream, mut wire: Vec<u8>) -> Result<Vec<u8
         })?;
         pos = line_end + 2;
         if size == 0 {
-            return Ok(out);
+            // Consume bounded trailers until the terminating empty CRLF line.
+            loop {
+                let trailer_end = loop {
+                    if let Some(rel) = find_subslice(&wire[pos..], b"\r\n") {
+                        if rel > MAX_HEADER_BYTES {
+                            return Err(FetchError::Failed(FindingsError::new(
+                                "upstream_response_invalid",
+                                "chunked trailer exceeds limit",
+                            )));
+                        }
+                        break pos + rel;
+                    }
+                    if wire.len() - pos > MAX_HEADER_BYTES + 2 {
+                        return Err(FetchError::Failed(FindingsError::new(
+                            "upstream_response_invalid",
+                            "chunked trailer exceeds limit",
+                        )));
+                    }
+                    let target = wire.len() + 1;
+                    ensure(stream, &mut wire, &mut total_wire, target)?;
+                };
+                if trailer_end == pos {
+                    return Ok(out);
+                }
+                pos = trailer_end + 2;
+            }
         }
         if out.len().saturating_add(size) > MAX_RESPONSE_BYTES {
             return Err(FetchError::Failed(FindingsError::new(
@@ -1057,7 +1684,7 @@ fn read_chunked_body(stream: &mut TcpStream, mut wire: Vec<u8>) -> Result<Vec<u8
                 "server response exceeds 512 KiB",
             )));
         }
-        ensure(stream, &mut wire, pos + size + 2)?;
+        ensure(stream, &mut wire, &mut total_wire, pos + size + 2)?;
         if &wire[pos + size..pos + size + 2] != b"\r\n" {
             return Err(FetchError::Failed(FindingsError::new(
                 "upstream_response_invalid",
@@ -2225,5 +2852,949 @@ mod tests {
             assert_eq!(run_findings(&v6_opts, &mut out, &mut err), EXIT_OK);
             assert!(String::from_utf8(out).unwrap().contains(&k2));
         }
+    }
+
+    fn start_raw_http<F>(handler: F) -> (String, thread::JoinHandle<()>)
+    where
+        F: Fn(TcpStream) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                handler(stream);
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    #[test]
+    fn escaped_token_echo_in_value_or_key_is_refused() {
+        let dir = TempDir::new("esc-echo");
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let escaped_tok = TOKEN.replacen('o', "\\u006f", 1);
+        let escaped_val = escaped_tok.clone();
+        let (ep_val, _, _) = start_mock_http(move |_, _, _| {
+            let body = format!(
+                r#"{{"items":[{{"finding_key":"{}","severity":"warn","acked":false,"summary":"{}"}}],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}}"#,
+                "a".repeat(32),
+                escaped_val
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        });
+        let marker = dir.join("should-not-exist");
+        let opts = FindingsOptions {
+            endpoint: ep_val,
+            observer_token_file: tok_path.clone(),
+            severity: None,
+            state_file: None,
+            on_new: Some(format!("touch '{}'", marker.display())),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run_findings(&opts, &mut out, &mut err), EXIT_ERROR);
+        assert!(out.is_empty());
+        assert!(!marker.exists());
+        assert!(!String::from_utf8_lossy(&err).contains(TOKEN));
+
+        // Escaped token inside a nested object key must also be refused.
+        let escaped_key = escaped_tok;
+        let (ep_key, _, _) = start_mock_http(move |_, _, _| {
+            let body = format!(
+                r#"{{"items":[{{"finding_key":"{}","severity":"info","acked":false,"ack":{{"{}":"x"}}}}],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}}"#,
+                "b".repeat(32),
+                escaped_key
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_key,
+                    on_new: None,
+                    ..opts
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+        assert!(!String::from_utf8_lossy(&err).contains(TOKEN));
+    }
+
+    #[test]
+    fn total_timeout_caps_slow_drip_server_with_exit_3() {
+        let dir = TempDir::new("slow-drip");
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let (ep, _) = start_raw_http(|mut stream| {
+            let mut req = [0u8; 2048];
+            let _ = stream.read(&mut req);
+            let body = format!(
+                r#"{{"items":[{}],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}}"#,
+                item_json(&"a".repeat(32), "info", false)
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            for b in resp.as_bytes() {
+                if stream.write_all(&[*b]).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                thread::sleep(Duration::from_millis(30));
+            }
+        });
+        let opts = FindingsOptions {
+            endpoint: ep,
+            observer_token_file: tok_path,
+            severity: None,
+            state_file: None,
+            on_new: None,
+        };
+        let timeouts = RunTimeouts {
+            io_timeout: Duration::from_millis(200),
+            total_timeout: Duration::from_millis(300),
+            on_new_timeout: Duration::from_secs(2),
+        };
+        let start = std::time::Instant::now();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_findings_with_timeouts(&opts, timeouts, &mut out, &mut err);
+        assert_eq!(code, EXIT_UNREACHABLE);
+        assert!(
+            start.elapsed() < Duration::from_millis(1500),
+            "slow drip was not stopped by total timeout: {:?}",
+            start.elapsed()
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn incomplete_or_malformed_pages_never_report_zero() {
+        let dir = TempDir::new("fail-closed");
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let base_opts = FindingsOptions {
+            endpoint: String::new(),
+            observer_token_file: tok_path,
+            severity: None,
+            state_file: None,
+            on_new: None,
+        };
+
+        // 1. Page 2 disconnects immediately -> EXIT_UNREACHABLE (3).
+        let p2_req_count = Arc::new(AtomicUsize::new(0));
+        let p2_req_count_c = Arc::clone(&p2_req_count);
+        let (ep_p2_drop, _) = start_raw_http(move |mut stream| {
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            if p2_req_count_c.fetch_add(1, Ordering::Relaxed) >= 1 {
+                return; // drop page 2 without sending any response
+            }
+            let body = r#"{"items":[],"next_cursor":"cur-p2","as_of_ms":1,"truncated_kinds":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_p2_drop,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_UNREACHABLE
+        );
+        assert!(out.is_empty());
+
+        // 2. Page 2 returns HTTP 500 -> EXIT_ERROR (2).
+        let (ep_p2_500, _, _) = start_mock_http(|_, _, body| {
+            if body.contains("cur-500") {
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    .to_owned()
+            } else {
+                let b = r#"{"items":[],"next_cursor":"cur-500","as_of_ms":1,"truncated_kinds":[]}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    b.len(),
+                    b
+                )
+            }
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_p2_500,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+
+        // 3. Exceeding MAX_PAGES with distinct cursors -> EXIT_ERROR (2).
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_c = Arc::clone(&counter);
+        let (ep_many, _, _) = start_mock_http(move |_, _, _| {
+            let n = counter_c.fetch_add(1, Ordering::Relaxed);
+            let b = format!(
+                r#"{{"items":[],"next_cursor":"cur-{n}","as_of_ms":1,"truncated_kinds":[]}}"#
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_many,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+
+        // 4. Item missing `acked` -> EXIT_ERROR (2).
+        let (ep_no_acked, _, _) = start_mock_http(|_, _, _| {
+            let b = format!(
+                r#"{{"items":[{{"finding_key":"{}","severity":"info"}}],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}}"#,
+                "a".repeat(32)
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_no_acked,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+
+        // 5. Unknown severity -> EXIT_ERROR (2).
+        let (ep_bad_sev, _, _) = start_mock_http(|_, _, _| {
+            let b = format!(
+                r#"{{"items":[{{"finding_key":"{}","severity":"urgent","acked":false}}],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}}"#,
+                "a".repeat(32)
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_bad_sev,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+
+        // 6. Content-Length truncated -> EXIT_ERROR (2).
+        let (ep_trunc_cl, _, _) = start_mock_http(|_, _, _| {
+            "HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"items\":[]"
+                .to_owned()
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_trunc_cl,
+                    ..base_opts
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn truncated_kinds_warns_on_stderr_and_missing_envelope_fields_exit_2() {
+        let dir = TempDir::new("trunc-kinds");
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let base_opts = FindingsOptions {
+            endpoint: String::new(),
+            observer_token_file: tok_path,
+            severity: None,
+            state_file: None,
+            on_new: None,
+        };
+
+        // Non-empty truncated_kinds keeps exit code 0 when only info items present,
+        // and emits a warning line naming the truncated kinds on stderr.
+        let (ep_trunc, _, _) = start_mock_http(|_, _, _| {
+            let b = format!(
+                r#"{{"items":[{}],"next_cursor":null,"as_of_ms":42,"truncated_kinds":["budget_low","job_blocked"]}}"#,
+                item_json(&"a".repeat(32), "info", false)
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_trunc,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_OK
+        );
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(err_str.contains("budget_low"), "{err_str}");
+        assert!(err_str.contains("job_blocked"), "{err_str}");
+
+        // Non-empty truncated_kinds with an unacked warn finding keeps exit code 1 and warns.
+        let (ep_trunc_warn, _, _) = start_mock_http(|_, _, _| {
+            let b = format!(
+                r#"{{"items":[{}],"next_cursor":null,"as_of_ms":42,"truncated_kinds":["budget_low"]}}"#,
+                item_json(&"b".repeat(32), "warn", false)
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_trunc_warn,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_FINDINGS
+        );
+        assert!(String::from_utf8(err).unwrap().contains("budget_low"));
+
+        // Missing truncated_kinds -> EXIT_ERROR (2).
+        let (ep_no_tk, _, _) = start_mock_http(|_, _, _| {
+            let b = r#"{"items":[],"next_cursor":null,"as_of_ms":42}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_no_tk,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+
+        // Missing as_of_ms -> EXIT_ERROR (2).
+        let (ep_no_asof, _, _) = start_mock_http(|_, _, _| {
+            let b = r#"{"items":[],"next_cursor":null,"truncated_kinds":[]}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_no_asof,
+                    ..base_opts
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn finding_key_format_and_help_text_are_enforced() {
+        let dir = TempDir::new("key-fmt");
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        for bad_key in [
+            "short",
+            &"A".repeat(32),
+            &"g".repeat(32),
+            &"a".repeat(33),
+            &"a".repeat(31),
+        ] {
+            let k = bad_key.to_owned();
+            let (ep, _, _) = start_mock_http(move |_, _, _| {
+                let b = format!(
+                    r#"{{"items":[{}],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}}"#,
+                    item_json(&k, "warn", false)
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    b.len(),
+                    b
+                )
+            });
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            assert_eq!(
+                run_findings(
+                    &FindingsOptions {
+                        endpoint: ep,
+                        observer_token_file: tok_path.clone(),
+                        severity: None,
+                        state_file: None,
+                        on_new: None,
+                    },
+                    &mut out,
+                    &mut err
+                ),
+                EXIT_ERROR,
+                "expected invalid finding_key {bad_key} to exit 2"
+            );
+            assert!(out.is_empty());
+        }
+
+        // Write refuses invalid finding keys before touching disk.
+        let bad_state = dir.join("bad-keys.json");
+        assert!(write_state_file(&bad_state, &["not-a-32-hex-key".to_owned()]).is_err());
+        assert!(!bad_state.exists());
+
+        // Help text documents decided behaviors and `sh -c`.
+        assert!(HELP_TEXT.contains("sh -c"));
+        assert!(HELP_TEXT.contains("--severity"));
+        assert!(HELP_TEXT.contains("1,000"));
+        assert!(HELP_TEXT.contains("loopback"));
+    }
+
+    #[test]
+    fn on_new_timeout_and_nonblocking_large_stdin() {
+        let dir = TempDir::new("onnew-to");
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let state_path = dir.join("state.json");
+        // Produce >128 KiB of item JSON to overflow the 64 KiB OS pipe buffer if written synchronously.
+        let big_summary = "x".repeat(4_000);
+        let items: Vec<String> = (0..40)
+            .map(|i| {
+                format!(
+                    r#"{{"finding_key":"{:032x}","kind":"budget_low","severity":"warn","subject_id":"s","occurrence":"o","summary":"{}","since_ms":1,"acked":false,"ack":null}}"#,
+                    i + 1,
+                    big_summary
+                )
+            })
+            .collect();
+        let body = format!(
+            r#"{{"items":[{}],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}}"#,
+            items.join(",")
+        );
+        let (ep, _, _) = start_mock_http(move |_, _, _| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        });
+        let opts = FindingsOptions {
+            endpoint: ep,
+            observer_token_file: tok_path,
+            severity: None,
+            state_file: Some(state_path.clone()),
+            on_new: Some("exec sleep 10".to_owned()),
+        };
+        let timeouts = RunTimeouts {
+            io_timeout: Duration::from_secs(2),
+            total_timeout: Duration::from_secs(5),
+            on_new_timeout: Duration::from_millis(150),
+        };
+        let start = std::time::Instant::now();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings_with_timeouts(&opts, timeouts, &mut out, &mut err),
+            EXIT_ERROR
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(2000),
+            "hung waiting on --on-new or stdin pipe: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(read_state_file(&state_path).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn http_framing_limits_reject_headers_chunked_eof_and_cl_te_conflict() {
+        let dir = TempDir::new("framing");
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let base_opts = FindingsOptions {
+            endpoint: String::new(),
+            observer_token_file: tok_path,
+            severity: None,
+            state_file: None,
+            on_new: None,
+        };
+
+        // 1. Both Content-Length and Transfer-Encoding: chunked -> EXIT_ERROR (2).
+        let (ep_cl_te, _, _) = start_mock_http(|_, _, _| {
+            let body = r#"{"items":[],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                body.len(),
+                body.len(),
+                body
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_cl_te,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+
+        // 2. Response headers exceeding MAX_HEADER_BYTES delivered in one write -> EXIT_ERROR (2).
+        let (ep_big_hdr, _, _) = start_mock_http(|_, _, _| {
+            let pad = "a".repeat(MAX_HEADER_BYTES + 64);
+            format!(
+                "HTTP/1.1 200 OK\r\nX-Pad: {pad}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_big_hdr,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+
+        // 3. Chunked body exceeding MAX_RESPONSE_BYTES -> EXIT_ERROR (2).
+        let (ep_big_chunk, _, _) = start_mock_http(|_, _, _| {
+            let piece = "a".repeat(64 * 1024);
+            let mut resp = String::from(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            for _ in 0..9 {
+                resp.push_str(&format!("{:x}\r\n{}\r\n", piece.len(), piece));
+            }
+            resp.push_str("0\r\n\r\n");
+            resp
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_big_chunk,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+
+        // 4. Chunked extension line exceeding MAX_CHUNK_LINE_BYTES -> EXIT_ERROR (2).
+        let (ep_chunk_ext, _, _) = start_mock_http(|_, _, _| {
+            let ext = "e".repeat(MAX_CHUNK_LINE_BYTES + 32);
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1;{ext}\r\nx\r\n0\r\n\r\n"
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_chunk_ext,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+
+        // 5. Chunked cumulative wire bloat (tiny 1-byte chunks with extensions) -> EXIT_ERROR (2).
+        let (ep_chunk_bloat, _, _) = start_mock_http(|_, _, _| {
+            let ext = "e".repeat(120);
+            let mut resp = String::from(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            for _ in 0..6000 {
+                resp.push_str(&format!("1;{ext}\r\n \r\n"));
+            }
+            resp.push_str("0\r\n\r\n");
+            resp
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_chunk_bloat,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+
+        // 6. Close-delimited (no Content-Length, no Transfer-Encoding) > MAX_RESPONSE_BYTES -> EXIT_ERROR (2).
+        let (ep_eof_big, _, _) = start_mock_http(|_, _, _| {
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+                "a".repeat(MAX_RESPONSE_BYTES + 10)
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_eof_big,
+                    ..base_opts
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_file_rejects_fifo_without_blocking() {
+        let dir = TempDir::new("fifo");
+        let fifo = dir.join("obs.fifo");
+        let status = Command::new("mkfifo")
+            .args(["-m", "0600"])
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(read_observer_token(&fifo).is_err());
+    }
+
+    #[test]
+    fn real_subprocess_isolates_stdout_and_passes_stderr_through() {
+        if let Ok(endpoint) = std::env::var("RSIA_TEST_CLI_ENDPOINT") {
+            let tok = PathBuf::from(std::env::var("RSIA_TEST_CLI_TOKEN").unwrap());
+            let on_new = std::env::var("RSIA_TEST_CLI_ON_NEW").unwrap();
+            let opts = FindingsOptions {
+                endpoint,
+                observer_token_file: tok,
+                severity: None,
+                state_file: None,
+                on_new: Some(on_new),
+            };
+            let code = run_findings(&opts, &mut io::stdout(), &mut io::stderr());
+            std::process::exit(code);
+        }
+
+        let dir = TempDir::new("real-subproc");
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let capture_path = dir.join("stdin-captured.json");
+        let k1 = "1".repeat(32);
+        let k1_c = k1.clone();
+        let (ep, _, _) = start_mock_http(move |_, _, _| {
+            let b = format!(
+                r#"{{"items":[{}],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}}"#,
+                item_json(&k1_c, "warn", false)
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            )
+        });
+        let on_new_cmd = format!(
+            "printf 'CHILD_STDOUT_LEAK\\n'; printf 'CHILD_STDERR_PASSTHROUGH\\n' >&2; cat > '{}'",
+            capture_path.display()
+        );
+        let exe = std::env::current_exe().unwrap();
+        let output = Command::new(exe)
+            .args([
+                "--exact",
+                "findings::tests::real_subprocess_isolates_stdout_and_passes_stderr_through",
+                "-q",
+            ])
+            .env("RSIA_TEST_CLI_ENDPOINT", &ep)
+            .env("RSIA_TEST_CLI_TOKEN", &tok_path)
+            .env("RSIA_TEST_CLI_ON_NEW", &on_new_cmd)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(EXIT_FINDINGS));
+        let raw_stdout = String::from_utf8(output.stdout).unwrap();
+        let stdout = raw_stdout
+            .strip_prefix("\nrunning 1 test\n")
+            .or_else(|| raw_stdout.strip_prefix("running 1 test\n"))
+            .unwrap_or(&raw_stdout);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !stdout.contains("CHILD_STDOUT_LEAK"),
+            "stdout leaked: {stdout}"
+        );
+        let parsed = parse_json(stdout.trim()).expect("stdout must be pure items JSON");
+        assert_eq!(parsed.as_array().unwrap().len(), 1);
+        assert!(
+            stderr.contains("CHILD_STDERR_PASSTHROUGH"),
+            "child stderr was dropped: {stderr}"
+        );
+        let captured = fs::read_to_string(&capture_path).unwrap();
+        assert!(captured.contains(&k1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_file_rejects_directory_and_wrong_owner() {
+        let dir = TempDir::new("tok-owner");
+        assert!(read_observer_token(&dir.path).is_err());
+        let valid = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let my_uid = current_process_uid().unwrap();
+        assert_eq!(read_observer_token_for_uid(&valid, my_uid).unwrap(), TOKEN);
+        assert!(read_observer_token_for_uid(&valid, my_uid.wrapping_add(1)).is_err());
+    }
+
+    #[test]
+    fn state_file_size_checked_before_write_and_atomic_write_survives_sigkill() {
+        if let Ok(state_str) = std::env::var("RSIA_TEST_CRASH_STATE_PATH") {
+            let new_keys = vec!["b".repeat(32), "c".repeat(32)];
+            let _ = write_state_file(Path::new(&state_str), &new_keys);
+            std::process::exit(0);
+        }
+
+        let dir = TempDir::new("crash-atomic");
+        let state_path = dir.join("state.json");
+        let old_keys = vec!["a".repeat(32)];
+        let file_syncs_before = TEST_FILE_SYNC_CALLS.load(Ordering::Relaxed);
+        let dir_syncs_before = TEST_DIR_SYNC_CALLS.load(Ordering::Relaxed);
+        write_state_file(&state_path, &old_keys).unwrap();
+        assert!(TEST_FILE_SYNC_CALLS.load(Ordering::Relaxed) > file_syncs_before);
+        assert!(TEST_DIR_SYNC_CALLS.load(Ordering::Relaxed) > dir_syncs_before);
+
+        // Oversized payload is refused before creating or touching disk.
+        let too_small_limit_path = dir.join("too-big.json");
+        assert!(write_state_file_with_limit(&too_small_limit_path, &old_keys, 16).is_err());
+        assert!(!too_small_limit_path.exists());
+
+        // Atomic write replaces the inode rather than truncating in place.
+        #[cfg(unix)]
+        let old_ino = fs::symlink_metadata(&state_path).unwrap().ino();
+        let next_keys = vec!["a".repeat(32), "1".repeat(32)];
+        write_state_file(&state_path, &next_keys).unwrap();
+        #[cfg(unix)]
+        assert_ne!(fs::symlink_metadata(&state_path).unwrap().ino(), old_ino);
+
+        // Spawn a real child that stalls halfway through writing the temp file, then SIGKILL it.
+        let ready_path = dir.join("ready");
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(&exe)
+            .args([
+                "--exact",
+                "findings::tests::state_file_size_checked_before_write_and_atomic_write_survives_sigkill",
+                "-q",
+            ])
+            .env("RSIA_TEST_CRASH_STATE_PATH", &state_path)
+            .env("RSIA_TEST_CRASH_READY_FILE", &ready_path)
+            .spawn()
+            .unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_path.exists() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "crash helper did not reach write point"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        let _ = child.wait();
+
+        // Existing state file MUST remain completely intact and parseable after SIGKILL.
+        assert_eq!(read_state_file(&state_path).unwrap(), next_keys);
+
+        // A leftover temp file exists from the killed write.
+        let temp_prefix = temp_prefix_for("state.json");
+        let has_leftover = || {
+            fs::read_dir(&dir.path)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with(&temp_prefix))
+        };
+        assert!(
+            has_leftover(),
+            "expected leftover temp file after mid-write SIGKILL"
+        );
+
+        // Starting a normal `run_findings` with `--state-file` cleans up the leftover temp file.
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let (ep, _, _) = start_mock_http(|_, _, _| {
+            let b = r#"{"items":[],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            )
+        });
+        let opts = FindingsOptions {
+            endpoint: ep,
+            observer_token_file: tok_path,
+            severity: None,
+            state_file: Some(state_path),
+            on_new: None,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run_findings(&opts, &mut out, &mut err), EXIT_OK);
+        assert!(
+            !has_leftover(),
+            "startup cleanup did not remove leftover temporary state file"
+        );
+    }
+
+    #[test]
+    fn concurrent_instances_lock_state_file_and_invoke_on_new_once() {
+        if let Ok(endpoint) = std::env::var("RSIA_TEST_LOCK_ENDPOINT") {
+            let tok = PathBuf::from(std::env::var("RSIA_TEST_LOCK_TOKEN").unwrap());
+            let state = PathBuf::from(std::env::var("RSIA_TEST_LOCK_STATE").unwrap());
+            let on_new = std::env::var("RSIA_TEST_LOCK_ON_NEW").unwrap();
+            let opts = FindingsOptions {
+                endpoint,
+                observer_token_file: tok,
+                severity: None,
+                state_file: Some(state),
+                on_new: Some(on_new),
+            };
+            let code = run_findings(&opts, &mut io::sink(), &mut io::sink());
+            std::process::exit(code);
+        }
+
+        let dir = TempDir::new("lock");
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let state_path = dir.join("shared-state.json");
+        let hits_path = dir.join("hits.txt");
+        let k1 = "9".repeat(32);
+        let k1_c = k1.clone();
+        let (ep, _, _) = start_mock_http(move |_, _, _| {
+            let b = format!(
+                r#"{{"items":[{}],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}}"#,
+                item_json(&k1_c, "critical", false)
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            )
+        });
+        let on_new_cmd = format!("sleep 0.25; printf 'hit\\n' >> '{}'", hits_path.display());
+        let exe = std::env::current_exe().unwrap();
+        let spawn = || {
+            Command::new(&exe)
+                .args([
+                    "--exact",
+                    "findings::tests::concurrent_instances_lock_state_file_and_invoke_on_new_once",
+                    "-q",
+                ])
+                .env("RSIA_TEST_LOCK_ENDPOINT", &ep)
+                .env("RSIA_TEST_LOCK_TOKEN", &tok_path)
+                .env("RSIA_TEST_LOCK_STATE", &state_path)
+                .env("RSIA_TEST_LOCK_ON_NEW", &on_new_cmd)
+                .spawn()
+                .unwrap()
+        };
+        let mut c1 = spawn();
+        let mut c2 = spawn();
+        let s1 = c1.wait().unwrap();
+        let s2 = c2.wait().unwrap();
+        assert_eq!(s1.code(), Some(EXIT_FINDINGS));
+        assert_eq!(s2.code(), Some(EXIT_FINDINGS));
+        let hits = fs::read_to_string(&hits_path).unwrap();
+        assert_eq!(
+            hits.lines().count(),
+            1,
+            "expected exactly 1 --on-new run, got: {hits}"
+        );
     }
 }
