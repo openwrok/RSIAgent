@@ -1,7 +1,7 @@
 """Unit and adversarial tests for scripts/validate_budget_authorization.py."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import copy
 import dataclasses
 import hashlib
@@ -16,7 +16,7 @@ import sys
 import tempfile
 from types import MappingProxyType
 import unittest
-from typing import Callable
+from typing import Callable, Iterator
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -2780,6 +2780,97 @@ class WrittenOnceTests(_RepoCase):
         result = vba.validate_files([self.root / self.FIRST], verify_git_commit=True,
                                     price_snapshots=dict(OLD_SNAPSHOTS))
         self.assertIn(self.REWRITTEN, self.codes(result))
+
+class UnreadableTreeTests(_RepoCase):
+    """A tree git cannot list refuses the run; it never reads as holding no authorization file."""
+
+    FIRST = "eval/budget/budget-auth-a1-gold.json"
+    SECOND = "eval/budget/budget-auth-a1-gold-s2.json"
+    VERIFY = "--verify-git-commit"
+
+    def approved_first(self) -> FakeGitHub:
+        github = self.git_repo(None)
+        self.put(make_valid_doc("B-05", limit_usd_micros=1_000_000))
+        self.commit()
+        self.approve_all(github, self.FIRST)
+        return github
+
+    @contextmanager
+    def failing_tree(self, only: int | None = None) -> Iterator[list]:
+        """Fail the listing of the committed authorization files: every one, or only the nth."""
+        calls: list = []
+        real = vba._run_git
+
+        def run(cwd, args, **kwargs):
+            if args[0] == "ls-tree" and tuple(args[-2:]) == ("eval/budget", "eval/gate0"):
+                calls.append(args)
+                if only in (None, len(calls)):
+                    return subprocess.CompletedProcess(args, 128, b"", b"")
+            return real(cwd, args, **kwargs)
+
+        with patch.object(vba, "_run_git", run):
+            yield calls
+
+    def assert_unreadable(self, *extra: str) -> dict:
+        report = self.assert_rejected("git_history_error", *extra)
+        found = [e for e in report["collection_errors"] if e["code"] == "git_history_error"]
+        self.assertEqual([e["source"] for e in found], [None], report)
+        for entry in report["files"]:
+            self.assertIsNot(entry["effective"], True, entry)
+        return report
+
+    def test_a_deleted_successor_is_not_overlooked(self) -> None:
+        self.approved_first()
+        self.put(self.renew(self.root / self.FIRST, "B-05", 2, settled=0, limit_usd_micros=1_000_000))
+        self.commit()
+        (self.root / self.SECOND).unlink()
+        for named in ((), (str(self.root / self.FIRST),)):
+            self.assert_rejected("git_working_tree_drift", self.VERIFY, *named)
+        with self.failing_tree(only=1) as calls:
+            report = self.assert_unreadable(self.VERIFY)
+        self.assertTrue(calls)
+        self.assertIsNone(report["files"][0]["effective"], report)
+
+    def test_the_same_layout_is_accepted_while_git_works(self) -> None:
+        self.approved_first()
+        with self.failing_tree(only=0) as calls:  # counts the listings and fails none
+            report = self.assert_accepted(self.VERIFY)
+            self.assert_accepted("--check-history", "HEAD")
+        self.assertIs(report["files"][0]["effective"], True)
+        self.assertEqual(len(calls), 2)
+
+    def test_the_check_of_entry_records_refuses(self) -> None:
+        self.approved_first()
+        with self.failing_tree():
+            report = self.assert_unreadable("--check-history", "HEAD")
+        self.assertEqual(report["history"]["violations"], [])
+
+    def test_the_lines_of_a_rewritten_record_refuse(self) -> None:
+        self.approved_first()
+        path = self.records("reports/experiments/exp-1", [row(1, 7)])
+        self.commit()
+        path.unlink()
+        self.commit()
+        before = self.scan("--check-history", "HEAD")[1]
+        self.assertNotIn("git_history_error", self.codes(before))
+        for only, extra in ((1, ("--check-history", "HEAD")), (2, (self.VERIFY,))):
+            with self.subTest(extra):
+                with self.failing_tree(only=only) as calls:
+                    report = self.assert_unreadable(*extra)
+                self.assertGreaterEqual(len(calls), only)
+                # What the history did show is still listed, on every line.
+                self.assertEqual(report["history"]["violations"], before["history"]["violations"])
+
+    def test_every_listing_failing_gives_one_error(self) -> None:
+        self.approved_first()
+        path = self.records("reports/experiments/exp-1", [row(1, 7)])
+        self.commit()
+        path.unlink()
+        self.commit()
+        for extra in (("--check-history", "HEAD"), (self.VERIFY,)):
+            with self.subTest(extra), self.failing_tree():
+                self.assert_unreadable(*extra)
+
 
 class SeriesEquivalenceTests(_RepoCase):
     """Naming one file of a series gives the verdict of naming the series and of the full scan."""

@@ -2369,6 +2369,10 @@ def authorization_lines(rel: str | None) -> frozenset[str]:
     return frozenset(BUDGET_LINE_RULES)
 
 
+def _unreadable_history() -> dict[str, Any]:
+    return _error("git_history_error", "the history of the checked commit cannot be read")
+
+
 def authorization_history(
     repo_root: Path, commit_ref: str, main_ref: str | None = None
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
@@ -2380,7 +2384,7 @@ def authorization_history(
     """
     env = _sanitized_git_env()
     env["GIT_GRAFT_FILE"] = os.devnull  # a graft would hide history
-    unreadable = [_error("git_history_error", "the history of the checked commit cannot be read")]
+    unreadable = [_unreadable_history()]
 
     def git(cwd: Path, *args: str) -> str | None:
         proc = _run_git(cwd, args, env=env)
@@ -2431,22 +2435,26 @@ def authorization_history(
             changed_in = token[1:].strip()
         elif _is_authorization_path(token.casefold()):
             violations.append({"path": token, "commit": changed_in, "lines": sorted(authorization_lines(token))})
-    found = _record_violations(root, git, commit)
-    early = _early_reading_violations(root, git, commit)
+    unlisted: list[str] = []  # records whose lines could not be looked up
+    found = _record_violations(root, git, commit, unlisted)
+    early = _early_reading_violations(root, git, commit, unlisted)
     found = None if found is None or early is None else found + early
     if found is None:
         return info, errors + unreadable, violations
-    return info, errors, violations + found
+    return info, errors + (unreadable if unlisted else []), violations + found
 
 
-def _record_lines(root: Path, commit: str, match: re.Match[str]) -> list[str]:
+def _record_lines(root: Path, commit: str, match: re.Match[str], unlisted: list[str]) -> list[str]:
     """The budget lines whose spend a record file holds; every line where that is unknown."""
     if match["line"] in BUDGET_LINE_RULES:
         return [match["line"]]
     if match["gate0"] is not None:
         return sorted(GATE0_BUDGET_LINES)
     lines = set()
-    for rel in _committed_authorization_paths(root, commit):
+    paths = _committed_authorization_paths(root, commit)
+    if paths is None:
+        unlisted.append(match.string)
+    for rel in paths or ():
         raw = _git_blob(root, commit, rel)
         try:
             doc = None if raw is None else parse_strict_json(raw)
@@ -2459,7 +2467,9 @@ def _record_lines(root: Path, commit: str, match: re.Match[str]) -> list[str]:
     return sorted(lines or BUDGET_LINE_RULES)
 
 
-def _record_violations(root: Path, git: Any, commit: str) -> list[dict[str, Any]] | None:
+def _record_violations(
+    root: Path, git: Any, commit: str, unlisted: list[str]
+) -> list[dict[str, Any]] | None:
     """Spending records on main are append-only and ledger readings are written once.
 
     One violation per record file and first-parent commit that removed it, changed
@@ -2492,11 +2502,13 @@ def _record_violations(root: Path, git: Any, commit: str) -> list[dict[str, Any]
             whole = before is not None and (before == b"" or before.endswith(b"\n"))
             if whole and after is not None and after.startswith(before):
                 continue
-        found.append({"path": token, "commit": changed_in, "lines": _record_lines(root, commit, match)})
+        found.append({"path": token, "commit": changed_in, "lines": _record_lines(root, commit, match, unlisted)})
     return found
 
 
-def _early_reading_violations(root: Path, git: Any, commit: str) -> list[dict[str, Any]] | None:
+def _early_reading_violations(
+    root: Path, git: Any, commit: str, unlisted: list[str]
+) -> list[dict[str, Any]] | None:
     """A ledger reading may not be dated after the first-parent commit that added it.
 
     It is written once, and the next authorization may be neither dated before it nor
@@ -2530,7 +2542,7 @@ def _early_reading_violations(root: Path, git: Any, commit: str) -> list[dict[st
         read_at = parse_iso_utc(data.get("read_at_utc")) if isinstance(data, dict) else None
         if read_at is not None and read_at > datetime.fromtimestamp(added_at, tz=timezone.utc):
             found.append({
-                "path": token, "commit": added_in, "lines": _record_lines(root, commit, match),
+                "path": token, "commit": added_in, "lines": _record_lines(root, commit, match, unlisted),
                 "rule": "read_after_commit",
             })
     return found
@@ -2573,7 +2585,10 @@ def _entry_record_errors(root: Path, commit: str) -> list[dict[str, Any]]:
         return [_error("git_history_error", "cannot list the files of the commit")]
     rows_known: dict[str, set[int]] = {}
     readings_known: set[str] = set()
-    for rel in _committed_authorization_paths(root, commit):
+    paths = _committed_authorization_paths(root, commit)
+    if paths is None:
+        return [_unreadable_history()]
+    for rel in paths:
         raw = _git_blob(root, commit, rel)
         try:
             doc = None if raw is None else parse_strict_json(raw)
@@ -2633,7 +2648,7 @@ def check_history(repo_root: Path | str, commit_ref: str = "HEAD") -> dict[str, 
     info, errors, violations = authorization_history(Path(repo_root), commit_ref)
     errors = errors + [_history_error(v, source=v["path"]) for v in violations]
     if info is not None:
-        errors += _entry_record_errors(Path(repo_root), info["commit"])
+        errors += [e for e in _entry_record_errors(Path(repo_root), info["commit"]) if e not in errors]
     return {
         "schema_version": RESULT_SCHEMA_VERSION,
         "valid": not errors,
@@ -2999,12 +3014,13 @@ def _attempt_bound_in(raw: bytes | None, reg_id: str) -> int | None:
     return bound if is_exact_int(bound) and 1 <= bound <= MAX_GATE0_ATTEMPTS else None
 
 
-def _committed_authorization_paths(root: Path, commit: str) -> list[str]:
+def _committed_authorization_paths(root: Path, commit: str) -> list[str] | None:
+    """The authorization files of the commit; None, never empty, where they cannot be listed."""
     if commit.startswith("-"):
-        return []
+        return None
     proc = _run_git(root, ["ls-tree", "-r", "-z", "--name-only", commit, "--", "eval/budget", "eval/gate0"])
     if proc.returncode != 0:
-        return []
+        return None
     found = []
     for name in proc.stdout.decode("utf-8", errors="replace").split("\0"):
         leaf = name.rsplit("/", 1)[-1]
@@ -4544,6 +4560,7 @@ def validate_files(
 
     # Every other authorization file in the repository: it decides which file is effective.
     others: list[tuple[str, Any, str | None]] = []
+    unlisted = False  # the authorization files of the commit could not be listed
     if have_repository:
         checked = {t["rel"] for t in targets if t["rel"] is not None}
         try:
@@ -4565,7 +4582,9 @@ def validate_files(
             except (OSError, UnicodeDecodeError, ValueError, TypeError):
                 others.append((rel, None, None))
         if commit is not None:
-            for rel in _committed_authorization_paths(base_root, commit):
+            committed = _committed_authorization_paths(base_root, commit)
+            unlisted = committed is None
+            for rel in committed or ():
                 if not os.path.lexists(base_root / rel):
                     collection_errors.append(
                         _error("git_working_tree_drift", f"{rel} of {commit} is not in the working tree", source=rel)
@@ -4962,6 +4981,9 @@ def validate_files(
                 root=base_root if have_repository else targets[0]["fpath"].resolve().parent,
                 main_commit=history["main_commit"], full_scan=full_scan,
             )
+    # A missing file may have gone unnoticed. The history may have reported the same already.
+    if unlisted and _unreadable_history() not in collection_errors:
+        collection_errors.append(_unreadable_history())
 
     # A newer file on main stops the one before it, approved or not (plan2:D-79). Until
     # the newer one is approved neither releases anything.
