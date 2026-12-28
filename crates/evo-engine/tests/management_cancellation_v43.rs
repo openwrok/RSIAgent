@@ -2758,6 +2758,8 @@ impl LoopbackService {
         let seen = bodies.clone();
         let model = model.to_owned();
         std::thread::spawn(move || {
+            // Status 0: the request is taken and never answered.
+            let mut held = Vec::new();
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let mut bytes = Vec::new();
@@ -2785,6 +2787,10 @@ impl LoopbackService {
                     seen.push(request.clone());
                     seen.len()
                 };
+                if status == 0 {
+                    held.push(stream);
+                    continue;
+                }
                 let body = if status == 200 {
                     json!({
                         "id": format!("chatcmpl-{model}-{count}"),
@@ -2838,27 +2844,24 @@ fn loopback_answer(request: &Value) -> String {
 const ROUTED_SLOTS: [&str; 4] = ["reflection", "merge", "ranking", "consolidation"];
 const ROUTED_CAP: i64 = 1_000;
 
-struct Routed {
-    _dir: tempfile::TempDir,
-    store: Store,
-    admin: Context,
-    request: Value,
+/// A routing policy over `slots`; `model` names the models behind them.
+struct RoutingTable {
     services: BTreeMap<&'static str, LoopbackService>,
-    router: Arc<StageBrokerRouter>,
-    runtime: Result<ManagementOptimizationRuntime>,
+    registrations: BTreeMap<String, ServiceRegistration>,
+    prices: BTreeMap<String, ServicePrice>,
+    policy: RoutingPolicy,
 }
 
-impl Routed {
-    /// A router over `slots`, each a service of its own behind its own fixture.
-    async fn new(
-        slots: &[&'static str],
-        run_ids: &[&str],
-        status: u16,
-        max_suggestions: usize,
-    ) -> Self {
+impl RoutingTable {
+    fn new(model: &str, slots: &[&'static str], status: u16) -> Self {
         let services: BTreeMap<_, _> = ROUTED_SLOTS
             .into_iter()
-            .map(|slot| (slot, LoopbackService::new(&format!("model-{slot}"), status)))
+            .map(|slot| {
+                (
+                    slot,
+                    LoopbackService::new(&format!("{model}-{slot}"), status),
+                )
+            })
             .collect();
         let mut registrations = BTreeMap::new();
         let mut prices = BTreeMap::new();
@@ -2870,7 +2873,7 @@ impl Routed {
                     "service_id": id,
                     "protocol": "chat_completions_nonstream_v1",
                     "endpoint": service.endpoint,
-                    "model": format!("model-{slot}"),
+                    "model": format!("{model}-{slot}"),
                     "credential_kind": "local_loopback",
                     "credential_environment_key": null,
                     "credential_principal": "fixture-account",
@@ -2936,18 +2939,25 @@ impl Routed {
             "n",
         )
         .unwrap();
-        let world = paid_world(
-            &price_set_version(&policy, &prices).unwrap(),
-            ROUTED_CAP,
-            run_ids,
-        )
-        .await;
-        let router = Arc::new(
+        Self {
+            services,
+            registrations,
+            prices,
+            policy,
+        }
+    }
+
+    fn price_version(&self) -> String {
+        price_set_version(&self.policy, &self.prices).unwrap()
+    }
+
+    fn router(&self, store: &Store) -> Arc<StageBrokerRouter> {
+        Arc::new(
             StageBrokerRouter::new(
-                world.store.clone(),
+                store.clone(),
                 "n",
-                &policy,
-                &registrations,
+                &self.policy,
+                &self.registrations,
                 StageBrokerAccount {
                     billing_scope: "management-scope".into(),
                     actor: "optimizer".into(),
@@ -2956,11 +2966,37 @@ impl Routed {
                 },
             )
             .unwrap(),
-        );
+        )
+    }
+}
+
+struct Routed {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    journal: Context,
+    store: Store,
+    admin: Context,
+    request: Value,
+    services: BTreeMap<&'static str, LoopbackService>,
+    router: Arc<StageBrokerRouter>,
+    runtime: Result<ManagementOptimizationRuntime>,
+}
+
+impl Routed {
+    /// A router over `slots`, each a service of its own behind its own fixture.
+    async fn new(
+        slots: &[&'static str],
+        run_ids: &[&str],
+        status: u16,
+        max_suggestions: usize,
+    ) -> Self {
+        let table = RoutingTable::new("model", slots, status);
+        let world = paid_world(&table.price_version(), ROUTED_CAP, run_ids).await;
+        let router = table.router(&world.store);
         let runtime = ManagementOptimizationRuntime::routed(
             router.clone(),
             paid_runner(&world.store),
-            world.journal,
+            world.journal.clone(),
             RoutedOptimizationSettings {
                 max_suggestions,
                 protected_ranges: vec![],
@@ -2969,10 +3005,12 @@ impl Routed {
         );
         Self {
             _dir: world.dir,
+            path: world.path,
+            journal: world.journal,
             store: world.store,
             admin: world.admin,
             request: world.request,
-            services,
+            services: table.services,
             router,
             runtime,
         }
@@ -3203,4 +3241,235 @@ async fn a_job_without_a_routing_digest_keeps_its_bytes() {
     );
     value["routing_model_digest"] = Value::Null;
     assert!(serde_json::from_value::<ManagementJobV2>(value).is_err());
+}
+
+/// Runs the job on a runtime of its own and ends that runtime, as a process
+/// exit would, after the first committed transaction that leaves `stop` true.
+/// The store hands out its one connection in the order it was asked for, so
+/// every transaction of the worker is followed by a look from here.
+async fn interrupted_job(fx: &Routed, stop: &'static str) -> String {
+    let old = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fx.path.display()))
+        .await
+        .unwrap();
+    let dispatcher = fx.dispatcher();
+    let (admin, request) = (fx.admin.clone(), fx.request.clone());
+    let submitted = old.spawn(async move {
+        let record = dispatcher
+            .submit(&admin, "optimization.step", request)
+            .await
+            .unwrap();
+        record.identity().id.to_owned()
+    });
+    let id = submitted.await.unwrap();
+    let start = Instant::now();
+    let held = loop {
+        let session = fx.store.session().await.unwrap();
+        let reached: i64 = sqlx::query_scalar(stop).fetch_one(&pool).await.unwrap();
+        if reached != 0 {
+            break session;
+        }
+        session.commit().await.unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "never reached: {stop}"
+        );
+    };
+    tokio::task::spawn_blocking(move || old.shutdown_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    drop(held);
+    pool.close().await;
+    id
+}
+
+/// What `rsia serve` does before it serves, in the same order, on a runtime
+/// with another routing table.
+async fn restart_with(fx: &Routed, table: &RoutingTable) -> ManagementDispatcher {
+    let runtime = ManagementOptimizationRuntime::routed(
+        table.router(&fx.store),
+        paid_runner(&fx.store),
+        fx.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    fx.store
+        .recover_interrupted_dispatches(now().unwrap())
+        .await
+        .unwrap();
+    let dispatcher = ManagementDispatcher::with_optimization_runtime(
+        fx.store.clone(),
+        vec![fx.admin.clone()],
+        Some(runtime),
+    )
+    .unwrap();
+    assert_eq!(dispatcher.recover_pending().await.unwrap(), 1);
+    // As in serve, this follows `recover_pending`: a job whose reconciliation
+    // ran first sees the close on its next round.
+    fx.store
+        .recover_settled_open_executions(&fx.admin, now().unwrap())
+        .await
+        .unwrap();
+    dispatcher
+}
+
+async fn ledger(fx: &Routed) -> (Vec<(String, i64, Option<i64>)>, i64, i64) {
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fx.path.display()))
+        .await
+        .unwrap();
+    let calls = sqlx::query_as(
+        "SELECT state,execution_closed,actual_cost_micros FROM root_budget_calls ORDER BY call_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let root = fx
+        .store
+        .root_budget(&fx.admin, "management-scope")
+        .await
+        .unwrap()
+        .unwrap();
+    (calls, root.reserved_micros, root.spent_micros)
+}
+
+/// Lands the job after a restart under `table` and checks that it stays there.
+async fn settles_once(fx: &Routed, id: &str, table: &RoutingTable) -> ManagementJobV2 {
+    let first = restart_with(fx, table).await;
+    let start = Instant::now();
+    let job = loop {
+        let job = current(first.status(&fx.admin, id).await.unwrap());
+        if !matches!(
+            job.state,
+            ManagementJobState::Running | ManagementJobState::Draining
+        ) {
+            break job;
+        }
+        assert!(start.elapsed() < Duration::from_secs(90), "{job:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    // The recorded route is the one the job ran with, not the restarted one.
+    assert_eq!(
+        job.routing_model_digest.as_deref(),
+        Some(fx.router.routing_model_digest())
+    );
+    assert_eq!(
+        job.routing_policy_digest.as_deref(),
+        Some(fx.router.routing_policy_digest())
+    );
+    let again = ManagementDispatcher::with_optimization_runtime(
+        fx.store.clone(),
+        vec![fx.admin.clone()],
+        Some(fx.runtime.as_ref().unwrap().clone()),
+    )
+    .unwrap();
+    assert_eq!(again.recover_pending().await.unwrap(), 0);
+    let after = current(again.status(&fx.admin, id).await.unwrap());
+    assert_eq!(
+        (after.state, after.generation, after.error_code.clone()),
+        (job.state, job.generation, job.error_code.clone())
+    );
+    assert!(table.services.values().all(|service| service.count() == 0));
+    job
+}
+
+// Model calls are reserved and dispatched in one transaction, so the call a
+// restart can find still reserved is a development execution.
+#[tokio::test]
+async fn a_reserved_call_is_released_when_restarted_under_other_models() {
+    let fx = Routed::new(&ROUTED_SLOTS, &["run-failure"], 200, 8).await;
+    let other = RoutingTable::new("other", &ROUTED_SLOTS, 200);
+    assert_ne!(
+        other.router(&fx.store).routing_model_digest(),
+        fx.router.routing_model_digest()
+    );
+    let id = interrupted_job(
+        &fx,
+        "SELECT COUNT(*) FROM root_budget_calls WHERE state='reserved'",
+    )
+    .await;
+    let (before, reserved, spent) = ledger(&fx).await;
+    assert!(reserved > 0, "{before:?}");
+    let sent = fx.counts();
+    let job = settles_once(&fx, &id, &other).await;
+    assert_eq!(fx.counts(), sent);
+    let (after, reserved, spent_after) = ledger(&fx).await;
+    assert_eq!((reserved, spent_after), (0, spent));
+    assert_eq!(after.len(), before.len());
+    assert!(
+        after
+            .iter()
+            .all(|call| matches!(call.0.as_str(), "cancelled" | "finalized") && call.1 == 1),
+        "{after:?}"
+    );
+    // A candidate had already been compiled, so the job is a partial commit.
+    assert_eq!(
+        (job.state, job.error_code.as_deref()),
+        (ManagementJobState::Blocked, Some("blocked_partial_commit"))
+    );
+}
+
+/// A call settled under the old table stays settled at its charge, whether or
+/// not the exit came before the close of its execution was written. Returns the
+/// reason that close was recorded with.
+async fn settled_call_keeps_its_charge(stop: &'static str, closed: i64) -> Option<String> {
+    let fx = Routed::new(&ROUTED_SLOTS, &["run-failure", "run-success"], 200, 8).await;
+    let other = RoutingTable::new("other", &ROUTED_SLOTS, 200);
+    let id = interrupted_job(&fx, stop).await;
+    let (before, reserved, spent) = ledger(&fx).await;
+    assert_eq!(before.len(), 1);
+    assert_eq!(
+        (before[0].0.as_str(), before[0].1, reserved),
+        ("finalized", closed, 0)
+    );
+    let sent = fx.counts();
+    assert_eq!(sent, [1, 0, 0, 0]);
+    let job = settles_once(&fx, &id, &other).await;
+    assert_eq!(fx.counts(), sent);
+    let (after, reserved, spent_after) = ledger(&fx).await;
+    assert_eq!(after, [("finalized".to_owned(), 1, before[0].2)]);
+    assert_eq!((reserved, spent_after), (0, spent));
+    assert_eq!(
+        (job.state, job.error_code.as_deref()),
+        (ManagementJobState::Failed, Some("management_worker_exited"))
+    );
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fx.path.display()))
+        .await
+        .unwrap();
+    let reason = sqlx::query_scalar("SELECT execution_close_reason FROM root_budget_calls")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    reason
+}
+
+#[tokio::test]
+async fn a_settled_open_call_is_closed_when_restarted_under_other_models() {
+    let reason = settled_call_keeps_its_charge(
+        "SELECT COUNT(*) FROM root_budget_calls WHERE state='finalized'",
+        0,
+    )
+    .await;
+    assert_eq!(
+        reason.as_deref(),
+        Some("recovered_persisted_response_at_startup")
+    );
+}
+
+#[tokio::test]
+async fn a_settled_closed_call_keeps_its_charge_when_restarted_under_other_models() {
+    settled_call_keeps_its_charge(
+        "SELECT COUNT(*) FROM root_budget_calls WHERE state='finalized' AND execution_closed=1",
+        1,
+    )
+    .await;
 }
