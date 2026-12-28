@@ -67,7 +67,7 @@ keep_previous = true
 
 [[normalization.volatile]]
 name = "temporary_path"
-pattern = '(^|[ "\x27`=:(><,;|\[{])(?:/tmp/|/var/folders/)[^ "\x27:]*'
+pattern = '(^|[ "\x27`=:(><,;|\[{])(?:/tmp/|/var/folders/)[^ "\x27`:]*'
 replacement = "${1}<tmp>"
 keep_previous = true
 
