@@ -25,7 +25,7 @@ from typing import Any
 
 PROJECT_LICENSE_SHA256 = "164d42969d38c372e7cd85fe0daf749b6e8409fbd28afd36d1d2b098c5e9debb"
 PROJECT_LICENSE_README = 'RSIAgent is source-available under a research- and community-friendly non-commercial license (`source_available_personal_noncommercial_free`). The root `LICENSE` governs all grants: personal learning, academic and scientific research, educational use, benchmarking, and internal non-commercial technical evaluation (by individuals, universities, research institutions, non-profits, or engineering teams) are free of charge; open-source forking, academic reproduction artifacts, and non-commercial community sharing of modifications are permitted provided the original copyright notice and `LICENSE` are retained; deploying RSIAgent in commercial production operations, offering it as a paid or managed cloud/SaaS service, or embedding/distributing it in commercial products or revenue-generating services requires prior written authorization from Acosmi (fushihua@acosmi.com, https://acosmi.com). Third-party licenses and notices remain applicable to their corresponding material. Workspace crates remain unpublished.'
-PROJECT_LICENSE_MEMBERS = ['apps/rsia', 'crates/evo-bridge', 'crates/evo-core', 'crates/evo-engine', 'crates/evo-http', 'crates/evo-mcp', 'crates/evo-mcp-schema', 'crates/evo-storage', 'crates/rsia-checkpoint']
+PROJECT_LICENSE_MEMBERS = ['apps/rsia', 'apps/rsia-bench', 'crates/evo-bridge', 'crates/evo-core', 'crates/evo-engine', 'crates/evo-http', 'crates/evo-mcp', 'crates/evo-mcp-schema', 'crates/evo-storage', 'crates/rsia-checkpoint']
 
 PLAN_VERSION = "v4.7"
 PLAN_SHA256 = "6e0ef9e3a769fb2881611fa59393a31c33c3fb5c6ed304fc896c1035f9ce71df"
@@ -1022,7 +1022,7 @@ def validate_project_license_metadata(repo_root: Path) -> dict[str, Any]:
             raise CheckerError("project license workspace must be a table")
         members = workspace.get("members")
         if not isinstance(members, list) or any(not isinstance(x, str) for x in members) or sorted(members) != PROJECT_LICENSE_MEMBERS:
-            raise CheckerError("project license requires the exact nine workspace members")
+            raise CheckerError("project license requires the exact ten workspace members")
         package = workspace.get("package")
         if not isinstance(package, dict) or package.get("publish") is not False or package.get("license-file") != "LICENSE" or "license" in package:
             raise CheckerError("project license root must use LICENSE and publish=false")
