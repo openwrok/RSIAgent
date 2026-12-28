@@ -325,7 +325,8 @@
         "crates/evo-http/src/lib.rs:244@df5fc78",
         "plan2:AM-57",
         "plan2:D-121",
-        "plan2:UV-36"
+        "plan2:UV-36",
+        "plan2:AM-32"
       ],
       "scope": "dependency",
       "change_phase": "H-2",
@@ -352,7 +353,8 @@
         {
           "step": "request_constraints",
           "status": 400,
-          "code": "invalid_input"
+          "code": "invalid_input",
+          "note": "会话轨迹另查 excerpt 回声标签串，与诊断、excerpt 两项同一位次"
         },
         {
           "step": "capture_source_header",
@@ -401,12 +403,24 @@
       "capture_family": {
         "record_parent_family": "rsia-capture-sessions",
         "header_schema": "rsia.capture_source_header.v1",
+        "excerpt_echo_tags": {
+          "step": "request_constraints",
+          "match_after": [
+            "NFKC",
+            "casefold"
+          ],
+          "server_strips": false,
+          "status": 400,
+          "code": "invalid_input",
+          "zero_write": true,
+          "other_parent_families": "不做这一项"
+        },
         "service_run_set": {
           "union": [
             "会话标识相同的取回运行（多身份时另须宿主类相同）",
             "同命名空间（多身份时另须宿主类相同）、创建不早于下界、不在前一项、应用快照非零技能基线的取回运行"
           ],
-          "applies": "拒收处置下按在用内容是否非空判：非空即 409 trace_content_in_use、零写入；接收处置下对并集内各运行建依赖边，前提未落地的构建不得改为接收",
+          "applies": "拒收处置下按在用内容是否非空判：非空即 409 trace_content_in_use、零写入；接收处置下对并集内各运行建依赖边，前提未落地的构建不得改为接收；前提落地只是条件之一，其余见 plan2:UV-36",
           "in_use_content": {
             "from": "并集内各运行装载的候选或发布，按其应用快照的引用认定",
             "zero_skill_baseline": "不计；只含零技能快照的并集照常接收"
