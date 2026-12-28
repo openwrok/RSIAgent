@@ -6708,6 +6708,93 @@ class RefusedIsNeverEffectiveTests(_RepoCase):
                     self.assertIsNone(entry["effective"], entry)
                     self.assertIn(self.REASON, entry["not_checked"])
 
+    def successor(self, line: str = "B-05", first: str = FIRST, **fields) -> dict:
+        return self.renew(self.root / first, line, 2, settled=0, **fields)
+
+    def assert_withheld_line(self, entry: dict) -> None:
+        self.assertIsNone(entry["effective"], entry)
+        self.assertIn(self.REASON, entry["not_checked"])
+
+    def test_an_unusable_sequence_in_a_successor_slot_withholds_the_earlier_file(self) -> None:
+        for name, seq in (
+            ("missing", ...), ("string", "2"), ("zero", 0), ("true", True),
+            ("float", 2.0), ("null", None),
+        ):
+            for both in (False, True):
+                with self.subTest(name, both=both):
+                    self.setUp()  # an authorization file is written once: a fresh repository
+                    github, _ = self.one_file()
+                    doc = self.successor(limit_usd_micros=1_000_000)
+                    if seq is ...:
+                        del doc["authorization_seq"]
+                    else:
+                        doc["authorization_seq"] = seq
+                    write_json(self.root / self.SECOND, doc)
+                    self.commit()
+                    self.approve_all(github, *((self.FIRST, self.SECOND) if both else (self.FIRST,)))
+                    code, report = self.scan(self.VERIFY)
+                    self.assertEqual(code, 1, report)
+                    entry = self.entry(report, self.FIRST)
+                    self.assertIsNone(entry["effective"], entry)
+                    self.assertIn(self.REASON, entry["not_checked"])
+
+    def gate0_files(self, *lines: str) -> tuple[BudgetGitHub, list[str]]:
+        github = self.git_repo(None)
+        rels = []
+        for line in lines:
+            doc = make_valid_doc(line)
+            rels.append(self.put(doc).relative_to(self.root).as_posix())
+            self.records(f"reports/gate0/{doc['registration_id']}", [])
+        return github, rels
+
+    def test_an_unordered_file_in_a_gate0_successor_slot_withholds_the_earlier_file(self) -> None:
+        for name, lines, taken in (
+            ("B-01 without a sequence", ("B-01",), 0),
+            ("B-12 without a sequence", ("B-01", "B-12"), 1),
+            ("another registration's B-12 file", ("B-01",), 0),
+        ):
+            with self.subTest(name):
+                self.setUp()
+                github, rels = self.gate0_files(*lines)
+                slot = rels[taken].replace(".json", "-s2.json")
+                if name.startswith("another"):
+                    doc = make_valid_doc("B-12")
+                    self.seed(doc)
+                else:
+                    doc = self.successor(lines[taken], rels[taken])
+                    del doc["authorization_seq"]
+                write_json(self.root / slot, doc)
+                self.commit()
+                self.approve_all(github, *rels)
+                code, report = self.scan(self.VERIFY)
+                self.assertEqual(code, 1, report)
+                for rel in rels:
+                    self.assert_withheld_line(self.entry(report, rel))
+
+    def test_an_unordered_file_of_this_line_in_another_lines_place_withholds_it(self) -> None:
+        github, _ = self.one_file()
+        doc = self.successor(limit_usd_micros=1_000_000)
+        del doc["authorization_seq"]
+        write_json(self.root / self.OTHER, doc)
+        self.commit()
+        self.approve_all(github, self.FIRST)
+        for named in ((str(self.root / self.FIRST),), ()):
+            with self.subTest(named=bool(named)):
+                code, report = self.scan(self.VERIFY, *named)
+                self.assertEqual(code, 1, report)
+                self.assert_withheld_line(self.entry(report, self.FIRST))
+
+    def test_an_unreadable_file_in_another_lines_place_is_left_to_that_line(self) -> None:
+        github, _ = self.one_file()
+        (self.root / self.OTHER).write_bytes(b"{")
+        self.commit()
+        self.approve_all(github, self.FIRST)
+        for named in ((str(self.root / self.FIRST),), ()):
+            with self.subTest(named=bool(named)):
+                code, report = self.scan(self.VERIFY, *named)
+                self.assertEqual(code, 1, report)
+                self.assertIs(self.entry(report, self.FIRST)["effective"], True)
+
     def test_which_lines_a_collection_error_reaches(self) -> None:
         record = "reports/budget/B-05/dispatches.jsonl"
         history = {"violations": [{"path": record, "lines": ["B-05"]}]}

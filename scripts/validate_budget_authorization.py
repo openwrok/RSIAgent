@@ -2079,13 +2079,26 @@ def _withhold_effective(
     reached: set[str] = set()
     for error in collection_errors:
         reached |= _lines_reached(error, path_lines, history)
-    # A refused file that states no line of its own path stands in that line's series.
+    # A refused file that cannot be ordered in the series of its own path stands in that
+    # series: it states no line of the path, has no usable authorization_seq, or shares its
+    # place (the path without -s<seq>) with a file that states another line. Without a
+    # usable authorization_seq it also stands in the series of the line it states.
+    def place(path: str) -> str:
+        return re.sub(r"-s[0-9]+(?=\.json\Z)", "", path)
+
+    stated: dict[str, set[Any]] = {}
+    for result in file_results:
+        if _is_authorization_path(result["path"]):
+            stated.setdefault(place(result["path"]), set()).add(result["budget_line"])
     for result in file_results:
         path, line = result["path"], result["budget_line"]
         if result["valid"] or not _is_authorization_path(path):
             continue
         placed = authorization_lines(path)
-        if not (type(line) is str and line in placed):
+        known = type(line) is str and line in BUDGET_LINE_RULES
+        if result["authorization_seq"] is None:
+            reached |= placed | ({line} if known else set())
+        elif not (known and line in placed) or len(stated[place(path)]) > 1:
             reached |= placed
     for result in file_results:
         line = result["budget_line"]
@@ -5141,7 +5154,11 @@ def validate_files(
     # Last, so that no decision above reads what this takes away.
     _withhold_effective(
         file_results, collection_errors,
-        {label: doc.get("budget_line") for label, doc in parsed_entries if isinstance(doc, dict)},
+        {
+            # also the files that were not checked: an error about one of them reaches the line it states
+            **{rel: doc.get("budget_line") for rel, doc, _ in others if isinstance(doc, dict)},
+            **{label: doc.get("budget_line") for label, doc in parsed_entries if isinstance(doc, dict)},
+        },
         history,
         superseded={
             label
