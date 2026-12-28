@@ -1,0 +1,8 @@
+{
+  "schema": "rsia.gate0_caps.v1",
+  "registration_id": "g0-fixture",
+  "cap_in": 1730000,
+  "cap_out": 30000,
+  "c_cap_usd_micros": 600000,
+  "pilot_outcomes_sha256": "abababababababababababababababababababababababababababababababab"
+}

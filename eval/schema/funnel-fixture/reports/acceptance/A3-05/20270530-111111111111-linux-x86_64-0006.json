@@ -1,0 +1,10 @@
+{
+  "id": "A3-05",
+  "commit_sha": "1111111111111111111111111111111111111111",
+  "platform": "linux-x86_64",
+  "seq": 6,
+  "executed_at_utc": "2027-05-30T00:00:00Z",
+  "result": "pass",
+  "measurements": {},
+  "evidence": []
+}

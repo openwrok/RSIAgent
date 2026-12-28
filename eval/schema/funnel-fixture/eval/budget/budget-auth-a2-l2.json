@@ -1,0 +1,26 @@
+{
+  "schema": "rsia.budget_authorization.v1",
+  "budget_line": "B-07",
+  "registration_id": "a2-l2-fixture",
+  "attempt": null,
+  "limit_usd_micros": 1080000000,
+  "parts": [
+    {
+      "part": "canary",
+      "limit_usd_micros": 6720000
+    },
+    {
+      "part": "arms",
+      "limit_usd_micros": 1073280000
+    }
+  ],
+  "exec_profile_sha256": "93b8a9226f1992d845a1e88f0dbf1d49ee1f024c1af10cfa2237cabb9527cdfb",
+  "price_snapshot_sha256": "e4fcb492d7f38d514eede00ed263038554fced94ee27f06b1f2e5a7ee35053cd",
+  "billing_scope": null,
+  "authorized_at_utc": "2027-06-01T00:00:00Z",
+  "approval_presence": "unenforced",
+  "authorization_seq": 1,
+  "supersedes_authorization_sha256": null,
+  "prior_settled_usd_micros": 0,
+  "prior_open_reserve_usd_micros": 0
+}

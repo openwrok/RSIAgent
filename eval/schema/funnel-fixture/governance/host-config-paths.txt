@@ -1,0 +1,8 @@
+.claude/
+.codex/
+.gemini/
+.cursor/
+.agents/
+.opencode/
+.pi/
+.mcp.json

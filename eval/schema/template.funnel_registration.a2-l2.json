@@ -1,0 +1,310 @@
+{
+  "schema": "rsia.funnel_registration.v1",
+  "registration_id": "a2-l2-fixture",
+  "phase": "A-2",
+  "level": "L2",
+  "descriptive": true,
+  "unit": "cluster",
+  "engine_commit": "1111111111111111111111111111111111111111",
+  "l0_records": [
+    {
+      "file": "reports/acceptance/A2-02/20270530-111111111111-linux-x86_64-0001.json",
+      "sha256": "700d077906b01f7bdfc7c2d1b9e4c4c8538db2a390907227f24d0308380bc950"
+    },
+    {
+      "file": "reports/acceptance/A1-07/20270530-111111111111-linux-x86_64-0002.json",
+      "sha256": "f597619af009c1013f6a809913cf2f1392d16c740e6fcc88d3ab013d5b7e91ed"
+    },
+    {
+      "file": "reports/acceptance/A1-06/20270530-111111111111-linux-x86_64-0003.json",
+      "sha256": "5493755dac3d249d28b3404cdd29ab71a2491f2067f918a12bf6b0855a460da7"
+    },
+    {
+      "file": "reports/acceptance/A2-01/20270530-111111111111-linux-x86_64-0004.json",
+      "sha256": "af8053eb6bb79d11a64ce18bfcfd62c3f7920a7f308d0c859026d6e979a5059b"
+    },
+    {
+      "file": "reports/acceptance/A2-18/20270530-111111111111-linux-x86_64-0005.json",
+      "sha256": "2589015b75749deb868df1e6fda3330687a4bb9ea2c5350dc25603ca2d1e3870"
+    }
+  ],
+  "decision_registration_id": "g0-fixture",
+  "exec_profile": {
+    "harness": {
+      "name": "claude-code",
+      "version_exact": "2.1.12",
+      "hook_config_sha256": "4c6c11f67bd7387cb885121056f07facb2b2b8636b2db2fa0dee459eb7750a6a"
+    },
+    "host_class": "claude-code",
+    "model_version_string": "claude-sonnet-5-6",
+    "endpoint_class": "api",
+    "credential_kind": "console_api_key",
+    "effort": "vendor_default",
+    "sampling": {
+      "mode": "vendor_default"
+    },
+    "toolset_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+    "context_management": "vendor_default",
+    "max_output_tokens": 32000,
+    "endpoint": "https://api.example.com/v1/messages",
+    "loopback": null
+  },
+  "cost_metric": {
+    "kind": "usd",
+    "price_snapshot": {
+      "source_url": "https://api.example.com/pricing",
+      "retrieved_at_utc": "2027-01-15T00:00:00Z",
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "input_micros_per_mtok": 2000000,
+      "output_micros_per_mtok": 10000000,
+      "usage_fields": {
+        "input": "input_tokens",
+        "output": "output_tokens"
+      },
+      "other_categories": [
+        {
+          "usage_field": "cache_creation.ephemeral_5m_input_tokens",
+          "kind": "input",
+          "category": "cache_write_5m",
+          "micros_per_mtok": 2500000
+        },
+        {
+          "usage_field": "cache_creation.ephemeral_1h_input_tokens",
+          "kind": "input",
+          "category": "cache_write_1h",
+          "micros_per_mtok": 4000000
+        },
+        {
+          "usage_field": "cache_read_input_tokens",
+          "kind": "input",
+          "category": "cache_read",
+          "micros_per_mtok": 100000
+        }
+      ],
+      "subset_fields": [
+        "cache_creation_input_tokens",
+        "output_tokens_details.thinking_tokens"
+      ]
+    }
+  },
+  "terms_snapshot": [
+    {
+      "vendor": "model-vendor-example",
+      "url": "https://api.example.com/terms",
+      "retrieved_at_utc": "2027-01-15T00:00:00Z",
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "source_grade": "first_hand"
+    },
+    {
+      "vendor": "harness-vendor-example",
+      "url": "https://harness.example.com/terms",
+      "retrieved_at_utc": "2027-01-15T00:00:00Z",
+      "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "source_grade": "first_hand"
+    }
+  ],
+  "caps": {
+    "cap_in": 1730000,
+    "cap_out": 30000,
+    "c_cap_usd_micros": 600000
+  },
+  "dev_repositories": [
+    {
+      "repo_url": "https://example.org/dev-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001"
+    },
+    {
+      "repo_url": "https://example.org/dev-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002"
+    },
+    {
+      "repo_url": "https://example.org/dev-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003"
+    },
+    {
+      "repo_url": "https://example.org/dev-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004"
+    },
+    {
+      "repo_url": "https://example.org/dev-r5.git",
+      "base_commit": "0000000000000000000000000000000000000005"
+    }
+  ],
+  "holdout_repositories": [
+    {
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001"
+    },
+    {
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002"
+    },
+    {
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003"
+    },
+    {
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004"
+    }
+  ],
+  "pools": {
+    "dev_pool_id": "pool-dev",
+    "holdout_pool_id": "pool-holdout"
+  },
+  "sampler_commitment": {
+    "algorithm": "rsia.sampler.sha256_rank.v1",
+    "pool_sha256": "b75989dde68fd8a3b55e3546e9f530e03fae5ec896138d7c7cc6362d894c95ad",
+    "seed_sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+  },
+  "n": 75,
+  "k": 3,
+  "clusters": [
+    "holdout-r3-c08",
+    "holdout-r1-c13",
+    "holdout-r1-c16",
+    "holdout-r1-c07",
+    "holdout-r4-c05",
+    "holdout-r3-c12",
+    "holdout-r3-c03",
+    "holdout-r1-c20",
+    "holdout-r1-c08",
+    "holdout-r3-c16",
+    "holdout-r2-c15",
+    "holdout-r4-c03",
+    "holdout-r4-c17",
+    "holdout-r1-c19",
+    "holdout-r4-c06",
+    "holdout-r4-c08",
+    "holdout-r4-c01",
+    "holdout-r2-c02",
+    "holdout-r1-c17",
+    "holdout-r1-c09",
+    "holdout-r1-c05",
+    "holdout-r4-c15",
+    "holdout-r2-c17",
+    "holdout-r4-c02",
+    "holdout-r2-c14",
+    "holdout-r4-c10",
+    "holdout-r1-c12",
+    "holdout-r3-c02",
+    "holdout-r3-c18",
+    "holdout-r4-c11",
+    "holdout-r1-c15",
+    "holdout-r1-c18",
+    "holdout-r1-c10",
+    "holdout-r3-c09",
+    "holdout-r3-c05",
+    "holdout-r2-c16",
+    "holdout-r3-c10",
+    "holdout-r3-c13",
+    "holdout-r3-c15",
+    "holdout-r4-c20",
+    "holdout-r4-c18",
+    "holdout-r1-c14",
+    "holdout-r4-c09",
+    "holdout-r3-c19",
+    "holdout-r2-c07",
+    "holdout-r3-c20",
+    "holdout-r3-c14",
+    "holdout-r2-c20",
+    "holdout-r1-c11",
+    "holdout-r4-c07",
+    "holdout-r1-c04",
+    "holdout-r2-c05",
+    "holdout-r2-c19",
+    "holdout-r2-c11",
+    "holdout-r2-c09",
+    "holdout-r2-c08",
+    "holdout-r2-c12",
+    "holdout-r3-c06",
+    "holdout-r4-c04",
+    "holdout-r3-c04",
+    "holdout-r3-c07",
+    "holdout-r2-c10",
+    "holdout-r2-c06",
+    "holdout-r3-c11",
+    "holdout-r2-c03",
+    "holdout-r4-c14",
+    "holdout-r3-c17",
+    "holdout-r2-c01",
+    "holdout-r1-c06",
+    "holdout-r4-c19",
+    "holdout-r2-c04",
+    "holdout-r1-c02",
+    "holdout-r4-c13",
+    "holdout-r4-c12",
+    "holdout-r1-c03"
+  ],
+  "clusters_sha256": "1f296a237f940565e9520896760494c31dc94da926d98b71c93a864393d36f9d",
+  "exposure_set_sha256": "39de5f374d7cb7ba9393bd6667bcea422bb8c056fb1f568501dddd1517b86cf5",
+  "selection": {
+    "l1_registration_id": "a2-l1-fixture",
+    "selection_sha256": "e32af2ede0ec65729376a0f34fa5685a35848dd274d59d73799ba3cf8f10ec6c"
+  },
+  "baseline": {
+    "kind": "zero_skill",
+    "profile_id": "default",
+    "bundle_digest": "abababababababababababababababababababababababababababababababab",
+    "audit_genesis_digest": "abababababababababababababababababababababababababababababababab"
+  },
+  "static_harness": null,
+  "arms": [
+    {
+      "arm": "A",
+      "origin": "zero_skill",
+      "bundle_digest": "abababababababababababababababababababababababababababababababab",
+      "memory_policy_digest": null,
+      "eval_arm_sha256": "abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "arm": "B0",
+      "origin": "zero_skill",
+      "bundle_digest": "abababababababababababababababababababababababababababababababab",
+      "memory_policy_digest": "b9d583ad1417c5145f497a917d8456ba221a0462e3ba605024b4ac5c97260994",
+      "eval_arm_sha256": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+    },
+    {
+      "arm": "B0x",
+      "origin": "zero_skill",
+      "bundle_digest": "abababababababababababababababababababababababababababababababab",
+      "memory_policy_digest": "b9d583ad1417c5145f497a917d8456ba221a0462e3ba605024b4ac5c97260994",
+      "eval_arm_sha256": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
+    },
+    {
+      "arm": "Mem-Min",
+      "origin": "zero_skill",
+      "bundle_digest": "abababababababababababababababababababababababababababababababab",
+      "memory_policy_digest": null,
+      "eval_arm_sha256": "abababababababababababababababababababababababababababababababab"
+    }
+  ],
+  "candidates": null,
+  "control_arm": null,
+  "hypotheses": [
+    "B0>A",
+    "B0>B0x"
+  ],
+  "alpha": 0.05,
+  "stopping": "fixed_sample",
+  "canary": {
+    "probe_set_sha256": "f83a3aa7149fea448deb6bb6a542bf3de57631eac63b58dcb56564efcbc521b2",
+    "probes": 20,
+    "k": 3,
+    "checkpoints": 4
+  },
+  "signflip_seed_sha256": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+  "grader": {
+    "dir": "eval/grader",
+    "tree_sha": "fa0880f2d4cc89790ff3077fa9aebe8042a0b07c",
+    "timeout_secs": 600
+  },
+  "budget_authorization_sha256": "c198930207a07e5a33a2045df845d63a50e4eecd0e146ca02eb1e73941e48947",
+  "network_allowlist": [
+    "api.example.com",
+    "registry.npmjs.org"
+  ],
+  "credential_injection": "egress_proxy",
+  "eval_root": "/var/tmp/rsia-eval-root",
+  "deletion_due_days": 7
+}

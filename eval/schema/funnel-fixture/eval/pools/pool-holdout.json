@@ -1,0 +1,1207 @@
+{
+  "schema": "rsia.cluster_pool.v1",
+  "pool_id": "pool-holdout",
+  "kind": "holdout",
+  "clusters": [
+    {
+      "cluster_id": "holdout-r1-c01",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "ef2e2585f966fb003e9660ba0e490c73b88582fe5390eedd70b891165638f1ec",
+      "dedup_group": "holdout-r1-c01",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c02",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "c3b468379d635e7e71c626e4f818e294a66003b6c6808ac203769d2010b34ed0",
+      "dedup_group": "holdout-r1-c02",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c03",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "014430b30db822fcb6c5d5620905db68bab02779c2ee9611c7f540d978664703",
+      "dedup_group": "holdout-r1-c03",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c04",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "79364cf5826f01497ee3d8cd73365798a3c229b1c364053dfd20c9d52238a8e0",
+      "dedup_group": "holdout-r1-c04",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c05",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "e9a4449e5786c626cc9da3ea3821482d75055246bcb17dfcdafd08040760baf9",
+      "dedup_group": "holdout-r1-c05",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c06",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "1ba16e3d35ed6c792ca37cfc4ddc5d8254a4066caa76b23585069e81eef57e57",
+      "dedup_group": "holdout-r1-c06",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c07",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "080ad8c7ac896dc568c432fe5af1d6000deb064dda3a2413a2f6ab19a4666706",
+      "dedup_group": "holdout-r1-c07",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c08",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "8094db58d977344d7643a89c9f6452d95b47a7b51672e77c86aafaabe41df487",
+      "dedup_group": "holdout-r1-c08",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c09",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "19bef6793b05be2a8f9a3eb8c0a60e3417758fc28e25e5bad8eea6389690a0e0",
+      "dedup_group": "holdout-r1-c09",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c10",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "9b7a35996b49df23c27fc57a15fb9d4e3e1ffb962af8d21c912d1a393c2a7db7",
+      "dedup_group": "holdout-r1-c10",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c11",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "8136501da6cbac021a07bfb927b87aff6c14d0fdcd0bf41a7c66512345f85235",
+      "dedup_group": "holdout-r1-c11",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c12",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "9b107d8cae63bcb1b655bd147c1510a55cb877dd0b88bd65c482a8c5ac9d8a0d",
+      "dedup_group": "holdout-r1-c12",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c13",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "88d1d2f7e29deef10bdc9af31a36a03aade2735bfaa7dfd25061806faa1cf9ed",
+      "dedup_group": "holdout-r1-c13",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c14",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "87744d366527f66a6c6643c148d5c5e81691cc1e3a1c3631222c0e10550bc344",
+      "dedup_group": "holdout-r1-c14",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c15",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "8e5707869af497653e131a6cd9b65f952b4d790cc15a5e41f34b9e45d5210f91",
+      "dedup_group": "holdout-r1-c15",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c16",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "ba15f81e8fce430fffbe30b98fe67187c739b51447fc88946244d523275eb7ff",
+      "dedup_group": "holdout-r1-c16",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c17",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "5ee6870dc077765cc4124105091a050abad137e8188d22c6a4a53b41f8f22cfb",
+      "dedup_group": "holdout-r1-c17",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c18",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "4b9868b80a311db6f3a4f13ad42015b0d0e9a0ba979078c20c43145fc6ee417a",
+      "dedup_group": "holdout-r1-c18",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c19",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "231b430c2b285df70d8219d97cd66dd60679401f578e03caf014c3d8935a2659",
+      "dedup_group": "holdout-r1-c19",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r1-c20",
+      "repo_url": "https://example.org/holdout-r1.git",
+      "base_commit": "0000000000000000000000000000000000000001",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "5d56961a58e7981905eda1b196241c94defff5b71b7dd5f087c6823e2bd95349",
+      "dedup_group": "holdout-r1-c20",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c01",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "c874868747a7a905cbb04ab216141b6fcafb1aa55381a31a5b1d42d01ec33b5e",
+      "dedup_group": "holdout-r2-c01",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c02",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "390c7634cb6c840342e6a82ceea368180539e104841a68173b1cb911ef108df1",
+      "dedup_group": "holdout-r2-c02",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c03",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "920b08395375ed7f7b0c09b1462e84a32d60df7449d9c26a35d9a8ebb067ce2b",
+      "dedup_group": "holdout-r2-c03",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c04",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "d592b46c2e6295ca609c4eed5ea64e75d4471196e2ecfeb8a6234f7f21c20cbf",
+      "dedup_group": "holdout-r2-c04",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c05",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "a1d2d225fbf731ebdc1b5628a0dd5b791f798e722d6facfd945f08f87bed8875",
+      "dedup_group": "holdout-r2-c05",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c06",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "0b2f9d5462ab825bb1535175a1456de13c1f0c5a8d0d307b5b589fa429e95e95",
+      "dedup_group": "holdout-r2-c06",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c07",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "3afcce055d650de2953c859054740049f4af6b3c68532eeb33c10fdd2246d0ed",
+      "dedup_group": "holdout-r2-c07",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c08",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "29d46af6ff5b70f8ef3b5cb30df0a5719d070a0f69c4cde0a3f68997c49c69e7",
+      "dedup_group": "holdout-r2-c08",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c09",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "31dd0607f10a20ead4e4334b51b851336ca381ac5771e5d02c280a8f664ee652",
+      "dedup_group": "holdout-r2-c09",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c10",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "14b3004b58a279a47c61155a78b0d33a6846381dd506bc7018d64b73134c78fd",
+      "dedup_group": "holdout-r2-c10",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c11",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "ed6515fd431e4901fde7ce5cbde67d3cfc1cc7bc6da58bf3146bdbb193b7d862",
+      "dedup_group": "holdout-r2-c11",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c12",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "03d8dd27b1a5d95e4b02de3a2c9465024be07646c356e2007f1202914a142d13",
+      "dedup_group": "holdout-r2-c12",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c13",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "475086217d51993a2b23b734dca60c57d708caede5631484df8ab9366e62f478",
+      "dedup_group": "holdout-r2-c13",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c14",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "0288a7b8f7f1f21ef355b78f888de9dbdef4109740c63bf0dd1a9b78d5e3df01",
+      "dedup_group": "holdout-r2-c14",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c15",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "33d293a4f7a4cdbb9fd780eab92c80c5c7da8a1416e1850a464177d4591f8f3c",
+      "dedup_group": "holdout-r2-c15",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c16",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "fb4338796dcb5705b2a025732bb6085e5889bf42a95296d00aa4495d02a6915d",
+      "dedup_group": "holdout-r2-c16",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c17",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "771ee7b36e6ce3574b157de0e113cde18de931cd307d6bc7fb7d841845c43ca0",
+      "dedup_group": "holdout-r2-c17",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c18",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "1032c7075204199472775beeddb9d421204c3d2d173786131610f595b35bcedd",
+      "dedup_group": "holdout-r2-c18",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c19",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "464f622819f08ab9fe5f70c25ec80ed41e40a307dd66dbcca0976056f66a8818",
+      "dedup_group": "holdout-r2-c19",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r2-c20",
+      "repo_url": "https://example.org/holdout-r2.git",
+      "base_commit": "0000000000000000000000000000000000000002",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "af3b76b7334b475d74213c0c90d73d856a51ca468cdc09a92d7459c5a535090d",
+      "dedup_group": "holdout-r2-c20",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c01",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "288212a25026efeeb6cce97cdb5c2f1c47c67a04ac93ffd1a6ce60c0c8a80bea",
+      "dedup_group": "holdout-r3-c01",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c02",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "581bdfd7f1d2e20c75abbf12d8bc0daa75810aaa9949b4826d934bec8e923edf",
+      "dedup_group": "holdout-r3-c02",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c03",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "f857775e5a361ac0a2ea97c918129643210bf5b1b43fb2d7b4e15e7c225485f2",
+      "dedup_group": "holdout-r3-c03",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c04",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "2a9591927071b223c217ad5ab5e68b930b64e828e7003c76ebac6f6c699ba899",
+      "dedup_group": "holdout-r3-c04",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c05",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "d977bc3a8d047884fa483189feed07218acfa084b7963b05ca32ed1dd44bf564",
+      "dedup_group": "holdout-r3-c05",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c06",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "96555ed5345622cfb9b455ef9458d98dff993acf9e489871d0db3dbd3fe8baba",
+      "dedup_group": "holdout-r3-c06",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c07",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "e392a6c87486f740fd61b10a5af5f0b94528a0ca95c32ee8cfa5f0c8e6a14408",
+      "dedup_group": "holdout-r3-c07",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c08",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "aba9eb5cc555082437c5fc6aa5f5c9bd8eb336872805717f40939a23b49839ba",
+      "dedup_group": "holdout-r3-c08",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c09",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "337b9fc70c36b97347833622e50da388d2d8824bb4371021abd7486cc848d95d",
+      "dedup_group": "holdout-r3-c09",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c10",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "fae40342a53b96d3a1bd7d88bbae57cc0413021778f68f3ea5994ea268e797db",
+      "dedup_group": "holdout-r3-c10",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c11",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "873977146a80075cb582ef5779beace7538001e67308b0d9ff2f0fa029ade010",
+      "dedup_group": "holdout-r3-c11",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c12",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "39fe081438330a01479b9998afa94be70d22bb80e5ff37ec08f255337e9f3f53",
+      "dedup_group": "holdout-r3-c12",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c13",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "aa1a4f4200a453117f2790453e51c740d87b6aaf9a024a0122a9407fc53c0228",
+      "dedup_group": "holdout-r3-c13",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c14",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "c3f0c39a165a5afcc58abcfec65410666987fe84da110253d1c2140f7e8bff1a",
+      "dedup_group": "holdout-r3-c14",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c15",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "320101c403e5ee36030b7f39966a34e82aed56d3b4e04f27b87c63ad1ea2f9d2",
+      "dedup_group": "holdout-r3-c15",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c16",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "286636fe2a1dc46f4ad119a9bc88a217e2afcbbea3de99f11690c16185525eb6",
+      "dedup_group": "holdout-r3-c16",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c17",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "f3280dee97247a2675f858e5d312279b871a0ea10fb6d0f8babc0715888aae7e",
+      "dedup_group": "holdout-r3-c17",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c18",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "b9e8427fcecdc4044c9ac2ecf761b7b594cae2b7c61d0cd14effdd91b5ac128d",
+      "dedup_group": "holdout-r3-c18",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c19",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "f1ec2bc686333958ef12f464bace57ae1afe8ccf7b84dc295ac5bd94f71ee912",
+      "dedup_group": "holdout-r3-c19",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r3-c20",
+      "repo_url": "https://example.org/holdout-r3.git",
+      "base_commit": "0000000000000000000000000000000000000003",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "54e9dd7a87aeecc645941f28f0da337c03dd29165a100e0c12d136342107bf99",
+      "dedup_group": "holdout-r3-c20",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c01",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "932a199719f15cfad009feadc0db1bd2c54187c9ab7946ce9012c85042443d6a",
+      "dedup_group": "holdout-r4-c01",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c02",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "d8c48646ff0c9d5bf9df85a139c0e5aace54b989b33ed110af35432a393bf8cb",
+      "dedup_group": "holdout-r4-c02",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c03",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "1d6f831cb349f9d534a7da79fb5010362ee29e701b9f81aa88bca345b9a09b32",
+      "dedup_group": "holdout-r4-c03",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c04",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "a2a7d2d3eff55a69063ef344fd9adae4951b50db58964034618d4acb2c2b1e52",
+      "dedup_group": "holdout-r4-c04",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c05",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "4ee16bb259c24cd5c8c7928c8d0fd77577c0349fd3e3e4c7b535e43f5f552c74",
+      "dedup_group": "holdout-r4-c05",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c06",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "fbdb0d5c7d3aa51cac6537640c5060bcda054e3b632390e0af5ebc2545ad8bf4",
+      "dedup_group": "holdout-r4-c06",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c07",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "298496fce2e29d5473a97d1487457803551107ebded969d91ac39f359e229ae2",
+      "dedup_group": "holdout-r4-c07",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c08",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "f81b5079b48fe4743e4e7398258cf8b2f0bf4aea686cfe7612572ef23ff4840c",
+      "dedup_group": "holdout-r4-c08",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c09",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "2e849b8e15cec62bc8bea1d6b6674d582b8de493399de92389dd5748d8f52c15",
+      "dedup_group": "holdout-r4-c09",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c10",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "d034656c54c077d04f94f05b17ae46e5f35cc73b6472fb1768c6e9bba5ed7698",
+      "dedup_group": "holdout-r4-c10",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c11",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "2ed17d1bd7348f6aa835eb44df7a8737471de1df2f9bbc3cd4bb5542d1cd1cab",
+      "dedup_group": "holdout-r4-c11",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c12",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "7bd4fbc2fb7d1f41a7be4d8b73547e3011e9a471ec9d5eb3ae147bd067a9f230",
+      "dedup_group": "holdout-r4-c12",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c13",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "5fab3b2d13377f65929db6cc08b8508fd4c17e006ec43b94f5b3302ba73bf9c4",
+      "dedup_group": "holdout-r4-c13",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c14",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "84dbe9b0040c09acfa7d70d8e236b0b6f579b2d3ae90153320ec9cdddf527ba1",
+      "dedup_group": "holdout-r4-c14",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c15",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "027489fc841c4937abd91cf9973e1af2fa1fc055ec90e2b558488592b06fe613",
+      "dedup_group": "holdout-r4-c15",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c16",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "e5ebf1e3ef3dc8db942d3e8e9a9a68acbebe60f48dc5e458771dc5506c2b51b5",
+      "dedup_group": "holdout-r4-c16",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c17",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "7356d7529b723aac92a6a1ed86c9d97f0ffcc055e61ffc5f41c004a98618e4e3",
+      "dedup_group": "holdout-r4-c17",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c18",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "e5cc0491d5742f9c7ab7fd7b41e0d6b43482278383ecc4d70141763fe25b50a8",
+      "dedup_group": "holdout-r4-c18",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c19",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "83aea0d14a65f5fac30f813b2ab391c20792b8dbc19fa16da5bc8d5c9cc250b5",
+      "dedup_group": "holdout-r4-c19",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "cluster_id": "holdout-r4-c20",
+      "repo_url": "https://example.org/holdout-r4.git",
+      "base_commit": "0000000000000000000000000000000000000004",
+      "parent_template": "t",
+      "source": "written",
+      "exposure_status": "public_pretraining_unverified",
+      "content_sha256": "107608511252c7446edadaf5d932c4bb09180fdba7e96ea0070f229f1b5f96d9",
+      "dedup_group": "holdout-r4-c20",
+      "subtasks": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    }
+  ]
+}
