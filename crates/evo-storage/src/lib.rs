@@ -8,6 +8,7 @@ pub mod memory;
 pub mod occurrence;
 pub mod replay;
 pub mod revocation;
+pub mod routing;
 pub mod typed_budget;
 pub use sqlx;
 
