@@ -137,6 +137,32 @@
       "jcs_hex": "7b226b696e64223a2263617061636974795f6e6561725f6c696d6974222c226f6363757272656e6365223a226576656e74733a696e7374616e63653a323032362d3132222c22736368656d61223a22727369612e66696e64696e675f6b65792e7631222c227375626a6563745f6964223a226576656e74733a696e7374616e6365227d",
       "sha256": "68e7d06f7a21ff5c4bd06683109753df2b91a952e5119d0fdbb17b1a8532c6ff",
       "finding_key": "68e7d06f7a21ff5c4bd06683109753df"
+    },
+    {
+      "id": "capacity-skills",
+      "input": {
+        "schema": "rsia.finding_key.v1",
+        "kind": "capacity_near_limit",
+        "subject_id": "skills:instance",
+        "occurrence": "skills:instance:2026-12"
+      },
+      "jcs_utf8": "{\"kind\":\"capacity_near_limit\",\"occurrence\":\"skills:instance:2026-12\",\"schema\":\"rsia.finding_key.v1\",\"subject_id\":\"skills:instance\"}",
+      "jcs_hex": "7b226b696e64223a2263617061636974795f6e6561725f6c696d6974222c226f6363757272656e6365223a22736b696c6c733a696e7374616e63653a323032362d3132222c22736368656d61223a22727369612e66696e64696e675f6b65792e7631222c227375626a6563745f6964223a22736b696c6c733a696e7374616e6365227d",
+      "sha256": "06dc2d9d4c3ea7e186fdafeae7d5683a33d513f9ccfce5d195c9e3f4857e526c",
+      "finding_key": "06dc2d9d4c3ea7e186fdafeae7d5683a"
+    },
+    {
+      "id": "capacity-skills-critical",
+      "input": {
+        "schema": "rsia.finding_key.v1",
+        "kind": "capacity_near_limit",
+        "subject_id": "skills:instance",
+        "occurrence": "skills:instance:2026-12#critical"
+      },
+      "jcs_utf8": "{\"kind\":\"capacity_near_limit\",\"occurrence\":\"skills:instance:2026-12#critical\",\"schema\":\"rsia.finding_key.v1\",\"subject_id\":\"skills:instance\"}",
+      "jcs_hex": "7b226b696e64223a2263617061636974795f6e6561725f6c696d6974222c226f6363757272656e6365223a22736b696c6c733a696e7374616e63653a323032362d313223637269746963616c222c22736368656d61223a22727369612e66696e64696e675f6b65792e7631222c227375626a6563745f6964223a22736b696c6c733a696e7374616e6365227d",
+      "sha256": "9e1142697843641dba0317063d0e04bc3ad886ee264f8f0222e5ab447b35bade",
+      "finding_key": "9e1142697843641dba0317063d0e04bc"
     }
   ],
   "utc_month": [
