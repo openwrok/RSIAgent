@@ -1,5 +1,6 @@
 //! Bridge between agent hosts and a running `rsia serve`.
 //!
-//! Only the hook command line is implemented so far.
+//! So far: the hook command line, and the decisions of `rsia recall`.
 
 pub mod quote;
+pub mod recall_gate;
