@@ -294,30 +294,33 @@ fn bindable(facts: &ServiceFacts) -> bool {
     facts.active
         && facts.protocol == SERVICE_PROTOCOL
         && CREDENTIAL_KINDS.contains(&facts.credential_kind.as_str())
-        && https_or_loopback(&facts.endpoint)
+        && plain_loopback(&facts.endpoint)
+            .is_some_and(|plain| plain == (facts.credential_kind == "local_loopback"))
 }
 
-/// `https`, or `http` to the literal `127.0.0.1` or `[::1]` with a port; never
-/// with user information, a query or a fragment.
-fn https_or_loopback(endpoint: &str) -> bool {
+/// Whether an allowed endpoint is plain loopback `http`: `http` to the literal
+/// `127.0.0.1` or `[::1]` with a port (`true`), or `https` (`false`). `None` for
+/// anything else, and for user information, a query or a fragment.
+fn plain_loopback(endpoint: &str) -> Option<bool> {
     if endpoint.contains(['?', '#']) {
-        return false;
+        return None;
     }
     let (rest, plain) = match endpoint.split_once("://") {
         Some(("https", rest)) => (rest, false),
         Some(("http", rest)) => (rest, true),
-        _ => return false,
+        _ => return None,
     };
     let authority = rest.split('/').next().unwrap_or_default();
     if authority.is_empty() || authority.contains('@') {
-        return false;
+        return None;
     }
-    !plain
+    let allowed = !plain
         || ["127.0.0.1:", "[::1]:"].iter().any(|host| {
             authority.strip_prefix(host).is_some_and(|port| {
                 port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
             })
-        })
+        });
+    allowed.then_some(plain)
 }
 
 #[derive(Serialize)]
@@ -767,6 +770,55 @@ mod tests {
             accepted(&p).check_services(&BTreeMap::new()),
             Err(PolicyRejection::ServiceInvalid)
         );
+    }
+
+    #[test]
+    fn the_credential_kind_must_pair_with_the_endpoint() {
+        let with = |endpoint: &str, kind: &str| {
+            let mut f = facts();
+            f.endpoint = endpoint.into();
+            f.credential_kind = kind.into();
+            check(f, "vendor_default_v1")
+        };
+        // `https` to a loopback address is not a loopback endpoint.
+        assert_eq!(with("https://127.0.0.1:8443", "console_api_key"), Ok(()));
+        for (endpoint, kind) in [
+            ("https://api.example.test", "local_loopback"),
+            ("https://127.0.0.1:8443", "local_loopback"),
+            ("http://127.0.0.1:80", "console_api_key"),
+            ("http://[::1]:80", "cloud_provider"),
+        ] {
+            assert_eq!(
+                with(endpoint, kind),
+                Err(PolicyRejection::ServiceInvalid),
+                "{endpoint} {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_endpoint_is_refused_with_its_paired_kind() {
+        // Each kind is the one the scheme calls for, so only the endpoint is wrong.
+        for (endpoint, kind) in [
+            ("https://api.example.test/v1?key=1", "console_api_key"),
+            ("https://api.example.test/v1#part", "console_api_key"),
+            ("http://127.0.0.1:8080/v1?key=1", "local_loopback"),
+            ("http://api.example.test", "local_loopback"),
+            ("http://localhost:8080", "local_loopback"),
+            ("http://127.0.0.1.example.test:80", "local_loopback"),
+            ("http://127.0.0.1:8080@example.test", "local_loopback"),
+            ("http://127.0.0.1", "local_loopback"),
+            ("http://[::1]:70000", "local_loopback"),
+        ] {
+            let mut f = facts();
+            f.endpoint = endpoint.into();
+            f.credential_kind = kind.into();
+            assert_eq!(
+                check(f, "vendor_default_v1"),
+                Err(PolicyRejection::ServiceInvalid),
+                "{endpoint} {kind}"
+            );
+        }
     }
 
     #[test]
