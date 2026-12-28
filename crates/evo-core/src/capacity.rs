@@ -388,3 +388,30 @@ impl MemoryLimit {
         }
     }
 }
+
+/// The bounds one store enforces (plan2:RV-112). Every store a shipped build
+/// opens has the default; only test seams open one with another set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapacityLimits {
+    pub active_shared_records: u64,
+    pub active_session_records: u64,
+    pub record_upstream_nodes: u64,
+    pub code_threads: u64,
+    pub diff_events: u64,
+    pub runs: u64,
+    pub finding_acks: u64,
+}
+
+impl Default for CapacityLimits {
+    fn default() -> Self {
+        Self {
+            active_shared_records: MAX_ACTIVE_SHARED_RECORDS,
+            active_session_records: MAX_ACTIVE_SESSION_RECORDS,
+            record_upstream_nodes: MAX_RECORD_UPSTREAM_NODES,
+            code_threads: MAX_CODE_THREADS,
+            diff_events: MAX_MEMORY_DIFF_EVENTS,
+            runs: MAX_RUNS,
+            finding_acks: MAX_FINDING_ACKS,
+        }
+    }
+}

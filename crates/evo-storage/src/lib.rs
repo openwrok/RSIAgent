@@ -11,9 +11,11 @@ pub mod revocation;
 pub mod typed_budget;
 pub use sqlx;
 
+use evo_core::capacity::CapacityLimits;
+use evo_core::clock::Clock;
 use evo_core::curriculum::ProbeTerminal;
 use evo_core::strategy::BatchActionV1;
-use evo_core::{Context, Error, Result, Role, fingerprint, hash, identifier, now, search_tokens};
+use evo_core::{Context, Error, Result, Role, fingerprint, hash, identifier, search_tokens};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sqlx::{
@@ -1682,6 +1684,8 @@ pub struct Store {
     /// rows appended after this prefix instead of re-hashing the whole chain;
     /// see `verified_audit_selection`.
     audit_chain: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Arc<AuditWalkState>>>>,
+    clock: Clock,
+    limits: CapacityLimits,
 }
 
 /// A physical object row from the caller's current transaction. This is a
@@ -1699,6 +1703,8 @@ pub struct Session {
     tx: Transaction<'static, Sqlite>,
     blob_write: Option<(PathBuf, OwnedRwLockWriteGuard<()>)>,
     audit_chain: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Arc<AuditWalkState>>>>,
+    clock: Clock,
+    limits: CapacityLimits,
 }
 
 /// One verified, append-only audit prefix of one namespace. `count`/`watermark`
@@ -3214,6 +3220,20 @@ pub(crate) async fn upstream_rows_in_tx(
 
 impl Store {
     pub async fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, Clock::process(), CapacityLimits::default()).await
+    }
+
+    /// A store with its own time source and bounds (plan2:P1-3, plan2:D-77).
+    #[cfg(feature = "test-seams")]
+    pub async fn open_with_seams(
+        path: &Path,
+        clock: Clock,
+        limits: CapacityLimits,
+    ) -> Result<Self> {
+        Self::open_with(path, clock, limits).await
+    }
+
+    async fn open_with(path: &Path, clock: Clock, limits: CapacityLimits) -> Result<Self> {
         let root = local_data_directory(path);
         // V110.d: an existing database is held against the clock before
         // mkdir, staging cleanup or migration may write anything.
@@ -3227,7 +3247,7 @@ impl Store {
             let floor = occurrence::occurrence_floor_millis(&mut conn).await;
             sqlx::Connection::close(conn).await.map_err(internal)?;
             if let Some(floor) = floor? {
-                evo_core::clock::admit_floor(floor)?;
+                clock.admit_floor(floor)?;
             }
         }
         if !root.try_exists().map_err(internal)? {
@@ -3270,7 +3290,7 @@ impl Store {
         let admitted = async {
             let mut conn = pool.acquire().await.map_err(internal)?;
             if let Some(floor) = occurrence::occurrence_floor_millis(&mut conn).await? {
-                evo_core::clock::admit_floor(floor)?;
+                clock.admit_floor(floor)?;
             }
             Ok::<(), Error>(())
         }
@@ -3285,13 +3305,27 @@ impl Store {
             blob_lock: Arc::new(RwLock::new(())),
             inflight_prepare: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             audit_chain: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+            clock,
+            limits,
         })
+    }
+    /// This store's time in Unix seconds.
+    pub fn now(&self) -> Result<i64> {
+        self.clock.seconds()
+    }
+    pub fn now_millis(&self) -> Result<i64> {
+        self.clock.millis()
+    }
+    pub fn limits(&self) -> CapacityLimits {
+        self.limits
     }
     pub async fn session(&self) -> Result<Session> {
         Ok(Session {
             tx: self.pool.begin().await.map_err(internal)?,
             blob_write: None,
             audit_chain: self.audit_chain.clone(),
+            clock: self.clock.clone(),
+            limits: self.limits,
         })
     }
 
@@ -3308,6 +3342,8 @@ impl Store {
                 .map_err(internal)?,
             blob_write: Some((self.root.clone(), guard)),
             audit_chain: self.audit_chain.clone(),
+            clock: self.clock.clone(),
+            limits: self.limits,
         })
     }
     pub async fn close(&self) {
@@ -4509,6 +4545,16 @@ impl Store {
     }
 }
 impl Session {
+    /// The time of the store this session belongs to, in Unix seconds.
+    pub fn now(&self) -> Result<i64> {
+        self.clock.seconds()
+    }
+    pub fn now_millis(&self) -> Result<i64> {
+        self.clock.millis()
+    }
+    pub fn limits(&self) -> CapacityLimits {
+        self.limits
+    }
     fn require_request_publication(&self, what: &str) -> Result<()> {
         if self.blob_write.is_none() {
             return Err(Error::Conflict(format!(
@@ -4544,7 +4590,7 @@ impl Session {
             || identity.state != ManagementJobState::Running
             || record.generation() != fence.generation
             || identity.lease_token != Some(fence.lease_token)
-            || identity.lease_until <= now()?
+            || identity.lease_until <= self.clock.seconds()?
         {
             return Err(Error::Conflict("management job lease fence changed".into()));
         }
@@ -5711,7 +5757,7 @@ impl Session {
         operation: &str,
         entity: &str,
     ) -> Result<(i64, String)> {
-        let timestamp = now()?;
+        let timestamp = self.clock.seconds()?;
         let prev: Option<String> = sqlx::query_scalar(
             "SELECT digest FROM audit WHERE namespace=? ORDER BY seq DESC LIMIT 1",
         )

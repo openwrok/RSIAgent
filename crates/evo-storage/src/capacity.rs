@@ -459,7 +459,7 @@ struct GroupScope {
 
 /// Jobs whose server scope is not closed yet. A legacy v1 claim has no server
 /// scope: it occupies the slot only while a live lease still runs for it.
-async fn active_optimization_jobs(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+async fn active_optimization_jobs(tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<u64> {
     // Audited: the text interpolates only a constant.
     let rows: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT namespace,id,body FROM objects WHERE kind='artifact' AND {SCHEMA} IN \
@@ -469,7 +469,6 @@ async fn active_optimization_jobs(tx: &mut Transaction<'_, Sqlite>) -> Result<u6
     .fetch_all(&mut **tx)
     .await
     .map_err(internal)?;
-    let now = evo_core::now()?;
     let mut active = 0;
     let mut jobs = BTreeMap::<(String, String), Option<Value>>::new();
     for (namespace, id, raw) in rows {
@@ -874,20 +873,26 @@ impl Session {
             ));
         }
         match item {
-            ActiveLease => crate::count_active_leases(&mut self.tx, evo_core::now()?).await,
-            ConcurrentManagementDispatch => Ok(crate::count_management_job_capacity(
-                &mut self.tx,
-                evo_core::now()?,
-            )
-            .await?
-            .concurrent_dispatches),
+            ActiveLease => {
+                let now = self.now()?;
+                crate::count_active_leases(&mut self.tx, now).await
+            }
+            ConcurrentManagementDispatch => {
+                let now = self.now()?;
+                Ok(crate::count_management_job_capacity(&mut self.tx, now)
+                    .await?
+                    .concurrent_dispatches)
+            }
             ReplayWorld => replay_worlds(&mut self.tx).await,
             Event => events(&mut self.tx).await,
             Skill => skills(&mut self.tx).await,
             ExplorationNode => exploration_nodes(&mut self.tx).await,
             DevelopmentCycle => development_cycles(&mut self.tx).await,
             FailureRecord => failure_records(&mut self.tx).await,
-            ConcurrentOptimizationJob => active_optimization_jobs(&mut self.tx).await,
+            ConcurrentOptimizationJob => {
+                let now = self.now()?;
+                active_optimization_jobs(&mut self.tx, now).await
+            }
             // Prepare slots live in the Store guard; owner-scoped items are
             // admitted against their owner; the rest have no producer yet.
             _ => Ok(0),
@@ -900,7 +905,11 @@ impl Session {
         for &(item, delta) in intent {
             if delta != 0 {
                 let used = self.capacity_used(item).await?;
-                item.admit(used, delta)?;
+                let limit = match item {
+                    CapacityItem::Run => self.limits().runs,
+                    _ => item.limit(),
+                };
+                item.admit_within(limit, used, delta)?;
             }
         }
         Ok(())

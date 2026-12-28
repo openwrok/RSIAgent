@@ -607,6 +607,7 @@ name = "evo-storage"
 version = "0.2.0"
 dependencies = [
  "evo-core",
+ "evo-storage",
  "rusqlite",
  "rustix",
  "serde",
