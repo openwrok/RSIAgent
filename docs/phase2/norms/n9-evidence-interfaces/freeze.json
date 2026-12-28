@@ -4,8 +4,8 @@
   "ruling_note": "ruled 表示条文未写明，按授权裁决定稿，尚未并入规范",
   "source": {
     "spec_sha256": [
-      "21616345bede5a9bf3cd8189efd348c0fe17c645e84853bd3a9cc6be8122650f",
-      "8c2f52ff6c61dea925fc2a14c075bd55add90323346b3e812d6c4ec4bc31aa52"
+      "793fa2e7d53ccd52f8a9b826bd40c0de52c0c7a940a203f7329b7b808f60315f",
+      "9e798e562952a8dfb11630aba8d273ecde1a62fde2c903ce6d78c5e0e3611aae"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -26,7 +26,7 @@
     {
       "id": "N9-gate0-registration-delta",
       "path": "gate0-registration.delta.json",
-      "sha256": "b8d9408486b5c04f35fbdb481080fa006b06b66e5aed4c547b559411616029d7",
+      "sha256": "87df3fb4beb17d45e2af872a4a2087c7523622e6d4b19c9e7aca6c4353aa4be1",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
@@ -194,7 +194,7 @@
     {
       "id": "N9-outcome-row-l1l2-schema",
       "path": "schemas/outcome-row-l1l2.schema.json",
-      "sha256": "3e3fe789c83859bb141a1c614296fc5da8bf0321b27904446187adf6c62f6daa",
+      "sha256": "696d9feb8fb5df281e935f16795b8d536f24dc95168e3a58140eade84670387c",
       "anchors": [
         "plan2:RV-101",
         "plan2:D-105"
@@ -207,7 +207,7 @@
     {
       "id": "N9-outcome-row-schema",
       "path": "schemas/outcome-row.schema.json",
-      "sha256": "7377af8017b4aa8b34c7231737d55053da962aab2f07fe6e7a15ea8634ef57e2",
+      "sha256": "6645114866de6075d7e8bc079c18a3312bfc327b1249f5ba332fac28c0e84711",
       "anchors": [
         "plan2:D-116",
         "plan2:D-105",
@@ -272,7 +272,7 @@
     {
       "id": "N9-budget-authorization-v",
       "path": "vectors/budget-authorization.json",
-      "sha256": "4690610a5283d96a55d7caceaadb621643503748e4f472da3c4413c4a3c960e8",
+      "sha256": "0dd7ac5bf7bca53fdff8950430df462d658b87d0515aec019dad6ce7af6f5845",
       "anchors": [
         "plan2:D-116",
         "plan2:RV-95",
@@ -379,7 +379,7 @@
       "target_path": "eval/gate0/schema/call-unit-outcome-keys.schema.json",
       "status": "candidate",
       "scope": "indexed",
-      "sha256": "ac3080b9407e8577442a853c97a3116f0fbccd2660d47af8b8afa47f6320f00b",
+      "sha256": "d69f2f0f8760d20c95f1327a509d45a4a8dbf97b20e442e92171289ee04c011b",
       "rulings": [
         "E39"
       ]
@@ -412,6 +412,18 @@
       ]
     },
     {
+      "id": "N9-outcome-row-v",
+      "path": "vectors/outcome-row.json",
+      "anchors": [
+        "plan2:D-116",
+        "plan2:RV-101"
+      ],
+      "target_path": "conformance-vectors/p0-9/evidence/outcome-row.json",
+      "status": "candidate",
+      "scope": "dependency",
+      "sha256": "b11ff82d3fb2bd3caa4a1ea5b84ab6b0d9c6312edfd8acb68dad6925d3952a46"
+    },
+    {
       "id": "N9-dispatch-prior-v",
       "path": "vectors/dispatch-prior.json",
       "anchors": [
@@ -426,7 +438,7 @@
     {
       "id": "N9-ledger-readout-prior-v",
       "path": "vectors/ledger-readout-prior.json",
-      "sha256": "c77b33dab85c4c72727cbf9b71c19c4639f5a1aa17baffdb9c0e2889d9cb5dff",
+      "sha256": "c0054f68282f7207f78bca2a4776564682a8731bd60fc46caec7cd01e59a298e",
       "anchors": [
         "plan2:D-121",
         "plan2:D-79"
@@ -458,7 +470,7 @@
       "target_path": "conformance-vectors/p0-9/evidence/gate0-authorization-review.json",
       "status": "candidate",
       "scope": "indexed",
-      "sha256": "4ced2858f35391e32ca78f0da30d1fd989ced4ea73e37150693c24e3967c33f5"
+      "sha256": "440f60d7c11f3f37d3251c330bd2839cc094e57ec8f5e0b7964afb12846e5182"
     },
     {
       "id": "N9-canary-probe-set-schema",
@@ -541,6 +553,11 @@
       "reason": "簇池公开摘要文件（rsia.cluster_pool_digest.v1）的结构定义未入本包；字段条文已给出，只差机器可读定义。最晚在 plan2:P0-7 关闭前定，由承接任务的实现 PR 给出（结构定义文件经集成窗口提交），合入前定",
       "blocked_by": "任务 plan2:P0-7；验收 plan2:G0-04",
       "scope": "extra"
+    },
+    {
+      "id": "N9-P3",
+      "reason": "删除回执的结构未收录，四点未定：method 的取值、retained 中 file 相对哪个目录、回执带不带 schema 键；清单项与 retained 项中 sha256 的写法；以 hex: 开头的合法路径与非 UTF-8 路径的转写如何区分；两种回执是否共用一个格式名，以及 A-2、A-3 按登记目录处置而沿用实例回执的键时，eval_run_id 是否就取登记号（该目录下各臂次实例的 eval_run_id 都等于它，回执一处没有写明）",
+      "blocked_by": "任务 plan2:A-2、plan2:A-3；验收 plan2:G0-15、plan2:A2-03、plan2:A3-03"
     }
   ],
   "open_questions": [
