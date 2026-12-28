@@ -564,6 +564,7 @@ dependencies = [
  "evo-core",
  "evo-storage",
  "flate2",
+ "regex-automata",
  "reqwest",
  "serde",
  "serde_json",
