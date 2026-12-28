@@ -282,16 +282,19 @@
     {
       "kind": "capacity_near_limit",
       "severity": [
-        "warn"
+        "warn",
+        "critical"
       ],
       "ackable": true,
       "in_notices": true,
       "stage": {
         "instance": "H-3",
-        "bank": "A-1"
+        "bank": "A-2"
       },
       "condition": {
-        "used_percent_min": 90
+        "used_percent_min": 90,
+        "skills_critical_used_percent_min": 99,
+        "inclusive": true
       },
       "sources": {
         "tables": [
@@ -304,14 +307,22 @@
         ],
         "instance_limits": [
           "Run",
-          "Event"
-        ]
+          "Event",
+          "Skill"
+        ],
+        "instance_access": "三条容量计数索引",
+        "x-note": "占用与写入准入数法相同；Skill 一项累计三类对象（candidate、release candidate、staged package），上限 1000"
       },
       "read_bound": {
-        "bank_rows": 100
+        "bank_rows": 100,
+        "instance_rows": null,
+        "x-note": "实例级三项没有行数上界：与写入准入读同一批行，不截断；含带清理标记的行，事件一项还含导入结果。只核走索引与耗时",
+        "candidate_order": "实例级三项排在每个记忆库各项之前"
       },
       "subject_id": "<limit_name>:<bank_id>|<limit_name>:instance",
-      "occurrence": "<subject_id>:<YYYY-MM>",
+      "occurrence": "<subject_id>:<YYYY-MM>[#critical]",
+      "critical_suffix": "仅 skills 升到 critical 时加；先前确认过 warn 的，critical 仍要另行确认",
+      "on_unbounded_read": "skills 一项不得移出首批检查，上报决定",
       "since_ms_from": null,
       "limit_names": {
         "bank": [
@@ -321,7 +332,8 @@
         ],
         "instance": [
           "runs",
-          "events"
+          "events",
+          "skills"
         ]
       },
       "limit_usage": {
@@ -329,7 +341,8 @@
         "active_records_shared": "active_count-session_active_count",
         "active_records_session": "session_active_count",
         "runs": "Run",
-        "events": "Event"
+        "events": "Event",
+        "skills": "Skill"
       }
     },
     {
@@ -347,7 +360,7 @@
           "failed"
         ],
         "min_age_seconds": 86400,
-        "x-note": "是否含界见 OQ-28"
+        "inclusive": true
       },
       "sources": {
         "tables": [

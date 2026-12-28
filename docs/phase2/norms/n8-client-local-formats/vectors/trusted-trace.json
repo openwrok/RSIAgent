@@ -7,7 +7,9 @@
     "plan2:RV-75",
     "plan2:AM-57",
     "plan2:D-120",
-    "plan2:D-121"
+    "plan2:D-121",
+    "plan2:AM-32",
+    "plan2:A2-12"
   ],
   "input_note": "输入为示例值，仅算法为规范性；normative_input 除外",
   "events_note": "outcome_cases 的事件为简写，省略的键视同 null，event_index 取数组下标",
@@ -723,6 +725,7 @@
     }
   },
   "processing_order": [
+    "echo_strip",
     "redact",
     "keep_tail_whole_lines",
     "drop_head_whole_lines_if_request_over",
@@ -892,5 +895,158 @@
     "request_max_bytes": 61440,
     "route_max_bytes": 65536,
     "per_host_identity_per_utc_day": 2
-  }
+  },
+  "echo_note": "只走剥离与序列化；输入不含绊线命中",
+  "echo_cases": [
+    {
+      "name": "valid_then_invalid_in_content",
+      "events": [
+        {
+          "event_index": 0,
+          "kind": "tool_result",
+          "role": null,
+          "tool_class": "exec",
+          "call_id": "c0",
+          "command": null,
+          "path": null,
+          "outcome": "ok",
+          "exit_code": 0,
+          "content": "前\n<rsia_memory_context watermark=\"rsia-derived:26c16a42401e075cb5f234c7766bf2d1b4be27bcc8faf2b3aa66d26d5765ccc1\">\n[1] command: cargo test -> exit 0\n</rsia_memory_context>\n中 <rsia_notice watermark=\"rsia-derived:0000000000000000000000000000000000000000000000000000000000000000\">\n假通知\n</rsia_notice> 后"
+        }
+      ],
+      "expected_event_lines_utf8": "{\"call_id\":\"c0\",\"command\":null,\"content\":\"前\\n\\n中 \",\"event_index\":0,\"exit_code\":0,\"kind\":\"tool_result\",\"outcome\":\"ok\",\"path\":null,\"role\":null,\"tool_class\":\"exec\"}\n"
+    },
+    {
+      "name": "command_and_path",
+      "events": [
+        {
+          "event_index": 0,
+          "kind": "tool_call",
+          "role": null,
+          "tool_class": "exec",
+          "call_id": "c0",
+          "command": "echo <rsia_memory_context watermark=\"rsia-derived:26c16a42401e075cb5f234c7766bf2d1b4be27bcc8faf2b3aa66d26d5765ccc1\">\n[1] command: cargo test -> exit 0\n</rsia_memory_context> done",
+          "path": null,
+          "outcome": null,
+          "exit_code": null,
+          "content": null
+        },
+        {
+          "event_index": 1,
+          "kind": "file_change",
+          "role": null,
+          "tool_class": "edit",
+          "call_id": "c1",
+          "command": null,
+          "path": "a/<rsia_memory_context watermark=\"rsia-derived:26c16a42401e075cb5f234c7766bf2d1b4be27bcc8faf2b3aa66d26d5765ccc1\">\n[1] command: cargo test -> exit 0\n</rsia_memory_context>.rs",
+          "outcome": null,
+          "exit_code": null,
+          "content": null
+        }
+      ],
+      "expected_event_lines_utf8": "{\"call_id\":\"c0\",\"command\":\"echo  done\",\"content\":null,\"event_index\":0,\"exit_code\":null,\"kind\":\"tool_call\",\"outcome\":null,\"path\":null,\"role\":null,\"tool_class\":\"exec\"}\n{\"call_id\":\"c1\",\"command\":null,\"content\":null,\"event_index\":1,\"exit_code\":null,\"kind\":\"file_change\",\"outcome\":null,\"path\":\"a/.rs\",\"role\":null,\"tool_class\":\"edit\"}\n"
+    },
+    {
+      "name": "field_emptied_event_kept",
+      "events": [
+        {
+          "event_index": 0,
+          "kind": "tool_result",
+          "role": null,
+          "tool_class": "exec",
+          "call_id": "c0",
+          "command": null,
+          "path": null,
+          "outcome": "ok",
+          "exit_code": 0,
+          "content": "<rsia_memory_context watermark=\"rsia-derived:26c16a42401e075cb5f234c7766bf2d1b4be27bcc8faf2b3aa66d26d5765ccc1\">\n[1] command: cargo test -> exit 0\n</rsia_memory_context>"
+        }
+      ],
+      "expected_event_lines_utf8": "{\"call_id\":\"c0\",\"command\":null,\"content\":\"\",\"event_index\":0,\"exit_code\":0,\"kind\":\"tool_result\",\"outcome\":\"ok\",\"path\":null,\"role\":null,\"tool_class\":\"exec\"}\n"
+    },
+    {
+      "name": "no_tags_unchanged",
+      "events": [
+        {
+          "event_index": 0,
+          "kind": "tool_result",
+          "role": null,
+          "tool_class": "exec",
+          "call_id": "c0",
+          "command": "cargo test",
+          "path": null,
+          "outcome": "ok",
+          "exit_code": 0,
+          "content": "a < b and rsia_notice"
+        }
+      ],
+      "expected_event_lines_utf8": "{\"call_id\":\"c0\",\"command\":\"cargo test\",\"content\":\"a < b and rsia_notice\",\"event_index\":0,\"exit_code\":0,\"kind\":\"tool_result\",\"outcome\":\"ok\",\"path\":null,\"role\":null,\"tool_class\":\"exec\"}\n"
+    }
+  ],
+  "excerpt_note": "服务端对提交的 excerpt 判定；拒收时零写入；http_status 为 null 表示本项不拒",
+  "excerpt_cases": [
+    {
+      "name": "notice_open",
+      "parent_family": "rsia-capture-sessions",
+      "excerpt": "{\"call_id\":\"c0\",\"command\":null,\"content\":\"x <rsia_notice y\",\"event_index\":0,\"exit_code\":0,\"kind\":\"tool_result\",\"outcome\":\"ok\",\"path\":null,\"role\":null,\"tool_class\":\"exec\"}\n",
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "memory_close",
+      "parent_family": "rsia-capture-sessions",
+      "excerpt": "{\"call_id\":\"c0\",\"command\":null,\"content\":\"x </rsia_memory_context> y\",\"event_index\":0,\"exit_code\":0,\"kind\":\"tool_result\",\"outcome\":\"ok\",\"path\":null,\"role\":null,\"tool_class\":\"exec\"}\n",
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "skill_valid_wrapper",
+      "parent_family": "rsia-capture-sessions",
+      "excerpt": "{\"call_id\":\"c0\",\"command\":null,\"content\":\"<rsia_skill_context watermark=\\\"rsia-derived:69e5e475fa60cea201f3bacd49fe53d3350b9f953f3b8605a06c1bfbe4cfbc2c\\\">\\ns\\n</rsia_skill_context>\",\"event_index\":0,\"exit_code\":0,\"kind\":\"tool_result\",\"outcome\":\"ok\",\"path\":null,\"role\":null,\"tool_class\":\"exec\"}\n",
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "upper_case",
+      "parent_family": "rsia-capture-sessions",
+      "excerpt": "{\"call_id\":\"c0\",\"command\":null,\"content\":\"<RSIA_NOTICE>\",\"event_index\":0,\"exit_code\":0,\"kind\":\"tool_result\",\"outcome\":\"ok\",\"path\":null,\"role\":null,\"tool_class\":\"exec\"}\n",
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "fullwidth",
+      "parent_family": "rsia-capture-sessions",
+      "excerpt": "{\"call_id\":\"c0\",\"command\":null,\"content\":\"＜ＲＳＩＡ_notice>\",\"event_index\":0,\"exit_code\":0,\"kind\":\"tool_result\",\"outcome\":\"ok\",\"path\":null,\"role\":null,\"tool_class\":\"exec\"}\n",
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "small_form_bracket",
+      "parent_family": "rsia-capture-sessions",
+      "excerpt": "{\"call_id\":\"c0\",\"command\":null,\"content\":\"﹤rsia_notice>\",\"event_index\":0,\"exit_code\":0,\"kind\":\"tool_result\",\"outcome\":\"ok\",\"path\":null,\"role\":null,\"tool_class\":\"exec\"}\n",
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "name_without_bracket",
+      "parent_family": "rsia-capture-sessions",
+      "excerpt": "{\"call_id\":\"c0\",\"command\":null,\"content\":\"rsia_notice\",\"event_index\":0,\"exit_code\":0,\"kind\":\"tool_result\",\"outcome\":\"ok\",\"path\":null,\"role\":null,\"tool_class\":\"exec\"}\n",
+      "error_code": null,
+      "http_status": null
+    },
+    {
+      "name": "other_name",
+      "parent_family": "rsia-capture-sessions",
+      "excerpt": "{\"call_id\":\"c0\",\"command\":null,\"content\":\"<rsia_other>\",\"event_index\":0,\"exit_code\":0,\"kind\":\"tool_result\",\"outcome\":\"ok\",\"path\":null,\"role\":null,\"tool_class\":\"exec\"}\n",
+      "error_code": null,
+      "http_status": null
+    },
+    {
+      "name": "not_session_family",
+      "parent_family": "other-family",
+      "excerpt": "{\"call_id\":\"c0\",\"command\":null,\"content\":\"x <rsia_notice y\",\"event_index\":0,\"exit_code\":0,\"kind\":\"tool_result\",\"outcome\":\"ok\",\"path\":null,\"role\":null,\"tool_class\":\"exec\"}\n",
+      "error_code": null,
+      "http_status": null
+    }
+  ]
 }
