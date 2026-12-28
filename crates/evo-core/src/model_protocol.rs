@@ -44,14 +44,35 @@ pub struct ChatProviderProjectionInput {
 
 /// The projection input of a routed service. Its profiles are those of the
 /// routing policy, a wider set than formal registration accepts, so the two
-/// types stay apart.
-#[derive(Debug, Clone)]
+/// types stay apart. It also takes any registered model name
+/// (see [`routed_model_name`]), which `Debug` leaves out.
+#[derive(Clone)]
 pub struct RoutedChatProjectionInput {
     pub model_digest: String,
     pub provider_model: String,
     pub max_output_tokens: u32,
     pub protocol_id: ModelProtocolId,
     pub sampling_profile: SamplingProfile,
+}
+
+impl std::fmt::Debug for RoutedChatProjectionInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoutedChatProjectionInput")
+            .field("model_digest", &self.model_digest)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("protocol_id", &self.protocol_id)
+            .field("sampling_profile", &self.sampling_profile)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The model names a routed service can be sent: they reach only the JSON
+/// encoded request body and the comparison with the response (plan2:AM-29).
+pub fn routed_model_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+        return Err(Error::Invalid("invalid routed model name".into()));
+    }
+    Ok(())
 }
 
 /// Only the shared projectors can construct this immutable output. The exact
@@ -104,11 +125,11 @@ pub fn routed_sampling_digest_v1(
     protocol: ModelProtocolId,
     profile: SamplingProfile,
 ) -> Result<String> {
-    let mut sampling = serde_json::Map::new();
-    if let Some(temperature) = routed_temperature(profile) {
-        sampling.insert("temperature".into(), temperature.into());
+    match routed_temperature(profile) {
+        Some(temperature) => fingerprint_sampling(protocol, &json!({"temperature": temperature})),
+        // No temperature is sent, so the digest names the profile (plan2:RV-140).
+        None => fingerprint_sampling(protocol, &json!({"profile": profile.as_str()})),
     }
-    fingerprint_sampling(protocol, &sampling)
 }
 
 fn fingerprint_sampling(protocol: ModelProtocolId, sampling: &impl Serialize) -> Result<String> {
@@ -175,7 +196,6 @@ fn build_chat_payload_v1(
     messages: Vec<Value>,
 ) -> Result<ProjectedChatRequest> {
     digest(fields.model_digest)?;
-    identifier(fields.provider_model)?;
     if fields.max_output_tokens == 0 || fields.max_output_tokens > 32768 || messages.is_empty() {
         return Err(Error::Invalid("invalid chat projection bounds".into()));
     }
@@ -202,6 +222,7 @@ fn build_chat_payload_v1(
 }
 
 fn registered_fields(provider: &ChatProviderProjectionInput) -> Result<PayloadFields<'_>> {
+    identifier(&provider.provider_model)?;
     Ok(PayloadFields {
         model_digest: &provider.model_digest,
         provider_model: &provider.provider_model,
@@ -251,6 +272,7 @@ pub fn project_routed_chat_v1(
     request: &ModelRequest,
     provider: &RoutedChatProjectionInput,
 ) -> Result<ProjectedChatRequest> {
+    routed_model_name(&provider.provider_model)?;
     project_request(
         request,
         PayloadFields {
@@ -378,17 +400,16 @@ mod tests {
     }
 
     #[test]
-    fn vendor_default_has_empty_sampling_and_is_bound_to_its_digest() {
+    fn vendor_default_names_its_profile_in_the_digest_and_sends_no_temperature() {
         let vendor = SamplingProfile::VendorDefaultV1;
-        let expected = canonical_fingerprint(&json!({
-            "algorithm_version": "rsia.chat_sampling.sha256.cjson.v1",
-            "protocol_id": PROTOCOL,
-            "sampling": {},
-            "schema_version": "rsia.chat_sampling_projection.v1",
-        }))
-        .unwrap();
+        // Computed outside this crate from the same canonical preimage.
+        let expected = "84aae8fb14a5fd9dfc461aaad07513f1c0fa6778ed011a907ea51ba0fce68f8a";
         assert_eq!(
             routed_sampling_digest_v1(PROTOCOL, vendor).unwrap(),
+            expected
+        );
+        assert_ne!(
+            routed_sampling_digest_v1(PROTOCOL, SamplingProfile::TemperatureZeroV1).unwrap(),
             expected
         );
         let projected = project_routed_chat_v1(&request(vendor), &routed(vendor)).unwrap();
@@ -406,5 +427,59 @@ mod tests {
             project_routed_chat_v1(&request(vendor), &other),
             Err(Error::Forbidden)
         ));
+    }
+
+    #[test]
+    fn only_the_routed_path_takes_a_registered_name_outside_the_identifiers() {
+        let zero = SamplingProfile::TemperatureZeroV1;
+        let request = request(zero);
+        for name in [
+            "org/model".to_owned(),
+            r#"a "quoted" \ 模型 name"#.to_owned(),
+            "m".repeat(128),
+        ] {
+            let mut provider = routed(zero);
+            provider.provider_model = name.clone();
+            let projected = project_routed_chat_v1(&request, &provider).unwrap();
+            let body: Value = serde_json::from_slice(projected.wire_utf8()).unwrap();
+            assert_eq!(body["model"].as_str(), Some(name.as_str()));
+            assert!(!format!("{provider:?}").contains(&name));
+        }
+        for name in [
+            String::new(),
+            "m".repeat(129),
+            "a\nb".into(),
+            "a\0b".into(),
+            "a\u{7f}".into(),
+            "a\u{85}".into(),
+        ] {
+            let mut provider = routed(zero);
+            provider.provider_model = name.clone();
+            assert!(
+                matches!(
+                    project_routed_chat_v1(&request, &provider),
+                    Err(Error::Invalid(_))
+                ),
+                "{name:?}"
+            );
+        }
+        let registered = ChatProviderProjectionInput {
+            model_digest: hash(b"model"),
+            provider_model: "org/model".into(),
+            max_output_tokens: 128,
+            protocol_id: PROTOCOL,
+            sampling_profile: SamplingProfileId::TemperatureZeroV1,
+        };
+        let run = RunProjection {
+            bundle_digest: hash(b"bundle"),
+            instructions: vec![],
+            tools: vec![],
+        };
+        for refused in [
+            project_bound_chat_v1(&request, &registered),
+            project_formal_chat_v1("mandatory", &run, "input", &registered),
+        ] {
+            assert!(matches!(refused, Err(Error::Invalid(_))));
+        }
     }
 }

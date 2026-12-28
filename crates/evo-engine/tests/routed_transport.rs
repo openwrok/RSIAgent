@@ -18,7 +18,7 @@ use evo_engine::service_registration::{
 use evo_engine::streaming_evaluator::{BrokerTaskView, ExecutionSide};
 use evo_storage::Store;
 use evo_storage::budget::{BudgetCallState, RootBudgetAuthorization};
-use evo_storage::routing::ServiceRegistration;
+use evo_storage::routing::{ServiceRegistration, model_identity_digest};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -159,6 +159,17 @@ fn registration_with(
         model_digest: record.model_digest,
         retired: false,
     }
+}
+
+/// The same row naming `model`, with both digests recomputed.
+fn with_stored_model(mut registration: ServiceRegistration, model: &str) -> ServiceRegistration {
+    let mut body: Value = serde_json::from_str(&registration.registration_json).unwrap();
+    body["model"] = json!(model);
+    registration.model_digest = model_identity_digest("ns-a", &body).unwrap();
+    body["model_digest"] = json!(registration.model_digest);
+    registration.registration_json = body.to_string();
+    registration.registration_digest = hash(registration.registration_json.as_bytes());
+    registration
 }
 
 fn registration(endpoint: &str) -> ServiceRegistration {
@@ -435,6 +446,42 @@ async fn another_model_in_the_response_is_refused() {
 }
 
 #[tokio::test]
+async fn a_registered_name_outside_the_identifiers_is_sent_byte_for_byte() {
+    for model in ["org/model", r#"my "quoted" 模型 name"#] {
+        for (answered, completes) in [(model, true), ("org/other", false)] {
+            let fixture = Fixture::new(Reply::Json(answer(answered, "stop")));
+            let registered = registration_with(
+                &fixture.endpoint,
+                None,
+                &transport_code_digest(),
+                model,
+                &["temperature_zero_v1"],
+            );
+            let transport = transport(&registered).unwrap();
+            assert!(!format!("{transport:?}").contains(model));
+            let request = request(transport.model_digest());
+            let (_dir, _store, broker) = broker(transport, 10 * CAP).await;
+            let response = broker.dispatch(request).await.unwrap();
+            assert_eq!(
+                matches!(response, ModelResponse::Completed { .. }),
+                completes,
+                "{response:?}"
+            );
+            assert_eq!(
+                matches!(response, ModelResponse::Uncertain { .. }),
+                !completes,
+                "{response:?}"
+            );
+            assert_eq!(fixture.count(), 1);
+            let sent = fixture.requests.lock().unwrap()[0].clone();
+            let body = sent.split_once("\r\n\r\n").unwrap().1;
+            let encoded = format!(r#""model":{}"#, serde_json::to_string(model).unwrap());
+            assert!(body.contains(&encoded), "{body}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn provider_failures_are_uncertain_and_never_resent() {
     for status in [429, 503, 529] {
         assert_uncertain_once(Reply::Status(status, String::new())).await;
@@ -521,19 +568,15 @@ fn a_registration_that_must_not_send_builds_no_transport() {
             Err(Error::Invalid(code)) if code == "sampling_profile_unsupported"
         ));
     }
-    // The projector accepts only an identifier as the model name, so a wider
-    // registered name is refused before anything can be reserved.
-    let wide = registration_with(
-        &fixture.endpoint,
-        None,
-        &transport_code_digest(),
-        "org/model",
-        &["temperature_zero_v1"],
-    );
-    assert!(matches!(
-        transport(&wide),
-        Err(Error::Invalid(code)) if code == "routing_service_invalid"
-    ));
+    // Registration refuses control characters; a row stored before that, or
+    // altered since, can still carry one.
+    for model in ["a\nb", "a\0b", "a\u{85}"] {
+        let control = with_stored_model(registration(&fixture.endpoint), model);
+        assert!(matches!(
+            transport(&control),
+            Err(Error::Invalid(code)) if code == "routing_service_invalid"
+        ));
+    }
     assert_eq!(fixture.count(), 0);
 }
 

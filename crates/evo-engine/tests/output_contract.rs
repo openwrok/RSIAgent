@@ -516,12 +516,15 @@ async fn the_request_has_five_parts_and_the_last_is_the_output_contract() {
         .find(|fact| fact.kind == StageFactKind::RequestPrepared)
         .unwrap();
     assert_eq!(prepared.input_digest, request.input_digest);
+    let digest_of = |input: &[evo_core::optimization::ModelInputPart]| {
+        fingerprint(&(input, request.source_closure.as_slice())).unwrap()
+    };
+    assert_eq!(digest_of(&request.input), prepared.input_digest);
     let mut other = request.input.clone();
-    other[4].content.push(' ');
-    assert_ne!(
-        fingerprint(&(other.as_slice(), request.source_closure.as_slice())).unwrap(),
-        prepared.input_digest
-    );
+    assert!(other[4].content.starts_with('A'));
+    other[4].content.replace_range(..1, "a");
+    assert_eq!(other[4].content.len(), OUTPUT_CONTRACT_V1.len());
+    assert_ne!(digest_of(&other), prepared.input_digest);
 }
 
 #[tokio::test]
@@ -768,6 +771,99 @@ async fn equal_ids_of_two_batches_do_not_collide() {
             format!("reflection-success:{}", "i".repeat(109))
         ]
     );
+}
+
+#[tokio::test]
+async fn a_colon_in_a_model_id_stays_behind_the_batch_prefix() {
+    for id in ["a:b".to_owned(), format!("a:{}", "i".repeat(107))] {
+        let world = World::new(skill(PARENT), 2);
+        let answered = id.clone();
+        let model = Scripted::new(move |_, batch| {
+            let run = batch.replace("reflection-", "run-");
+            let operation = if run == "run-failure" {
+                json!({"op": "insert", "at": "start", "text": "a"})
+            } else {
+                json!({"op": "insert_after", "find": "再提交", "text": "b"})
+            };
+            json!([suggestion(&answered, &run, "content", operation)]).to_string()
+        });
+        let (outcome, facts) = world.run(&model).await;
+        assert!(matches!(
+            outcome,
+            OptimizationStepOutcome::CurrentCandidate { .. }
+        ));
+        let batches: Vec<String> = model
+            .requests()
+            .iter()
+            .map(|request| request.input[1].label.clone())
+            .collect();
+        assert_eq!(batches, ["reflection-failure", "reflection-success"]);
+        assert!(batches.iter().all(|batch| !batch.contains(':')));
+        let compiled = facts
+            .iter()
+            .find(|fact| fact.kind == StageFactKind::EditCompiled)
+            .unwrap();
+        let ids: Vec<String> =
+            serde_json::from_value(compiled.payload["merge"]["input_suggestion_ids"].clone())
+                .unwrap();
+        assert_eq!(
+            ids,
+            batches
+                .iter()
+                .map(|batch| format!("{batch}:{id}"))
+                .collect::<Vec<_>>()
+        );
+    }
+    let world = World::new(skill(PARENT), 1);
+    let answer = json!([patched(
+        good(),
+        "/id",
+        json!(format!("a:{}", "i".repeat(108)))
+    )]);
+    let (outcome, _) = world.run(&answering(answer)).await;
+    assert_eq!(class_of(&outcome), "suggestion_shape_invalid");
+}
+
+#[tokio::test]
+async fn empty_answers_end_in_a_class_that_is_not_a_step_error() {
+    for batches in [1, 2] {
+        let world = World::new(skill(PARENT), batches);
+        let model = answering(json!([]));
+        let (outcome, facts) = world.run(&model).await;
+        assert!(matches!(outcome, OptimizationStepOutcome::NoChange { .. }));
+        assert_eq!(class_of(&outcome), "no_edit_suggestions");
+        assert!(!class_of(&outcome).starts_with("step_error_"));
+        assert_eq!(model.requests().len(), batches);
+        assert!(
+            facts
+                .iter()
+                .any(|fact| fact.kind == StageFactKind::TerminalNoChange)
+        );
+    }
+    // Only one of two batches answers []: the other one's edit goes on.
+    for empty in ["reflection-failure", "reflection-success"] {
+        let world = World::new(skill(PARENT), 2);
+        let model = Scripted::new(move |_, batch| {
+            if batch == empty {
+                return "[]".into();
+            }
+            let run = batch.replace("reflection-", "run-");
+            let operation = json!({"op": "insert", "at": "start", "text": "a"});
+            json!([suggestion("edit-1", &run, "content", operation)]).to_string()
+        });
+        let (outcome, facts) = world.run(&model).await;
+        assert!(
+            matches!(outcome, OptimizationStepOutcome::CurrentCandidate { .. }),
+            "{empty}: {}",
+            class_of(&outcome)
+        );
+        assert_eq!(model.requests().len(), 2);
+        assert!(
+            facts
+                .iter()
+                .any(|fact| fact.kind == StageFactKind::TerminalCandidate)
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

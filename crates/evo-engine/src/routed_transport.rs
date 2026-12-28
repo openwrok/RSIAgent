@@ -11,7 +11,7 @@ use crate::model::ModelExecutionProvenance;
 use crate::service_registration::verify_stored_registration;
 use async_trait::async_trait;
 use evo_core::model_protocol::{
-    ModelProtocolId, RoutedChatProjectionInput, project_routed_chat_v1,
+    ModelProtocolId, RoutedChatProjectionInput, project_routed_chat_v1, routed_model_name,
 };
 use evo_core::optimization::ModelRequest;
 use evo_core::routing::SamplingProfile;
@@ -82,8 +82,9 @@ impl RoutedServiceTransport {
         {
             return Err(Error::Invalid("sampling_profile_unsupported".into()));
         }
-        // Registration allows a wider model name than the projector sends.
-        identifier(&stored.model).map_err(|_| Error::Invalid("routing_service_invalid".into()))?;
+        // Registration refuses these, but a stored row may still carry them.
+        routed_model_name(&stored.model)
+            .map_err(|_| Error::Invalid("routing_service_invalid".into()))?;
         let price: Price = serde_json::from_value(stored.price).map_err(|_| Error::Internal)?;
         let fields: SendingFields =
             serde_json::from_str(&registration.registration_json).map_err(|_| Error::Internal)?;
