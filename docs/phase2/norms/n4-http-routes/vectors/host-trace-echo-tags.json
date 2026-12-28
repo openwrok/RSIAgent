@@ -1,0 +1,314 @@
+{
+  "schema": "rsia.norms.request_constraint_vectors.v1",
+  "x-anchors": [
+    "plan2:AM-32",
+    "plan2:D-97"
+  ],
+  "x-note": "输入为合成值，只列本项用到的字段；error_code 为 null 表示本项不拒，不表示整个请求成功",
+  "cases": [
+    {
+      "name": "open_memory_context",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a <rsia_memory_context> b\"}\n"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "close_memory_context",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a </rsia_memory_context> b\"}\n"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "open_skill_context",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a <rsia_skill_context> b\"}\n"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "close_skill_context",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a </rsia_skill_context> b\"}\n"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "open_notice",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a <rsia_notice> b\"}\n"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "close_notice",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a </rsia_notice> b\"}\n"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "open_with_attributes",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a <rsia_memory_context watermark=x> b\"}\n"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "uppercase",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a <RSIA_NOTICE> b\"}\n"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "mixed_case_close",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a </Rsia_Skill_Context> b\"}\n"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "fullwidth_bracket",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a ＜rsia_notice> b\"}\n"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "fullwidth_all",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a ＜ｒｓｉａ＿ｓｋｉｌｌ＿ｃｏｎｔｅｘｔ＞ b\"}\n"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "fullwidth_close",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a ＜／ｒｓｉａ＿ｍｅｍｏｒｙ＿ｃｏｎｔｅｘｔ＞ b\"}\n"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "fullwidth_uppercase",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a ＜ＲＳＩＡ＿ＭＥＭＯＲＹ＿ＣＯＮＴＥＸＴ＞ b\"}\n"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "small_form_bracket",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a ﹤rsia_notice> b\"}\n"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "valid_watermark_still_rejected",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "<rsia_notice watermark=\"rsia-derived:d23f9b4076f55f1e650c593f80f451f2094dc59cce470c063eb22aea63e4cb39\">\nx\n</rsia_notice>"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    },
+    {
+      "name": "plain",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a ok b\"}\n"
+        }
+      },
+      "error_code": null,
+      "http_status": null
+    },
+    {
+      "name": "name_without_bracket",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a rsia_memory_context rsia_skill_context rsia_notice b\"}\n"
+        }
+      },
+      "error_code": null,
+      "http_status": null
+    },
+    {
+      "name": "space_after_bracket",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a < rsia_notice> b\"}\n"
+        }
+      },
+      "error_code": null,
+      "http_status": null
+    },
+    {
+      "name": "other_rsia_tag",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a <rsia_other> b\"}\n"
+        }
+      },
+      "error_code": null,
+      "http_status": null
+    },
+    {
+      "name": "other_family",
+      "input": {
+        "record": {
+          "parent_family": "fake-family"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a <rsia_notice> b\"}\n"
+        }
+      },
+      "error_code": null,
+      "http_status": null
+    },
+    {
+      "name": "other_family_fullwidth",
+      "input": {
+        "record": {
+          "parent_family": "fake-family"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a ＜rsia_notice> b\"}\n"
+        }
+      },
+      "error_code": null,
+      "http_status": null
+    }
+  ],
+  "order": [
+    {
+      "name": "role_before_tags",
+      "caller_role": "agent",
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a <rsia_memory_context> b\"}\n"
+        }
+      },
+      "error_code": "forbidden",
+      "http_status": 403
+    },
+    {
+      "name": "tags_before_existing_validate",
+      "caller_role": "host",
+      "excerpt_matches_body": false,
+      "input": {
+        "record": {
+          "parent_family": "rsia-capture-sessions"
+        },
+        "trace": {
+          "excerpt": "{\"content\":\"a <rsia_memory_context> b\"}\n"
+        }
+      },
+      "error_code": "invalid_input",
+      "http_status": 400
+    }
+  ]
+}

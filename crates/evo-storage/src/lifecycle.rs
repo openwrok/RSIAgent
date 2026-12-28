@@ -5365,10 +5365,12 @@ async fn read_facts_from(
             .map(|column| format!("quote({})", quote_identifier(column)))
             .collect::<Vec<_>>()
             .join("||','||");
-        let mut rows: Vec<String> = sqlx::query_scalar(&format!(
+        // Audited: the only interpolated names are this database's own table and
+        // column names, each quoted as an SQL identifier.
+        let mut rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT {quoted} FROM {}",
             quote_identifier(&table)
-        ))
+        )))
         .fetch_all(&mut *tx)
         .await
         .map_err(unreadable("root budget rows unreadable"))?;
