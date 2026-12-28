@@ -1,0 +1,93 @@
+# Rules of rsia.memory_signal.v1 (plan2:D-64), applied to text after redaction.
+# A change after the first release is a new schema version.
+#
+# Patterns use the subset of Rust `regex` syntax that Python `re` reads the same
+# way, with ASCII semantics. Each replaces every non-overlapping match from left
+# to right; `${1}` is the first group. With `keep_previous = true`, group 1 is the
+# character before the fragment: it is tested on the text as it was before the
+# rule, may belong to the previous match, and is put back.
+# scripts/check_memory_extractor.py runs these rules over the vectors.
+
+schema = "rsia.memory_signal.v1"
+
+[limits]
+subject_max_bytes = 512
+qualifier_max_bytes = 256
+
+# Unicode NFC comes first, then these, for all three families.
+[[normalization.clean]]
+name = "ansi_escape"
+pattern = '\x1b(?:\[[\x20-\x3f]*[\x40-\x7e]?|\](?:[^\x07\x1b]|\x1b+[^\x07\x1b\\])*\x1b*[\x07\\]?|[\x20-\x2f]*[\x30-\x7e]?)'
+replacement = ""
+
+[[normalization.clean]]
+name = "line_break_and_tab"
+pattern = '[\n\r\t]'
+replacement = " "
+
+[[normalization.clean]]
+name = "control"
+pattern = '[\x00-\x1f\x7f]'
+replacement = ""
+
+[[normalization.clean]]
+name = "space_run"
+pattern = ' {2,}'
+replacement = " "
+
+[[normalization.clean]]
+name = "outer_space"
+pattern = '^ +| +$'
+replacement = ""
+
+# Commands: repeat both until neither matches. An assignment is kept when its
+# value (group 1) holds an odd number of any listed quote, or unequal numbers of
+# the two characters of a listed pair.
+[[normalization.command_prefix]]
+name = "change_directory"
+pattern = '^cd [^ ]+ && '
+
+[[normalization.command_prefix]]
+name = "assignment"
+pattern = '^[A-Za-z_][A-Za-z0-9_]*=([^ ]*) '
+paired_quotes = ['"', "'", '`']
+paired_brackets = ["()"]
+
+# Commands and error lines, in this order.
+[[normalization.volatile]]
+name = "uuid"
+pattern = '\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b'
+replacement = "<uuid>"
+
+[[normalization.volatile]]
+name = "timestamp"
+pattern = '(^|[^0-9])[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:[.,][0-9]+)?)?(?:Z|[+\-][0-9]{2}:[0-9]{2})?'
+replacement = "${1}<ts>"
+keep_previous = true
+
+[[normalization.volatile]]
+name = "temporary_path"
+pattern = '(^|[ "\x27`=:(><,;|\[{])(?:/tmp/|/var/folders/)[^ "\x27:]*'
+replacement = "${1}<tmp>"
+keep_previous = true
+
+[[normalization.volatile]]
+name = "hex"
+pattern = '\b(?:0x[0-9A-Fa-f]+|[0-9a-f]{12,})\b'
+replacement = "<hex>"
+
+[[normalization.volatile]]
+name = "decimal"
+pattern = '\b[0-9]{6,}\b'
+replacement = "<num>"
+
+# Error lines only, after the volatile rules.
+[[normalization.error_line]]
+name = "line_and_column"
+pattern = ':[0-9]+'
+replacement = ":<n>"
+
+# Paths: clean, then strip; a path that matches any reject pattern has no signal.
+[normalization.path]
+strip = '^(?:\./)+'
+reject = ['^/', '\\', '(?:^|/)\.\.(?:/|$)']

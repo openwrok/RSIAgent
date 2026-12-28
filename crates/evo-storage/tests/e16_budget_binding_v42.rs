@@ -372,10 +372,10 @@ mod e16_mode {
         let mut rows = BTreeMap::new();
         for table in tables {
             let quoted = table.replace('"', "\"\"");
-            let columns: Vec<String> = sqlx::query_scalar(&format!(
+            let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT name FROM pragma_table_info('{}') ORDER BY cid",
                 table.replace('\'', "''")
-            ))
+            )))
             .fetch_all(&mut db)
             .await
             .unwrap();
@@ -384,9 +384,9 @@ mod e16_mode {
                 .map(|c| format!("quote(\"{}\")", c.replace('"', "\"\"")))
                 .collect::<Vec<_>>()
                 .join(" || '|' || ");
-            let values: Vec<String> = sqlx::query_scalar(&format!(
+            let values: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT {expressions} FROM \"{quoted}\" ORDER BY 1"
-            ))
+            )))
             .fetch_all(&mut db)
             .await
             .unwrap();

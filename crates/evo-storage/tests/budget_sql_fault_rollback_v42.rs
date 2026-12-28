@@ -226,13 +226,13 @@ async fn budget_snapshot(path: &Path, scope: Option<&str>) -> BudgetSnapshot {
         };
         let query = format!("SELECT json_array({columns}) FROM {table}{filter} ORDER BY {order}");
         let rows = if let Some(scope) = scope {
-            sqlx::query_scalar::<_, String>(&query)
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(query.clone()))
                 .bind(scope)
                 .fetch_all(&mut connection)
                 .await
                 .unwrap()
         } else {
-            sqlx::query_scalar::<_, String>(&query)
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(query.clone()))
                 .fetch_all(&mut connection)
                 .await
                 .unwrap()
@@ -311,7 +311,10 @@ async fn install_trigger(path: &Path, sql: &str) {
         .connect()
         .await
         .unwrap();
-    let created = sqlx::query(sql).execute(&mut connection).await.unwrap();
+    let created = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(&mut connection)
+        .await
+        .unwrap();
     let stored_sql: String =
         sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?")
             .bind(TRIGGER_NAME)
@@ -338,7 +341,7 @@ async fn remove_trigger(path: &Path) {
         .connect()
         .await
         .unwrap();
-    sqlx::query(&format!("DROP TRIGGER {TRIGGER_NAME}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {TRIGGER_NAME}")))
         .execute(&mut connection)
         .await
         .unwrap();

@@ -4,9 +4,10 @@
   "x-anchors": [
     "plan2:D-97",
     "plan2:D-120",
-    "plan2:D-121"
+    "plan2:D-121",
+    "plan2:AM-32"
   ],
-  "x-serialization": "JCS(客户端脱敏后的事件对象) 加 LF；event_index 保留本批 ingest_trace 请求中的值",
+  "x-serialization": "JCS(客户端先剥离回声、再脱敏后的事件对象) 加 LF；event_index 保留本批 ingest_trace 请求中的值",
   "x-see": "n4-http-routes/schemas/ingest-trace.request.schema.json#/properties/trace_events/items",
   "type": "object",
   "additionalProperties": false,

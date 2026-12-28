@@ -22,18 +22,7 @@ from pathlib import Path
 from typing import Any
 
 # Exact (advisory_id, package_name, package_version) -> governance/decisions.toml clause_id.
-WAIVED_ADVISORIES: dict[tuple[str, str, str], str] = {
-    (
-        "RUSTSEC-2026-0459",
-        "libsqlite3-sys",
-        "0.30.1",
-    ): "§16.7/RUSTSEC-2026-0459.libsqlite3_sys_bundled_3_46_0",
-    (
-        "RUSTSEC-2023-0071",
-        "rsa",
-        "0.9.10",
-    ): "§16.7/RUSTSEC-2023-0071.rsa_uncompiled_sqlx_mysql",
-}
+WAIVED_ADVISORIES: dict[tuple[str, str, str], str] = {}
 
 
 def _nonempty_str(value: Any) -> bool:
