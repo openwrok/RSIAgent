@@ -11,7 +11,7 @@
     {
       "id": "n8-cli",
       "path": "cli.json",
-      "sha256": "3223e6dcff31342411e9f4898a4745c86069cf0647d21cf38528ab0cfa05aacd",
+      "sha256": "8635d6b7135c6fc09354373bb25dc16bd0a2eb269cfcc7444973dca653788825",
       "anchors": [
         "plan2:AM-22",
         "plan2:AM-24",

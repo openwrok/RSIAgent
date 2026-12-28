@@ -972,7 +972,7 @@
         "without_host_token_file": "写入用的钩子不出现，对应的事件键也不出现；SessionStart 只留 compact 一组",
         "bytes": "UTF-8 不带 BOM；两格缩进，键与数组元素各占一行，冒号后一个空格；非 ASCII 字符原样写出，/ 不转义；换行用 LF，末尾恰好一个"
       },
-      "x-note": "generic、claude-code 与上列固定取值；其余见 n8-P01、n8-P02",
+      "x-note": "generic、claude-code 与上列固定取值；其余见 n8-P01、n8-P02；多个 --scope 时写入用的钩子怎么写没有定，见 n8-Q43",
       "scope": "indexed",
       "prints_host_config_format": false,
       "endpoint_check": {
