@@ -1,6 +1,6 @@
-// Hub backend-for-frontend (plan2:H1-08). Read-only: it serves static pages,
-// forwards health and view reads with the observer token, and renders commands
-// for the operator to run. Node built-in modules only.
+// Hub backend-for-frontend (plan2:H1-08, plan2:H3-05). Read-only: it serves
+// static pages, forwards health and view reads with the observer token, and
+// renders commands for the operator to run. Node built-in modules only.
 //
 //   node frontend/hub/bff.mjs --observer-token-file <path>
 //     [--listen 127.0.0.1:7789] [--rsia-url http://127.0.0.1:7788]
@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { renderCommand } from './render.mjs';
 
-export const VIEWS = Object.freeze([
+export const H1_VIEWS = Object.freeze([
   'view.candidates.list',
   'view.candidates.pending',
   'view.candidate.diff',
@@ -25,6 +25,11 @@ export const VIEWS = Object.freeze([
   'view.memory.banks',
   'view.memory.records',
   'view.memory.recall',
+]);
+
+export const VIEWS = Object.freeze([
+  ...H1_VIEWS,
+  'view.findings.list',
 ]);
 
 export const CREDENTIAL_VARIABLES = Object.freeze([
@@ -198,14 +203,14 @@ function forward({ upstream, token, agent, upstreamMs }, method, path, body, sig
 }
 
 // Step 4: the four route groups. A known path with another method is 405.
-function route(url) {
+function route(url, views = VIEWS) {
   if (url === '/') return { method: 'GET', kind: 'static', file: 'index.html' };
   const file = /^\/static\/([A-Za-z0-9_-][A-Za-z0-9._-]*)$/.exec(url)?.[1];
   if (file) return { method: 'GET', kind: 'static', file };
   if (url === '/api/health') return { method: 'GET', kind: 'health' };
   if (url === '/api/commands/render') return { method: 'POST', kind: 'render' };
   const view = url.startsWith('/api/view/') ? url.slice('/api/view/'.length) : '';
-  if (VIEWS.includes(view)) return { method: 'POST', kind: 'view', view };
+  if (views.includes(view)) return { method: 'POST', kind: 'view', view };
   return null;
 }
 
@@ -241,7 +246,7 @@ async function handle(state, request, response) {
     return replyError(response, 403, 'origin_mismatch');
   }
   // 4. Path and method.
-  const target = route(request.url);
+  const target = route(request.url, state.views);
   if (!target) return reply(response, 404);
   if (request.method !== target.method) return reply(response, 405);
   // 5. Size.
@@ -273,14 +278,14 @@ function refuseRaw(socket, status) {
   socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\n${headers}Content-Length: 0\r\nConnection: close\r\n\r\n`);
 }
 
-export function createBff({ listen, upstream, config, token, staticDir, render = renderCommand, upstreamMs = LIMITS.upstreamMs }) {
+export function createBff({ listen, upstream, config, token, staticDir, render = renderCommand, upstreamMs = LIMITS.upstreamMs, views = VIEWS }) {
   const host = listen.host === '::1' ? '[::1]' : listen.host;
   const server = createServer({ requireHostHeader: false, requestTimeout: 30_000 });
   const authority = () => `${host}:${server.address().port}`;
   // A private agent: the global one can be pointed at a proxy by the
   // environment, which would hand the token to that proxy.
   const agent = new Agent({ keepAlive: false });
-  const state = { authority, upstream, config, token, staticDir, render, upstreamMs, agent };
+  const state = { authority, upstream, config, token, staticDir, render, upstreamMs, agent, views };
   server.on('request', (request, response) => {
     handle(state, request, response).catch(() => {
       // No details: they could quote the request or the token.
@@ -296,14 +301,14 @@ export function createBff({ listen, upstream, config, token, staticDir, render =
   return { server, authority };
 }
 
-export async function startBff(argv, env, { allowPortZero = false, staticDir, render, upstreamMs } = {}) {
+export async function startBff(argv, env, { allowPortZero = false, staticDir, render, upstreamMs, views } = {}) {
   if (CREDENTIAL_VARIABLES.some((name) => Object.hasOwn(env, name))) {
     throw new StartupError('bff_forbidden_credential_env');
   }
   const { listen, upstream, tokenPath, config } = parseArgs(argv, { allowPortZero });
   const token = readObserverToken(tokenPath);
   const { server, authority } = createBff({
-    listen, upstream, config, token, render, upstreamMs,
+    listen, upstream, config, token, render, upstreamMs, views,
     staticDir: staticDir ?? fileURLToPath(new URL('./static', import.meta.url)),
   });
   await new Promise((resolve, reject) => {

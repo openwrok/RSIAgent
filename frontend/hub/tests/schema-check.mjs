@@ -21,10 +21,17 @@ export function check(schema, value, path = '$') {
   }
   if ('const' in schema && value !== schema.const) fail('const');
   if (schema.enum && !schema.enum.includes(value)) fail('enum');
+  if (schema.allOf) for (const sub of schema.allOf) errors.push(...check(sub, value, path));
   if (schema.anyOf && !schema.anyOf.some(passes)) fail('anyOf');
   if (schema.oneOf && schema.oneOf.filter(passes).length !== 1) fail('oneOf');
   if (schema.not && passes(schema.not)) fail('not');
-  if (schema.if && schema.then && passes(schema.if)) errors.push(...check(schema.then, value, path));
+  if (schema.if) {
+    if (passes(schema.if)) {
+      if (schema.then) errors.push(...check(schema.then, value, path));
+    } else if (schema.else) {
+      errors.push(...check(schema.else, value, path));
+    }
+  }
   if (type === 'string') {
     if (schema.pattern && !new RegExp(schema.pattern, 'u').test(value)) fail('pattern');
     if (schema.maxLength !== undefined && [...value].length > schema.maxLength) fail('maxLength');

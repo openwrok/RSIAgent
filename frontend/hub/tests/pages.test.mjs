@@ -4,9 +4,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startBff } from '../bff.mjs';
-import { PAGES, start } from '../static/app.mjs';
+import { H1_PAGES, PAGES, start } from '../static/app.mjs';
 import { fakeDocument } from './fake-dom.mjs';
 import { RESPONSES, startMockServe } from './mock-serve.mjs';
+import { check, normSchema } from './schema-check.mjs';
 
 const TOKEN = 'observer-token-9f3c1a7e55b04d2e';
 const HEX = 'a'.repeat(64);
@@ -87,9 +88,10 @@ const pending = RESPONSES['view.candidates.pending'].items[0];
 const complete = { ...pending, report_id: 'rep-1', report_digest: HEX };
 const VALUES = { candidate_id: 'cand-1', profile_id: 'base', query: 'q' };
 
-test('the nine views render against the stand-in', async (t) => {
+test('the nine H-1 views and the Findings view render against the stand-in', async (t) => {
   const hub = await setup(t);
-  assert.equal(PAGES.length, 9);
+  assert.equal(H1_PAGES.length, 9);
+  assert.equal(PAGES.length, 10);
   assert.deepEqual(hub.$('views').children.map((node) => node.textContent), PAGES.map((p) => p.title));
   for (const entry of PAGES) {
     hub.mock.requests.length = 0;
@@ -329,4 +331,133 @@ test('the BFF serves the page files, which refer to nothing outside', async (t) 
   }
   const html = readFileSync(new URL('index.html', STATIC), 'utf8');
   assert.ok(!/<style|\sstyle=|\son[a-z]+=|<script(?![^>]*\ssrc=)|<form[^>]*\saction=/.test(html));
+});
+
+test('findings page lists, filters with typed include_acked, paginates and shows truncated kinds', async (t) => {
+  const hub = await setup(t);
+  const first = {
+    finding_key: '1'.repeat(32), kind: 'budget_low', severity: 'warn', subject_id: 'scope.dev',
+    occurrence: 'auth-1', summary: 'billing_scope scope.dev used 85% of limit',
+    since_ms: 1000, acked: false, ack: null,
+  };
+  const second = { ...first, finding_key: '2'.repeat(32), occurrence: 'auth-2' };
+  hub.answer((name, body) => {
+    assert.equal(name, 'view.findings.list');
+    if (body.cursor === 'cur-findings-1') return page([second], { truncated_kinds: [] });
+    return page([first], { next_cursor: 'cur-findings-1', truncated_kinds: ['budget_low', 'job_blocked'] });
+  });
+  await hub.open('Findings');
+  assert.equal(hub.pairs(hub.$('summary'))['truncated kinds'], 'budget_low, job_blocked');
+  assert.equal(hub.pairs(hub.$('items')).finding_key, '1'.repeat(32));
+
+  // Invalid boolean string is refused client-side before sending.
+  const beforeInvalid = hub.mock.requests.length;
+  await hub.submit({ include_acked: 'yes' });
+  assert.equal(hub.mock.requests.length, beforeInvalid);
+  assert.match(hub.$('status').textContent, /include_acked/);
+
+  await hub.submit({ severity: 'warn', kind: 'budget_low', include_acked: 'false' });
+  assert.deepEqual(JSON.parse(hub.mock.requests.at(-1).body), {
+    severity: 'warn', kind: 'budget_low', include_acked: false,
+  });
+  await hub.press(hub.$('pager'), 'Next page');
+  assert.deepEqual(JSON.parse(hub.mock.requests.at(-1).body), {
+    severity: 'warn', kind: 'budget_low', include_acked: false, cursor: 'cur-findings-1',
+  });
+  assert.equal(hub.pairs(hub.$('items')).finding_key, '2'.repeat(32));
+
+  await hub.submit({ include_acked: 'true' });
+  assert.deepEqual(JSON.parse(hub.mock.requests.at(-1).body), { include_acked: true });
+});
+
+test('findings page renders findings.ack without executing it and warns about shell history', async (t) => {
+  const hub = await setup(t);
+  const item = RESPONSES['view.findings.list'].items[0];
+  await hub.open('Findings');
+  const readsBefore = hub.mock.requests.length;
+  await hub.press(hub.$('items'), 'Show acknowledge command');
+  // Never calls serve for findings.ack; only calls /api/commands/render.
+  assert.equal(hub.mock.requests.length, readsBefore);
+  assert.equal(hub.calls.at(-1).path, '/api/commands/render');
+  assert.deepEqual(JSON.parse(hub.calls.at(-1).options.body), {
+    operation: 'findings.ack',
+    payload: {
+      request_key: `fack-${item.finding_key}`,
+      finding_key: item.finding_key,
+    },
+  });
+  assert.deepEqual(check(normSchema('findings-ack.request'), JSON.parse(hub.calls.at(-1).options.body).payload), []);
+  const pre = hub.$('command').find('pre')[0].textContent;
+  assert.match(pre, /^rsia manage 'findings\.ack' --url 'http:\/\/127\.0\.0\.1:\d+' --namespace 'default' --request-file - --expect-digest '[0-9a-f]{64}' <<'RSIA_JSON'\n/);
+  assert.ok(!pre.includes(TOKEN));
+  assert.ok(!pre.includes('"note"'));
+  const panelText = hub.$('command').textContent;
+  assert.match(panelText, /shell history/);
+  assert.match(panelText, /note is stored as a digest/i);
+  assert.match(panelText, /in clear/i);
+
+  // With a note, note is included in payload; over 512 UTF-8 bytes is refused.
+  const noteInput = hub.$('items').find('input').find((n) => n.name === 'note');
+  assert.ok(noteInput);
+  noteInput.value = 'reviewed budget spike';
+  await hub.press(hub.$('items'), 'Show acknowledge command');
+  assert.deepEqual(JSON.parse(hub.calls.at(-1).options.body), {
+    operation: 'findings.ack',
+    payload: {
+      request_key: `fack-${item.finding_key}`,
+      finding_key: item.finding_key,
+      note: 'reviewed budget spike',
+    },
+  });
+  assert.deepEqual(check(normSchema('findings-ack.request'), JSON.parse(hub.calls.at(-1).options.body).payload), []);
+
+  // 512 UTF-8 bytes exactly is accepted (170*3 + 2 = 512).
+  noteInput.value = '字'.repeat(170) + 'ab';
+  await hub.press(hub.$('items'), 'Show acknowledge command');
+  assert.equal(JSON.parse(hub.calls.at(-1).options.body).payload.note, '字'.repeat(170) + 'ab');
+  assert.deepEqual(check(normSchema('findings-ack.request'), JSON.parse(hub.calls.at(-1).options.body).payload), []);
+
+  // 171 three-byte CJK characters = 513 UTF-8 bytes > 512 -> refused without calling render.
+  const callsBeforeOversize = hub.calls.length;
+  noteInput.value = '字'.repeat(171);
+  await hub.press(hub.$('items'), 'Show acknowledge command');
+  assert.equal(hub.calls.length, callsBeforeOversize);
+  assert.match(hub.$('command').textContent, /512 bytes/);
+
+  // Control/bidi characters in note trigger the unseen-characters warning.
+  noteInput.value = 'ok\u202e\u007f';
+  await hub.press(hub.$('items'), 'Show acknowledge command');
+  assert.match(hub.$('command').textContent, /not shown: U\+202E, U\+007F/);
+  // Serve still received zero findings.ack calls.
+  assert.ok(hub.mock.requests.every((r) => r.url === '/v1/manage/view.findings.list'));
+});
+
+test('findings page omits acknowledge button for acked, non-ackable, or missing-key items', async (t) => {
+  const hub = await setup(t);
+  const base = RESPONSES['view.findings.list'].items[0];
+  hub.answer({
+    'view.findings.list': page([
+      { ...base, finding_key: 'a'.repeat(32), acked: true, ack: { actor: 'admin', created_at_ms: 5 } },
+      { ...base, finding_key: 'b'.repeat(32), kind: 'dev_channel_active', severity: 'info', acked: false, ack: null },
+      { ...base, finding_key: 'c'.repeat(32), kind: 'policy_unverified_benefit', severity: 'info', acked: false, ack: null },
+      { ...base, finding_key: '', acked: false, ack: null },
+      { id: 'run-revoked', state: 'revoked', summary: 'secret leaked body' },
+    ], { truncated_kinds: [] }),
+  });
+  await hub.open('Findings');
+  assert.equal(hub.$('items').find('button').length, 0);
+  assert.equal(hub.$('items').find('input').length, 0);
+  const text = hub.$('items').textContent;
+  assert.match(text, /Already acknowledged/);
+  assert.match(text, /always listed/);
+  assert.ok(!text.includes('secret leaked body'));
+
+  // Hostile markup in finding fields remains plain text with zero injected elements.
+  const markup = '<script>alert(1)</script>';
+  hub.answer({
+    'view.findings.list': page([{ ...base, summary: markup, subject_id: markup }], { truncated_kinds: [] }),
+  });
+  await hub.open('Findings');
+  assert.equal(hub.pairs(hub.$('items')).summary, markup);
+  assert.equal(hub.$('items').find('script').length, 0);
 });
