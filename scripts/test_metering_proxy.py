@@ -39,6 +39,9 @@ METERING_VECTORS_PATH = (
 
 
 def _load_proxy() -> Any:
+    existing = sys.modules.get("rsia_metering_proxy")
+    if existing is not None:
+        return existing
     if not PROXY_PATH.is_file():
         raise FileNotFoundError(f"metering proxy module missing: {PROXY_PATH}")
     spec = importlib.util.spec_from_file_location("rsia_metering_proxy", PROXY_PATH)
@@ -214,7 +217,8 @@ def _send_json_response(
 class _SpyGate:
     """Thread-safe spy DispatchGate recording before_forward and after_settle."""
 
-    def __init__(self, decision_fn: Any = None) -> None:
+    def __init__(self, decision_fn: Any = None, *, budget_line: str = "B-01") -> None:
+        self.budget_line = budget_line
         self._lock = threading.Lock()
         self._decision_fn = decision_fn
         self.before_calls: list[Any] = []
@@ -506,6 +510,8 @@ class CredentialAndBindGuardTests(unittest.TestCase):
                             prices=prices,
                             profile_max_output_tokens=32_000,
                             bound_context=ctx,
+                            dispatch_gate=_SpyGate(budget_line=ctx.budget_line),
+                            expected_model_version="example-model-v1",
                             bind_host=bad_host,
                         )
                     )
@@ -519,6 +525,8 @@ class CredentialAndBindGuardTests(unittest.TestCase):
                     prices=prices,
                     profile_max_output_tokens=32_000,
                     bound_context=ctx,
+                    dispatch_gate=_SpyGate(budget_line=ctx.budget_line),
+                    expected_model_version="example-model-v1",
                 )
             )
         # Non-loopback https:// model_endpoint is allowed to construct.
@@ -529,6 +537,8 @@ class CredentialAndBindGuardTests(unittest.TestCase):
                 prices=prices,
                 profile_max_output_tokens=32_000,
                 bound_context=ctx,
+                dispatch_gate=_SpyGate(budget_line=ctx.budget_line),
+                expected_model_version="example-model-v1",
             )
         )
         self.assertEqual(https_proxy.bound_context, ctx)
@@ -552,6 +562,7 @@ class CredentialAndBindGuardTests(unittest.TestCase):
 
     def test_refuses_model_endpoint_outside_allowlist(self) -> None:
         prices = self.mp.PriceSnapshot.from_dict(_default_registration_prices())
+        ctx = _arm_context(self.mp)
         with self.assertRaises(ValueError):
             self.mp.MeteringProxyServer(
                 self.mp.MeteringProxyConfig(
@@ -559,7 +570,9 @@ class CredentialAndBindGuardTests(unittest.TestCase):
                     network_allowlist=("127.0.0.1:18888",),
                     prices=prices,
                     profile_max_output_tokens=32_000,
-                    bound_context=_arm_context(self.mp),
+                    bound_context=ctx,
+                    dispatch_gate=_SpyGate(budget_line=ctx.budget_line),
+                    expected_model_version="example-model-v1",
                 )
             )
 
@@ -595,6 +608,7 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         max_request_body_bytes: int = 16 * 1024 * 1024,
         max_response_body_bytes: int = 32 * 1024 * 1024,
         dispatch_gate: Any = None,
+        expected_model_version: str = "example-model-v1",
         clock_ms: Any = None,
         model_endpoint_override: str | None = None,
     ) -> Any:
@@ -603,12 +617,15 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         if clock_ms is not None:
             kwargs["clock_ms"] = clock_ms
         ctx = bound_context if bound_context is not None else _arm_context(self.mp)
+        gate = dispatch_gate if dispatch_gate is not None else _SpyGate(budget_line=ctx.budget_line)
         cfg = self.mp.MeteringProxyConfig(
             model_endpoint=model_endpoint_override or f"{model_upstream.base_url}/v1/messages",
             network_allowlist=allowlist,
             prices=self.prices,
             profile_max_output_tokens=32_000,
             bound_context=ctx,
+            dispatch_gate=gate,
+            expected_model_version=expected_model_version,
             credential_file=self.cred_path if credential_file is None else credential_file,
             credential_header="x-api-key",
             wall_clock_limit_ms=wall_clock_limit_ms,
@@ -619,7 +636,6 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
             margin_bytes=margin_bytes,
             max_request_body_bytes=max_request_body_bytes,
             max_response_body_bytes=max_response_body_bytes,
-            dispatch_gate=dispatch_gate,
             **kwargs,
         )
         proxy = self.mp.MeteringProxyServer(cfg)
@@ -680,7 +696,7 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         proxy = self._start_proxy(
             model_up, extra_allowlist=(f"127.0.0.1:{pkg_up.port}",)
         )
-        raw_body = b'{ "max_tokens" : 1000,  "messages": [ { "role": "user", "content": "hi" } ] }'
+        raw_body = b'{ "model": "example-model-v1", "max_tokens" : 1000,  "messages": [ { "role": "user", "content": "hi" } ] }'
         status, resp_headers, resp_bytes = self._post(
             proxy,
             "/v1/messages",
@@ -761,7 +777,7 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         spy = _SpyGate()
         proxy = self._start_proxy(model_up, dispatch_gate=spy)
 
-        req_body = b'{"max_tokens":100}'
+        req_body = b'{"model":"example-model-v1","max_tokens":100}'
         expected_u = self.mp.compute_general_reserve(
             self.prices, len(req_body), 100, 32_000, margin_bytes=4_096
         )
@@ -898,7 +914,9 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         self.addCleanup(model_up.close)
         proxy = self._start_proxy(model_up)
 
-        status, _, body = self._post(proxy, "/v1/messages", b'{"stream":true,"max_tokens":1000}')
+        status, _, body = self._post(
+            proxy, "/v1/messages", b'{"model":"example-model-v1","stream":true,"max_tokens":1000}'
+        )
         self.assertEqual(status, 200)
         self.assertEqual(body, b"".join(sse_chunks))
         arm = proxy.arm_state()
@@ -940,7 +958,7 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         self.addCleanup(model_up.close)
         proxy = self._start_proxy(model_up)
 
-        req_body = b'{"stream":true,"max_tokens":100}'
+        req_body = b'{"model":"example-model-v1","stream":true,"max_tokens":100}'
         expected_u = self.mp.compute_general_reserve(
             self.prices, len(req_body), 100, 32_000, margin_bytes=4_096
         )
@@ -952,7 +970,10 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         self.assertEqual(arm.reserve_settled_usd_micros, 2 * expected_u)
 
         # Third request completes normally.
-        self.assertEqual(self._post(proxy, "/v1/messages", b'{"max_tokens":100}')[0], 200)
+        self.assertEqual(
+            self._post(proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":100}')[0],
+            200,
+        )
         arm = proxy.arm_state()
         self.assertEqual(arm.usage_incomplete_requests, 2)
         self.assertGreater(arm.cost_usd_micros, 0)
@@ -970,15 +991,16 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
             prices=self.prices,
             profile_max_output_tokens=32_000,
             bound_context=_arm_context(self.mp),
-            credential_file=self.cred_path,
             dispatch_gate=spy,
+            expected_model_version="example-model-v1",
+            credential_file=self.cred_path,
             upstream_timeout_secs=2.0,
         )
         proxy = self.mp.MeteringProxyServer(cfg)
         proxy.start()
         self.addCleanup(proxy.close)
 
-        req_body = b'{"max_tokens":100}'
+        req_body = b'{"model":"example-model-v1","max_tokens":100}'
         expected_u = self.mp.compute_general_reserve(
             self.prices, len(req_body), 100, 32_000, margin_bytes=4_096
         )
@@ -1015,14 +1037,14 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         spy = _SpyGate(decision_fn=decide)
         proxy = self._start_proxy(model_up, dispatch_gate=spy)
 
-        s1, _, _ = self._post(proxy, "/v1/messages", b'{"max_tokens":100}')
+        s1, _, _ = self._post(proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":100}')
         self.assertEqual(s1, 200)
         self.assertEqual(len(spy.after_calls), 1)
         self.assertEqual(spy.after_calls[0]["token"], "tok-ok")
         self.assertEqual(spy.after_calls[0]["settled_by"], "usage")
         self.assertEqual(spy.after_calls[0]["terminal_reason"], "completed")
 
-        s2, _, b2 = self._post(proxy, "/v1/messages", b'{"max_tokens":100}')
+        s2, _, b2 = self._post(proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":100}')
         self.assertEqual(s2, 429)
         self.assertIn(b"arm_run_cost_cap_exceeded", b2)
         self.assertEqual(len(model_up.requests), 1)  # Zero upstream dispatch on refusal!
@@ -1053,12 +1075,18 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         self.addCleanup(model_up.close)
         proxy = self._start_proxy(model_up, margin_bytes=16)
 
-        self.assertEqual(self._post(proxy, "/v1/messages", b'{"max_tokens":10}')[0], 529)
+        self.assertEqual(
+            self._post(proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":10}')[0],
+            529,
+        )
         arm = proxy.arm_state()
         self.assertEqual(arm.cost_usd_micros, 0)
         self.assertEqual(arm.reserve_settled_usd_micros, 0)
 
-        self.assertEqual(self._post(proxy, "/v1/messages", b'{"max_tokens":10}')[0], 200)
+        self.assertEqual(
+            self._post(proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":10}')[0],
+            200,
+        )
         arm = proxy.arm_state()
         self.assertEqual(arm.over_reserve_requests, 1)
         self.assertEqual(arm.unclassified_usage_requests, 1)
@@ -1094,7 +1122,9 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         self.assertEqual(len(model_up.requests), 0)
 
         p3 = self._start_proxy(model_up, bound_context=_call_unit_context(self.mp, name="c3"))
-        good_probe = json.dumps({"max_tokens": 2000, "prompt": "ok"}).encode("utf-8")
+        good_probe = json.dumps(
+            {"model": "example-model-v1", "max_tokens": 2000, "prompt": "ok"}
+        ).encode("utf-8")
         s3, _, _ = self._post(p3, "/v1/messages", good_probe)
         self.assertEqual(s3, 200)
         self.assertEqual(len(model_up.requests), 1)
@@ -1115,13 +1145,18 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         # Two completed sessions: 900 + 900 = 1800ms (< 2000ms), 50s gap excluded.
         proxy.record_session(None, 0, 900)
         proxy.record_session(None, 50_000, 50_900)
-        self.assertEqual(self._post(proxy, "/v1/messages", b'{"max_tokens":10}')[0], 200)
+        self.assertEqual(
+            self._post(proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":10}')[0],
+            200,
+        )
         self.assertEqual(proxy.arm_state().truncation_reason, "none")
 
         # Live session pushes elapsed to 2000ms -> truncated_wall_clock.
         proxy.start_session()
         now[0] = 1_200
-        s2, _, b2 = self._post(proxy, "/v1/messages", b'{"max_tokens":10}')
+        s2, _, b2 = self._post(
+            proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":10}'
+        )
         self.assertEqual(s2, 429)
         self.assertIn(b"truncated_wall_clock", b2)
         self.assertEqual(proxy.arm_state().y_forced, 0)
@@ -1148,12 +1183,13 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         p_pilot = self._start_proxy(
             model_up, bound_context=pilot_ctx, pilot_cap_in=1_000, pilot_cap_out=500
         )
-        self.assertEqual(self._post(p_pilot, "/v1/messages", b'{"max_tokens":10}')[0], 200)
+        m_body = b'{"model":"example-model-v1","max_tokens":10}'
+        self.assertEqual(self._post(p_pilot, "/v1/messages", m_body)[0], 200)
         self.assertEqual(p_pilot.arm_state().truncation_reason, "none")
-        self.assertEqual(self._post(p_pilot, "/v1/messages", b'{"max_tokens":10}')[0], 200)
+        self.assertEqual(self._post(p_pilot, "/v1/messages", m_body)[0], 200)
         self.assertEqual(p_pilot.arm_state().truncation_reason, "truncated_pilot")
         self.assertEqual(p_pilot.arm_state().y_forced, 0)
-        self.assertEqual(self._post(p_pilot, "/v1/messages", b'{"max_tokens":10}')[0], 429)
+        self.assertEqual(self._post(p_pilot, "/v1/messages", m_body)[0], 429)
 
         # Main equality check: == main_cap_in/out is NOT exceeded; +1 IS exceeded without truncation!
         main_ctx = _arm_context(
@@ -1162,9 +1198,9 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         p_main = self._start_proxy(
             model_up, bound_context=main_ctx, main_cap_in=1_000, main_cap_out=500
         )
-        self.assertEqual(self._post(p_main, "/v1/messages", b'{"max_tokens":10}')[0], 200)
+        self.assertEqual(self._post(p_main, "/v1/messages", m_body)[0], 200)
         self.assertFalse(p_main.arm_state().token_cap_exceeded)
-        self.assertEqual(self._post(p_main, "/v1/messages", b'{"max_tokens":10}')[0], 200)
+        self.assertEqual(self._post(p_main, "/v1/messages", m_body)[0], 200)
         self.assertTrue(p_main.arm_state().token_cap_exceeded)
         self.assertEqual(p_main.arm_state().truncation_reason, "none")
         self.assertIsNone(p_main.arm_state().y_forced)
@@ -1225,7 +1261,7 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         err_buf = io.StringIO()
         with mock.patch.object(sys, "stderr", err_buf):
             sock = socket.create_connection((proxy.bind_host, proxy.port), timeout=5)
-            body = b'{"max_tokens":50}'
+            body = b'{"model":"example-model-v1","max_tokens":50}'
             sock.sendall(
                 (
                     f"POST /v1/messages HTTP/1.1\r\n"
@@ -1251,7 +1287,9 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         )
         self.addCleanup(big_up.close)
         p_small_resp = self._start_proxy(big_up, max_response_body_bytes=128)
-        st_r, _, _ = self._post(p_small_resp, "/v1/messages", b'{"max_tokens":50}')
+        st_r, _, _ = self._post(
+            p_small_resp, "/v1/messages", b'{"model":"example-model-v1","max_tokens":50}'
+        )
         self.assertEqual(st_r, 502)
         self.assertEqual(p_small_resp.arm_state().usage_incomplete_requests, 1)
         self.assertTrue(
@@ -1291,7 +1329,9 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
 
         def worker() -> None:
             barrier.wait()
-            st, _, _ = self._post(proxy, "/v1/messages", b'{"max_tokens":100}')
+            st, _, _ = self._post(
+                proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":100}'
+            )
             statuses.append(st)
 
         threads = [threading.Thread(target=worker) for _ in range(2)]
@@ -1318,7 +1358,11 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
 
         def w10() -> None:
             b10.wait()
-            res10.append(self._post(p_main, "/v1/messages", b'{"max_tokens":50}')[0])
+            res10.append(
+                self._post(
+                    p_main, "/v1/messages", b'{"model":"example-model-v1","max_tokens":50}'
+                )[0]
+            )
 
         ts = [threading.Thread(target=w10) for _ in range(10)]
         for t in ts:
@@ -1371,7 +1415,7 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         self.addCleanup(model_up.close)
         proxy = self._start_proxy(model_up)
 
-        payload = b'{"max_tokens":50,"messages":[{"role":"user","content":"chunked"}]}'
+        payload = b'{"model":"example-model-v1","max_tokens":50,"messages":[{"role":"user","content":"chunked"}]}'
         chunked = (
             f"{len(payload[:20]):x}\r\n".encode("ascii")
             + payload[:20]
@@ -1394,6 +1438,435 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
             conn.close()
         self.assertEqual(len(model_up.requests), 1)
         self.assertEqual(model_up.requests[0]["body"], payload)
+
+
+class Round2AdversarialFixTests(unittest.TestCase):
+    """Red-first tests covering every round-2 PR #124 review item and missing mutation check."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mp = _load_proxy()
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.secret = _fake_secret("r2-model-key")
+        self.cred_path = self.root / "model.key"
+        self.cred_path.write_text(self.secret + "\n", encoding="utf-8")
+        os.chmod(self.cred_path, 0o600)
+        self.prices = self.mp.PriceSnapshot.from_dict(_default_registration_prices())
+        self.reg_model = "syn-model-v1"
+
+    def _make_gate(
+        self,
+        *,
+        budget_line: str = "B-01",
+        decision_fn: Any = None,
+    ) -> Any:
+        gate = _SpyGate(decision_fn=decision_fn)
+        gate.budget_line = budget_line
+        return gate
+
+    def _start_r2_proxy(
+        self,
+        upstream: _FakeUpstream,
+        *,
+        gate: Any = None,
+        bound_context: Any = None,
+        expected_model_version: str | None = None,
+    ) -> Any:
+        ctx = bound_context if bound_context is not None else _arm_context(self.mp)
+        resolved_gate = gate if gate is not None else self._make_gate(budget_line=ctx.budget_line)
+        cfg = self.mp.MeteringProxyConfig(
+            model_endpoint=f"{upstream.base_url}/v1/messages",
+            network_allowlist=(f"127.0.0.1:{upstream.port}",),
+            prices=self.prices,
+            profile_max_output_tokens=32_000,
+            bound_context=ctx,
+            dispatch_gate=resolved_gate,
+            expected_model_version=(
+                self.reg_model if expected_model_version is None else expected_model_version
+            ),
+            credential_file=self.cred_path,
+        )
+        proxy = self.mp.MeteringProxyServer(cfg)
+        proxy.start()
+        self.addCleanup(proxy.close)
+        return proxy
+
+    def _post(self, proxy: Any, body: bytes) -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection(proxy.bind_host, proxy.port, timeout=10)
+        try:
+            conn.request(
+                "POST",
+                "/v1/messages",
+                body=body,
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    def test_124_1_dispatch_gate_mandatory_budget_line_checked_and_exception_refuses_zero_outbound(
+        self,
+    ) -> None:
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+
+        # Omitting dispatch_gate MUST fail (no None default).
+        with self.assertRaises((TypeError, ValueError)):
+            cfg_omit = self.mp.MeteringProxyConfig(
+                model_endpoint=f"{up.base_url}/v1/messages",
+                network_allowlist=(f"127.0.0.1:{up.port}",),
+                prices=self.prices,
+                profile_max_output_tokens=32_000,
+                bound_context=_arm_context(self.mp),
+                credential_file=self.cred_path,
+            )
+            self.mp.MeteringProxyServer(cfg_omit)
+
+        # Explicit dispatch_gate=None MUST be refused.
+        with self.assertRaises(ValueError):
+            self.mp.MeteringProxyServer(
+                self.mp.MeteringProxyConfig(
+                    model_endpoint=f"{up.base_url}/v1/messages",
+                    network_allowlist=(f"127.0.0.1:{up.port}",),
+                    prices=self.prices,
+                    profile_max_output_tokens=32_000,
+                    bound_context=_arm_context(self.mp),
+                    dispatch_gate=None,
+                    expected_model_version=self.reg_model,
+                    credential_file=self.cred_path,
+                )
+            )
+
+        # Budget-line mismatch between gate and bound_context MUST be refused at startup.
+        wrong_gate = self._make_gate(budget_line="B-06")
+        with self.assertRaises(ValueError):
+            self._start_r2_proxy(up, gate=wrong_gate, bound_context=_arm_context(self.mp, budget_line="B-01"))
+
+        # Gate raising an exception MUST refuse dispatch with zero upstream calls.
+        def exploding(_ctx: Any, _idx: int) -> Any:
+            raise RuntimeError("ledger crashed")
+
+        proxy = self._start_r2_proxy(up, gate=self._make_gate(decision_fn=exploding))
+        st, _ = self._post(
+            proxy, json.dumps({"model": self.reg_model, "max_tokens": 100}).encode("utf-8")
+        )
+        self.assertGreaterEqual(st, 500)
+        self.assertEqual(len(up.requests), 0)
+
+    def test_124_2_request_model_must_match_registered_version_byte_for_byte(self) -> None:
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+        proxy = self._start_r2_proxy(up)
+
+        # Reject wrong model, whitespace-padded model, missing model, and non-string model (zero outbound).
+        bad_bodies = [
+            json.dumps({"model": "expensive-model-v9", "max_tokens": 100}).encode("utf-8"),
+            json.dumps({"model": f" {self.reg_model}", "max_tokens": 100}).encode("utf-8"),
+            json.dumps({"max_tokens": 100}).encode("utf-8"),
+            json.dumps({"model": 123, "max_tokens": 100}).encode("utf-8"),
+        ]
+        for body in bad_bodies:
+            st, _ = self._post(proxy, body)
+            self.assertTrue(400 <= st < 500, f"expected 4xx for {body!r}, got {st}")
+        self.assertEqual(len(up.requests), 0)
+        self.assertEqual(proxy.arm_state().request_model_mismatch_requests, len(bad_bodies))
+
+        # Exact byte-for-byte match is forwarded.
+        st_ok, _ = self._post(
+            proxy, json.dumps({"model": self.reg_model, "max_tokens": 100}).encode("utf-8")
+        )
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(len(up.requests), 1)
+
+    def test_124_3_sse_message_delta_without_message_stop_settles_complete_and_escalates(
+        self,
+    ) -> None:
+        stream = (
+            b"event: message_start\n"
+            b'data: {"type":"message_start","message":{"model":"syn-model-v1","usage":'
+            b'{"input_tokens":1000,"output_tokens":1}}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":200}}\n\n'
+        )
+
+        def sse_no_stop(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(stream)))
+            handler.end_headers()
+            handler.wfile.write(stream)
+
+        up = _FakeUpstream(sse_no_stop)
+        self.addCleanup(up.close)
+        gate = self._make_gate()
+        proxy = self._start_r2_proxy(up, gate=gate)
+        st, _ = self._post(
+            proxy, json.dumps({"model": self.reg_model, "stream": True, "max_tokens": 500}).encode("utf-8")
+        )
+        self.assertEqual(st, 200)
+        arm = proxy.arm_state()
+        self.assertEqual(arm.usage_incomplete_requests, 0)
+        self.assertEqual(arm.input_tokens, 1000)
+        self.assertEqual(arm.output_tokens, 200)
+        self.assertEqual(arm.cost_usd_micros, 4000)
+        self.assertEqual(gate.after_calls[-1]["settled_by"], "usage")
+        self.assertEqual(gate.after_calls[-1]["terminal_reason"], "completed")
+        self.assertEqual(arm.sse_missing_message_stop_requests, 1)
+        self.assertTrue(
+            any(e.get("reason") == "sse_missing_message_stop" for e in arm.escalations)
+        )
+
+    def test_124_4_bare_cache_creation_input_tokens_billed_at_max_member_price_and_flagged_unclassified(
+        self,
+    ) -> None:
+        # 1) Direct settlement: bare cache_creation_input_tokens = 1_000_000 (no 5m/1h breakdown).
+        # Max member price is 4_000_000 micros/MTok (cache_write_1h).
+        res_bare = self.mp.settle_response(
+            self.prices,
+            status=200,
+            usage={
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_creation_input_tokens": 1_000_000,
+            },
+            reserve_u=10_000_000,
+        )
+        self.assertFalse(res_bare.usage_incomplete)
+        self.assertEqual(res_bare.settled_by, "usage")
+        self.assertEqual(res_bare.settled, 4_000_000)
+        self.assertEqual(res_bare.counts_layer3, 4_000_000)
+        self.assertIn("cache_creation_input_tokens", res_bare.unpriced_token_fields)
+
+        # 1b) Direct PriceSnapshot(...) construction (without from_dict) gets the same default inclusion!
+        direct_prices = self.mp.PriceSnapshot(
+            p_in=2_000_000,
+            p_out=10_000_000,
+            other=(
+                self.mp.PriceCategory("cache_creation.ephemeral_5m_input_tokens", "input", 2_500_000, "cache_write_5m"),
+                self.mp.PriceCategory("cache_creation.ephemeral_1h_input_tokens", "input", 4_000_000, "cache_write_1h"),
+            ),
+        )
+        res_direct = self.mp.settle_response(
+            direct_prices,
+            status=200,
+            usage={"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 1_000_000},
+            reserve_u=10_000_000,
+        )
+        self.assertEqual(res_direct.settled, 4_000_000)
+        self.assertIn("cache_creation_input_tokens", res_direct.unpriced_token_fields)
+
+        # 2) Partial breakdown: 1_000_000 total, 400_000 @ 5m (2.5M) -> residual 600_000 @ max 4M.
+        # Expected: 400k*2.5 + 600k*4.0 = 1_000_000 + 2_400_000 = 3_400_000 micros.
+        res_partial = self.mp.settle_response(
+            self.prices,
+            status=200,
+            usage={
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_creation_input_tokens": 1_000_000,
+                "cache_creation": {"ephemeral_5m_input_tokens": 400_000},
+            },
+            reserve_u=10_000_000,
+        )
+        self.assertEqual(res_partial.settled, 3_400_000)
+        self.assertIn("cache_creation_input_tokens", res_partial.unpriced_token_fields)
+
+        # 3) SSE with bare cache_creation_input_tokens behaves identically to JSON!
+        sse_bare = (
+            b"event: message_start\n"
+            b'data: {"type":"message_start","message":{"model":"syn-model-v1","usage":'
+            b'{"input_tokens":0,"cache_creation_input_tokens":1000000}}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":0}}\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+
+        def sse_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(sse_bare)))
+            handler.end_headers()
+            handler.wfile.write(sse_bare)
+
+        up = _FakeUpstream(sse_handler)
+        self.addCleanup(up.close)
+        proxy = self._start_r2_proxy(up)
+        st, _ = self._post(
+            proxy, json.dumps({"model": self.reg_model, "stream": True, "max_tokens": 100}).encode("utf-8")
+        )
+        self.assertEqual(st, 200)
+        arm = proxy.arm_state()
+        self.assertEqual(arm.cost_usd_micros, 4_000_000)
+        self.assertEqual(arm.unclassified_usage_requests, 1)
+
+    def test_124_5_sse_monotonic_max_anomaly_counting_and_5000_digit_number_recovery(
+        self,
+    ) -> None:
+        big_num = "9" * 5_000
+        # 1) Second message_start smaller, decreasing message_delta, delta after stop, larger input in delta!
+        tricky_sse = (
+            b"event: message_start\n"
+            b'data: {"type":"message_start","message":{"model":"syn-model-v1","usage":'
+            b'{"input_tokens":1000,"output_tokens":1}}}\n\n'
+            b"event: message_start\n"
+            b'data: {"type":"message_start","message":{"model":"syn-model-v1","usage":'
+            b'{"input_tokens":100,"output_tokens":1}}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"input_tokens":2000,"output_tokens":500}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":100}}\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":800}}\n\n'
+        )
+        # 2) Corrupted JSON in a usage-bearing event after an earlier small delta -> MUST be usage_incomplete!
+        corrupt_sse = (
+            b"event: message_start\n"
+            b'data: {"type":"message_start","message":{"model":"syn-model-v1","usage":'
+            b'{"input_tokens":100}}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":10}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":BROKEN\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+        # 3) 5,000-digit integer in SSE event -> MUST NOT throw; settles usage_incomplete; next request succeeds!
+        giant_sse = (
+            b"event: message_start\n"
+            + f'data: {{"type":"message_start","message":{{"model":"syn-model-v1","usage":{{"input_tokens":{big_num}}}}}}}\n\n'.encode("ascii")
+            + b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":10}}\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+        # 4) Normal JSON response right after the 5,000-digit response MUST still work!
+        ok_json = json.dumps(
+            {"model": self.reg_model, "usage": {"input_tokens": 50, "output_tokens": 25}}
+        ).encode("utf-8")
+
+        seq = [
+            ("text/event-stream", tricky_sse),
+            ("text/event-stream", corrupt_sse),
+            ("text/event-stream", giant_sse),
+            ("application/json", ok_json),
+        ]
+
+        def seq_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            ctype, payload = seq.pop(0)
+            handler.send_response(200)
+            handler.send_header("Content-Type", ctype)
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            handler.wfile.write(payload)
+
+        up = _FakeUpstream(seq_handler)
+        self.addCleanup(up.close)
+        proxy = self._start_r2_proxy(up)
+        req_body = json.dumps({"model": self.reg_model, "max_tokens": 100}).encode("utf-8")
+
+        # Req 1: max per field -> input=2000, output=800; all anomaly counters & escalations recorded!
+        self.assertEqual(self._post(proxy, req_body)[0], 200)
+        arm = proxy.arm_state()
+        self.assertEqual(arm.input_tokens, 2000)
+        self.assertEqual(arm.output_tokens, 800)
+        self.assertEqual(arm.usage_incomplete_requests, 0)
+        reasons = {e.get("reason") for e in arm.escalations}
+        self.assertIn("sse_duplicate_message_start", reasons)
+        self.assertIn("sse_decreasing_usage", reasons)
+        self.assertIn("sse_delta_after_stop", reasons)
+        self.assertIn("sse_input_usage_mismatch", reasons)
+
+        # Req 2: corrupt usage event -> usage_incomplete (NOT small earlier 10 output_tokens!).
+        self.assertEqual(self._post(proxy, req_body)[0], 200)
+        self.assertEqual(proxy.arm_state().usage_incomplete_requests, 1)
+        self.assertEqual(proxy.arm_state().output_tokens, 800)
+
+        # Req 3: 5,000-digit integer -> no crash, settled usage_incomplete.
+        self.assertEqual(self._post(proxy, req_body)[0], 200)
+        self.assertEqual(proxy.arm_state().usage_incomplete_requests, 2)
+
+        # Req 4: next request after 5,000-digit number succeeds normally!
+        self.assertEqual(self._post(proxy, req_body)[0], 200)
+        self.assertEqual(proxy.arm_state().input_tokens, 2050)
+        self.assertEqual(proxy.arm_state().output_tokens, 825)
+
+    def test_124_6_non_tokens_positive_unpriced_usage_fields_counted_unclassified(self) -> None:
+        res = self.mp.settle_response(
+            self.prices,
+            status=200,
+            usage={
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "server_tool_use": {"web_search_requests": 2, "zero_counter": 0},
+            },
+            reserve_u=100_000,
+        )
+        self.assertIn("server_tool_use.web_search_requests", res.unpriced_token_fields)
+        self.assertNotIn("server_tool_use.zero_counter", res.unpriced_token_fields)
+
+    def test_124_7_response_model_mismatch_counted_and_escalated(self) -> None:
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": "wrong-upstream-model", "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+        proxy = self._start_r2_proxy(up)
+        st, _ = self._post(
+            proxy, json.dumps({"model": self.reg_model, "max_tokens": 100}).encode("utf-8")
+        )
+        self.assertEqual(st, 200)
+        arm = proxy.arm_state()
+        self.assertEqual(arm.response_model_mismatch_requests, 1)
+        self.assertTrue(
+            any(e.get("reason") == "response_model_mismatch" for e in arm.escalations)
+        )
+
+    def test_124_missing_truncated_valid_json_with_short_content_length_settles_reserve(
+        self,
+    ) -> None:
+        # Upstream sends a COMPLETE parseable JSON body, but declares Content-Length: 500
+        # and closes early so stream_complete=False. Kills mutating `elif stream_complete:`!
+        valid_json = json.dumps(
+            {"model": self.reg_model, "usage": {"input_tokens": 100, "output_tokens": 50}}
+        ).encode("utf-8")
+
+        def short_json_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(valid_json) + 400))
+            handler.end_headers()
+            handler.wfile.write(valid_json)
+            handler.wfile.flush()
+            handler.close_connection = True
+
+        up = _FakeUpstream(short_json_handler)
+        self.addCleanup(up.close)
+        gate = self._make_gate()
+        proxy = self._start_r2_proxy(up, gate=gate)
+        req_body = json.dumps({"model": self.reg_model, "max_tokens": 100}).encode("utf-8")
+        expected_u = self.mp.compute_general_reserve(
+            self.prices, len(req_body), 100, 32_000, margin_bytes=4_096
+        )
+        self._post(proxy, req_body)
+        arm = proxy.arm_state()
+        self.assertEqual(arm.usage_incomplete_requests, 1)
+        self.assertEqual(arm.cost_usd_micros, 0)
+        self.assertEqual(arm.reserve_settled_usd_micros, expected_u)
+        self.assertEqual(gate.after_calls[-1]["settled_by"], "reserve")
+        self.assertEqual(gate.after_calls[-1]["terminal_reason"], "usage_incomplete")
 
 
 if __name__ == "__main__":
