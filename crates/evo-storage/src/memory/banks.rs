@@ -177,7 +177,7 @@ fn bounded(value: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn admit(limit: MemoryLimit, used: u64, bound: u64, delta: i64) -> MemoryResult<()> {
+pub(super) fn admit(limit: MemoryLimit, used: u64, bound: u64, delta: i64) -> MemoryResult<()> {
     let delta = u64::try_from(delta).unwrap_or(0);
     if delta == 0 || used.saturating_add(delta) <= bound {
         return Ok(());
