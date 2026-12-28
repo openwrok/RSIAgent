@@ -3,8 +3,8 @@
   "scope_note": "标 extra 的文件只是草稿，不在本轮冻结之内",
   "source": {
     "spec_sha256": [
-      "21616345bede5a9bf3cd8189efd348c0fe17c645e84853bd3a9cc6be8122650f",
-      "8c2f52ff6c61dea925fc2a14c075bd55add90323346b3e812d6c4ec4bc31aa52"
+      "793fa2e7d53ccd52f8a9b826bd40c0de52c0c7a940a203f7329b7b808f60315f",
+      "9e798e562952a8dfb11630aba8d273ecde1a62fde2c903ce6d78c5e0e3611aae"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -12,13 +12,15 @@
     {
       "id": "N5-def-extraction-rules",
       "path": "extraction-rules.json",
-      "sha256": "2ff0602107e5b452b31648055dd8a77f181077e878545c869ee96c538ba06a41",
+      "sha256": "e387611eabaa4f08493db166940cb195b9e35e20d9234aee279b40fe7abb9a62",
       "anchors": [
         "plan2:AM-11",
         "plan2:D-64",
         "plan2:RV-69",
         "plan2:RV-66",
-        "plan2:D-121"
+        "plan2:D-121",
+        "plan2:AM-32",
+        "plan2:A2-07"
       ],
       "target_path": null,
       "status": "candidate",
@@ -27,7 +29,7 @@
     {
       "id": "N5-def-operations",
       "path": "operations.json",
-      "sha256": "02f563e7e0ffe8a18fe97027db9b0b6470bc7eb289160695c11324655936cc87",
+      "sha256": "58a955032643f8c9ab969b41441972d9b645767b3ec74b4c268fe6e77ccf820e",
       "anchors": [
         "plan2:AM-16",
         "plan2:D-107"
@@ -397,10 +399,11 @@
     {
       "id": "N5-vector-echo-stripping",
       "path": "vectors/echo-stripping.json",
-      "sha256": "5ca28d10e19dd57bf8e36355a558a7dbd24aa11c799746350edee624309acdde",
+      "sha256": "d37ea3974c8e22d8c2db51d5a39eb82eb4be5cf5deccc332e1edd65ef6573738",
       "anchors": [
         "plan2:AM-32",
-        "plan2:RV-71"
+        "plan2:RV-71",
+        "plan2:A2-07"
       ],
       "target_path": "conformance-vectors/phase2/memory/vectors/echo-stripping.json",
       "status": "candidate",
@@ -628,6 +631,11 @@
       "id": "N5-P07",
       "reason": "时间戳归一化向量",
       "blocked_by": "任务 plan2:A-1（首个 PR，随规则文件冻结）；验收 plan2:A1-07、plan2:A1-08"
+    },
+    {
+      "id": "N5-P08",
+      "reason": "rsia-checkpoint 输出的差分用哪种文件头还没有核，差分向量按 git 的样式",
+      "blocked_by": "任务 plan2:A-2（开工前核）；验收 plan2:A2-07"
     }
   ],
   "open_questions": [
@@ -969,6 +977,19 @@
         "按其他次序"
       ],
       "handled_as": "事件序号升序，同号按信号摘要",
+      "resolution": "determined"
+    },
+    {
+      "id": "N5-Q21",
+      "anchors": [
+        "plan2:AM-32"
+      ],
+      "question": "差分段内从标签起丢弃时，段末换行是否一并丢弃（丢弃后下一文件头不再位于行首）",
+      "readings": [
+        "丢到下一文件头之前，含该换行",
+        "保留段末换行"
+      ],
+      "handled_as": "从标签起丢弃的保留段末换行；整段丢弃的一并丢弃",
       "resolution": "determined"
     }
   ]
