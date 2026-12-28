@@ -3379,24 +3379,25 @@ class PriceSnapshotAtCommitTests(_RepoCase):
         """A first file committed over `early`, the source then corrected, a renewal."""
         github = self.git_repo(None)
         over = {"authorized_at_utc": "2027-05-01T00:00:00Z"}
-        if line == "B-05":
-            over["limit_usd_micros"] = 100
-            records = "reports/budget/B-05"
-        else:
+        if line == "B-01":
             records = "reports/gate0/g0-20270115-a"
+        else:
+            over["limit_usd_micros"] = 100
         doc = make_valid_doc(line, **over)
         rel, raw = self.source_of(doc)
         if early != "absent":
             self.write(rel, self.other_bytes(rel, raw, doc) if early == "other" else raw)
         first = self.put(doc, seed=False)
         self.commit()
+        if line != "B-01":
+            records = vba.dispatch_directory(line, doc.get("registration_id"))
         rows = [row(1, spend, part="smoke", arm_run_id="a" * 32, request_seq=0)] if line == "B-01" else [row(1, spend)]
         self.records(records, rows if spend else [])
         self.commit()
         if early != "same":
             self.write(rel, raw)
             self.commit()
-        if line == "B-05":
+        if line != "B-01":
             second = self.put(self.renew(first, line, 2, settled=spend, limit_usd_micros=100), seed=False)
         else:
             parts = [{"part": "smoke", "limit_usd_micros": 15_000_000},
@@ -3448,20 +3449,87 @@ class PriceSnapshotAtCommitTests(_RepoCase):
                 _, old, _ = self.superseded("B-05", early="same", spend=5)
                 self.assert_accepted(self.VERIFY)
                 rel = self.source_of(make_valid_doc("B-05"))[0]
-                first = self.git("log", "--reverse", "--format=%H").splitlines()[0]
-                real = vba._run_git
-
-                def run(root, args, **kwargs):
-                    hit = (args[0] == "show" and args[1] == f"{first}:{rel}") or (
-                        args[0] == "ls-tree" and first in args and args[-1] == rel)
-                    if hit and args[0] in failing:
-                        return subprocess.CompletedProcess(args, 128, b"", b"fatal")
-                    return real(root, args, **kwargs)
-
-                with patch.object(vba, "_run_git", run):
-                    code, report = self.scan(self.VERIFY)
+                code, report = self.scan_failing(rel, failing)
                 self.assertEqual(code, 1, report)
                 self.assertEqual(self.price_codes(self.entry(report, old)), {"price_snapshot_sha256_mismatch"})
+
+    def scan_failing(self, rel: str, failing: tuple) -> tuple[int, dict]:
+        """Scan while these git commands fail for rel at the first commit."""
+        first = self.git("log", "--reverse", "--format=%H").splitlines()[0]
+        real = vba._run_git
+
+        def run(root, args, **kwargs):
+            hit = (args[0] == "show" and args[1] == f"{first}:{rel}") or (
+                args[0] == "ls-tree" and first in args and args[-1] == rel)
+            if hit and args[0] in failing:
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal")
+            return real(root, args, **kwargs)
+
+        with patch.object(vba, "_run_git", run):
+            return self.scan(self.VERIFY)
+
+    def delete_source(self, line: str) -> str:
+        rel = self.source_of(make_valid_doc(line, **({} if line == "B-01" else {"limit_usd_micros": 100})))[0]
+        self.git("rm", "-q", rel)
+        self.commit()
+        return rel
+
+    # B-05 cites a content-addressed file, B-08 a registration; neither has parts.
+    DELETED_LINES = ("B-01", "B-05", "B-08")
+
+    def test_another_snapshot_then_deleted_with_spend_is_refused(self) -> None:
+        for line in self.DELETED_LINES:
+            with self.subTest(line=line):
+                self.setUp()
+                _, old, new = self.superseded(line, early="other", spend=5)
+                self.delete_source(line)
+                code, report = self.scan(self.VERIFY)
+                self.assertEqual(code, 1, report)
+                codes = [e["code"] for e in self.entry(report, old)["errors"]]
+                self.assertEqual(codes.count("price_snapshot_sha256_mismatch"), 1, report)
+                self.assertNotIn(self.LATE, self.codes(report))
+                self.assertIsNot(self.entry(report, new)["effective"], True)
+
+    def test_another_snapshot_then_deleted_without_spend_is_listed(self) -> None:
+        for line in ("B-05", "B-08"):
+            with self.subTest(line=line):
+                self.setUp()
+                self.superseded(line, early="other", spend=0)
+                self.delete_source(line)
+                report = self.assert_accepted(self.VERIFY)
+                self.assertEqual([f["codes"] for f in report["superseded_faults"]],
+                                 [["price_snapshot_sha256_mismatch"]])
+
+    def test_a_source_that_matched_or_never_was_then_deleted_adds_nothing(self) -> None:
+        for line in self.DELETED_LINES:
+            for early in ("same", "absent"):
+                for spend in (0, 5):
+                    with self.subTest(line=line, early=early, spend=spend):
+                        self.setUp()
+                        self.superseded(line, early=early, spend=spend)
+                        self.delete_source(line)
+                        _, report = self.scan(self.VERIFY)
+                        self.assertFalse(self.BOTH & self.codes(report), report)
+                        self.assertEqual(report["superseded_faults"], [])
+
+    def test_a_git_failure_with_the_source_deleted_is_refused(self) -> None:
+        for line in ("B-05", "B-08"):
+            with self.subTest(line=line):
+                self.setUp()
+                _, old, _ = self.superseded(line, early="same", spend=5)
+                rel = self.delete_source(line)
+                self.assert_accepted(self.VERIFY)
+                code, report = self.scan_failing(rel, ("show", "ls-tree"))
+                self.assertEqual(code, 1, report)
+                self.assertEqual(self.price_codes(self.entry(report, old)), {"price_snapshot_sha256_mismatch"})
+
+    def test_a_present_mismatch_is_reported_once(self) -> None:
+        _, old, _ = self.superseded("B-08", early="other", spend=5)
+        rel, raw = self.source_of(make_valid_doc("B-08", limit_usd_micros=100))
+        self.write(rel, self.other_bytes(rel, raw, make_valid_doc("B-08")))
+        self.commit()
+        _, report = self.scan(self.VERIFY)
+        self.assertEqual([e["code"] for e in self.entry(report, old)["errors"]].count("price_snapshot_sha256_mismatch"), 1)
 
     def only_file(self, line: str, early, **overrides) -> dict:
         """One effective file whose source held `early` when it was committed."""
@@ -4071,6 +4139,16 @@ class CorrectionAndRerunTests(_LedgerCase):
         self.assert_accepted()
         self.rerun(second, 3, settled=6)
         self.assert_rejected("ledger_prior_totals")
+
+    def test_a_rerun_priced_right_gets_no_price_fault_when_its_supplement_is_deleted(self) -> None:
+        github = self.git_repo(None)
+        self.rerun_series()
+        self.commit()
+        self.approve_all(github, self.FIRST)
+        self.git("rm", "-q", f"eval/registrations/{self.RERUN}.json")
+        self.commit()
+        report = self.assert_rejected("price_snapshot_missing", "--verify-git-commit")
+        self.assertNotIn("price_snapshot_sha256_mismatch", self.codes(report))
 
     def late_messages(self, report: dict) -> list:
         return [e["message"] for f in report["files"] for e in f["errors"] if e["code"] == "registration_late"]

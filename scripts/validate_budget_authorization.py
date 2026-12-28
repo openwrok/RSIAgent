@@ -2972,6 +2972,41 @@ def _snapshot_from(raw: bytes, rel: str, keys: Sequence[str], reg_id: Any) -> tu
         raise _SourceError(code, f"{rel}: {exc}") from exc
 
 
+def _snapshot_digest_then(
+    raw: bytes, location: tuple[str, Sequence[str]], reg_id: Any, doc: Mapping[str, Any],
+    others: Sequence[Mapping[str, Any]], *, root: Path, commit: str,
+) -> str | None:
+    """Digest the price source gave at a commit, None when it gave none.
+
+    The source of a B-14 rerun is the registration it supplements. Where the
+    supplement cannot be read now, location names the supplement itself.
+    """
+    rel, keys = location
+    try:
+        return _snapshot_from(raw, rel, keys, reg_id)[2]
+    except _SourceError as exc:
+        if exc.code != "supplement_registration_not_authorizable" or doc.get("budget_line") != "B-14":
+            return None
+    supplements = parse_strict_json(raw).get("supplements")
+    if not is_valid_sha256(supplements):
+        return None
+    for other in others:
+        name = other.get("registration_id")
+        if other.get("budget_line") != "B-14" or not is_valid_registration_id(name):
+            continue
+        rel = f"eval/registrations/{name}.json"
+        blob = _git_blob(root, commit, rel)
+        if blob is None:
+            continue
+        try:
+            if _digest_of_json(parse_strict_json(blob)) != supplements:
+                continue
+            return _snapshot_from(blob, rel, ("price_snapshot",), name)[2]
+        except (_SourceError, UnicodeDecodeError, ValueError, TypeError):
+            continue
+    return None
+
+
 def _registered_attempt_bound(
     root: Path, commit: str | None, entries: Sequence[tuple[str, Any]]
 ) -> int | None:
@@ -4879,26 +4914,28 @@ def validate_files(
                 else:
                     errors.extend(held)
                 git_infos[label] = git_info
-                # The price source was in place when the authorization was committed.
-                if git_info is not None and price_status == "matched_repository":
-                    then = _git_blob(base_root, git_info["modifying_commit"], location[0])
-                    try:
-                        earlier = None if then is None else _snapshot_from(
-                            then, location[0], location[1], location_id
-                        )[2]
-                    except _SourceError:
-                        earlier = None
+                # The price source held this snapshot when the authorization was committed,
+                # whatever it holds now.
+                if git_info is not None and have_repository and price_status is not None and location is not None:
+                    then_at = git_info["modifying_commit"]
+                    then = _git_blob(base_root, then_at, location[0])
+                    earlier = None if then is None else _snapshot_digest_then(
+                        then, location, location_id, doc, series_docs, root=base_root, commit=then_at
+                    )
                     if earlier != doc["price_snapshot_sha256"]:
-                        errors.append(
-                            _error(
-                                "price_source_late",
-                                f"{location[0]} did not hold this snapshot when the authorization was committed",
-                                source=label,
+                        if price_status == "matched_repository":
+                            errors.append(
+                                _error(
+                                    "price_source_late",
+                                    f"{location[0]} did not hold this snapshot when the authorization was committed",
+                                    source=label,
+                                )
                             )
-                        )
                         # A source that was there, or may have been, held no proof of this
                         # digest: the price was wrong as well, and it priced what was spent.
-                        if then is not None or not _absent_at(base_root, git_info["modifying_commit"], location[0]):
+                        if not any(e["code"] == "price_snapshot_sha256_mismatch" for e in errors) and (
+                            then is not None or not _absent_at(base_root, then_at, location[0])
+                        ):
                             errors.append(
                                 _error(
                                     "price_snapshot_sha256_mismatch",
