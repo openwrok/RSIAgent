@@ -1,6 +1,11 @@
 //! Versioned formal authority. Wire values never mint the opaque execution or
 //! compiler capabilities in this module. Store reads and fences share the
 //! caller's Session; external transport runs after that transaction is closed.
+#[cfg(test)]
+use crate::bounded_chat::bounded_chat_request;
+use crate::bounded_chat::{
+    BoundedChatCall, BoundedChatResponse, append_bounded_body, send_bounded_chat,
+};
 use evo_core::contract::{
     CompileParts, HostCapabilities, ImproverPatch, Profile, ResolvedBundle, SkillPatch,
     SkillSnapshot, SystemSnapshot, compile_bundle, rebase_skill_patch, replay_resolved_bundle,
@@ -158,21 +163,6 @@ fn digest(value: &str) -> Result<()> {
     }
     Ok(())
 }
-fn append_bounded_body(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<()> {
-    if body
-        .len()
-        .checked_add(chunk.len())
-        .is_none_or(|n| n > limit)
-    {
-        return Err(Error::Conflict(
-            "response body exceeds bound; capture incomplete".into(),
-        ));
-    }
-    body.try_reserve(chunk.len()).map_err(|_| Error::Internal)?;
-    body.extend_from_slice(chunk);
-    Ok(())
-}
-
 fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
     if !v.is_object() {
         return Err(Error::Conflict(
@@ -3158,33 +3148,25 @@ impl ProviderSamplingAuthority {
     }
 }
 
+fn registered_timeout_ms(provider: &FrozenProviderRegistration) -> Result<u64> {
+    if !(1..=120).contains(&provider.request_timeout_seconds()) {
+        return Err(Error::Forbidden);
+    }
+    Ok(u64::from(provider.request_timeout_seconds()) * 1_000)
+}
+/// The request `complete` sends, without sending it.
+#[cfg(test)]
 fn build_registered_chat_http_request(
     provider: &FrozenProviderRegistration,
     credential: &str,
     projection: &evo_core::model_protocol::ProjectedChatRequest,
 ) -> Result<reqwest::Request> {
-    if !(1..=120).contains(&provider.request_timeout_seconds()) {
-        return Err(Error::Forbidden);
-    }
-    let mut request = reqwest::Request::new(
-        reqwest::Method::POST,
-        reqwest::Url::parse(&provider.endpoint).map_err(|_| Error::Forbidden)?,
-    );
-    request.headers_mut().insert(
-        reqwest::header::CONTENT_TYPE,
-        reqwest::header::HeaderValue::from_static("application/json"),
-    );
-    let mut authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {credential}"))
-        .map_err(|_| Error::Forbidden)?;
-    authorization.set_sensitive(true);
-    request
-        .headers_mut()
-        .insert(reqwest::header::AUTHORIZATION, authorization);
-    *request.body_mut() = Some(projection.wire_utf8().to_vec().into());
-    *request.timeout_mut() = Some(std::time::Duration::from_secs(u64::from(
-        provider.request_timeout_seconds(),
-    )));
-    Ok(request)
+    bounded_chat_request(
+        &provider.endpoint,
+        credential,
+        projection.wire_utf8(),
+        registered_timeout_ms(provider)?,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4499,88 +4481,37 @@ impl RegisteredExternalTransport {
         if model_digest != self.provider.model_digest {
             return Err(Error::Forbidden);
         }
-        let request =
-            build_registered_chat_http_request(&self.provider, &self.credential, &projection)?;
         // The source gate precedes Client and Request construction. A future
         // Current producer must also retain the broker's opaque paid Arm gate.
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| Error::Internal)?;
-        let mut response = client.execute(request).await.map_err(|_| Error::Internal)?;
-        if !response.status().is_success() {
-            return Err(Error::Conflict(
-                "registered provider rejected request; usage unresolved".into(),
-            ));
-        }
-        if response
-            .content_length()
-            .is_some_and(|n| n > 2 * 1024 * 1024)
-        {
-            return Err(Error::Conflict(
-                "provider response exceeds capture bound; usage unresolved".into(),
-            ));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| Error::Conflict("provider body interrupted; usage unresolved".into()))?
-        {
-            append_bounded_body(&mut body, &chunk, 2 * 1024 * 1024)?;
-        }
-        let value: Value = serde_json::from_slice(&body).map_err(|_| {
-            Error::Conflict("provider response unreadable; usage unresolved".into())
-        })?;
-        let id = value["id"].as_str().ok_or(Error::Internal)?.to_string();
-        identifier(&id)?;
-        let actual_model = value["model"].as_str().ok_or(Error::Internal)?;
-        if actual_model != self.provider.provider_model {
-            return Err(Error::Conflict(
-                "provider actual model differs; retain unknown usage".into(),
-            ));
-        }
-        let output = value["choices"][0]["message"]["content"]
-            .as_str()
-            .ok_or(Error::Internal)?
-            .to_string();
-        evo_core::text(&output, "actual provider output", 256 * 1024)?;
-        let input = value["usage"]["prompt_tokens"]
-            .as_u64()
-            .ok_or(Error::Internal)?;
-        let out = value["usage"]["completion_tokens"]
-            .as_u64()
-            .ok_or(Error::Internal)?;
-        let micros = u128::from(input)
-            .checked_mul(u128::from(self.provider.input_micros_per_million_tokens))
-            .and_then(|n| {
-                n.checked_add(
-                    u128::from(out) * u128::from(self.provider.output_micros_per_million_tokens),
-                )
-            })
-            .and_then(|n| n.checked_add(999_999))
-            .ok_or(Error::Budget)?
-            / 1_000_000;
-        let actual_cost_micros = i64::try_from(micros).map_err(|_| Error::Budget)?;
+        let BoundedChatResponse {
+            id,
+            output,
+            usage,
+            input_tokens: input,
+            output_tokens: out,
+            actual_cost_micros,
+            body,
+        } = send_bounded_chat(BoundedChatCall {
+            endpoint: &self.provider.endpoint,
+            credential: &self.credential,
+            wire: projection.wire_utf8(),
+            timeout_ms: registered_timeout_ms(&self.provider)?,
+            expected_model: &self.provider.provider_model,
+            input_micros_per_million_tokens: self.provider.input_micros_per_million_tokens,
+            output_micros_per_million_tokens: self.provider.output_micros_per_million_tokens,
+        })
+        .await?;
         let completion = crate::broker::TransportCompletion {
             response_id: id.clone(),
             provider_request_id: id.clone(),
-            usage_record_id: format!(
-                "usage-{}",
-                &fingerprint(&(id.as_str(), &value["usage"]))?[..32]
-            ),
+            usage_record_id: format!("usage-{}", &fingerprint(&(id.as_str(), &usage))?[..32]),
             actual_model_digest: self.provider.model_digest.clone(),
             output,
             actual_cost_micros,
             currency: self.provider.currency.clone(),
             pricing_version: self.provider.pricing_version.clone(),
         };
-        Ok((
-            completion,
-            String::from_utf8(body).map_err(|_| Error::Internal)?,
-            input,
-            out,
-        ))
+        Ok((completion, body, input, out))
     }
 }
 #[async_trait::async_trait]

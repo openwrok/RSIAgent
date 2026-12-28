@@ -1,14 +1,17 @@
 {
   "inputs": {
-    "cargo_lock_sha256": "471156a099a85f87b828a6bdd5dad4532c6be24ab05df576626d47561668195d",
+    "cargo_lock_sha256": "fce1701589aa5bd3b4b71103fef8762d65672db9ee64ca899b0eb45a154e6f0c",
     "manifests": {
-      "Cargo.toml": "2a39734dd196e436ad5685106a04f8fb9147983342cf4036c5ce067940399f60",
+      "Cargo.toml": "e6db7536f8be24434ed6cc426cc384b0a5bd5015d37521c5962a140d99e33be9",
       "apps/rsia/Cargo.toml": "f7a01045b14b22b99d6f1b0d442013ff836392a159226613f8fa21674935bc46",
+      "crates/evo-bridge/Cargo.toml": "d791cfe5fad07b57f25e1f93e5f9cf9ec7457e7624bd4f71e0dd1b2b30e13d59",
       "crates/evo-core/Cargo.toml": "1e53067bdd36e742e729d53b757c090df1ee30b599da58627dcfd1f471fad371",
       "crates/evo-engine/Cargo.toml": "f113680f8179d1b8089df666e6d6aa8b4034cab65575e340ee153b8c9afd7d73",
       "crates/evo-http/Cargo.toml": "d75104c7dc6eb959f820df2c40e5d470166fe003fc2d4cdd3086bf90f463dc68",
       "crates/evo-mcp/Cargo.toml": "733aa65f247ea23431aa5da8accf0f7cd02144d4dd3be7d5282b0caf9614d0bf",
-      "crates/evo-storage/Cargo.toml": "ae3380bbfef2ff9b6f215d1d182e39c6c931f45b838b2126e3f5de3f7a89e7b7"
+      "crates/evo-mcp-schema/Cargo.toml": "b935cfb2c1420fc0cc9cde2f3f4863513de512a0da9586f9c7aaac224fda31aa",
+      "crates/evo-storage/Cargo.toml": "ae3380bbfef2ff9b6f215d1d182e39c6c931f45b838b2126e3f5de3f7a89e7b7",
+      "crates/rsia-checkpoint/Cargo.toml": "ca80ff8f01bf54625313e5a4c8199127cb2a278ea435180f8fb069c7f0c2ef1f"
     }
   },
   "registry_packages": [
@@ -5950,6 +5953,15 @@
         "path": "LICENSE",
         "sha256": "164d42969d38c372e7cd85fe0daf749b6e8409fbd28afd36d1d2b098c5e9debb"
       },
+      "manifest": "crates/evo-bridge/Cargo.toml",
+      "name": "evo-bridge",
+      "version": "0.2.0"
+    },
+    {
+      "license_file": {
+        "path": "LICENSE",
+        "sha256": "164d42969d38c372e7cd85fe0daf749b6e8409fbd28afd36d1d2b098c5e9debb"
+      },
       "manifest": "crates/evo-core/Cargo.toml",
       "name": "evo-core",
       "version": "0.2.0"
@@ -5986,6 +5998,15 @@
         "path": "LICENSE",
         "sha256": "164d42969d38c372e7cd85fe0daf749b6e8409fbd28afd36d1d2b098c5e9debb"
       },
+      "manifest": "crates/evo-mcp-schema/Cargo.toml",
+      "name": "evo-mcp-schema",
+      "version": "0.2.0"
+    },
+    {
+      "license_file": {
+        "path": "LICENSE",
+        "sha256": "164d42969d38c372e7cd85fe0daf749b6e8409fbd28afd36d1d2b098c5e9debb"
+      },
       "manifest": "crates/evo-storage/Cargo.toml",
       "name": "evo-storage",
       "version": "0.2.0"
@@ -5997,6 +6018,15 @@
       },
       "manifest": "apps/rsia/Cargo.toml",
       "name": "rsia",
+      "version": "0.2.0"
+    },
+    {
+      "license_file": {
+        "path": "LICENSE",
+        "sha256": "164d42969d38c372e7cd85fe0daf749b6e8409fbd28afd36d1d2b098c5e9debb"
+      },
+      "manifest": "crates/rsia-checkpoint/Cargo.toml",
+      "name": "rsia-checkpoint",
       "version": "0.2.0"
     }
   ]

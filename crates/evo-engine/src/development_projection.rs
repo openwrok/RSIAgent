@@ -96,7 +96,7 @@ pub fn config_projection_runner_digest() -> Result<String> {
 }
 
 fn target_digest() -> String {
-    hash(include_str!("hosts.rs").as_bytes())
+    hash(include_str!("config_precedence_target.rs").as_bytes())
 }
 
 fn oracle_digest() -> String {
@@ -2179,7 +2179,7 @@ fn bound_pair(
     let material = serde_json::to_string(&serde_json::json!({
         "domain":"rsia.config_projection_task_source.v1", "profile":c.record.profile,
         "materials":c.record.materials, "task":task,
-        "target_source_utf8":include_str!("hosts.rs"),
+        "target_source_utf8":include_str!("config_precedence_target.rs"),
         "oracle_source_utf8":include_str!("../../evo-core/src/evaluation/config_precedence_oracle.rs"),
         "runner_contract":config_projection_runner_contract(), "grader_version":CONFIG_GRADER_VERSION,
         "environment_digest":c.record.environment_digest,
@@ -2402,4 +2402,35 @@ pub(super) async fn verify_current_run_in_session(
     }
     verify_observed_report_in_session(ctx, s, &observed, &request, &report, run).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod contract_source_pins {
+    use super::*;
+    use evo_core::evaluation::config_precedence_generator::SOURCE_FRAME_VERSION;
+
+    /// The three files `config_precedence.v1` registrations depend on. A change
+    /// to any of them needs a new contract version, not a new digest here (plan2:D-97).
+    #[test]
+    fn contract_sources_are_frozen_per_version() {
+        assert_eq!(
+            SOURCE_FRAME_VERSION,
+            "rsia.config_precedence.source_frame.v2"
+        );
+        assert_eq!(
+            hash(
+                include_str!("../../evo-core/src/evaluation/config_precedence_generator.rs")
+                    .as_bytes()
+            ),
+            "5944d8243d02061d427169e85bf52a141a9250dbfc73f63e9d1afaabc84ddcb5"
+        );
+        assert_eq!(
+            oracle_digest(),
+            "7aa6d8a4f7a8ed9a8ee334c874bc60ed77f5e9079060b7fd6b0407c378116598"
+        );
+        assert_eq!(
+            target_digest(),
+            "955db85e877dc8a763563c96e86998388b0b7fb581cb2bfe5c025177d62bffae"
+        );
+    }
 }

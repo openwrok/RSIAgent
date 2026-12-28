@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import re
 import sys
+import tomllib
 from pathlib import Path
 from check_production_store_open import check_tree
 from check_build_inputs import build_input_errors
@@ -15,14 +16,6 @@ from check_dependency_register import dependency_register_errors
 from check_support_scope import CheckerError, inspect_relative, load_json_strict, validate_project_license
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_MEMBERS = [
-    "crates/evo-core",
-    "crates/evo-storage",
-    "crates/evo-engine",
-    "crates/evo-mcp",
-    "crates/evo-http",
-    "apps/rsia",
-]
 
 # 0003 belonged to the unavailable historical increment. It remains reserved
 # even though no 0003 file is present in this checkout.
@@ -58,9 +51,10 @@ def main() -> int:
         return fail("Cargo.lock contains CRLF")
 
     cargo_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    for member in EXPECTED_MEMBERS:
-        if f'"{member}"' not in cargo_toml:
-            return fail(f"workspace member missing: {member}")
+    members = tomllib.loads(cargo_toml).get("workspace", {}).get("members")
+    if not members:
+        return fail("workspace members missing")
+    for member in members:
         if not (ROOT / member / "Cargo.toml").is_file():
             return fail(f"member crate missing: {member}")
 

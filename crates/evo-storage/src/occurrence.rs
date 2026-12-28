@@ -56,10 +56,34 @@ const fn column(table: &'static str, name: &'static str, nullable: bool) -> Occu
     }
 }
 
+const fn column_millis(
+    table: &'static str,
+    name: &'static str,
+    nullable: bool,
+) -> OccurrenceTimeColumn {
+    OccurrenceTimeColumn {
+        table,
+        selector: OccurrenceSelector::Row,
+        path: OccurrencePath::Column(name),
+        format: OccurrenceFormat::UnixMillis,
+        nullable,
+    }
+}
+
 const fn body(
     kind: &'static str,
     schema: &'static str,
     path: &'static str,
+) -> OccurrenceTimeColumn {
+    body_with(kind, schema, path, OccurrenceFormat::UnixSeconds, false)
+}
+
+const fn body_with(
+    kind: &'static str,
+    schema: &'static str,
+    path: &'static str,
+    format: OccurrenceFormat,
+    nullable: bool,
 ) -> OccurrenceTimeColumn {
     OccurrenceTimeColumn {
         table: "objects",
@@ -68,8 +92,8 @@ const fn body(
             column: "body",
             path,
         },
-        format: OccurrenceFormat::UnixSeconds,
-        nullable: false,
+        format,
+        nullable,
     }
 }
 
@@ -126,6 +150,28 @@ pub const OCCURRENCE_TIME_COLUMNS: &[OccurrenceTimeColumn] = &[
     ),
     body("job", crate::MANAGEMENT_JOB_V1_SCHEMA, "$.created_at"),
     body("job", crate::MANAGEMENT_JOB_V2_SCHEMA, "$.created_at"),
+    column_millis("memory_banks", "created_at_ms", false),
+    column_millis("memory_banks", "updated_at_ms", false),
+    column_millis("memory_records", "created_at_ms", false),
+    column_millis("memory_diff_events", "occurred_at_ms", false),
+    column_millis("memory_snapshots", "created_at_ms", false),
+    column_millis("memory_promotions", "created_at_ms", false),
+    column_millis("memory_ingests", "recorded_at_ms", false),
+    column_millis("code_threads", "created_at_ms", false),
+    column_millis("code_rounds", "recorded_at_ms", false),
+    column_millis("memory_recall_receipts", "recorded_at_ms", false),
+    column_millis("view_candidate_index", "created_at_ms", false),
+    column_millis("view_report_index", "created_at_ms", false),
+    column_millis("model_routing_policies", "created_at_ms", false),
+    column_millis("model_routing_bindings", "bound_at_ms", false),
+    column_millis("model_service_registrations", "registered_at_ms", false),
+    body_with(
+        "job",
+        crate::MANAGEMENT_JOB_V2_SCHEMA,
+        "$.finished_at",
+        OccurrenceFormat::UnixSeconds,
+        true,
+    ),
 ];
 
 /// Highest registered occurrence time in Unix ms, read whole. Any registered
@@ -189,4 +235,14 @@ pub async fn occurrence_floor_millis(conn: &mut SqliteConnection) -> Result<Opti
         floor = floor.max(entry_floor);
     }
     Ok(floor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OCCURRENCE_TIME_COLUMNS;
+
+    #[test]
+    fn registered_time_column_count_follows_the_migration_set() {
+        assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 37);
+    }
 }

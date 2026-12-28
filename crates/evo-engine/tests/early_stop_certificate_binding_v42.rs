@@ -51,6 +51,8 @@ impl E05Reserve for evo_storage::Store {
     }
 }
 
+#[path = "../../evo-storage/tests/support/memory_substrate_objects.rs"]
+mod memory_substrate_objects;
 use evo_core::contract::{
     CompileParts, HostCapabilities, ImproverPatch, Profile, SkillPatch, SkillSnapshot,
 };
@@ -88,6 +90,7 @@ use evo_storage::budget::{
     BudgetCallFence, BudgetCallReservation, BudgetCallState, BudgetStage, RootBudgetAuthorization,
     RootStagePlanBindRequest, UsageCharge,
 };
+use memory_substrate_objects::{PHASE2_INDEXES, PHASE2_TABLES};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -312,7 +315,7 @@ print(json.dumps({'control_utf8':case['control_utf8'],'holdout_utf8':case['holdo
     // The archived history predates 0008. Only the three new `root_budget_stage_plan_%`
     // tables/indexes are absent from that frozen catalog; every pre-0008 row must
     // still match byte for byte.
-    let filtered = without_root_stage_plan(before.clone());
+    let filtered = without_memory_substrate(without_root_stage_plan(before.clone()));
     assert_eq!(filtered["tables"], original["catalog"]["tables"]);
     assert_eq!(filtered["xinfo"], original["catalog"]["xinfo"]);
     let schema = filtered["schema"].as_array().unwrap();
@@ -329,7 +332,7 @@ print(json.dumps({'control_utf8':case['control_utf8'],'holdout_utf8':case['holdo
         extra.is_empty() && missing.is_empty(),
         "extra={extra:?} missing={missing:?}"
     );
-    assert_eq!(before["tables"].as_array().unwrap().len(), 25);
+    assert_eq!(before["tables"].as_array().unwrap().len(), 41);
     let admin = Context::new(NAMESPACE, "admin", Role::Admin).unwrap();
     let mut session = store.session().await.unwrap();
     assert_eq!(
@@ -1547,6 +1550,43 @@ fn without_root_stage_plan(mut catalog: Value) -> Value {
             }
         }
     }
+    catalog
+}
+
+/// Takes out what 0009 adds: every named object once, the new tables empty,
+/// and its ledger row.
+fn without_memory_substrate(mut catalog: Value) -> Value {
+    let added = |name: &str| PHASE2_TABLES.contains(&name) || PHASE2_INDEXES.contains(&name);
+    let tables = catalog["tables"].as_array_mut().unwrap();
+    let count = tables.len();
+    tables.retain(|row| {
+        let new = added(row[0].as_str().unwrap());
+        assert!(!new || row[2].as_array().unwrap().is_empty(), "{row}");
+        !new
+    });
+    assert_eq!(count - tables.len(), PHASE2_TABLES.len());
+    for table in tables {
+        if table[0] == "_sqlx_migrations" {
+            let rows = table[2].as_array_mut().unwrap();
+            let count = rows.len();
+            rows.retain(|row| {
+                let parsed: Value = serde_json::from_str(row.as_str().unwrap()).unwrap();
+                !matches!(parsed[0][1].as_i64(), Some(9 | 10))
+            });
+            assert_eq!(count - rows.len(), 2);
+        }
+    }
+    catalog["xinfo"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| !added(row[0].as_str().unwrap()));
+    let schema = catalog["schema"].as_array_mut().unwrap();
+    let count = schema.len();
+    schema.retain(|row| !added(row[1].as_str().unwrap()));
+    assert_eq!(
+        count - schema.len(),
+        PHASE2_TABLES.len() + PHASE2_INDEXES.len()
+    );
     catalog
 }
 

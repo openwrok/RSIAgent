@@ -3232,11 +3232,14 @@ fn validate_project_license(value: &Value, root: &Path) -> Result<(), String> {
         serde_json::from_str(raw).map_err(|error| format!("invalid project metadata: {error}"))?;
     let expected: Vec<String> = [
         "apps/rsia",
+        "crates/evo-bridge",
         "crates/evo-core",
         "crates/evo-engine",
         "crates/evo-http",
         "crates/evo-mcp",
+        "crates/evo-mcp-schema",
         "crates/evo-storage",
+        "crates/rsia-checkpoint",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -3247,7 +3250,7 @@ fn validate_project_license(value: &Value, root: &Path) -> Result<(), String> {
         || metadata.sha256 != REVIEWED_SHA
         || metadata.members != expected
     {
-        return Err("project metadata does not match LICENSE and six workspace members".into());
+        return Err("project metadata does not match LICENSE and nine workspace members".into());
     }
     Ok(())
 }

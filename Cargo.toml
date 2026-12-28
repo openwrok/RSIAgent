@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/evo-core", "crates/evo-storage", "crates/evo-engine", "crates/evo-mcp", "crates/evo-http", "apps/rsia"]
+members = ["crates/evo-core", "crates/evo-storage", "crates/evo-engine", "crates/evo-mcp", "crates/evo-http", "crates/evo-bridge", "crates/evo-mcp-schema", "crates/rsia-checkpoint", "apps/rsia"]
 resolver = "2"
 
 [workspace.package]

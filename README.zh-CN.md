@@ -250,7 +250,7 @@ RSIAgent 在默认档（`default_local_single_tenant`）下按严格证据门禁
 **当前已落地（Stage A-0a / `rsia-v1.0.1-kernel` 一期内核封板）：**
 
 - 6 个 Rust workspace crate（`evo-core`、`evo-storage`、`evo-engine`、`evo-mcp`、`evo-http`、`rsia` CLI）全仓测试、格式化与 `clippy -D warnings` 全绿
-- 冻结一期 7 份 SQLite 迁移（`0001, 0002, 0004, 0005, 0006, 0007, 0008`；无 `0003`、未混入二期 `0009`）、单写者持久化、只读安全审阅通道、单一来源管理注册表、`§7.2.3` 只读三重修复门禁，以及全量 `CapacityItem` 容量闭环（零伪生产者）
+- 冻结一期 7 份 SQLite 迁移（`0001, 0002, 0004, 0005, 0006, 0007, 0008`；无 `0003`；仓库另含未冻结的二期草案 `0009`、`0010`）、单写者持久化、只读安全审阅通道、单一来源管理注册表、`§7.2.3` 只读三重修复门禁，以及全量 `CapacityItem` 容量闭环（零伪生产者）
 - 一期 `Harness²` 采纳机制（`HS01` 默认关闭 `development.probe_compose.{enable,disable}`、`HS02`、`HS03`、`HS04`、`HS07`、`HS08`）与 `V121`、`V122.a–g`、双轨 Python + Rust `V123.a/b/c` 自动化套件
 - 零副作用 `GET /healthz` 与纯只读鉴权 `GET /v1/health` 端点及优雅关停接线
 - 机器生成台账（`governance/decisions.toml` + `scripts/gen_ledger.py` → `docs/generated-ledger.md` & `reports/generated-ledger.json`）、`pending_recheck = 0`、`open_pr_records = 0`，并接入 CI `ledger-drift-check` / `V123` / `check_rustsec_gate` / 迁移校验和门禁

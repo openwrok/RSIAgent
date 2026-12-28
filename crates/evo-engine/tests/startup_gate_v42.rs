@@ -1747,35 +1747,35 @@ const REPEATED_ROW: &str = "CREATE TABLE ledger AS SELECT * FROM _sqlx_migration
      DROP TABLE _sqlx_migrations; ALTER TABLE ledger RENAME TO _sqlx_migrations;\
      INSERT INTO _sqlx_migrations SELECT * FROM _sqlx_migrations WHERE version=1;";
 
-/// The same, with the second row for the later version 9.
+/// The same, with the second row for the later version 11.
 const REPEATED_LATER_ROW: &str = "CREATE TABLE ledger AS SELECT * FROM _sqlx_migrations;\
      DROP TABLE _sqlx_migrations; ALTER TABLE ledger RENAME TO _sqlx_migrations;\
-     INSERT INTO _sqlx_migrations SELECT * FROM _sqlx_migrations WHERE version=9;";
+     INSERT INTO _sqlx_migrations SELECT * FROM _sqlx_migrations WHERE version=11;";
 
-/// The ledger rebuilt without column types, with version 9 held as the REAL 9.0.
-const REAL_NINE: &str = "CREATE TABLE ledger(version,description,installed_on,success,checksum,execution_time);\
+/// The ledger rebuilt without column types, with version 11 held as the REAL 11.0.
+const REAL_ELEVEN: &str = "CREATE TABLE ledger(version,description,installed_on,success,checksum,execution_time);\
      INSERT INTO ledger SELECT * FROM _sqlx_migrations; DROP TABLE _sqlx_migrations;\
      ALTER TABLE ledger RENAME TO _sqlx_migrations;\
-     UPDATE _sqlx_migrations SET version=9.0 WHERE version=9;";
+     UPDATE _sqlx_migrations SET version=11.0 WHERE version=11;";
 
 #[tokio::test]
 async fn a_newer_migration_is_tolerated_in_the_anchor_only() {
     let fixture = Fixture::new().await;
     for (name, newest) in [
-        ("nine", 9),
-        ("to-ten", 10),
-        ("to-eleven", 11),
+        ("eleven", 11),
+        ("to-twelve", 12),
         ("to-thirteen", 13),
+        ("to-fifteen", 15),
     ] {
         let anchor = fixture.independent_anchor(name);
-        for version in 9..=newest {
+        for version in 11..=newest {
             add_migration(&anchor, &version.to_string(), "1");
         }
         let decision = fixture.with_anchor(&anchor).evaluate().await.unwrap();
         assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
     }
     // The same ledger is refused in the directory being verified.
-    for version in 9..=13 {
+    for version in 11..=15 {
         add_migration(&fixture.data, &version.to_string(), "1");
     }
     expect_quarantine(
@@ -1832,7 +1832,7 @@ async fn a_newer_anchor_is_still_compared() {
     ];
     for (name, change, needle) in facts {
         let anchor = fixture.independent_anchor(name);
-        add_migration(&anchor, "9", "1");
+        add_migration(&anchor, "11", "1");
         sql(&anchor, change);
         expect_quarantine(&fixture.with_anchor(&anchor), &fixture.restored, needle).await;
     }
@@ -1844,33 +1844,33 @@ async fn a_newer_anchor_stays_bounded() {
     // (name, added (version, success) rows, further change)
     type Ledger<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
     let ledgers: [Ledger; 13] = [
-        ("unsuccessful", &[("9", "0")], ""),
+        ("unsuccessful", &[("11", "0")], ""),
         ("number-three", &[("3", "1")], ""),
-        ("success-two", &[("9", "2")], ""),
+        ("success-two", &[("11", "2")], ""),
         ("number-zero", &[("0", "1")], ""),
         ("number-minus-one", &[("-1", "1")], ""),
-        ("ten-without-nine", &[("10", "1")], ""),
-        ("nine-eleven", &[("9", "1"), ("11", "1")], ""),
+        ("twelve-without-eleven", &[("12", "1")], ""),
+        ("eleven-thirteen", &[("11", "1"), ("13", "1")], ""),
         (
-            "hole-at-eleven",
-            &[("9", "1"), ("10", "1"), ("12", "1")],
+            "hole-at-thirteen",
+            &[("11", "1"), ("12", "1"), ("14", "1")],
             "",
         ),
-        ("repeated-row", &[("9", "1")], REPEATED_ROW),
-        ("nine-nine", &[("9", "1")], REPEATED_LATER_ROW),
+        ("repeated-row", &[("11", "1")], REPEATED_ROW),
+        ("eleven-eleven", &[("11", "1")], REPEATED_LATER_ROW),
         (
-            "nine-nine-ten",
-            &[("9", "1"), ("10", "1")],
+            "eleven-eleven-twelve",
+            &[("11", "1"), ("12", "1")],
             REPEATED_LATER_ROW,
         ),
         (
             "changed-checksum",
-            &[("9", "1")],
+            &[("11", "1")],
             "UPDATE _sqlx_migrations SET checksum=zeroblob(48) WHERE version=2",
         ),
         (
             "missing-known",
-            &[("9", "1")],
+            &[("11", "1")],
             "DELETE FROM _sqlx_migrations WHERE version=5",
         ),
     ];
@@ -1891,7 +1891,7 @@ async fn a_newer_anchor_stays_bounded() {
     }
     // An index redeclared over another column fails the integrity check.
     let anchor = fixture.independent_anchor("integrity");
-    add_migration(&anchor, "9", "1");
+    add_migration(&anchor, "11", "1");
     sql(
         &anchor,
         "CREATE TABLE later_bad(a,b); CREATE INDEX later_bad_i ON later_bad(a);\
@@ -1924,77 +1924,77 @@ async fn the_script_and_the_gate_agree_on_migration_ledgers() {
     let row = |version: &str, success: &str| {
         format!("{ROW}({version},'synthetic',{success},zeroblob(48),0);")
     };
-    let after_nine = |change: &str| row("9", "1") + change;
+    let after_eleven = |change: &str| row("11", "1") + change;
     // (name, SQL, accepted as strict, accepted as anchor)
     let samples: Vec<(&str, String, bool, bool)> = vec![
         ("unchanged", String::new(), true, true),
-        ("9", row("9", "1"), false, true),
-        ("9,10", row("9", "1") + &row("10", "1"), false, true),
-        ("10 only", row("10", "1"), false, false),
-        ("11", row("11", "1"), false, false),
-        ("9,11", row("9", "1") + &row("11", "1"), false, false),
+        ("11", row("11", "1"), false, true),
+        ("11,12", row("11", "1") + &row("12", "1"), false, true),
+        ("12 only", row("12", "1"), false, false),
+        ("13", row("13", "1"), false, false),
+        ("11,13", row("11", "1") + &row("13", "1"), false, false),
         (
-            "9,10,11",
-            row("9", "1") + &row("10", "1") + &row("11", "1"),
+            "11,12,13",
+            row("11", "1") + &row("12", "1") + &row("13", "1"),
             false,
             true,
         ),
         (
-            "9..13",
-            (9..=13).map(|v| row(&v.to_string(), "1")).collect(),
+            "11..15",
+            (11..=15).map(|v| row(&v.to_string(), "1")).collect(),
             false,
             true,
         ),
         (
-            "9,10,12",
-            row("9", "1") + &row("10", "1") + &row("12", "1"),
+            "11,12,14",
+            row("11", "1") + &row("12", "1") + &row("14", "1"),
             false,
             false,
         ),
         ("repeated row", REPEATED_ROW.into(), false, false),
-        ("9, repeated row", after_nine(REPEATED_ROW), false, false),
-        ("9,9", after_nine(REPEATED_LATER_ROW), false, false),
+        ("11, repeated row", after_eleven(REPEATED_ROW), false, false),
+        ("11,11", after_eleven(REPEATED_LATER_ROW), false, false),
         (
-            "9,9,10",
-            row("9", "1") + &row("10", "1") + REPEATED_LATER_ROW,
+            "11,11,12",
+            row("11", "1") + &row("12", "1") + REPEATED_LATER_ROW,
             false,
             false,
         ),
-        ("9 as REAL", after_nine(REAL_NINE), false, false),
+        ("11 as REAL", after_eleven(REAL_ELEVEN), false, false),
         ("-1", row("-1", "1"), false, false),
         ("0", row("0", "1"), false, false),
         ("3", row("3", "1"), false, false),
-        ("8.5", row("8.5", "1"), false, false),
+        ("10.5", row("10.5", "1"), false, false),
         ("text version", row("'later'", "1"), false, false),
-        ("9 failed", row("9", "0"), false, false),
-        ("9 success=2", row("9", "2"), false, false),
+        ("11 failed", row("11", "0"), false, false),
+        ("11 success=2", row("11", "2"), false, false),
         (
             "checksum of 2",
-            after_nine("UPDATE _sqlx_migrations SET checksum=zeroblob(48) WHERE version=2;"),
+            after_eleven("UPDATE _sqlx_migrations SET checksum=zeroblob(48) WHERE version=2;"),
             false,
             false,
         ),
         (
             "1 missing",
-            after_nine("DELETE FROM _sqlx_migrations WHERE version=1;"),
+            after_eleven("DELETE FROM _sqlx_migrations WHERE version=1;"),
             false,
             false,
         ),
         (
             "5 missing",
-            after_nine("DELETE FROM _sqlx_migrations WHERE version=5;"),
+            after_eleven("DELETE FROM _sqlx_migrations WHERE version=5;"),
             false,
             false,
         ),
         (
-            "8 missing, nothing added",
-            "DELETE FROM _sqlx_migrations WHERE version=8;".into(),
+            "10 missing, nothing added",
+            "DELETE FROM _sqlx_migrations WHERE version=10;".into(),
             false,
             false,
         ),
         (
-            "8 missing",
-            after_nine("DELETE FROM _sqlx_migrations WHERE version=8;"),
+            "10 missing",
+            after_eleven("DELETE FROM _sqlx_migrations WHERE version=10;"),
             false,
             false,
         ),
@@ -2087,7 +2087,7 @@ fn the_relaxed_anchor_reader_has_a_single_caller() {
 async fn a_backup_source_with_a_newer_migration_is_still_refused() {
     let fixture = Fixture::new().await;
     let store = Store::open(&fixture.live).await.unwrap();
-    for version in 9..=13 {
+    for version in 11..=15 {
         add_migration(&fixture.live, &version.to_string(), "1");
     }
     let name = BackupName::parse("after").unwrap();
@@ -2219,7 +2219,7 @@ async fn a_direct_backup_with_level_zero_watermark_restores_against_a_newer_anch
             None
         };
         store.close().await;
-        for version in ["9", "10", "11"] {
+        for version in ["11", "12", "13"] {
             add_migration(&live, version, "1");
         }
 

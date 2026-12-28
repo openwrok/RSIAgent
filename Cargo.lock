@@ -549,6 +549,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "evo-bridge"
+version = "0.2.0"
+
+[[package]]
 name = "evo-core"
 version = "0.2.0"
 dependencies = [
@@ -615,6 +619,10 @@ dependencies = [
  "tokio-util",
  "tracing",
 ]
+
+[[package]]
+name = "evo-mcp-schema"
+version = "0.2.0"
 
 [[package]]
 name = "evo-storage"
@@ -1831,6 +1839,10 @@ dependencies = [
  "tokio-util",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "rsia-checkpoint"
+version = "0.2.0"
 
 [[package]]
 name = "rusqlite"

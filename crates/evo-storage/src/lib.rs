@@ -36,14 +36,18 @@ use std::os::unix::fs::MetadataExt as _;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 
+/// `false` while the Phase-2 migrations are drafts whose bytes may still change.
+/// A database written by such a build may be refused by a later one.
+pub const PLAN2_MIGRATIONS_FROZEN: bool = false;
+
 /// Frozen Phase-1 SQL migration SHA-256 digests computed directly from the
 /// compile-time embedded migration bytes (plan2:D-78).
 ///
-/// Exact 7 files (`0001`, `0002`, `0004`, `0005`, `0006`, `0007`, `0008`);
-/// `0003` is a historical gap and never synthesized; Phase-2 `0009` is absent
-/// in Stage A-0a. Zero runtime filesystem I/O.
+/// Exact 9 files (`0001`, `0002`, `0004` to `0010`); `0003` is a historical gap
+/// and never synthesized. `0009` and `0010` are drafts, see `PLAN2_MIGRATIONS_FROZEN`.
+/// Zero runtime filesystem I/O.
 pub fn schema_digests() -> std::collections::BTreeMap<String, String> {
-    const FROZEN_MIGRATIONS: [(&str, &[u8]); 7] = [
+    const FROZEN_MIGRATIONS: [(&str, &[u8]); 9] = [
         (
             "0001_runtime.sql",
             include_bytes!("../migrations/0001_runtime.sql"),
@@ -71,6 +75,14 @@ pub fn schema_digests() -> std::collections::BTreeMap<String, String> {
         (
             "0008_root_stage_plan.sql",
             include_bytes!("../migrations/0008_root_stage_plan.sql"),
+        ),
+        (
+            "0009_memory_substrate.sql",
+            include_bytes!("../migrations/0009_memory_substrate.sql"),
+        ),
+        (
+            "0010_model_routing.sql",
+            include_bytes!("../migrations/0010_model_routing.sql"),
         ),
     ];
     FROZEN_MIGRATIONS
@@ -7668,7 +7680,7 @@ mod current_host_raw_tests {
     }
 
     #[test]
-    fn schema_digests_match_exact_seven_frozen_migrations_on_disk() {
+    fn schema_digests_match_exact_nine_migrations_on_disk() {
         let digests = schema_digests();
         let migrations_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
         let mut on_disk = std::collections::BTreeMap::new();
@@ -7680,11 +7692,11 @@ mod current_host_raw_tests {
                 on_disk.insert(name, hash(&bytes));
             }
         }
-        assert_eq!(digests.len(), 7);
+        assert_eq!(digests.len(), 9);
         assert!(
             digests
                 .keys()
-                .all(|k| !k.starts_with("0003") && !k.starts_with("0009"))
+                .all(|k| !k.starts_with("0003") && !k.starts_with("0011"))
         );
         assert_eq!(digests, on_disk);
     }

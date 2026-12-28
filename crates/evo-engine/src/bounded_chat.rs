@@ -1,0 +1,138 @@
+//! The one bounded, non-streaming chat call shared by engine transports.
+//!
+//! Only sending code lives here: a registration that pins this file pins how a
+//! request leaves the process and how its response is accepted and priced
+//! (plan2:D-124).
+use evo_core::{Error, Result, identifier};
+use serde_json::Value;
+
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) struct BoundedChatCall<'a> {
+    pub endpoint: &'a str,
+    pub credential: &'a str,
+    pub wire: &'a [u8],
+    pub timeout_ms: u64,
+    pub expected_model: &'a str,
+    pub input_micros_per_million_tokens: u64,
+    pub output_micros_per_million_tokens: u64,
+}
+
+pub(crate) struct BoundedChatResponse {
+    pub id: String,
+    pub output: String,
+    pub usage: Value,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub actual_cost_micros: i64,
+    pub body: String,
+}
+
+pub(crate) fn append_bounded_body(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<()> {
+    if body
+        .len()
+        .checked_add(chunk.len())
+        .is_none_or(|n| n > limit)
+    {
+        return Err(Error::Conflict(
+            "response body exceeds bound; capture incomplete".into(),
+        ));
+    }
+    body.try_reserve(chunk.len()).map_err(|_| Error::Internal)?;
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
+pub(crate) fn bounded_chat_request(
+    endpoint: &str,
+    credential: &str,
+    wire: &[u8],
+    timeout_ms: u64,
+) -> Result<reqwest::Request> {
+    let mut request = reqwest::Request::new(
+        reqwest::Method::POST,
+        reqwest::Url::parse(endpoint).map_err(|_| Error::Forbidden)?,
+    );
+    request.headers_mut().insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    let mut authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {credential}"))
+        .map_err(|_| Error::Forbidden)?;
+    authorization.set_sensitive(true);
+    request
+        .headers_mut()
+        .insert(reqwest::header::AUTHORIZATION, authorization);
+    *request.body_mut() = Some(wire.to_vec().into());
+    *request.timeout_mut() = Some(std::time::Duration::from_millis(timeout_ms));
+    Ok(request)
+}
+
+pub(crate) async fn send_bounded_chat(call: BoundedChatCall<'_>) -> Result<BoundedChatResponse> {
+    let request = bounded_chat_request(call.endpoint, call.credential, call.wire, call.timeout_ms)?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| Error::Internal)?;
+    let mut response = client.execute(request).await.map_err(|_| Error::Internal)?;
+    if !response.status().is_success() {
+        return Err(Error::Conflict(
+            "registered provider rejected request; usage unresolved".into(),
+        ));
+    }
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(Error::Conflict(
+            "provider response exceeds capture bound; usage unresolved".into(),
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| Error::Conflict("provider body interrupted; usage unresolved".into()))?
+    {
+        append_bounded_body(&mut body, &chunk, MAX_RESPONSE_BYTES)?;
+    }
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|_| Error::Conflict("provider response unreadable; usage unresolved".into()))?;
+    let id = value["id"].as_str().ok_or(Error::Internal)?.to_string();
+    identifier(&id)?;
+    let actual_model = value["model"].as_str().ok_or(Error::Internal)?;
+    if actual_model != call.expected_model {
+        return Err(Error::Conflict(
+            "provider actual model differs; retain unknown usage".into(),
+        ));
+    }
+    let output = value["choices"][0]["message"]["content"]
+        .as_str()
+        .ok_or(Error::Internal)?
+        .to_string();
+    evo_core::text(&output, "actual provider output", 256 * 1024)?;
+    let input = value["usage"]["prompt_tokens"]
+        .as_u64()
+        .ok_or(Error::Internal)?;
+    let out = value["usage"]["completion_tokens"]
+        .as_u64()
+        .ok_or(Error::Internal)?;
+    let micros = u128::from(input)
+        .checked_mul(u128::from(call.input_micros_per_million_tokens))
+        .and_then(|n| {
+            n.checked_add(u128::from(out) * u128::from(call.output_micros_per_million_tokens))
+        })
+        .and_then(|n| n.checked_add(999_999))
+        .ok_or(Error::Budget)?
+        / 1_000_000;
+    let actual_cost_micros = i64::try_from(micros).map_err(|_| Error::Budget)?;
+    Ok(BoundedChatResponse {
+        id,
+        output,
+        usage: value["usage"].clone(),
+        input_tokens: input,
+        output_tokens: out,
+        actual_cost_micros,
+        body: String::from_utf8(body).map_err(|_| Error::Internal)?,
+    })
+}

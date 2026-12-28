@@ -35,7 +35,7 @@ def _make_fixture_repo(
     if include_default_artifact:
         (root / "reports/longitudinal").mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / "reports/longitudinal/README.md", root / "reports/longitudinal/README.md")
-    for member in v123.EXPECTED_WORKSPACE_MEMBERS:
+    for member in v123.workspace_members(REPO_ROOT):
         dst = root / member
         dst.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / member / "Cargo.toml", dst / "Cargo.toml")

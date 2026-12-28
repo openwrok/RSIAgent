@@ -15,7 +15,7 @@ use std::{cell::Cell, collections::BTreeMap, fmt};
 
 pub const GENERATOR_VERSION: &str = "config_precedence_generator.v1";
 pub const RESOLVER_VERSION: &str = "config_precedence_resolver.v1";
-pub const SOURCE_FRAME_VERSION: &str = "rsia.config_precedence.source_frame.v1";
+pub const SOURCE_FRAME_VERSION: &str = "rsia.config_precedence.source_frame.v2";
 pub const TASK_COUNT: usize = 180;
 pub const CLUSTER_COUNT: usize = 30;
 pub const MAX_DOCUMENT_BYTES: usize = 65_536;
@@ -746,27 +746,7 @@ struct SourceMember {
     path: &'static str,
     raw: &'static str,
 }
-const SOURCE_MEMBERS: [SourceMember; 17] = [
-    SourceMember {
-        path: "Cargo.lock",
-        raw: include_str!("../../../../Cargo.lock"),
-    },
-    SourceMember {
-        path: "Cargo.toml",
-        raw: include_str!("../../../../Cargo.toml"),
-    },
-    SourceMember {
-        path: "apps/rsia/Cargo.toml",
-        raw: include_str!("../../../../apps/rsia/Cargo.toml"),
-    },
-    SourceMember {
-        path: "crates/evo-core/Cargo.toml",
-        raw: include_str!("../../Cargo.toml"),
-    },
-    SourceMember {
-        path: "crates/evo-core/src/evaluation.rs",
-        raw: include_str!("../evaluation.rs"),
-    },
+const SOURCE_MEMBERS: [SourceMember; 3] = [
     SourceMember {
         path: "crates/evo-core/src/evaluation/config_precedence_generator.rs",
         raw: include_str!("config_precedence_generator.rs"),
@@ -776,44 +756,8 @@ const SOURCE_MEMBERS: [SourceMember; 17] = [
         raw: include_str!("config_precedence_oracle.rs"),
     },
     SourceMember {
-        path: "crates/evo-core/src/holdout.rs",
-        raw: include_str!("../holdout.rs"),
-    },
-    SourceMember {
-        path: "crates/evo-core/src/lib.rs",
-        raw: include_str!("../lib.rs"),
-    },
-    SourceMember {
-        path: "crates/evo-engine/Cargo.toml",
-        raw: include_str!("../../../evo-engine/Cargo.toml"),
-    },
-    SourceMember {
-        path: "crates/evo-engine/src/hosts.rs",
-        raw: include_str!("../../../evo-engine/src/hosts.rs"),
-    },
-    SourceMember {
-        path: "crates/evo-http/Cargo.toml",
-        raw: include_str!("../../../evo-http/Cargo.toml"),
-    },
-    SourceMember {
-        path: "crates/evo-mcp/Cargo.toml",
-        raw: include_str!("../../../evo-mcp/Cargo.toml"),
-    },
-    SourceMember {
-        path: "crates/evo-storage/Cargo.toml",
-        raw: include_str!("../../../evo-storage/Cargo.toml"),
-    },
-    SourceMember {
-        path: "crates/evo-storage/build.rs",
-        raw: include_str!("../../../evo-storage/build.rs"),
-    },
-    SourceMember {
-        path: "crates/evo-storage/src/lib.rs",
-        raw: include_str!("../../../evo-storage/src/lib.rs"),
-    },
-    SourceMember {
-        path: "rust-toolchain.toml",
-        raw: include_str!("../../../../rust-toolchain.toml"),
+        path: "crates/evo-engine/src/config_precedence_target.rs",
+        raw: include_str!("../../../evo-engine/src/config_precedence_target.rs"),
     },
 ];
 fn add(a: usize, b: usize) -> Result<usize> {
@@ -824,7 +768,10 @@ fn decimal_len(n: usize) -> usize {
     n.to_string().len()
 }
 fn frame_len(role: &str) -> Result<usize> {
-    let mut len = add(add(SOURCE_FRAME_VERSION.len(), role.len())?, 5)?;
+    let mut len = add(
+        add(SOURCE_FRAME_VERSION.len(), role.len())?,
+        add(decimal_len(SOURCE_MEMBERS.len()), 3)?,
+    )?;
     for m in &SOURCE_MEMBERS {
         len = add(
             len,
@@ -841,7 +788,12 @@ fn source_frame(role: &str) -> Result<String> {
     let len = frame_len(role)?;
     let mut frame = String::with_capacity(len);
     use fmt::Write as _;
-    writeln!(frame, "{SOURCE_FRAME_VERSION}\n{role}\n17").map_err(|_| Error::Internal)?;
+    writeln!(
+        frame,
+        "{SOURCE_FRAME_VERSION}\n{role}\n{}",
+        SOURCE_MEMBERS.len()
+    )
+    .map_err(|_| Error::Internal)?;
     for m in &SOURCE_MEMBERS {
         writeln!(
             frame,
@@ -1332,7 +1284,7 @@ mod tests {
     fn source_and_material_capacity_ledger_is_complete() {
         let (p, m) = build_descriptive_catalog().unwrap();
         let ledger = LAST_FACTORY_LEDGER.with(|last| last.borrow().as_ref().copied().unwrap());
-        assert_eq!(ledger.source_members, 17);
+        assert_eq!(ledger.source_members, 3);
         assert_eq!(ledger.tasks, 180);
         assert_eq!(ledger.anchors, 9);
         assert_eq!(

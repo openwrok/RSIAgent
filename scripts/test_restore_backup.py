@@ -32,7 +32,7 @@ from scripts import restore_backup as restore
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/restore_backup.py"
 MIGRATIONS = ROOT / "crates/evo-storage/migrations"
-CURRENT = [1, 2, 4, 5, 6, 7, 8]
+CURRENT = [1, 2, 4, 5, 6, 7, 8, 9, 10]
 # The descriptions sqlx 0.8.6 derives from the current file names.
 DESCRIPTIONS = {
     1: "runtime",
@@ -42,6 +42,8 @@ DESCRIPTIONS = {
     6: "revoke cleanup",
     7: "formal parent kind",
     8: "root stage plan",
+    9: "memory substrate",
+    10: "model routing",
 }
 # sqlx-sqlite 0.8.6 `ensure_migrations_table`.
 LEDGER_DDL = """
@@ -332,10 +334,12 @@ class Scenario:
 
 class PrefixRuleTests(unittest.TestCase):
     def test_only_the_current_set_or_a_prefix_through_0005_is_restorable(self):
-        self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7, 8]), [])
-        self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7]), [8])
-        self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6]), [7, 8])
-        self.assertEqual(restore.missing_migrations([1, 2, 4, 5]), [6, 7, 8])
+        self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7, 8, 9, 10]), [])
+        self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7, 8, 9]), [10])
+        self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7, 8]), [9, 10])
+        self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6, 7]), [8, 9, 10])
+        self.assertEqual(restore.missing_migrations([1, 2, 4, 5, 6]), [7, 8, 9, 10])
+        self.assertEqual(restore.missing_migrations([1, 2, 4, 5]), [6, 7, 8, 9, 10])
         for versions in ([1, 2, 4], [1, 2], [1]):
             with self.assertRaisesRegex(restore.IsolationError, r"^backup predates the root budget ledger \(0005\); protected facts cannot be verified$"):
                 restore.missing_migrations(versions)
@@ -440,7 +444,7 @@ class RestoreTests(unittest.TestCase):
         backup = scenario.backup()
         anchor = scenario.anchor()
         dest, result = scenario.restore(backup, anchor)
-        self.assert_restored(dest, result, 0, "7,8")
+        self.assert_restored(dest, result, 0, "7,8,9,10")
         self.assertEqual(sorted(path.name for path in dest.iterdir()), ["restore.json", "restore.migrations.json", "rsia.sqlite3"])
         record = (dest / "restore.migrations.json").read_text()
         self.assertTrue(record.endswith("\n"))
@@ -452,6 +456,8 @@ class RestoreTests(unittest.TestCase):
                 "applied": [
                     {"version": 7, "checksum_sha384": hashlib.sha384(migration_file(7).read_bytes()).hexdigest()},
                     {"version": 8, "checksum_sha384": hashlib.sha384(migration_file(8).read_bytes()).hexdigest()},
+                    {"version": 9, "checksum_sha384": hashlib.sha384(migration_file(9).read_bytes()).hexdigest()},
+                    {"version": 10, "checksum_sha384": hashlib.sha384(migration_file(10).read_bytes()).hexdigest()},
                 ],
                 "current_versions": CURRENT,
             },
@@ -502,11 +508,13 @@ class RestoreTests(unittest.TestCase):
         }
         delta = scenario.delta(backup, [event], (base_seq + 1, latest_digest))
         dest, result = scenario.restore(backup, anchor, delta=delta)
-        self.assert_restored(dest, result, 1, "6,7,8")
+        self.assert_restored(dest, result, 1, "6,7,8,9,10")
         self.assertEqual(json.loads((dest / "restore.migrations.json").read_text())["applied"], [
             {"version": 6, "checksum_sha384": hashlib.sha384(migration_file(6).read_bytes()).hexdigest()},
             {"version": 7, "checksum_sha384": hashlib.sha384(migration_file(7).read_bytes()).hexdigest()},
             {"version": 8, "checksum_sha384": hashlib.sha384(migration_file(8).read_bytes()).hexdigest()},
+            {"version": 9, "checksum_sha384": hashlib.sha384(migration_file(9).read_bytes()).hexdigest()},
+            {"version": 10, "checksum_sha384": hashlib.sha384(migration_file(10).read_bytes()).hexdigest()},
         ])
         con = sqlite3.connect(dest / "rsia.sqlite3")
         self.assertEqual(con.execute("SELECT version FROM _sqlx_migrations ORDER BY version").fetchall(), [(v,) for v in CURRENT])
@@ -598,7 +606,7 @@ class RestoreTests(unittest.TestCase):
         self.assert_isolated(scenario, dest, result, "database migration checksums differ from current code")
         # the same backup against an upgraded anchor is restorable
         dest, result = scenario.restore(backup, scenario.anchor(), "restored-current-anchor")
-        self.assert_restored(dest, result, 0, "7,8")
+        self.assert_restored(dest, result, 0, "7,8,9,10")
 
     def test_a_migration_that_fails_on_the_copy_is_isolated(self):
         scenario = Scenario(self, [1, 2, 4, 5, 6])
@@ -1572,7 +1580,7 @@ raise SystemExit(code)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
         lines = result.stdout.splitlines()
-        self.assertEqual(lines[0], "RESTORE_OK events=0 migrations_applied=7,8")
+        self.assertEqual(lines[0], "RESTORE_OK events=0 migrations_applied=7,8,9,10")
         self.assertEqual(len(lines), 2)
         self.assertTrue(lines[1].startswith("AG157_PY_SQLITE_V1 "))
         observed = json.loads(lines[1].split(" ", 1)[1])
@@ -1592,14 +1600,14 @@ raise SystemExit(code)
     def test_restore_receipt_and_migration_side_record_are_0600(self):
         scenario, backup, anchor = self._healthy([1, 2, 4, 5, 6])
         dest, result = scenario.restore(backup, anchor, "receipts-private")
-        RestoreTests.assert_restored(self, dest, result, 0, "7,8")
+        RestoreTests.assert_restored(self, dest, result, 0, "7,8,9,10")
         receipt = json.loads((dest / "restore.json").read_text())
         side = json.loads((dest / "restore.migrations.json").read_text())
         self.assertEqual(receipt["schema_version"], "rsia.restore_receipt.v2")
         self.assertEqual(side["schema"], "rsia.restore_migrations.v1")
         self.assertEqual(side["source_versions"], [1, 2, 4, 5, 6])
         self.assertEqual(side["current_versions"], CURRENT)
-        self.assertEqual([x["version"] for x in side["applied"]], [7, 8])
+        self.assertEqual([x["version"] for x in side["applied"]], [7, 8, 9, 10])
         self.assertEqual((dest / "restore.json").stat().st_mode & 0o777, 0o600)
         self.assertEqual((dest / "restore.migrations.json").stat().st_mode & 0o777, 0o600)
 
@@ -1659,7 +1667,7 @@ VALUES('scope','call','legacy-a','optimization',{seq},'{self.PLAN_DIGEST}',NULL,
         scenario = Scenario(self, [1, 2, 4, 5, 6, 7])
         backup = scenario.backup()
         dest, result = scenario.restore(backup, scenario.anchor())
-        RestoreTests.assert_restored(self, dest, result, 0, "8")
+        RestoreTests.assert_restored(self, dest, result, 0, "8,9,10")
         con = sqlite3.connect(dest / "rsia.sqlite3")
         rows = dict(
             (version, bytes(checksum))
@@ -1667,12 +1675,12 @@ VALUES('scope','call','legacy-a','optimization',{seq},'{self.PLAN_DIGEST}',NULL,
         )
         con.close()
         self.assertEqual(sorted(rows), CURRENT)
-        for version in [1, 2, 4, 5, 6, 7, 8]:
+        for version in [1, 2, 4, 5, 6, 7, 8, 9, 10]:
             self.assertEqual(rows[version], hashlib.sha384(migration_file(version).read_bytes()).digest())
         side = json.loads((dest / "restore.migrations.json").read_text())
         self.assertEqual(side["source_versions"], [1, 2, 4, 5, 6, 7])
         self.assertEqual(side["current_versions"], CURRENT)
-        self.assertEqual([entry["version"] for entry in side["applied"]], [8])
+        self.assertEqual([entry["version"] for entry in side["applied"]], [8, 9, 10])
 
     def test_restore_keeps_binding_sequence_and_full_preimages(self):
         scenario = Scenario(self, CURRENT)
@@ -1742,7 +1750,7 @@ VALUES('scope','call','legacy-a','optimization',{seq},'{self.PLAN_DIGEST}',NULL,
         scenario = Scenario(self, [1, 2, 4, 5, 6, 7])
         backup = scenario.backup()
         dest, result = scenario.restore(backup, scenario.anchor())
-        RestoreTests.assert_restored(self, dest, result, 0, "8")
+        RestoreTests.assert_restored(self, dest, result, 0, "8,9,10")
         con = sqlite3.connect(dest / "rsia.sqlite3")
         self.assertEqual(
             con.execute("SELECT count(*) FROM root_budget_stage_plan_bindings").fetchone(),
@@ -1766,11 +1774,11 @@ class TrustedRevocationSourceTests(unittest.TestCase):
     """A0A-15: a control plane upgraded past this script stays a revocation source only.
 
     It may carry later migrations after the compiled set, numbered without a gap.
-    Versions from 9 up are software stand-ins; those files do not exist yet."""
+    Versions from 11 up are software stand-ins; those files do not exist yet."""
 
     CHECKSUMS = "database migration checksums differ from current code"
     FACT_CHANGED = "consumed query/alpha/dispatch/accounting facts changed; make a fresh backup"
-    LATER = (9, 10, 11)
+    LATER = (11, 12, 13)
 
     def upgraded(self, scenario, name="upgraded", later=LATER):
         anchor = scenario.anchor(name)
@@ -1828,8 +1836,8 @@ class TrustedRevocationSourceTests(unittest.TestCase):
         dest, result = scenario.restore(backup, anchor, delta=scenario.delta(current))
         RestoreTests.assert_isolated(self, scenario, dest, result, NOT_A_PREFIX)
 
-    def test_a_changed_checksum_among_the_seven_is_refused(self):
-        self.assertEqual(len(CURRENT), 7)
+    def test_a_changed_checksum_among_the_current_set_is_refused(self):
+        self.assertEqual(len(CURRENT), 9)
         scenario = Scenario(self, CURRENT)
         backup = scenario.backup()
         for version in CURRENT:
@@ -1845,10 +1853,10 @@ class TrustedRevocationSourceTests(unittest.TestCase):
         for name, sql in (
             ("missing-1", "DELETE FROM _sqlx_migrations WHERE version=1"),
             ("missing-5", "DELETE FROM _sqlx_migrations WHERE version=5"),
-            ("missing", "DELETE FROM _sqlx_migrations WHERE version=8"),
-            ("unsuccessful-known", "UPDATE _sqlx_migrations SET success=2 WHERE version=8"),
-            ("unsuccessful-later", "UPDATE _sqlx_migrations SET success=0 WHERE version=10"),
-            ("success-two", "UPDATE _sqlx_migrations SET success=2 WHERE version=9"),
+            ("missing", "DELETE FROM _sqlx_migrations WHERE version=10"),
+            ("unsuccessful-known", "UPDATE _sqlx_migrations SET success=2 WHERE version=10"),
+            ("unsuccessful-later", "UPDATE _sqlx_migrations SET success=0 WHERE version=12"),
+            ("success-two", "UPDATE _sqlx_migrations SET success=2 WHERE version=11"),
         ):
             with self.subTest(name=name):
                 anchor = self.upgraded(scenario, name)
@@ -1859,7 +1867,7 @@ class TrustedRevocationSourceTests(unittest.TestCase):
     def test_any_gapless_run_of_later_migrations_is_accepted(self):
         scenario = Scenario(self, CURRENT)
         backup = scenario.backup()
-        for index, later in enumerate([(9,), (9, 10), (9, 10, 11), tuple(range(9, 14))]):
+        for index, later in enumerate([(11,), (11, 12), (11, 12, 13), tuple(range(11, 16))]):
             with self.subTest(later=later):
                 anchor = self.upgraded(scenario, f"run-{index}", later)
                 dest, result = scenario.restore(backup, anchor, f"restored-{index}")
@@ -1869,12 +1877,12 @@ class TrustedRevocationSourceTests(unittest.TestCase):
         scenario = Scenario(self, [1, 2, 4, 5, 6])
         backup = scenario.backup()
         dest, result = scenario.restore(backup, self.upgraded(scenario))
-        RestoreTests.assert_restored(self, dest, result, 0, "7,8")
+        RestoreTests.assert_restored(self, dest, result, 0, "7,8,9,10")
 
     def test_later_migrations_that_are_not_a_gapless_run_are_refused(self):
         scenario = Scenario(self, CURRENT)
         backup = scenario.backup()
-        cases = [(0,), (-1,), (3,), (8.5,), ("later",), (10,), (11,), (9, 11), (9, 10, 12)]
+        cases = [(0,), (-1,), (3,), (10.5,), ("later",), (12,), (13,), (11, 13), (11, 12, 14)]
         for index, later in enumerate(cases):
             with self.subTest(later=later):
                 anchor = self.upgraded(scenario, f"extra-{index}", later)
@@ -1933,17 +1941,17 @@ class TrustedRevocationSourceTests(unittest.TestCase):
     def test_a_later_version_that_is_not_an_integer_is_refused(self):
         scenario = Scenario(self, CURRENT)
         backup = scenario.backup()
-        anchor = self.upgraded(scenario, later=(9,))
+        anchor = self.upgraded(scenario, later=(11,))
         con = connect(anchor)
         # Rebuilt without column types, the ledger keeps 9.0 as a REAL.
         con.executescript(
             "CREATE TABLE ledger(version,description,installed_on,success,checksum,execution_time);"
             "INSERT INTO ledger SELECT * FROM _sqlx_migrations; DROP TABLE _sqlx_migrations;"
             "ALTER TABLE ledger RENAME TO _sqlx_migrations;"
-            "UPDATE _sqlx_migrations SET version=9.0 WHERE version=9;"
+            "UPDATE _sqlx_migrations SET version=11.0 WHERE version=11;"
         )
         self.assertEqual(
-            con.execute("SELECT typeof(version) FROM _sqlx_migrations WHERE version=9").fetchone(), ("real",)
+            con.execute("SELECT typeof(version) FROM _sqlx_migrations WHERE version=11").fetchone(), ("real",)
         )
         con.close()
         dest, result = scenario.restore(backup, anchor)

@@ -53,6 +53,13 @@ python3 scripts/check_support_scope.py --repo-root . --verify-git-ancestry HEAD
 cargo test -p evo-core --locked --test support_scope
 ```
 
+## Draft migrations
+
+While `PLAN2_MIGRATIONS_FROZEN` is `false`, do not use a build of this tree on real data.
+Every entry point that opens the database moves a phase-1 database to the draft migrations
+`0009` and `0010`, one way: the phase-1 kernel no longer opens it, and a later build
+whose draft has changed refuses it too. Only `rsia serve` warns about this, on stderr.
+
 ## Phase-2 plan pin
 
 `governance/plan2-manifest.json` pins the two private phase-2 plan documents by digest (plan2:D-91, plan2:A0A-14). It holds ids, digests, sizes, dates and a numeric account id, never text.

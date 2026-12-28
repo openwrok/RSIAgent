@@ -262,7 +262,7 @@ print(json.dumps({'control_utf8':case['control_utf8'],'holdout_utf8':case['holdo
     let worker = Context::new("n", "executor", Role::Worker).unwrap();
     let store = Store::open(&db_path).await.unwrap();
     let initial_catalog = legacy_catalog(&db_path);
-    assert_eq!(initial_catalog["tables"].as_array().unwrap().len(), 25);
+    assert_eq!(initial_catalog["tables"].as_array().unwrap().len(), 41);
     for (id, sha) in metadata["raw_object_sha256"].as_object().unwrap() {
         assert_eq!(&initial_catalog["raw_object_sha256"][id], sha);
     }

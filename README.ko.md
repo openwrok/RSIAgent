@@ -253,7 +253,7 @@ RSIAgent는 `default_local_single_tenant` 보장 티어 아래에서 엄격한 �
 **현재 트리에 구현된 항목 (Stage A-0a / `rsia-v1.0.1-kernel` 커널 완료):**
 
 - Workspace 크레이트 `evo-core`, `evo-storage`, `evo-engine`, `evo-mcp`, `evo-http` 및 `rsia` CLI(`serve` / `mcp` / `manage` / `review`)
-- 동결된 Phase-1 SQLite 스키마(`0001, 0002, 0004, 0005, 0006, 0007, 0008`; `0003` 없음, Phase-2 `0009` 없음), 단일 라이터 영속성, 안전한 읽기 전용 SQLite 검사, 단일 출처 관리 레지스트리, fail-closed 클록 및 복구 출처 게이트(`§7.2.3`), 전체 `CapacityItem` 범위 용량 계상 마감(가짜 프로듀서 0건)
+- 동결된 Phase-1 SQLite 스키마(`0001, 0002, 0004, 0005, 0006, 0007, 0008`; `0003` 없음; 트리에는 동결되지 않은 Phase-2 초안 `0009`, `0010`도 있음), 단일 라이터 영속성, 안전한 읽기 전용 SQLite 검사, 단일 출처 관리 레지스트리, fail-closed 클록 및 복구 출처 게이트(`§7.2.3`), 전체 `CapacityItem` 범위 용량 계상 마감(가짜 프로듀서 0건)
 - Phase-1 `Harness²` 메커니즘(`HS01` 선택 활성화 `development.probe_compose.{enable,disable}`, `HS02`, `HS03`, `HS04`, `HS07`, `HS08`)과 자동화된 `V121`, `V122.a–g`, 듀얼 트랙 Python + Rust `V123.a/b/c` 스위트
 - 부작용 없는 `GET /healthz` 및 인증된 쓰기 없는 `GET /v1/health`(정상 종료 드레인 포함)
 - 결정론적 기계 생성 원장(`governance/decisions.toml` + `scripts/gen_ledger.py` → `docs/generated-ledger.md` & `reports/generated-ledger.json`), `pending_recheck = 0`, `open_pr_records = 0`, 그리고 CI `ledger-drift-check` / `V123` / `check_rustsec_gate` / 마이그레이션 체크섬 게이트
