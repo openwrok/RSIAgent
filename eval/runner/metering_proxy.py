@@ -13,6 +13,7 @@ and plan2:LC-02a.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -20,6 +21,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import threading
@@ -34,6 +36,53 @@ DEFAULT_CANARY_PROBE_OUT_TOKENS = 2_000  # plan2:D-105, plan2:D-121
 DEFAULT_WALL_CLOCK_LIMIT_MS = 3_600_000  # plan2:RV-104 (provisional 60 min)
 DEFAULT_PILOT_INPUT_TOKEN_CAP = 3_000_000  # plan2:P0-6
 DEFAULT_PILOT_OUTPUT_TOKEN_CAP = 80_000  # plan2:P0-6
+MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_RESPONSE_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB
+CLIENT_SOCKET_TIMEOUT_SECS = 30.0
+
+ARM_RUN_SCHEMA = "rsia.arm_run.v1"
+CALL_UNIT_SCHEMA = "rsia.call_unit.v1"
+CALL_UNIT_KINDS = frozenset({"smoke", "canary", "golden_trace"})
+X_PLANE_BUDGET_LINES = frozenset(
+    {"B-01", "B-02", "B-03", "B-04", "B-05", "B-06", "B-07", "B-08", "B-09", "B-12"}
+)
+BUDGET_LINE_PARTS: Mapping[str, frozenset[str]] = {
+    "B-01": frozenset({"smoke", "pilot", "canary", "main"}),
+    "B-02": frozenset({"a0b", "m2"}),
+    "B-03": frozenset(),
+    "B-04": frozenset(),
+    "B-05": frozenset(),
+    "B-06": frozenset(),
+    "B-07": frozenset({"canary", "arms"}),
+    "B-08": frozenset(),
+    "B-09": frozenset({"canary", "arms"}),
+    "B-12": frozenset({"smoke", "pilot", "canary", "main"}),
+}
+ARM_RUN_BUDGET_LINES = frozenset({"B-01", "B-06", "B-07", "B-08", "B-09", "B-12"})
+ARM_RUN_ALLOWED_PARTS = frozenset({"pilot", "main", "arms"})
+SMOKE_ALLOWED_LINE_PARTS: frozenset[tuple[str, str | None]] = frozenset(
+    {
+        ("B-01", "smoke"),
+        ("B-12", "smoke"),
+        ("B-02", "a0b"),
+        ("B-02", "m2"),
+        ("B-03", None),
+        ("B-04", None),
+    }
+)
+CANARY_ALLOWED_LINE_PARTS: frozenset[tuple[str, str | None]] = frozenset(
+    {
+        ("B-01", "canary"),
+        ("B-12", "canary"),
+        ("B-07", "canary"),
+        ("B-09", "canary"),
+    }
+)
+GOLDEN_TRACE_ALLOWED_LINE_PARTS: frozenset[tuple[str, str | None]] = frozenset(
+    {
+        ("B-05", None),
+    }
+)
 
 OUTPUT_CAP_KEYS = ("max_tokens", "max_output_tokens", "max_completion_tokens")
 VALID_PARTS = frozenset({"smoke", "pilot", "canary", "main", "a0b", "m2", "arms"})
@@ -52,7 +101,229 @@ _HOP_BY_HOP_HEADERS = frozenset(
         "content-length",
     }
 )
-_AUTH_HEADERS = frozenset({"authorization", "x-api-key", "api-key"})
+_AUTH_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-access-token",
+        "x-goog-api-key",
+        "cookie",
+    }
+)
+_DIGITS_RE = re.compile(r"\A[0-9]+\Z")
+_CLIENT_DISCONNECT_ERRORS = (
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    TimeoutError,
+)
+
+
+def _is_auth_header(lower_name: str, cred_header_lower: str) -> bool:
+    if lower_name == cred_header_lower or lower_name in _AUTH_HEADERS:
+        return True
+    return (
+        "api-key" in lower_name
+        or "apikey" in lower_name
+        or "auth-token" in lower_name
+        or "access-token" in lower_name
+        or "authorization" in lower_name
+    )
+
+
+def _canonical_jcs_bytes(obj: Any) -> bytes:
+    """RFC 8785 JCS serializer for preimage hashing (UTF-16 key order, UTF-8)."""
+    if obj is None or type(obj) is bool:
+        return json.dumps(obj).encode("utf-8")
+    if type(obj) is int:
+        return str(obj).encode("ascii")
+    if type(obj) is str:
+        return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    if isinstance(obj, list):
+        return b"[" + b",".join(_canonical_jcs_bytes(v) for v in obj) + b"]"
+    if isinstance(obj, Mapping):
+        items = sorted(obj.items(), key=lambda kv: str(kv[0]).encode("utf-16-be"))
+        parts = []
+        for k, v in items:
+            if type(k) is not str:
+                raise ValueError("JCS object keys must be strings")
+            parts.append(
+                json.dumps(k, ensure_ascii=False).encode("utf-8")
+                + b":"
+                + _canonical_jcs_bytes(v)
+            )
+        return b"{" + b",".join(parts) + b"}"
+    raise ValueError(f"unsupported JCS value type: {type(obj).__name__}")
+
+
+@dataclass(frozen=True)
+class ArmRunPreimage:
+    """Immutable preimage for deterministic rsia.arm_run.v1 arm_run_id derivation."""
+
+    registration_id: str
+    cluster_id: str
+    arm: str
+    candidate_id: str | None
+    run_index: int
+    attempt_no: int = 0
+
+    def __post_init__(self) -> None:
+        for field_name in ("registration_id", "cluster_id", "arm"):
+            val = getattr(self, field_name)
+            if type(val) is not str or not val:
+                raise ValueError(f"{field_name} must be a non-empty string")
+        if self.candidate_id is not None and (
+            type(self.candidate_id) is not str or not self.candidate_id
+        ):
+            raise ValueError("candidate_id must be a non-empty string or None")
+        if not _is_nonneg_int(self.run_index):
+            raise ValueError("run_index must be a non-negative integer")
+        if not _is_nonneg_int(self.attempt_no):
+            raise ValueError("attempt_no must be a non-negative integer")
+
+    def derive_id(self) -> str:
+        payload = {
+            "schema": ARM_RUN_SCHEMA,
+            "registration_id": self.registration_id,
+            "cluster_id": self.cluster_id,
+            "arm": self.arm,
+            "candidate_id": self.candidate_id,
+            "run_index": self.run_index,
+            "attempt_no": self.attempt_no,
+        }
+        return hashlib.sha256(_canonical_jcs_bytes(payload)).hexdigest()[:32]
+
+
+@dataclass(frozen=True)
+class CallUnitPreimage:
+    """Immutable preimage for deterministic rsia.call_unit.v1 call_unit_id derivation."""
+
+    budget_line: str
+    registration_id: str | None
+    kind: str
+    name: str
+    attempt_no: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.budget_line) is not str or self.budget_line not in X_PLANE_BUDGET_LINES:
+            raise ValueError(f"invalid X-plane budget_line: {self.budget_line!r}")
+        if self.registration_id is not None and (
+            type(self.registration_id) is not str or not self.registration_id
+        ):
+            raise ValueError("registration_id must be a non-empty string or None")
+        if type(self.kind) is not str or self.kind not in CALL_UNIT_KINDS:
+            raise ValueError(f"invalid call_unit kind: {self.kind!r}")
+        if type(self.name) is not str or not self.name:
+            raise ValueError("call_unit name must be a non-empty string")
+        if not _is_nonneg_int(self.attempt_no):
+            raise ValueError("attempt_no must be a non-negative integer")
+
+    def derive_id(self) -> str:
+        payload = {
+            "schema": CALL_UNIT_SCHEMA,
+            "budget_line": self.budget_line,
+            "registration_id": self.registration_id,
+            "kind": self.kind,
+            "name": self.name,
+            "attempt_no": self.attempt_no,
+        }
+        return "cu-" + hashlib.sha256(_canonical_jcs_bytes(payload)).hexdigest()[:32]
+
+
+@dataclass(frozen=True)
+class BoundDispatchContext:
+    """Immutable runner-bound dispatch context (one listening port = one immutable context).
+
+    Sandboxed clients cannot override any field via HTTP headers. Unit IDs are
+    derived exclusively from preimages, never accepted as raw strings.
+    """
+
+    budget_line: str
+    registration_id: str | None
+    preimage: ArmRunPreimage | CallUnitPreimage
+    part: str | None
+    attempt_no: int
+    c_cap_usd_micros: int | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.budget_line) is not str or self.budget_line not in X_PLANE_BUDGET_LINES:
+            raise ValueError(f"invalid X-plane budget_line: {self.budget_line!r}")
+        if self.registration_id is not None and (
+            type(self.registration_id) is not str or not self.registration_id
+        ):
+            raise ValueError("registration_id must be a non-empty string or None")
+        if not _is_nonneg_int(self.attempt_no):
+            raise ValueError("attempt_no must be a non-negative integer")
+
+        allowed_parts = BUDGET_LINE_PARTS[self.budget_line]
+        if allowed_parts:
+            if type(self.part) is not str or self.part not in allowed_parts:
+                raise ValueError(
+                    f"itemized budget_line {self.budget_line} requires part in {sorted(allowed_parts)}, got {self.part!r}"
+                )
+        else:
+            if self.part is not None:
+                raise ValueError(
+                    f"non-itemized budget_line {self.budget_line} requires part=None, got {self.part!r}"
+                )
+
+        if isinstance(self.preimage, ArmRunPreimage):
+            if self.budget_line not in ARM_RUN_BUDGET_LINES:
+                raise ValueError(f"budget_line {self.budget_line} does not support arm runs")
+            if self.part is not None and self.part not in ARM_RUN_ALLOWED_PARTS:
+                raise ValueError(f"part {self.part!r} does not accept arm runs")
+            if self.registration_id is None or self.preimage.registration_id != self.registration_id:
+                raise ValueError("arm run context requires matching non-empty registration_id")
+            if self.preimage.attempt_no != self.attempt_no:
+                raise ValueError("attempt_no must match preimage.attempt_no")
+            # Pilot runs have no C_cap (plan2:D-116); all non-pilot arm runs REQUIRE positive c_cap.
+            if self.part == "pilot":
+                if self.c_cap_usd_micros is not None:
+                    raise ValueError("pilot arm runs must not set c_cap_usd_micros")
+            else:
+                if not _is_pos_int(self.c_cap_usd_micros):
+                    raise ValueError(
+                        "non-pilot arm runs require positive integer c_cap_usd_micros"
+                    )
+        elif isinstance(self.preimage, CallUnitPreimage):
+            if self.preimage.budget_line != self.budget_line:
+                raise ValueError("call unit preimage budget_line must match context budget_line")
+            if self.preimage.registration_id != self.registration_id:
+                raise ValueError(
+                    "call unit preimage registration_id must match context registration_id"
+                )
+            if self.preimage.attempt_no != self.attempt_no:
+                raise ValueError("attempt_no must match preimage.attempt_no")
+            if self.c_cap_usd_micros is not None:
+                raise ValueError("call units must not specify c_cap_usd_micros")
+            pair = (self.budget_line, self.part)
+            if self.preimage.kind == "smoke" and pair not in SMOKE_ALLOWED_LINE_PARTS:
+                raise ValueError(f"smoke call unit not permitted for ({self.budget_line}, {self.part!r})")
+            if self.preimage.kind == "canary" and pair not in CANARY_ALLOWED_LINE_PARTS:
+                raise ValueError(f"canary call unit not permitted for ({self.budget_line}, {self.part!r})")
+            if self.preimage.kind == "golden_trace" and pair not in GOLDEN_TRACE_ALLOWED_LINE_PARTS:
+                raise ValueError(
+                    f"golden_trace call unit not permitted for ({self.budget_line}, {self.part!r})"
+                )
+        else:
+            raise ValueError("preimage must be ArmRunPreimage or CallUnitPreimage")
+
+    @property
+    def unit_id(self) -> str:
+        return self.preimage.derive_id()
+
+    @property
+    def unit_kind(self) -> str:
+        if isinstance(self.preimage, CallUnitPreimage):
+            return self.preimage.kind
+        return "arm_run"
+
+    @property
+    def is_canary(self) -> bool:
+        return self.unit_kind == "canary"
 
 
 def _load_canary_probes() -> Any:
@@ -587,12 +858,36 @@ def evaluate_wall_clock(
     }
 
 
+def _set_nested(obj: dict[str, Any], dotted_path: str, value: Any) -> None:
+    parts = dotted_path.split(".")
+    current: dict[str, Any] = obj
+    for part in parts[:-1]:
+        existing = current.get(part)
+        if not isinstance(existing, dict):
+            existing = {}
+            current[part] = existing
+        current = existing
+    current[parts[-1]] = value
+
+
+def _flatten_leaves(obj: Mapping[str, Any], prefix: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in obj.items():
+        path = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, Mapping):
+            out.update(_flatten_leaves(value, path))
+        else:
+            out[path] = value
+    return out
+
+
 @dataclass(frozen=True)
 class SSEParseResult:
     usage: dict[str, Any] | None
     model: str | None
     broken_before_message_delta: bool
     text_output: str
+    input_mismatch_fields: tuple[str, ...] = ()
 
 
 def parse_sse_usage(
@@ -601,7 +896,7 @@ def parse_sse_usage(
     *,
     stream_complete: bool = True,
 ) -> SSEParseResult:
-    """Extract input usage from message_start and output usage from last message_delta."""
+    """Extract input usage ONLY from message_start and output usage ONLY from last message_delta."""
     text = raw_stream.decode("utf-8", errors="replace").replace("\r\n", "\n")
     blocks = text.split("\n\n")
     # Only fully delimited SSE events (ending in a blank line) are dispatched.
@@ -677,24 +972,52 @@ def parse_sse_usage(
             text_output="".join(text_parts),
         )
 
+    output_fields = {prices.output_field} | {
+        cat.usage_field for cat in prices.other if cat.kind == "output"
+    }
+    input_fields = {prices.input_field} | {
+        cat.usage_field for cat in prices.other if cat.kind == "input"
+    }
+
+    # Input fields come exclusively from message_start; strip any output fields from it.
     merged = _deep_copy_dict(start_usage)
-    # Output fields must come from the last message_delta, never from message_start.
-    _delete_nested(merged, prices.output_field)
-    for cat in prices.other:
-        if cat.kind == "output":
-            _delete_nested(merged, cat.usage_field)
-    _deep_merge_into(merged, last_delta_usage)
+    for out_field in output_fields:
+        _delete_nested(merged, out_field)
+
+    # Output fields come exclusively from the last message_delta.
+    for out_field in output_fields:
+        present, val = _get_nested(last_delta_usage, out_field)
+        if present:
+            _set_nested(merged, out_field, val)
+
+    # Never let message_delta overwrite message_start input fields; count & report mismatches.
+    mismatch_fields: list[str] = []
+    start_leaves = _flatten_leaves(start_usage)
+    delta_leaves = _flatten_leaves(last_delta_usage)
+    for dpath, dval in sorted(delta_leaves.items()):
+        if dpath in output_fields:
+            continue
+        if dpath in input_fields or dpath in start_leaves:
+            if dpath not in start_leaves or start_leaves[dpath] != dval:
+                mismatch_fields.append(dpath)
+        else:
+            _set_nested(merged, dpath, dval)
+
     return SSEParseResult(
         usage=merged,
         model=model,
         broken_before_message_delta=False,
         text_output="".join(text_parts),
+        input_mismatch_fields=tuple(mismatch_fields),
     )
 
 
 def load_credential_file(path: Path) -> str:
-    """Read credential from a regular 0600 file owned by the current user (plan2:D-105)."""
-    fd = os.open(os.fsencode(str(path)), os.O_RDONLY | os.O_NOFOLLOW)
+    """Read credential from a regular 0600 file owned by the current user without blocking on FIFOs."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    fd = os.open(os.fsencode(str(path)), flags)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -782,11 +1105,32 @@ def _normalize_allowlist(entries: Sequence[str]) -> tuple[frozenset[str], frozen
 
 @dataclass(frozen=True)
 class PreForwardContext:
-    arm_run_id: str
-    attempt_no: int
-    part: str | None
+    bound_context: BoundDispatchContext
     reserve_u: int
-    is_canary: bool
+
+    @property
+    def arm_run_id(self) -> str:
+        return self.bound_context.unit_id
+
+    @property
+    def attempt_no(self) -> int:
+        return self.bound_context.attempt_no
+
+    @property
+    def part(self) -> str | None:
+        return self.bound_context.part
+
+    @property
+    def is_canary(self) -> bool:
+        return self.bound_context.is_canary
+
+    @property
+    def unit_kind(self) -> str:
+        return self.bound_context.unit_kind
+
+    @property
+    def c_cap_usd_micros(self) -> int | None:
+        return self.bound_context.c_cap_usd_micros
 
 
 @dataclass(frozen=True)
@@ -799,7 +1143,16 @@ class PreForwardDecision:
 
 
 class DispatchGate(Protocol):
-    """Hook implemented by the hard-stop ledger to gate and record dispatches."""
+    """Thread-safe hook implemented by the hard-stop ledger to gate and record dispatches.
+
+    Concurrency contract:
+      - One MeteringProxyServer serializes all model dispatches for its bound
+        arm run / call unit (next request does not check or forward until the
+        previous request has settled).
+      - Different MeteringProxyServer instances (different arm runs / call units)
+        may invoke the same DispatchGate concurrently; implementations MUST be
+        thread-safe across concurrent arm runs.
+    """
 
     def before_forward(self, ctx: PreForwardContext) -> PreForwardDecision: ...
 
@@ -820,6 +1173,7 @@ class MeteringProxyConfig:
     network_allowlist: tuple[str, ...]
     prices: PriceSnapshot
     profile_max_output_tokens: int
+    bound_context: BoundDispatchContext
     bind_host: str = "127.0.0.1"
     bind_port: int = 0
     credential_file: Path | None = None
@@ -834,9 +1188,10 @@ class MeteringProxyConfig:
     main_cap_out: int | None = None
     pilot_cap_in: int = DEFAULT_PILOT_INPUT_TOKEN_CAP
     pilot_cap_out: int = DEFAULT_PILOT_OUTPUT_TOKEN_CAP
+    max_request_body_bytes: int = MAX_REQUEST_BODY_BYTES
+    max_response_body_bytes: int = MAX_RESPONSE_BODY_BYTES
+    client_socket_timeout_secs: float = CLIENT_SOCKET_TIMEOUT_SECS
     upstream_timeout_secs: float = 120.0
-    default_arm_run_id: str = "0" * 32
-    default_part: str | None = None
     dispatch_gate: DispatchGate | None = None
     clock_ms: Callable[[], int] = field(
         default_factory=lambda: (lambda: time.monotonic_ns() // 1_000_000)
@@ -854,6 +1209,8 @@ class ArmMeteringState:
     usage_incomplete_requests: int = 0
     over_reserve_requests: int = 0
     unclassified_usage_requests: int = 0
+    compressed_response_requests: int = 0
+    sse_input_mismatch_requests: int = 0
     token_cap_exceeded: bool = False
     truncation_reason: str = "none"
     y_forced: int | None = None
@@ -873,20 +1230,91 @@ class EgressEvent:
     credential_injected: bool
 
 
+class _PayloadTooLargeError(Exception):
+    pass
+
+
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 128
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _, exc_val, _ = sys.exc_info()
+        if isinstance(exc_val, _CLIENT_DISCONNECT_ERRORS):
+            return
+        super().handle_error(request, client_address)
+
+
+def _is_loopback_ip_literal(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _parse_host_header(raw_host: str, *, default_port: int) -> tuple[str, int]:
+    cleaned = raw_host.strip().lower()
+    if not cleaned or "/" in cleaned or "@" in cleaned or " " in cleaned:
+        raise ValueError(f"malformed Host header: {raw_host!r}")
+    if cleaned.startswith("["):
+        end = cleaned.find("]")
+        if end < 0:
+            raise ValueError(f"malformed IPv6 Host header: {raw_host!r}")
+        host = cleaned[1:end]
+        rest = cleaned[end + 1 :]
+        if not rest:
+            return host, default_port
+        if not rest.startswith(":") or not _DIGITS_RE.fullmatch(rest[1:]):
+            raise ValueError(f"malformed IPv6 Host port: {raw_host!r}")
+        port = int(rest[1:])
+    elif ":" in cleaned:
+        host, port_str = cleaned.rsplit(":", 1)
+        if not host or not _DIGITS_RE.fullmatch(port_str):
+            raise ValueError(f"malformed Host port: {raw_host!r}")
+        port = int(port_str)
+    else:
+        host, port = cleaned, default_port
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Host port out of range: {port}")
+    return host, port
+
+
+def _is_non_identity_encoding(raw_header: str | None) -> bool:
+    if not raw_header:
+        return False
+    tokens = [tok.strip().lower() for tok in raw_header.split(",") if tok.strip()]
+    return any(tok != "identity" for tok in tokens)
+
+
 class MeteringProxyServer:
-    """Loopback HTTP metering proxy for model and allowlisted egress requests."""
+    """Loopback HTTP metering proxy bound to one immutable runner-assigned context."""
 
     def __init__(self, config: MeteringProxyConfig) -> None:
+        if not isinstance(config.bound_context, BoundDispatchContext):
+            raise ValueError("bound_context must be a BoundDispatchContext instance")
         self.config = config
+        self._bound_context = config.bound_context
+        self._bound_unit_id = config.bound_context.unit_id
         self.bind_host = _validate_loopback_bind(config.bind_host)
         if not _is_nonneg_int(config.profile_max_output_tokens):
             raise ValueError("profile_max_output_tokens must be a non-negative integer")
         if not _is_pos_int(config.wall_clock_limit_ms):
             raise ValueError("wall_clock_limit_ms must be a positive integer")
+        if not _is_pos_int(config.max_request_body_bytes):
+            raise ValueError("max_request_body_bytes must be a positive integer")
+        if not _is_pos_int(config.max_response_body_bytes):
+            raise ValueError("max_response_body_bytes must be a positive integer")
+        if isinstance(config.client_socket_timeout_secs, bool) or config.client_socket_timeout_secs <= 0:
+            raise ValueError("client_socket_timeout_secs must be positive")
 
         self._model_scheme, self._model_host, self._model_port, self._model_path = (
             _parse_http_url(config.model_endpoint)
         )
+        if self._model_scheme == "http" and not _is_loopback_ip_literal(self._model_host):
+            raise ValueError(
+                "plaintext http:// model_endpoint is forbidden for non-loopback hosts"
+            )
         self._allow_hosts, self._allow_host_ports = _normalize_allowlist(
             config.network_allowlist
         )
@@ -900,21 +1328,40 @@ class MeteringProxyServer:
         )
 
         self._lock = threading.Lock()
+        # Serializes all model dispatches for this bound arm run / call unit.
+        self._dispatch_serial_lock = threading.Lock()
         self._arms: dict[str, ArmMeteringState] = {}
         self._egress_log: list[EgressEvent] = []
         self._disallowed_egress_attempts = 0
-        self._server: ThreadingHTTPServer | None = None
+        self._server: _QuietThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.port: int = 0
+
+    @property
+    def bound_context(self) -> BoundDispatchContext:
+        return self._bound_context
+
+    def _resolve_arm_id_arg(self, arm_run_id: str | None) -> str:
+        if arm_run_id is None:
+            return self._bound_unit_id
+        if arm_run_id != self._bound_unit_id:
+            raise ValueError(
+                f"arm_run_id {arm_run_id!r} does not match bound context {self._bound_unit_id!r}"
+            )
+        return self._bound_unit_id
 
     def _is_allowlisted(self, host: str, port: int) -> bool:
         return host in self._allow_hosts or _host_port_label(host, port) in self._allow_host_ports
 
-    def _is_model_endpoint(self, scheme: str, host: str, port: int) -> bool:
+    def _is_exact_model_endpoint(
+        self, method: str, scheme: str, host: str, port: int, path: str
+    ) -> bool:
         return (
-            scheme == self._model_scheme
+            method == "POST"
+            and scheme == self._model_scheme
             and host == self._model_host
             and port == self._model_port
+            and path == self._model_path
         )
 
     def _get_or_create_arm_locked(self, arm_run_id: str) -> ArmMeteringState:
@@ -927,9 +1374,10 @@ class MeteringProxyServer:
             self._arms[arm_run_id] = state
         return state
 
-    def arm_state(self, arm_run_id: str) -> ArmMeteringState:
+    def arm_state(self, arm_run_id: str | None = None) -> ArmMeteringState:
+        target_id = self._resolve_arm_id_arg(arm_run_id)
         with self._lock:
-            state = self._get_or_create_arm_locked(arm_run_id)
+            state = self._get_or_create_arm_locked(target_id)
             return ArmMeteringState(
                 arm_run_id=state.arm_run_id,
                 usage_by_category=dict(state.usage_by_category),
@@ -940,6 +1388,8 @@ class MeteringProxyServer:
                 usage_incomplete_requests=state.usage_incomplete_requests,
                 over_reserve_requests=state.over_reserve_requests,
                 unclassified_usage_requests=state.unclassified_usage_requests,
+                compressed_response_requests=state.compressed_response_requests,
+                sse_input_mismatch_requests=state.sse_input_mismatch_requests,
                 token_cap_exceeded=state.token_cap_exceeded,
                 truncation_reason=state.truncation_reason,
                 y_forced=state.y_forced,
@@ -966,27 +1416,33 @@ class MeteringProxyServer:
             return f"http://[{self.bind_host}]:{self.port}"
         return f"http://{self.bind_host}:{self.port}"
 
-    def start_session(self, arm_run_id: str, start_ms: int | None = None) -> int:
+    def start_session(
+        self, arm_run_id: str | None = None, start_ms: int | None = None
+    ) -> int:
         """Mark the start of an active executor session for live wall-clock tracking."""
+        target_id = self._resolve_arm_id_arg(arm_run_id)
         now = self.config.clock_ms() if start_ms is None else start_ms
         if not _is_nonneg_int(now):
             raise ValueError("start_ms must be a non-negative integer")
         with self._lock:
-            state = self._get_or_create_arm_locked(arm_run_id)
+            state = self._get_or_create_arm_locked(target_id)
             if state.active_session_start_ms is not None:
-                raise ValueError(f"session already active for {arm_run_id}")
+                raise ValueError(f"session already active for {target_id}")
             state.active_session_start_ms = now
         return now
 
-    def end_session(self, arm_run_id: str, exit_ms: int | None = None) -> dict[str, Any]:
+    def end_session(
+        self, arm_run_id: str | None = None, exit_ms: int | None = None
+    ) -> dict[str, Any]:
         """Close the active executor session and record its duration."""
+        target_id = self._resolve_arm_id_arg(arm_run_id)
         now = self.config.clock_ms() if exit_ms is None else exit_ms
         if not _is_nonneg_int(now):
             raise ValueError("exit_ms must be a non-negative integer")
         with self._lock:
-            state = self._get_or_create_arm_locked(arm_run_id)
+            state = self._get_or_create_arm_locked(target_id)
             if state.active_session_start_ms is None:
-                raise ValueError(f"no active session for {arm_run_id}")
+                raise ValueError(f"no active session for {target_id}")
             start_ms = state.active_session_start_ms
             updated = [*state.sessions_ms, (start_ms, now)]
             summary = evaluate_wall_clock(updated, limit_ms=self.config.wall_clock_limit_ms)
@@ -997,10 +1453,13 @@ class MeteringProxyServer:
                 state.y_forced = 0
             return summary
 
-    def record_session(self, arm_run_id: str, start_ms: int, exit_ms: int) -> dict[str, Any]:
+    def record_session(
+        self, arm_run_id: str | None, start_ms: int, exit_ms: int
+    ) -> dict[str, Any]:
         """Record one completed executor session and update wall-clock truncation."""
+        target_id = self._resolve_arm_id_arg(arm_run_id)
         with self._lock:
-            state = self._get_or_create_arm_locked(arm_run_id)
+            state = self._get_or_create_arm_locked(target_id)
             updated = [*state.sessions_ms, (start_ms, exit_ms)]
             summary = evaluate_wall_clock(updated, limit_ms=self.config.wall_clock_limit_ms)
             state.sessions_ms = updated
@@ -1029,6 +1488,7 @@ class MeteringProxyServer:
 
         class _ProxyHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = proxy.config.client_socket_timeout_secs
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
@@ -1044,7 +1504,9 @@ class MeteringProxyServer:
                     proxy._egress_log.append(
                         EgressEvent(host_clean, port, False, False, False)
                     )
-                proxy._write_json(self, 403, {"error": "connect_tunnel_forbidden"})
+                proxy._write_json(
+                    self, 403, {"error": "connect_tunnel_forbidden"}, close_conn=True
+                )
 
             def _handle_any(self) -> None:
                 proxy._handle_request(self)
@@ -1056,7 +1518,7 @@ class MeteringProxyServer:
             do_PATCH = _handle_any
             do_HEAD = _handle_any
 
-        server = ThreadingHTTPServer((self.bind_host, self.config.bind_port), _ProxyHandler)
+        server = _QuietThreadingHTTPServer((self.bind_host, self.config.bind_port), _ProxyHandler)
         self._server = server
         self.port = int(server.server_address[1])
         self._thread = threading.Thread(
@@ -1075,59 +1537,80 @@ class MeteringProxyServer:
 
     @staticmethod
     def _write_json(
-        handler: BaseHTTPRequestHandler, status: int, payload: Mapping[str, Any]
+        handler: BaseHTTPRequestHandler,
+        status: int,
+        payload: Mapping[str, Any],
+        *,
+        close_conn: bool = False,
     ) -> None:
+        if close_conn:
+            handler.close_connection = True
         body = json.dumps(payload, sort_keys=True).encode("utf-8")
-        handler.send_response(status)
-        handler.send_header("Content-Type", "application/json")
-        handler.send_header("Content-Length", str(len(body)))
-        handler.end_headers()
-        handler.wfile.write(body)
+        try:
+            handler.send_response(status)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(body)))
+            if close_conn:
+                handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(body)
+        except _CLIENT_DISCONNECT_ERRORS + (OSError,):
+            handler.close_connection = True
+
+    @staticmethod
+    def _write_raw_response(
+        handler: BaseHTTPRequestHandler,
+        status: int,
+        headers: Sequence[tuple[str, str]],
+        body: bytes,
+    ) -> None:
+        try:
+            handler.send_response(status)
+            for k, v in headers:
+                if k.lower() not in _HOP_BY_HOP_HEADERS:
+                    handler.send_header(k, v)
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+        except _CLIENT_DISCONNECT_ERRORS + (OSError,):
+            handler.close_connection = True
 
     def _resolve_target(
         self, handler: BaseHTTPRequestHandler
     ) -> tuple[str, str, int, str]:
-        override = handler.headers.get("X-RSIA-Target-Url")
-        if override:
-            return _parse_http_url(override.strip())
-        if handler.path.startswith(("http://", "https://")):
-            return _parse_http_url(handler.path)
-        req_path = handler.path or self._model_path
-        return self._model_scheme, self._model_host, self._model_port, req_path
-
-    def _parse_request_context(
-        self, handler: BaseHTTPRequestHandler
-    ) -> tuple[str, int, str | None]:
-        arm_run_id = (
-            handler.headers.get("X-RSIA-Arm-Run-Id") or self.config.default_arm_run_id
-        ).strip()
-        raw_attempt = handler.headers.get("X-RSIA-Attempt-No", "0").strip()
-        try:
-            attempt_no = int(raw_attempt)
-        except ValueError as exc:
-            raise ValueError("invalid X-RSIA-Attempt-No") from exc
-        if attempt_no < 0:
-            raise ValueError("X-RSIA-Attempt-No must be non-negative")
-        raw_part = handler.headers.get("X-RSIA-Part")
-        if raw_part is None:
-            part = self.config.default_part
-        else:
-            stripped = raw_part.strip()
-            part = stripped if stripped else None
-        if part is not None and part not in VALID_PARTS:
-            raise ValueError(f"invalid part: {part!r}")
-        return arm_run_id, attempt_no, part
+        raw_target = handler.path
+        if "://" in raw_target:
+            return _parse_http_url(raw_target)
+        if not raw_target.startswith("/"):
+            raise ValueError(f"unsupported request-target: {raw_target!r}")
+        raw_host = handler.headers.get("Host")
+        if raw_host:
+            h_host, h_port = _parse_host_header(raw_host, default_port=self._model_port)
+            is_proxy_self = (
+                h_port == self.port
+                and (h_host == self.bind_host.lower() or h_host in ("127.0.0.1", "::1", "localhost"))
+            )
+            if is_proxy_self or (h_host == self._model_host and h_port == self._model_port):
+                return self._model_scheme, self._model_host, self._model_port, raw_target
+            return "http", h_host, h_port, raw_target
+        return self._model_scheme, self._model_host, self._model_port, raw_target
 
     def _read_request_body(self, handler: BaseHTTPRequestHandler) -> bytes:
-        transfer_encoding = (handler.headers.get("Transfer-Encoding") or "").strip().lower()
-        if transfer_encoding:
-            if transfer_encoding != "chunked":
-                raise ValueError(f"unsupported Transfer-Encoding: {transfer_encoding!r}")
+        te_values = handler.headers.get_all("Transfer-Encoding") or []
+        cl_values = handler.headers.get_all("Content-Length") or []
+        if te_values and cl_values:
+            raise ValueError("Transfer-Encoding and Content-Length must not both be present")
+
+        limit = self.config.max_request_body_bytes
+        if te_values:
+            if len(te_values) != 1 or te_values[0].strip().lower() != "chunked":
+                raise ValueError(f"unsupported Transfer-Encoding: {te_values!r}")
             chunks: list[bytes] = []
+            total = 0
             while True:
-                size_line = handler.rfile.readline()
-                if not size_line:
-                    raise ValueError("truncated chunked body")
+                size_line = handler.rfile.readline(4096)
+                if not size_line or not size_line.endswith(b"\n"):
+                    raise ValueError("truncated chunked size line")
                 size_str = size_line.split(b";", 1)[0].strip()
                 try:
                     chunk_size = int(size_str, 16)
@@ -1137,26 +1620,46 @@ class MeteringProxyServer:
                     raise ValueError("negative chunk size")
                 if chunk_size == 0:
                     while True:
-                        trailer = handler.rfile.readline()
-                        if trailer in (b"\r\n", b"\n", b""):
+                        trailer = handler.rfile.readline(4096)
+                        if trailer in (b"\r\n", b"\n"):
                             break
+                        if not trailer:
+                            raise ValueError("truncated chunked trailer")
                     break
-                data = handler.rfile.read(chunk_size)
-                if len(data) != chunk_size:
-                    raise ValueError("truncated chunk data")
-                crlf = handler.rfile.readline()
+                total += chunk_size
+                if total > limit:
+                    raise _PayloadTooLargeError("request body exceeds size limit")
+                data = bytearray()
+                while len(data) < chunk_size:
+                    piece = handler.rfile.read(chunk_size - len(data))
+                    if not piece:
+                        raise ValueError("truncated chunk data")
+                    data.extend(piece)
+                crlf = handler.rfile.readline(16)
                 if crlf not in (b"\r\n", b"\n"):
                     raise ValueError("missing chunk terminator")
-                chunks.append(data)
+                chunks.append(bytes(data))
             return b"".join(chunks)
 
-        raw_len = handler.headers.get("Content-Length")
-        if raw_len is None:
+        if not cl_values:
             return b""
+        if len(cl_values) != 1:
+            raise ValueError("multiple Content-Length headers are forbidden")
+        raw_len = cl_values[0].strip()
+        if not _DIGITS_RE.fullmatch(raw_len):
+            raise ValueError(f"invalid Content-Length: {raw_len!r}")
         length = int(raw_len)
-        if length < 0:
-            raise ValueError("negative Content-Length")
-        return handler.rfile.read(length) if length > 0 else b""
+        if length > limit:
+            raise _PayloadTooLargeError("request body exceeds size limit")
+        if length == 0:
+            return b""
+        buf = bytearray()
+        while len(buf) < length:
+            piece = handler.rfile.read(length - len(buf))
+            if not piece:
+                raise ValueError("request body shorter than Content-Length")
+            buf.extend(piece)
+        return bytes(buf)
 
     def _forward_headers(
         self, handler: BaseHTTPRequestHandler, *, inject_credential: bool
@@ -1167,15 +1670,17 @@ class MeteringProxyServer:
             lower = key.lower()
             if lower in _HOP_BY_HOP_HEADERS or lower.startswith("x-rsia-"):
                 continue
-            if not inject_credential and (lower in _AUTH_HEADERS or lower == cred_header_lower):
+            if _is_auth_header(lower, cred_header_lower):
                 continue
-            if inject_credential and lower == cred_header_lower:
+            if inject_credential and lower == "accept-encoding":
                 continue
             headers[key] = value
-        if inject_credential and self._credential is not None:
-            headers[self.config.credential_header] = (
-                self.config.credential_prefix + self._credential
-            )
+        if inject_credential:
+            headers["Accept-Encoding"] = "identity"
+            if self._credential is not None:
+                headers[self.config.credential_header] = (
+                    self.config.credential_prefix + self._credential
+                )
         return headers
 
     def _open_connection(self, scheme: str, host: str, port: int) -> http.client.HTTPConnection:
@@ -1188,26 +1693,57 @@ class MeteringProxyServer:
         )
 
     def _handle_request(self, handler: BaseHTTPRequestHandler) -> None:
+        # Reject any client-supplied X-RSIA-* header outright (bound context is runner-only).
+        for key in handler.headers.keys():
+            if key.lower().startswith("x-rsia-"):
+                self._write_json(
+                    handler,
+                    400,
+                    {"error": "reserved_header_forbidden", "header": key},
+                    close_conn=True,
+                )
+                return
+
         try:
             scheme, host, port, path = self._resolve_target(handler)
             raw_body = self._read_request_body(handler)
-        except ValueError as exc:
-            self._write_json(handler, 400, {"error": "invalid_request", "detail": str(exc)})
+        except _PayloadTooLargeError as exc:
+            self._write_json(
+                handler, 413, {"error": "payload_too_large", "detail": str(exc)}, close_conn=True
+            )
+            return
+        except (ValueError, TimeoutError) as exc:
+            self._write_json(
+                handler, 400, {"error": "invalid_request", "detail": str(exc)}, close_conn=True
+            )
+            return
+
+        # Requests targeting the configured model host must match scheme, host, port, path, and POST exactly,
+        # unless targeting a distinct explicitly allowlisted host:port service (e.g. loopback package mirror).
+        is_distinct_allowlisted_port = (
+            (host, port) != (self._model_host, self._model_port)
+            and _host_port_label(host, port) in self._allow_host_ports
+        )
+        if host == self._model_host and not is_distinct_allowlisted_port:
+            if not self._is_exact_model_endpoint(handler.command, scheme, host, port, path):
+                with self._lock:
+                    self._disallowed_egress_attempts += 1
+                    self._egress_log.append(EgressEvent(host, port, False, False, False))
+                self._write_json(
+                    handler, 403, {"error": "model_endpoint_mismatch"}, close_conn=True
+                )
+                return
+            self._forward_model(handler, scheme, host, port, path, raw_body)
             return
 
         if not self._is_allowlisted(host, port):
             with self._lock:
                 self._disallowed_egress_attempts += 1
                 self._egress_log.append(EgressEvent(host, port, False, False, False))
-            self._write_json(handler, 403, {"error": "host_not_allowlisted"})
+            self._write_json(handler, 403, {"error": "host_not_allowlisted"}, close_conn=True)
             return
 
-        is_model = self._is_model_endpoint(scheme, host, port)
-        if not is_model:
-            self._forward_non_model(handler, scheme, host, port, path, raw_body)
-            return
-
-        self._forward_model(handler, scheme, host, port, path, raw_body)
+        self._forward_non_model(handler, scheme, host, port, path, raw_body)
 
     def _forward_non_model(
         self,
@@ -1227,14 +1763,21 @@ class MeteringProxyServer:
         try:
             conn.request(handler.command, path, body=raw_body, headers=out_headers)
             resp = conn.getresponse()
-            resp_body = resp.read()
-            handler.send_response(resp.status)
-            for k, v in resp.getheaders():
-                if k.lower() not in _HOP_BY_HOP_HEADERS:
-                    handler.send_header(k, v)
-            handler.send_header("Content-Length", str(len(resp_body)))
-            handler.end_headers()
-            handler.wfile.write(resp_body)
+            max_resp = self.config.max_response_body_bytes
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                piece = resp.read(16_384)
+                if not piece:
+                    break
+                total += len(piece)
+                if total > max_resp:
+                    self._write_json(
+                        handler, 502, {"error": "response_body_too_large"}, close_conn=True
+                    )
+                    return
+                chunks.append(piece)
+            self._write_raw_response(handler, resp.status, resp.getheaders(), b"".join(chunks))
         except OSError:
             self._write_json(handler, 502, {"error": "upstream_unavailable"})
         finally:
@@ -1249,201 +1792,224 @@ class MeteringProxyServer:
         path: str,
         raw_body: bytes,
     ) -> None:
-        try:
-            arm_run_id, attempt_no, part = self._parse_request_context(handler)
-        except ValueError as exc:
-            self._write_json(handler, 400, {"error": "invalid_context", "detail": str(exc)})
-            return
+        bound = self._bound_context
+        arm_run_id = self._bound_unit_id
+        part = bound.part
+        is_canary = bound.is_canary
 
-        # Enforce arm-level truncation already triggered (live wall clock or pilot cap).
-        with self._lock:
-            arm = self._get_or_create_arm_locked(arm_run_id)
-            self._check_live_wall_clock_locked(arm)
-            if arm.truncation_reason in ("truncated_wall_clock", "truncated_pilot"):
-                reason = arm.truncation_reason
-                self._write_json(handler, 429, {"error": reason})
-                return
-
-        is_canary = part == "canary"
-        if is_canary:
-            decision = evaluate_canary_request(
-                self.config.prices,
-                raw_body,
-                body_bytes_max=self.config.canary_body_bytes_max,
-                probe_in_tokens=self.config.canary_probe_in_tokens,
-                probe_out_tokens=self.config.canary_probe_out_tokens,
-            )
-            if not decision.dispatch or decision.reserve_micros is None:
-                with self._lock:
-                    arm = self._get_or_create_arm_locked(arm_run_id)
-                    arm.canary_oversize = True
-                    arm.escalations.append(
-                        {
-                            "reason": canary_probes.OVERSIZE_CODE,
-                            "defects": list(decision.defects),
-                        }
-                    )
-                self._write_json(
-                    handler,
-                    400,
-                    {
-                        "error": canary_probes.OVERSIZE_CODE,
-                        "defects": list(decision.defects),
-                    },
-                )
-                return
-            reserve_u = decision.reserve_micros
-        else:
-            try:
-                declared_max_out = extract_declared_max_out(raw_body)
-            except ValueError as exc:
-                self._write_json(
-                    handler, 400, {"error": "invalid_request_body", "detail": str(exc)}
-                )
-                return
-            reserve_u = compute_general_reserve(
-                self.config.prices,
-                len(raw_body),
-                declared_max_out,
-                self.config.profile_max_output_tokens,
-                margin_bytes=self.config.margin_bytes,
-            )
-
-        ctx = PreForwardContext(
-            arm_run_id=arm_run_id,
-            attempt_no=attempt_no,
-            part=part,
-            reserve_u=reserve_u,
-            is_canary=is_canary,
-        )
-        gate = self.config.dispatch_gate
-        gate_token: Any = None
-        if gate is not None:
-            gate_decision = gate.before_forward(ctx)
-            if not gate_decision.allowed:
-                if 3 in gate_decision.layers_hit:
-                    with self._lock:
-                        arm = self._get_or_create_arm_locked(arm_run_id)
-                        if arm.truncation_reason == "none":
-                            arm.truncation_reason = "truncated_cost_cap"
-                            arm.y_forced = 0
-                self._write_json(
-                    handler,
-                    gate_decision.http_status,
-                    {
-                        "error": gate_decision.reason or "dispatch_refused",
-                        "layers_hit": list(gate_decision.layers_hit),
-                    },
-                )
-                return
-            gate_token = gate_decision.token
-
-        with self._lock:
-            self._egress_log.append(
-                EgressEvent(host, port, True, True, self._credential is not None)
-            )
-
-        out_headers = self._forward_headers(handler, inject_credential=True)
-        out_headers["Content-Length"] = str(len(raw_body))
-
-        conn = self._open_connection(scheme, host, port)
-        try:
-            conn.request(handler.command, path, body=raw_body, headers=out_headers)
-            resp = conn.getresponse()
-            status = resp.status
-            resp_headers = resp.getheaders()
-            content_type = (resp.getheader("Content-Type") or "").lower()
-            is_sse = content_type.startswith("text/event-stream")
-
-            chunks: list[bytes] = []
-            stream_complete = True
-            try:
-                while True:
-                    chunk = resp.read(16_384)
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-            except (http.client.IncompleteRead, OSError) as exc:
-                if isinstance(exc, http.client.IncompleteRead) and exc.partial:
-                    chunks.append(exc.partial)
-                stream_complete = False
-            resp_body = b"".join(chunks)
-        except (http.client.HTTPException, OSError):
+        # Serialize every dispatch within this bound arm run / call unit so two
+        # concurrent requests cannot simultaneously bypass truncation checks.
+        with self._dispatch_serial_lock:
             with self._lock:
                 arm = self._get_or_create_arm_locked(arm_run_id)
-                arm.reserve_settled_usd_micros += reserve_u
+                self._check_live_wall_clock_locked(arm)
+                if arm.truncation_reason in ("truncated_wall_clock", "truncated_pilot"):
+                    reason = arm.truncation_reason
+                    self._write_json(handler, 429, {"error": reason})
+                    return
+
+            if is_canary:
+                decision = evaluate_canary_request(
+                    self.config.prices,
+                    raw_body,
+                    body_bytes_max=self.config.canary_body_bytes_max,
+                    probe_in_tokens=self.config.canary_probe_in_tokens,
+                    probe_out_tokens=self.config.canary_probe_out_tokens,
+                )
+                if not decision.dispatch or decision.reserve_micros is None:
+                    with self._lock:
+                        arm = self._get_or_create_arm_locked(arm_run_id)
+                        arm.canary_oversize = True
+                        arm.escalations.append(
+                            {
+                                "reason": canary_probes.OVERSIZE_CODE,
+                                "defects": list(decision.defects),
+                            }
+                        )
+                    self._write_json(
+                        handler,
+                        400,
+                        {
+                            "error": canary_probes.OVERSIZE_CODE,
+                            "defects": list(decision.defects),
+                        },
+                        close_conn=True,
+                    )
+                    return
+                reserve_u = decision.reserve_micros
+            else:
+                try:
+                    declared_max_out = extract_declared_max_out(raw_body)
+                except ValueError as exc:
+                    self._write_json(
+                        handler,
+                        400,
+                        {"error": "invalid_request_body", "detail": str(exc)},
+                        close_conn=True,
+                    )
+                    return
+                reserve_u = compute_general_reserve(
+                    self.config.prices,
+                    len(raw_body),
+                    declared_max_out,
+                    self.config.profile_max_output_tokens,
+                    margin_bytes=self.config.margin_bytes,
+                )
+
+            ctx = PreForwardContext(bound_context=bound, reserve_u=reserve_u)
+            gate = self.config.dispatch_gate
+            gate_token: Any = None
+            if gate is not None:
+                gate_decision = gate.before_forward(ctx)
+                if not gate_decision.allowed:
+                    if 3 in gate_decision.layers_hit:
+                        with self._lock:
+                            arm = self._get_or_create_arm_locked(arm_run_id)
+                            if arm.truncation_reason == "none":
+                                arm.truncation_reason = "truncated_cost_cap"
+                                arm.y_forced = 0
+                    self._write_json(
+                        handler,
+                        gate_decision.http_status,
+                        {
+                            "error": gate_decision.reason or "dispatch_refused",
+                            "layers_hit": list(gate_decision.layers_hit),
+                        },
+                    )
+                    return
+                gate_token = gate_decision.token
+
+            with self._lock:
+                self._egress_log.append(
+                    EgressEvent(host, port, True, True, self._credential is not None)
+                )
+
+            out_headers = self._forward_headers(handler, inject_credential=True)
+            out_headers["Content-Length"] = str(len(raw_body))
+
+            conn = self._open_connection(scheme, host, port)
+            response_too_large = False
+            content_encoding = ""
+            try:
+                conn.request(handler.command, path, body=raw_body, headers=out_headers)
+                resp = conn.getresponse()
+                status = resp.status
+                resp_headers = resp.getheaders()
+                content_type = (resp.getheader("Content-Type") or "").lower()
+                content_encoding = resp.getheader("Content-Encoding") or ""
+                is_sse = content_type.startswith("text/event-stream")
+
+                chunks: list[bytes] = []
+                total_resp_bytes = 0
+                max_resp = self.config.max_response_body_bytes
+                stream_complete = True
+                try:
+                    while True:
+                        chunk = resp.read(16_384)
+                        if not chunk:
+                            break
+                        total_resp_bytes += len(chunk)
+                        if total_resp_bytes > max_resp:
+                            response_too_large = True
+                            stream_complete = False
+                            break
+                        chunks.append(chunk)
+                except (http.client.IncompleteRead, OSError) as exc:
+                    if isinstance(exc, http.client.IncompleteRead) and exc.partial:
+                        if total_resp_bytes + len(exc.partial) <= max_resp:
+                            chunks.append(exc.partial)
+                        else:
+                            response_too_large = True
+                    stream_complete = False
+                resp_body = b"".join(chunks)
+            except (http.client.HTTPException, OSError):
+                with self._lock:
+                    arm = self._get_or_create_arm_locked(arm_run_id)
+                    arm.reserve_settled_usd_micros += reserve_u
+                if gate is not None:
+                    gate.after_settle(
+                        ctx,
+                        gate_token,
+                        settled_usd_micros=reserve_u,
+                        settled_by="reserve",
+                        terminal_reason="no_response",
+                    )
+                self._write_json(handler, 502, {"error": "upstream_no_response"})
+                return
+            finally:
+                conn.close()
+
+            response_compressed = _is_non_identity_encoding(content_encoding)
+            usage: Mapping[str, Any] | None = None
+            model_seen: str | None = None
+            broken_sse = False
+            sse_input_mismatch_fields: tuple[str, ...] = ()
+
+            if response_too_large:
+                broken_sse = True
+            elif response_compressed:
+                # Compressed model responses bypass parsing; settle as usage_incomplete and escalate.
+                broken_sse = True
+            elif 200 <= status < 300:
+                if is_sse:
+                    sse = parse_sse_usage(
+                        resp_body, self.config.prices, stream_complete=stream_complete
+                    )
+                    usage = sse.usage
+                    model_seen = sse.model
+                    broken_sse = sse.broken_before_message_delta
+                    sse_input_mismatch_fields = sse.input_mismatch_fields
+                elif stream_complete:
+                    try:
+                        parsed_resp = _strict_json_loads(resp_body)
+                    except ValueError:
+                        parsed_resp = None
+                    if isinstance(parsed_resp, dict):
+                        if isinstance(parsed_resp.get("model"), str):
+                            model_seen = parsed_resp["model"]
+                        raw_usage = parsed_resp.get("usage")
+                        if isinstance(raw_usage, dict):
+                            usage = raw_usage
+                else:
+                    broken_sse = True
+
+            settlement = settle_response(
+                self.config.prices,
+                status=status if not (response_too_large or response_compressed) else 200,
+                usage=usage,
+                reserve_u=reserve_u,
+                broken_before_message_delta=broken_sse,
+            )
+
+            self._record_settlement(
+                arm_run_id=arm_run_id,
+                part=part,
+                is_canary=is_canary,
+                model_seen=model_seen,
+                settlement=settlement,
+                reserve_u=reserve_u,
+                response_compressed=response_compressed,
+                content_encoding=content_encoding,
+                response_too_large=response_too_large,
+                sse_input_mismatch_fields=sse_input_mismatch_fields,
+            )
+
             if gate is not None:
                 gate.after_settle(
                     ctx,
                     gate_token,
-                    settled_usd_micros=reserve_u,
-                    settled_by="reserve",
-                    terminal_reason="no_response",
+                    settled_usd_micros=settlement.settled,
+                    settled_by=settlement.settled_by,
+                    terminal_reason=settlement.terminal_reason,
                 )
-            self._write_json(handler, 502, {"error": "upstream_no_response"})
-            return
-        finally:
-            conn.close()
 
-        # Extract usage and model from SSE or JSON response body.
-        usage: Mapping[str, Any] | None = None
-        model_seen: str | None = None
-        broken_sse = False
-        if 200 <= status < 300:
-            if is_sse:
-                sse = parse_sse_usage(
-                    resp_body, self.config.prices, stream_complete=stream_complete
-                )
-                usage = sse.usage
-                model_seen = sse.model
-                broken_sse = sse.broken_before_message_delta
-            elif stream_complete:
-                try:
-                    parsed_resp = _strict_json_loads(resp_body)
-                except ValueError:
-                    parsed_resp = None
-                if isinstance(parsed_resp, dict):
-                    if isinstance(parsed_resp.get("model"), str):
-                        model_seen = parsed_resp["model"]
-                    raw_usage = parsed_resp.get("usage")
-                    if isinstance(raw_usage, dict):
-                        usage = raw_usage
-            else:
-                broken_sse = True
-
-        settlement = settle_response(
-            self.config.prices,
-            status=status,
-            usage=usage,
-            reserve_u=reserve_u,
-            broken_before_message_delta=broken_sse,
-        )
-
-        self._record_settlement(
-            arm_run_id=arm_run_id,
-            part=part,
-            is_canary=is_canary,
-            model_seen=model_seen,
-            settlement=settlement,
-            reserve_u=reserve_u,
-        )
-
-        if gate is not None:
-            gate.after_settle(
-                ctx,
-                gate_token,
-                settled_usd_micros=settlement.settled,
-                settled_by=settlement.settled_by,
-                terminal_reason=settlement.terminal_reason,
+        if response_too_large:
+            self._write_json(
+                handler, 502, {"error": "response_body_too_large"}, close_conn=True
             )
+            return
 
-        handler.send_response(status)
-        for k, v in resp_headers:
-            if k.lower() not in _HOP_BY_HOP_HEADERS:
-                handler.send_header(k, v)
-        handler.send_header("Content-Length", str(len(resp_body)))
-        handler.end_headers()
-        handler.wfile.write(resp_body)
+        self._write_raw_response(handler, status, resp_headers, resp_body)
 
     def _record_settlement(
         self,
@@ -1454,6 +2020,10 @@ class MeteringProxyServer:
         model_seen: str | None,
         settlement: SettlementResult,
         reserve_u: int,
+        response_compressed: bool = False,
+        content_encoding: str = "",
+        response_too_large: bool = False,
+        sse_input_mismatch_fields: tuple[str, ...] = (),
     ) -> None:
         with self._lock:
             arm = self._get_or_create_arm_locked(arm_run_id)
@@ -1469,6 +2039,29 @@ class MeteringProxyServer:
                 for cat, val in settlement.usage_by_category.items():
                     arm.usage_by_category[cat] = arm.usage_by_category.get(cat, 0) + val
 
+            if response_compressed:
+                arm.compressed_response_requests += 1
+                arm.escalations.append(
+                    {
+                        "reason": "compressed_model_response",
+                        "content_encoding": content_encoding,
+                    }
+                )
+            if response_too_large:
+                arm.escalations.append(
+                    {
+                        "reason": "response_body_too_large",
+                        "limit_bytes": self.config.max_response_body_bytes,
+                    }
+                )
+            if sse_input_mismatch_fields:
+                arm.sse_input_mismatch_requests += 1
+                arm.escalations.append(
+                    {
+                        "reason": "sse_input_usage_mismatch",
+                        "fields": list(sse_input_mismatch_fields),
+                    }
+                )
             if settlement.over_reserve:
                 arm.over_reserve_requests += 1
                 arm.escalations.append(
