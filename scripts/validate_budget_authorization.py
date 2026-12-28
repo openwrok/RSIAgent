@@ -4896,6 +4896,18 @@ def validate_files(
                                 source=label,
                             )
                         )
+                        # A source that was there, or may have been, held no proof of this
+                        # digest: the price was wrong as well, and it priced what was spent.
+                        if then is not None or not _absent_at(base_root, git_info["modifying_commit"], location[0]):
+                            errors.append(
+                                _error(
+                                    "price_snapshot_sha256_mismatch",
+                                    f"{location[0]} did not give price_snapshot_sha256, or could not be read, "
+                                    "at the commit of the authorization",
+                                    field="price_snapshot_sha256",
+                                    source=label,
+                                )
+                            )
                 # The other registration values a file is checked against were in place as well.
                 if git_info is not None and have_repository:
                     then_at = git_info["modifying_commit"]
