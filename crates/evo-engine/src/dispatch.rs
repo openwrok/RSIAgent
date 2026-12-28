@@ -755,10 +755,16 @@ pub struct ManagementDispatcher {
     trusted_contexts: Arc<Vec<Context>>,
     recovery_started: Arc<AtomicBool>,
     active_workers: Arc<Mutex<BTreeSet<String>>>,
-    optimization_runtime: Option<Arc<crate::optimization::ManagementOptimizationRuntime>>,
+    optimization_runtime: Option<Arc<OptimizationSource>>,
     /// The largest job record a ledger closing may write: the store's bound.
     record_limit: usize,
     command_config: CommandConfig,
+}
+
+/// Where a claimed step takes its runtime from.
+enum OptimizationSource {
+    Fixed(Box<crate::optimization::ManagementOptimizationRuntime>),
+    PerJob(Box<crate::optimization::RoutedRuntimeFactory>),
 }
 
 const JOB_RECORD_LIMIT: usize = 4 * 1024 * 1024;
@@ -810,10 +816,24 @@ impl ManagementDispatcher {
             trusted_contexts: Arc::new(unique),
             recovery_started: Arc::new(AtomicBool::new(false)),
             active_workers: Arc::new(Mutex::new(BTreeSet::new())),
-            optimization_runtime: runtime.map(Arc::new),
+            optimization_runtime: runtime
+                .map(|runtime| Arc::new(OptimizationSource::Fixed(Box::new(runtime)))),
             record_limit: JOB_RECORD_LIMIT,
             command_config: CommandConfig::default(),
         })
+    }
+
+    /// Each step runs on the routing policy bound when it was accepted, built
+    /// by `factory` when the job is claimed.
+    pub fn with_optimization_runtime_factory(
+        store: Store,
+        trusted_contexts: Vec<Context>,
+        factory: crate::optimization::RoutedRuntimeFactory,
+    ) -> Result<Self> {
+        let mut dispatcher = Self::with_optimization_runtime(store, trusted_contexts, None)?;
+        dispatcher.optimization_runtime =
+            Some(Arc::new(OptimizationSource::PerJob(Box::new(factory))));
+        Ok(dispatcher)
     }
 
     /// Lets a test reach the oversized closing without millions of ledger rows.
@@ -1802,6 +1822,25 @@ async fn persist_management(
         ParsedRequest::OptimizationStep(step) => Some(step.development_control_id.clone()),
         _ => None,
     };
+    // The route of a step is the one bound when the step is accepted.
+    let route = match &request {
+        ParsedRequest::OptimizationStep(_) => {
+            crate::boxed(|| session.current_routing_binding(ctx)).await?
+        }
+        _ => None,
+    };
+    let (routing_policy_digest, routing_model_digest) = match route {
+        Some(binding) => {
+            let models = binding
+                .services
+                .into_iter()
+                .map(|(id, service)| (id, service.model_digest))
+                .collect();
+            let models = evo_core::routing::model_digest(&binding.policy, &models)?;
+            (Some(binding.policy_digest), Some(models))
+        }
+        None => (None, None),
+    };
     let job = ManagementJobV2 {
         id: job_id.clone(),
         schema_version: JOB_SCHEMA.into(),
@@ -1825,8 +1864,8 @@ async fn persist_management(
         pending_terminal_state: None,
         optimization: None,
         backup: None,
-        routing_policy_digest: None,
-        routing_model_digest: None,
+        routing_policy_digest,
+        routing_model_digest,
         development_control_id,
     };
     session
@@ -2399,12 +2438,19 @@ impl ManagementOptimizationClaim {
                 "management_optimization_origin_unknown".into(),
             ));
         }
-        // Written with the first stage record, so before any dispatch.
-        if job.routing_policy_digest.is_none() {
-            job.routing_policy_digest = self.routing_policy_digest.clone();
-        }
-        if job.routing_model_digest.is_none() {
-            job.routing_model_digest = self.routing_model_digest.clone();
+        // A routed job carries its route from acceptance on. A fixed runtime
+        // names its own only for a job accepted without a binding.
+        for (bound, running) in [
+            (&mut job.routing_policy_digest, &self.routing_policy_digest),
+            (&mut job.routing_model_digest, &self.routing_model_digest),
+        ] {
+            if bound.is_none() {
+                bound.clone_from(running);
+            } else if bound != running {
+                return Err(Error::Conflict(
+                    "management_optimization_origin_unknown".into(),
+                ));
+            }
         }
         let digest = hash(row.body.as_bytes());
         match &job.optimization {
@@ -2897,7 +2943,7 @@ async fn execute_request(
     claimed: &ManagementJobV2,
     request: ParsedRequest,
     control: &WorkerControl,
-    optimization_runtime: Option<&crate::optimization::ManagementOptimizationRuntime>,
+    optimization_runtime: Option<&OptimizationSource>,
 ) -> Result<ObservedWorkerExit> {
     let mut job = claimed.clone();
     let result = match request {
@@ -3088,10 +3134,43 @@ async fn run_optimization_management(
     job: &mut ManagementJobV2,
     request: OptimizationStepManagementRequest,
     control: &WorkerControl,
-    runtime: Option<&crate::optimization::ManagementOptimizationRuntime>,
+    source: Option<&OptimizationSource>,
 ) -> Result<()> {
     crate::boxed(|| checkpoint_claim(ctx, store, job, "before_optimization_resolve", control))
         .await?;
+    let built;
+    let runtime = match source {
+        // A fixed runtime cannot stand in for the route a job is bound to.
+        Some(OptimizationSource::Fixed(runtime))
+            if job.routing_policy_digest.is_none()
+                || job.routing_policy_digest.as_deref() == runtime.routing_policy_digest() =>
+        {
+            Some(runtime.as_ref())
+        }
+        Some(OptimizationSource::PerJob(factory)) => match &job.routing_policy_digest {
+            Some(digest) => match crate::boxed(|| factory.runtime(ctx, store, digest)).await {
+                Ok(runtime) => {
+                    built = runtime;
+                    built.as_ref()
+                }
+                // These two keep their names as the job's error code.
+                Err(Error::Conflict(code))
+                    if matches!(
+                        code.as_str(),
+                        "routing_service_retired" | "routing_service_code_changed"
+                    ) =>
+                {
+                    job.state = ManagementJobState::Failed;
+                    job.step = "failed".into();
+                    job.error_code = Some(code);
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            },
+            None => None,
+        },
+        _ => None,
+    };
     let Some(runtime) = runtime else {
         job.state = ManagementJobState::Blocked;
         job.step = "optimization_backend_unconfigured".into();
