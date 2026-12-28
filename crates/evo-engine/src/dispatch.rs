@@ -1711,6 +1711,10 @@ async fn persist_management(
         payload_digest: payload_digest.clone(),
         payload: serde_json::to_value(&request).map_err(|_| Error::Internal)?,
     };
+    let development_control_id = match &request {
+        ParsedRequest::OptimizationStep(step) => Some(step.development_control_id.clone()),
+        _ => None,
+    };
     let job = ManagementJobV2 {
         id: job_id.clone(),
         schema_version: JOB_SCHEMA.into(),
@@ -1734,6 +1738,9 @@ async fn persist_management(
         pending_terminal_state: None,
         optimization: None,
         backup: None,
+        routing_policy_digest: None,
+        routing_model_digest: None,
+        development_control_id,
     };
     session
         .put(ctx, "artifact", &private_id, ctx.actor(), &private)
@@ -9625,6 +9632,9 @@ mod tests {
             pending_terminal_state: None,
             optimization: None,
             backup: None,
+            routing_policy_digest: None,
+            routing_model_digest: None,
+            development_control_id: None,
         };
         assert!(matches!(ensure_fence(&job, &job), Err(Error::Conflict(_))));
     }
@@ -9660,6 +9670,9 @@ mod tests {
             pending_terminal_state: None,
             optimization: None,
             backup: None,
+            routing_policy_digest: None,
+            routing_model_digest: None,
+            development_control_id: None,
         };
         let mut session = store.session().await.unwrap();
         session
@@ -9906,6 +9919,9 @@ print(json.dumps(result,sort_keys=True))
             pending_terminal_state: None,
             optimization: None,
             backup: None,
+            routing_policy_digest: None,
+            routing_model_digest: None,
+            development_control_id: None,
         }
     }
 
