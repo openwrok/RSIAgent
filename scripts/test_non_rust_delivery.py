@@ -128,7 +128,7 @@ class NonRustDeliveryTests(unittest.TestCase):
 
     def test_zsh_job_is_pinned_downloads_no_shell_and_cannot_skip(self):
         job = delivery.WORKFLOW.split("  zsh-round-trip:\n")[1]
-        self.assertIn("runs-on: macos-15\n", job)
+        self.assertIn("runs-on: macos-15-intel\n", job)
         self.assertIn("RSIA_REQUIRE_ZSH: '1'\n", job)
         self.assertIn("run: zsh --version\n", job)
         self.assertIn("run: node --test frontend/hub/tests/render.test.mjs\n", job)

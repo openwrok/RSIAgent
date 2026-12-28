@@ -11,7 +11,7 @@
   "python_version": "3.12",
   "zsh_job": {
     "job": "zsh-round-trip",
-    "runs_on": "macos-15",
+    "runs_on": "macos-15-intel",
     "command": [
       "node",
       "--test",
