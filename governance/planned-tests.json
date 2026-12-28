@@ -1,0 +1,1451 @@
+{
+  "schema": "rsia.planned_tests.v1",
+  "anchor": "plan2:AM-07",
+  "tests": [
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_banks_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 100, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_banks_is_refused_at_the_limit",
+      "asserts": [
+        "at 100, one more write answers 409 memory_capacity_exceeded",
+        "details.limit_name is bank_count",
+        "no row is written"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "active_shared_records_is_accepted_just_below_the_limit",
+      "asserts": [
+        "at 1999 active records a new signal is written"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "active_shared_records_is_refused_at_the_limit",
+      "asserts": [
+        "at 2000 a superseding candidate is written and a new signal is skipped as active_capacity_skipped",
+        "if only new signals remain: 409 memory_capacity_exceeded, limit_name active_records_shared, zero writes"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "active_session_records_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 1000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "active_session_records_is_refused_at_the_limit",
+      "asserts": [
+        "at 1000 a new signal in the session layer is refused with limit_name active_records_session",
+        "a project-layer write still succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_records_total_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 500000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_records_total_is_refused_at_the_limit",
+      "asserts": [
+        "at 500000, one more write answers 409 memory_capacity_exceeded",
+        "details.limit_name is records_total",
+        "no row is written"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_diff_events_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 1000000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_diff_events_is_refused_at_the_limit",
+      "asserts": [
+        "at 1000000 an ingest answers 409 memory_capacity_exceeded, limit_name diff_events, zero writes",
+        "memory.records.archive and memory.cleanup.run still complete and count their events"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "record_upstream_closure_is_accepted_just_below_the_limit",
+      "asserts": [
+        "a successor whose closure is within 9000 nodes inherits the old version"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "record_upstream_closure_is_refused_at_the_limit",
+      "asserts": [
+        "over 9000 nodes the record is written without inheriting and lineage_restarted is reported"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "live_snapshots_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 100, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "live_snapshots_is_refused_at_the_limit",
+      "asserts": [
+        "at 100, one more write answers 409 memory_capacity_exceeded",
+        "details.limit_name is snapshots_live",
+        "no row is written"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "total_snapshots_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 10000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "total_snapshots_is_refused_at_the_limit",
+      "asserts": [
+        "at 10000, one more write answers 409 memory_capacity_exceeded",
+        "details.limit_name is snapshots_total",
+        "no row is written"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_promotions_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 50000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_promotions_is_refused_at_the_limit",
+      "asserts": [
+        "at 50000, one more write answers 409 memory_capacity_exceeded",
+        "details.limit_name is promotions",
+        "no row is written"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_ingests_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 50000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_ingests_is_refused_at_the_limit",
+      "asserts": [
+        "at 50000, one more write answers 409 memory_capacity_exceeded",
+        "details.limit_name is ingests",
+        "no row is written"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "ingest_echo_spans_bytes_is_accepted_just_below_the_limit",
+      "asserts": [
+        "spans of 16384 bytes are stored whole"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "ingest_echo_spans_bytes_is_refused_at_the_limit",
+      "asserts": [
+        "longer spans are truncated deterministically and echo_spans_truncated is 1"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "code_threads_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 20000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "code_threads_is_refused_at_the_limit",
+      "asserts": [
+        "at 20000 the write succeeds, no patch is stored and code_round_skipped is reported"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "code_rounds_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 20000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "code_rounds_is_refused_at_the_limit",
+      "asserts": [
+        "at 20000 the write succeeds, no patch is stored and code_round_skipped is reported"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "code_round_patch_bytes_is_accepted_just_below_the_limit",
+      "asserts": [
+        "a patch of 1048576 bytes is stored"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "code_round_patch_bytes_is_refused_at_the_limit",
+      "asserts": [
+        "a patch one byte longer is not stored"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "recall_receipts_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 100000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "recall_receipts_is_refused_at_the_limit",
+      "asserts": [
+        "at 100000, one more write answers 409 memory_capacity_exceeded",
+        "details.limit_name is recall_receipts",
+        "no row is written"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "recall_receipt_items_is_accepted_just_below_the_limit",
+      "asserts": [
+        "a receipt with 55 items is stored"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "recall_receipt_items_is_refused_at_the_limit",
+      "asserts": [
+        "no receipt ever holds 56 items"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "postings_per_record_stay_within_the_field_bound",
+      "asserts": [
+        "maximal fields yield at most 5712 posting rows",
+        "there is no separate refusal"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-engine/tests/service.rs",
+      "function": "prepare_refuses_the_run_past_mvp_capacity_and_writes_nothing",
+      "asserts": [
+        "at the present bound of 1000 the last run is admitted",
+        "the next one is refused with zero writes"
+      ],
+      "state": "present"
+    },
+    {
+      "clause": "plan2:AM-50",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-engine/tests/service.rs",
+      "function": "run_ten_thousand_is_admitted_from_one_below",
+      "asserts": [
+        "with 9999 runs a new key prepares",
+        "a replayed key still succeeds at the bound"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-50",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-engine/tests/service.rs",
+      "function": "run_past_ten_thousand_is_refused_with_zero_writes",
+      "asserts": [
+        "run 10001 answers 409 conflict",
+        "nothing is written"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/import_result_version_capacity_v43.rs",
+      "function": "result_versions_share_one_event_capacity",
+      "asserts": [
+        "an import filling the bound to exactly 10000 is admitted",
+        "one more event is refused"
+      ],
+      "state": "present"
+    },
+    {
+      "clause": "plan2:AM-50",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-engine/tests/memory_cleanup.rs",
+      "function": "archived_service_runs_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 200000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-50",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-engine/tests/memory_cleanup.rs",
+      "function": "archived_service_runs_is_refused_at_the_limit",
+      "asserts": [
+        "at 200000 the submit answers 409 service_run_archive_capacity_exceeded with zero writes",
+        "a job reaching the bound midway archives only the remaining room and ends blocked"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_acceptances_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 50000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "memory_acceptances_is_refused_at_the_limit",
+      "asserts": [
+        "at 50000, one more write answers 409 memory_capacity_exceeded",
+        "details.limit_name is acceptances",
+        "no row is written"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "policy_enablements_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 1000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-storage/tests/memory_capacity.rs",
+      "function": "policy_enablements_is_refused_at_the_limit",
+      "asserts": [
+        "the 1001st enable answers 409 memory_capacity_exceeded, limit_name policy_enablements",
+        "disable still succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/dev_channel.rs",
+      "function": "dev_channel_enablements_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 1000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/dev_channel.rs",
+      "function": "dev_channel_enablements_is_refused_at_the_limit",
+      "asserts": [
+        "the 1001st enable answers 409 dev_channel_capacity_exceeded",
+        "disable still succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/findings_ack.rs",
+      "function": "finding_acks_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 10000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/findings_ack.rs",
+      "function": "finding_acks_is_refused_at_the_limit",
+      "asserts": [
+        "at 10000, one more write answers 409 finding_ack_capacity_exceeded",
+        "no row is written"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/dev_channel.rs",
+      "function": "dev_compiler_profiles_is_accepted_just_below_the_limit",
+      "asserts": [
+        "bootstrap writes the single record"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/dev_channel.rs",
+      "function": "dev_compiler_profiles_is_refused_at_the_limit",
+      "asserts": [
+        "a second bootstrap adds no record"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/dev_channel.rs",
+      "function": "dev_empty_roots_is_accepted_just_below_the_limit",
+      "asserts": [
+        "bootstrap writes the single record"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/dev_channel.rs",
+      "function": "dev_empty_roots_is_refused_at_the_limit",
+      "asserts": [
+        "a second bootstrap adds no record"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/dev_channel.rs",
+      "function": "dev_profile_selections_is_accepted_just_below_the_limit",
+      "asserts": [
+        "bootstrap writes the single record"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/dev_channel.rs",
+      "function": "dev_profile_selections_is_refused_at_the_limit",
+      "asserts": [
+        "a second bootstrap adds no record"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/dev_channel.rs",
+      "function": "dev_parent_selections_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 1200, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/dev_channel.rs",
+      "function": "dev_parent_selections_is_refused_at_the_limit",
+      "asserts": [
+        "at 1200, one more write answers 409 dev_channel_capacity_exceeded",
+        "no row is written"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/instance_kind.rs",
+      "function": "instance_kind_records_is_accepted_just_below_the_limit",
+      "asserts": [
+        "the first write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/instance_kind.rs",
+      "function": "instance_kind_records_is_refused_at_the_limit",
+      "asserts": [
+        "a later write adds no record"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/delivery_surface.rs",
+      "function": "delivery_surface_records_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 10000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/delivery_surface.rs",
+      "function": "delivery_surface_records_is_refused_at_the_limit",
+      "asserts": [
+        "at 10000 serve starts and host_surface.register succeeds while nothing new is written",
+        "a pointer whose content already has a record is unaffected"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/delivery_surface.rs",
+      "function": "delivery_surface_selections_is_accepted_just_below_the_limit",
+      "asserts": [
+        "a pointer gets its selection"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/delivery_surface.rs",
+      "function": "delivery_surface_selections_is_refused_at_the_limit",
+      "asserts": [
+        "a changed surface replaces the selection instead of adding one"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/formal_registration.rs",
+      "function": "formal_registration_versions_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 1000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/formal_registration.rs",
+      "function": "formal_registration_versions_is_refused_at_the_limit",
+      "asserts": [
+        "at 1000 FreezeProfile answers capacity_conflict with zero writes",
+        "a replay of the same content writes nothing and is not counted"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/meta_holdout.rs",
+      "function": "meta_holdouts_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 10, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/meta_holdout.rs",
+      "function": "meta_holdouts_is_refused_at_the_limit",
+      "asserts": [
+        "a repeated group and round answers 409 conflict",
+        "no eleventh record exists"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/capacity_producers_v43.rs",
+      "function": "candidate_and_bundle_records_count_against_their_parent_items",
+      "asserts": [
+        "each format counts in the item it names",
+        "there is no separate refusal"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/formal_registration.rs",
+      "function": "formal_host_records_follow_the_external_service_bound",
+      "asserts": [
+        "records are written with the provider registration",
+        "the external service refusal stops them"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/meta_trial_v42.rs",
+      "function": "meta_trial_record_limit_is_enforced_when_frozen",
+      "asserts": [
+        "the record below the bound is written",
+        "the one past it is refused"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/formal_registration.rs",
+      "function": "environment_signature_is_one_per_formal_report",
+      "asserts": [
+        "each report has one signature",
+        "no separate bound refuses it"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/host_certification.rs",
+      "function": "host_certifications_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 100, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/host_certification.rs",
+      "function": "host_certifications_is_refused_at_the_limit",
+      "asserts": [
+        "at 100, one more write answers 409 conflict (capacity)",
+        "no row is written"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-storage/tests/view_index.rs",
+      "function": "view_index_holds_one_row_per_candidate_and_report",
+      "asserts": [
+        "each candidate and report has exactly one row",
+        "no separate refusal"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-38",
+      "acceptance": "plan2:H2-01",
+      "file": "crates/evo-engine/tests/service_routing.rs",
+      "function": "routing_policies_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 1000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-38",
+      "acceptance": "plan2:H2-01",
+      "file": "crates/evo-engine/tests/service_routing.rs",
+      "function": "routing_policies_is_refused_at_the_limit",
+      "asserts": [
+        "at 1000, one more write answers 409 routing_capacity_exceeded",
+        "no row is written"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-38",
+      "acceptance": "plan2:H2-01",
+      "file": "crates/evo-engine/tests/service_routing.rs",
+      "function": "routing_bindings_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 10000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-38",
+      "acceptance": "plan2:H2-01",
+      "file": "crates/evo-engine/tests/service_routing.rs",
+      "function": "routing_bindings_is_refused_at_the_limit",
+      "asserts": [
+        "at 10000, one more write answers 409 routing_capacity_exceeded",
+        "no row is written"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-38",
+      "acceptance": "plan2:H2-01",
+      "file": "crates/evo-engine/tests/service_routing.rs",
+      "function": "active_model_services_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 1000, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-38",
+      "acceptance": "plan2:H2-01",
+      "file": "crates/evo-engine/tests/service_routing.rs",
+      "function": "active_model_services_is_refused_at_the_limit",
+      "asserts": [
+        "the 1001st active registration fails its job with routing_capacity_exceeded and writes no row",
+        "retiring a service still succeeds at the bound"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:H2-07",
+      "file": "crates/evo-engine/tests/budget_amend.rs",
+      "function": "budget_limit_amends_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 100, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:H2-07",
+      "file": "crates/evo-engine/tests/budget_amend.rs",
+      "function": "budget_limit_amends_is_refused_at_the_limit",
+      "asserts": [
+        "the 101st limit amend answers 409 budget_amend_limit_exceeded",
+        "stop still succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:MT-01",
+      "file": "crates/evo-http/tests/identity_file.rs",
+      "function": "agent_identities_is_accepted_just_below_the_limit",
+      "asserts": [
+        "an identity file with 8 entries loads"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:MT-01",
+      "file": "crates/evo-http/tests/identity_file.rs",
+      "function": "agent_identities_is_refused_at_the_limit",
+      "asserts": [
+        "an identity file with 9 entries stops startup before the port is bound, leaking no token"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:MT-01",
+      "file": "crates/evo-http/tests/identity_file.rs",
+      "function": "host_identities_is_accepted_just_below_the_limit",
+      "asserts": [
+        "an identity file with 8 entries loads"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:MT-01",
+      "file": "crates/evo-http/tests/identity_file.rs",
+      "function": "host_identities_is_refused_at_the_limit",
+      "asserts": [
+        "an identity file with 9 entries stops startup before the port is bound, leaking no token"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:MT-01",
+      "file": "crates/evo-http/tests/identity_file.rs",
+      "function": "observer_identities_is_accepted_just_below_the_limit",
+      "asserts": [
+        "an identity file with 1 entries loads"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:MT-01",
+      "file": "crates/evo-http/tests/identity_file.rs",
+      "function": "observer_identities_is_refused_at_the_limit",
+      "asserts": [
+        "an identity file with 2 entries stops startup before the port is bound, leaking no token"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A2-08",
+      "file": "crates/evo-engine/tests/memory_taint.rs",
+      "function": "taint_trace_items_is_accepted_just_below_the_limit",
+      "asserts": [
+        "10000 items are returned without truncation"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": "plan2:A2-08",
+      "file": "crates/evo-engine/tests/memory_taint.rs",
+      "function": "taint_trace_items_is_refused_at_the_limit",
+      "asserts": [
+        "more than 10000 items are cut and truncated is true"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/exploration_v41.rs",
+      "function": "step_source_runs_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 16, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/exploration_v41.rs",
+      "function": "step_source_runs_is_refused_at_the_limit",
+      "asserts": [
+        "17 run ids answer 400 invalid_input with details.limit_name step_sources and zero writes"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/exploration_v41.rs",
+      "function": "reflection_batch_traces_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 8, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/exploration_v41.rs",
+      "function": "reflection_batch_traces_is_refused_at_the_limit",
+      "asserts": [
+        "9 traces in one batch answer 400 invalid_input with details.limit_name reflection_batch_traces"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/exploration_v41.rs",
+      "function": "lineage_depth_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 16, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/exploration_v41.rs",
+      "function": "lineage_depth_is_refused_at_the_limit",
+      "asserts": [
+        "a parent at generation 15 passes; at 16 the step answers 409 lineage_limit_exceeded, limit_name lineage_depth"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/exploration_v41.rs",
+      "function": "lineage_sources_is_accepted_just_below_the_limit",
+      "asserts": [
+        "with the count one below 256, one more write succeeds"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-07",
+      "acceptance": null,
+      "file": "crates/evo-engine/tests/exploration_v41.rs",
+      "function": "lineage_sources_is_refused_at_the_limit",
+      "asserts": [
+        "256 sources pass; 257 answer 409 lineage_limit_exceeded, limit_name lineage_sources"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-12",
+      "acceptance": "plan2:A2-13",
+      "file": "crates/evo-mcp/tests/service.rs",
+      "function": "evo_prepare_descriptor_negotiates_protocol_version_two",
+      "asserts": [
+        "tools/list still has four tools and the descriptor is at most 2000 bytes",
+        "it matches the v2 golden"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-12",
+      "acceptance": "plan2:A2-13",
+      "file": "crates/evo-mcp/tests/service.rs",
+      "function": "evo_prepare_v1_input_keeps_its_meaning",
+      "asserts": [
+        "a v1 request gives the v1 result",
+        "an unknown protocol_version is refused"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-12",
+      "acceptance": "plan2:A2-13",
+      "file": "crates/evo-engine/tests/service.rs",
+      "function": "prepare_v2_payload_hash_covers_only_the_client_request",
+      "asserts": [
+        "the same request replays",
+        "a changed request under the same key is refused"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": "plan2:A1-14",
+      "file": "crates/evo-engine/tests/memory_admin.rs",
+      "function": "memory_bank_create_applies_and_audits_once",
+      "asserts": [
+        "an Admin call to memory.bank.create takes effect and writes one audit row"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": "plan2:A1-14",
+      "file": "crates/evo-engine/tests/memory_admin.rs",
+      "function": "memory_bank_create_refuses_with_zero_writes",
+      "asserts": [
+        "a wrong role or a bad request to memory.bank.create is refused with its error code and writes nothing"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": "plan2:A1-14",
+      "file": "crates/evo-engine/tests/memory_admin.rs",
+      "function": "memory_bank_configure_applies_and_audits_once",
+      "asserts": [
+        "an Admin call to memory.bank.configure takes effect and writes one audit row"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": "plan2:A1-14",
+      "file": "crates/evo-engine/tests/memory_admin.rs",
+      "function": "memory_bank_configure_refuses_with_zero_writes",
+      "asserts": [
+        "a wrong role or a bad request to memory.bank.configure is refused with its error code and writes nothing"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": "plan2:A1-14",
+      "file": "crates/evo-engine/tests/memory_admin.rs",
+      "function": "memory_bank_archive_applies_and_audits_once",
+      "asserts": [
+        "an Admin call to memory.bank.archive takes effect and writes one audit row"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": "plan2:A1-14",
+      "file": "crates/evo-engine/tests/memory_admin.rs",
+      "function": "memory_bank_archive_refuses_with_zero_writes",
+      "asserts": [
+        "a wrong role or a bad request to memory.bank.archive is refused with its error code and writes nothing"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": "plan2:A1-14",
+      "file": "crates/evo-engine/tests/memory_admin.rs",
+      "function": "memory_records_archive_applies_and_audits_once",
+      "asserts": [
+        "an Admin call to memory.records.archive takes effect and writes one audit row"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": "plan2:A1-14",
+      "file": "crates/evo-engine/tests/memory_admin.rs",
+      "function": "memory_records_archive_refuses_with_zero_writes",
+      "asserts": [
+        "a wrong role or a bad request to memory.records.archive is refused with its error code and writes nothing"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": "plan2:A1-14",
+      "file": "crates/evo-engine/tests/memory_cleanup.rs",
+      "function": "memory_cleanup_run_applies_and_audits_once",
+      "asserts": [
+        "an Admin call to memory.cleanup.run takes effect and writes one audit row"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": "plan2:A1-14",
+      "file": "crates/evo-engine/tests/memory_cleanup.rs",
+      "function": "memory_cleanup_run_refuses_with_zero_writes",
+      "asserts": [
+        "a wrong role or a bad request to memory.cleanup.run is refused with its error code and writes nothing"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": null,
+      "file": "crates/evo-http/tests/health_v1.rs",
+      "function": "v1_health_enforces_auth_roles_zero_side_effects_and_exact_schema_fields",
+      "asserts": [
+        "the registered roles read v1 health",
+        "other callers are refused and nothing is written"
+      ],
+      "state": "present"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": null,
+      "file": "crates/evo-http/tests/health_v1.rs",
+      "function": "v2_health_serves_every_field_to_the_four_roles_without_writing",
+      "asserts": [
+        "the four roles get every field",
+        "nothing is written"
+      ],
+      "state": "present"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": null,
+      "file": "crates/evo-http/tests/health_v1.rs",
+      "function": "phase_two_names_are_refused_over_http_without_writing",
+      "asserts": [
+        "phase-two names, health.read and restore.scrub included, are not manage operations",
+        "nothing is written"
+      ],
+      "state": "present"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": null,
+      "file": "crates/evo-core/tests/management_registry_v43.rs",
+      "function": "registry_matches_the_phase_two_table_exactly",
+      "asserts": [
+        "planes, roles and execution modes equal the table",
+        "health.read is not an admin operation"
+      ],
+      "state": "present"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": "plan2:A1-14",
+      "file": "crates/evo-engine/tests/restore_scrub.rs",
+      "function": "restore_scrub_erases_revoked_memory_content",
+      "asserts": [
+        "revoked bodies and patches are erased and postings rebuilt"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-16",
+      "acceptance": "plan2:A1-14",
+      "file": "crates/evo-engine/tests/restore_scrub.rs",
+      "function": "restore_scrub_refuses_without_a_trusted_revocation_anchor",
+      "asserts": [
+        "a backup without the anchor is quarantined",
+        "the library is not served"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-17",
+      "acceptance": "plan2:A2-14",
+      "file": "crates/evo-engine/tests/service.rs",
+      "function": "prepare_v2_request_digest_includes_memory_context",
+      "asserts": [
+        "a changed memory_context changes the v2 digest",
+        "the v1 digest is unchanged"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-17",
+      "acceptance": "plan2:A2-18",
+      "file": "crates/evo-engine/tests/service.rs",
+      "function": "prepare_injects_only_an_approved_or_enabled_memory_policy",
+      "asserts": [
+        "an approved or enabled policy returns memory_context",
+        "an unapproved one returns none"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-17",
+      "acceptance": "plan2:A2-24",
+      "file": "crates/evo-engine/tests/service.rs",
+      "function": "prepare_without_policy_or_arm_behaves_as_without_evolution",
+      "asserts": [
+        "with none of policy, arm, dev channel or notices the v1 behaviour is equal"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-48",
+      "acceptance": "plan2:A1-18",
+      "file": "crates/evo-core/tests/resolved_bundle_v4.rs",
+      "function": "v4_accepted_vectors",
+      "asserts": [
+        "accepted vectors compile and replay to their digests"
+      ],
+      "state": "present"
+    },
+    {
+      "clause": "plan2:AM-48",
+      "acceptance": "plan2:A1-18",
+      "file": "crates/evo-core/tests/resolved_bundle_v4.rs",
+      "function": "a_missing_ninth_origin_is_invalid",
+      "asserts": [
+        "a V4 bundle without the memory_policy origin is rejected"
+      ],
+      "state": "present"
+    },
+    {
+      "clause": "plan2:AM-48",
+      "acceptance": "plan2:A1-18",
+      "file": "crates/evo-core/tests/resolved_bundle_v4.rs",
+      "function": "v3_vector_replays_and_its_bytes_are_unchanged",
+      "asserts": [
+        "a V3 bundle replays with no policy and unchanged bytes"
+      ],
+      "state": "present"
+    },
+    {
+      "clause": "plan2:AM-48",
+      "acceptance": "plan2:A1-18",
+      "file": "crates/evo-core/tests/resolved_bundle_v4.rs",
+      "function": "strict_structure_and_origin_set",
+      "asserts": [
+        "unknown or missing fields are rejected"
+      ],
+      "state": "present"
+    },
+    {
+      "clause": "plan2:AM-48",
+      "acceptance": "plan2:A1-18",
+      "file": "crates/evo-core/tests/resolved_bundle_v4.rs",
+      "function": "each_version_reads_only_its_own_shape",
+      "asserts": [
+        "neither version reads the other"
+      ],
+      "state": "present"
+    },
+    {
+      "clause": "plan2:AM-48",
+      "acceptance": "plan2:A1-18",
+      "file": "crates/evo-engine/tests/service.rs",
+      "function": "staging_accepts_a_v3_parent_with_a_v4_child",
+      "asserts": [
+        "V3 parent with V4 child stages",
+        "V4 parent with V3 child answers 400 invalid_input with zero writes"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-48",
+      "acceptance": "plan2:A2-18",
+      "file": "crates/evo-engine/tests/service.rs",
+      "function": "ephemeral_eval_loads_the_arm_bundle_without_approval",
+      "asserts": [
+        "an ephemeral_eval instance runs the arm bundle",
+        "another instance refuses an unapproved bundle"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-39",
+      "acceptance": "plan2:A1-19",
+      "file": "crates/evo-engine/tests/source_revoke_management_v45.rs",
+      "function": "an_import_source_artifact_is_revocable",
+      "asserts": [
+        "an import source artifact is still revocable"
+      ],
+      "state": "present"
+    },
+    {
+      "clause": "plan2:AM-39",
+      "acceptance": "plan2:A1-19",
+      "file": "crates/evo-engine/tests/source_revoke_management_v45.rs",
+      "function": "a_memory_record_is_revocable_at_the_direct_entry",
+      "asserts": [
+        "source.revoke with memory_record cleans the record and its derivatives",
+        "another namespace's id is not found, zero writes"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-39",
+      "acceptance": "plan2:A1-19",
+      "file": "crates/evo-engine/tests/source_revoke_management_v45.rs",
+      "function": "a_service_run_is_revocable_at_the_direct_entry",
+      "asserts": [
+        "live and archived service runs are accepted",
+        "a body with an unknown field is refused"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-39",
+      "acceptance": "plan2:A1-09",
+      "file": "crates/evo-storage/tests/revocable_memory_sources.rs",
+      "function": "eligibility_and_collision_check_cover_three_source_kinds",
+      "asserts": [
+        "a registered memory record qualifies",
+        "a second kind with the same id answers 409 conflict, zero writes"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-39",
+      "acceptance": "plan2:A1-09",
+      "file": "crates/evo-storage/tests/revocable_memory_sources.rs",
+      "function": "tombstone_dependency_is_found_for_memory_record",
+      "asserts": [
+        "a revoked record is reported revoked",
+        "an unrevoked one is not"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-39",
+      "acceptance": "plan2:A1-09",
+      "file": "crates/evo-storage/tests/revocable_memory_sources.rs",
+      "function": "cleanup_allowlist_recognises_service_run_and_memory_record",
+      "asserts": [
+        "multi-identity runs finish cleanup",
+        "an unknown shape stays blocked_unknown_scope"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-39",
+      "acceptance": "plan2:A1-09",
+      "file": "crates/evo-storage/tests/revocable_memory_sources.rs",
+      "function": "capacity_frees_a_cleaned_memory_record_source",
+      "asserts": [
+        "a lawfully cleaned source releases quota",
+        "a forged marker does not"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-39",
+      "acceptance": "plan2:A1-09",
+      "file": "crates/evo-storage/tests/revocable_memory_sources.rs",
+      "function": "upstream_walk_follows_memory_record_state",
+      "asserts": [
+        "a revoked upstream record blocks the derived one",
+        "an active one does not"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-39",
+      "acceptance": "plan2:A1-03",
+      "file": "crates/evo-engine/tests/restore_scrub.rs",
+      "function": "restore_accepts_trusted_memory_record_tombstones",
+      "asserts": [
+        "a trusted memory_record tombstone is replayed",
+        "an untrusted one is refused"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-50",
+      "acceptance": "plan2:A1-17",
+      "file": "crates/evo-engine/tests/memory_cleanup.rs",
+      "function": "service_run_archive_rewrites_only_eligible_runs",
+      "asserts": [
+        "a run past the age is rewritten in place and its goal is gone",
+        "younger, anchored or cleanup-pending runs are untouched"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-50",
+      "acceptance": "plan2:A1-17",
+      "file": "crates/evo-engine/tests/memory_cleanup.rs",
+      "function": "archived_run_refuses_new_work_and_replays_old_ingest",
+      "asserts": [
+        "new work answers 410 run_archived with zero writes",
+        "an earlier ingest replays its first result"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-50",
+      "acceptance": "plan2:A1-17",
+      "file": "crates/evo-engine/tests/memory_cleanup.rs",
+      "function": "archived_run_stays_a_revocation_source",
+      "asserts": [
+        "revoking an archived run cleans its records"
+      ],
+      "state": "planned"
+    },
+    {
+      "clause": "plan2:AM-50",
+      "acceptance": "plan2:A1-13",
+      "file": "crates/evo-engine/tests/memory_cleanup.rs",
+      "function": "archived_run_leaves_the_run_count",
+      "asserts": [
+        "after archiving one more run is admitted",
+        "an unarchived run still counts"
+      ],
+      "state": "planned"
+    }
+  ]
+}
