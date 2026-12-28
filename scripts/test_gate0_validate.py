@@ -27,6 +27,10 @@ SCHEMA_PATH = (
 TEMPLATE_PATH = (
     REPO_ROOT / "eval" / "gate0" / "schema" / "template.registration.json"
 )
+DELTA_PATH = (
+    REPO_ROOT
+    / "docs/phase2/norms/n9-evidence-interfaces/gate0-registration.delta.json"
+)
 
 
 def _load_validator():
@@ -173,8 +177,8 @@ def _build_template_budget_auth(exec_profile: dict[str, Any]) -> bytes:
         "parts": [
             {"part": "smoke", "limit_usd_micros": 15000000},
             {"part": "pilot", "limit_usd_micros": 120000000},
-            {"part": "canary", "limit_usd_micros": 13440000},
-            {"part": "main", "limit_usd_micros": 571560000},
+            {"part": "canary", "limit_usd_micros": 6720000},
+            {"part": "main", "limit_usd_micros": 578280000},
         ],
         "exec_profile_sha256": gv.jcs_sha256(exec_profile),
         "price_snapshot_sha256": "2" * 64,
@@ -188,6 +192,68 @@ def _build_template_budget_auth(exec_profile: dict[str, Any]) -> bytes:
 def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+HOST_CONFIG_PATHS = "governance/host-config-paths.txt"
+HOST_CONFIG_VECTORS_PATH = (
+    REPO_ROOT
+    / "docs/phase2/norms/n9-evidence-interfaces/vectors/host-config-digest.json"
+)
+
+
+def _host_config_entries() -> list[str]:
+    return (REPO_ROOT / HOST_CONFIG_PATHS).read_text(encoding="utf-8").split()
+
+
+def _host_config_files() -> dict[str, bytes]:
+    return {
+        "hooks.json": b'{"hooks":{}}\n',
+        "mcp.json": b'{"mcpServers":{}}\n',
+        "moved-paths.json": (json.dumps(_host_config_entries()) + "\n").encode("utf-8"),
+    }
+
+
+def _write_host_config(repo_dir: Path, reg_id: str, files: dict[str, bytes]) -> Path:
+    folder = repo_dir / "eval" / "runner" / "host-config" / reg_id
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, raw in files.items():
+        (folder / name).write_bytes(raw)
+    return folder
+
+
+CANARY_VECTORS_PATH = (
+    REPO_ROOT
+    / "docs/phase2/norms/n9-evidence-interfaces/vectors/canary-probe-set.json"
+)
+
+
+def _probe(index: int, **changes: Any) -> dict[str, Any]:
+    body = json.dumps(
+        {
+            "max_tokens": 2000,
+            "messages": [{"role": "user", "content": f"synthetic question {index}"}],
+        }
+    )
+    return {"probe_id": f"p{index:02d}", "body": body, "answer": str(index), **changes}
+
+
+def _probe_set_bytes(probes: list[Any] | None = None) -> bytes:
+    if probes is None:
+        probes = [_probe(i) for i in range(20)]
+    doc = {"schema": "rsia.canary_probe_set.v1", "probes": probes}
+    return (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+
+
+def _write_probe_set(repo_dir: Path, reg_id: str, raw: bytes) -> Path:
+    path = repo_dir / "eval" / "gate0" / reg_id / "canary-probes.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(raw)
+    return path
+
+
+def _commit_all(repo_dir: Path, message: str) -> None:
+    _git(repo_dir, ["add", "-A", "-f"])
+    _git(repo_dir, ["commit", "-q", "-m", message])
 
 
 def _build_companion_fixture_repo(repo_dir: Path) -> dict[str, Any]:
@@ -215,8 +281,16 @@ def _build_companion_fixture_repo(repo_dir: Path) -> dict[str, Any]:
     auth_path.parent.mkdir(parents=True, exist_ok=True)
     auth_path.write_bytes(_build_template_budget_auth(template_doc["exec_profile"]))
 
-    _git(repo_dir, ["add", "."])
-    _git(repo_dir, ["commit", "-q", "-m", "fixture baseline"])
+    # 4. Executor configuration directory and the list of host paths it moves
+    _write_host_config(repo_dir, reg_id, _host_config_files())
+    listed = repo_dir / HOST_CONFIG_PATHS
+    listed.parent.mkdir(parents=True, exist_ok=True)
+    listed.write_bytes((REPO_ROOT / HOST_CONFIG_PATHS).read_bytes())
+
+    # 5. Canary probe set of the registration
+    _write_probe_set(repo_dir, reg_id, _probe_set_bytes())
+
+    _commit_all(repo_dir, "fixture baseline")
     return template_doc
 
 
@@ -353,6 +427,406 @@ class Gate0ValidatorTests(unittest.TestCase):
         self.assertEqual(
             schema["properties"]["schema"]["const"], "rsia.gate0_registration.v1"
         )
+
+    def test_template_carries_the_current_values(self) -> None:
+        delta = gv.loads_strict_json(DELTA_PATH.read_bytes())
+        changes = {entry["id"]: entry for entry in delta["template_changes"]}
+        model = "claude-sonnet-5-6"
+        self.assertEqual(self.template["exec_profile"]["model_version_string"], model)
+        self.assertEqual(
+            self.template["decision_config"]["model_version_string"], model
+        )
+        price = self.template["cost_metric"]["price_snapshot"]
+        self.assertEqual(price["input_micros_per_mtok"], 2_000_000)
+        self.assertEqual(price["output_micros_per_mtok"], 10_000_000)
+        want = [
+            {k: v for k, v in entry.items() if k != "micros_per_mtok"}
+            for entry in changes["T-05"]["required"]
+        ]
+        got = price["other_categories"]
+        self.assertEqual(
+            [{k: v for k, v in e.items() if k != "micros_per_mtok"} for e in got],
+            want,
+        )
+        self.assertEqual(
+            [e["micros_per_mtok"] for e in got], [2_500_000, 4_000_000, 100_000]
+        )
+        self.assertEqual(price["subset_fields"], changes["T-06"]["required"])
+        self.assertIn("hook_config_sha256", self.template["exec_profile"]["harness"])
+        self.assertEqual(self.template["pilot_caps"]["input_tokens"], 3_000_000)
+
+    def test_schema_matches_validator_for_harness_category_and_input_cap(
+        self,
+    ) -> None:
+        delta = gv.loads_strict_json(DELTA_PATH.read_bytes())
+        changes = {entry["id"]: entry for entry in delta["schema_changes"]}
+        props = gv.loads_strict_json(SCHEMA_PATH.read_bytes())["properties"]
+
+        harness = props["exec_profile"]["properties"]["harness"]
+        self.assertEqual(set(harness["required"]), set(gv.HARNESS_KEYS))
+        self.assertEqual(set(harness["properties"]), set(gv.HARNESS_KEYS))
+        self.assertEqual(
+            harness["properties"]["hook_config_sha256"]["pattern"],
+            changes["S-01"]["required"]["properties_add"]["hook_config_sha256"][
+                "pattern"
+            ],
+        )
+
+        price = props["cost_metric"]["properties"]["price_snapshot"]["oneOf"][1]
+        item = price["properties"]["other_categories"]["items"]
+        self.assertEqual(set(item["required"]), set(gv.OTHER_CATEGORY_KEYS))
+        enum = changes["S-02"]["required"]["properties_add"]["category"]["enum"]
+        self.assertEqual(item["properties"]["category"]["enum"], enum)
+        self.assertEqual(gv.ALLOWED_USAGE_CATEGORIES, frozenset(enum))
+
+        cap = props["pilot_caps"]["properties"]["input_tokens"]["maximum"]
+        self.assertEqual(cap, gv.MAX_PILOT_INPUT_TOKENS)
+        self.assertEqual(cap, 3_000_000)
+
+    def test_harness_hook_config_digest(self) -> None:
+        doc = copy.deepcopy(self.template)
+        del doc["exec_profile"]["harness"]["hook_config_sha256"]
+        self._assert_single_class_hit("R-1", doc, check_cli=True)
+        doc = copy.deepcopy(self.template)
+        doc["exec_profile"]["harness"]["hook_config_sha256"] = 5
+        self._assert_single_class_hit("R-1", doc)
+        for bad in ("", "5" * 63, "A" * 64, "5" * 64 + "\n"):
+            with self.subTest(value=bad):
+                doc = copy.deepcopy(self.template)
+                doc["exec_profile"]["harness"]["hook_config_sha256"] = bad
+                self._assert_single_class_hit("R-3", doc)
+
+    def test_other_category_field(self) -> None:
+        def with_category(value: Any) -> dict[str, Any]:
+            doc = copy.deepcopy(self.template)
+            entry = doc["cost_metric"]["price_snapshot"]["other_categories"][0]
+            if value is None:
+                del entry["category"]
+            else:
+                entry["category"] = value
+            return doc
+
+        self._assert_single_class_hit("R-1", with_category(None), check_cli=True)
+        for bad in (5, "", "cache_write", "Cache_read"):
+            with self.subTest(value=bad):
+                self._assert_single_class_hit("R-1", with_category(bad))
+
+        doc = copy.deepcopy(self.template)
+        doc["cost_metric"]["price_snapshot"]["other_categories"].append(
+            {
+                "usage_field": "server_tool_tokens",
+                "kind": "input",
+                "category": "other",
+                "micros_per_mtok": 1,
+            }
+        )
+        result = self._validate(doc)
+        self.assertTrue(result["valid"], result["errors"])
+
+    def test_pilot_input_cap_boundary(self) -> None:
+        for allowed in (400_000, 400_001, 3_000_000):
+            with self.subTest(value=allowed):
+                doc = copy.deepcopy(self.template)
+                doc["pilot_caps"]["input_tokens"] = allowed
+                result = self._validate(doc)
+                self.assertTrue(result["valid"], result["errors"])
+        doc = copy.deepcopy(self.template)
+        doc["pilot_caps"]["input_tokens"] = 3_000_001
+        self._assert_single_class_hit("R-13", doc, check_cli=True)
+
+    def _host_config_doc(
+        self, files: dict[str, bytes], *, digest: str | None = None
+    ) -> dict[str, Any]:
+        """Commit ``files`` as the configuration directory and register its digest."""
+        folder = _write_host_config(self.repo, self.template["registration_id"], {})
+        for stale in folder.iterdir():
+            stale.unlink()
+        _write_host_config(self.repo, self.template["registration_id"], files)
+        _git(self.repo, ["add", "-A", "-f"])
+        _git(self.repo, ["commit", "-q", "--allow-empty", "-m", "configuration"])
+        doc = copy.deepcopy(self.template)
+        doc["exec_profile"]["harness"]["hook_config_sha256"] = (
+            digest or gv.host_config_digest(files)
+        )
+        # The authorization file binds the exec_profile digest; write the matching one.
+        reg = self.template["registration_id"]
+        raw = _build_template_budget_auth(doc["exec_profile"])
+        (self.repo / "eval" / "gate0" / reg / f"budget-auth-gate0-{reg}.json").write_bytes(raw)
+        _git(self.repo, ["add", "-A", "-f"])
+        _git(self.repo, ["commit", "-q", "--allow-empty", "-m", "authorization"])
+        doc["budget_authorization_sha256"] = hashlib.sha256(raw).hexdigest()
+        return doc
+
+    def test_template_digest_is_that_of_the_fixture_configuration(self) -> None:
+        self.assertEqual(
+            self.template["exec_profile"]["harness"]["hook_config_sha256"],
+            gv.host_config_digest(_host_config_files()),
+        )
+
+    def test_r18_digest_matches_published_vector(self) -> None:
+        vectors = gv.loads_strict_json(HOST_CONFIG_VECTORS_PATH.read_bytes())
+        case = vectors["cases"][0]
+        files = {
+            entry["path"]: bytes.fromhex(entry["content_hex"])
+            for entry in case["files"]
+        }
+        self.assertEqual(gv.host_config_digest(files), case["expected"])
+        preimage = [
+            {"path": name, "sha256": hashlib.sha256(files[name]).hexdigest()}
+            for name in sorted(files)
+        ]
+        self.assertEqual(gv.jcs_bytes(preimage).hex(), case["canonical_hex"])
+        for reject in vectors["rejects"]:
+            if reject.get("expected") == "not_canonical_preimage":
+                self.assertNotEqual(gv.jcs_sha256(reject["input"]), case["expected"])
+
+        # The vector's moved-paths file lists one entry, so the list matches it.
+        (self.repo / HOST_CONFIG_PATHS).write_text(
+            "".join(f"{e}\n" for e in json.loads(files["moved-paths.json"])),
+            encoding="utf-8",
+        )
+        doc = self._host_config_doc(files, digest=case["expected"])
+        result = self._validate(doc)
+        self.assertTrue(result["valid"], result["errors"])
+
+        extra = dict(files, **{"z.json": b"{}\n"})
+        missing = {k: v for k, v in files.items() if k != "moved-paths.json"}
+        for name, bad in (("extra_file", extra), ("missing_file", missing)):
+            with self.subTest(case=name):
+                self._assert_single_class_hit("R-18", self._host_config_doc(bad))
+
+    def test_r18_configuration_directory(self) -> None:
+        good = _host_config_files()
+        result = self._validate(self._host_config_doc(good))
+        self.assertTrue(result["valid"], result["errors"])
+        entries = _host_config_entries()
+        more = dict(
+            good,
+            **{"moved-paths.json": json.dumps(entries + ["extra/"]).encode("utf-8")},
+        )
+        result = self._validate(self._host_config_doc(more))
+        self.assertTrue(result["valid"], result["errors"])
+
+        def moved(value: bytes) -> dict[str, bytes]:
+            return dict(good, **{"moved-paths.json": value})
+
+        bad_files = {
+            "extra_file": dict(good, **{"notes.txt": b"x\n"}),
+            "missing_hooks": {k: v for k, v in good.items() if k != "hooks.json"},
+            "missing_mcp": {k: v for k, v in good.items() if k != "mcp.json"},
+            "no_directory": {},
+            "arm_in_hooks": dict(good, **{"hooks.json": b'{"a":"mem_min"}\n'}),
+            "arm_in_mcp_key": dict(good, **{"mcp.json": b'{"no_mem_matched":1}\n'}),
+            "arm_escaped": dict(good, **{"mcp.json": b'{"a":"mem\\u005fmin"}\n'}),
+            "entry_missing": moved(json.dumps(entries[1:]).encode("utf-8")),
+            "entry_altered": moved(
+                json.dumps([entries[0].rstrip("/")] + entries[1:]).encode("utf-8")
+            ),
+            "not_json": moved("\n".join(entries).encode("utf-8")),
+            "not_a_list": moved(json.dumps({"paths": entries}).encode("utf-8")),
+            "not_strings": moved(json.dumps(entries + [1]).encode("utf-8")),
+        }
+        for name, files in bad_files.items():
+            with self.subTest(case=name):
+                self._assert_single_class_hit(
+                    "R-18",
+                    self._host_config_doc(files),
+                    check_cli=name == "extra_file",
+                )
+
+        with self.subTest(case="digest_differs"):
+            doc = self._host_config_doc(good, digest="0" * 64)
+            self._assert_single_class_hit("R-18", doc, check_cli=True)
+
+    def test_r18_reads_the_registration_commit_and_fails_closed(self) -> None:
+        doc = copy.deepcopy(self.template)
+        folder = _write_host_config(self.repo, doc["registration_id"], {})
+        (folder / "hooks.json").write_bytes(b"{}\n")
+        result = self._validate(doc)
+        self.assertTrue(result["valid"], result["errors"])
+        (folder / "hooks.json").write_bytes(_host_config_files()["hooks.json"])
+
+        (folder / "mcp.json").unlink()
+        os.symlink("hooks.json", folder / "mcp.json")
+        files = dict(_host_config_files())
+        files["mcp.json"] = b"hooks.json"
+        doc["exec_profile"]["harness"]["hook_config_sha256"] = gv.host_config_digest(files)
+        _commit_all(self.repo, "symlinked file")
+        self.assertIn("R-18", self._validate(doc)["rejected_classes"])
+
+        _git(self.repo, ["rm", "-q", HOST_CONFIG_PATHS])
+        _git(self.repo, ["commit", "-q", "-m", "drop the list"])
+        result = self._validate(self.template, commit="HEAD")
+        self.assertIn("R-18", result["rejected_classes"])
+
+    def test_r19_cache_categories(self) -> None:
+        def edited(change) -> dict[str, Any]:
+            doc = copy.deepcopy(self.template)
+            change(doc["cost_metric"]["price_snapshot"]["other_categories"])
+            return doc
+
+        for index, category in enumerate(
+            ("cache_write_5m", "cache_write_1h", "cache_read")
+        ):
+            with self.subTest(category=category, case="absent"):
+                doc = edited(lambda items: items.pop(index))
+                self._assert_single_class_hit("R-19", doc, check_cli=index == 0)
+            with self.subTest(category=category, case="twice"):
+                doc = edited(
+                    lambda items: items.append(
+                        dict(items[index], usage_field="another_field_tokens")
+                    )
+                )
+                self._assert_single_class_hit("R-19", doc)
+            with self.subTest(category=category, case="output"):
+                doc = edited(lambda items: items[index].__setitem__("kind", "output"))
+                self._assert_single_class_hit("R-19", doc)
+
+        # Order is free, and any number of "other" entries of either kind may follow.
+        doc = edited(lambda items: items.reverse())
+        for kind in ("input", "output"):
+            doc["cost_metric"]["price_snapshot"]["other_categories"].append(
+                {
+                    "usage_field": f"other_{kind}_tokens",
+                    "kind": kind,
+                    "category": "other",
+                    "micros_per_mtok": 1,
+                }
+            )
+        result = self._validate(doc)
+        self.assertTrue(result["valid"], result["errors"])
+
+        # Only usd registrations carry these categories.
+        result = self._validate(self._make_loopback_doc())
+        self.assertNotIn("R-19", result["rejected_classes"])
+
+    def _probe_doc(self, raw: bytes | None, *, digest: str | None = None) -> dict:
+        """Commit ``raw`` as the probe set (None removes it) and register its digest."""
+        reg = self.template["registration_id"]
+        path = _write_probe_set(self.repo, reg, raw or b"")
+        if raw is None:
+            path.unlink()
+        _git(self.repo, ["add", "-A", "-f"])
+        _git(self.repo, ["commit", "-q", "--allow-empty", "-m", "probe set"])
+        doc = copy.deepcopy(self.template)
+        if raw is not None:
+            doc["canary"]["probe_set_sha256"] = digest or hashlib.sha256(raw).hexdigest()
+        return doc
+
+    def test_template_digest_is_that_of_the_fixture_probe_set(self) -> None:
+        self.assertEqual(
+            self.template["canary"]["probe_set_sha256"],
+            hashlib.sha256(_probe_set_bytes()).hexdigest(),
+        )
+
+    def test_probe_body_checks_match_published_vectors(self) -> None:
+        vectors = gv.loads_strict_json(CANARY_VECTORS_PATH.read_bytes())
+        for case in vectors["body_cases"]:
+            with self.subTest(case=case["name"]):
+                defects = gv.canary.probe_body_defects(case["body"])
+                self.assertEqual(defects == [], case["accepted"], defects)
+        oversize = {
+            case["name"]
+            for case in vectors["body_cases"]
+            if gv.canary.probe_body_too_large(case["body"])
+        }
+        self.assertEqual(oversize, {"bytes_3901", "multibyte_3901"})
+
+    def test_r20_digest_and_count_match_published_vectors(self) -> None:
+        vectors = gv.loads_strict_json(CANARY_VECTORS_PATH.read_bytes())
+        for case in vectors["cases"]:
+            data = case["input"]
+            content = bytes.fromhex(data["file_content_hex"])
+            digest_holds = (
+                gv.canary.probe_set_digest(content) == data["registered_sha256"]
+            )
+            raw = _probe_set_bytes([_probe(i) for i in range(data["probe_count"])])
+            defects = gv.canary.probe_set_defects(raw)
+            with self.subTest(case=case["name"]):
+                self.assertEqual(
+                    digest_holds and not defects, case["expected_class"] is None
+                )
+                registered = (
+                    hashlib.sha256(raw).hexdigest() if digest_holds else "0" * 64
+                )
+                doc = self._probe_doc(raw, digest=registered)
+                if case["expected_class"] is None:
+                    result = self._validate(doc)
+                    self.assertTrue(result["valid"], result["errors"])
+                else:
+                    self._assert_single_class_hit(case["expected_class"], doc)
+
+    def test_r20_probe_set_file(self) -> None:
+        good = [_probe(i) for i in range(20)]
+
+        def first(**changes: Any) -> bytes:
+            return _probe_set_bytes([_probe(0, **changes), *good[1:]])
+
+        def without(key: str) -> bytes:
+            entry = {k: v for k, v in good[0].items() if k != key}
+            return _probe_set_bytes([entry, *good[1:]])
+
+        text = _probe_set_bytes().decode("utf-8")
+        bad = {
+            "not_utf8": b"\xff",
+            "not_json": b"{",
+            "not_object": b"[]",
+            "nan": text.replace('"0"', "NaN").encode("utf-8"),
+            "duplicate_key": text.replace(
+                '"probes":', '"probes": [], "probes":', 1
+            ).encode("utf-8"),
+            "extra_top_key": text.replace('"schema"', '"x": 1, "schema"', 1).encode(
+                "utf-8"
+            ),
+            "other_schema": text.replace(
+                "canary_probe_set.v1", "canary_probe_set.v2"
+            ).encode("utf-8"),
+            "probes_not_list": b'{"schema":"rsia.canary_probe_set.v1","probes":{}}',
+            "probe_not_object": _probe_set_bytes(["x", *good[1:]]),
+            "probe_extra_key": first(note="x"),
+            "probe_without_answer": without("answer"),
+            "empty_answer": first(answer=""),
+            "number_answer": first(answer=1),
+            "empty_id": first(probe_id=""),
+            "lone_surrogate": first(answer="\ud800"),
+            "repeated_id": first(probe_id="p01"),
+            "nineteen": _probe_set_bytes(good[:19]),
+            "twenty_one": _probe_set_bytes([*good, _probe(20)]),
+            "body_not_json": first(body="{"),
+            "body_duplicate_key": first(body='{"max_tokens":4000,"max_tokens":2000}'),
+            "body_too_deep": first(body="[" * 100_000),
+            "body_over_limit": first(
+                body=json.dumps({"max_tokens": 2000, "x": "a" * 3900})
+            ),
+            "body_cache_marker": first(body='{"max_tokens":2000,"a":[{"CACHE":1}]}'),
+            "body_output_cap": first(body='{"max_tokens":2001}'),
+            "body_float_cap": first(body='{"max_tokens":2000.0}'),
+        }
+        for name, raw in bad.items():
+            with self.subTest(case=name):
+                self._assert_single_class_hit(
+                    "R-20", self._probe_doc(raw), check_cli=name == "body_over_limit"
+                )
+        with self.subTest(case="missing"):
+            self._assert_single_class_hit("R-20", self._probe_doc(None), check_cli=True)
+        with self.subTest(case="digest_differs"):
+            self._assert_single_class_hit(
+                "R-20", self._probe_doc(_probe_set_bytes(), digest="0" * 64)
+            )
+        result = self._validate(self._probe_doc(_probe_set_bytes()))
+        self.assertTrue(result["valid"], result["errors"])
+
+    def test_r20_reads_a_regular_file_at_the_registration_commit(self) -> None:
+        reg = self.template["registration_id"]
+        path = _write_probe_set(self.repo, reg, b"{")
+        result = self._validate(self.template)
+        self.assertTrue(result["valid"], result["errors"])
+        path.unlink()
+        os.symlink("elsewhere.json", path)
+        _commit_all(self.repo, "symlinked probe set")
+        doc = copy.deepcopy(self.template)
+        doc["canary"]["probe_set_sha256"] = hashlib.sha256(b"elsewhere.json").hexdigest()
+        self._assert_single_class_hit("R-20", doc)
 
     def test_cloud_usd_and_explicit_sampling_and_dual_same_vendor_terms_pass(
         self,
@@ -1017,12 +1491,15 @@ class Gate0ValidatorTests(unittest.TestCase):
 
     def test_r13_r14_r15_r16_r17_edge_cases(self) -> None:
         # R-13: input_tokens and output_tokens exceeding caps
-        for key, bad_val in (("input_tokens", 400_001), ("output_tokens", 80_001)):
+        for key, bad_val in (("input_tokens", 3_000_001), ("output_tokens", 80_001)):
             doc = copy.deepcopy(self.template)
             doc["pilot_caps"][key] = bad_val
             self._assert_single_class_hit("R-13", doc)
 
         # R-14: missing budget authorization file (distinct registration_id)
+        _write_host_config(self.repo, "g0-20270116-missing", _host_config_files())
+        _write_probe_set(self.repo, "g0-20270116-missing", _probe_set_bytes())
+        _commit_all(self.repo, "add configuration for a second id")
         doc = copy.deepcopy(self.template)
         doc["registration_id"] = "g0-20270116-missing"
         self._assert_single_class_hit("R-14", doc)
@@ -1035,6 +1512,8 @@ class Gate0ValidatorTests(unittest.TestCase):
             "../g0-20270115-a/budget-auth-gate0-g0-20270115-a.json",
             sym_dir / f"budget-auth-gate0-{sym_reg}.json",
         )
+        _write_host_config(self.repo, sym_reg, _host_config_files())
+        _write_probe_set(self.repo, sym_reg, _probe_set_bytes())
         # R-17: symlinked grader directory rejected
         os.symlink("grader", self.repo / "eval" / "grader-link")
         _git(self.repo, ["add", "."])
@@ -1139,7 +1618,9 @@ class Gate0ValidatorTests(unittest.TestCase):
         )
         self.assertNotEqual(rc_bad_commit, 0)
         self.assertFalse(bad_res["valid"])
-        self.assertEqual(bad_res["rejected_classes"], ["R-12", "R-14", "R-17"])
+        self.assertEqual(
+            bad_res["rejected_classes"], ["R-12", "R-14", "R-17", "R-18", "R-20"]
+        )
 
 
 if __name__ == "__main__":

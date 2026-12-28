@@ -5,15 +5,16 @@ Implements the deterministic 3-layer validation contract (v4.7):
   - Layer 1 (R-1 only; immediate exit if triggered): strict JSON syntax, no
     duplicate keys, no NaN/Infinity, exact closed object keys, required keys,
     basic JSON types (rejecting bool for int), and structural invariants outside
-    R-2..R-17.
+    R-2..R-20.
   - Layer 2 (R-3 only; immediate exit if triggered): ``exec_profile`` basic
     field formats excluding fields owned by R-4, R-6, and R-7.
-  - Layer 3 (R-2, R-4..R-17; evaluate all independently and emit every triggered
+  - Layer 3 (R-2, R-4..R-20; evaluate all independently and emit every triggered
     rejection class in canonical order): semantic, compliance, allowlist,
-    pool/exposure, budget authorization, pilot-tag M-consistency, and grader
-    tree checks bound to a Git commit.
+    pool/exposure, budget authorization, pilot-tag M-consistency, grader
+    tree, executor configuration, cache category, and canary probe checks bound to a Git commit.
 
-Python 3.12 standard library only; read-only and self-contained.
+Python 3.12 standard library only; read-only. The canary probe checks are in
+eval/runner/canary_probes.py, shared with the runner.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import argparse
 from datetime import datetime
 from decimal import Decimal
 import hashlib
+import importlib.util
 import ipaddress
 import json
 import math
@@ -32,6 +34,22 @@ import subprocess
 import sys
 from typing import Any
 import urllib.parse
+
+def _load_canary_probes() -> Any:
+    """Load the probe checks shared with the runner, without writing bytecode."""
+    path = Path(__file__).resolve().parents[1] / "runner" / "canary_probes.py"
+    spec = importlib.util.spec_from_file_location("rsia_canary_probes", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    previous, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
+canary = _load_canary_probes()
 
 SCHEMA_ID = "rsia.gate0_registration.v1"
 VALIDATION_RESULT_SCHEMA = "rsia.gate0_validation_result.v1"
@@ -47,13 +65,19 @@ REQUIRED_K_PILOT = 2
 REQUIRED_PILOT_CLUSTERS = 25
 MIN_DEV_REPOSITORIES = 2
 REQUIRED_HOLDOUT_REPOSITORIES = 4
-REQUIRED_CANARY_PROBES = 20
+REQUIRED_CANARY_PROBES = canary.PROBE_COUNT
 REQUIRED_CANARY_K = 3
 MAX_DELETION_DUE_DAYS = 7
 
 MAX_PILOT_SPEND_USD_MICROS = 120_000_000
-MAX_PILOT_INPUT_TOKENS = 400_000
+MAX_PILOT_INPUT_TOKENS = 3_000_000
 MAX_PILOT_OUTPUT_TOKENS = 80_000
+
+HOST_CONFIG_DIR = ("eval", "runner", "host-config")
+HOST_CONFIG_FILES = ("hooks.json", "mcp.json", "moved-paths.json")
+HOST_CONFIG_PATHS_LIST = ("governance", "host-config-paths.txt")
+REQUIRED_CACHE_CATEGORIES = ("cache_write_5m", "cache_write_1h", "cache_read")
+REGULAR_FILE_MODES = frozenset({"100644", "100755"})
 
 MIN_GRADER_TIMEOUT_SECS = 1
 MAX_GRADER_TIMEOUT_SECS = 3_600
@@ -122,7 +146,7 @@ EXEC_PROFILE_KEYS = frozenset(
         "loopback",
     }
 )
-HARNESS_KEYS = frozenset({"name", "version_exact"})
+HARNESS_KEYS = frozenset({"name", "version_exact", "hook_config_sha256"})
 SAMPLING_ALLOWED_KEYS = frozenset({"mode", "params"})
 LOOPBACK_KEYS = frozenset(
     {
@@ -148,7 +172,12 @@ PRICE_SNAPSHOT_KEYS = frozenset(
     }
 )
 USAGE_FIELDS_KEYS = frozenset({"input", "output"})
-OTHER_CATEGORY_KEYS = frozenset({"usage_field", "kind", "micros_per_mtok"})
+OTHER_CATEGORY_KEYS = frozenset(
+    {"usage_field", "kind", "category", "micros_per_mtok"}
+)
+ALLOWED_USAGE_CATEGORIES = frozenset(
+    {"cache_write_5m", "cache_write_1h", "cache_read", "other"}
+)
 TERMS_ENTRY_KEYS = frozenset(
     {"vendor", "url", "retrieved_at_utc", "sha256", "source_grade"}
 )
@@ -198,7 +227,7 @@ VERSION_FORBIDDEN_CHARS = set("*^~><=|,?[]{}()")
 PILOT_TAG_PREFIX = "eval-config-gate0-"
 PILOT_TAG_SUFFIX = "-pilot"
 
-CANONICAL_CLASS_ORDER = tuple(f"R-{i}" for i in range(1, 18))
+CANONICAL_CLASS_ORDER = tuple(f"R-{i}" for i in range(1, 21))
 CLASS_RANK = {cls: idx for idx, cls in enumerate(CANONICAL_CLASS_ORDER)}
 
 
@@ -369,6 +398,17 @@ def pool_digest(cluster_ids: list[str] | set[str]) -> str:
     encoded.sort(key=lambda pair: pair[0])
     sorted_ids = [cid for _, cid in encoded]
     return jcs_sha256(sorted_ids)
+
+
+def host_config_digest(files: dict[str, bytes]) -> str:
+    """Digest of an executor configuration directory, keyed by file name."""
+    names = sorted(files, key=lambda name: name.encode("utf-8"))
+    return jcs_sha256(
+        [
+            {"path": name, "sha256": hashlib.sha256(files[name]).hexdigest()}
+            for name in names
+        ]
+    )
 
 
 def _has_control_or_nul(value: str) -> bool:
@@ -805,7 +845,7 @@ def _check_closed_keys(
 def _validate_layer1(
     doc: Any, repo_root: Path, errors: list[dict[str, str]]
 ) -> None:
-    """Layer 1 (R-1): strict closed structure, basic JSON types, and non-R-2..R-17 invariants."""
+    """Layer 1 (R-1): strict closed structure, basic JSON types, and non-R-2..R-20 invariants."""
     if not isinstance(doc, dict):
         _add_error(errors, "R-1", "$", "top-level JSON value must be an object")
         return
@@ -917,6 +957,13 @@ def _validate_layer1(
                     errors,
                     "R-1",
                     "exec_profile.harness.version_exact",
+                    "must be a string",
+                )
+            if not isinstance(harness["hook_config_sha256"], str):
+                _add_error(
+                    errors,
+                    "R-1",
+                    "exec_profile.harness.hook_config_sha256",
                     "must be a string",
                 )
 
@@ -1115,6 +1162,17 @@ def _validate_layer1(
                                     "R-1",
                                     f"{loc}.kind",
                                     "must be a string",
+                                )
+                            if (
+                                not isinstance(item["category"], str)
+                                or item["category"]
+                                not in ALLOWED_USAGE_CATEGORIES
+                            ):
+                                _add_error(
+                                    errors,
+                                    "R-1",
+                                    f"{loc}.category",
+                                    f"must be one of {sorted(ALLOWED_USAGE_CATEGORIES)}",
                                 )
                             if not is_exact_int(item["micros_per_mtok"]):
                                 _add_error(
@@ -1333,6 +1391,14 @@ def _validate_layer2_r3(
             "R-3",
             "exec_profile.harness.version_exact",
             f"must be an exact pinned version (ranges/wildcards/'latest' forbidden): {h_ver!r}",
+        )
+
+    if not RE_HEX64.fullmatch(harness["hook_config_sha256"]):
+        _add_error(
+            errors,
+            "R-3",
+            "exec_profile.harness.hook_config_sha256",
+            "must be 64-character lowercase hex",
         )
 
     if not RE_HOST_CLASS.fullmatch(ep["host_class"]):
@@ -2862,6 +2928,143 @@ def _check_r17(
         )
 
 
+def _names_an_arm(raw: bytes) -> bool:
+    """True if a configuration file spells an arm name, also through JSON escapes."""
+    texts = [raw]
+    try:
+        texts.append(jcs_bytes(loads_strict_json(raw)))
+    except ValueError:
+        pass
+    return any(arm.encode("ascii") in text for arm in REQUIRED_ARMS for text in texts)
+
+
+def _read_file_at(git_reader: _GitCommitReader, parts: list[str]) -> bytes | None:
+    entry = git_reader.resolve_path(parts)
+    if entry is None or entry[0] not in REGULAR_FILE_MODES or entry[1] != "blob":
+        return None
+    return git_reader.read_blob(entry[2])
+
+
+def _check_r18(
+    doc: dict[str, Any],
+    git_reader: _GitCommitReader,
+    errors: list[dict[str, str]],
+) -> None:
+    field = "exec_profile.harness.hook_config_sha256"
+
+    def reject(message: str) -> None:
+        _add_error(errors, "R-18", field, message)
+
+    if git_reader.error is not None:
+        reject(git_reader.error)
+        return
+
+    folder = [*HOST_CONFIG_DIR, doc["registration_id"]]
+    shown = "/".join(folder)
+    entry = git_reader.resolve_path(folder)
+    listing = None
+    if entry is not None and entry[1] == "tree":
+        listing = git_reader.list_tree(entry[2])
+    if listing is None:
+        reject(f"{shown} is not a directory at the registration commit")
+        return
+    if set(listing) != set(HOST_CONFIG_FILES):
+        reject(
+            f"{shown} must hold exactly {', '.join(HOST_CONFIG_FILES)}; "
+            f"found {', '.join(sorted(listing))}"
+        )
+        return
+
+    files: dict[str, bytes] = {}
+    for name in HOST_CONFIG_FILES:
+        raw = _read_file_at(git_reader, [*folder, name])
+        if raw is None:
+            reject(f"{shown}/{name} is not a regular file")
+            return
+        files[name] = raw
+
+    actual = host_config_digest(files)
+    if doc["exec_profile"]["harness"]["hook_config_sha256"] != actual:
+        reject(f"registered digest differs from that of {shown} ({actual})")
+    for name, raw in files.items():
+        if _names_an_arm(raw):
+            reject(f"{shown}/{name} contains an arm name")
+
+    list_path = "/".join(HOST_CONFIG_PATHS_LIST)
+    listed_raw = _read_file_at(git_reader, list(HOST_CONFIG_PATHS_LIST))
+    try:
+        required = [
+            line.strip()
+            for line in (listed_raw or b"").decode("utf-8").splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
+    except UnicodeDecodeError:
+        required = []
+    if not required:
+        reject(f"{list_path} is missing or lists nothing at the registration commit")
+        return
+    try:
+        moved = loads_strict_json(files["moved-paths.json"])
+    except StrictJsonError:
+        moved = None
+    if not isinstance(moved, list) or not all(isinstance(p, str) for p in moved):
+        reject(f"{shown}/moved-paths.json must be a JSON array of strings")
+        return
+    absent = [path for path in required if path not in moved]
+    if absent:
+        reject(f"{shown}/moved-paths.json does not list: {', '.join(absent)}")
+
+
+def _check_r19(doc: dict[str, Any], errors: list[dict[str, str]]) -> None:
+    cm = doc["cost_metric"]
+    ps = cm.get("price_snapshot")
+    if cm["kind"] != "usd" or ps is None:
+        return
+    for category in REQUIRED_CACHE_CATEGORIES:
+        entries = [
+            item for item in ps["other_categories"] if item["category"] == category
+        ]
+        if len(entries) != 1 or entries[0]["kind"] != "input":
+            _add_error(
+                errors,
+                "R-19",
+                "cost_metric.price_snapshot.other_categories",
+                f"needs exactly one {category!r} entry with kind 'input'",
+            )
+
+
+def _check_r20(
+    doc: dict[str, Any],
+    git_reader: _GitCommitReader,
+    errors: list[dict[str, str]],
+) -> None:
+    field = "canary.probe_set_sha256"
+    if git_reader.error is not None:
+        _add_error(errors, "R-20", field, git_reader.error)
+        return
+    parts = ["eval", "gate0", doc["registration_id"], canary.PROBE_SET_FILE]
+    shown = "/".join(parts)
+    raw = _read_file_at(git_reader, parts)
+    if raw is None:
+        _add_error(
+            errors,
+            "R-20",
+            field,
+            f"{shown} is not a regular file at the registration commit",
+        )
+        return
+    actual = canary.probe_set_digest(raw)
+    if doc["canary"]["probe_set_sha256"] != actual:
+        _add_error(
+            errors,
+            "R-20",
+            field,
+            f"registered digest differs from that of {shown} ({actual})",
+        )
+    for defect in canary.probe_set_defects(raw):
+        _add_error(errors, "R-20", field, f"{shown}: {defect}")
+
+
 def _finalize_result(
     errors: list[dict[str, str]],
     *,
@@ -2894,7 +3097,7 @@ def validate_registration_bytes(
     commit: str = "HEAD",
     registration_path: str | None = None,
 ) -> dict[str, Any]:
-    """Validate raw registration JSON bytes/str against 3-layer R-1..R-17 contract."""
+    """Validate raw registration JSON bytes/str against 3-layer R-1..R-20 contract."""
     resolved_repo = Path(repo_root).resolve()
     errors: list[dict[str, str]] = []
 
@@ -2948,7 +3151,7 @@ def validate_registration_bytes(
             commit=None,
         )
 
-    # Layer 3 (R-2, R-4..R-17 evaluated independently; report all triggered classes)
+    # Layer 3 (R-2, R-4..R-20 evaluated independently; report all triggered classes)
     git_reader = _GitCommitReader(resolved_repo, commit)
     _check_r2(doc, errors)
     _check_r4(doc, errors)
@@ -2965,6 +3168,9 @@ def validate_registration_bytes(
     _check_r15(doc, errors)
     _check_r16(doc, errors)
     _check_r17(doc, git_reader, errors)
+    _check_r18(doc, git_reader, errors)
+    _check_r19(doc, errors)
+    _check_r20(doc, git_reader, errors)
 
     return _finalize_result(
         errors,
@@ -3013,7 +3219,7 @@ def validate_registration_file(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Validate a Gate 0 registration JSON file (rsia.gate0_registration.v1) against R-1..R-17."
+        description="Validate a Gate 0 registration JSON file (rsia.gate0_registration.v1) against R-1..R-20."
     )
     parser.add_argument(
         "registration",
