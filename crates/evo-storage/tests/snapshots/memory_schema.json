@@ -1,0 +1,3586 @@
+{
+ "indexes_on_existing_tables": {
+  "objects_capacity_event": {
+   "name": "objects_capacity_event",
+   "origin": "c",
+   "partial": 1,
+   "sql": "CREATE INDEX objects_capacity_event ON objects(namespace, id, kind, json_extract(body,'$.schema_version') IS 'rsia.redacted.v1', (kind='event' OR (kind='artifact' AND (CASE WHEN json_extract(body,'$.schema_version')='rsia.redacted.v1' THEN json_extract(body,'$.original_schema') ELSE json_extract(body,'$.schema_version') END) IN ('rsia.e16.import_result.v1','rsia.e16.import_result.v2','rsia.e16.import_result.v3'))))\n WHERE kind='event' OR (kind='artifact' AND (CASE WHEN json_extract(body,'$.schema_version')='rsia.redacted.v1' THEN json_extract(body,'$.original_schema') ELSE json_extract(body,'$.schema_version') END) IN ('rsia.e16.import_result.v1','rsia.e16.import_result.v2','rsia.e16.import_result.v3'))",
+   "table": "objects",
+   "unique": 0,
+   "xinfo": [
+    [
+     0,
+     0,
+     "namespace",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     1,
+     2,
+     "id",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     2,
+     1,
+     "kind",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     3,
+     -2,
+     null,
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     4,
+     -2,
+     null,
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     5,
+     -1,
+     null,
+     0,
+     "BINARY",
+     0
+    ]
+   ]
+  },
+  "objects_capacity_run": {
+   "name": "objects_capacity_run",
+   "origin": "c",
+   "partial": 1,
+   "sql": "CREATE INDEX objects_capacity_run ON objects(namespace, id, kind, json_extract(body,'$.schema_version') IS 'rsia.redacted.v1', (kind='run' OR (kind='artifact' AND ((json_extract(body,'$.schema_version') IS NULL AND json_extract(body,'$.source')='trusted_host_snapshot') OR (json_extract(body,'$.schema_version') IS 'rsia.redacted.v1' AND (json_extract(body,'$.source')='trusted_host_snapshot' OR json_type(body,'$.original_schema') IS NOT 'text' OR substr(json_extract(body,'$.original_schema'),1,5) IS NOT 'rsia.' OR json_extract(body,'$.state') IS NULL OR json_extract(body,'$.original_kind') IS NULL OR json_extract(body,'$.original_digest') IS NULL OR json_extract(body,'$.metadata') IS NULL))))))\n WHERE kind='run' OR (kind='artifact' AND ((json_extract(body,'$.schema_version') IS NULL AND json_extract(body,'$.source')='trusted_host_snapshot') OR (json_extract(body,'$.schema_version') IS 'rsia.redacted.v1' AND (json_extract(body,'$.source')='trusted_host_snapshot' OR json_type(body,'$.original_schema') IS NOT 'text' OR substr(json_extract(body,'$.original_schema'),1,5) IS NOT 'rsia.' OR json_extract(body,'$.state') IS NULL OR json_extract(body,'$.original_kind') IS NULL OR json_extract(body,'$.original_digest') IS NULL OR json_extract(body,'$.metadata') IS NULL))))",
+   "table": "objects",
+   "unique": 0,
+   "xinfo": [
+    [
+     0,
+     0,
+     "namespace",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     1,
+     2,
+     "id",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     2,
+     1,
+     "kind",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     3,
+     -2,
+     null,
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     4,
+     -2,
+     null,
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     5,
+     -1,
+     null,
+     0,
+     "BINARY",
+     0
+    ]
+   ]
+  },
+  "objects_capacity_skill": {
+   "name": "objects_capacity_skill",
+   "origin": "c",
+   "partial": 1,
+   "sql": "CREATE INDEX objects_capacity_skill ON objects(namespace, id, kind, json_extract(body,'$.schema_version') IS 'rsia.redacted.v1', (CASE WHEN json_extract(body,'$.schema_version')='rsia.redacted.v1' THEN json_extract(body,'$.original_schema') ELSE json_extract(body,'$.schema_version') END) IS 'rsia.e16.staged_asset.v1', ((kind='candidate' AND (json_extract(body,'$.proposal.kind')='skill' OR json_extract(body,'$.schema_version')='rsia.redacted.v1')) OR (kind='artifact' AND (CASE WHEN json_extract(body,'$.schema_version')='rsia.redacted.v1' THEN json_extract(body,'$.original_schema') ELSE json_extract(body,'$.schema_version') END) IN ('rsia.release_candidate.v1','rsia.release_candidate.v2')) OR (kind='artifact' AND (CASE WHEN json_extract(body,'$.schema_version')='rsia.redacted.v1' THEN json_extract(body,'$.original_schema') ELSE json_extract(body,'$.schema_version') END)='rsia.e16.staged_asset.v1' AND COALESCE(json_extract(body,'$.metadata.payload.package_kind'),json_extract(body,'$.payload.package_kind'))='skill')))\n WHERE (kind='candidate' AND (json_extract(body,'$.proposal.kind')='skill' OR json_extract(body,'$.schema_version')='rsia.redacted.v1')) OR (kind='artifact' AND (CASE WHEN json_extract(body,'$.schema_version')='rsia.redacted.v1' THEN json_extract(body,'$.original_schema') ELSE json_extract(body,'$.schema_version') END) IN ('rsia.release_candidate.v1','rsia.release_candidate.v2')) OR (kind='artifact' AND (CASE WHEN json_extract(body,'$.schema_version')='rsia.redacted.v1' THEN json_extract(body,'$.original_schema') ELSE json_extract(body,'$.schema_version') END)='rsia.e16.staged_asset.v1' AND COALESCE(json_extract(body,'$.metadata.payload.package_kind'),json_extract(body,'$.payload.package_kind'))='skill')",
+   "table": "objects",
+   "unique": 0,
+   "xinfo": [
+    [
+     0,
+     0,
+     "namespace",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     1,
+     2,
+     "id",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     2,
+     1,
+     "kind",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     3,
+     -2,
+     null,
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     4,
+     -2,
+     null,
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     5,
+     -2,
+     null,
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     6,
+     -1,
+     null,
+     0,
+     "BINARY",
+     0
+    ]
+   ]
+  },
+  "objects_view_job": {
+   "name": "objects_view_job",
+   "origin": "c",
+   "partial": 1,
+   "sql": "CREATE INDEX objects_view_job ON objects(namespace, json_extract(body,'$.created_at'), id) WHERE kind = 'job' AND json_extract(body,'$.schema_version') IN ('rsia.management_job.v1','rsia.management_job.v2')",
+   "table": "objects",
+   "unique": 0,
+   "xinfo": [
+    [
+     0,
+     0,
+     "namespace",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     1,
+     -2,
+     null,
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     2,
+     2,
+     "id",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     3,
+     -1,
+     null,
+     0,
+     "BINARY",
+     0
+    ]
+   ]
+  },
+  "objects_view_job_operation": {
+   "name": "objects_view_job_operation",
+   "origin": "c",
+   "partial": 1,
+   "sql": "CREATE INDEX objects_view_job_operation ON objects(namespace, json_extract(body,'$.operation'), json_extract(body,'$.created_at'), id) WHERE kind = 'job' AND json_extract(body,'$.schema_version') IN ('rsia.management_job.v1','rsia.management_job.v2')",
+   "table": "objects",
+   "unique": 0,
+   "xinfo": [
+    [
+     0,
+     0,
+     "namespace",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     1,
+     -2,
+     null,
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     2,
+     -2,
+     null,
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     3,
+     2,
+     "id",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     4,
+     -1,
+     null,
+     0,
+     "BINARY",
+     0
+    ]
+   ]
+  },
+  "objects_view_job_state": {
+   "name": "objects_view_job_state",
+   "origin": "c",
+   "partial": 1,
+   "sql": "CREATE INDEX objects_view_job_state ON objects(namespace, json_extract(body,'$.state'), json_extract(body,'$.created_at'), id) WHERE kind = 'job' AND json_extract(body,'$.schema_version') IN ('rsia.management_job.v1','rsia.management_job.v2')",
+   "table": "objects",
+   "unique": 0,
+   "xinfo": [
+    [
+     0,
+     0,
+     "namespace",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     1,
+     -2,
+     null,
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     2,
+     -2,
+     null,
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     3,
+     2,
+     "id",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     4,
+     -1,
+     null,
+     0,
+     "BINARY",
+     0
+    ]
+   ]
+  },
+  "revoke_cleanup_jobs_open": {
+   "name": "revoke_cleanup_jobs_open",
+   "origin": "c",
+   "partial": 1,
+   "sql": "CREATE INDEX revoke_cleanup_jobs_open ON revoke_cleanup_jobs(namespace, created_at) WHERE state <> 'complete'",
+   "table": "revoke_cleanup_jobs",
+   "unique": 0,
+   "xinfo": [
+    [
+     0,
+     0,
+     "namespace",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     1,
+     9,
+     "created_at",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     2,
+     -1,
+     null,
+     0,
+     "BINARY",
+     0
+    ]
+   ]
+  },
+  "root_budget_namespaces_ns": {
+   "name": "root_budget_namespaces_ns",
+   "origin": "c",
+   "partial": 0,
+   "sql": "CREATE INDEX root_budget_namespaces_ns ON root_budget_namespaces(namespace, billing_scope)",
+   "table": "root_budget_namespaces",
+   "unique": 0,
+   "xinfo": [
+    [
+     0,
+     1,
+     "namespace",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     1,
+     0,
+     "billing_scope",
+     0,
+     "BINARY",
+     1
+    ],
+    [
+     2,
+     -1,
+     null,
+     0,
+     "BINARY",
+     0
+    ]
+   ]
+  }
+ },
+ "tables": {
+  "code_rounds": {
+   "columns": [
+    [
+     0,
+     "thread_id",
+     "TEXT",
+     1,
+     null,
+     1
+    ],
+    [
+     1,
+     "bank_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     2,
+     "round_seq",
+     "INTEGER",
+     1,
+     null,
+     2
+    ],
+    [
+     3,
+     "record_id",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     4,
+     "pre_tree_sha",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     5,
+     "post_tree_sha",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     6,
+     "worktree_side",
+     "TEXT",
+     1,
+     "'none'",
+     0
+    ],
+    [
+     7,
+     "worktree_state_sha256",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     8,
+     "original_patch_sha256",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     9,
+     "redacted_patch_sha256",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     10,
+     "patch_blob",
+     "BLOB",
+     0,
+     null,
+     0
+    ],
+    [
+     11,
+     "exact_replayable",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     12,
+     "gap_reasons_json",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     13,
+     "recorded_at_ms",
+     "INTEGER",
+     1,
+     null,
+     0
+    ]
+   ],
+   "foreign_keys": [
+    [
+     0,
+     0,
+     "memory_records",
+     "bank_id",
+     "bank_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ],
+    [
+     0,
+     1,
+     "memory_records",
+     "record_id",
+     "record_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ],
+    [
+     1,
+     0,
+     "code_threads",
+     "thread_id",
+     "thread_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ],
+    [
+     1,
+     1,
+     "code_threads",
+     "bank_id",
+     "bank_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ]
+   ],
+   "indexes": [
+    {
+     "name": "sqlite_autoindex_code_rounds_1",
+     "origin": "pk",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "thread_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       2,
+       "round_seq",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    }
+   ]
+  },
+  "code_threads": {
+   "columns": [
+    [
+     0,
+     "thread_id",
+     "TEXT",
+     0,
+     null,
+     1
+    ],
+    [
+     1,
+     "bank_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     2,
+     "run_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     3,
+     "step_key",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     4,
+     "scope_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     5,
+     "state",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     6,
+     "created_at_ms",
+     "INTEGER",
+     1,
+     null,
+     0
+    ]
+   ],
+   "foreign_keys": [
+    [
+     0,
+     0,
+     "memory_banks",
+     "bank_id",
+     "bank_id",
+     "NO ACTION",
+     "RESTRICT",
+     "NONE"
+    ]
+   ],
+   "indexes": [
+    {
+     "name": "sqlite_autoindex_code_threads_1",
+     "origin": "pk",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "thread_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_code_threads_2",
+     "origin": "u",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "thread_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_code_threads_3",
+     "origin": "u",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       2,
+       "run_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       3,
+       "step_key",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    }
+   ]
+  },
+  "memory_banks": {
+   "columns": [
+    [
+     0,
+     "bank_id",
+     "TEXT",
+     0,
+     null,
+     1
+    ],
+    [
+     1,
+     "namespace",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     2,
+     "repo_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     3,
+     "bank_label",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     4,
+     "data_use",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     5,
+     "bank_epoch_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     6,
+     "current_seq",
+     "INTEGER",
+     1,
+     "0",
+     0
+    ],
+    [
+     7,
+     "record_count",
+     "INTEGER",
+     1,
+     "0",
+     0
+    ],
+    [
+     8,
+     "active_count",
+     "INTEGER",
+     1,
+     "0",
+     0
+    ],
+    [
+     9,
+     "session_active_count",
+     "INTEGER",
+     1,
+     "0",
+     0
+    ],
+    [
+     10,
+     "state",
+     "TEXT",
+     1,
+     "'active'",
+     0
+    ],
+    [
+     11,
+     "allow_host_scope_promotion",
+     "INTEGER",
+     1,
+     "0",
+     0
+    ],
+    [
+     12,
+     "extraction_enabled",
+     "INTEGER",
+     1,
+     "0",
+     0
+    ],
+    [
+     13,
+     "created_at_ms",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     14,
+     "updated_at_ms",
+     "INTEGER",
+     1,
+     null,
+     0
+    ]
+   ],
+   "foreign_keys": [],
+   "indexes": [
+    {
+     "name": "memory_banks_namespace",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE INDEX memory_banks_namespace ON memory_banks(namespace, bank_id)",
+     "unique": 0,
+     "xinfo": [
+      [
+       0,
+       1,
+       "namespace",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       0,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_memory_banks_1",
+     "origin": "pk",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_memory_banks_2",
+     "origin": "u",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       1,
+       "namespace",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       2,
+       "repo_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       3,
+       "bank_label",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    }
+   ]
+  },
+  "memory_diff_events": {
+   "columns": [
+    [
+     0,
+     "bank_id",
+     "TEXT",
+     1,
+     null,
+     1
+    ],
+    [
+     1,
+     "commit_seq",
+     "INTEGER",
+     1,
+     null,
+     2
+    ],
+    [
+     2,
+     "op",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     3,
+     "record_id",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     4,
+     "actor",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     5,
+     "payload_sha256",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     6,
+     "occurred_at_ms",
+     "INTEGER",
+     1,
+     null,
+     0
+    ]
+   ],
+   "foreign_keys": [
+    [
+     0,
+     0,
+     "memory_records",
+     "bank_id",
+     "bank_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ],
+    [
+     0,
+     1,
+     "memory_records",
+     "record_id",
+     "record_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ],
+    [
+     1,
+     0,
+     "memory_banks",
+     "bank_id",
+     "bank_id",
+     "NO ACTION",
+     "RESTRICT",
+     "NONE"
+    ]
+   ],
+   "indexes": [
+    {
+     "name": "sqlite_autoindex_memory_diff_events_1",
+     "origin": "pk",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       1,
+       "commit_seq",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    }
+   ]
+  },
+  "memory_ingests": {
+   "columns": [
+    [
+     0,
+     "bank_id",
+     "TEXT",
+     1,
+     null,
+     1
+    ],
+    [
+     1,
+     "bank_epoch_id",
+     "TEXT",
+     1,
+     null,
+     2
+    ],
+    [
+     2,
+     "ingest_id",
+     "TEXT",
+     1,
+     null,
+     3
+    ],
+    [
+     3,
+     "actor_host",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     4,
+     "actor_host_class",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     5,
+     "source_ingress",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     6,
+     "run_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     7,
+     "scope_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     8,
+     "role_tag",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     9,
+     "payload_sha256",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     10,
+     "candidate_ids_json",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     11,
+     "echo_spans_json",
+     "TEXT",
+     1,
+     "'[]'",
+     0
+    ],
+    [
+     12,
+     "echo_spans_truncated",
+     "INTEGER",
+     1,
+     "0",
+     0
+    ],
+    [
+     13,
+     "status",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     14,
+     "first_response_json",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     15,
+     "recorded_at_ms",
+     "INTEGER",
+     1,
+     null,
+     0
+    ]
+   ],
+   "foreign_keys": [
+    [
+     0,
+     0,
+     "memory_banks",
+     "bank_id",
+     "bank_id",
+     "NO ACTION",
+     "RESTRICT",
+     "NONE"
+    ]
+   ],
+   "indexes": [
+    {
+     "name": "memory_ingests_host_recent",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE INDEX memory_ingests_host_recent ON memory_ingests(bank_id, actor_host_class, recorded_at_ms)",
+     "unique": 0,
+     "xinfo": [
+      [
+       0,
+       0,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       4,
+       "actor_host_class",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       15,
+       "recorded_at_ms",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_memory_ingests_1",
+     "origin": "pk",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       1,
+       "bank_epoch_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       2,
+       "ingest_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    }
+   ]
+  },
+  "memory_promotions": {
+   "columns": [
+    [
+     0,
+     "bank_id",
+     "TEXT",
+     1,
+     null,
+     1
+    ],
+    [
+     1,
+     "bank_epoch_id",
+     "TEXT",
+     1,
+     null,
+     2
+    ],
+    [
+     2,
+     "intent_id",
+     "TEXT",
+     1,
+     null,
+     3
+    ],
+    [
+     3,
+     "actor_host",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     4,
+     "actor_host_class",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     5,
+     "source_ingress",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     6,
+     "source_run_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     7,
+     "source_scope",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     8,
+     "target_scope",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     9,
+     "payload_sha256",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     10,
+     "acceptance_attestation_digest",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     11,
+     "selected_records_json",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     12,
+     "promoted_version_ids_json",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     13,
+     "skipped_records_json",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     14,
+     "ns_revoke_seq",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     15,
+     "ns_revoke_digest",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     16,
+     "commit_seq",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     17,
+     "first_response_json",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     18,
+     "created_at_ms",
+     "INTEGER",
+     1,
+     null,
+     0
+    ]
+   ],
+   "foreign_keys": [
+    [
+     0,
+     0,
+     "memory_banks",
+     "bank_id",
+     "bank_id",
+     "NO ACTION",
+     "RESTRICT",
+     "NONE"
+    ]
+   ],
+   "indexes": [
+    {
+     "name": "sqlite_autoindex_memory_promotions_1",
+     "origin": "pk",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       1,
+       "bank_epoch_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       2,
+       "intent_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    }
+   ]
+  },
+  "memory_recall_receipt_items": {
+   "columns": [
+    [
+     0,
+     "receipt_id",
+     "TEXT",
+     1,
+     null,
+     1
+    ],
+    [
+     1,
+     "bank_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     2,
+     "role",
+     "TEXT",
+     1,
+     null,
+     2
+    ],
+    [
+     3,
+     "rank",
+     "INTEGER",
+     1,
+     null,
+     3
+    ],
+    [
+     4,
+     "record_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ]
+   ],
+   "foreign_keys": [
+    [
+     0,
+     0,
+     "memory_records",
+     "bank_id",
+     "bank_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ],
+    [
+     0,
+     1,
+     "memory_records",
+     "record_id",
+     "record_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ],
+    [
+     1,
+     0,
+     "memory_recall_receipts",
+     "receipt_id",
+     "receipt_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ],
+    [
+     1,
+     1,
+     "memory_recall_receipts",
+     "bank_id",
+     "bank_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ]
+   ],
+   "indexes": [
+    {
+     "name": "memory_recall_receipt_items_record",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE INDEX memory_recall_receipt_items_record ON memory_recall_receipt_items(bank_id, record_id)",
+     "unique": 0,
+     "xinfo": [
+      [
+       0,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       4,
+       "record_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_memory_recall_receipt_items_1",
+     "origin": "pk",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "receipt_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       2,
+       "role",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       3,
+       "rank",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_memory_recall_receipt_items_2",
+     "origin": "u",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "receipt_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       2,
+       "role",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       4,
+       "record_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    }
+   ]
+  },
+  "memory_recall_receipts": {
+   "columns": [
+    [
+     0,
+     "receipt_id",
+     "TEXT",
+     0,
+     null,
+     1
+    ],
+    [
+     1,
+     "bank_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     2,
+     "bank_epoch_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     3,
+     "snapshot_id",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     4,
+     "actor",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     5,
+     "actor_host_class",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     6,
+     "source_ingress",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     7,
+     "request_key",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     8,
+     "request_payload_sha256",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     9,
+     "run_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     10,
+     "read_watermark_seq",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     11,
+     "ns_revoke_seq",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     12,
+     "ns_revoke_digest",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     13,
+     "memory_context_sha256",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     14,
+     "policy_digest",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     15,
+     "offered_count",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     16,
+     "delivered_count",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     17,
+     "attached_status",
+     "TEXT",
+     1,
+     "'not_claimed'",
+     0
+    ],
+    [
+     18,
+     "recorded_at_ms",
+     "INTEGER",
+     1,
+     null,
+     0
+    ]
+   ],
+   "foreign_keys": [
+    [
+     0,
+     0,
+     "memory_banks",
+     "bank_id",
+     "bank_id",
+     "NO ACTION",
+     "RESTRICT",
+     "NONE"
+    ]
+   ],
+   "indexes": [
+    {
+     "name": "memory_recall_receipts_host_recent",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE INDEX memory_recall_receipts_host_recent ON memory_recall_receipts(bank_id, actor_host_class, source_ingress, recorded_at_ms)",
+     "unique": 0,
+     "xinfo": [
+      [
+       0,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       5,
+       "actor_host_class",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       6,
+       "source_ingress",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       18,
+       "recorded_at_ms",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       4,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "memory_recall_receipts_recent",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE INDEX memory_recall_receipts_recent ON memory_recall_receipts(bank_id, recorded_at_ms, receipt_id)",
+     "unique": 0,
+     "xinfo": [
+      [
+       0,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       18,
+       "recorded_at_ms",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       0,
+       "receipt_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "memory_recall_receipts_run",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE INDEX memory_recall_receipts_run ON memory_recall_receipts(bank_id, run_id, recorded_at_ms, receipt_id)",
+     "unique": 0,
+     "xinfo": [
+      [
+       0,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       9,
+       "run_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       18,
+       "recorded_at_ms",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       0,
+       "receipt_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       4,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_memory_recall_receipts_1",
+     "origin": "pk",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "receipt_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_memory_recall_receipts_2",
+     "origin": "u",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       4,
+       "actor",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       7,
+       "request_key",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_memory_recall_receipts_3",
+     "origin": "u",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "receipt_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    }
+   ]
+  },
+  "memory_records": {
+   "columns": [
+    [
+     0,
+     "record_id",
+     "TEXT",
+     0,
+     null,
+     1
+    ],
+    [
+     1,
+     "bank_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     2,
+     "lineage_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     3,
+     "signal_sha256",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     4,
+     "parent_record_id",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     5,
+     "scope_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     6,
+     "kind",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     7,
+     "origin",
+     "TEXT",
+     1,
+     "'extracted'",
+     0
+    ],
+    [
+     8,
+     "state",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     9,
+     "narrative_summary",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     10,
+     "own_details",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     11,
+     "inherited_details_block",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     12,
+     "content_sha256",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     13,
+     "run_id",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     14,
+     "ingest_id",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     15,
+     "promoted_from",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     16,
+     "promotion_intent_id",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     17,
+     "commit_seq",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     18,
+     "ended_seq",
+     "INTEGER",
+     0,
+     null,
+     0
+    ],
+    [
+     19,
+     "created_at_ms",
+     "INTEGER",
+     1,
+     null,
+     0
+    ]
+   ],
+   "foreign_keys": [
+    [
+     0,
+     0,
+     "memory_records",
+     "bank_id",
+     "bank_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ],
+    [
+     0,
+     1,
+     "memory_records",
+     "promoted_from",
+     "record_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ],
+    [
+     1,
+     0,
+     "memory_records",
+     "bank_id",
+     "bank_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ],
+    [
+     1,
+     1,
+     "memory_records",
+     "parent_record_id",
+     "record_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ],
+    [
+     2,
+     0,
+     "memory_banks",
+     "bank_id",
+     "bank_id",
+     "NO ACTION",
+     "RESTRICT",
+     "NONE"
+    ]
+   ],
+   "indexes": [
+    {
+     "name": "memory_records_one_active",
+     "origin": "c",
+     "partial": 1,
+     "sql": "CREATE UNIQUE INDEX memory_records_one_active\n ON memory_records(bank_id, lineage_id) WHERE state = 'active'",
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       2,
+       "lineage_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "memory_records_scope",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE INDEX memory_records_scope ON memory_records(bank_id, scope_id, state, commit_seq)",
+     "unique": 0,
+     "xinfo": [
+      [
+       0,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       5,
+       "scope_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       8,
+       "state",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       17,
+       "commit_seq",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       4,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "memory_records_scope_seq",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE INDEX memory_records_scope_seq ON memory_records(bank_id, scope_id, commit_seq)",
+     "unique": 0,
+     "xinfo": [
+      [
+       0,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       5,
+       "scope_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       17,
+       "commit_seq",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "memory_records_seq",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE UNIQUE INDEX memory_records_seq ON memory_records(bank_id, commit_seq)",
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       17,
+       "commit_seq",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "memory_records_state_seq",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE INDEX memory_records_state_seq ON memory_records(bank_id, state, commit_seq)",
+     "unique": 0,
+     "xinfo": [
+      [
+       0,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       8,
+       "state",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       17,
+       "commit_seq",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_memory_records_1",
+     "origin": "pk",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "record_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_memory_records_2",
+     "origin": "u",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       0,
+       "record_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    }
+   ]
+  },
+  "memory_snapshots": {
+   "columns": [
+    [
+     0,
+     "snapshot_id",
+     "TEXT",
+     0,
+     null,
+     1
+    ],
+    [
+     1,
+     "bank_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     2,
+     "bank_epoch_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     3,
+     "freeze_request_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     4,
+     "anchor_run_id",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     5,
+     "allowed_scopes_json",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     6,
+     "read_watermark_seq",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     7,
+     "ns_revoke_seq",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     8,
+     "ns_revoke_digest",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     9,
+     "index_version",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     10,
+     "initial_lease_secs",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     11,
+     "request_digest",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     12,
+     "first_response_digest",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     13,
+     "renew_count",
+     "INTEGER",
+     1,
+     "0",
+     0
+    ],
+    [
+     14,
+     "created_at_ms",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     15,
+     "expires_at_ms",
+     "INTEGER",
+     1,
+     null,
+     0
+    ]
+   ],
+   "foreign_keys": [
+    [
+     0,
+     0,
+     "memory_banks",
+     "bank_id",
+     "bank_id",
+     "NO ACTION",
+     "RESTRICT",
+     "NONE"
+    ]
+   ],
+   "indexes": [
+    {
+     "name": "memory_snapshots_expires",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE INDEX memory_snapshots_expires ON memory_snapshots(bank_id, expires_at_ms)",
+     "unique": 0,
+     "xinfo": [
+      [
+       0,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       15,
+       "expires_at_ms",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_memory_snapshots_1",
+     "origin": "pk",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "snapshot_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_memory_snapshots_2",
+     "origin": "u",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       0,
+       "snapshot_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_memory_snapshots_3",
+     "origin": "u",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       1,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       2,
+       "bank_epoch_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       3,
+       "freeze_request_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    }
+   ]
+  },
+  "memory_token_postings": {
+   "columns": [
+    [
+     0,
+     "bank_id",
+     "TEXT",
+     1,
+     null,
+     1
+    ],
+    [
+     1,
+     "token",
+     "TEXT",
+     1,
+     null,
+     2
+    ],
+    [
+     2,
+     "record_id",
+     "TEXT",
+     1,
+     null,
+     3
+    ],
+    [
+     3,
+     "term_freq",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     4,
+     "doc_len",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     5,
+     "tokenizer_version",
+     "TEXT",
+     1,
+     null,
+     0
+    ]
+   ],
+   "foreign_keys": [
+    [
+     0,
+     0,
+     "memory_records",
+     "bank_id",
+     "bank_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ],
+    [
+     0,
+     1,
+     "memory_records",
+     "record_id",
+     "record_id",
+     "NO ACTION",
+     "NO ACTION",
+     "NONE"
+    ]
+   ],
+   "indexes": [
+    {
+     "name": "memory_token_postings_record",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE INDEX memory_token_postings_record ON memory_token_postings(bank_id, record_id)",
+     "unique": 0,
+     "xinfo": [
+      [
+       0,
+       0,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       2,
+       "record_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_memory_token_postings_1",
+     "origin": "pk",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "bank_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       1,
+       "token",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       2,
+       "record_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    }
+   ]
+  },
+  "view_candidate_index": {
+   "columns": [
+    [
+     0,
+     "namespace",
+     "TEXT",
+     1,
+     null,
+     1
+    ],
+    [
+     1,
+     "seq",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     2,
+     "candidate_id",
+     "TEXT",
+     1,
+     null,
+     2
+    ],
+    [
+     3,
+     "parent_digest",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     4,
+     "bundle_digest",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     5,
+     "edit_manifest_digest",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     6,
+     "report_id",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     7,
+     "report_digest",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     8,
+     "profile_id",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     9,
+     "proposer_actor",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     10,
+     "state",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     11,
+     "created_at_ms",
+     "INTEGER",
+     1,
+     null,
+     0
+    ]
+   ],
+   "foreign_keys": [],
+   "indexes": [
+    {
+     "name": "sqlite_autoindex_view_candidate_index_1",
+     "origin": "pk",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "namespace",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       2,
+       "candidate_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_view_candidate_index_2",
+     "origin": "u",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "namespace",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       1,
+       "seq",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "view_candidate_index_keyset",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE INDEX view_candidate_index_keyset ON view_candidate_index(namespace, created_at_ms, seq)",
+     "unique": 0,
+     "xinfo": [
+      [
+       0,
+       0,
+       "namespace",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       11,
+       "created_at_ms",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       1,
+       "seq",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "view_candidate_index_state",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE INDEX view_candidate_index_state ON view_candidate_index(namespace, state, created_at_ms, seq)",
+     "unique": 0,
+     "xinfo": [
+      [
+       0,
+       0,
+       "namespace",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       10,
+       "state",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       11,
+       "created_at_ms",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       1,
+       "seq",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       4,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    }
+   ]
+  },
+  "view_report_index": {
+   "columns": [
+    [
+     0,
+     "namespace",
+     "TEXT",
+     1,
+     null,
+     1
+    ],
+    [
+     1,
+     "seq",
+     "INTEGER",
+     1,
+     null,
+     0
+    ],
+    [
+     2,
+     "report_id",
+     "TEXT",
+     1,
+     null,
+     2
+    ],
+    [
+     3,
+     "report_digest",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     4,
+     "record_kind",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     5,
+     "report_kind",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     6,
+     "verdict",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     7,
+     "grader_isolation",
+     "TEXT",
+     0,
+     null,
+     0
+    ],
+    [
+     8,
+     "applicable_config_json",
+     "TEXT",
+     1,
+     null,
+     0
+    ],
+    [
+     9,
+     "model_unverified",
+     "INTEGER",
+     1,
+     "0",
+     0
+    ],
+    [
+     10,
+     "state",
+     "TEXT",
+     1,
+     "'active'",
+     0
+    ],
+    [
+     11,
+     "created_at_ms",
+     "INTEGER",
+     1,
+     null,
+     0
+    ]
+   ],
+   "foreign_keys": [],
+   "indexes": [
+    {
+     "name": "sqlite_autoindex_view_report_index_1",
+     "origin": "pk",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "namespace",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       2,
+       "report_id",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "sqlite_autoindex_view_report_index_2",
+     "origin": "u",
+     "partial": 0,
+     "sql": null,
+     "unique": 1,
+     "xinfo": [
+      [
+       0,
+       0,
+       "namespace",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       1,
+       "seq",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "view_report_index_keyset",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE INDEX view_report_index_keyset ON view_report_index(namespace, created_at_ms, seq)",
+     "unique": 0,
+     "xinfo": [
+      [
+       0,
+       0,
+       "namespace",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       11,
+       "created_at_ms",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       1,
+       "seq",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    },
+    {
+     "name": "view_report_index_kind",
+     "origin": "c",
+     "partial": 0,
+     "sql": "CREATE INDEX view_report_index_kind ON view_report_index(namespace, report_kind, created_at_ms, seq)",
+     "unique": 0,
+     "xinfo": [
+      [
+       0,
+       0,
+       "namespace",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       1,
+       5,
+       "report_kind",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       2,
+       11,
+       "created_at_ms",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       3,
+       1,
+       "seq",
+       0,
+       "BINARY",
+       1
+      ],
+      [
+       4,
+       -1,
+       null,
+       0,
+       "BINARY",
+       0
+      ]
+     ]
+    }
+   ]
+  }
+ }
+}
