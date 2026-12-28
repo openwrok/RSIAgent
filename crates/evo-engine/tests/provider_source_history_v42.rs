@@ -9,6 +9,9 @@
 //! operator socket under separate user ids. Provider executions and captures,
 //! meter records and the episode cost record were written by the generator: no
 //! provider was contacted.
+//!
+//! The saved transport digest is that of the edited `formal_authority.rs`. The
+//! digest now covers `bounded_chat.rs`, so the record is still another build's.
 use async_trait::async_trait;
 use evo_core::contract::{CapabilityLevel, HostCapabilities, Profile, SystemSnapshotV3};
 use evo_core::evidence::Purpose;
@@ -73,7 +76,7 @@ fn ticket_record_id() -> String {
 }
 
 fn current_digest() -> String {
-    hash(include_bytes!("../src/formal_authority.rs"))
+    hash(include_bytes!("../src/bounded_chat.rs"))
 }
 
 struct Fixture {

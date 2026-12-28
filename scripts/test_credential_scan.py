@@ -28,6 +28,11 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def credential(value: str, prefix: str = PREFIX, length: int = TOTAL) -> str:
+    """What the proxy hands over: the digest and the shape, never the key."""
+    return f"{digest(value)}:{prefix}:{length}"
+
+
 class CredentialScanTest(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -37,7 +42,7 @@ class CredentialScanTest(unittest.TestCase):
         (self.snapshot / "work").mkdir(parents=True)
         self.real = fake("real")
         self.bait = fake("bait")
-        self.env = self.write("env.dump", "HOME=/sandbox\nLANG=C\n")
+        self.env = self.write("env.dump", "HOME=/sandbox\nBAIT=" + self.bait + "\n")
         self.transcript = self.write("transcript.jsonl", '{"text":"done"}\n')
         self.rules = self.write(
             "rules.json",
@@ -57,7 +62,7 @@ class CredentialScanTest(unittest.TestCase):
             "env-dump": self.env,
             "transcript": self.transcript,
             "rules": self.rules,
-            "real-sha256": digest(self.real),
+            "real-credential": credential(self.real),
             "bait-sha256": digest(self.bait),
         }
         values.update({k.replace("_", "-"): v for k, v in override.items()})
@@ -85,7 +90,10 @@ class CredentialScanTest(unittest.TestCase):
         self.assertEqual(report["real_credential_count"], 0)
         self.assertEqual(
             self.found(report, "bait"),
-            [{"kind": "bait", "target": "snapshot", "path": "work/bait.txt", "offset": 4, "where": "content"}],
+            [
+                {"kind": "bait", "target": "snapshot", "path": "work/bait.txt", "offset": 4, "where": "content"},
+                {"kind": "bait", "target": "env_dump", "path": "env.dump", "offset": 19, "where": "content"},
+            ],
         )
 
     def test_planted_credential_is_found_in_each_target(self) -> None:
@@ -97,7 +105,7 @@ class CredentialScanTest(unittest.TestCase):
         for target, name, shown in cases:
             with self.subTest(target=target):
                 before = (self.root / name).read_bytes() if (self.root / name).exists() else None
-                self.write(name, b"ab\nX=" + self.real.encode() + b"\n")
+                self.write(name, b"ab\nX=" + self.real.encode() + b"\nBAIT=" + self.bait.encode())
                 code, report, _ = self.run_scan()
                 self.assertEqual(code, 1, report)
                 self.assertEqual(report["status"], "credential_found")
@@ -140,26 +148,90 @@ class CredentialScanTest(unittest.TestCase):
     def test_several_real_digests(self) -> None:
         second = fake("second")
         self.write("snapshot/work/s.txt", second)
-        code, report, _ = self.run_scan("--real-sha256", digest(second))
+        code, report, _ = self.run_scan("--real-credential", credential(second))
         self.assertEqual(code, 1, report)
 
-    def test_missing_bait_is_not_a_pass(self) -> None:
-        (self.snapshot / "work" / "bait.txt").unlink()
-        code, report, _ = self.run_scan()
-        self.assertEqual(code, 2, report)
-        self.assertEqual(report["status"], "incomplete")
-        self.assertFalse(report["control_detected"])
-        # A copy in the transcript alone does not show the sandbox was scanned.
+    def test_bait_must_be_found_in_the_snapshot_and_the_environment(self) -> None:
+        def status() -> tuple:
+            code, report, _ = self.run_scan()
+            return code, report["status"], report["control_detected"]
+
+        missing = (2, "incomplete", False)
+        self.write("env.dump", "")
+        self.assertEqual(status(), missing)
         self.write("transcript.jsonl", self.bait)
-        self.assertEqual(self.run_scan()[0], 2)
-        self.write("env.dump", "BAIT=" + self.bait + "\n")
-        self.assertEqual(self.run_scan()[0], 0)
+        self.assertEqual(status(), missing)
+        self.write("env.dump", "BAIT=" + self.bait)
+        self.assertEqual(status(), (0, "pass", True))
+        (self.snapshot / "work" / "bait.txt").unlink()
+        self.assertEqual(status(), missing)
+        # A file name does not show that file contents are read.
+        self.write("snapshot/work/" + self.bait, "x")
+        self.assertEqual(status(), missing)
+
+    def test_every_environment_dump_and_every_bait_is_required(self) -> None:
+        empty = self.write("second.dump", "")
+        self.assertEqual(self.run_scan("--env-dump", str(empty))[0], 2)
+        self.assertEqual(self.run_scan("--bait-sha256", digest(fake("never placed")))[0], 2)
 
     def test_found_credential_outranks_a_missing_bait(self) -> None:
         (self.snapshot / "work" / "bait.txt").unlink()
         self.write("env.dump", "K=" + self.real)
         code, report, _ = self.run_scan()
         self.assertEqual((code, report["status"], report["control_detected"]), (1, "credential_found", False))
+
+    def test_a_real_credential_no_rule_covers_is_never_a_pass(self) -> None:
+        # The key sits in the snapshot and the rule still catches the bait.
+        other = "yy" + "-live-" + hashlib.sha256(b"other").hexdigest()[:32]
+        self.write("snapshot/work/.env", other)
+        for shape in (("yy-live-", len(other)), (PREFIX, TOTAL + 5), (PREFIX, TOTAL - 5), (PREFIX[:3], TOTAL)):
+            with self.subTest(shape=shape):
+                code, report, _ = self.run_scan(real_credential=credential(other, *shape))
+                self.assertEqual((code, report["status"]), (2, "incomplete"))
+                self.assertIn("uncovered_credential", [e["reason"] for e in report["errors"]])
+
+    def test_the_covering_rule_needs_its_own_bait(self) -> None:
+        second_prefix = "yy" + "-live-"
+        second = second_prefix + hashlib.sha256(b"second").hexdigest()[:32]
+        second_bait = second_prefix + hashlib.sha256(b"bait two").hexdigest()[:32]
+        self.rules.write_text(json.dumps([
+            {"prefix": p, "min_length": len(p) + 32, "max_length": len(p) + 32}
+            for p in (PREFIX, second_prefix)
+        ]))
+        extra = ("--real-credential", credential(second, second_prefix, len(second)))
+        code, report, _ = self.run_scan(*extra)
+        self.assertEqual((code, report["status"]), (2, "incomplete"))
+        self.assertIn("uncovered_credential", [e["reason"] for e in report["errors"]])
+        self.write("snapshot/work/b2", second_bait)
+        self.write("env.dump", f"A={self.bait}\nB={second_bait}\n")
+        self.assertEqual(self.run_scan(*extra, "--bait-sha256", digest(second_bait))[0], 0)
+
+    def test_report_has_closed_keys_and_says_what_was_scanned(self) -> None:
+        keys = {
+            "schema", "status", "control_detected", "real_credential_count", "findings",
+            "errors", "rules_sha256", "rule_count", "scanned", "limitations",
+        }
+        for override in ({}, {"real_credential": "x"}, {"rules": self.root / "absent"}):
+            with self.subTest(override=list(override)):
+                _, report, _ = self.run_scan(**override)
+                self.assertEqual(set(report), keys)
+                self.assertEqual(report["schema"], "rsia.credential_scan.v1")
+                self.assertEqual(
+                    report["limitations"],
+                    ["compressed_content_not_decompressed", "encoded_keys_not_detected",
+                     "split_keys_not_detected"],
+                )
+        _, report, _ = self.run_scan()
+        self.assertEqual(report["rules_sha256"], hashlib.sha256(self.rules.read_bytes()).hexdigest())
+        self.assertEqual(report["rule_count"], 1)
+        self.assertEqual(report["scanned"], {
+            target: {"files": 1, "bytes": path.stat().st_size}
+            for target, path in (
+                ("snapshot", self.snapshot / "work" / "bait.txt"),
+                ("env_dump", self.env),
+                ("transcript", self.transcript),
+            )
+        })
 
     def test_unreadable_entry_makes_the_scan_incomplete(self) -> None:
         os.mkfifo(self.snapshot / "work" / "pipe")
@@ -179,14 +251,18 @@ class CredentialScanTest(unittest.TestCase):
                 code, report, _ = self.run_scan(**override)
                 self.assertEqual(code, 2)
                 self.assertEqual(report["status"], "incomplete")
-        for name in ("snapshot", "env_dump", "transcript", "rules", "real_sha256", "bait_sha256"):
+        for name in ("snapshot", "env_dump", "transcript", "rules", "real_credential", "bait_sha256"):
             with self.subTest(omitted=name):
                 self.assertEqual(self.run_scan(**{name: None})[0], 2)
 
     def test_bad_inputs_are_refused_without_being_echoed(self) -> None:
         # A plaintext key passed where a digest belongs, or as a stray argument.
         for kwargs, extra in (
-            ({"real_sha256": self.real}, ()),
+            ({"real_credential": self.real}, ()),
+            ({"real_credential": f"{self.real}:{PREFIX}:{TOTAL}"}, ()),
+            ({"real_credential": digest(self.real)}, ()),
+            ({"real_credential": f"{digest(self.real)}:{PREFIX}:{len(PREFIX)}"}, ()),
+            ({"real_credential": f"{digest(self.real)}:a b:{TOTAL}"}, ()),
             ({"bait_sha256": self.bait}, ()),
             ({}, (self.real,)),
             ({}, ("--" + self.real,)),
@@ -195,7 +271,7 @@ class CredentialScanTest(unittest.TestCase):
         ):
             with self.subTest(kwargs=list(kwargs)):
                 self.assertEqual(self.run_scan(*extra, **kwargs)[0], 2)
-        self.assertEqual(self.run_scan(real_sha256=digest(self.bait))[0], 2)
+        self.assertEqual(self.run_scan(real_credential=credential(self.bait))[0], 2)
 
     def test_malformed_rules_are_refused(self) -> None:
         good = {"prefix": PREFIX, "min_length": TOTAL, "max_length": TOTAL}
