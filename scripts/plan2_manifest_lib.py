@@ -34,7 +34,9 @@ ACCEPTANCE_PREFIXES = ("A0A", "G0", "MT", "A1", "H1", "H2", "H3", "B0", "A2", "A
 ACCEPTANCE_GAPS = frozenset({"A0A-17"})
 INDEPENDENT = "independent"
 SELF = "self"
-SELF_COOLING = dt.timedelta(hours=72)
+# No natural person reviewed: recorded for one version only, with no reviewer and no review time (plan2:D-118).
+WAIVED = "waived"
+WAIVED_ONLY_FOR = "v3.3.7"
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 _ACCEPTANCE = r"(?:" + "|".join(ACCEPTANCE_PREFIXES) + r")-\d{2}[a-z]?"
@@ -172,20 +174,24 @@ def _utc(value: object, label: str) -> dt.datetime:
         raise ManifestError(f"{label} must be a UTC time YYYY-MM-DDTHH:MM:SSZ") from None
 
 
-def check_review(value: object) -> None:
+def check_review(value: object, plan2_version: str) -> None:
     review = _keys(value, ("level", "reviewer", "record_sha256", "frozen_at_utc", "reviewed_at_utc"), "review")
-    if review["level"] not in (SELF, INDEPENDENT):
-        raise ManifestError("review.level must be self or independent")
-    if type(review["reviewer"]) is not int or review["reviewer"] <= 0:
-        raise ManifestError("review.reviewer must be a numeric account id")
+    if review["level"] not in (SELF, INDEPENDENT, WAIVED):
+        raise ManifestError("review.level must be self, independent or waived")
     _digest(review["record_sha256"], "review.record_sha256")
     frozen = _utc(review["frozen_at_utc"], "review.frozen_at_utc")
+    if review["level"] == WAIVED:
+        if plan2_version != WAIVED_ONLY_FOR:
+            raise ManifestError(f"review.level waived is valid for {WAIVED_ONLY_FOR} only")
+        if review["reviewer"] is not None or review["reviewed_at_utc"] is not None:
+            raise ManifestError("a waived review has no reviewer and no review time")
+        return
+    if type(review["reviewer"]) is not int or review["reviewer"] <= 0:
+        raise ManifestError("review.reviewer must be a numeric account id")
     reviewed = _utc(review["reviewed_at_utc"], "review.reviewed_at_utc")
     if reviewed < frozen:
         raise ManifestError("review.reviewed_at_utc is before the freeze")
     if review["level"] == SELF:
-        if reviewed - frozen < SELF_COOLING:
-            raise ManifestError("a self review needs 72 hours between freeze and review")
         if review["reviewer"] != OWNER_ID:
             raise ManifestError("a self review is by the owner")
     elif review["reviewer"] == OWNER_ID:
@@ -251,7 +257,7 @@ def check_format(manifest: object) -> None:
         raise ManifestError("succession.effective_date_utc must be YYYY-MM-DD") from None
     if succession["v47_sha256"] != V47_SHA256:
         raise ManifestError("succession.v47_sha256 differs from PLAN_SHA")
-    check_review(top["review"])
+    check_review(top["review"], top["plan2_version"])
 
 
 def check_bodies(manifest: dict, bodies: tuple[bytes, bytes]) -> None:

@@ -161,9 +161,18 @@
         "properties": {
           "records": {
             "maxItems": 0
+          },
+          "gap_reasons": {
+            "not": {
+              "contains": {
+                "type": "string",
+                "pattern": "^active_capacity_skipped:"
+              }
+            }
           }
         }
-      }
+      },
+      "x-note": "一条未写且有候选因活跃上限跳过的，不走本应答，返 409 memory_capacity_exceeded"
     },
     {
       "if": {
