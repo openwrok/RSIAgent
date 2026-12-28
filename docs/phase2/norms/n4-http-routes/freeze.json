@@ -3,8 +3,8 @@
   "scope_note": "标记为 extra 的文件与条目仅为草稿，未纳入冻结",
   "source": {
     "spec_sha256": [
-      "21616345bede5a9bf3cd8189efd348c0fe17c645e84853bd3a9cc6be8122650f",
-      "8c2f52ff6c61dea925fc2a14c075bd55add90323346b3e812d6c4ec4bc31aa52"
+      "793fa2e7d53ccd52f8a9b826bd40c0de52c0c7a940a203f7329b7b808f60315f",
+      "9e798e562952a8dfb11630aba8d273ecde1a62fde2c903ce6d78c5e0e3611aae"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -12,7 +12,7 @@
     {
       "id": "N4-routes",
       "path": "routes.json",
-      "sha256": "1764ba4944414d2fb4cce6b62422e106df189e8c4e3054cf288c5bcfd7654f59",
+      "sha256": "66207c4af02abc639c3ee9c2a9ea5d50e473ce579d26224ebe4841ed6b1b6373",
       "anchors": [
         "plan2:MT-19",
         "plan2:AM-34",
@@ -21,7 +21,8 @@
         "plan2:D-121",
         "plan2:UV-36",
         "plan2:UV-42",
-        "plan2:D-124"
+        "plan2:D-124",
+        "plan2:AM-32"
       ],
       "target_path": "governance/http-routes.json",
       "status": "candidate",
@@ -68,10 +69,11 @@
     {
       "id": "N4-schema-host-trace.request-constraints",
       "path": "schemas/host-trace.request-constraints.schema.json",
-      "sha256": "4d1f93422d63ec7c2603dfa8d0e2353aa3d42ea0c4a0855966005d014ae8763e",
+      "sha256": "8976bb78d89364596214adcd3b743ab6d4b01c1712013e5eb3d415847581df6b",
       "anchors": [
         "plan2:AM-57",
-        "plan2:D-121"
+        "plan2:D-121",
+        "plan2:AM-32"
       ],
       "target_path": "conformance-vectors/phase2/http/schemas/host-trace.request-constraints.schema.json",
       "status": "candidate",
@@ -97,7 +99,7 @@
     {
       "id": "N4-schema-ingest-trace.response",
       "path": "schemas/ingest-trace.response.schema.json",
-      "sha256": "4ffc5607253f009e15a569257b5fc6d6c65ecc6cac91b6dc894a126b5ee1ebfa",
+      "sha256": "194c8ad6cf7f4f7d92056e94cd361e5ea6228a60a2509967de235a2b7ae39990",
       "anchors": [
         "plan2:RV-43",
         "plan2:RV-66",
@@ -315,6 +317,30 @@
       "target_path": "conformance-vectors/phase2/http/snapshot-request-digest.json",
       "status": "candidate",
       "scope": "indexed"
+    },
+    {
+      "id": "N4-vectors-ingest-outcome",
+      "path": "vectors/ingest-outcome.json",
+      "sha256": "4283f2477b0f2b74be4b2193e9f5c96c74b311fc3e4a1aff3aa74ab8488f1b58",
+      "anchors": [
+        "plan2:RV-66",
+        "plan2:A1-13"
+      ],
+      "target_path": "conformance-vectors/phase2/http/ingest-outcome.json",
+      "status": "candidate",
+      "scope": "indexed"
+    },
+    {
+      "id": "N4-vectors-host-trace-echo-tags",
+      "path": "vectors/host-trace-echo-tags.json",
+      "sha256": "e040d68fe193198ba8f27d7478f16ea9ff8293fd2203fbe5c947a49a40d6b712",
+      "anchors": [
+        "plan2:AM-32",
+        "plan2:D-97"
+      ],
+      "target_path": "conformance-vectors/phase2/http/host-trace-echo-tags.json",
+      "status": "candidate",
+      "scope": "indexed"
     }
   ],
   "pending": [
@@ -523,6 +549,19 @@
       ],
       "handled_as": "取消与读取走同一装载，conflict 列规范码",
       "resolution": "determined"
+    },
+    {
+      "id": "N4-Q16",
+      "anchors": [
+        "plan2:AM-32"
+      ],
+      "question": "闭合标签串是否须含结尾的 >",
+      "readings": [
+        "须含",
+        "只认前缀"
+      ],
+      "handled_as": "向量与 pattern 只用带 > 的完整闭合标签",
+      "resolution": "not_frozen"
     }
   ]
 }

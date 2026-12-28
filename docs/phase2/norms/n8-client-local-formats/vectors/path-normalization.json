@@ -1,7 +1,8 @@
 {
   "anchors": [
     "plan2:AM-24",
-    "plan2:AM-42"
+    "plan2:AM-42",
+    "plan2:AM-32"
   ],
   "input_note": "输入为示例值，仅算法为规范性；normative_input 除外",
   "fields": [
@@ -58,6 +59,30 @@
       "field": "content",
       "input": "see /home/u/repo2/a",
       "output": "see /home/u/repo2/a"
+    },
+    {
+      "name": "wrapped_kept_outside_replaced",
+      "field": "content",
+      "input": "see /home/u/repo/src/a.rs\n<rsia_memory_context watermark=\"rsia-derived:a814dbb93db07cce2dde4bdd638fd0c2d68be657e13f8dd14a2eb5cf7b583a6a\">\nedit: /home/u/repo/src/b.rs\n</rsia_memory_context>\nthen /home/u/repo/src/c.rs",
+      "output": "see src/a.rs\n<rsia_memory_context watermark=\"rsia-derived:a814dbb93db07cce2dde4bdd638fd0c2d68be657e13f8dd14a2eb5cf7b583a6a\">\nedit: /home/u/repo/src/b.rs\n</rsia_memory_context>\nthen src/c.rs"
+    },
+    {
+      "name": "open_without_close",
+      "field": "content",
+      "input": "at /home/u/repo/src/a.rs\n<rsia_notice watermark=\"rsia-derived:0390f26b9b8a76adfee94abf10eb7a52deaf895a99c5f3a1f14b8a5187d6a3e4\">\nopen /home/u/repo/src/b.rs\n",
+      "output": "at src/a.rs\n<rsia_notice watermark=\"rsia-derived:0390f26b9b8a76adfee94abf10eb7a52deaf895a99c5f3a1f14b8a5187d6a3e4\">\nopen /home/u/repo/src/b.rs\n"
+    },
+    {
+      "name": "variant_close_not_recognized",
+      "field": "content",
+      "input": "<rsia_memory_context watermark=\"rsia-derived:30450a751ac394c87c6cc15b51af8ccf0f24e568892274dcb68d96c78ef6f9c8\">\nedit: /home/u/repo/src/b.rs\n</RSIA_MEMORY_CONTEXT>\nopen: /home/u/repo/src/d.rs\n</rsia_memory_context>\nthen /home/u/repo/src/c.rs",
+      "output": "<rsia_memory_context watermark=\"rsia-derived:30450a751ac394c87c6cc15b51af8ccf0f24e568892274dcb68d96c78ef6f9c8\">\nedit: /home/u/repo/src/b.rs\n</RSIA_MEMORY_CONTEXT>\nopen: /home/u/repo/src/d.rs\n</rsia_memory_context>\nthen src/c.rs"
+    },
+    {
+      "name": "variant_open_not_recognized",
+      "field": "content",
+      "input": "at <RSIA_NOTICE> /home/u/repo/src/a.rs",
+      "output": "at <RSIA_NOTICE> src/a.rs"
     }
   ]
 }
