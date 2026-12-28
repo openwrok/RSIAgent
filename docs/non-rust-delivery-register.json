@@ -25,7 +25,13 @@
         "frontend/status-character/status-source.mjs",
         "frontend/status-character/tests/contracts.test.mjs",
         "frontend/status-character/v3-scene.mjs",
-        "frontend/status-character/view-model.mjs"
+        "frontend/status-character/view-model.mjs",
+        "frontend/hub/README.md",
+        "frontend/hub/bff.mjs",
+        "frontend/hub/render.mjs",
+        "frontend/hub/tests/bff.test.mjs",
+        "frontend/hub/tests/mock-serve.mjs",
+        "frontend/hub/tests/schema-check.mjs"
       ],
       "command_ids": [
         "node-version",
@@ -37,7 +43,13 @@
         "node-check-6",
         "node-check-7",
         "node-check-8",
-        "node-test"
+        "node-check-9",
+        "node-check-10",
+        "node-check-11",
+        "node-check-12",
+        "node-check-13",
+        "node-test",
+        "node-test-hub-1"
       ]
     },
     "python": {

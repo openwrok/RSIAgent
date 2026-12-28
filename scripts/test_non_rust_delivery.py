@@ -102,14 +102,29 @@ class NonRustDeliveryTests(unittest.TestCase):
 
     def test_exact_declaration_covers_eight_modules_and_separate_evidence(self):
         self.assertEqual(delivery.inspect_contract(self.root), [])
-        self.assertEqual(len(delivery.NODE_SOURCES), 8)
-        self.assertEqual(sum("--check" in argv for _, argv in delivery.commands()), 8)
+        self.assertEqual(sum(path.startswith("frontend/status-character/") for path in delivery.NODE_SOURCES), 8)
+        self.assertEqual(sum(path.startswith("frontend/hub/") for path in delivery.NODE_SOURCES), 5)
+        self.assertEqual(len(delivery.NODE_SOURCES), 13)
+        self.assertEqual(sum("--check" in argv for _, argv in delivery.commands()), 13)
         declared = json.loads((self.root / delivery.REGISTER).read_bytes())
         self.assertIs(declared["evidence"]["declaration_only"], True)
         self.assertEqual(declared["evidence"]["new_verified_subscopes"], [])
         self.assertNotIn("actual_exit_code", declared)
         self.assertNotIn("upload-artifact", delivery.WORKFLOW)
         self.assertIn("package-manager-cache: false", delivery.WORKFLOW)
+
+    def test_every_hub_test_file_is_run_and_hub_sources_are_exact(self):
+        run = [argv[2] for name, argv in delivery.commands() if name.startswith("node-test")]
+        hub = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / "frontend/hub/tests").glob("*.test.mjs"))
+        self.assertTrue(hub)
+        self.assertEqual(run, ["frontend/status-character/tests/contracts.test.mjs", *hub])
+        extra = self.root / "frontend/hub/undeclared.mjs"
+        extra.write_text("export {};\n")
+        self.assertTrue(delivery.inspect_contract(self.root))
+        extra.unlink()
+        self.assertEqual(delivery.inspect_contract(self.root), [])
+        (self.root / "frontend/hub/bff.mjs").unlink()
+        self.assertTrue(delivery.inspect_contract(self.root))
 
     def test_missing_frontend_workflow_is_a_real_contract_failure(self):
         (self.root / delivery.WORKFLOW_PATH).unlink()
