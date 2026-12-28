@@ -433,9 +433,7 @@
         "n8:n8-identity",
         "n5:N5-schema-memory-bank-configure.request",
         "n8:n8-P01",
-        "n8:n8-P02",
-        "n8:n8-P09",
-        "n8:n8-P10"
+        "n8:n8-P02"
       ]
     },
     {
@@ -1073,7 +1071,6 @@
       ],
       "status": "partial",
       "pending": [
-        "n9:N9-P1",
         "n9:N9-P3"
       ]
     }
@@ -1250,8 +1247,8 @@
       "anchors": [
         "plan2:P0-9"
       ],
-      "status": "other_window",
-      "reason": "不在本包各任务与本索引的写入范围内。",
+      "status": "met",
+      "reason": "governance/plan2-manifest.json 已随绑定 PR 入库，由 scripts/check_plan2_manifest.py 核对。",
       "tasks": []
     },
     {
@@ -1279,8 +1276,8 @@
         "plan2:P0-9",
         "plan2:D-117"
       ],
-      "status": "not_met",
-      "reason": "尚未收到。",
+      "status": "met",
+      "reason": "owner 已在绑定 PR 对话区批准清单，所写 SHA-256 与主线上的清单相同：https://github.com/openwrok/RSIAgent/pull/86#issuecomment-8136340996",
       "tasks": []
     }
   ],
@@ -1306,6 +1303,18 @@
       ],
       "files": [
         "n10c-formal-socket/commands.json"
+      ]
+    },
+    {
+      "id": "E40",
+      "topic": "claude-code 的 mcp-config 输出写法",
+      "result": "钩子命令行里的值需要时加单引号；服务名、可省的键与字节写法各定一种",
+      "ids": [
+        "n8:n8-Q41",
+        "n8:n8-Q42"
+      ],
+      "files": [
+        "n8-client-local-formats/cli.json"
       ]
     }
   ],
@@ -1424,26 +1433,6 @@
       ],
       "package": "n8-client-local-formats",
       "id": "n8-P08"
-    },
-    {
-      "task": [
-        "A-0c"
-      ],
-      "acceptance": [
-        "MT-18"
-      ],
-      "package": "n8-client-local-formats",
-      "id": "n8-P09"
-    },
-    {
-      "task": [
-        "A-2"
-      ],
-      "acceptance": [
-        "A2-12"
-      ],
-      "package": "n8-client-local-formats",
-      "id": "n8-P10"
     },
     {
       "task": [
@@ -1753,15 +1742,6 @@
       ],
       "package": "n12-promotion-chain",
       "id": "N12-P05"
-    },
-    {
-      "task": [
-        "P0-5"
-      ],
-      "acceptance": [],
-      "package": "n9-evidence-interfaces",
-      "id": "N9-P1",
-      "acceptance_note": "校验器单元测试；没有对应的验收编号"
     },
     {
       "task": [
