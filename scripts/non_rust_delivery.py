@@ -39,8 +39,13 @@ FRONTEND_PATHS = (
     'frontend/hub/README.md',
     'frontend/hub/bff.mjs',
     'frontend/hub/render.mjs',
+    'frontend/hub/static/app.css',
+    'frontend/hub/static/app.mjs',
+    'frontend/hub/static/index.html',
     'frontend/hub/tests/bff.test.mjs',
+    'frontend/hub/tests/fake-dom.mjs',
     'frontend/hub/tests/mock-serve.mjs',
+    'frontend/hub/tests/pages.test.mjs',
     'frontend/hub/tests/render.test.mjs',
     'frontend/hub/tests/schema-check.mjs',
 )

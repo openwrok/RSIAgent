@@ -46,7 +46,12 @@ entry for it on a pull request is not a test result.
 | `/api/view/<name>` | POST | serve's `POST /v1/manage/<name>`, for the views in `VIEWS` |
 | `/api/commands/render` | POST | the result of `renderCommand` |
 
-## For pages (`static/`)
+## Pages (`static/`)
+
+`app.mjs` shows the nine views of the first phase, pages through them with the
+returned cursor, and offers approval, canary, activation and rollback commands.
+A rollback takes the target row's `environment_digest`; without it no command is
+offered. Rules for changes:
 
 - `/` is `static/index.html`. Other files are `/static/<name>`: one level,
   no leading dot, ending in `.html`, `.mjs`, `.js`, `.css` or `.svg`.

@@ -1,0 +1,11 @@
+:root { color-scheme: light dark; }
+body { font: 15px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 70rem; padding: 1rem; }
+nav { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+nav button[aria-current] { font-weight: 700; text-decoration: underline; }
+form { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: end; }
+label { display: flex; flex-direction: column; }
+article { border: 1px solid GrayText; border-radius: 4px; margin: 0.75rem 0; padding: 0.75rem; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; margin: 0; }
+dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+pre { border: 1px solid GrayText; overflow: auto; padding: 0.75rem; }
+#status.error, .warning { font-weight: 700; }
