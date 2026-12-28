@@ -36,6 +36,7 @@ pub mod replay;
 pub mod replay_experiment;
 pub mod review;
 mod revocation_gate;
+pub mod routed_transport;
 pub mod seeds;
 pub mod service;
 pub mod service_registration;

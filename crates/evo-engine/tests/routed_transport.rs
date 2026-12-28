@@ -1,0 +1,467 @@
+//! One registered service against loopback fixtures: no external provider and
+//! no paid dispatch.
+use evo_core::evidence::Purpose;
+use evo_core::model_protocol::{ModelProtocolId, SamplingProfileId, sampling_digest_v1};
+use evo_core::optimization::{
+    ModelInputPart, ModelInputRole, ModelRequest, ModelRequestContext, ModelStage,
+};
+use evo_core::routing::SamplingProfile;
+use evo_core::skill_edit::EvidenceRef;
+use evo_core::{Context, Error, Role, hash};
+use evo_engine::broker::{BrokerConfig, ModelTransport, PersistentModelBroker};
+use evo_engine::model::{FormalTaskRequest, ModelExecutionProvenance, ModelPort, ModelResponse};
+use evo_engine::routed_transport::RoutedServiceTransport;
+use evo_engine::service_registration::{
+    ServiceRegisterRequest, parse_service_register_request, registration_record,
+    transport_code_digest,
+};
+use evo_engine::streaming_evaluator::{BrokerTaskView, ExecutionSide};
+use evo_storage::Store;
+use evo_storage::budget::{BudgetCallState, RootBudgetAuthorization};
+use evo_storage::routing::ServiceRegistration;
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+const PRICING: &str = "price-set-v1";
+const CAP: i64 = 1_000;
+
+#[derive(Clone)]
+enum Reply {
+    Json(String),
+    Status(u16, String),
+    Raw(String),
+    /// Reads the request, then closes without answering.
+    Disconnect,
+}
+
+/// A loopback endpoint that records every request it receives.
+struct Fixture {
+    endpoint: String,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Fixture {
+    fn new(reply: Reply) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let n = stream.read(&mut buffer).unwrap_or(0);
+                    bytes.extend_from_slice(&buffer[..n]);
+                    let text = String::from_utf8_lossy(&bytes);
+                    let complete = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        let length = head
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        body.len() >= length
+                    });
+                    if n == 0 || complete {
+                        break;
+                    }
+                }
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&bytes).into_owned());
+                let (status, headers, body) = match &reply {
+                    Reply::Json(body) => (200, String::new(), body.clone()),
+                    Reply::Status(status, headers) => (*status, headers.clone(), String::new()),
+                    Reply::Raw(raw) => {
+                        let _ = stream.write_all(raw.as_bytes());
+                        continue;
+                    }
+                    Reply::Disconnect => continue,
+                };
+                // The client may stop reading early, as for an oversized body.
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self { endpoint, requests }
+    }
+
+    fn count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+
+fn answer(model: &str, finish_reason: &str) -> String {
+    json!({
+        "id": "chatcmpl-1",
+        "model": model,
+        "choices": [{"message": {"content": "fixture output"}, "finish_reason": finish_reason}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 5},
+    })
+    .to_string()
+}
+
+fn registration_of(endpoint: &str, key: Option<&str>, code: &str) -> ServiceRegistration {
+    let mut payload = json!({
+        "request_key": "register-1",
+        "service_id": "service-a",
+        "protocol": "chat_completions_nonstream_v1",
+        "endpoint": endpoint,
+        "model": "fixture-model",
+        "credential_kind": if key.is_some() { "console_api_key" } else { "local_loopback" },
+        "credential_environment_key": key,
+        "credential_principal": "fixture-account",
+        "max_output_tokens": 64,
+        "timeout_ms": 5_000,
+        "price": {"currency": "USD", "input_micros_per_mtok": 1_500_000,
+                  "output_micros_per_mtok": 2_000_000},
+        "sampling_support": ["temperature_zero_v1", "vendor_default_v1"],
+        "declared_default_effort": null,
+    });
+    if key.is_some() {
+        payload["parent_billing_scope"] = json!("parent-1");
+    }
+    let ServiceRegisterRequest::Register(description) =
+        parse_service_register_request(&payload).unwrap()
+    else {
+        panic!("registration expected")
+    };
+    let record = registration_record("ns-a", &description, code).unwrap();
+    ServiceRegistration {
+        registration_json: record.registration_json,
+        registration_digest: record.registration_digest,
+        model_digest: record.model_digest,
+        retired: false,
+    }
+}
+
+fn registration(endpoint: &str) -> ServiceRegistration {
+    registration_of(endpoint, None, &transport_code_digest())
+}
+
+fn transport(registration: &ServiceRegistration) -> evo_core::Result<RoutedServiceTransport> {
+    RoutedServiceTransport::new(
+        "ns-a",
+        registration,
+        SamplingProfile::TemperatureZeroV1,
+        PRICING,
+    )
+}
+
+fn request(model_digest: &str) -> ModelRequest {
+    ModelRequest::build(
+        ModelRequestContext {
+            request_id: "request-1".into(),
+            namespace: "ns-a".into(),
+            purpose: Purpose::Development,
+            stage: ModelStage::ReflectFailure,
+            episode_id: "episode-1".into(),
+            step: 1,
+            attempt: 1,
+            parent_skill_digest: hash(b"parent"),
+            bundle_digest: hash(b"bundle"),
+            source_closure: vec![EvidenceRef {
+                id: "evidence-1".into(),
+                digest: hash(b"evidence"),
+            }],
+            model_digest: model_digest.into(),
+            tools_digest: hash(b"tools"),
+            rules_digest: hash(b"rules"),
+            sampling_digest: sampling_digest_v1(
+                ModelProtocolId::ChatCompletionsNonstreamV1,
+                SamplingProfileId::TemperatureZeroV1,
+            )
+            .unwrap(),
+            revoke_watermark: 0,
+            max_suggestions: 4,
+        },
+        vec![ModelInputPart {
+            role: ModelInputRole::User,
+            label: "task".into(),
+            content: "analyze the development evidence".into(),
+        }],
+    )
+    .unwrap()
+}
+
+fn formal_request() -> FormalTaskRequest {
+    FormalTaskRequest {
+        task: BrokerTaskView {
+            ticket_id: "ticket".into(),
+            target_id: "target".into(),
+            side: ExecutionSide::Candidate,
+            input_artifact_id: "input".into(),
+            input_digest: hash(b"input"),
+            bundle_digest: hash(b"bundle"),
+            environment_digest: hash(b"environment"),
+            request_digest: hash(b"request"),
+        },
+        candidate_id: "candidate".into(),
+        profile_registration_id: "profile".into(),
+        compiler_binding_digest: hash(b"binding"),
+        model_digest: hash(b"model"),
+        mandatory_context: "mandatory".into(),
+        projection: evo_core::contract::RunProjection {
+            bundle_digest: hash(b"bundle"),
+            instructions: vec![],
+            tools: vec![],
+        },
+        task_input_utf8: "input".into(),
+    }
+}
+
+async fn broker(
+    transport: RoutedServiceTransport,
+    total_limit_micros: i64,
+) -> (
+    tempfile::TempDir,
+    Store,
+    PersistentModelBroker<RoutedServiceTransport>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("rsia.sqlite3")).await.unwrap();
+    let admin = Context::new("ns-a", "admin", Role::Admin).unwrap();
+    store
+        .authorize_root_budget(
+            &admin,
+            &RootBudgetAuthorization {
+                root_budget_id: "root-1".into(),
+                billing_scope: "scope-1".into(),
+                allowed_namespaces: vec!["ns-a".into()],
+                currency: "USD".into(),
+                pricing_version: PRICING.into(),
+                payment_subject: "payer-1".into(),
+                authorization_receipt_digest: hash(b"authorization"),
+                per_call_cap_micros: CAP,
+                total_limit_micros,
+                created_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    let broker = PersistentModelBroker::new(
+        store.clone(),
+        transport,
+        BrokerConfig {
+            billing_scope: "scope-1".into(),
+            actor: "trusted-broker".into(),
+            currency: "USD".into(),
+            pricing_version: PRICING.into(),
+            max_cost_micros: CAP,
+            lease_seconds: 60,
+        },
+    )
+    .unwrap();
+    (dir, store, broker)
+}
+
+async fn calls(store: &Store) -> Vec<evo_storage::budget::BudgetCallRecord> {
+    let admin = Context::new("ns-a", "admin", Role::Admin).unwrap();
+    let mut s = store.session().await.unwrap();
+    let calls = s
+        .budget_calls_for_group(&admin, "scope-1", "episode-1")
+        .await
+        .unwrap();
+    s.commit().await.unwrap();
+    calls
+}
+
+/// One failed send: one request, one call held as uncertain, and a replay of
+/// the same request sends nothing.
+async fn assert_uncertain_once(reply: Reply) {
+    let fixture = Fixture::new(reply);
+    let transport = transport(&registration(&fixture.endpoint)).unwrap();
+    let request = request(transport.model_digest());
+    let (_dir, store, broker) = broker(transport, 10 * CAP).await;
+    for _ in 0..2 {
+        let response = broker.dispatch(request.clone()).await.unwrap();
+        assert!(
+            matches!(response, ModelResponse::Uncertain { .. }),
+            "{response:?}"
+        );
+    }
+    assert_eq!(fixture.count(), 1);
+    let calls = calls(&store).await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].state, BudgetCallState::Uncertain);
+}
+
+#[tokio::test]
+async fn a_completion_is_sent_once_and_priced_from_the_registration() {
+    let fixture = Fixture::new(Reply::Json(answer("fixture-model", "stop")));
+    let transport = transport(&registration(&fixture.endpoint)).unwrap();
+    assert!(transport.formal_capability().is_none());
+    assert!(matches!(
+        transport
+            .execute_formal(&formal_request(), "dispatch-1")
+            .await,
+        Err(Error::Forbidden)
+    ));
+    assert_eq!(
+        transport.provenance(),
+        Some(ModelExecutionProvenance::ExternalProvider)
+    );
+    let request = request(transport.model_digest());
+    let (_dir, store, broker) = broker(transport, 10 * CAP).await;
+    let response = broker.dispatch(request.clone()).await.unwrap();
+    let ModelResponse::Completed {
+        output,
+        actual_model_digest,
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    assert_eq!(output, "fixture output");
+    assert_eq!(actual_model_digest, request.model_digest);
+    assert_eq!(fixture.count(), 1);
+    let sent = fixture.requests.lock().unwrap()[0].clone();
+    let (head, body) = sent.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("POST /v1/chat/completions "));
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["model"], "fixture-model");
+    assert_eq!(body["max_tokens"], 64);
+    assert_eq!(body["temperature"], 0);
+    // 3 * 1.5 + 5 * 2 = 14.5 micros, rounded up.
+    let calls = calls(&store).await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].actual_cost_micros, Some(15));
+}
+
+#[tokio::test]
+async fn a_redirect_is_not_followed() {
+    let target = Fixture::new(Reply::Json(answer("fixture-model", "stop")));
+    assert_uncertain_once(Reply::Status(
+        302,
+        format!("Location: {}\r\n", target.endpoint),
+    ))
+    .await;
+    assert_eq!(target.count(), 0);
+}
+
+#[tokio::test]
+async fn a_response_over_two_mib_is_refused() {
+    let mut body: Value = serde_json::from_str(&answer("fixture-model", "stop")).unwrap();
+    body["padding"] = json!("x".repeat(2 * 1024 * 1024));
+    assert_uncertain_once(Reply::Json(body.to_string())).await;
+}
+
+#[tokio::test]
+async fn another_model_in_the_response_is_refused() {
+    assert_uncertain_once(Reply::Json(answer("other-model", "stop"))).await;
+}
+
+#[tokio::test]
+async fn provider_failures_are_uncertain_and_never_resent() {
+    for status in [429, 503, 529] {
+        assert_uncertain_once(Reply::Status(status, String::new())).await;
+    }
+    assert_uncertain_once(Reply::Json(answer("fixture-model", "content_filter"))).await;
+    assert_uncertain_once(Reply::Disconnect).await;
+    assert_uncertain_once(Reply::Raw(
+        "HTTP/1.1 200 X\r\nContent-Length: 100\r\n\r\n{".into(),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_request_frozen_for_another_model_is_not_sent() {
+    let fixture = Fixture::new(Reply::Json(answer("fixture-model", "stop")));
+    let transport = transport(&registration(&fixture.endpoint)).unwrap();
+    let (_dir, _store, broker) = broker(transport, 10 * CAP).await;
+    let response = broker.dispatch(request(&hash(b"other"))).await.unwrap();
+    assert!(!matches!(response, ModelResponse::Completed { .. }));
+    assert_eq!(fixture.count(), 0);
+}
+
+#[tokio::test]
+async fn nothing_is_sent_outside_the_broker() {
+    let fixture = Fixture::new(Reply::Json(answer("fixture-model", "stop")));
+    let transport = transport(&registration(&fixture.endpoint)).unwrap();
+    let request = request(transport.model_digest());
+    assert!(matches!(
+        transport.execute(&request, "dispatch-1").await,
+        Err(Error::Forbidden)
+    ));
+    assert_eq!(fixture.count(), 0);
+}
+
+#[tokio::test]
+async fn a_refused_reservation_sends_nothing() {
+    let fixture = Fixture::new(Reply::Json(answer("fixture-model", "stop")));
+    let transport = transport(&registration(&fixture.endpoint)).unwrap();
+    let request = request(transport.model_digest());
+    let (_dir, store, broker) = broker(transport, CAP).await;
+    // The root cannot cover a second reservation beside the first one.
+    broker.dispatch(request.clone()).await.unwrap();
+    let mut second = request.clone();
+    second.request_id = "request-2".into();
+    let response = broker.dispatch(second).await.unwrap();
+    assert!(
+        matches!(response, ModelResponse::Rejected { .. }),
+        "{response:?}"
+    );
+    assert_eq!(fixture.count(), 1);
+    assert_eq!(calls(&store).await.len(), 1);
+}
+
+#[test]
+fn a_registration_that_must_not_send_builds_no_transport() {
+    let fixture = Fixture::new(Reply::Disconnect);
+    let changed = registration_of(&fixture.endpoint, None, &hash(b"other build"));
+    assert!(matches!(
+        transport(&changed),
+        Err(Error::Conflict(code)) if code == "routing_service_code_changed"
+    ));
+    let mut retired = registration(&fixture.endpoint);
+    retired.retired = true;
+    assert!(matches!(
+        transport(&retired),
+        Err(Error::Conflict(code)) if code == "routing_service_retired"
+    ));
+    let mut tampered = registration(&fixture.endpoint);
+    tampered.registration_digest = hash(b"other bytes");
+    assert!(matches!(transport(&tampered), Err(Error::Internal)));
+    // The shared projector always sends `temperature`.
+    assert!(matches!(
+        RoutedServiceTransport::new(
+            "ns-a",
+            &registration(&fixture.endpoint),
+            SamplingProfile::VendorDefaultV1,
+            PRICING,
+        ),
+        Err(Error::Forbidden)
+    ));
+    assert_eq!(fixture.count(), 0);
+}
+
+#[test]
+fn the_credential_comes_from_the_named_variable_and_is_never_shown() {
+    let endpoint = "https://provider.invalid/v1/chat/completions";
+    let missing = registration_of(
+        endpoint,
+        Some("RSIA_TEST_ROUTED_ABSENT_KEY"),
+        &transport_code_digest(),
+    );
+    assert!(matches!(transport(&missing), Err(Error::Forbidden)));
+    // Cargo sets this variable for every test process, so no test mutates the
+    // environment.
+    let present = registration_of(
+        endpoint,
+        Some("CARGO_MANIFEST_DIR"),
+        &transport_code_digest(),
+    );
+    let shown = format!("{:?}", transport(&present).unwrap());
+    assert!(shown.contains("service-a"));
+    assert!(!shown.contains(env!("CARGO_MANIFEST_DIR")));
+}

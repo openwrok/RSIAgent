@@ -1,0 +1,168 @@
+//! The engine-plane transport of one registered model service (plan2:AM-28).
+//!
+//! An instance serves one service and one sampling profile. Everything that can
+//! refuse a send without a request leaving the process is judged when it is
+//! built, so a refused service never reaches a budget reservation. It never
+//! retries, never falls back to another service and holds no formal capability.
+use crate::bounded_chat::{BoundedChatCall, send_bounded_chat};
+use crate::broker::{ModelTransport, TransportCompletion};
+use crate::model::ModelExecutionProvenance;
+use crate::service_registration::verify_stored_registration;
+use async_trait::async_trait;
+use evo_core::model_protocol::{
+    ChatProviderProjectionInput, ModelProtocolId, SamplingProfileId, project_bound_chat_v1,
+};
+use evo_core::optimization::ModelRequest;
+use evo_core::routing::SamplingProfile;
+use evo_core::{Error, Result, fingerprint, identifier};
+use evo_storage::routing::ServiceRegistration;
+use serde::Deserialize;
+use serde_json::Value;
+
+const CURRENCY: &str = "USD";
+
+/// The stored fields that only sending needs.
+#[derive(Deserialize)]
+struct SendingFields {
+    credential_environment_key: Option<String>,
+}
+
+pub struct RoutedServiceTransport {
+    service_id: String,
+    endpoint: String,
+    provider_model: String,
+    timeout_ms: u64,
+    input_micros_per_mtok: u64,
+    output_micros_per_mtok: u64,
+    projection: ChatProviderProjectionInput,
+    /// The price version of the root budget that the calls are charged to.
+    pricing_version: String,
+    /// Empty for a loopback service.
+    credential: String,
+}
+
+impl std::fmt::Debug for RoutedServiceTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoutedServiceTransport")
+            .field("service_id", &self.service_id)
+            .field("model_digest", &self.projection.model_digest)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize)]
+struct Price {
+    input_micros_per_mtok: u64,
+    output_micros_per_mtok: u64,
+}
+
+impl RoutedServiceTransport {
+    /// Verifies the stored registration, compares its sending code with this
+    /// build (plan2:RV-134) and reads the credential it names.
+    pub fn new(
+        namespace: &str,
+        registration: &ServiceRegistration,
+        sampling: SamplingProfile,
+        pricing_version: &str,
+    ) -> Result<Self> {
+        identifier(pricing_version)?;
+        let verified = verify_stored_registration(namespace, registration)?;
+        if registration.retired {
+            return Err(Error::Conflict("routing_service_retired".into()));
+        }
+        if !verified.transport_is_current() {
+            return Err(Error::Conflict("routing_service_code_changed".into()));
+        }
+        let stored = verified.0;
+        if !stored
+            .sampling_support
+            .iter()
+            .any(|p| p == sampling.as_str())
+        {
+            return Err(Error::Invalid("sampling_profile_unsupported".into()));
+        }
+        let sampling_profile = match sampling {
+            SamplingProfile::TemperatureZeroV1 => SamplingProfileId::TemperatureZeroV1,
+            // The shared projector cannot leave `temperature` out, so this
+            // profile cannot be sent as declared.
+            SamplingProfile::VendorDefaultV1 => return Err(Error::Forbidden),
+        };
+        let price: Price = serde_json::from_value(stored.price).map_err(|_| Error::Internal)?;
+        let fields: SendingFields =
+            serde_json::from_str(&registration.registration_json).map_err(|_| Error::Internal)?;
+        let credential = match fields.credential_environment_key {
+            None => String::new(),
+            Some(key) => std::env::var(key)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .ok_or(Error::Forbidden)?,
+        };
+        Ok(Self {
+            service_id: stored.service_id,
+            endpoint: stored.endpoint,
+            timeout_ms: stored.timeout_ms,
+            input_micros_per_mtok: price.input_micros_per_mtok,
+            output_micros_per_mtok: price.output_micros_per_mtok,
+            projection: ChatProviderProjectionInput {
+                model_digest: stored.model_digest,
+                provider_model: stored.model.clone(),
+                max_output_tokens: u32::try_from(stored.max_output_tokens)
+                    .map_err(|_| Error::Internal)?,
+                protocol_id: ModelProtocolId::ChatCompletionsNonstreamV1,
+                sampling_profile,
+            },
+            provider_model: stored.model,
+            pricing_version: pricing_version.to_owned(),
+            credential,
+        })
+    }
+
+    pub fn model_digest(&self) -> &str {
+        &self.projection.model_digest
+    }
+}
+
+#[async_trait]
+impl ModelTransport for RoutedServiceTransport {
+    fn provenance(&self) -> Option<ModelExecutionProvenance> {
+        Some(ModelExecutionProvenance::ExternalProvider)
+    }
+
+    async fn execute(
+        &self,
+        request: &ModelRequest,
+        dispatch_id: &str,
+    ) -> Result<TransportCompletion> {
+        request.validate()?;
+        crate::broker::require_registered_model_dispatch(request, dispatch_id)?;
+        // Refuses a request frozen for another model or sampling.
+        let projected = project_bound_chat_v1(request, &self.projection)?;
+        let response = send_bounded_chat(BoundedChatCall {
+            endpoint: &self.endpoint,
+            credential: &self.credential,
+            wire: projected.wire_utf8(),
+            timeout_ms: self.timeout_ms,
+            expected_model: &self.provider_model,
+            input_micros_per_million_tokens: self.input_micros_per_mtok,
+            output_micros_per_million_tokens: self.output_micros_per_mtok,
+        })
+        .await?;
+        let body: Value = serde_json::from_str(&response.body).map_err(|_| Error::Internal)?;
+        if body["choices"][0]["finish_reason"] == "content_filter" {
+            return Err(Error::Conflict(
+                "provider filtered the content; usage unresolved".into(),
+            ));
+        }
+        let usage = fingerprint(&(response.id.as_str(), &response.usage))?;
+        Ok(TransportCompletion {
+            response_id: response.id.clone(),
+            provider_request_id: response.id,
+            usage_record_id: format!("usage-{}", &usage[..32]),
+            actual_model_digest: self.projection.model_digest.clone(),
+            output: response.output,
+            actual_cost_micros: response.actual_cost_micros,
+            currency: CURRENCY.into(),
+            pricing_version: self.pricing_version.clone(),
+        })
+    }
+}
