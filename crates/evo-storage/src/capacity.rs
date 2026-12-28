@@ -189,9 +189,10 @@ impl Occupant {
 /// Every row `filter` selects occupies capacity until a lawful cleanup has
 /// redacted it. Only the selected rows are read and parsed.
 async fn occupants(tx: &mut Transaction<'_, Sqlite>, filter: &str) -> Result<Vec<Occupant>> {
-    let rows = sqlx::query(&format!(
+    // Audited: every `filter` is built in this module from constants alone.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT namespace,kind,id,owner,body FROM objects WHERE {filter}"
-    ))
+    )))
     .fetch_all(&mut **tx)
     .await
     .map_err(internal)?;
@@ -459,11 +460,12 @@ struct GroupScope {
 /// Jobs whose server scope is not closed yet. A legacy v1 claim has no server
 /// scope: it occupies the slot only while a live lease still runs for it.
 async fn active_optimization_jobs(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
-    let rows: Vec<(String, String, String)> = sqlx::query_as(&format!(
+    // Audited: the text interpolates only a constant.
+    let rows: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT namespace,id,body FROM objects WHERE kind='artifact' AND {SCHEMA} IN \
          ('rsia.optimization.stage_fact.v1','rsia.optimization.stage_fact.v2') AND \
          COALESCE(json_extract(body,'$.metadata.kind'),json_extract(body,'$.kind'))='step_prepared'"
-    ))
+    )))
     .fetch_all(&mut **tx)
     .await
     .map_err(internal)?;

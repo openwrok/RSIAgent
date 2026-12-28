@@ -1,0 +1,341 @@
+{
+ "note": "Boundary cases for rsia.memory_signal.v1, beside the interface pack vectors. null means no signal.",
+ "cases": [
+  {
+   "name": "time_t_separator",
+   "kind": "command",
+   "raw": "x 2026-01-02T03:04:05 y",
+   "normalized": "x <ts> y"
+  },
+  {
+   "name": "time_space_separator",
+   "kind": "command",
+   "raw": "x 2026-01-02 03:04:05 y",
+   "normalized": "x <ts> y"
+  },
+  {
+   "name": "time_no_seconds",
+   "kind": "command",
+   "raw": "2026-01-02 03:04 up",
+   "normalized": "<ts> up"
+  },
+  {
+   "name": "time_seconds",
+   "kind": "command",
+   "raw": "at 2026-01-02 23:59:59.",
+   "normalized": "at <ts>."
+  },
+  {
+   "name": "time_dot_fraction",
+   "kind": "command",
+   "raw": "2026-01-02T03:04:05.123456 done",
+   "normalized": "<ts> done"
+  },
+  {
+   "name": "time_comma_fraction",
+   "kind": "command",
+   "raw": "2026-01-01 12:00:59,123 ERROR x",
+   "normalized": "<ts> ERROR x"
+  },
+  {
+   "name": "time_zulu",
+   "kind": "command",
+   "raw": "2026-01-02T03:04:05Z ok",
+   "normalized": "<ts> ok"
+  },
+  {
+   "name": "time_offset",
+   "kind": "command",
+   "raw": "2026-01-02T03:04:05+08:00 ok",
+   "normalized": "<ts> ok"
+  },
+  {
+   "name": "time_offset_without_colon",
+   "kind": "command",
+   "raw": "2026-01-02T03:04:05+0800 ok",
+   "normalized": "<ts>+0800 ok"
+  },
+  {
+   "name": "time_date_only",
+   "kind": "command",
+   "raw": "log 2026-01-02 done",
+   "normalized": "log 2026-01-02 done"
+  },
+  {
+   "name": "time_after_a_digit",
+   "kind": "command",
+   "raw": "x 12026-01-02 03:04",
+   "normalized": "x 12026-01-02 03:04"
+  },
+  {
+   "name": "boundary_upper_uuid",
+   "kind": "command",
+   "raw": "id 123E4567-E89B-12D3-A456-426614174000",
+   "normalized": "id <uuid>"
+  },
+  {
+   "name": "boundary_letter_before_uuid",
+   "kind": "command",
+   "raw": "x123e4567-e89b-12d3-a456-426614174000",
+   "normalized": "x123e4567-e89b-12d3-a456-<hex>"
+  },
+  {
+   "name": "boundary_letter_after_uuid",
+   "kind": "command",
+   "raw": "123e4567-e89b-12d3-a456-426614174000z",
+   "normalized": "123e4567-e89b-12d3-a456-426614174000z"
+  },
+  {
+   "name": "boundary_five_and_six_digits",
+   "kind": "command",
+   "raw": "n 12345 123456",
+   "normalized": "n 12345 <num>"
+  },
+  {
+   "name": "boundary_eleven_and_twelve_digits",
+   "kind": "command",
+   "raw": "n 12345678901 123456789012",
+   "normalized": "n <num> <hex>"
+  },
+  {
+   "name": "boundary_digits_then_unit",
+   "kind": "command",
+   "raw": "took 123456ms",
+   "normalized": "took 123456ms"
+  },
+  {
+   "name": "boundary_digits_in_a_name",
+   "kind": "command",
+   "raw": "pytest -k test_1234567",
+   "normalized": "pytest -k test_1234567"
+  },
+  {
+   "name": "boundary_upper_hex",
+   "kind": "command",
+   "raw": "sha ABCDEF012345",
+   "normalized": "sha ABCDEF012345"
+  },
+  {
+   "name": "boundary_upper_prefix",
+   "kind": "command",
+   "raw": "v 0X1F2A",
+   "normalized": "v 0X1F2A"
+  },
+  {
+   "name": "boundary_short_prefixed_hex",
+   "kind": "command",
+   "raw": "v 0x1",
+   "normalized": "v <hex>"
+  },
+  {
+   "name": "assignment_quoted",
+   "kind": "command",
+   "raw": "FOO=\"ab\" x",
+   "normalized": "x"
+  },
+  {
+   "name": "assignment_quoted_with_space",
+   "kind": "command",
+   "raw": "FOO=\"a b\" x",
+   "normalized": "FOO=\"a b\" x"
+  },
+  {
+   "name": "assignment_command_substitution",
+   "kind": "command",
+   "raw": "A=$(date -u) x",
+   "normalized": "A=$(date -u) x"
+  },
+  {
+   "name": "assignment_backtick_substitution",
+   "kind": "command",
+   "raw": "A=`date -u` x",
+   "normalized": "A=`date -u` x"
+  },
+  {
+   "name": "assignment_alone",
+   "kind": "command",
+   "raw": "A=1",
+   "normalized": "A=1"
+  },
+  {
+   "name": "assignment_empty_value",
+   "kind": "command",
+   "raw": "A= make",
+   "normalized": "make"
+  },
+  {
+   "name": "assignment_cd_quoted_argument",
+   "kind": "command",
+   "raw": "cd \"my dir\" && make",
+   "normalized": "cd \"my dir\" && make"
+  },
+  {
+   "name": "assignment_cd_semicolon",
+   "kind": "command",
+   "raw": "cd a; make",
+   "normalized": "cd a; make"
+  },
+  {
+   "name": "assignment_env_program",
+   "kind": "command",
+   "raw": "env A=1 make",
+   "normalized": "env A=1 make"
+  },
+  {
+   "name": "assignment_export_builtin",
+   "kind": "command",
+   "raw": "export A=1 && make",
+   "normalized": "export A=1 && make"
+  },
+  {
+   "name": "tmp_under_home",
+   "kind": "command",
+   "raw": "cat ~/tmp/y",
+   "normalized": "cat ~/tmp/y"
+  },
+  {
+   "name": "tmp_after_variable",
+   "kind": "command",
+   "raw": "cat ${X}/tmp/y",
+   "normalized": "cat ${X}/tmp/y"
+  },
+  {
+   "name": "tmp_after_substitution",
+   "kind": "command",
+   "raw": "cat $(pwd)/tmp/y",
+   "normalized": "cat $(pwd)/tmp/y"
+  },
+  {
+   "name": "tmp_private_prefix",
+   "kind": "command",
+   "raw": "cat /private/tmp/a",
+   "normalized": "cat /private/tmp/a"
+  },
+  {
+   "name": "tmp_redirect",
+   "kind": "command",
+   "raw": "echo >/tmp/log",
+   "normalized": "echo ><tmp>"
+  },
+  {
+   "name": "tmp_in_backticks",
+   "kind": "command",
+   "raw": "cat `/tmp/a` now",
+   "normalized": "cat `<tmp>` now"
+  },
+  {
+   "name": "tmp_after_equals",
+   "kind": "command",
+   "raw": "run --out=/tmp/a",
+   "normalized": "run --out=<tmp>"
+  },
+  {
+   "name": "tmp_no_trailing_slash",
+   "kind": "command",
+   "raw": "ls /tmp",
+   "normalized": "ls /tmp"
+  },
+  {
+   "name": "clean_lone_carriage_return",
+   "kind": "command",
+   "raw": "a\rb",
+   "normalized": "a b"
+  },
+  {
+   "name": "clean_unterminated_osc",
+   "kind": "command",
+   "raw": "make \u001b]0;title rest",
+   "normalized": "make"
+  },
+  {
+   "name": "clean_escape_and_letter",
+   "kind": "command",
+   "raw": "a\u001bcb",
+   "normalized": "ab"
+  },
+  {
+   "name": "clean_c1_control_kept",
+   "kind": "command",
+   "raw": "a\u0085b",
+   "normalized": "a\u0085b"
+  },
+  {
+   "name": "clean_no_break_spaces_kept",
+   "kind": "command",
+   "raw": "a\u00a0\u00a0b",
+   "normalized": "a\u00a0\u00a0b"
+  },
+  {
+   "name": "clean_singleton_decomposition",
+   "kind": "command",
+   "raw": "echo \u212b",
+   "normalized": "echo \u00c5"
+  },
+  {
+   "name": "clean_hangul_composition",
+   "kind": "command",
+   "raw": "echo \u1100\u1161",
+   "normalized": "echo \uac00"
+  },
+  {
+   "name": "error_long_line_number",
+   "kind": "error",
+   "raw": "x.py:123456",
+   "normalized": "x.py:<num>"
+  },
+  {
+   "name": "error_port",
+   "kind": "error",
+   "raw": "listen :8080 failed",
+   "normalized": "listen :<n> failed"
+  },
+  {
+   "name": "error_clock_time",
+   "kind": "error",
+   "raw": "at 12:00:59",
+   "normalized": "at 12:<n>:<n>"
+  },
+  {
+   "name": "truncation_ends_on_a_space",
+   "kind": "command",
+   "raw": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx y",
+   "normalized": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx "
+  },
+  {
+   "name": "truncation_inside_a_placeholder",
+   "kind": "command",
+   "raw": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq 1234567",
+   "normalized": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq <nu"
+  },
+  {
+   "name": "path_dot_double_slash",
+   "kind": "path",
+   "raw": ".//a",
+   "normalized": null
+  },
+  {
+   "name": "path_inner_dot",
+   "kind": "path",
+   "raw": "a/./b",
+   "normalized": "a/./b"
+  },
+  {
+   "name": "path_double_slash",
+   "kind": "path",
+   "raw": "a//b",
+   "normalized": "a//b"
+  },
+  {
+   "name": "path_only_dot",
+   "kind": "path",
+   "raw": ".",
+   "normalized": "."
+  },
+  {
+   "name": "path_drive_letter",
+   "kind": "path",
+   "raw": "C:/a",
+   "normalized": "C:/a"
+  }
+ ]
+}

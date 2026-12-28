@@ -14,7 +14,7 @@
 | `host_claims` | `none (reference_host_structural_only)` |
 | `review_independence` | `ci_isolated_single_author` |
 | `license_sha256` | `164d42969d38c372e7cd85fe0daf749b6e8409fbd28afd36d1d2b098c5e9debb` |
-| `decisions_toml_sha256` | `af07a610227d29f5d6f7bf230bca989ef11a6289ed58d25ef91523a4dcad7871` |
+| `decisions_toml_sha256` | `9d3ebddb466aa73feeab6cbfcae26cec26b5332380d12bdeddfd47bc5e8f58dc` |
 | `support_scope_json_sha256` | `dc76ccd03b9e725e98d9b4841127dc4e0073cfe89d5ccc058d28be00f4d7a88a` |
 
 ## 2. Stage A-0a Hard Exit Gate Counters
@@ -32,7 +32,7 @@
 
 | Axis | `unimplemented` | `implemented_unverified` | `partial_local` | `verified_local` | `verified_real_host` | `blocked_or_waived` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `decisions` | 0 | 0 | 0 | 6 | 0 | 9 |
+| `decisions` | 0 | 0 | 0 | 8 | 0 | 7 |
 | `e_tasks` | 1 | 1 | 19 | 0 | 0 | 4 |
 | `hs_borrowings` | 0 | 0 | 6 | 0 | 0 | 2 |
 | `v_scenarios` | 24 | 0 | 99 | 0 | 0 | 0 |
@@ -62,8 +62,8 @@
 | `host.claude_code_external_adapter` | `blocked_or_waived` | `blocked_or_waived` | `stage-a0a-controller` | `2026-12-17` | RSIAgent-v4.7 §12 E16.4; plan2:AM-41 |
 | `plan2:AM-34.health_endpoints_a0a_boundary` | `verified_local` | `verified_local` | `stage-a0a-controller` | `2026-12-17` | plan2:AM-34, plan2:D-78 |
 | `§16.7/PR-A.serde_json_1_0_157_and_rmcp_3_9_0_security_upgrade` | `verified_local` | `verified_local` | `stage-a0a-controller` | `2026-12-17` | RSIAgent-v4.7 §16.7, V113 |
-| `§16.7/RUSTSEC-2023-0071.rsa_uncompiled_sqlx_mysql` | `blocked_or_waived` | `blocked_or_waived` | `stage-a0a-controller` | `2026-12-17` | RSIAgent-v4.7 §16.7 |
-| `§16.7/RUSTSEC-2026-0459.libsqlite3_sys_bundled_3_46_0` | `blocked_or_waived` | `blocked_or_waived` | `stage-a0a-controller` | `2026-12-17` | RSIAgent-v4.7 §§11.7, 16.7, V113 |
+| `§16.7/RUSTSEC-2023-0071.rsa_uncompiled_sqlx_mysql` | `verified_local` | `verified_local` | `stage-a0a-controller` | `2026-12-17` | RSIAgent-v4.7 §16.7 |
+| `§16.7/RUSTSEC-2026-0459.libsqlite3_sys_bundled_3_46_0` | `verified_local` | `verified_local` | `stage-a0a-controller` | `2026-12-17` | RSIAgent-v4.7 §§11.7, 16.7, V113 |
 | `§18.4.ag171_test_fixture_tightening` | `verified_local` | `verified_local` | `stage-a0a-controller` | `2026-12-16` | RSIAgent-v4.7 §18.4 |
 | `§2.9.hs05_hs06_registered_only_excluded` | `blocked_or_waived` | `blocked_or_waived` | `stage-a0a-controller` | `2026-12-17` | RSIAgent-v4.7 §2.9, Q-44 |
 | `§2.9/§6.7.5.harness2_adopted_local_closure` | `verified_local` | `verified_local` | `stage-a0a-controller` | `2026-12-17` | RSIAgent-v4.7 §§2.9, 5.8 (Q-45), 6.7.4, 6.7.5 (Q-46), 13.5 (V121-V123) |

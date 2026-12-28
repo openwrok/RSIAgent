@@ -16,7 +16,10 @@ async fn reopen_after(dir: &Path, statement: &str) -> String {
         .connect()
         .await
         .unwrap();
-    sqlx::query(statement).execute(&mut conn).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+        .execute(&mut conn)
+        .await
+        .unwrap();
     conn.close().await.unwrap();
     match Store::open(&path).await {
         Ok(store) => {

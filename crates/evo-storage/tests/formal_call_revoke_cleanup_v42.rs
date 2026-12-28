@@ -454,9 +454,9 @@ async fn all_rows(path: &Path) -> BTreeMap<String, Vec<String>> {
     .unwrap();
     let mut out = BTreeMap::new();
     for table in tables {
-        let columns: Vec<String> = sqlx::query_scalar(&format!(
+        let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
-        ))
+        )))
         .fetch_all(&mut connection)
         .await
         .unwrap();
@@ -465,11 +465,12 @@ async fn all_rows(path: &Path) -> BTreeMap<String, Vec<String>> {
             .map(|column| format!("quote(\"{column}\")"))
             .collect::<Vec<_>>()
             .join(" || '|' || ");
-        let rows: Vec<String> =
-            sqlx::query_scalar(&format!("SELECT {row} FROM \"{table}\" ORDER BY 1"))
-                .fetch_all(&mut connection)
-                .await
-                .unwrap();
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {row} FROM \"{table}\" ORDER BY 1"
+        )))
+        .fetch_all(&mut connection)
+        .await
+        .unwrap();
         out.insert(table, rows);
     }
     connection.close().await.unwrap();
@@ -511,10 +512,10 @@ async fn call_row(path: &Path, call_id: &str) -> BTreeMap<String, String> {
             .unwrap();
     let mut out = BTreeMap::new();
     for column in columns {
-        let value: String = sqlx::query_scalar(&format!(
+        let value: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT quote(\"{column}\") FROM root_budget_calls
              WHERE billing_scope=? AND call_id=?"
-        ))
+        )))
         .bind(SCOPE)
         .bind(call_id)
         .fetch_one(&mut connection)

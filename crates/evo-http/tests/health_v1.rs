@@ -161,7 +161,7 @@ async fn db_counts(db_path: &std::path::Path) -> (i64, i64, i64, i64) {
     let conn_opts = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(db_path)
         .read_only(true);
-    let mut conn = sqlx::Connection::connect_with(&conn_opts).await.unwrap();
+    let mut conn = sqlx::ConnectOptions::connect(&conn_opts).await.unwrap();
     let objects: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objects")
         .fetch_one(&mut conn)
         .await
@@ -749,7 +749,7 @@ async fn watch(db_path: &std::path::Path) -> sqlx::SqliteConnection {
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(db_path)
         .read_only(true);
-    sqlx::Connection::connect_with(&options).await.unwrap()
+    sqlx::ConnectOptions::connect(&options).await.unwrap()
 }
 
 #[tokio::test]

@@ -36,7 +36,7 @@ async fn exec(path: &Path, sql: &str) {
         .await
         .unwrap();
     for statement in sql.split(";\n").filter(|s| !s.trim().is_empty()) {
-        sqlx::query(statement)
+        sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
             .execute(&mut connection)
             .await
             .unwrap();
