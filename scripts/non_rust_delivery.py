@@ -100,6 +100,7 @@ PYTHON_PATHS = (
     'scripts/test_list_migration_guards.py',
     'scripts/test_mcp_stdio.py',
     'scripts/test_metering_proxy.py',
+    'scripts/test_metering_proxy_hard_stop.py',
     'scripts/test_non_rust_delivery.py',
     'scripts/test_owner_approval.py',
     'scripts/test_plan2_independent_review.py',
