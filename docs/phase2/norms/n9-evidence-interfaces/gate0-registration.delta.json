@@ -836,7 +836,7 @@
       "file": "scripts/validate_budget_authorization.py",
       "source": [],
       "current": "不核已提交授权文件是否变动",
-      "current_note": "所记为 code_baseline 时的状态。main 现行代码已沿第一父链拒绝改、删、改名与类型变化，并要求被核提交在 main 第一父链上；同序列被取代各份的批准或撤销状态也已核；if_revoked 所列各条已实现，只有 still_rejected 里“登记被改过”一项做了一部分：补充登记的字节与续签所需的臂次费用会核（registration_late）；原登记事后改动可能查不出，授权提交时原登记还没入库的按 price_source_late 列出而不拒",
+      "current_note": "所记为 code_baseline 时的状态。main 现行代码：第一父链上的改、删、改名与类型变化已拒，被核提交须在链上；被取代各份的批准或撤销状态已核；if_revoked 各条已实现，唯“登记被改过”只核补充登记的字节与续签的臂次费用（registration_late），原登记事后改动可能查不出，授权时原登记未入库的按 price_source_late 列出而不拒",
       "required": {
         "walk": "被核提交的第一父链，逐提交对第一父比较",
         "reject_when": [
