@@ -3,8 +3,8 @@
   "scope_note": "开发通道与编排命令",
   "source": {
     "spec_sha256": [
-      "21616345bede5a9bf3cd8189efd348c0fe17c645e84853bd3a9cc6be8122650f",
-      "8c2f52ff6c61dea925fc2a14c075bd55add90323346b3e812d6c4ec4bc31aa52"
+      "793fa2e7d53ccd52f8a9b826bd40c0de52c0c7a940a203f7329b7b808f60315f",
+      "9e798e562952a8dfb11630aba8d273ecde1a62fde2c903ce6d78c5e0e3611aae"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -12,7 +12,7 @@
     {
       "id": "N10A-def-evolve",
       "path": "cli/evolve.json",
-      "sha256": "9e1a1237c3deb0a8613cbc756309547d23614bcccc9a58cebc77bf9d4e025fb4",
+      "sha256": "f930e26afde09c81a7468c04b2a50493725a632d904786fe9e93aa121954a756",
       "anchors": [
         "plan2:AM-56",
         "plan2:D-99",
@@ -326,6 +326,17 @@
         "plan2:D-94",
         "plan2:RV-147",
         "plan2:D-121"
+      ],
+      "target_path": null,
+      "status": "candidate"
+    },
+    {
+      "id": "N10A-vec-evolve-poll",
+      "path": "vectors/evolve-poll.json",
+      "sha256": "3ccc88f638367f1d627b357d02f21c862e73194f9ff6aaf905251f503cf9374a",
+      "anchors": [
+        "plan2:D-99",
+        "plan2:AM-56"
       ],
       "target_path": null,
       "status": "candidate"
