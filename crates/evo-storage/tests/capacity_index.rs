@@ -187,3 +187,146 @@ async fn a_marked_release_candidate_proves_no_projection() {
     .await;
     assert_eq!(used(&store, I::Skill).await, 2);
 }
+
+/// Every field of a redaction, naming an `rsia.` schema.
+fn redaction(id: &str) -> Value {
+    json!({"id":id,"schema_version":"rsia.redacted.v1","state":"source_revoked",
+      "original_kind":"artifact","original_schema":"rsia.x","original_digest":hash(b"x"),"metadata":{}})
+}
+
+#[tokio::test]
+async fn a_marker_short_of_a_redaction_shape_keeps_the_run_slot() {
+    let (_dir, store) = database().await;
+    let tag = |schema: Value| {
+        let mut body = service_run("service");
+        body["schema_version"] = json!("rsia.redacted.v1");
+        body["original_schema"] = schema;
+        body
+    };
+    let mut purpose = service_run("service");
+    purpose["schema_version"] = json!("rsia.redacted.v1");
+    purpose["metadata"] = json!({"purpose":"development"});
+    let mut forged = vec![tag(json!("x")), tag(json!(5)), purpose];
+    for key in [
+        "state",
+        "original_kind",
+        "original_schema",
+        "original_digest",
+        "metadata",
+    ] {
+        let mut missing = redaction("service");
+        missing.as_object_mut().unwrap().remove(key);
+        forged.push(missing);
+        let mut null = redaction("service");
+        null[key] = Value::Null;
+        forged.push(null);
+    }
+    let mut other = redaction("service");
+    other["original_schema"] = json!("other.schema.v1");
+    forged.push(other);
+    // A row that still says it is a service run, whatever else it says.
+    let mut host = redaction("service");
+    host["source"] = json!("trusted_host_snapshot");
+    forged.push(host);
+    for body in forged {
+        put(&store, "artifact", "service", &body).await;
+        assert_eq!(used(&store, I::Run).await, 1, "{body}");
+    }
+}
+
+/// Such a row no longer tells whether it was a run.
+#[tokio::test]
+async fn a_complete_redaction_shape_of_an_rsia_schema_holds_no_run_slot() {
+    let (_dir, store) = database().await;
+    put(&store, "artifact", "service", &redaction("service")).await;
+    assert_eq!(used(&store, I::Run).await, 0);
+}
+
+#[tokio::test]
+async fn one_id_in_two_namespaces_is_two_runs() {
+    let (_dir, store) = database().await;
+    let other = Context::new("b", "admin", Role::Admin).unwrap();
+    let put_other = async |body: &Value| {
+        let mut session = store.session().await.unwrap();
+        session
+            .put(&other, "artifact", "service", other.actor(), body)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    };
+    put(&store, "artifact", "service", &service_run("service")).await;
+    put_other(&service_run("service")).await;
+    assert_eq!(used(&store, I::Run).await, 2);
+    // A marked row is not covered by the unmarked row of another namespace.
+    put_other(&json!({"id":"service","schema_version":"rsia.redacted.v1"})).await;
+    assert_eq!(used(&store, I::Run).await, 2);
+}
+
+#[tokio::test]
+async fn source_selections_and_other_schemaless_artifacts_are_no_runs() {
+    let (_dir, store) = database().await;
+    put(&store, "artifact", "selection", &selection()).await;
+    put(&store, "artifact", "other", &json!({"id":"other"})).await;
+    assert_eq!(used(&store, I::Run).await, 0);
+}
+
+fn selection() -> Value {
+    json!({"roots":[],"run_ids":["source"],"purpose":"development","allow_model_excerpts":true})
+}
+
+#[tokio::test]
+async fn an_unfinished_cleanup_of_a_source_selection_holds_a_run_slot_until_it_completes() {
+    let (_dir, store) = database().await;
+    source_run(&store, "source").await;
+    for id in ["first", "second", "third"] {
+        put(&store, "artifact", id, &selection()).await;
+        edge(&store, id, "run", "source").await;
+    }
+    // The source run alone.
+    assert_eq!(used(&store, I::Run).await, 1);
+    let ctx = admin();
+    let source = TypedObjectRef {
+        kind: "run".into(),
+        id: "source".into(),
+    };
+    let mut status = LifecycleStore::begin_revoke(&ctx, &store, source, "fixture", 10)
+        .await
+        .unwrap();
+    let mut held = 0;
+    for now in 11..200 {
+        status = LifecycleStore::cleanup_step(&ctx, &store, &status.job_id, 1, now)
+            .await
+            .unwrap();
+        if status.state == CleanupState::Complete {
+            break;
+        }
+        assert_ne!(status.state, CleanupState::Failed, "{status:?}");
+        held = held.max(used(&store, I::Run).await);
+    }
+    assert_eq!(status.state, CleanupState::Complete);
+    // The source and the selections already redacted.
+    assert!(held > 1, "{held}");
+    assert_eq!(used(&store, I::Run).await, 0);
+}
+
+#[tokio::test]
+async fn a_staged_package_of_another_kind_is_no_skill() {
+    let (_dir, store) = database().await;
+    put(
+        &store,
+        "artifact",
+        "staged",
+        &json!({"id":"staged","schema_version":"rsia.e16.staged_asset.v1","payload":{"package_kind":"prompt"}}),
+    )
+    .await;
+    assert_eq!(used(&store, I::Skill).await, 0);
+    put(
+        &store,
+        "artifact",
+        "staged",
+        &json!({"id":"staged","schema_version":"rsia.redacted.v1",
+          "original_schema":"rsia.e16.staged_asset.v1","metadata":{"payload":{"package_kind":"prompt"}}}),
+    )
+    .await;
+    assert_eq!(used(&store, I::Skill).await, 0);
+}

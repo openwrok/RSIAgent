@@ -82,86 +82,6 @@ async fn every_capacity_query_searches_its_partial_index() {
     }
 }
 
-/// The count read from every row of the store, as the earlier implementation did.
-async fn reference(tx: &mut Transaction<'_, Sqlite>) -> (u64, u64, u64) {
-    let rows = sqlx::query("SELECT namespace,kind,id,owner,body FROM objects")
-        .fetch_all(&mut **tx)
-        .await
-        .unwrap();
-    let mut runs = BTreeSet::new();
-    let mut events = 0;
-    let mut skills = BTreeSet::new();
-    let mut current = BTreeSet::new();
-    let mut staged = Vec::new();
-    for row in rows {
-        let namespace: String = row.get("namespace");
-        let kind: String = row.get("kind");
-        let id: String = row.get("id");
-        let value = crate::lifecycle::parse_strict_json(row.get("body")).unwrap();
-        let marked = value["schema_version"] == "rsia.redacted.v1";
-        if marked
-            && lawfully_redacted(tx, &namespace, &kind, &id, row.get("owner"), &value)
-                .await
-                .unwrap()
-        {
-            continue;
-        }
-        let schema = if marked {
-            &value["original_schema"]
-        } else {
-            &value["schema_version"]
-        };
-        let schema = schema.as_str().unwrap_or("");
-        let header = if marked { &value["metadata"] } else { &value };
-        let artifact = kind == "artifact";
-        let host = value["source"] == "trusted_host_snapshot";
-        if kind == "run"
-            || (artifact
-                && ((value["schema_version"].is_null() && host)
-                    || (marked
-                        && (host
-                            || (value["original_schema"].is_null()
-                                && value["metadata"]["purpose"].is_null())))))
-        {
-            runs.insert((namespace.clone(), id.clone()));
-        }
-        if kind == "event" {
-            events += 1;
-        }
-        if artifact && schema.starts_with("rsia.e16.import_result.v") {
-            events += header["payload"]["aggregate_summary"]["total_events"]
-                .as_u64()
-                .unwrap_or(1);
-        }
-        if kind == "candidate" && (value["proposal"]["kind"] == "skill" || marked) {
-            skills.insert((namespace.clone(), format!("candidate:{id}")));
-        }
-        if artifact && schema.starts_with("rsia.release_candidate.v") {
-            skills.insert((namespace.clone(), format!("artifact:{id}")));
-            if !marked {
-                current.insert((namespace.clone(), id.clone()));
-            }
-        }
-        if artifact
-            && schema == "rsia.e16.staged_asset.v1"
-            && header["payload"]["package_kind"] == "skill"
-        {
-            skills.insert((namespace.clone(), format!("artifact:{id}")));
-            let candidate = header["payload"]["candidate_ref"].as_str();
-            staged.push((namespace, id, candidate.map(str::to_owned)));
-        }
-    }
-    for (namespace, id, candidate) in staged {
-        let Some(candidate) = candidate else { continue };
-        let edge: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM dependencies WHERE namespace=? AND src_kind='artifact' AND src_id=? AND dst_kind='artifact' AND dst_id=?)")
-            .bind(&namespace).bind(&candidate).bind(&id).fetch_one(&mut **tx).await.unwrap();
-        if edge != 0 && current.contains(&(namespace.clone(), candidate.clone())) {
-            skills.remove(&(namespace, format!("artifact:{candidate}")));
-        }
-    }
-    (runs.len() as u64, events, skills.len() as u64)
-}
-
 struct Random(u64);
 impl Random {
     fn below(&mut self, bound: usize) -> usize {
@@ -206,146 +126,381 @@ async fn revoke(store: &Store, ctx: &Context, source: &str) {
     let mut status = LifecycleStore::begin_revoke(ctx, store, source, "fixture", 10)
         .await
         .unwrap();
-    for now in 11..200 {
+    for now in 11..2_000 {
         if status.state == CleanupState::Complete {
             return;
         }
         assert_ne!(status.state, CleanupState::Failed, "{status:?}");
-        status = LifecycleStore::cleanup_step(ctx, store, &status.job_id, 32, now)
+        status = LifecycleStore::cleanup_step(ctx, store, &status.job_id, 256, now)
             .await
             .unwrap();
     }
     panic!("cleanup did not complete: {status:?}");
 }
 
+/// What a row was written as.
+#[derive(Clone, Debug, PartialEq)]
+enum Written {
+    Source,
+    PlainRun,
+    Service,
+    Archive,
+    Selection,
+    Release,
+    Staged(Option<String>),
+    Import(u64),
+    Candidate { skill: bool },
+    Event,
+}
+
+/// What became of it.
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Genuine,
+    /// A cleanup that reached it completed.
+    Cleaned,
+    /// Overwritten by a marker nothing proves: either every redaction field or a
+    /// bare tag, naming the schema it claims to replace.
+    Forged(bool, Option<&'static str>),
+}
+
+/// Namespace, kind and id.
+type Key = (usize, &'static str, String);
+
+/// The history of writes, and from it alone the expected counts.
+#[derive(Default)]
+struct Model {
+    rows: BTreeMap<Key, (Written, State)>,
+    /// (row, what it depends on).
+    edges: Vec<(Key, Key)>,
+}
+
+impl Model {
+    fn write(&mut self, key: &Key, written: Written) {
+        self.rows.insert(key.clone(), (written, State::Genuine));
+    }
+
+    fn revoke(&mut self, source: Key) {
+        let mut reached = BTreeSet::from([source]);
+        loop {
+            let more: Vec<Key> = (self.edges.iter())
+                .filter(|(row, on)| reached.contains(on) && !reached.contains(row))
+                .map(|(row, _)| row.clone())
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            reached.extend(more);
+        }
+        for key in reached {
+            if let Some((_, state @ State::Genuine)) = self.rows.get_mut(&key) {
+                *state = State::Cleaned;
+            }
+        }
+    }
+
+    fn counts(&self) -> (u64, u64, u64) {
+        let mut runs = BTreeSet::new();
+        let mut events = 0;
+        let mut skills = BTreeSet::new();
+        let mut proven = Vec::new();
+        for ((n, kind, id), (written, state)) in &self.rows {
+            let (run, declared, skill) = match (*state, written) {
+                (State::Cleaned, _) => (false, 0, false),
+                (State::Genuine, written) => match written {
+                    Written::Source | Written::PlainRun | Written::Service => (true, 0, false),
+                    Written::Archive | Written::Selection => (false, 0, false),
+                    Written::Release => (false, 0, true),
+                    Written::Staged(candidate) => {
+                        if let Some(candidate) = candidate {
+                            proven.push((*n, candidate.clone(), id.clone()));
+                        }
+                        (false, 0, true)
+                    }
+                    Written::Import(total) => (false, *total, false),
+                    Written::Candidate { skill } => (false, 0, *skill),
+                    Written::Event => (false, 1, false),
+                },
+                (State::Forged(complete, schema), _) => {
+                    let names = |prefix: &str| schema.is_some_and(|s| s.starts_with(prefix));
+                    match *kind {
+                        "run" => (true, 0, false),
+                        "event" => (false, 1, false),
+                        "candidate" => (false, 0, true),
+                        // A complete shape naming a schema is past telling
+                        // whether it was a run.
+                        _ => (
+                            !complete || schema.is_none(),
+                            u64::from(names("rsia.e16.import_result.")),
+                            names("rsia.release_candidate.")
+                                || (complete && names("rsia.e16.staged_asset.")),
+                        ),
+                    }
+                }
+            };
+            if run {
+                runs.insert((*n, id.clone()));
+            }
+            events += declared;
+            if skill {
+                skills.insert((*n, *kind, id.clone()));
+            }
+        }
+        for (n, candidate, package) in proven {
+            let release = (n, "artifact", candidate.clone());
+            let edge = (release.clone(), (n, "artifact", package));
+            if self.edges.contains(&edge)
+                && self.rows.get(&release) == Some(&(Written::Release, State::Genuine))
+            {
+                skills.remove(&release);
+            }
+        }
+        (runs.len() as u64, events, skills.len() as u64)
+    }
+}
+
+/// The set-wise judgement of every row against `lawfully_redacted`, one by one.
+/// Returns the ids of the marked rows with their verdict.
+async fn judged_alike(tx: &mut Transaction<'_, Sqlite>) -> Vec<(String, String, String, bool)> {
+    let rows = sqlx::query("SELECT namespace,kind,id,owner,body FROM objects")
+        .fetch_all(&mut **tx)
+        .await
+        .unwrap();
+    let together = occupy(tx, &rows).await.unwrap();
+    let mut marked = Vec::new();
+    for (row, occupant) in rows.iter().zip(together) {
+        let namespace: String = row.get("namespace");
+        let kind: String = row.get("kind");
+        let id: String = row.get("id");
+        let value = crate::lifecycle::parse_strict_json(row.get("body")).unwrap_or_default();
+        let marker = value["schema_version"] == "rsia.redacted.v1";
+        let alone = marker
+            && lawfully_redacted(tx, &namespace, &kind, &id, row.get("owner"), &value)
+                .await
+                .unwrap();
+        assert_eq!(occupant.is_none(), alone, "{namespace} {kind} {id}");
+        if marker {
+            marked.push((namespace, kind, id, alone));
+        }
+    }
+    marked
+}
+
+async fn write(
+    store: &Store,
+    ctx: &Context,
+    model: &mut Model,
+    key: &Key,
+    what: (Written, &Value),
+) {
+    put(store, ctx, key.1, &key.2, what.1).await;
+    model.write(key, what.0);
+}
+
+async fn depend(store: &Store, ctx: &Context, model: &mut Model, row: &Key, on: &Key) {
+    let mut session = store.session().await.unwrap();
+    session
+        .put_edge(ctx, row.1, &row.2, on.1, &on.2)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    model.edges.push((row.clone(), on.clone()));
+}
+
+fn service_body(id: &str) -> Value {
+    json!({"id":id,"owner":"admin","goal":"goal","snapshot_id":"snapshot",
+        "improver_version":"i0","capabilities":[],"status":"prepared",
+        "source":"trusted_host_snapshot","created_at":1})
+}
+
 #[tokio::test]
-async fn indexed_counts_equal_full_reads_across_random_writes_cleanups_and_forgeries() {
+async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
     let (_dir, store) = database().await;
     let mut random = Random(0x5eed);
     let namespaces = [admin("a"), admin("b")];
-    // Objects by namespace, and the sources not yet revoked.
+    let mut model = Model::default();
     // Every object with the body it was first written with.
-    let mut objects: Vec<(usize, &str, String, Value)> = Vec::new();
-    // Service runs with their sources.
-    let mut services: Vec<(usize, String, String)> = Vec::new();
-    let mut sources: Vec<(usize, String)> = Vec::new();
-    let mut releases: Vec<(usize, String)> = Vec::new();
+    let mut objects: Vec<(Key, Written, Value)> = Vec::new();
+    // Service runs with their sources, and the sources not yet revoked.
+    let mut services: Vec<(Key, Key)> = Vec::new();
+    let mut sources: Vec<Key> = Vec::new();
+    let mut releases: Vec<Key> = Vec::new();
     let (mut revocations, mut freed_something) = (0, 0);
     let mut previous = (0, 0, 0);
+    let mut seen = BTreeSet::new();
     for step in 0..1_000 {
         let n = random.below(2);
         let ctx = &namespaces[n];
         let id = format!("object-{step}");
-        match random.below(20) {
-            // A source run with a service run, release or staged package on it.
+        match random.below(22) {
+            // A source run with something derived from it.
             0..=3 => {
-                let source = format!("source-{step}");
-                put(&store, ctx, "run", &source, &source_body(&source)).await;
-                sources.push((n, source.clone()));
-                let body = match random.below(4) {
-                    0 => json!({"id":id,"owner":"admin","goal":"goal","snapshot_id":"snapshot",
-                        "improver_version":"i0","capabilities":[],"status":"prepared",
-                        "source":"trusted_host_snapshot","created_at":1}),
-                    1 => json!({"id":id,"schema_version":"rsia.release_candidate.v2","sources":[]}),
-                    kind => {
-                        let candidate = releases
-                            .iter()
-                            .rev()
-                            .find(|(owner, _)| *owner == n)
-                            .map(|(_, id)| id.clone());
-                        let schema = if kind == 2 {
-                            "rsia.e16.staged_asset.v1"
-                        } else {
-                            "rsia.e16.import_result.v3"
-                        };
-                        let payload = if kind == 2 {
-                            json!({"package_kind":"skill","candidate_ref":candidate,"state":"staged"})
-                        } else {
-                            json!({"aggregate_summary":{"total_events":random.below(5)}})
-                        };
-                        json!({"schema_version":schema,"id":id,"namespace":ctx.namespace(),
-                            "owner_actor":"admin","request_key":id,"input_digest":hash(id.as_bytes()),
-                            "created_at":1,"updated_at":1,"source_refs":[],"revoke_watermark":0,
-                            "payload":payload})
-                    }
+                let name = format!("source-{step}");
+                let source = (n, "run", name.clone());
+                let what = (Written::Source, &source_body(&name));
+                write(&store, ctx, &mut model, &source, what).await;
+                sources.push(source.clone());
+                let candidate = releases.iter().rev().find(|key| key.0 == n).cloned();
+                let envelope = |schema: &str, payload: Value| {
+                    json!({"schema_version":schema,"id":id,"namespace":ctx.namespace(),
+                        "owner_actor":"admin","request_key":id,"input_digest":hash(id.as_bytes()),
+                        "created_at":1,"updated_at":1,"source_refs":[],"revoke_watermark":0,
+                        "payload":payload})
                 };
-                put(&store, ctx, "artifact", &id, &body).await;
-                edge(&store, ctx, &id, "run", &source).await;
-                if body["schema_version"] == "rsia.release_candidate.v2" {
-                    releases.push((n, id.clone()));
-                } else if let Some(candidate) = body["payload"]["candidate_ref"].as_str()
-                    && random.below(2) == 0
-                {
-                    edge(&store, ctx, candidate, "artifact", &id).await;
+                let (kind, written, body) = match random.below(6) {
+                    0 => ("artifact", Written::Service, service_body(&id)),
+                    1 => (
+                        "artifact",
+                        Written::Release,
+                        json!({"id":id,"schema_version":"rsia.release_candidate.v2","sources":[]}),
+                    ),
+                    2 => {
+                        let target = candidate.as_ref().map(|key| key.2.clone());
+                        let payload =
+                            json!({"package_kind":"skill","candidate_ref":target,"state":"staged"});
+                        let body = envelope("rsia.e16.staged_asset.v1", payload);
+                        ("artifact", Written::Staged(target), body)
+                    }
+                    3 => {
+                        let total = random.below(5) as u64;
+                        let payload = json!({"aggregate_summary":{"total_events":total}});
+                        let body = envelope("rsia.e16.import_result.v3", payload);
+                        ("artifact", Written::Import(total), body)
+                    }
+                    4 => (
+                        "artifact",
+                        Written::Selection,
+                        json!({"roots":[],"run_ids":[name],"purpose":"development","allow_model_excerpts":true}),
+                    ),
+                    _ => (
+                        "candidate",
+                        Written::Candidate { skill: true },
+                        json!({"id":id,"schema_version":"rsia.release_candidate.v1",
+                            "proposal":{"kind":"skill"}}),
+                    ),
+                };
+                let key = (n, kind, id.clone());
+                write(&store, ctx, &mut model, &key, (written.clone(), &body)).await;
+                depend(&store, ctx, &mut model, &key, &source).await;
+                match &written {
+                    Written::Release => releases.push(key.clone()),
+                    Written::Service => services.push((key.clone(), source)),
+                    Written::Staged(Some(_)) if random.below(2) == 0 => {
+                        depend(&store, ctx, &mut model, &candidate.unwrap(), &key).await;
+                    }
+                    _ => {}
                 }
-                if body["source"] == "trusted_host_snapshot" {
-                    services.push((n, id.clone(), source));
-                }
-                objects.push((n, "artifact", id, body));
+                objects.push((key, written, body));
             }
             4 => {
                 let body =
                     json!({"id":id,"schema_version":"rsia.release_candidate.v2","sources":[]});
-                put(&store, ctx, "artifact", &id, &body).await;
-                objects.push((n, "artifact", id, body));
+                let key = (n, "artifact", id.clone());
+                write(&store, ctx, &mut model, &key, (Written::Release, &body)).await;
+                objects.push((key, Written::Release, body));
             }
             5 => {
                 let body = json!({"id":id});
-                put(&store, ctx, "event", &id, &body).await;
-                objects.push((n, "event", id, body));
+                let key = (n, "event", id.clone());
+                write(&store, ctx, &mut model, &key, (Written::Event, &body)).await;
+                objects.push((key, Written::Event, body));
             }
             6 => {
-                let kind = if random.below(3) == 0 {
-                    "improver"
-                } else {
-                    "skill"
-                };
-                let body = json!({"id":id,"proposal":{"kind":kind}});
-                put(&store, ctx, "candidate", &id, &body).await;
-                objects.push((n, "candidate", id, body));
+                let skill = random.below(3) != 0;
+                let proposal = if skill { "skill" } else { "improver" };
+                let body = json!({"id":id,"proposal":{"kind":proposal}});
+                let key = (n, "candidate", id.clone());
+                let written = Written::Candidate { skill };
+                write(&store, ctx, &mut model, &key, (written.clone(), &body)).await;
+                objects.push((key, written, body));
             }
             // Revoke a source and clean everything it reaches.
-            7 | 8 if !sources.is_empty() => {
-                let (n, source) = sources.swap_remove(random.below(sources.len()));
-                revoke(&store, &namespaces[n], &source).await;
+            7..=9 if !sources.is_empty() => {
+                let source = sources.swap_remove(random.below(sources.len()));
+                revoke(&store, &namespaces[source.0], &source.2).await;
+                model.revoke(source);
                 revocations += 1;
             }
             // Archive a service run in place.
-            9 if !services.is_empty() => {
-                let (n, id, source) = services.swap_remove(random.below(services.len()));
+            10 if !services.is_empty() => {
+                let (key, source) = services.swap_remove(random.below(services.len()));
                 // Cleanup does not know the archive schema: never revoke the
                 // source of an archived run.
-                sources.retain(|(_, live)| *live != source);
-                let body = json!({"schema_version":"rsia.service_run_archive.v1","id":id,
+                sources.retain(|live| *live != source);
+                let body = json!({"schema_version":"rsia.service_run_archive.v1","id":key.2,
                     "owner":"admin","snapshot_id":"snapshot","created_at":1,
                     "original_sha256":hash(b"x"),"archived_at":2});
-                put(&store, &namespaces[n], "artifact", &id, &body).await;
+                let what = (Written::Archive, &body);
+                write(&store, &namespaces[key.0], &mut model, &key, what).await;
             }
             // Forge a marker: a bare tag, or the whole redaction shape.
-            10 | 11 if !objects.is_empty() => {
-                let (n, kind, id, _) = objects[random.below(objects.len())].clone();
+            11..=13 if !objects.is_empty() => {
+                let (n, kind, id) = objects[random.below(objects.len())].0.clone();
+                // A forged source run can no longer be revoked.
+                sources.retain(|live| (live.0, live.1, &live.2) != (n, kind, &id));
                 let original = [
                     None,
                     Some("rsia.release_candidate.v1"),
                     Some("rsia.e16.import_result.v2"),
                     Some("rsia.e16.staged_asset.v1"),
                 ][random.below(4)];
-                let body = if random.below(2) == 0 {
-                    json!({"id":id,"schema_version":"rsia.redacted.v1","original_schema":original})
-                } else {
+                let complete = random.below(2) == 0;
+                let body = if complete {
                     json!({"id":id,"schema_version":"rsia.redacted.v1","state":"source_revoked",
                         "original_kind":kind,"original_schema":original,
                         "original_digest":hash(b"forged"),
                         "metadata":{"payload":{"package_kind":"skill"}}})
+                } else {
+                    json!({"id":id,"schema_version":"rsia.redacted.v1","original_schema":original})
                 };
                 put(&store, &namespaces[n], kind, &id, &body).await;
+                let row = model.rows.get_mut(&(n, kind, id)).unwrap();
+                row.1 = State::Forged(complete, original);
+            }
+            // A plain run under the identity of another kind.
+            14 if !objects.is_empty() => {
+                let (n, _, id) = objects[random.below(objects.len())].0.clone();
+                let key = (n, "run", id);
+                if !model.rows.contains_key(&key) {
+                    let body = json!({"id":key.2});
+                    let what = (Written::PlainRun, &body);
+                    write(&store, &namespaces[n], &mut model, &key, what).await;
+                    objects.push((key, Written::PlainRun, body));
+                }
+            }
+            // A service run under an id the other namespace already uses.
+            15 if !objects.is_empty() => {
+                let (n, _, id) = objects[random.below(objects.len())].0.clone();
+                let key = (1 - n, "artifact", id);
+                if !model.rows.contains_key(&key) {
+                    let body = service_body(&key.2);
+                    let what = (Written::Service, &body);
+                    write(&store, &namespaces[key.0], &mut model, &key, what).await;
+                    objects.push((key, Written::Service, body));
+                }
             }
             // Write an object's genuine body again, over whatever replaced it.
             _ if !objects.is_empty() => {
-                let (n, kind, id, body) = &objects[random.below(objects.len())];
-                put(&store, &namespaces[*n], kind, id, body).await;
+                let (key, written, body) = &objects[random.below(objects.len())];
+                let what = (written.clone(), body);
+                write(&store, &namespaces[key.0], &mut model, key, what).await;
             }
             _ => {}
+        }
+        for ((n, kind, id), (written, state)) in &model.rows {
+            match (written, *state) {
+                (_, State::Forged(..)) if *kind == "run" => seen.insert("marked run"),
+                (Written::Import(_), State::Cleaned) => seen.insert("cleaned events"),
+                (Written::Candidate { .. }, State::Cleaned) => seen.insert("cleaned candidate"),
+                (Written::Selection, State::Cleaned) => seen.insert("cleaned selection"),
+                _ => false,
+            };
+            if *kind != "run" && model.rows.contains_key(&(*n, "run", id.clone())) {
+                seen.insert("one identity under two kinds");
+            }
+            if *n == 0 && model.rows.contains_key(&(1, *kind, id.clone())) {
+                seen.insert("one id in both namespaces");
+            }
         }
         let mut session = store.session().await.unwrap();
         let indexed = (
@@ -353,7 +508,10 @@ async fn indexed_counts_equal_full_reads_across_random_writes_cleanups_and_forge
             session.capacity_used(I::Event).await.unwrap(),
             session.capacity_used(I::Skill).await.unwrap(),
         );
-        assert_eq!(indexed, reference(&mut session.tx).await, "step {step}");
+        assert_eq!(indexed, model.counts(), "step {step}");
+        if step % 100 == 99 {
+            judged_alike(&mut session.tx).await;
+        }
         session.commit().await.unwrap();
         freed_something +=
             u32::from(indexed.0 < previous.0 || indexed.1 < previous.1 || indexed.2 < previous.2);
@@ -364,6 +522,162 @@ async fn indexed_counts_equal_full_reads_across_random_writes_cleanups_and_forge
         revocations > 50 && freed_something > 50,
         "{revocations} {freed_something}"
     );
+    assert_eq!(seen.len(), 6, "{seen:?}");
+}
+
+/// Steps a revocation one edge at a time until `done`.
+async fn revoke_until(store: &Store, ctx: &Context, source: &str, done: &str) {
+    let source = TypedObjectRef {
+        kind: "run".into(),
+        id: source.into(),
+    };
+    let mut status = LifecycleStore::begin_revoke(ctx, store, source, "fixture", 10)
+        .await
+        .unwrap();
+    for now in 11..200 {
+        let mut session = store.session().await.unwrap();
+        let body: String = sqlx::query_scalar("SELECT body FROM objects WHERE id=?")
+            .bind(done)
+            .fetch_one(&mut *session.tx)
+            .await
+            .unwrap();
+        drop(session);
+        if body.contains("rsia.redacted.v1") {
+            assert_ne!(status.state, CleanupState::Complete);
+            return;
+        }
+        status = LifecycleStore::cleanup_step(ctx, store, &status.job_id, 1, now)
+            .await
+            .unwrap();
+    }
+    panic!("never redacted: {status:?}");
+}
+
+#[tokio::test]
+async fn set_wise_and_row_by_row_judgements_agree_on_every_row() {
+    let (_dir, store) = database().await;
+    let ctx = admin("a");
+    for source in ["lawful", "mismatch", "unfinished"] {
+        put(&store, &ctx, "run", source, &source_body(source)).await;
+        for index in 0..3 {
+            let id = format!("{source}-{index}");
+            put(&store, &ctx, "artifact", &id, &service_body(&id)).await;
+            edge(&store, &ctx, &id, "run", source).await;
+        }
+    }
+    revoke(&store, &ctx, "lawful").await;
+    revoke(&store, &ctx, "mismatch").await;
+    revoke_until(&store, &ctx, "unfinished", "unfinished-0").await;
+    put(&store, &ctx, "artifact", "forged", &service_body("forged")).await;
+    let mut session = store.session().await.unwrap();
+    // A forged row on a node the cleanup did reach, and one it did not.
+    for (id, from) in [("lawful-2", "lawful-2"), ("forged", "lawful-1")] {
+        sqlx::query("UPDATE objects SET body=(SELECT json_set(body,'$.id',?1,'$.original_digest',?2) FROM objects WHERE id=?3) WHERE id=?1")
+            .bind(id)
+            .bind(hash(b"forged"))
+            .bind(from)
+            .execute(&mut *session.tx)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE objects SET body=json_set(body,'$.watermark_seq',json_extract(body,'$.watermark_seq')+1) WHERE kind='tombstone' AND id='mismatch'")
+        .execute(&mut *session.tx)
+        .await
+        .unwrap();
+    let marked = judged_alike(&mut session.tx).await;
+    let lawful: Vec<&str> = marked
+        .iter()
+        .filter(|row| row.3 && row.1 == "artifact")
+        .map(|row| row.2.as_str())
+        .collect();
+    assert_eq!(lawful, ["lawful-0", "lawful-1"]);
+    for refused in ["lawful-2", "forged", "mismatch-0", "unfinished-0"] {
+        assert!(
+            marked.iter().any(|row| row.2 == refused && !row.3),
+            "{refused}"
+        );
+    }
+    // Nine service runs and the forged one, less the two cleaned ones. A
+    // revocation removes its source run.
+    assert_eq!(session.capacity_used(I::Run).await.unwrap(), 10 - 2);
+}
+
+/// A null schema proves a redacted artifact only.
+#[tokio::test]
+async fn a_cleanup_of_schemaless_content_frees_an_artifact_and_no_other_kind() {
+    let (_dir, store) = database().await;
+    let ctx = admin("a");
+    put(&store, &ctx, "run", "source", &source_body("source")).await;
+    put(
+        &store,
+        &ctx,
+        "artifact",
+        "service",
+        &service_body("service"),
+    )
+    .await;
+    edge(&store, &ctx, "service", "run", "source").await;
+    revoke(&store, &ctx, "source").await;
+    let mut session = store.session().await.unwrap();
+    assert_eq!(session.capacity_used(I::Run).await.unwrap(), 0);
+    // The same proof, moved to an event object.
+    sqlx::query("INSERT INTO objects(namespace,kind,id,owner,body) SELECT namespace,'event',id,owner,json_set(body,'$.original_kind','event') FROM objects WHERE id='service'")
+        .execute(&mut *session.tx)
+        .await
+        .unwrap();
+    for table in ["revoke_cleanup_frontier", "revoke_cleanup_events"] {
+        let columns = if table == "revoke_cleanup_frontier" {
+            "namespace,job_id,'event',node_id,expanded FROM revoke_cleanup_frontier"
+        } else {
+            "namespace,job_id,'event',node_id,event_kind,event_at,details FROM revoke_cleanup_events"
+        };
+        let names = if table == "revoke_cleanup_frontier" {
+            "namespace,job_id,node_kind,node_id,expanded"
+        } else {
+            "namespace,job_id,node_kind,node_id,event_kind,event_at,details"
+        };
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {table}({names}) SELECT {columns} WHERE node_id='service'"
+        )))
+        .execute(&mut *session.tx)
+        .await
+        .unwrap();
+    }
+    assert_eq!(session.capacity_used(I::Event).await.unwrap(), 1);
+    assert!(
+        judged_alike(&mut session.tx)
+            .await
+            .iter()
+            .any(|row| row.1 == "event" && !row.3)
+    );
+    // The artifact's own proof holds only for the digest it was made with.
+    sqlx::query("UPDATE objects SET body=json_set(body,'$.original_digest',?) WHERE kind='artifact' AND id='service'")
+        .bind(hash(b"forged"))
+        .execute(&mut *session.tx)
+        .await
+        .unwrap();
+    assert_eq!(session.capacity_used(I::Run).await.unwrap(), 1);
+}
+
+/// A release candidate that only a lenient parser accepts is not current.
+#[tokio::test]
+async fn an_ambiguous_release_candidate_proves_no_projection() {
+    let (_dir, store) = database().await;
+    let ctx = admin("a");
+    let candidate = json!({"id":"candidate","schema_version":"rsia.release_candidate.v2"});
+    put(&store, &ctx, "artifact", "candidate", &candidate).await;
+    let staged = json!({"id":"staged","schema_version":"rsia.e16.staged_asset.v1",
+        "payload":{"package_kind":"skill","candidate_ref":"candidate"}});
+    put(&store, &ctx, "artifact", "staged", &staged).await;
+    edge(&store, &ctx, "candidate", "artifact", "staged").await;
+    let mut session = store.session().await.unwrap();
+    assert_eq!(session.capacity_used(I::Skill).await.unwrap(), 1);
+    sqlx::query("UPDATE objects SET body=? WHERE id='candidate'")
+        .bind(r#"{"schema_version":"rsia.release_candidate.v2","id":"candidate","id":"other"}"#)
+        .execute(&mut *session.tx)
+        .await
+        .unwrap();
+    assert_eq!(session.capacity_used(I::Skill).await.unwrap(), 2);
 }
 
 /// `cargo test --release -p evo-storage --lib -- --ignored capacity --nocapture`
@@ -397,4 +711,59 @@ async fn counting_ten_thousand_runs_with_large_bodies() {
     }
     samples.sort();
     println!("run count median {:?} p99 {:?}", samples[100], samples[197]);
+}
+
+/// Cleaned service runs stay for ever: the count reads them on every admission.
+/// Ordinary cleaned artifacts add frontier rows and events beside them.
+#[tokio::test]
+#[ignore = "timing report"]
+async fn counting_ten_thousand_runs_beside_cleaned_ones() {
+    for (cleaned, others) in [(2_000, 0), (2_000, 2_000), (8_000, 0)] {
+        let (_dir, store) = database().await;
+        let ctx = admin("a");
+        put(&store, &ctx, "run", "source", &source_body("source")).await;
+        let mut session = store.session().await.unwrap();
+        let runs = (0..cleaned + 10_000).map(|index| {
+            let id = format!("run-{index}");
+            let body = json!({"id":id,"owner":"admin","goal":"goal","snapshot_id":"snapshot",
+                "improver_version":"i0","capabilities":[],"status":"prepared",
+                "source":"trusted_host_snapshot","created_at":1});
+            (id, body, index < cleaned)
+        });
+        let others = (0..others).map(|index| {
+            let id = format!("input-{index}");
+            let body = json!({"id":id,"schema_version":"rsia.management_private_input.v1"});
+            (id, body, true)
+        });
+        for (id, body, reached) in runs.chain(others) {
+            session
+                .put(&ctx, "artifact", &id, ctx.actor(), &body)
+                .await
+                .unwrap();
+            if reached {
+                session
+                    .put_edge(&ctx, "artifact", &id, "run", "source")
+                    .await
+                    .unwrap();
+            }
+        }
+        session.commit().await.unwrap();
+        revoke(&store, &ctx, "source").await;
+        let mut session = store.session().await.unwrap();
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM revoke_cleanup_events")
+            .fetch_one(&mut *session.tx)
+            .await
+            .unwrap();
+        let mut samples = Vec::new();
+        for _ in 0..200 {
+            let start = Instant::now();
+            assert_eq!(session.capacity_used(I::Run).await.unwrap(), 10_000);
+            samples.push(start.elapsed());
+        }
+        samples.sort();
+        println!(
+            "run count, {cleaned} cleaned, {events} events: median {:?} p99 {:?}",
+            samples[100], samples[197]
+        );
+    }
 }
