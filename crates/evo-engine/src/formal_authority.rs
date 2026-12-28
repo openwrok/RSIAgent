@@ -24,6 +24,7 @@ pub const BINDING_SCHEMA: &str = "rsia.formal_compiler_input_binding.v2";
 pub const FORMAL_SCHEMA: &str = "rsia.issued_formal_authority.v2";
 pub const HOST_SCHEMA: &str = "rsia.registered_formal_host.v1";
 pub const HOST_SCHEMA_V2: &str = "rsia.registered_formal_host.v2";
+pub const HOST_SCHEMA_V3: &str = "rsia.registered_formal_host.v3";
 pub const PROFILE_SCHEMA_V2: &str = "rsia.frozen_compiler_profile.v2";
 pub const PROVIDER_SCHEMA: &str = "rsia.registered_external_provider.v1";
 pub const METER_SCHEMA: &str = "rsia.registered_resource_instrumentation.v1";
@@ -1261,9 +1262,18 @@ impl RegisteredFormalHostV2 {
     }
     /// Content legality only; this never observes an OS principal or a peer.
     pub fn validate_content(&self) -> Result<()> {
-        if self.schema_version != HOST_SCHEMA_V2
-            || self.snapshot.host_id != self.host_id
-            || self.snapshot.host_version != self.host_version
+        if self.schema_version != HOST_SCHEMA_V2 {
+            return Err(Error::Conflict("host registration scope mismatch".into()));
+        }
+        self.validate_fields()?;
+        if self.id != self.recompute_id()? {
+            return Err(Error::Conflict("complete formal host id differs".into()));
+        }
+        Ok(())
+    }
+    /// The rules of the fields V3 shares, apart from schema and id.
+    fn validate_fields(&self) -> Result<()> {
+        if self.snapshot.host_id != self.host_id || self.snapshot.host_version != self.host_version
         {
             return Err(Error::Conflict("host registration scope mismatch".into()));
         }
@@ -1324,9 +1334,6 @@ impl RegisteredFormalHostV2 {
         {
             return Err(Error::Forbidden);
         }
-        if self.id != self.recompute_id()? {
-            return Err(Error::Conflict("complete formal host id differs".into()));
-        }
         Ok(())
     }
     pub fn recompute_id(&self) -> Result<String> {
@@ -1336,6 +1343,167 @@ impl RegisteredFormalHostV2 {
             "formal-host-v2-{}",
             evo_core::canonical_fingerprint(&(HOST_SCHEMA_V2, value))?
         ))
+    }
+}
+/// Names the engine keeps for its own contexts; no registered principal of a V3
+/// host may take one.
+const RESERVED_ACTORS: [&str; 6] = [
+    "rsia-engine-worker",
+    "rsia-dev-executor",
+    "rsia-dev-grader",
+    "rsia-engine-dev-executor",
+    "rsia-engine-dev-grader",
+    "rsia-restore-scrub",
+];
+
+/// The process that carries a V3 host's authority: it owns the store and the
+/// socket and signs the witnesses, which V1 and V2 left to the grader.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServingPrincipal {
+    pub uid: u32,
+    pub actor: String,
+    pub code_digest: String,
+    pub workspace: String,
+    /// Digest of the credential held in `credential_environment_key`.
+    pub principal: String,
+    pub credential_environment_key: String,
+}
+
+/// The V2 fields in their order, then `serving_principal`. A record of its own,
+/// not a V2 record with an optional field.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredFormalHostV3 {
+    pub id: String,
+    pub schema_version: String,
+    pub namespace: String,
+    pub host_id: String,
+    pub host_version: String,
+    pub code_digest: String,
+    pub grader_code_digest: String,
+    pub host_uid: u32,
+    pub grader_uid: u32,
+    pub administrator_uid: u32,
+    pub host_workspace: String,
+    pub grader_workspace: String,
+    pub grader_credential_environment_key: String,
+    pub host_principal: String,
+    pub grader_principal: String,
+    pub administrator_principal: String,
+    pub worker_principal: String,
+    pub credential_binding_digest: String,
+    pub isolated_workspace_digest: String,
+    pub grader_workspace_digest: String,
+    pub snapshot: evo_core::contract::SystemSnapshotV3,
+    pub capabilities: HostCapabilities,
+    pub host_surface_digest: String,
+    pub adapter_digest: String,
+    pub authorized_by: String,
+    pub serving_principal: ServingPrincipal,
+}
+impl ServingPrincipal {
+    /// The rules of the record by itself.
+    pub fn validate(&self) -> Result<()> {
+        identifier(&self.actor)?;
+        refuse_reserved(&self.actor)?;
+        digest(&self.code_digest)?;
+        digest(&self.principal)?;
+        if self.workspace.is_empty() {
+            return Err(Error::Invalid("invalid_input".into()));
+        }
+        Ok(())
+    }
+}
+fn refuse_reserved(actor: &str) -> Result<()> {
+    if RESERVED_ACTORS.contains(&actor) {
+        return Err(Error::Invalid("invalid_input".into()));
+    }
+    Ok(())
+}
+impl RegisteredFormalHostV3 {
+    /// The V2 record with the same field values, for the rules and pairing the
+    /// two share. It is never written anywhere.
+    fn shared_fields(&self) -> RegisteredFormalHostV2 {
+        RegisteredFormalHostV2 {
+            id: self.id.clone(),
+            schema_version: HOST_SCHEMA_V2.into(),
+            namespace: self.namespace.clone(),
+            host_id: self.host_id.clone(),
+            host_version: self.host_version.clone(),
+            code_digest: self.code_digest.clone(),
+            grader_code_digest: self.grader_code_digest.clone(),
+            host_uid: self.host_uid,
+            grader_uid: self.grader_uid,
+            administrator_uid: self.administrator_uid,
+            host_workspace: self.host_workspace.clone(),
+            grader_workspace: self.grader_workspace.clone(),
+            grader_credential_environment_key: self.grader_credential_environment_key.clone(),
+            host_principal: self.host_principal.clone(),
+            grader_principal: self.grader_principal.clone(),
+            administrator_principal: self.administrator_principal.clone(),
+            worker_principal: self.worker_principal.clone(),
+            credential_binding_digest: self.credential_binding_digest.clone(),
+            isolated_workspace_digest: self.isolated_workspace_digest.clone(),
+            grader_workspace_digest: self.grader_workspace_digest.clone(),
+            snapshot: self.snapshot.clone(),
+            capabilities: self.capabilities.clone(),
+            host_surface_digest: self.host_surface_digest.clone(),
+            adapter_digest: self.adapter_digest.clone(),
+            authorized_by: self.authorized_by.clone(),
+        }
+    }
+    /// Content legality only; this never observes an OS principal or a peer.
+    /// The record names no administrator workspace, so the serving workspace is
+    /// compared with the Host's and the Grader's.
+    pub fn validate_content(&self) -> Result<()> {
+        if self.schema_version != HOST_SCHEMA_V3 {
+            return Err(Error::Conflict("host registration scope mismatch".into()));
+        }
+        self.shared_fields().validate_fields()?;
+        let serving = &self.serving_principal;
+        serving.validate()?;
+        if [self.host_uid, self.grader_uid, self.administrator_uid].contains(&serving.uid)
+            || serving.workspace == self.host_workspace
+            || serving.workspace == self.grader_workspace
+        {
+            return Err(Error::Forbidden);
+        }
+        if self.id != self.recompute_id()? {
+            return Err(Error::Conflict("complete formal host id differs".into()));
+        }
+        Ok(())
+    }
+    pub fn recompute_id(&self) -> Result<String> {
+        let mut value = serde_json::to_value(self).map_err(|_| Error::Internal)?;
+        value.as_object_mut().ok_or(Error::Internal)?.remove("id");
+        Ok(format!(
+            "formal-host-v3-{}",
+            evo_core::canonical_fingerprint(&(HOST_SCHEMA_V3, value))?
+        ))
+    }
+}
+impl RegisteredPrincipalSet {
+    /// Pure data pairing of a V3 host, its four principals and its serving
+    /// process. The serving process takes the Worker's uid and shares no actor
+    /// or credential with any of the four.
+    pub fn validate_serving_host(&self, host: &RegisteredFormalHostV3) -> Result<()> {
+        host.validate_content()?;
+        let shared = LoadedRegisteredFormalHost::from(host.shared_fields());
+        // The credential binding covers the four principals only, as for V2.
+        self.validate_pairing(&shared, self.credential_binding_digest_v2()?)?;
+        let serving = &host.serving_principal;
+        if serving.uid != self.worker.uid {
+            return Err(Error::Forbidden);
+        }
+        for principal in [&self.host, &self.grader, &self.administrator, &self.worker] {
+            refuse_reserved(&principal.actor)?;
+            if principal.actor == serving.actor || principal.credential_digest == serving.principal
+            {
+                return Err(Error::Forbidden);
+            }
+        }
+        Ok(())
     }
 }
 pub const PRINCIPALS_SCHEMA: &str = "rsia.registered_formal_principals.v1";
@@ -1412,6 +1580,11 @@ impl RegisteredPrincipalSet {
             }
             None => self.binding_digest()?,
         };
+        self.validate_pairing(host, credentials)
+    }
+    /// The set against the host it names, whose credential binding must be
+    /// `credentials`.
+    fn validate_pairing(&self, host: &RegisteredFormalHostView, credentials: String) -> Result<()> {
         if self.schema_version != PRINCIPALS_SCHEMA
             || self.version == 0
             || self.namespace != host.namespace
@@ -11625,5 +11798,338 @@ pub(crate) mod current_source_test_support {
         assert_ne!(another.model_digest, current.model_digest);
         another.require_current_source(&worker).unwrap();
         store.close().await;
+    }
+}
+
+#[cfg(test)]
+mod serving_principal_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn vectors(name: &str) -> Value {
+        let root = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance-vectors/formal-socket/"
+        );
+        serde_json::from_slice(&std::fs::read(format!("{root}{name}")).unwrap()).unwrap()
+    }
+
+    fn instances(list: &str, schema: &str) -> Vec<(String, Value)> {
+        vectors("cases.json")[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|case| case["schema"] == schema)
+            .map(|case| {
+                let id = case["id"].as_str().unwrap_or("valid").to_owned();
+                (id, case["instance"].clone())
+            })
+            .collect()
+    }
+
+    fn packaged_host() -> Value {
+        instances("valid", "registered-formal-host.v3").remove(0).1
+    }
+
+    /// The packaged record holds a placeholder tool source, which the snapshot
+    /// rule kept from V2 refuses; this is it with the registered one.
+    fn valid_value() -> Value {
+        let mut value = packaged_host();
+        value["snapshot"]["tool_source"] =
+            serde_json::to_value(evo_core::model_protocol::registered_chat_wire_v1_tool_source())
+                .unwrap();
+        value["id"] = json!("");
+        let host: RegisteredFormalHostV3 = serde_json::from_value(value.clone()).unwrap();
+        value["id"] = json!(host.recompute_id().unwrap());
+        value
+    }
+
+    fn valid_host() -> RegisteredFormalHostV3 {
+        serde_json::from_value(valid_value()).unwrap()
+    }
+
+    /// Makes on `target` the change that turns `from` into `to`.
+    fn apply_change(target: &mut Value, from: &Value, to: &Value) {
+        match (from.as_object(), to.as_object()) {
+            (Some(from), Some(to)) if target.is_object() => {
+                let target = target.as_object_mut().unwrap();
+                for key in from.keys().filter(|key| !to.contains_key(*key)) {
+                    target.remove(key);
+                }
+                for (key, value) in to {
+                    match from.get(key) {
+                        Some(old) if old == value => {}
+                        Some(old) if target.contains_key(key) => {
+                            apply_change(target.get_mut(key).unwrap(), old, value);
+                        }
+                        _ => {
+                            target.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+            _ => *target = to.clone(),
+        }
+    }
+
+    fn reidentified(mut host: RegisteredFormalHostV3) -> RegisteredFormalHostV3 {
+        host.id = host.recompute_id().unwrap();
+        host
+    }
+
+    #[test]
+    fn the_fixed_id_and_field_order() {
+        let case = vectors("derived-ids.json")["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["id"] == "registered_formal_host_v3_id")
+            .unwrap()
+            .clone();
+        let mut input = case["input"].clone();
+        input["id"] = json!("");
+        let host: RegisteredFormalHostV3 = serde_json::from_value(input).unwrap();
+        assert_eq!(host.recompute_id().unwrap(), case["expected"]);
+
+        // The twenty-five V2 names in their order, then the new one.
+        let mut host = valid_host();
+        let written = serde_json::to_string(&host).unwrap();
+        host.schema_version = HOST_SCHEMA_V2.into();
+        let v2: RegisteredFormalHostV2 = {
+            let mut value = serde_json::to_value(&host).unwrap();
+            value.as_object_mut().unwrap().remove("serving_principal");
+            serde_json::from_value(value).unwrap()
+        };
+        let prefix = serde_json::to_string(&v2)
+            .unwrap()
+            .replace(HOST_SCHEMA_V2, HOST_SCHEMA_V3);
+        let prefix = prefix.strip_suffix('}').unwrap();
+        assert!(written.starts_with(&format!("{prefix},\"serving_principal\":{{")));
+    }
+
+    #[test]
+    fn the_packaged_valid_records_are_accepted() {
+        let serving = instances("valid", "serving-principal");
+        assert_eq!(serving.len(), 1);
+        for (_, instance) in serving {
+            let principal: ServingPrincipal = serde_json::from_value(instance).unwrap();
+            principal.validate().unwrap();
+        }
+        // Its shape and id are accepted as packaged; its snapshot is not one
+        // that a registered host may hold.
+        let packaged: RegisteredFormalHostV3 = serde_json::from_value(packaged_host()).unwrap();
+        assert_eq!(packaged.id, packaged.recompute_id().unwrap());
+        assert!(packaged.validate_content().is_err());
+        valid_host().validate_content().unwrap();
+    }
+
+    #[test]
+    fn every_packaged_invalid_serving_principal_is_refused() {
+        let cases = instances("invalid", "serving-principal");
+        assert_eq!(cases.len(), 27);
+        let accepted: Vec<&String> = cases
+            .iter()
+            .filter(|(_, instance)| {
+                serde_json::from_value::<ServingPrincipal>(instance.clone())
+                    .is_ok_and(|principal| principal.validate().is_ok())
+            })
+            .map(|(id, _)| id)
+            .collect();
+        assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    #[test]
+    fn every_packaged_invalid_host_is_refused_for_its_field() {
+        let cases = instances("invalid", "registered-formal-host.v3");
+        assert_eq!(cases.len(), 151);
+        let (packaged, base) = (packaged_host(), valid_value());
+        serde_json::from_value::<RegisteredFormalHostV3>(base.clone())
+            .unwrap()
+            .validate_content()
+            .unwrap();
+        let accepted: Vec<&String> = cases
+            .iter()
+            .filter(|(_, instance)| {
+                let mut value = base.clone();
+                apply_change(&mut value, &packaged, instance);
+                assert_ne!(value, base);
+                let id_is_under_test = value.get("id") != base.get("id");
+                let Ok(mut host) = serde_json::from_value::<RegisteredFormalHostV3>(value) else {
+                    return false;
+                };
+                // Give the record its own id, so that only the field under test
+                // can refuse it.
+                if !id_is_under_test {
+                    host = reidentified(host);
+                }
+                host.validate_content().is_ok()
+            })
+            .map(|(id, _)| id)
+            .collect();
+        assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    #[test]
+    fn a_missing_or_unknown_field_is_refused() {
+        let value = serde_json::to_value(valid_host()).unwrap();
+        for field in [
+            "uid",
+            "actor",
+            "code_digest",
+            "workspace",
+            "principal",
+            "credential_environment_key",
+        ] {
+            let mut missing = value.clone();
+            missing["serving_principal"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .unwrap();
+            assert!(
+                serde_json::from_value::<RegisteredFormalHostV3>(missing).is_err(),
+                "{field}"
+            );
+        }
+        let mut extra = value.clone();
+        extra["serving_principal"]["extra"] = json!(1);
+        assert!(serde_json::from_value::<RegisteredFormalHostV3>(extra).is_err());
+        let mut extra = value;
+        extra["extra"] = json!(1);
+        assert!(serde_json::from_value::<RegisteredFormalHostV3>(extra).is_err());
+    }
+
+    #[test]
+    fn the_id_and_scope_are_checked() {
+        let good = valid_host();
+        let mut other = good.clone();
+        other.authorized_by = "someone-else".into();
+        assert!(matches!(other.validate_content(), Err(Error::Conflict(_))));
+        let mut other = good.clone();
+        other.id = good.id.replace("-v3-", "-v2-");
+        assert!(matches!(other.validate_content(), Err(Error::Conflict(_))));
+        let mut other = good.clone();
+        other.schema_version = HOST_SCHEMA_V2.into();
+        assert!(reidentified(other).validate_content().is_err());
+        let mut other = good;
+        other.snapshot.host_id = "host-2".into();
+        assert!(reidentified(other).validate_content().is_err());
+    }
+
+    #[test]
+    fn the_serving_process_is_none_of_host_grader_or_administrator() {
+        let good = valid_host();
+        for uid in [good.host_uid, good.grader_uid, good.administrator_uid] {
+            let mut host = good.clone();
+            host.serving_principal.uid = uid;
+            assert!(matches!(
+                reidentified(host).validate_content(),
+                Err(Error::Forbidden)
+            ));
+        }
+        for workspace in [good.host_workspace.clone(), good.grader_workspace.clone()] {
+            let mut host = good.clone();
+            host.serving_principal.workspace = workspace;
+            assert!(matches!(
+                reidentified(host).validate_content(),
+                Err(Error::Forbidden)
+            ));
+        }
+    }
+
+    /// The valid record with its four principals registered around it.
+    fn paired() -> (RegisteredFormalHostV3, RegisteredPrincipalSet) {
+        let mut host = valid_host();
+        let principal = |uid, actor: &str, identity: &str, secret: &str| RegisteredPrincipal {
+            uid,
+            actor: actor.into(),
+            principal: identity.into(),
+            credential_digest: hash(secret.as_bytes()),
+        };
+        let mut set = RegisteredPrincipalSet {
+            id: String::new(),
+            schema_version: PRINCIPALS_SCHEMA.into(),
+            namespace: host.namespace.clone(),
+            host_registration_id: String::new(),
+            version: 1,
+            host: principal(host.host_uid, "host-a", &host.host_principal, "h"),
+            grader: principal(host.grader_uid, "grader-a", &host.grader_principal, "g"),
+            administrator: principal(
+                host.administrator_uid,
+                "admin-a",
+                &host.administrator_principal,
+                "a",
+            ),
+            worker: principal(
+                host.serving_principal.uid,
+                "worker-a",
+                &host.worker_principal,
+                "w",
+            ),
+        };
+        host.credential_binding_digest = set.credential_binding_digest_v2().unwrap();
+        rebind(&mut host, &mut set);
+        (host, set)
+    }
+
+    fn rebind(host: &mut RegisteredFormalHostV3, set: &mut RegisteredPrincipalSet) {
+        host.id = host.recompute_id().unwrap();
+        set.host_registration_id = host.id.clone();
+        set.id = format!("formal-principals-{}", host.id);
+    }
+
+    #[test]
+    fn the_set_and_the_serving_process_pair() {
+        let (host, set) = paired();
+        set.validate_serving_host(&host).unwrap();
+    }
+
+    fn refused(change: impl FnOnce(&mut RegisteredFormalHostV3, &mut RegisteredPrincipalSet)) {
+        let (mut host, mut set) = paired();
+        change(&mut host, &mut set);
+        host.credential_binding_digest = set.credential_binding_digest_v2().unwrap();
+        rebind(&mut host, &mut set);
+        assert!(set.validate_serving_host(&host).is_err());
+    }
+
+    #[test]
+    fn the_serving_process_is_distinct_from_every_principal() {
+        refused(|host, _| host.serving_principal.uid = 999);
+        for index in 0..4 {
+            let pick = move |set: &RegisteredPrincipalSet| {
+                [&set.host, &set.grader, &set.administrator, &set.worker][index].clone()
+            };
+            refused(move |host, set| host.serving_principal.actor = pick(set).actor);
+            refused(move |host, set| {
+                host.serving_principal.principal = pick(set).credential_digest
+            });
+        }
+    }
+
+    #[test]
+    fn reserved_names_are_refused_for_all_five() {
+        for name in RESERVED_ACTORS {
+            refused(|host, _| host.serving_principal.actor = name.into());
+            refused(|_, set| set.host.actor = name.into());
+            refused(|_, set| set.grader.actor = name.into());
+            refused(|_, set| set.administrator.actor = name.into());
+            refused(|_, set| set.worker.actor = name.into());
+        }
+    }
+
+    #[test]
+    fn the_four_principal_rules_still_hold() {
+        refused(|_, set| set.host.actor = set.grader.actor.clone());
+        refused(|_, set| set.host.credential_digest = set.grader.credential_digest.clone());
+        refused(|_, set| set.worker.uid = set.grader.uid);
+        refused(|_, set| set.version = 0);
+        refused(|_, set| set.namespace = "other".into());
+        let (mut host, mut set) = paired();
+        host.credential_binding_digest = "0".repeat(64);
+        rebind(&mut host, &mut set);
+        assert!(set.validate_serving_host(&host).is_err());
+        let (host, mut set) = paired();
+        set.host_registration_id = "formal-host-v3-other".into();
+        assert!(set.validate_serving_host(&host).is_err());
     }
 }
