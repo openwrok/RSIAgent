@@ -402,6 +402,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn duplicate_query_tokens_in_content_are_counted_once() {
+        // Repeated ASCII words in content must count once per distinct query token,
+        // never inflating score above a skill matching more distinct query tokens.
+        assert_eq!(score_content("budget", "budget budget budget"), 1);
+        assert_eq!(
+            score_content("budget alert", "budget budget budget budget"),
+            1
+        );
+        let en_hits = search_skill_contents(
+            "budget alert",
+            [
+                ("skill-repeated", "budget budget budget budget"),
+                ("skill-distinct", "budget alert"),
+            ],
+        );
+        assert_eq!(
+            as_pairs(&en_hits),
+            &[("skill-distinct", 2), ("skill-repeated", 1)]
+        );
+
+        // Repeated CJK characters and bigrams in content must also count once each.
+        // search_token_set("预算") == {"预", "算", "预算"} (3 tokens).
+        assert_eq!(score_content("预算", "预算预算预算"), 3);
+        let zh_hits = search_skill_contents(
+            "预算告警",
+            [
+                ("skill-zh-repeat", "预算预算预算预算"),
+                ("skill-zh-both", "预算告警"),
+            ],
+        );
+        assert_eq!(
+            as_pairs(&zh_hits),
+            &[("skill-zh-both", 7), ("skill-zh-repeat", 3)]
+        );
+        for (q, c) in [
+            ("budget alert", "budget budget budget budget"),
+            ("预算告警", "预算预算预算预算"),
+        ] {
+            assert_eq!(
+                score_content(q, c),
+                score_token_sets(&search_token_set(q), &search_token_set(c))
+            );
+        }
+    }
+
     /// Pure in-memory 1,000-skill microbenchmark (plan2:D-60, plan2:H1-10):
     /// 1,000 contents of 1,365 distinct 3-byte CJK chars (4,095 bytes each),
     /// query of 85 distinct 3-byte CJK chars (255 bytes), live tokenization of
