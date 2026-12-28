@@ -88,6 +88,27 @@ def _reference_bit_by_bit_mc(
     return t_obs, m, Fraction(1 + ge, 1 + replicates), ge
 
 
+def _candidate_rows(
+    candidate_id: str | None, *, treatment: str, control: str
+) -> list[dict[str, object]]:
+    """Two clusters, one run per arm, all rows belonging to ``candidate_id``."""
+    return [
+        {
+            "repo": "r1",
+            "cluster_id": cluster,
+            "arm": arm,
+            "run_index": 0,
+            "y": 1 if arm == treatment else 0,
+            "truncation_reason": "none",
+            "cost": 10,
+            "latency": 5,
+            "candidate_id": candidate_id,
+        }
+        for cluster in ("c1", "c2")
+        for arm in (treatment, control)
+    ]
+
+
 class SignFlipDescriptiveTests(unittest.TestCase):
     def test_golden_vectors_exact_fraction_equality(self) -> None:
         ok, errors = sd.verify_golden_file(GOLDEN_PATH)
@@ -608,6 +629,147 @@ class SignFlipDescriptiveTests(unittest.TestCase):
         self.assertEqual(multi_res["valid_clusters"], 1)
         self.assertEqual(multi_res["invalid_clusters"], 1)
         self.assertEqual(Fraction(multi_res["signflip"]["T"]["exact"]), Fraction(1, 1))
+
+    def test_wall_clock_truncation_is_accepted_and_counted(self) -> None:
+        rows = _candidate_rows(None, treatment="t", control="c")
+        rows[0].update(y=0, truncation_reason="truncated_wall_clock")
+        result = sd.recompute_from_outcomes(
+            rows, treatment_arm="t", control_arm="c", seed=1
+        )
+        self.assertEqual(
+            result["truncation_counts"]["t"]["truncated_wall_clock"], 1
+        )
+        self.assertIsNone(result["candidate_id"])
+        rows[0]["y"] = 1
+        with self.assertRaisesRegex(ValueError, "must have y == 0"):
+            sd.recompute_from_outcomes(rows, treatment_arm="t", control_arm="c")
+
+    def test_candidate_id_is_part_of_the_row_key(self) -> None:
+        one = _candidate_rows("k1", treatment="cand", control="A")
+        two = _candidate_rows("k2", treatment="cand", control="A")
+        result = sd.recompute_from_outcomes(
+            one + two,
+            treatment_arm="cand",
+            control_arm="A",
+            seed=1,
+            candidate_id="k1",
+        )
+        self.assertEqual(result["candidate_id"], "k1")
+        self.assertEqual(result["total_clusters"], 2)
+
+        for rows in (one + [dict(one[0])], one + two + [dict(two[0])]):
+            with self.assertRaisesRegex(ValueError, "duplicate outcome row key"):
+                sd.recompute_from_outcomes(
+                    rows, treatment_arm="cand", control_arm="A", candidate_id="k1"
+                )
+        plain = _candidate_rows(None, treatment="cand", control="A")
+        with self.assertRaisesRegex(ValueError, "duplicate outcome row key"):
+            sd.recompute_from_outcomes(
+                plain + [dict(plain[0], candidate_id=None)],
+                treatment_arm="cand",
+                control_arm="A",
+            )
+
+    def test_candidates_are_never_pooled(self) -> None:
+        one = _candidate_rows("k1", treatment="cand", control="A")
+        two = _candidate_rows("k2", treatment="cand", control="A")
+        plain = _candidate_rows(None, treatment="cand", control="A")
+        for rows in (one + two, one + plain):
+            for row in rows:
+                row["run_index"] += 0 if row["candidate_id"] != "k2" else 10
+            with self.assertRaisesRegex(ValueError, "candidate"):
+                sd.recompute_from_outcomes(
+                    rows, treatment_arm="cand", control_arm="A"
+                )
+        with self.assertRaisesRegex(ValueError, "no outcome rows"):
+            sd.recompute_from_outcomes(
+                one, treatment_arm="cand", control_arm="A", candidate_id="k9"
+            )
+        for bad in ("", 3, False):
+            with self.subTest(candidate_id=bad):
+                with self.assertRaises(ValueError):
+                    sd.recompute_from_outcomes(
+                        [dict(row, candidate_id=bad) for row in one],
+                        treatment_arm="cand",
+                        control_arm="A",
+                    )
+                with self.assertRaises(ValueError):
+                    sd.recompute_from_outcomes(
+                        one,
+                        treatment_arm="cand",
+                        control_arm="A",
+                        candidate_id=bad,
+                    )
+
+    def test_invalid_cluster_stays_within_its_candidate(self) -> None:
+        one = _candidate_rows("k1", treatment="cand", control="A")
+        two = _candidate_rows("k2", treatment="cand", control="A")
+        one[0].update(invalid_reason="infra_failure", y=None)
+        for candidate, invalid in (("k1", 1), ("k2", 0)):
+            with self.subTest(candidate=candidate):
+                result = sd.recompute_from_outcomes(
+                    one + two,
+                    treatment_arm="cand",
+                    control_arm="A",
+                    candidate_id=candidate,
+                )
+                self.assertEqual(result["invalid_clusters"], invalid)
+                self.assertEqual(result["valid_clusters"], 2 - invalid)
+        # Without candidates, a failure in any arm of the table drops the cluster.
+        table = _candidate_rows(None, treatment="t", control="c")
+        table.append(
+            dict(table[0], arm="other", invalid_reason="infra_failure", y=None)
+        )
+        result = sd.recompute_from_outcomes(table, treatment_arm="t", control_arm="c")
+        self.assertEqual(result["invalid_clusters"], 1)
+
+    def test_outcome_row_dataclass_carries_candidate_id(self) -> None:
+        rows = [
+            sd.OutcomeRow(
+                repo="r1",
+                cluster_id="c1",
+                arm=arm,
+                run_index=0,
+                y=1,
+                truncation_reason="none",
+                cost=Fraction(1),
+                latency=Fraction(1),
+                invalid_reason=None,
+                candidate_id=candidate,
+            )
+            for candidate in ("k1", "k2")
+            for arm in ("cand", "A")
+        ]
+        result = sd.recompute_from_outcomes(
+            rows, treatment_arm="cand", control_arm="A", candidate_id="k2"
+        )
+        self.assertEqual(result["valid_clusters"], 1)
+
+    def test_cli_candidate_id(self) -> None:
+        one = _candidate_rows("k1", treatment="cand", control="A")
+        two = _candidate_rows("k2", treatment="cand", control="A")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "outcomes.json"
+            path.write_text(json.dumps({"seed": "7", "outcomes": one + two}))
+            argv = [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "outcomes",
+                "--input",
+                str(path),
+                "--treatment",
+                "cand",
+                "--control",
+                "A",
+            ]
+            done = subprocess.run(
+                [*argv, "--candidate-id", "k2"], capture_output=True, text=True
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(done.stdout)["candidate_id"], "k2")
+            refused = subprocess.run(argv, capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("candidate", refused.stderr)
 
     def test_cli_end_to_end(self) -> None:
         # 1. verify-golden subcommand
