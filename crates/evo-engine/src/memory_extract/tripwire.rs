@@ -50,46 +50,76 @@ struct Draft<'a> {
     min_entropy: Option<f64>,
 }
 
-/// Read `[[rule]]` tables: single-quoted strings, and a number for the one
-/// optional key. Anything else is refused.
-pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
-    let bad = |line: usize| Error::Invalid(format!("tripwire rules: line {line}"));
-    let mut drafts: Vec<Draft<'_>> = Vec::new();
+/// The `key = value` lines of one table, each with its line number.
+pub(super) type Table<'a> = Vec<(usize, &'a str, &'a str)>;
+
+/// Read tables that all open with `header`; comments and blank lines are the
+/// only other lines. The error is the number of the refused line.
+pub(super) fn read_tables<'a>(
+    text: &'a str,
+    header: &str,
+) -> std::result::Result<Vec<Table<'a>>, usize> {
+    let mut tables: Vec<Table<'a>> = Vec::new();
     for (number, line) in text.lines().enumerate() {
         let (number, line) = (number + 1, line.trim());
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line == "[[rule]]" {
-            drafts.push(Draft::default());
+        if line == header {
+            tables.push(Table::new());
             continue;
         }
-        let draft = drafts.last_mut().ok_or_else(|| bad(number))?;
-        let (key, value) = line.split_once('=').ok_or_else(|| bad(number))?;
-        let (key, value) = (key.trim_end(), value.trim_start());
-        let string = || {
-            value
-                .strip_prefix('\'')
-                .and_then(|v| v.strip_suffix('\''))
-                .filter(|v| !v.contains('\''))
-                .ok_or_else(|| bad(number))
-        };
-        let repeated = match key {
-            "rule_id" => draft.rule_id.replace(string()?).is_some(),
-            "class" => draft.class.replace(string()?).is_some(),
-            "pattern" => draft.pattern.replace(string()?).is_some(),
-            "min_entropy" => {
-                let bits: f64 = value.parse().map_err(|_| bad(number))?;
-                if !(0.0..=8.0).contains(&bits) {
-                    return Err(bad(number));
+        let table = tables.last_mut().ok_or(number)?;
+        let (key, value) = line.split_once('=').ok_or(number)?;
+        table.push((number, key.trim_end(), value.trim_start()));
+    }
+    Ok(tables)
+}
+
+/// A single-quoted string, taken as it stands.
+pub(super) fn quoted(value: &str) -> Option<&str> {
+    value
+        .strip_prefix('\'')
+        .and_then(|v| v.strip_suffix('\''))
+        .filter(|v| !v.contains('\''))
+}
+
+/// The regex setup of every rule file: ASCII semantics over bytes.
+pub(super) fn regex_builder() -> meta::Builder {
+    let mut builder = meta::Regex::builder();
+    builder
+        .syntax(syntax::Config::new().unicode(false).utf8(false))
+        .configure(meta::Config::new().utf8_empty(false));
+    builder
+}
+
+/// Read `[[rule]]` tables: single-quoted strings, and a number for the one
+/// optional key. Anything else is refused.
+pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
+    let bad = |line: usize| Error::Invalid(format!("tripwire rules: line {line}"));
+    let mut drafts: Vec<Draft<'_>> = Vec::new();
+    for table in read_tables(text, "[[rule]]").map_err(bad)? {
+        let mut draft = Draft::default();
+        for (number, key, value) in table {
+            let string = || quoted(value).ok_or_else(|| bad(number));
+            let repeated = match key {
+                "rule_id" => draft.rule_id.replace(string()?).is_some(),
+                "class" => draft.class.replace(string()?).is_some(),
+                "pattern" => draft.pattern.replace(string()?).is_some(),
+                "min_entropy" => {
+                    let bits: f64 = value.parse().map_err(|_| bad(number))?;
+                    if !(0.0..=8.0).contains(&bits) {
+                        return Err(bad(number));
+                    }
+                    draft.min_entropy.replace(bits).is_some()
                 }
-                draft.min_entropy.replace(bits).is_some()
+                _ => return Err(bad(number)),
+            };
+            if repeated {
+                return Err(bad(number));
             }
-            _ => return Err(bad(number)),
-        };
-        if repeated {
-            return Err(bad(number));
         }
+        drafts.push(draft);
     }
     let mut seen = BTreeSet::new();
     let mut rules = Vec::with_capacity(drafts.len());
@@ -108,11 +138,7 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
             "rubric" => Class::Rubric,
             _ => return Err(invalid()),
         };
-        let regex = meta::Regex::builder()
-            .syntax(syntax::Config::new().unicode(false).utf8(false))
-            .configure(meta::Config::new().utf8_empty(false))
-            .build(pattern)
-            .map_err(|_| invalid())?;
+        let regex = regex_builder().build(pattern).map_err(|_| invalid())?;
         rules.push(Rule {
             rule_id: id.to_owned(),
             class,
