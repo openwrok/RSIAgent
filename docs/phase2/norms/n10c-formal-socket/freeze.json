@@ -2,8 +2,8 @@
   "task": "N10-formal-socket",
   "source": {
     "spec_sha256": [
-      "21616345bede5a9bf3cd8189efd348c0fe17c645e84853bd3a9cc6be8122650f",
-      "8c2f52ff6c61dea925fc2a14c075bd55add90323346b3e812d6c4ec4bc31aa52"
+      "793fa2e7d53ccd52f8a9b826bd40c0de52c0c7a940a203f7329b7b808f60315f",
+      "9e798e562952a8dfb11630aba8d273ecde1a62fde2c903ce6d78c5e0e3611aae"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -420,7 +420,7 @@
     {
       "id": "N10C-def-commands",
       "path": "commands.json",
-      "sha256": "eb023c243a4d81918c454465c915bbf8faf8bf11f0aeab51dc5ed7e8d7a4c02e",
+      "sha256": "08f2e16c09ab930419c27577044d5f2601bd2c8af5adf611e281056ea47e7c9f",
       "anchors": [
         "plan2:D-113",
         "plan2:D-107",
@@ -825,7 +825,7 @@
       "anchors": [
         "plan2:D-113"
       ],
-      "question": "prepare_execution 的采样许可核对不过时，details.state 取哪个值",
+      "question": "prepare_execution 中采样授权检查不过时，details.state 取哪个值",
       "readings": [
         "另设专用值",
         "按原因取已有的值"
