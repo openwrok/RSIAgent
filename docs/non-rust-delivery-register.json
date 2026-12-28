@@ -9,6 +9,23 @@
   ],
   "node_version": "26.10.0",
   "python_version": "3.12",
+  "zsh_job": {
+    "job": "zsh-round-trip",
+    "runs_on": "ubuntu-24.04",
+    "zsh_source": "Ubuntu archive package zsh, apt-get, version asserted 5.9",
+    "command": [
+      "node",
+      "--test",
+      "frontend/hub/tests/render.test.mjs"
+    ],
+    "evidence": "that job's own log, with the zsh version; not part of the frontend receipt"
+  },
+  "macos_manual_job": {
+    "job": "macos-system-shells-manual",
+    "runs_on": "macos-15",
+    "trigger": "workflow_dispatch only",
+    "evidence": "none on pull requests"
+  },
   "groups": {
     "frontend": {
       "paths": [
@@ -31,6 +48,7 @@
         "frontend/hub/render.mjs",
         "frontend/hub/tests/bff.test.mjs",
         "frontend/hub/tests/mock-serve.mjs",
+        "frontend/hub/tests/render.test.mjs",
         "frontend/hub/tests/schema-check.mjs"
       ],
       "command_ids": [
@@ -48,8 +66,10 @@
         "node-check-11",
         "node-check-12",
         "node-check-13",
+        "node-check-14",
         "node-test",
-        "node-test-hub-1"
+        "node-test-hub-1",
+        "node-test-hub-2"
       ]
     },
     "python": {

@@ -103,9 +103,9 @@ class NonRustDeliveryTests(unittest.TestCase):
     def test_exact_declaration_covers_eight_modules_and_separate_evidence(self):
         self.assertEqual(delivery.inspect_contract(self.root), [])
         self.assertEqual(sum(path.startswith("frontend/status-character/") for path in delivery.NODE_SOURCES), 8)
-        self.assertEqual(sum(path.startswith("frontend/hub/") for path in delivery.NODE_SOURCES), 5)
-        self.assertEqual(len(delivery.NODE_SOURCES), 13)
-        self.assertEqual(sum("--check" in argv for _, argv in delivery.commands()), 13)
+        self.assertEqual(sum(path.startswith("frontend/hub/") for path in delivery.NODE_SOURCES), 6)
+        self.assertEqual(len(delivery.NODE_SOURCES), 14)
+        self.assertEqual(sum("--check" in argv for _, argv in delivery.commands()), 14)
         declared = json.loads((self.root / delivery.REGISTER).read_bytes())
         self.assertIs(declared["evidence"]["declaration_only"], True)
         self.assertEqual(declared["evidence"]["new_verified_subscopes"], [])
@@ -125,6 +125,34 @@ class NonRustDeliveryTests(unittest.TestCase):
         self.assertEqual(delivery.inspect_contract(self.root), [])
         (self.root / "frontend/hub/bff.mjs").unlink()
         self.assertTrue(delivery.inspect_contract(self.root))
+
+    def test_zsh_jobs_are_pinned_and_only_the_manual_one_may_be_skipped(self):
+        jobs = delivery.WORKFLOW.split("  zsh-round-trip:\n")[1]
+        linux, manual = jobs.split("  macos-system-shells-manual:\n")
+        run = "run: node --test frontend/hub/tests/render.test.mjs\n"
+        self.assertIn("runs-on: ubuntu-24.04\n", linux)
+        self.assertIn("RSIA_REQUIRE_ZSH: '1'\n", linux)
+        for line in (
+            "sudo apt-get -o Acquire::Retries=3 update",
+            "sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends zsh",
+            "dpkg-query -W zsh zsh-common",
+            "zsh --version | grep -E '^zsh 5\\.9 '",
+        ):
+            self.assertIn("          " + line + "\n", linux)
+        self.assertIn(run, linux)
+        for banned in ("brew", "curl", "wget", "pip ", "docker", "if:", "continue-on-error"):
+            self.assertNotIn(banned, linux)
+        self.assertIn("    if: github.event_name == 'workflow_dispatch'\n", manual)
+        self.assertIn("runs-on: macos-15\n", manual)
+        self.assertIn("RSIA_REQUIRE_ZSH: '1'\n", manual)
+        self.assertIn(run, manual)
+        for install in ("apt", "brew", "curl", "wget", "pip ", "docker", "continue-on-error"):
+            self.assertNotIn(install, manual)
+        path = self.root / delivery.WORKFLOW_PATH
+        source = path.read_text()
+        for changed in (source.split("  zsh-round-trip:\n")[0], source.replace("RSIA_REQUIRE_ZSH: '1'", "RSIA_REQUIRE_ZSH: '0'")):
+            path.write_text(changed)
+            self.assertTrue(delivery.inspect_contract(self.root))
 
     def test_missing_frontend_workflow_is_a_real_contract_failure(self):
         (self.root / delivery.WORKFLOW_PATH).unlink()
