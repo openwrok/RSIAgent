@@ -794,6 +794,18 @@ class SignFlipDescriptiveTests(unittest.TestCase):
                 )
                 self.assertEqual(got, case["expected"])
 
+    def test_f1_mde_squared_equal_to_the_limit_passes(self) -> None:
+        for m, z_alpha in sd.F1_Z_ALPHA.items():
+            with self.subTest(m=m):
+                z = z_alpha + sd.F1_Z_POWER
+                factor = z**2 * sd.F1_KAPPA_REPO**2 / sd.F1_MAIN_CLUSTERS
+                variance = Fraction(9, 400) / factor
+                at = sd.pilot_mde(variance, m=m)
+                self.assertEqual(at["mde_squared"], {"num": 9, "den": 400})
+                self.assertIs(at["passed"], True)
+                above = sd.pilot_mde(variance + Fraction(1, 10**30), m=m)
+                self.assertIs(above["passed"], False)
+
     def test_f1_is_judged_only_from_twenty_three_valid_clusters(self) -> None:
         def clusters(count: int) -> list[dict[str, object]]:
             return [
