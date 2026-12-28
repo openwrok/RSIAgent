@@ -96,19 +96,19 @@ pub struct RoutingBinding {
 }
 
 /// The stored fields that binding and reading judge.
-#[derive(Deserialize)]
-struct Registered {
-    service_id: String,
-    protocol: String,
-    endpoint: String,
-    model: String,
-    credential_kind: String,
-    max_output_tokens: u64,
-    timeout_ms: u64,
-    price: Value,
-    sampling_support: Vec<String>,
-    model_digest: String,
-    transport_code_digest: String,
+#[derive(Debug, Clone, Deserialize)]
+pub struct StoredRegistration {
+    pub service_id: String,
+    pub protocol: String,
+    pub endpoint: String,
+    pub model: String,
+    pub credential_kind: String,
+    pub max_output_tokens: u64,
+    pub timeout_ms: u64,
+    pub price: Value,
+    pub sampling_support: Vec<String>,
+    pub model_digest: String,
+    pub transport_code_digest: String,
 }
 
 #[derive(Deserialize)]
@@ -117,25 +117,31 @@ struct Price {
     output_micros_per_mtok: u64,
 }
 
+/// `model_digest` of a registration body (plan2:RV-134), taken from the fields
+/// of `registration` that identify the model.
+pub fn model_identity_digest(namespace: &str, registration: &Value) -> Result<String> {
+    canonical_fingerprint(&json!({
+        "schema": MODEL_IDENTITY_SCHEMA,
+        "namespace": namespace,
+        "endpoint": registration["endpoint"],
+        "model": registration["model"],
+        "protocol": registration["protocol"],
+        "max_output_tokens": registration["max_output_tokens"],
+        "timeout_ms": registration["timeout_ms"],
+        "price": registration["price"],
+        "transport_code_digest": registration["transport_code_digest"],
+    }))
+}
+
 /// `None` unless both stored digests follow from the stored bytes
-/// (plan2:RV-134). The current build is compared only when binding.
-fn check_registration(namespace: &str, body: &str, digest: &str) -> Option<Registered> {
+/// (plan2:RV-134). The current build is not compared here.
+pub fn check_registration(namespace: &str, body: &str, digest: &str) -> Option<StoredRegistration> {
     if hash(body.as_bytes()) != digest {
         return None;
     }
-    let stored: Registered = serde_json::from_str(body).ok()?;
-    let model_digest = canonical_fingerprint(&json!({
-        "schema": MODEL_IDENTITY_SCHEMA,
-        "namespace": namespace,
-        "endpoint": stored.endpoint,
-        "model": stored.model,
-        "protocol": stored.protocol,
-        "max_output_tokens": stored.max_output_tokens,
-        "timeout_ms": stored.timeout_ms,
-        "price": stored.price,
-        "transport_code_digest": stored.transport_code_digest,
-    }))
-    .ok()?;
+    let value: Value = serde_json::from_str(body).ok()?;
+    let model_digest = model_identity_digest(namespace, &value).ok()?;
+    let stored = StoredRegistration::deserialize(value).ok()?;
     (model_digest == stored.model_digest).then_some(stored)
 }
 
@@ -455,24 +461,7 @@ impl Session {
         {
             return Err(Error::Invalid("invalid_input".into()));
         }
-        if load_service(&mut self.tx, namespace, service_id)
-            .await?
-            .is_some()
-        {
-            return Err(Error::Conflict("service_already_registered".into()));
-        }
-        let active = count(
-            &mut self.tx,
-            "SELECT COUNT(*) FROM model_service_registrations AS a
-              WHERE a.namespace=? AND a.revision=1 AND NOT EXISTS(
-                SELECT 1 FROM model_service_registrations AS r
-                 WHERE r.namespace=a.namespace AND r.service_id=a.service_id AND r.revision=2)",
-            namespace,
-        )
-        .await?;
-        if active >= MAX_ACTIVE_SERVICES {
-            return Err(Error::Conflict("routing_capacity_exceeded".into()));
-        }
+        self.check_service_admissible(ctx, service_id).await?;
         self.require_unused_registration_key(ctx, request_key)
             .await?;
         sqlx::query(
@@ -493,6 +482,35 @@ impl Session {
         .await
         .map_err(internal)?;
         self.audit(ctx, REGISTER_OPERATION, service_id).await
+    }
+
+    /// Refuses an id already used, even by a retired service, then a full
+    /// namespace. Writes nothing.
+    pub async fn check_service_admissible(
+        &mut self,
+        ctx: &Context,
+        service_id: &str,
+    ) -> Result<()> {
+        let namespace = ctx.namespace();
+        if load_service(&mut self.tx, namespace, service_id)
+            .await?
+            .is_some()
+        {
+            return Err(Error::Conflict("service_already_registered".into()));
+        }
+        let active = count(
+            &mut self.tx,
+            "SELECT COUNT(*) FROM model_service_registrations AS a
+              WHERE a.namespace=? AND a.revision=1 AND NOT EXISTS(
+                SELECT 1 FROM model_service_registrations AS r
+                 WHERE r.namespace=a.namespace AND r.service_id=a.service_id AND r.revision=2)",
+            namespace,
+        )
+        .await?;
+        if active >= MAX_ACTIVE_SERVICES {
+            return Err(Error::Conflict("routing_capacity_exceeded".into()));
+        }
+        Ok(())
     }
 
     /// Writes revision 2, which repeats the registered body and digest. No
