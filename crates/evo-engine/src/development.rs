@@ -1296,7 +1296,7 @@ async fn get_record<T: DeserializeOwned>(
     }
 }
 
-async fn need_record<T: DeserializeOwned>(
+pub(crate) async fn need_record<T: DeserializeOwned>(
     session: &mut Session,
     ctx: &Context,
     record_kind: &str,
