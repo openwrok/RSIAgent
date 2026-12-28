@@ -796,6 +796,7 @@
       "anchors": [
         "plan2:D-115",
         "plan2:RV-72",
+        "plan2:RV-73",
         "plan2:RV-78",
         "plan2:D-121"
       ],
@@ -804,7 +805,8 @@
           "name": "--tool",
           "required": true,
           "values_here": [
-            "generic"
+            "generic",
+            "claude-code"
           ]
         },
         {
@@ -924,6 +926,7 @@
           "one_argument_per_item": true
         }
       },
+      "parts_note": "parts 只写 generic 的输出；claude-code 的输出见 claude_code",
       "exit_codes": [
         {
           "code": 2,
@@ -937,7 +940,39 @@
         }
       },
       "named_tool_settings_note": "additionalContextLimit 以 token 计，写在 hooks 片段里",
-      "x-note": "仅 generic 与上列固定取值；其余见 n8-P01、n8-P02、n8-P09、n8-P10",
+      "claude_code": {
+        "basis": "ruled",
+        "vectors": [
+          "conformance-vectors/mcp-config/args.json",
+          "conformance-vectors/mcp-config/claude-code.mcp.json",
+          "conformance-vectors/mcp-config/claude-code.hooks.json",
+          "conformance-vectors/mcp-config/claude-code.hooks.read-only.json"
+        ],
+        "vector_sha256": {
+          "args.json": "796400844a2d4afb2bda460b5d3e33027c777b173242fd3d2e182bd923e526a5",
+          "claude-code.mcp.json": "2dcc4f0f943aaacd6a006c11120ef053b8719453f210404a4f6a5b20c37d0a43",
+          "claude-code.hooks.json": "68a010889c2e6c9138427c20b0a93855955be803b5bfc3d5418e83c719bec0d1",
+          "claude-code.hooks.read-only.json": "3d658878012863136c16ab5f4d1a67aeb88279f3d694160f1490f2dfcb6c4172"
+        },
+        "compare": "标准输出与向量文件字节完全一样",
+        "hook_command_quoting": {
+          "bare_when": "值不为空，且只有 ASCII 字母、数字和 _@%+=:,./- 这些字符",
+          "otherwise": "整个值用单引号包住；值里的单引号写成 '\"'\"'；空值写成 ''",
+          "same_as": "Python shlex.quote",
+          "applies_to": "钩子片段的 command；mcp 片段的 args 数组不加引号"
+        },
+        "server_name": "rsiagent",
+        "command": "rsia（不带路径，要能在 PATH 上找到）",
+        "mcp_entry_keys_not_written": [
+          "type",
+          "env",
+          "cwd"
+        ],
+        "paths": "只当字符串写出，不检查文件在不在，不改写",
+        "without_host_token_file": "写入用的钩子不出现，对应的事件键也不出现；SessionStart 只留 compact 一组",
+        "bytes": "UTF-8 不带 BOM；两格缩进，键与数组元素各占一行，冒号后一个空格；非 ASCII 字符原样写出，/ 不转义；换行用 LF，末尾恰好一个"
+      },
+      "x-note": "generic、claude-code 与上列固定取值；其余见 n8-P01、n8-P02；多个 --scope 时写入用的钩子怎么写没有定，见 n8-Q43",
       "scope": "indexed",
       "prints_host_config_format": false,
       "endpoint_check": {

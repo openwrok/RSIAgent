@@ -11,7 +11,7 @@
     {
       "id": "n8-cli",
       "path": "cli.json",
-      "sha256": "20daf13d0a4e9e05da3d800a375ace1fac1df9c7fc2fdf993fc21c24ada56bbf",
+      "sha256": "8635d6b7135c6fc09354373bb25dc16bd0a2eb269cfcc7444973dca653788825",
       "anchors": [
         "plan2:AM-22",
         "plan2:AM-24",
@@ -549,16 +549,6 @@
       "id": "n8-P08",
       "reason": "点名工具的钩子载荷样例未入库",
       "blocked_by": "任务 plan2:P2-8（另等 plan2:UV-07）；验收 plan2:A2-12、plan2:A2-27"
-    },
-    {
-      "id": "n8-P09",
-      "reason": "claude-code 的 mcp-config 向量 claude-code.mcp.json 与固定实参 args.json 未入本包。固定实参、服务名与字节写法条文没有给，定稿前不得据以编码；由集成窗口在发出对应工作包之前定并提交到 conformance-vectors/mcp-config/。",
-      "blocked_by": "任务 plan2:A-0c；验收 plan2:MT-18"
-    },
-    {
-      "id": "n8-P10",
-      "reason": "claude-code 的钩子片段向量 claude-code.hooks.json、claude-code.hooks.read-only.json 未入本包。固定实参、服务名与字节写法条文没有给，定稿前不得据以编码；由集成窗口在发出对应工作包之前定并提交到 conformance-vectors/mcp-config/。",
-      "blocked_by": "任务 plan2:A-2；验收 plan2:A2-12"
     },
     {
       "id": "n8-P11",
@@ -1125,6 +1115,50 @@
       ],
       "handled_as": "只认逐字节相同的标签",
       "resolution": "determined"
+    },
+    {
+      "id": "n8-Q41",
+      "anchors": [
+        "plan2:D-115",
+        "plan2:RV-73"
+      ],
+      "question": "claude-code 钩子命令行里，填入的值含空格等字符时怎么写",
+      "readings": [
+        "照原样填入",
+        "需要时加单引号"
+      ],
+      "handled_as": "需要时加单引号，规则见 cli.json 的 hook_command_quoting",
+      "resolution": "ruled",
+      "ruling": "E40"
+    },
+    {
+      "id": "n8-Q42",
+      "anchors": [
+        "plan2:D-115",
+        "plan2:RV-73"
+      ],
+      "question": "claude-code 的 mcp-config 输出里，服务名、程序名、可省的键与字节写法取什么",
+      "readings": [
+        "由实现自定",
+        "定下唯一一种"
+      ],
+      "handled_as": "定下一种，见 cli.json 的 claude_code 与 conformance-vectors/mcp-config/",
+      "resolution": "ruled",
+      "ruling": "E40"
+    },
+    {
+      "id": "n8-Q43",
+      "anchors": [
+        "plan2:D-115"
+      ],
+      "question": "mcp-config 给了多个 --scope 时，写入用的钩子命令怎么写（capture 的 --scope 只收一个）",
+      "readings": [
+        "全部照样写上",
+        "只写一个",
+        "拒绝多个"
+      ],
+      "handled_as": "没有定，向量不覆盖；实现合入前先问",
+      "resolution": "not_frozen"
     }
   ],
   "scope_note": "标 extra 的内容是草稿，不属本次冻结"

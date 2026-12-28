@@ -26,7 +26,7 @@
     {
       "id": "N9-gate0-registration-delta",
       "path": "gate0-registration.delta.json",
-      "sha256": "87df3fb4beb17d45e2af872a4a2087c7523622e6d4b19c9e7aca6c4353aa4be1",
+      "sha256": "5ff2f36281384bc4de49d2c96644419aef961836078a762a19ef563e0f80106a",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
@@ -543,11 +543,6 @@
     }
   ],
   "pending": [
-    {
-      "id": "N9-P1",
-      "reason": "授权份被取代后其错误如何处置，通过与拒绝两边的用例未入本包，由实现校验器的 PR 以单元测试补齐",
-      "blocked_by": "任务 plan2:P0-5（预算授权校验器的实现 PR）"
-    },
     {
       "id": "N9-P2",
       "reason": "簇池公开摘要文件（rsia.cluster_pool_digest.v1）的结构定义未入本包；字段条文已给出，只差机器可读定义。最晚在 plan2:P0-7 关闭前定，由承接任务的实现 PR 给出（结构定义文件经集成窗口提交），合入前定",
