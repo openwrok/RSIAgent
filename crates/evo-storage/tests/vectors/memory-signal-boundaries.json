@@ -218,6 +218,12 @@
    "normalized": "echo ><tmp>"
   },
   {
+   "name": "tmp_in_backticks",
+   "kind": "command",
+   "raw": "cat `/tmp/a` now",
+   "normalized": "cat `<tmp>` now"
+  },
+  {
    "name": "tmp_after_equals",
    "kind": "command",
    "raw": "run --out=/tmp/a",

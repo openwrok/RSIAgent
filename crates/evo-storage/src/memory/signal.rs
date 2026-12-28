@@ -217,7 +217,7 @@ fn replace_volatile(text: &str) -> String {
             return None;
         }
         Some((
-            rest.find([' ', '"', '\'', ':']).unwrap_or(rest.len()),
+            rest.find([' ', '"', '\'', '`', ':']).unwrap_or(rest.len()),
             "<tmp>",
         ))
     });
@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn normalization_matches_every_vector() {
         let mut wrong = Vec::new();
-        for (file, count) in [(NORMALIZATION, 18), (BOUNDARIES, 55)] {
+        for (file, count) in [(NORMALIZATION, 18), (BOUNDARIES, 56)] {
             let file: Value = serde_json::from_str(file).unwrap();
             let cases = file["cases"].as_array().unwrap();
             assert_eq!(cases.len(), count);
