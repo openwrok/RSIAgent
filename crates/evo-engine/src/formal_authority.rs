@@ -10456,7 +10456,7 @@ impl RegisteredExternalProviderV3 {
                 parameters.protocol_id,
                 parameters.sampling_profile,
             )?,
-            transport_code_digest: hash(include_bytes!("formal_authority.rs")),
+            transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
         };
         Ok(Self {
             id: parameters.id,
@@ -10561,7 +10561,7 @@ impl RegisteredExternalProviderV3 {
     /// A recorded source that this build's transport code also produced.
     fn require_current_source(&self, ctx: &Context) -> Result<Self> {
         let record = self.check_recorded_source(ctx)?;
-        if record.transport_code_digest != hash(include_bytes!("formal_authority.rs")) {
+        if record.transport_code_digest != hash(include_bytes!("bounded_chat.rs")) {
             return Err(Error::Conflict(
                 "provider was registered by another build; register it again".into(),
             ));
@@ -11377,6 +11377,82 @@ pub(crate) mod current_source_test_support {
         .unwrap();
         parameters.id = format!("{}-v3-content", parameters.id);
         RegisteredExternalProviderV3::from_configuration(parameters).unwrap()
+    }
+
+    /// SHA-256 of `bounded_chat.rs`. Changing that file changes this value,
+    /// and every provider registered before the change has to be registered
+    /// again.
+    const SEND_SOURCE_DIGEST: &str =
+        "4b56e0c7df774165a6604f837eb2de76f08c6360593fea674a53b940c0de47bb";
+
+    /// The same record as a build with another transport digest writes it.
+    fn with_transport_digest(
+        record: &RegisteredExternalProviderV3,
+        digest: &str,
+    ) -> RegisteredExternalProviderV3 {
+        let mut other = record.clone();
+        other.transport_code_digest = digest.into();
+        other.model_identity_material.transport_code_digest = digest.into();
+        other.model_digest =
+            evo_core::canonical_fingerprint(&other.model_identity_material).unwrap();
+        other
+    }
+
+    #[tokio::test]
+    async fn provider_v3_registration_pins_the_send_code_file() {
+        let (_directory, store, _worker, f, _request) = diagnostic_fixture().await;
+        let provider = provider_content(&f);
+        assert_eq!(hash(include_bytes!("bounded_chat.rs")), SEND_SOURCE_DIGEST);
+        assert_eq!(provider.transport_code_digest, SEND_SOURCE_DIGEST);
+        assert_eq!(
+            provider.model_identity_material.transport_code_digest,
+            SEND_SOURCE_DIGEST
+        );
+        store.close().await;
+    }
+
+    // A unit test cannot edit a source file and rebuild. The check compares one
+    // stored digest with one digest of this build, so each case below holds the
+    // build fixed and gives the record the digest of the other side.
+    #[tokio::test]
+    async fn provider_v3_current_use_does_not_depend_on_the_authority_source() {
+        let (_directory, store, worker, f, _request) = diagnostic_fixture().await;
+        // A build that differs only in this file writes this record.
+        let record = with_transport_digest(
+            &provider_content(&f),
+            &hash(include_bytes!("bounded_chat.rs")),
+        );
+        record.require_current_source(&worker).unwrap();
+        // The digest of this file is no longer what current use asks for.
+        let pinned_to_authority =
+            with_transport_digest(&record, &hash(include_bytes!("formal_authority.rs")));
+        pinned_to_authority.check_recorded_source(&worker).unwrap();
+        assert!(matches!(
+            pinned_to_authority.require_current_source(&worker),
+            Err(Error::Conflict(reason))
+                if reason == "provider was registered by another build; register it again"
+        ));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn provider_v3_one_changed_send_code_byte_ends_current_use_only() {
+        let (_directory, store, worker, f, _request) = diagnostic_fixture().await;
+        let mut source = include_bytes!("bounded_chat.rs").to_vec();
+        let provider = provider_content(&f);
+        with_transport_digest(&provider, &hash(&source))
+            .require_current_source(&worker)
+            .unwrap();
+        source[0] ^= 1;
+        let record = with_transport_digest(&provider, &hash(&source));
+        // History still reads it; nothing new may be sent through it.
+        record.check_recorded_source(&worker).unwrap();
+        assert!(matches!(
+            record.require_current_source(&worker),
+            Err(Error::Conflict(reason))
+                if reason == "provider was registered by another build; register it again"
+        ));
+        store.close().await;
     }
 
     #[tokio::test]
