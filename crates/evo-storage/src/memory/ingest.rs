@@ -1,16 +1,16 @@
 //! The write transaction of one trace ingest: identity, idempotency, the version
 //! chain, edges and postings (plan2:D-63, plan2:D-64, plan2:A1-05, plan2:A1-13,
-//! plan2:RV-66). Extraction and redaction happen before it.
+//! plan2:RV-47, plan2:RV-66). Extraction and redaction happen before it.
 //!
 //! It runs in the caller's session inside its own savepoint, so a refusal or a
 //! failure of any step leaves every table as it was.
 use super::banks::{CountDelta, DiffOp, MemoryBank, admit};
 use super::error::MemoryError;
-use super::ids::{content_sha256, extracted_record_id, lineage_id};
+use super::ids::{content_sha256, extracted_record_id, lineage_id, thread_id};
 use super::tokens::memory_tokens_v1;
 use crate::revocation::MAX_UPSTREAM_CLOSURE_NODES;
 use crate::{CLOSURE_FROM_ROOTS, Session, internal};
-use evo_core::capacity::MemoryLimit;
+use evo_core::capacity::{MAX_CODE_ROUND_PATCH_BYTES, MAX_CODE_ROUNDS, MemoryLimit};
 use evo_core::{Context, Error, Result, Role, identifier};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,6 +24,15 @@ const TOKENIZER_VERSION: &str = "memory_tokens_v1";
 const MAX_CANDIDATES: usize = 16;
 const MAX_INHERITED_BYTES: usize = 1_200;
 const MAX_RESPONSE_BYTES: usize = 65_536;
+const MAX_STEP_KEY_CHARS: usize = 128;
+
+// Each probe finds the row that would make the bank full.
+const INGESTS_FULL: &str =
+    "SELECT EXISTS(SELECT 1 FROM memory_ingests WHERE bank_id=? LIMIT 1 OFFSET ?)";
+const THREADS_FULL: &str =
+    "SELECT EXISTS(SELECT 1 FROM code_threads WHERE bank_id=? LIMIT 1 OFFSET ?)";
+// No index of code_rounds starts with the bank, so its threads are walked.
+const ROUNDS_FULL: &str = "SELECT EXISTS(SELECT 1 FROM code_threads t CROSS JOIN code_rounds r ON r.thread_id=t.thread_id WHERE t.bank_id=? LIMIT 1 OFFSET ?)";
 
 /// One extracted candidate, already redacted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +40,23 @@ pub struct IngestCandidate {
     pub signal_sha256: String,
     pub narrative_summary: String,
     pub own_details: Option<String>,
+}
+
+/// The workspace diff of one step, its patch already stripped and redacted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeRoundInput {
+    pub step_key: String,
+    pub pre_tree_sha: String,
+    pub post_tree_sha: String,
+    /// `pre`, `post` or `none`.
+    pub worktree_side: String,
+    pub worktree_state_sha256: Option<String>,
+    pub patch: String,
+    pub original_patch_sha256: String,
+    /// Only when the text changed.
+    pub redacted_patch_sha256: Option<String>,
+    pub exact_replayable: bool,
+    pub gap_reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +77,7 @@ pub struct IngestInput {
     pub gap_reasons: Vec<String>,
     /// In priority order, one per signal.
     pub candidates: Vec<IngestCandidate>,
+    pub code_round: Option<CodeRoundInput>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +131,27 @@ struct Planned<'a> {
     superseded: Option<String>,
     /// `previous: …`; absent for a new or a restarted lineage.
     inherited: Option<String>,
+}
+
+fn check_code_round(round: &CodeRoundInput) -> Result<()> {
+    let digest =
+        |d: &str| d.len() == 64 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let digests = [
+        Some(&round.original_patch_sha256),
+        round.worktree_state_sha256.as_ref(),
+        round.redacted_patch_sha256.as_ref(),
+    ];
+    let side = round.worktree_side.as_str();
+    let valid = (1..=MAX_STEP_KEY_CHARS).contains(&round.step_key.chars().count())
+        && matches!(side, "pre" | "post" | "none")
+        && (side == "none") == round.worktree_state_sha256.is_none()
+        && digests.into_iter().flatten().all(|d| digest(d))
+        && !(round.exact_replayable && round.redacted_patch_sha256.is_some());
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::Invalid("invalid code round".into()))
+    }
 }
 
 /// The store has no archived form of a service run yet, so this is false today.
@@ -160,6 +208,10 @@ impl Session {
             return Err(
                 Error::Invalid("candidates: expected at most 16, one per signal".into()).into(),
             );
+        }
+
+        if let Some(round) = &input.code_round {
+            check_code_round(round)?;
         }
 
         // A run without a host class belongs to no host.
@@ -230,22 +282,106 @@ impl Session {
         Ok(Some(first))
     }
 
-    /// No counter column holds this number: the probe steps over the key index
-    /// to the row that would make the bank full.
+    /// No counter column holds these numbers: a probe steps over key indexes
+    /// instead of counting the rows.
+    async fn bank_holds(&mut self, probe: &'static str, bank_id: &str, bound: u64) -> Result<bool> {
+        let Some(offset) = bound.checked_sub(1) else {
+            return Ok(true);
+        };
+        sqlx::query_scalar(probe)
+            .bind(bank_id)
+            .bind(i64::try_from(offset).map_err(internal)?)
+            .fetch_one(&mut *self.tx)
+            .await
+            .map_err(internal)
+    }
+
     async fn admit_ingest_row(&mut self, bank_id: &str) -> MemoryResult<()> {
         let bound = MemoryLimit::Ingests.limit();
-        let full: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM memory_ingests WHERE bank_id=? LIMIT 1 OFFSET ?)",
-        )
-        .bind(bank_id)
-        .bind(i64::try_from(bound - 1).map_err(internal)?)
-        .fetch_one(&mut *self.tx)
-        .await
-        .map_err(internal)?;
-        if full {
+        if self.bank_holds(INGESTS_FULL, bank_id, bound).await? {
             admit(MemoryLimit::Ingests, bound, bound, 1)?;
         }
         Ok(())
+    }
+
+    /// Appends the round to the thread of its step and returns both, or `None`
+    /// with nothing written when the patch or the bank is at a limit. An
+    /// existing thread is left as it is.
+    async fn write_code_round(
+        &mut self,
+        input: &IngestInput,
+        round: &CodeRoundInput,
+        record_id: Option<&str>,
+        now: i64,
+    ) -> Result<Option<(String, u64)>> {
+        let bank_id = input.bank_id.as_str();
+        if round.patch.len() > MAX_CODE_ROUND_PATCH_BYTES
+            || self
+                .bank_holds(ROUNDS_FULL, bank_id, MAX_CODE_ROUNDS)
+                .await?
+        {
+            return Ok(None);
+        }
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT thread_id FROM code_threads WHERE bank_id=? AND run_id=? AND step_key=?",
+        )
+        .bind(bank_id)
+        .bind(&input.run_id)
+        .bind(&round.step_key)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        let thread = match existing {
+            Some(thread) => thread,
+            None => {
+                let bound = self.limits().code_threads;
+                if self.bank_holds(THREADS_FULL, bank_id, bound).await? {
+                    return Ok(None);
+                }
+                let thread = thread_id(bank_id, &input.run_id, &round.step_key)?;
+                sqlx::query(
+                    "INSERT INTO code_threads(thread_id,bank_id,run_id,step_key,scope_id,state,created_at_ms) VALUES(?,?,?,?,?,'open',?)",
+                )
+                .bind(&thread)
+                .bind(bank_id)
+                .bind(&input.run_id)
+                .bind(&round.step_key)
+                .bind(&input.scope_id)
+                .bind(now)
+                .execute(&mut *self.tx)
+                .await
+                .map_err(internal)?;
+                thread
+            }
+        };
+        let round_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(round_seq),0)+1 FROM code_rounds WHERE thread_id=?",
+        )
+        .bind(&thread)
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        sqlx::query(
+            "INSERT INTO code_rounds(thread_id,bank_id,round_seq,record_id,pre_tree_sha,post_tree_sha,worktree_side,worktree_state_sha256,original_patch_sha256,redacted_patch_sha256,patch_blob,exact_replayable,gap_reasons_json,recorded_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(&thread)
+        .bind(bank_id)
+        .bind(round_seq)
+        .bind(record_id)
+        .bind(&round.pre_tree_sha)
+        .bind(&round.post_tree_sha)
+        .bind(&round.worktree_side)
+        .bind(&round.worktree_state_sha256)
+        .bind(&round.original_patch_sha256)
+        .bind(&round.redacted_patch_sha256)
+        .bind(round.patch.as_bytes())
+        .bind(round.exact_replayable)
+        .bind(serde_json::to_string(&round.gap_reasons).map_err(internal)?)
+        .bind(now)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        Ok(Some((thread, u64::try_from(round_seq).map_err(internal)?)))
     }
 
     /// Whether the upstream closure of `roots` has fewer than `limit` nodes, so
@@ -408,7 +544,7 @@ impl Session {
         input: &IngestInput,
         source_ingress: Option<&str>,
         planned: Vec<Planned<'_>>,
-        gap_reasons: Vec<String>,
+        mut gap_reasons: Vec<String>,
     ) -> MemoryResult<IngestResponse> {
         let now = self.now_millis()?;
         let mut commit_seq_range = None;
@@ -434,6 +570,15 @@ impl Session {
                 records.push(self.write_record(ctx, input, record, seq, now).await?);
             }
         }
+        let mut attached = None;
+        if let Some(round) = &input.code_round {
+            let first = records.first().map(|r| r.record_id.as_str());
+            attached = self.write_code_round(input, round, first, now).await?;
+            if attached.is_none() {
+                gap_reasons.push("code_round_skipped".into());
+            }
+        }
+        let (thread_id, round_seq) = attached.unzip();
         let response = IngestResponse {
             status: if records.is_empty() {
                 IngestStatus::NoCandidates
@@ -444,8 +589,8 @@ impl Session {
             bank_epoch_id: input.bank_epoch_id.clone(),
             commit_seq_range,
             records,
-            thread_id: None,
-            round_seq: None,
+            thread_id,
+            round_seq,
             redactions: input.redactions.clone(),
             echo_spans_truncated: input.echo_spans_truncated,
             gap_reasons,
@@ -611,6 +756,9 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Store;
+    use crate::memory::banks::{CreateBankRequest, DataUse, InstanceKind};
+    use evo_core::capacity::{MAX_CODE_THREADS, MAX_MEMORY_INGESTS};
 
     #[test]
     fn inherited_block_is_cut_at_a_character_boundary() {
@@ -618,5 +766,94 @@ mod tests {
         let long = inherited_block(&"中".repeat(500));
         assert_eq!(long.len(), 1_198);
         assert!(long.starts_with("previous: 中") && long.ends_with('中'));
+    }
+
+    /// The plan of each probe, and its time on a bank one row short of full.
+    /// The time is printed, not judged.
+    #[tokio::test]
+    async fn limit_probes_search_key_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("rsia.sqlite3")).await.unwrap();
+        let mut session = store.session().await.unwrap();
+        let request = CreateBankRequest {
+            request_key: "create".into(),
+            repo_id: "repo".into(),
+            bank_label: "main".into(),
+            data_use: DataUse::Development,
+        };
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let bank = session
+            .create_memory_bank(&admin, InstanceKind::PersistentDev, &request)
+            .await
+            .unwrap();
+        let (id, epoch) = (&bank.bank_id, &bank.bank_epoch_id);
+        let numbers = |last: u64| {
+            format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{last})")
+        };
+        let digest = "a".repeat(64);
+        let seed = [
+            format!(
+                "{} INSERT INTO memory_ingests(bank_id,bank_epoch_id,ingest_id,actor_host,actor_host_class,run_id,scope_id,role_tag,payload_sha256,candidate_ids_json,status,first_response_json,recorded_at_ms) SELECT '{id}','{epoch}','i'||i,'h','claude','r','project','coder','{digest}','[]','no_candidates','{{}}',0 FROM n",
+                numbers(MAX_MEMORY_INGESTS - 1)
+            ),
+            format!(
+                "{} INSERT INTO code_threads(thread_id,bank_id,run_id,step_key,scope_id,state,created_at_ms) SELECT 'thr_'||printf('%032d',i),'{id}','r','s'||i,'project','open',0 FROM n",
+                numbers(MAX_CODE_THREADS - 1)
+            ),
+            // One round per thread is the longest walk of the rounds probe.
+            format!(
+                "INSERT INTO code_rounds(thread_id,bank_id,round_seq,pre_tree_sha,post_tree_sha,original_patch_sha256,exact_replayable,gap_reasons_json,recorded_at_ms) SELECT thread_id,bank_id,1,'1','2','{digest}',1,'[]',0 FROM code_threads LIMIT {}",
+                MAX_CODE_ROUNDS - 1
+            ),
+        ];
+        for sql in seed {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&mut *session.tx)
+                .await
+                .unwrap();
+        }
+        for (probe, bound, searches) in [
+            (
+                INGESTS_FULL,
+                MAX_MEMORY_INGESTS,
+                &["SEARCH memory_ingests USING COVERING INDEX"][..],
+            ),
+            (
+                THREADS_FULL,
+                MAX_CODE_THREADS,
+                &["SEARCH code_threads USING COVERING INDEX"][..],
+            ),
+            // The bank's index of code_threads does not hold the thread id.
+            (
+                ROUNDS_FULL,
+                MAX_CODE_ROUNDS,
+                &["SEARCH t USING INDEX", "SEARCH r USING COVERING INDEX"][..],
+            ),
+        ] {
+            let plan = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {probe}")))
+                .bind(id)
+                .bind(1_i64)
+                .fetch_all(&mut *session.tx)
+                .await
+                .unwrap();
+            let plan: Vec<String> = plan.iter().map(|row| row.get("detail")).collect();
+            for search in searches {
+                assert!(plan.iter().any(|line| line.starts_with(search)), "{plan:?}");
+            }
+            assert!(
+                !plan
+                    .iter()
+                    .any(|line| line.starts_with("SCAN") && !line.starts_with("SCAN CONSTANT")),
+                "{plan:?}"
+            );
+            let started = std::time::Instant::now();
+            assert!(!session.bank_holds(probe, id, bound).await.unwrap());
+            println!(
+                "probe over {} rows: {:?} {plan:?}",
+                bound - 1,
+                started.elapsed()
+            );
+            assert!(session.bank_holds(probe, id, bound - 1).await.unwrap());
+        }
     }
 }
