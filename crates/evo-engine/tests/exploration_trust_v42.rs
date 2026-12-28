@@ -38,10 +38,13 @@
 //! proposals stored before AG-187, the repairable-failure origins and the
 //! recovery end to end (E09 PR-B), optimization history in the request (PR-C), and a
 //! gate that fails on storage (the error mapping is unit-tested in `exploration.rs`).
+#[path = "support/model_answer.rs"]
+mod model_answer;
 #[path = "support/repair_fixture_v47.rs"]
 mod repair_fixture_v47;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
+
 use async_trait::async_trait;
 use evo_core::contract::{HostCapabilities, ImproverPatch, Profile, SkillSnapshot};
 use evo_core::evidence::{
@@ -487,7 +490,7 @@ impl ModelPort for EditingFixtureModel {
                 },
             },
         };
-        let output = serde_json::to_string(&vec![suggestion]).unwrap();
+        let output = crate::model_answer::model_answer(&request, &[suggestion]);
         Ok(ModelResponse::Completed {
             request_id: request.request_id,
             response_id: format!("fixture-edit-response-{id}"),
@@ -1493,16 +1496,15 @@ impl ModelPort for ConfigEditingModel {
             ..
         } = &mut response
         {
-            let mut suggestions: Vec<EditSuggestion> =
+            let mut suggestions: Vec<serde_json::Value> =
                 serde_json::from_str(output).map_err(|_| Error::Internal)?;
             for suggestion in &mut suggestions {
-                if suggestion.edit.field == SkillTextField::Content {
-                    suggestion.edit.start = 0;
-                    suggestion.edit.end = parent.content.len();
-                    suggestion.edit.expected_text_digest = hash(parent.content.as_bytes());
-                    suggestion.edit.operation = TextEditOperation::Replace {
-                        text: self.0.into(),
-                    };
+                if suggestion["edit"]["field"] == "content" {
+                    suggestion["edit"]["operation"] = serde_json::json!({
+                        "op": "replace",
+                        "find": parent.content,
+                        "text": self.0,
+                    });
                 }
             }
             *output = serde_json::to_string(&suggestions).map_err(|_| Error::Internal)?;

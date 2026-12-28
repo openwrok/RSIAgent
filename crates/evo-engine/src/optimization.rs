@@ -6,7 +6,8 @@ use evo_core::evidence::Purpose;
 use evo_core::optimization::{
     EditSuggestion, MAX_FINAL_EDITS, MAX_SUGGESTIONS, ModelInputPart, ModelInputRole, ModelRequest,
     ModelRequestContext, ModelStage, OptimizationTrace, ReflectionBatch, ReflectionBatchKind,
-    TrustedSourceBinding, build_reflection_batches, merge_suggestions, validate_suggestion_pool,
+    TrustedSourceBinding, build_reflection_batches, merge_suggestions, parse_model_suggestions,
+    validate_suggestion_pool,
 };
 use evo_core::skill_edit::{
     CompiledSkillEdit, ProtectedTextRange, SkillEditBatch, TrustedEditContext,
@@ -356,6 +357,49 @@ pub enum SuggestionOutcome {
     },
 }
 
+/// The output contract of candidate generation (plan2:D-97). A change of the text
+/// is a new constant name.
+pub const OUTPUT_CONTRACT_V1: &str = r#"Answer with exactly one JSON array and nothing else: no text before or after it, no code fences, no comments. Each element is one suggested edit to the parent skill given above. If the evidence justifies no edit, answer [].
+
+The array may hold at most the number of elements given after "max_suggestions=" in the settings line above.
+
+Each element is an object with exactly these seven keys. All are required and no other key is allowed, here or in any nested object.
+- "id": string, 1 to 109 bytes, using only A-Z a-z 0-9 - _ . : and different for every element.
+- "hypothesis": string saying why the edit should help; not blank, no NUL character, at most 4096 bytes.
+- "batch_ids": array holding the "id" of the evidence batch given above.
+- "support": non-empty array of evidence references.
+- "counterexamples": array of evidence references; may be [].
+- "dependencies": array of evidence references; it must include every reference listed in "support" and "counterexamples".
+- "edit": {"field": F, "operation": O}
+
+An evidence reference is {"id": string, "digest": string}, copied exactly from one entry of "source_closure" in the evidence batch given above. Use no other references.
+
+F is "content", "applicability" or "counterexample": the text field of the parent skill to change.
+
+O is one of these five forms, with exactly the keys shown:
+- {"op": "replace", "find": T, "text": T} puts "text" in place of "find".
+- {"op": "delete", "find": T} removes "find".
+- {"op": "insert", "at": "start" or "end", "text": T} adds "text" at the start or end of the field.
+- {"op": "insert_before", "find": T, "text": T} adds "text" just before "find".
+- {"op": "insert_after", "find": T, "text": T} adds "text" just after "find".
+T is a non-empty string without NUL characters.
+
+"find" must occur exactly once in the original text of that field of the parent skill, byte for byte, including spaces, punctuation and line breaks. Overlapping occurrences count. Nothing is trimmed or normalized. If it would occur more than once, make it longer.
+
+If the field is empty in the parent skill, the only allowed operation on it is "insert" with "at" "start" or "end", and your array may hold at most one edit for that field.
+
+The edits finally selected are applied together. Each is located in the original text, not in the result of another edit, and their order does not matter. All of them are rejected if, within one field:
+- two replaced or deleted stretches overlap;
+- two insertions fall at the same position;
+- an insertion falls inside a replaced or deleted stretch, or at either of its edges.
+
+Limits on the finally selected edits taken together: at most 4 edits, and the bytes removed (the "find" of each replace and delete) plus the bytes added (each "text") total at most 4096. A single edit over 4096 bytes is rejected. All byte counts are UTF-8.
+
+After editing, "content" must be non-empty and at most 16384 bytes; "applicability" and "counterexample" at most 4096 bytes each. No field may be left holding only whitespace.
+
+Example of the shape only; replace every value with real ones:
+[{"id":"edit-1","hypothesis":"Placeholder reason.","batch_ids":["BATCH-ID"],"support":[{"id":"run-example","digest":"0000000000000000000000000000000000000000000000000000000000000000"}],"counterexamples":[],"dependencies":[{"id":"run-example","digest":"0000000000000000000000000000000000000000000000000000000000000000"}],"edit":{"field":"content","operation":{"op":"replace","find":"old placeholder text","text":"new placeholder text"}}}]"#;
+
 pub async fn request_suggestions(
     port: Option<&dyn ModelPort>,
     request: ModelRequest,
@@ -371,7 +415,8 @@ pub async fn request_suggestions(
 
 /// [`request_suggestions`], with the one verdict that is no outcome and no error: `None`
 /// when the answer is complete and is not a suggestion list (it does not parse as one,
-/// or it holds more suggestions than the request allowed). The step records that exit
+/// it holds more suggestions than the request allowed, or one of them does not fit the
+/// parent skill or the source closure). The step records that exit
 /// as a class of its own, and writes no fact for it, as it never did.
 async fn suggestion_outcome(
     port: Option<&dyn ModelPort>,
@@ -420,10 +465,10 @@ async fn suggestion_outcome(
             return Ok(Some(SuggestionOutcome::Uncertain { dependency_ids }));
         }
     };
-    let Ok(suggestions) = serde_json::from_str::<Vec<EditSuggestion>>(&output) else {
+    let Ok(answered) = parse_model_suggestions(&output) else {
         return Ok(None);
     };
-    if suggestions.is_empty() {
+    if answered.is_empty() {
         return Ok(Some(SuggestionOutcome::NoChange {
             response_id,
             output,
@@ -431,10 +476,32 @@ async fn suggestion_outcome(
             receipt: execution_receipt,
         }));
     }
-    if suggestions.len() > request.max_suggestions || suggestions.len() > MAX_SUGGESTIONS {
+    if answered.len() > request.max_suggestions || answered.len() > MAX_SUGGESTIONS {
         return Ok(None);
     }
-    validate_suggestion_pool(batches, &suggestions)?;
+    // One answer belongs to one batch: its id prefixes the suggestion ids.
+    let [batch] = batches else {
+        return Err(Error::Invalid(
+            "suggestions are read for one reflection batch".into(),
+        ));
+    };
+    let parent: SkillSnapshot = request
+        .input
+        .iter()
+        .find(|part| part.label == "parent-skill")
+        .and_then(|part| serde_json::from_str(&part.content).ok())
+        .ok_or_else(|| Error::Invalid("model request has no parent skill".into()))?;
+    // Whatever these refuse is the answer's doing, never an error of the step.
+    let Ok(suggestions) = answered
+        .into_iter()
+        .map(|item| item.into_edit_suggestion(&batch.id, &parent))
+        .collect::<Result<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    if validate_suggestion_pool(batches, &suggestions).is_err() {
+        return Ok(None);
+    }
     Ok(Some(SuggestionOutcome::Suggestions {
         items: suggestions,
         response_id,
@@ -3092,7 +3159,16 @@ async fn run_optimization_step_inner(
         return Ok(OptimizationStepOutcome::NoChange { class });
     }
 
-    let per_batch_limit = MAX_SUGGESTIONS / reflection.batches.len();
+    // Without a ranking call the pool must already fit the final selection.
+    let pool_limit = if request.allow_rank_call {
+        MAX_SUGGESTIONS
+    } else {
+        MAX_FINAL_EDITS
+    };
+    let per_batch_limit = request
+        .model_context
+        .max_suggestions
+        .min(pool_limit / reflection.batches.len());
     let mut suggestions = Vec::new();
     for (index, batch) in reflection.batches.iter().enumerate() {
         let stage = call_stage(
@@ -3132,6 +3208,11 @@ async fn run_optimization_step_inner(
                     content: format!(
                         "max_suggestions={per_batch_limit};max_final_edits={MAX_FINAL_EDITS};preserve_all_sources_and_counterexamples=true"
                     ),
+                },
+                ModelInputPart {
+                    role: ModelInputRole::System,
+                    label: "output-contract".into(),
+                    content: OUTPUT_CONTRACT_V1.into(),
                 },
             ],
         )?;
@@ -3317,8 +3398,9 @@ async fn run_optimization_step_inner(
             &edit_batch,
             request.protected_ranges,
         ) {
-            Ok(compiled) => compiled,
-            Err(_) => {
+            // A skill with no body is no candidate, however validly it compiled.
+            Ok(compiled) if !compiled.output.content.is_empty() => compiled,
+            _ => {
                 let class = StepTerminalClass::EditCompileFailed;
                 commit_terminal(
                     journal,

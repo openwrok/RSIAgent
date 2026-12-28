@@ -1,7 +1,10 @@
 //! Actual management consumers, scoped program fixtures and real persistent costs.
 //! No external provider, OS isolation or real payment is claimed.
+#[path = "support/model_answer.rs"]
+mod model_answer;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
+
 use async_trait::async_trait;
 use evo_core::contract::{HostCapabilities, ImproverPatch, SkillSnapshot};
 use evo_core::evidence::{ExecutionAttestation, Purpose, SourceSelection, TaskOrigin};
@@ -984,7 +987,7 @@ fn fixture_suggestion(request: &ModelRequest) -> Result<String> {
         ),
         _ => return Err(Error::Invalid("unexpected fixture stage".into())),
     };
-    serde_json::to_string(&vec![EditSuggestion {
+    let suggestion = EditSuggestion {
         id: id.into(),
         hypothesis: "bounded fixture hypothesis".into(),
         batch_ids: vec![batch.into()],
@@ -1005,8 +1008,8 @@ fn fixture_suggestion(request: &ModelRequest) -> Result<String> {
                 text: " [fixture]".into(),
             },
         },
-    }])
-    .map_err(|_| Error::Internal)
+    };
+    Ok(crate::model_answer::model_answer(request, &[suggestion]))
 }
 struct PaidFixture {
     _dir: tempfile::TempDir,
