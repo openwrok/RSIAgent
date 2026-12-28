@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rsiagent.local/schemas/rsia.cluster_pool.v1.json",
+  "title": "RSIAgent task cluster pool (rsia.cluster_pool.v1)",
+  "description": "Closed pool file format (plan2:AM-44). Byte limits and cross-field rules are checked by the validator.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "pool_id",
+    "kind",
+    "clusters"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.cluster_pool.v1"
+    },
+    "pool_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "kind": {
+      "enum": [
+        "dev",
+        "holdout"
+      ]
+    },
+    "clusters": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "cluster_id",
+          "repo_url",
+          "base_commit",
+          "parent_template",
+          "source",
+          "exposure_status",
+          "content_sha256",
+          "dedup_group",
+          "subtasks"
+        ],
+        "properties": {
+          "cluster_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "repo_url": {
+            "type": "string",
+            "minLength": 1
+          },
+          "base_commit": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "parent_template": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "exposure_status": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "content_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "dedup_group": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "subtasks": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        }
+      }
+    }
+  }
+}

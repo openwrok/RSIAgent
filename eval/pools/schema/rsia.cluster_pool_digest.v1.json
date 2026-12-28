@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rsiagent.local/schemas/rsia.cluster_pool_digest.v1.json",
+  "title": "RSIAgent public pool digest (rsia.cluster_pool_digest.v1)",
+  "description": "Closed public digest file of a task pool (plan2:D-80).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "pool_id",
+    "pool_sha256",
+    "tasks"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rsia.cluster_pool_digest.v1"
+    },
+    "pool_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "pool_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "tasks": {
+      "type": "array",
+      "minItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "cluster_id",
+          "subtask_id",
+          "prompt_sha256",
+          "solution_sha256",
+          "hidden_tests_sha256"
+        ],
+        "properties": {
+          "cluster_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "subtask_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "prompt_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "solution_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "hidden_tests_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    }
+  }
+}
