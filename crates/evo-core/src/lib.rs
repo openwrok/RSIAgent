@@ -22,6 +22,7 @@ pub mod optimization;
 pub mod prepare_contract;
 pub mod replay;
 pub mod replay_economics;
+pub mod routing;
 pub mod sequential;
 pub mod skill_edit;
 pub mod strategy;
