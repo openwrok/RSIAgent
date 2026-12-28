@@ -117,9 +117,9 @@ NODE_SOURCES = tuple(path for path in FRONTEND_PATHS if path.endswith(".mjs"))
 HUB_TESTS = tuple(path for path in FRONTEND_PATHS if path.startswith("frontend/hub/tests/") and path.endswith(".test.mjs"))
 WORKFLOW = (
     "name: Non-Rust delivery\non:\n  push:\n    branches: [main]\n    paths: ['frontend/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  pull_request:\n    paths: ['frontend/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  frontend:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    env:\n      PYTHONOPTIMIZE: '0'\n      PYTHONDONTWRITEBYTECODE: '1'\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065\n        with:\n          python-version: '3.12'\n      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38\n        with:\n          node-version: '26.10.0'\n          package-manager-cache: false\n      - name: Non-Rust commands and complete console receipt\n        run: python3 -B scripts/non_rust_delivery.py\n"
-    # macOS ships zsh, so this job downloads nothing to get it; it runs one file.
+    # Every pull request runs zsh on Linux; the macOS job only runs when started by hand.
     "  zsh-round-trip:\n"
-    "    runs-on: macos-15-intel\n"
+    "    runs-on: ubuntu-24.04\n"
     "    timeout-minutes: 10\n"
     "    env:\n"
     "      RSIA_REQUIRE_ZSH: '1'\n"
@@ -129,8 +129,32 @@ WORKFLOW = (
     "        with:\n"
     "          node-version: '26.10.0'\n"
     "          package-manager-cache: false\n"
-    "      - name: zsh version\n"
-    "        run: zsh --version\n"
+    "      - name: zsh from the Ubuntu archive\n"
+    "        run: |\n"
+    "          sudo apt-get -o Acquire::Retries=3 update\n"
+    "          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends zsh\n"
+    "          dpkg-query -W zsh zsh-common\n"
+    "          zsh --version | grep -E '^zsh 5\\.9 '\n"
+    "      - name: Rendered commands under the system shells\n"
+    "        run: node --test frontend/hub/tests/render.test.mjs\n"
+    "  macos-system-shells-manual:\n"
+    "    if: github.event_name == 'workflow_dispatch'\n"
+    "    runs-on: macos-15\n"
+    "    timeout-minutes: 10\n"
+    "    env:\n"
+    "      RSIA_REQUIRE_ZSH: '1'\n"
+    "    steps:\n"
+    "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n"
+    "      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38\n"
+    "        with:\n"
+    "          node-version: '26.10.0'\n"
+    "          package-manager-cache: false\n"
+    "      - name: System shell versions\n"
+    "        run: |\n"
+    "          sw_vers\n"
+    "          command -v zsh bash\n"
+    "          zsh --version\n"
+    "          bash --version | head -1\n"
     "      - name: Rendered commands under the system shells\n"
     "        run: node --test frontend/hub/tests/render.test.mjs\n"
 )
@@ -250,9 +274,16 @@ def declaration():
         "python_version": "3.12",
         "zsh_job": {
             "job": "zsh-round-trip",
-            "runs_on": "macos-15-intel",
+            "runs_on": "ubuntu-24.04",
+            "zsh_source": "Ubuntu archive package zsh, apt-get, version asserted 5.9",
             "command": ["node", "--test", "frontend/hub/tests/render.test.mjs"],
             "evidence": "that job's own log, with the zsh version; not part of the frontend receipt",
+        },
+        "macos_manual_job": {
+            "job": "macos-system-shells-manual",
+            "runs_on": "macos-15",
+            "trigger": "workflow_dispatch only",
+            "evidence": "none on pull requests",
         },
         "groups": {
             "frontend": {"paths": list(FRONTEND_PATHS), "command_ids": [name for name, _ in commands() if name.startswith("node-")]},
