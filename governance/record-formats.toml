@@ -406,7 +406,7 @@ anchor = "plan2:P2-1"
 
 [[not_a_format_added]]
 name = "rsia.model_routing_policy.v1"
-reason = "instance configuration held in the model routing tables, not a record node"
+reason = "content of model_routing_policies table rows and preimage of the policy digest, not an object node; the migration guard and the time column registration cover the table"
 anchor = "plan2:AM-29"
 
 [[not_a_format_added]]
@@ -506,6 +506,17 @@ capacity = "external_services"
 counted_as = "rsia.registered_external_provider.v3"
 cleanup = "keep_metadata"
 occurrence_time = ""
+[format.named_only]
+reason = "the record type and its checks exist; nothing writes it and the host reader refuses it"
+anchor = "plan2:D-113"
+pattern = 'rsia\.registered_formal_host\.v3|\bHOST_SCHEMA_V3\b|\bRegisteredFormalHostV3\b'
+[format.named_only.sites]
+"crates/evo-engine/src/formal_authority.rs::const HOST_SCHEMA_V3" = 1
+"crates/evo-engine/src/formal_authority.rs::impl RegisteredFormalHostV3" = 1
+"crates/evo-engine/src/formal_authority.rs::recompute_id" = 1
+"crates/evo-engine/src/formal_authority.rs::struct RegisteredFormalHostV3" = 1
+"crates/evo-engine/src/formal_authority.rs::validate_content" = 1
+"crates/evo-engine/src/formal_authority.rs::validate_serving_host" = 1
 
 [[format]]
 schema = "rsia.host_certification.v1"

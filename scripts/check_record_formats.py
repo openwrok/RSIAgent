@@ -5,7 +5,10 @@ A format named in production source has landed. A landed `stored` format must be
 registered in four places: the revocation cleanup list, the dependency list, a
 capacity bound and the restore script; its `occurrence_time` must agree with
 OCCURRENCE_TIME_COLUMNS. A format the register does not name yet is only listed
-as pending. A quoted `rsia.*.vN` name that is neither a format nor listed under
+as pending. A stored format the source names while nothing writes or reads it may
+carry `named_only`, which lists every line that mentions it: a mention in one of
+the four places, or any other added or removed one, fails. `--forbid-named-only`
+fails while any format carries it. A quoted `rsia.*.vN` name that is neither a format nor listed under
 `not_a_format` or `not_a_format_added` fails, so a new stored format cannot go
 unregistered. `not_a_format` is the frozen list of older names; a later name goes to
 `not_a_format_added` with a reason and a plan2 anchor.
@@ -36,11 +39,12 @@ RESTORE = "scripts/restore_backup.py"
 
 CLASSES = ("stored", "digest_input", "nested")
 CLEANUPS = ("redact", "keep_metadata", "redact_fields")
-KEYS = {"schema", "kind", "class", "owner", "capacity", "counted_as", "cleanup", "fields", "occurrence_time"}
+KEYS = {"schema", "kind", "class", "owner", "capacity", "counted_as", "cleanup", "fields", "occurrence_time", "named_only"}
 # The names older than the register: their number and the SHA-256 of them, sorted, one a line.
 BASELINE_COUNT = 378
 BASELINE_SHA256 = "2ac66289eaf1351c180185892c23e2291cf3abf2cfa1b94f29d77c0ddadc822b"
 ADDED_KEYS = ("name", "reason", "anchor")
+NAMED_KEYS = ("reason", "anchor", "pattern", "sites")
 ANCHOR = re.compile(r"plan2:[A-Z][A-Z0-9]*-[0-9]+")
 UNITS = {"ms": "UnixMillis", "s": "UnixSeconds"}
 # The serving identity places (plan2:D-113): 1-16 come from the search, the rest from reading.
@@ -250,6 +254,39 @@ def check_stored(tree: Tree, f: dict, constants, times) -> list[str]:
     return problems
 
 
+def check_named_only(tree: Tree, f: dict, literals, constants) -> list[str]:
+    """A stored format the source names but nothing writes or reads yet."""
+    schema, entry = f["schema"], f["named_only"]
+    if f["class"] != "stored" or not isinstance(entry, dict):
+        return [f"{schema}: named_only is a table and goes only with class = stored"]
+    problems = []
+    if set(entry) - set(NAMED_KEYS):
+        problems.append(f"{schema}: named_only has unknown keys {sorted(set(entry) - set(NAMED_KEYS))}")
+    if not str(entry.get("reason", "")).strip():
+        problems.append(f"{schema}: named_only needs a reason")
+    if not ANCHOR.fullmatch(str(entry.get("anchor", ""))):
+        problems.append(f"{schema}: named_only needs an anchor such as plan2:D-81")
+    if schema not in literals:
+        return problems + [f"{schema}: named_only, but nothing in the source names it; it is pending, remove named_only"]
+    pattern = re.compile(str(entry.get("pattern", "")))
+    needles = [f'"{schema}"'] + [n for n, values in constants.items() if values == {schema}]
+    if not entry.get("pattern") or any(not pattern.search(n) for n in needles):
+        return problems + [f"{schema}: the named_only pattern must match the name and each constant that holds it"]
+    found = sites(tree, {"id": schema, "pattern": entry["pattern"], "files": SOURCES})
+    listed = entry.get("sites", {})
+    places = {CLEANUP, OCCURRENCE, RESTORE, CAPACITY_COUNT}
+    landed = " it has landed: remove named_only and complete the four registrations in the same change (plan2:D-81)"
+    for site in sorted(set(found) | set(listed)):
+        if site.partition("::")[0] in places or site == f"{DEPENDENCY}::supported_node_schema":
+            problems.append(f"{schema}: named only, yet named in the registration place {site};" + landed)
+        elif found.get(site, 0) != listed.get(site, 0):
+            problems.append(
+                f"{schema}: named only, yet {site} has {found.get(site, 0)} matching lines, {listed.get(site, 0)} listed;"
+                " if this change writes or reads the format," + landed
+            )
+    return problems
+
+
 def sites(tree: Tree, inventory: dict) -> dict[str, int]:
     """`path::item` -> number of matching lines."""
     pattern = re.compile(inventory["pattern"])
@@ -325,6 +362,10 @@ def check(root: Path) -> tuple[list[str], dict[str, list[str]]]:
     times = occurrence_entries(tree, constants)
     for f in formats:
         landed = f["schema"] in literals
+        if "named_only" in f:
+            status.setdefault("named_only", []).append(f["schema"])
+            problems += check_named_only(tree, f, literals, constants)
+            continue
         status["landed" if landed else "pending"].append(f["schema"])
         if landed and f["class"] == "stored":
             problems += check_stored(tree, f, constants, times)
@@ -337,6 +378,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--repo-root", type=Path, default=Path("."))
     parser.add_argument("--list", action="store_true", help="print the inventory sites the source holds")
+    parser.add_argument("--forbid-named-only", action="store_true", help="fail if any format carries named_only")
     args = parser.parse_args(argv)
     try:
         if args.list:
@@ -350,6 +392,8 @@ def main(argv: list[str] | None = None) -> int:
     except (Refused, tomllib.TOMLDecodeError, re.error, KeyError, TypeError) as error:
         print(f"record formats: {error}", file=sys.stderr)
         return 1
+    if args.forbid_named_only:
+        problems += [f"{s}: still named only, and --forbid-named-only is set" for s in status.get("named_only", [])]
     for problem in problems:
         print(problem, file=sys.stderr)
     if problems:
@@ -358,7 +402,8 @@ def main(argv: list[str] | None = None) -> int:
     for place in sorted(places, key=lambda p: p["n"]):
         if place["n"] > 16:
             print(f"serving identity place {place['n']}, found by reading: {place['fn']}")
-    print(f"record formats ok: {len(status['landed'])} in the source, {len(status['pending'])} pending")
+    print(f"record formats ok: {len(status['landed'])} in the source, {len(status['pending'])} pending,"
+          f" named only: {', '.join(status.get('named_only', [])) or 'none'}")
     return 0
 
 

@@ -1,7 +1,9 @@
 """Tests for scripts/check_record_formats.py on a small made-up source tree."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+import io
 import sys
 import hashlib
 import tempfile
@@ -105,6 +107,48 @@ FILES = {
     "scripts/restore_backup.py": 'KNOWN = ("rsia.thing.v1",)\n',
 }
 
+# A stored format the source names but nothing writes or reads yet.
+NAMED = "rsia.named.v1"
+NAMED_SOURCE = """pub const NAMED_SCHEMA: &str = "rsia.named.v1";
+
+pub struct NamedHost {}
+
+fn validate_content() {
+    check(NAMED_SCHEMA);
+}
+"""
+NAMED_FILE = "crates/evo-engine/src/named.rs"
+NAMED_SITES = {
+    f"{NAMED_FILE}::const NAMED_SCHEMA": 1,
+    f"{NAMED_FILE}::struct NamedHost": 1,
+    f"{NAMED_FILE}::validate_content": 1,
+}
+NAMED_FORMAT = """
+[[format]]
+schema = "rsia.named.v1"
+kind = "artifact"
+class = "stored"
+capacity = "things"
+counted_as = "rsia.thing.v1"
+cleanup = "keep_metadata"
+occurrence_time = ""
+"""
+NAMED_ONLY = """[format.named_only]
+reason = "the record type exists; nothing writes or reads it"
+anchor = "plan2:D-113"
+pattern = 'rsia\\.named\\.v1|\\bNAMED_SCHEMA\\b|\\bNamedHost\\b'
+[format.named_only.sites]
+""" + "".join(f'"{site}" = {count}\n' for site, count in NAMED_SITES.items())
+NAMED_FILES = {**FILES, "governance/record-formats.toml": REGISTER + NAMED_FORMAT + NAMED_ONLY, NAMED_FILE: NAMED_SOURCE}
+# (file, the line that opens an item, that item)
+REGISTRATION_PLACES = (
+    ("crates/evo-storage/src/lifecycle.rs", "async fn cleanup_node_content() {\n", "cleanup_node_content"),
+    ("crates/evo-storage/src/occurrence.rs", "OccurrenceTimeColumn] = &[\n", "const OCCURRENCE_TIME_COLUMNS"),
+    ("crates/evo-storage/src/capacity.rs", 'const C: &str = "rsia.thing.v1";\n', "const C"),
+    ("scripts/restore_backup.py", 'KNOWN = ("rsia.thing.v1",)\n', "top"),
+    ("crates/evo-engine/src/formal_authority.rs", "fn supported_node_schema() {\n", "supported_node_schema"),
+)
+
 
 class RecordFormatTests(unittest.TestCase):
     def run_check(self, **edits: tuple[str, str]) -> tuple[list[str], dict]:
@@ -113,16 +157,27 @@ class RecordFormatTests(unittest.TestCase):
             path = next(p for p in files if p.endswith(path.replace("__", "/")))
             self.assertIn(old, files[path])
             files[path] = files[path].replace(old, new, 1)
-        with tempfile.TemporaryDirectory() as temp:
-            for path, text in files.items():
-                (Path(temp) / path).parent.mkdir(parents=True, exist_ok=True)
-                (Path(temp) / path).write_text(text, encoding="utf-8")
-            with patch.multiple(crf, **BASELINE):
-                return crf.check(Path(temp))
+        return self.check_files(files)
 
     def refused(self, needle: str, path: str, old: str, new: str) -> None:
         problems, _ = self.run_check(**{path: (old, new)})
         self.assertTrue(any(needle in p for p in problems), problems)
+
+    def write(self, root: str, files: dict[str, str]) -> None:
+        for path, text in files.items():
+            (Path(root) / path).parent.mkdir(parents=True, exist_ok=True)
+            (Path(root) / path).write_text(text, encoding="utf-8")
+
+    def check_files(self, files: dict[str, str]) -> tuple[list[str], dict]:
+        with tempfile.TemporaryDirectory() as temp:
+            self.write(temp, files)
+            with patch.multiple(crf, **BASELINE):
+                return crf.check(Path(temp))
+
+    def named(self, path: str, old: str, new: str) -> list[str]:
+        """The problems of the named-only tree after one edit."""
+        self.assertIn(old, NAMED_FILES[path])
+        return self.check_files({**NAMED_FILES, path: NAMED_FILES[path].replace(old, new, 1)})[0]
 
     def test_a_fully_registered_format_passes_and_the_rest_are_pending(self) -> None:
         problems, status = self.run_check()
@@ -225,6 +280,76 @@ class RecordFormatTests(unittest.TestCase):
     def test_a_missing_register_part_fails_closed(self) -> None:
         with self.assertRaises(crf.Refused):
             self.run_check(**{"lifecycle.rs": ("cleanup_node_content", "renamed")})
+
+    def test_a_named_only_format_passes_and_is_listed(self) -> None:
+        problems, status = self.check_files(NAMED_FILES)
+        self.assertEqual(problems, [])
+        self.assertEqual(status["named_only"], [NAMED])
+        self.assertEqual(status["landed"], [NEW])
+        self.assertNotIn(NAMED, status["pending"])
+
+    def test_without_named_only_the_name_needs_all_the_registrations(self) -> None:
+        problems = self.named("governance/record-formats.toml", NAMED_ONLY, "")
+        self.assertEqual(len(problems), 4, problems)
+        for needle in ("keep_metadata part", "dependency list", "restore_backup.py", "occurrence_time must be"):
+            self.assertTrue(any(needle in p for p in problems), problems)
+
+    def test_named_only_refuses_any_registration_place_even_when_listed(self) -> None:
+        register = "governance/record-formats.toml"
+        for path, opening, item in REGISTRATION_PLACES:
+            with self.subTest(path):
+                mention = opening + "    NAMED_SCHEMA,\n"
+                files = {**NAMED_FILES, path: NAMED_FILES[path].replace(opening, mention, 1)}
+                self.assertNotEqual(files[path], NAMED_FILES[path])
+                needle = f"registration place {path}::{item}"
+                problems = self.check_files(files)[0]
+                self.assertTrue(any(needle in p for p in problems), problems)
+                files[register] += f'"{path}::{item}" = 1\n'
+                problems = self.check_files(files)[0]
+                self.assertTrue(any(needle in p for p in problems), problems)
+
+    def test_named_only_pins_every_other_mention(self) -> None:
+        for label, needle, old, new in (
+            ("a read branch", "deserialize has 1", "fn validate_content",
+             "fn deserialize() {\n    Some(NAMED_SCHEMA);\n}\nfn validate_content"),
+            ("a writer naming only the type", "write_host has 1", "fn validate_content",
+             "fn write_host(host: NamedHost) {}\nfn validate_content"),
+            ("a second line", "validate_content has 2", "check(NAMED_SCHEMA);",
+             "check(NAMED_SCHEMA);\n    check(NAMED_SCHEMA);"),
+            ("a line less", "validate_content has 0", "    check(NAMED_SCHEMA);\n", ""),
+        ):
+            with self.subTest(label):
+                problems = self.named(NAMED_FILE, old, new)
+                self.assertTrue(any(needle in p and "remove named_only" in p for p in problems), problems)
+
+    def test_named_only_needs_its_fields_a_name_and_a_full_pattern(self) -> None:
+        register = "governance/record-formats.toml"
+        for needle, old, new in (
+            ("goes only with class = stored", 'class = "stored"\ncapacity = "things"\ncounted_as = "rsia.thing.v1"\n'
+             'cleanup = "keep_metadata"', 'class = "digest_input"\ncapacity = "things"\ncounted_as = "rsia.thing.v1"\n'
+             'cleanup = "keep_metadata"'),
+            ("needs a reason", 'reason = "the record type exists; nothing writes or reads it"\n', ""),
+            ("needs an anchor", '"plan2:D-113"', '"later"'),
+            ("unknown keys ['extra']", 'anchor = "plan2:D-113"', 'anchor = "plan2:D-113"\nextra = 1'),
+            ("must match the name", "rsia\\.named\\.v1|", ""),
+            ("must match the name", "|\\bNAMED_SCHEMA\\b", ""),
+        ):
+            with self.subTest(needle=needle, old=old):
+                problems = self.named(register, old, new)
+                self.assertTrue(any(needle in p for p in problems), problems)
+        unnamed = {p: t for p, t in NAMED_FILES.items() if p != NAMED_FILE}
+        problems = self.check_files(unnamed)[0]
+        self.assertTrue(any("it is pending, remove named_only" in p for p in problems), problems)
+
+    def test_forbid_named_only_refuses_a_list_that_is_not_empty(self) -> None:
+        for files, expected in ((NAMED_FILES, 1), (FILES, 0)):
+            with self.subTest(expected), tempfile.TemporaryDirectory() as temp:
+                self.write(temp, files)
+                out, err = io.StringIO(), io.StringIO()
+                with patch.multiple(crf, **BASELINE), redirect_stdout(out), redirect_stderr(err):
+                    self.assertEqual(crf.main(["--repo-root", temp]), 0)
+                    self.assertEqual(crf.main(["--repo-root", temp, "--forbid-named-only"]), expected)
+                self.assertEqual(NAMED in err.getvalue(), expected == 1)
 
     def test_this_repository_passes(self) -> None:
         self.assertEqual(crf.check(Path(__file__).resolve().parents[1])[0], [])
