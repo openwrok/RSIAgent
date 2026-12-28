@@ -10,8 +10,8 @@ author differs, and it is never the owner.
 `check_commit` is the entry. It reads the manifest from the commit being
 checked, requires the working file to hold the same bytes and the owner to have
 approved them, and only then asks for the reviewer's comment. The order matters:
-the account asked is the one `review.reviewer` names, so `check` alone does not
-say who the reviewer is. A caller treats `owner_approval.ApprovalError` as a
+the account asked is the one `review.reviewer` names, so the comment check alone
+does not say who the reviewer is, and it is private to this module. A caller treats `owner_approval.ApprovalError` as a
 refusal too; it is raised, among other cases, when a commit cannot be found.
 """
 from __future__ import annotations
@@ -35,9 +35,15 @@ def _no_duplicates(pairs: list[tuple[str, object]]) -> dict:
     return dict(pairs)
 
 
+def _no_constant(name: str) -> object:
+    raise ManifestError(f"{name} is not a JSON number")
+
+
 def parse_json(raw: bytes) -> object:
     try:
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates)
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+    except ManifestError:
+        raise
     except (ValueError, RecursionError) as error:
         raise ManifestError("not valid JSON") from error
 
@@ -62,16 +68,19 @@ def check_commit(repo_root: Path, revision: str, working_bytes: bytes) -> str:
 
     Return the address of the reviewer's deciding comment, or refuse.
     """
-    listing = oa._git(repo_root, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}")
+    try:
+        listing = oa._git(repo_root, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}")
+    except ValueError as error:  # a NUL byte, for one, cannot be a process argument
+        raise ManifestError("the revision cannot be passed to git") from error
     commit = listing.decode("ascii").strip()
     raw = oa._git(repo_root, "cat-file", "blob", f"{commit}:{MANIFEST_PATH}")
     if raw != working_bytes:
         raise ManifestError(f"{MANIFEST_PATH} differs from the file at commit {commit}")
     oa.verify_file(repo_root, commit, MANIFEST_PATH)
-    return check(repo_root, parse_json(raw))
+    return _check(repo_root, parse_json(raw))
 
 
-def check(repo_root: Path, manifest: dict) -> str:
+def _check(repo_root: Path, manifest: dict) -> str:
     """Return the address of the reviewer's deciding comment, or refuse."""
     pinned = _pinned(manifest)
     reviewer = pinned[0].get("reviewer") if isinstance(pinned[0], dict) else None
