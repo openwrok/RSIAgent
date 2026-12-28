@@ -40,6 +40,7 @@ pub mod routed_transport;
 pub mod seeds;
 pub mod service;
 pub mod service_registration;
+pub mod stage_router;
 pub mod startup_gate;
 pub mod streaming_evaluator;
 pub mod trace_export;

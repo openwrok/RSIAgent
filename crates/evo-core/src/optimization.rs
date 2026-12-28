@@ -805,7 +805,7 @@ pub fn validate_suggestion_pool(
 /// label is part of the request's `cache_key_digest`, so a variant's label is
 /// frozen once issued; a new variant only adds a label and never changes an
 /// existing request's digest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelStage {
     ReflectFailure,
