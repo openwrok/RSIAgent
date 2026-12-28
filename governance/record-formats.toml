@@ -390,6 +390,16 @@ not_a_format = [
 # is only a digest input, and cite a plan2 anchor.
 
 [[not_a_format_added]]
+name = "rsia.cluster_pool_digest.v1"
+reason = "public digest file of a task pool, committed to the repository; not a stored record"
+anchor = "plan2:D-80"
+
+[[not_a_format_added]]
+name = "rsia.cluster_task.v1"
+reason = "description file of one code task in a pool; not a stored record"
+anchor = "plan2:D-80"
+
+[[not_a_format_added]]
 name = "rsia.funnel_registration.v1"
 reason = "registration file committed to the repository; not a stored record"
 anchor = "plan2:P2-1"
@@ -690,6 +700,10 @@ class = "digest_input"
 
 [[format]]
 schema = "rsia.routing_price_set.v1"
+class = "digest_input"
+
+[[format]]
+schema = "rsia.finding_key.v1"
 class = "digest_input"
 
 # The serving identity places (plan2:D-113), by the function that holds them.
