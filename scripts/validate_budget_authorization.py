@@ -2905,6 +2905,14 @@ def _git_blob(root: Path, commit: str, rel: str) -> bytes | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+def _absent_at(root: Path, commit: str, rel: str) -> bool:
+    """Whether the commit was listed and has no such path; a failed git call says nothing."""
+    if not commit or commit.startswith("-"):
+        return False
+    proc = _run_git(root, ["ls-tree", "--full-tree", "--name-only", commit, "--", rel])
+    return proc.returncode == 0 and not proc.stdout.strip()
+
+
 def _read_source(root: Path, rel: str, commit: str | None) -> bytes | None:
     """A source file under root. With a commit, the working tree must hold the committed bytes."""
     raw = _read_repo_file(root, rel)
@@ -3904,6 +3912,22 @@ def _t0_window_fault(t0: Mapping[str, Any] | None, now: datetime) -> str | None:
     return None
 
 
+def _t0_not_started(report: Mapping[str, Any]) -> bool:
+    """Whether a full scan at the head of main found no Gate 0 (B-01) authorization file at all.
+
+    gate0_t0 is null then, and the 14 days have not started. A null for any other reason does not count.
+    """
+    history = report.get("history") or {}
+    return (
+        report["valid"] is True
+        and history.get("commit_is_main_head") is True
+        and history.get("main_is_github_head") is True
+        and "gate0_t0" in report
+        and report["gate0_t0"] is None
+        and not any("B-01" in authorization_lines(entry["path"]) for entry in report["files"])
+    )
+
+
 def _never_approved_successors(
     groups: Mapping[Any, Sequence[tuple[str, Mapping[str, Any]]]],
     approval_codes: Mapping[str, set[str]],
@@ -4880,14 +4904,15 @@ def validate_files(
                     if supplement is not None:
                         blob = _git_blob(base_root, then_at, rel)
                         if blob != _read_repo_file(base_root, rel):
-                            errors.append(_error(
-                                "registration_late",
-                                f"{rel} was not in the repository when the authorization was committed; "
-                                "this cannot be cured in place" if blob is None else
-                                f"{rel} changed after the authorization was committed: "
-                                "it did not hold these bytes then",
-                                source=label,
-                            ))
+                            if blob is not None:
+                                message = (f"{rel} changed after the authorization was committed: "
+                                           "it did not hold these bytes then")
+                            elif _absent_at(base_root, then_at, rel):
+                                message = (f"{rel} was not in the repository when the authorization was committed; "
+                                           "this cannot be cured in place")
+                            else:
+                                message = f"{rel} could not be read at the commit of the authorization"
+                            errors.append(_error("registration_late", message, source=label))
                     # The file names an original B-14 registration, not its bytes: the scopes and
                     # budget it is checked against are those that came in with the authorization.
                     now = registrations.get(reg_id) if is_valid_registration_id(reg_id) else None
@@ -5438,9 +5463,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Also exit 1 unless the 14 days counted from T0 (gate0_t0 in the report) are still running: "
             "less than 14 days since its authorized_at_utc (exactly 14 is expired), or since the earliest "
-            "candidate where T0 is undetermined. A T0 that is not set passes; no usable candidate, a "
-            "candidate without a date, a future date or a report without gate0_t0 does not. The reason "
-            "goes to stderr; the report is unchanged. Needs --verify-git-commit."
+            "candidate where T0 is undetermined. A T0 that is not set passes, as does a valid report at "
+            "the head of main, GitHub's too, with no B-01 authorization file; no usable candidate, a "
+            "candidate without a date, a future date or any other report without gate0_t0 does not. The "
+            "reason goes to stderr; the report is unchanged. Needs --verify-git-commit and a full scan "
+            "(--repo-root without named files)."
         ),
     )
     parser.add_argument(
@@ -5487,6 +5514,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--main-ref requires --verify-git-commit")
     if args.require_t0_window and not args.verify_git_commit:
         parser.error("--require-t0-window requires --verify-git-commit")
+    if args.require_t0_window and args.files:
+        parser.error("--require-t0-window needs a full scan: --repo-root without named files")
     main_ref = args.main_ref if args.main_ref is not None else DEFAULT_MAIN_REF
 
     if not args.files and args.repo_root is None:
@@ -5552,7 +5581,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     print(json.dumps(report, indent=2, sort_keys=True))
     passed = report["valid"]
-    if args.require_t0_window:
+    if args.require_t0_window and not _t0_not_started(report):
         fault = _t0_window_fault(report.get("gate0_t0"), _utc_now())
         if fault is not None:
             print(f"--require-t0-window: {fault}", file=sys.stderr)

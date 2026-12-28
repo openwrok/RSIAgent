@@ -3928,6 +3928,29 @@ class CorrectionAndRerunTests(_LedgerCase):
                       "authorization was committed; this cannot be cured in place", messages)
         self.assertFalse([m for m in messages if "changed after" in m])
 
+    def test_a_registration_that_could_not_be_read_is_not_called_missing(self) -> None:
+        github = self.git_repo(None)
+        self.rerun_series()
+        self.commit()
+        then = self.git("rev-parse", "HEAD")
+        write_json(self.root / "note.json", {})
+        self.commit()
+        self.approve_all(github, self.FIRST, "eval/budget/budget-auth-a4-s2.json")
+        self.assert_accepted("--verify-git-commit")
+        rel = f"eval/registrations/{self.RERUN}.json"
+        run = vba._run_git
+        for name, listing_fails in (("show", False), ("show and listing", True)):
+            def broken(cwd: Path, args: list, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+                if list(args) == ["show", f"{then}:{rel}"] or (
+                    listing_fails and args[0] == "ls-tree" and then in args and rel in args
+                ):
+                    return subprocess.CompletedProcess(["git"], 128, b"", b"fatal")
+                return run(cwd, args, **kwargs)
+
+            with self.subTest(name), patch.object(vba, "_run_git", broken):
+                messages = self.late_messages(self.assert_rejected("registration_late", "--verify-git-commit"))
+                self.assertEqual(messages, [f"{rel} could not be read at the commit of the authorization"])
+
     def test_rerun_registration_is_committed_no_later_than_the_rerun(self) -> None:
         github = self.git_repo(None)
         self.rerun_series()
@@ -4151,6 +4174,111 @@ class EffectiveFileTests(_RepoCase):
                 self.assertEqual(caught.exception.code, 2)
                 self.assertIn(self.T0_WINDOW, stderr.getvalue())
         self.assertIn(self.T0_WINDOW, vba.build_arg_parser().format_help())
+
+    def usage_error(self, *args: str) -> str:
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+            vba.main(list(args))
+        self.assertEqual(caught.exception.code, 2)
+        return stderr.getvalue()
+
+    def test_t0_window_option_needs_a_full_scan(self) -> None:
+        github = self.gate0()
+        self.say(github, ("approve", self.G1), ("approve", self.G2))
+        named = str(self.root / self.G2)
+        for args in (["--repo-root", str(self.root), named], [named]):
+            with self.subTest(args=len(args)):
+                self.assertIn(f"{self.T0_WINDOW} needs a full scan",
+                              self.usage_error(*args, self.VERIFY, self.T0_WINDOW))
+        self.assertIn("full scan", vba.build_arg_parser().format_help())
+
+    def no_gate0(self) -> FakeGitHub:
+        """An approved B-05 file and no Gate 0 authorization at all."""
+        github = self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.records("reports/budget/B-05", [])
+        self.commit()
+        self.say(github, ("approve", self.FIRST))
+        return github
+
+    def assert_window_refused(self, *extra: str) -> dict:
+        code, report = self.window("2027-05-02T00:00:00Z", self.VERIFY, self.T0_WINDOW, *extra)
+        self.assertEqual(code, 1, report)
+        self.assertIsNone(report["gate0_t0"])
+        return report
+
+    def test_t0_window_without_a_gate0_file_has_not_started(self) -> None:
+        self.no_gate0()
+        plain_code, plain = self.scan(self.VERIFY)
+        self.assertEqual((plain_code, plain["gate0_t0"]), (0, None), plain)
+        self.assertEqual(self.window("2027-05-02T00:00:00Z", self.VERIFY, self.T0_WINDOW), (0, plain))
+
+    def test_t0_window_without_a_gate0_file_needs_a_valid_report(self) -> None:
+        github = self.no_gate0()
+        self.say(github)
+        report = self.assert_window_refused()
+        history = report["history"]
+        self.assertEqual(
+            (report["valid"], history["commit_is_main_head"], history["main_is_github_head"]),
+            (False, True, True),
+        )
+
+    def test_t0_window_without_a_gate0_file_needs_the_head_of_main(self) -> None:
+        self.no_gate0()
+        old = self.git("rev-parse", "HEAD")
+        write_json(self.root / "note.json", {})
+        self.commit()
+        report = self.assert_window_refused("--commit", old)
+        self.assertEqual((report["valid"], report["history"]["commit_is_main_head"]), (True, False))
+
+    def test_t0_window_without_a_gate0_file_needs_githubs_head(self) -> None:
+        github = self.no_gate0()
+        github.head = "f" * 40
+        report = self.assert_window_refused()
+        self.assertIs(report["history"]["main_is_github_head"], False)
+
+    def test_t0_not_started_needs_every_condition(self) -> None:
+        def report(**changes: object) -> dict:
+            history = {"commit_is_main_head": True, "main_is_github_head": True}
+            history.update({k: changes.pop(k) for k in list(changes) if k in history})
+            return {"valid": True, "gate0_t0": None, "history": history,
+                    "files": [{"path": self.FIRST}], **changes}
+
+        self.assertTrue(vba._t0_not_started(report()))
+        for name, changes in (
+            ("invalid", {"valid": False}),
+            ("not the head of main", {"commit_is_main_head": False}),
+            ("not GitHub's head", {"main_is_github_head": False}),
+            ("GitHub's head not read", {"main_is_github_head": None}),
+            ("no history", {"history": None}),
+            ("a T0", {"gate0_t0": {"status": "not_set"}}),
+            ("a B-01 file", {"files": [{"path": self.FIRST}, {"path": self.G1}]}),
+            ("a path that does not tell", {"files": [{"path": "elsewhere.json"}]}),
+        ):
+            with self.subTest(name):
+                self.assertFalse(vba._t0_not_started(report(**changes)))
+        without = report()
+        del without["gate0_t0"]
+        self.assertFalse(vba._t0_not_started(without))
+
+    def test_t0_window_refuses_a_b01_file_deleted_on_main(self) -> None:
+        github = self.no_gate0()
+        path = self.put(make_valid_doc("B-01"))
+        self.commit()
+        path.unlink()
+        self.commit()
+        self.say(github, ("approve", self.FIRST))
+        report = self.assert_window_refused()
+        self.assertIn("authorization_history_rewritten", self.codes(report))
+
+    def test_t0_window_refuses_a_b01_approval_that_is_not_on_main(self) -> None:
+        github = self.no_gate0()
+        github.comments.append(comment(
+            f"RSIA approve file {self.G1} commit {self.git('rev-parse', 'HEAD')} sha256 {HEX_A}",
+            9, "2027-07-09T00:00:00Z",
+        ))
+        report = self.assert_window_refused()
+        self.assertFalse(report["valid"])
 
     # T0 ----------------------------------------------------------------
     G1 = "eval/gate0/g0-20270115-a/budget-auth-gate0-g0-20270115-a.json"
@@ -5056,6 +5184,41 @@ class SupersededToleranceTests(_LedgerCase):
                     results, list(docs.items()), {}, {"old", "new"}, [], approvals_read=False, usage={},
                     low_limits=set(), supplemented={"new": docs["old"]["registration_id"]})
                 self.assertEqual(results[1]["valid"], copied)
+
+    def test_a_malformed_registration_budget_is_never_set_aside(self) -> None:
+        for name, change, code_name in (
+            ("malformed", {"note": 1}, "registration_budget_invalid"),
+            ("differs", {"per_group_micros": 23_999_999}, "registration_budget_mismatch"),
+        ):
+            with self.subTest(name):
+                cases = CorrectionAndRerunTests("test_correction_faults")
+                cases.setUp()
+                self.addCleanup(cases.doCleanups)
+                github = cases.git_repo(None)
+                first = cases.first()
+                path = cases.root / f"eval/registrations/{cases.REG}.json"
+                body = json.loads(path.read_text())
+                body["budget"].update(change)
+                write_jcs(path, body)
+                cases.commit()
+                cases.reading(first, cases.roots(), settled=0, open_reserve=0)
+                cases.register("a4-b", "a4b")
+                second = cases.put(cases.renew(first, "B-14", 2, settled=0, registration_id="a4-b",
+                                               billing_scopes=scope_items(216_000_000, 34_000_000, "a4b")),
+                                   renewal=True)
+                cases.commit(self.T1)
+                rels = [p.relative_to(cases.root).as_posix() for p in (first, second)]
+                SupersededFileRepairTests.say(cases, github, ("revoke", rels[0]), ("approve", rels[1]))
+                code, report = cases.scan(self.VERIFY)
+                old = self.entry(report, rels[0])
+                self.assertIsNotNone(old["superseded_approval"], report)
+                if name == "differs":
+                    self.assertEqual(code, 0, report)
+                    self.assertEqual([f[:2] for f in self.listed(report)], [(rels[0], [code_name])])
+                else:
+                    self.assertEqual((code, report["valid"], old["valid"]), (1, False, False), report)
+                    self.assertEqual(error_codes(old["errors"]), {code_name})
+                    self.assertEqual(report["superseded_faults"], [])
 
     def test_a_row_recorded_too_low_and_made_up_can_be_told(self) -> None:
         github = self.git_repo(None)
