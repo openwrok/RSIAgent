@@ -355,7 +355,8 @@
         "plan2:RV-80",
         "plan2:D-121",
         "plan2:AM-57",
-        "plan2:D-120"
+        "plan2:D-120",
+        "plan2:AM-32"
       ],
       "args": [
         {
@@ -491,7 +492,15 @@
         },
         "event": {
           "network": false,
-          "x-note": "不覆盖 pi：n8-Q19"
+          "tool_pi": {
+            "on": "tool_result",
+            "after": "追加缓冲",
+            "check": "flush_threshold",
+            "reached": "联网写一批",
+            "not_reached": "照 event，不联网",
+            "calls_flush": false,
+            "turn_end_checkpoint": "不更新"
+          }
         },
         "compact": {
           "network": false,
@@ -627,6 +636,16 @@
           "control_chars": "按 JSON 转义，不另清除",
           "steps": [
             {
+              "step": "echo_strip",
+              "applies_to": "序列化之前每条事件的 content、command、path",
+              "rules": "n5-memory-manage-ops/vectors/echo-stripping.json（与服务端处理 ingest_trace 相同）",
+              "event_end": "该字段末尾",
+              "events_added_or_removed": false,
+              "span_and_gap_records": false,
+              "outcome_from": "本批事件，照旧",
+              "vectors": "vectors/trusted-trace.json#echo_cases"
+            },
+            {
               "step": "redact",
               "applies_to": "事件行",
               "rules_file": "governance/memory-tripwire.toml",
@@ -694,6 +713,22 @@
           "command",
           "content"
         ],
+        "keep_wrapped_bytes": {
+          "from": [
+            "<rsia_memory_context",
+            "<rsia_skill_context",
+            "<rsia_notice"
+          ],
+          "to": "同字段中往后最近的配对闭标签",
+          "close": [
+            "</rsia_memory_context>",
+            "</rsia_skill_context>",
+            "</rsia_notice>"
+          ],
+          "match": "逐字节相同，不认大小写与 NFKC 变体",
+          "no_close": "到字段末尾都不替换",
+          "applies_to": "所列字节不做根前缀替换，其余照换"
+        },
         "vectors": "vectors/path-normalization.json"
       },
       "payload_mismatch": {
@@ -1335,8 +1370,17 @@
         }
       ],
       "defaults": {
-        "default_local_single_tenant": "on",
-        "formal_multi_uid_isolated": "off"
+        "decided_when": "不带本开关启动时，开库之后、监听之前判一次",
+        "not_by": "guarantee_tier",
+        "on": "实例类型为 persistent_dev，且各命名空间里 rsia.registered_formal_host 三个版本的记录一条都没有，清除过的也算有",
+        "off": [
+          "有任何一条上述登记记录（含另一命名空间的，含清除后按原 schema 认出的）",
+          "ephemeral_eval",
+          "实例类型记录读不出",
+          "登记记录读不出"
+        ],
+        "x-note": "正式部署在写第一条登记之前启动的那次按 on",
+        "vectors": "vectors/findings-cli.json#notice_default_cases"
       },
       "when_off": "prepare 响应不带 notices 键",
       "scope": "indexed",
@@ -1436,6 +1480,15 @@
         ],
         "limit": 50,
         "short": "只提示，不改退出码"
+      },
+      "capacity_full": {
+        "when": "Event 或 Skill 计数到顶",
+        "same_output_also_states": [
+          "升级之后仍不接收新的 run",
+          "到顶的是哪一项",
+          "腾出的办法；没有办法的，写换新实例"
+        ],
+        "effect": "仅作提示：照常继续，退出码照旧，也不列入要人确认的项"
       },
       "snapshot": {
         "dir": "<data-dir>/backups/<name>/",

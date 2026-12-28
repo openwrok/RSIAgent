@@ -3,8 +3,8 @@
   "scope_note": "标 extra 的文件只是草稿，本次不冻结",
   "source": {
     "spec_sha256": [
-      "21616345bede5a9bf3cd8189efd348c0fe17c645e84853bd3a9cc6be8122650f",
-      "8c2f52ff6c61dea925fc2a14c075bd55add90323346b3e812d6c4ec4bc31aa52"
+      "793fa2e7d53ccd52f8a9b826bd40c0de52c0c7a940a203f7329b7b808f60315f",
+      "9e798e562952a8dfb11630aba8d273ecde1a62fde2c903ce6d78c5e0e3611aae"
     ],
     "code_baseline": "df5fc783d9df03d0ef5385b7b27ff0e0de2e5af6"
   },
@@ -12,7 +12,7 @@
     {
       "id": "N7-findings-kinds",
       "path": "findings-kinds.json",
-      "sha256": "3b34bc78135cb05c53cd19e761a7e57f57b574a99ec3c7b3adc59577824d751c",
+      "sha256": "874c022350ec914ddd99afe151fc0f6339ae73711d74df1186f4f19c5d75c2ac",
       "anchors": [
         "plan2:AM-54",
         "plan2:D-95",
@@ -321,7 +321,7 @@
     {
       "id": "N7-s-view.findings.list.response",
       "path": "schemas/view.findings.list.response.schema.json",
-      "sha256": "68323e0bfc5fbcbc1562b7e76d9b7ba18f946a966c72075de08ca8714e6675b5",
+      "sha256": "842b6acca9142cd179476e65a462a5d85ca733fbc099f82aae6b6c95632d2d03",
       "anchors": [
         "plan2:AM-54",
         "plan2:D-95",
@@ -482,7 +482,7 @@
     {
       "id": "N7-s-view.releases.chain.response",
       "path": "schemas/view.releases.chain.response.schema.json",
-      "sha256": "8709cb3953395af70115c67cafc802495d202c368ee60a418bb527391bf7542a",
+      "sha256": "aaf97b3438dff38a365743ee4a7cb5f86a9875ca3855370b8f95ed440258849c",
       "anchors": [
         "plan2:AM-27",
         "plan2:D-69",
@@ -597,7 +597,7 @@
     {
       "id": "N7-v-finding-key",
       "path": "vectors/finding-key.json",
-      "sha256": "b6e2a0ca2baa40fe9fba24e9fc97c09149eb04b2cdff132f06078526f3facfa2",
+      "sha256": "70b0cd62ed73b98e81a0995c20cd43b79be252e01110ed38e9dabf6944ab0f33",
       "anchors": [
         "plan2:AM-54",
         "plan2:D-95",
@@ -612,13 +612,16 @@
     {
       "id": "N7-v-findings-selection",
       "path": "vectors/findings-selection.json",
-      "sha256": "c7d954bc4384b34ee09df07db659988d8f35462e22b4372d39f5bf6bc26096f7",
+      "sha256": "eb34b553a82e7c9081496055528e37bafa7bb9c36b242d436ca335645cee5bd7",
       "anchors": [
         "plan2:D-111",
         "plan2:RV-11",
         "plan2:RV-19",
         "plan2:H3-01",
-        "plan2:H3-06"
+        "plan2:H3-06",
+        "plan2:AM-54",
+        "plan2:D-95",
+        "plan2:H3-02"
       ],
       "target_path": "conformance-vectors/phase2/views/vectors/findings-selection.json",
       "status": "candidate",
@@ -717,6 +720,11 @@
       "id": "N7-findings-queries",
       "reason": "观察哨各检查项的查询语句本包不收，只收读法与索引名（findings-kinds.json）。它不属 plan2:P0-9 的关闭判据：判据没有列它，plan2:H3-03 核的是实现所写语句合不合读法。规范另有一处提到语句会随 plan2:P0-9 写进正文，现正文没有；这处不一致留待下一版处理，正文不改。语句由承接 plan2:H-3 的实现 PR 给出，合入前定，随 plan2:H3-03 验收。",
       "blocked_by": "任务 plan2:H-3；验收 plan2:H3-03"
+    },
+    {
+      "id": "N7-P6",
+      "reason": "view.releases.chain 的 dev_channel 标注形态未给出（OQ-32）",
+      "blocked_by": "任务 plan2:A-3；验收 plan2:A3-11"
     }
   ],
   "open_questions": [
@@ -1046,7 +1054,7 @@
         "沿用既有上限名",
         "用计数列名"
       ],
-      "handled_as": "五个 limit_name 取值",
+      "handled_as": "六个 limit_name 取值",
       "resolution": "determined"
     },
     {
@@ -1166,8 +1174,8 @@
         "含",
         "不含"
       ],
-      "handled_as": "不写含界标记",
-      "resolution": "not_frozen"
+      "handled_as": "含界",
+      "resolution": "determined"
     },
     {
       "id": "OQ-06b",
@@ -1223,6 +1231,20 @@
       ],
       "handled_as": "重开沿用同一作业，finding_key 不变，旧确认仍适用",
       "resolution": "determined"
+    },
+    {
+      "id": "OQ-32",
+      "anchors": [
+        "plan2:D-94",
+        "plan2:A3-11"
+      ],
+      "question": "view.releases.chain 的 dev_channel 标注形态未给出：放哪些字段、没有启用时怎么写、挂在顶层还是 pointer 之内",
+      "readings": [
+        "仿 memory_policy_enablement 挂在顶层",
+        "挂在 pointer 之内"
+      ],
+      "handled_as": "应答结构暂不含该键；定下之前不得据本结构实现或验收 plan2:A3-11 的这一小项",
+      "resolution": "not_frozen"
     }
   ]
 }

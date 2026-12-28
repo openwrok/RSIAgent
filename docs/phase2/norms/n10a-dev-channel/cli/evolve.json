@@ -68,7 +68,18 @@
         "timeout_exit": 5,
         "job_cancelled_on_timeout": false,
         "resume": "同一组参数重跑",
-        "exit_4": false
+        "exit_4": false,
+        "on_409": {
+          "action": "continue",
+          "counted_in_total": true
+        },
+        "on_connection_failure": {
+          "action": "continue",
+          "counted_in_total": true
+        },
+        "on_other_error": {
+          "action": "stop"
+        }
       },
       "request_key_source": {
         "from": "payload",
@@ -212,9 +223,19 @@
       "poll": {
         "interval_ms": 2000,
         "total_ms": 1800000,
+        "timeout_exit": 5,
+        "job_cancelled_on_timeout": false,
+        "resume": "同一 --cycle-key 重跑",
         "on_409": {
           "action": "continue",
           "counted_in_total": true
+        },
+        "on_connection_failure": {
+          "action": "continue",
+          "counted_in_total": true
+        },
+        "on_other_error": {
+          "action": "stop"
         }
       },
       "stdout_schema": "schemas/evolve-cycle-result.v1.schema.json",
