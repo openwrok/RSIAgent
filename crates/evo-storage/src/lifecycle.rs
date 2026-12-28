@@ -4486,7 +4486,11 @@ async fn cleanup_node_content(
         // management job (for exploration.start the whole world and its run
         // closure). It is content derived from sources and is redacted; the
         // preserved job above keeps the id of the redacted input.
-        ("artifact", "rsia.management_private_input.v1", _) => true,
+        (
+            "artifact",
+            "rsia.management_private_input.v1" | "rsia.management_private_input.v2",
+            _,
+        ) => true,
         ("artifact", "rsia.monitoring.environment.v2", "tool_only_diagnostic") => true,
         _ => false,
     };
@@ -5056,8 +5060,8 @@ pub const PROTECTED_SCHEMA_VERSIONS: [&str; 11] = [
 ///   amount or a history that happened is not reversed by a deletion), so a backup
 ///   that predates one of them is behind the anchor.
 ///
-/// `rsia.management_private_input.v1` is deliberately absent: it is the request
-/// payload, not an action or an account. So is the mutable scope index
+/// `rsia.management_private_input.v1` and `rsia.management_private_input.v2` are
+/// deliberately absent: they are request payloads, not actions or accounts. So is the mutable scope index
 /// `rsia.monitoring.consolidation_scope.v1`: each of its `claim_ids` is written in
 /// the transaction of its (protected) claim and its `invalidated_by` only in the
 /// transaction of the (protected) drift record, so what it decides is compared
