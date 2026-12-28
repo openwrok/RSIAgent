@@ -26,10 +26,11 @@ use evo_engine::optimization::{
     BundleCompileContext, DevRunner, DevelopmentManifest, DevelopmentRunReport,
     DevelopmentRunRequest, DevelopmentTask, OUTPUT_CONTRACT_V1, OptimizationStepOutcome,
     OptimizationStepRequest, StageFact, StageFactKind, run_optimization_step,
+    run_optimization_step_with_stage_models,
 };
 use evo_storage::Store;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use trusted_compiler_inputs::StoreOptimizationJournal;
 
@@ -362,6 +363,15 @@ impl World {
 
     /// Runs the step once on its own store and returns the facts it journalled.
     async fn run(&self, model: &Scripted) -> (OptimizationStepOutcome, Vec<StageFact>) {
+        self.run_with(model, None).await
+    }
+
+    /// `run`, through the per-stage entry when a table is given.
+    async fn run_with(
+        &self,
+        model: &Scripted,
+        stages: Option<&BTreeMap<ModelStage, (String, String)>>,
+    ) -> (OptimizationStepOutcome, Vec<StageFact>) {
         use evo_engine::evidence::{
             StoredRunRecord, StoredTraceAuthority, store_source_selection, store_trace_authority,
         };
@@ -401,13 +411,27 @@ impl World {
         let worker = Context::new(NAMESPACE, "worker", Role::Worker).unwrap();
         let journal =
             StoreOptimizationJournal::new(store.clone(), worker.clone(), "worker").unwrap();
-        let outcome = run_optimization_step(
-            Some(model),
-            Some(&PassingRunner),
-            Some(&journal),
-            self.request(),
-        )
-        .await
+        let outcome = match stages {
+            None => {
+                run_optimization_step(
+                    Some(model),
+                    Some(&PassingRunner),
+                    Some(&journal),
+                    self.request(),
+                )
+                .await
+            }
+            Some(stages) => {
+                run_optimization_step_with_stage_models(
+                    Some(model),
+                    Some(&PassingRunner),
+                    Some(&journal),
+                    self.request(),
+                    stages,
+                )
+                .await
+            }
+        }
         .unwrap();
         let mut session = store.session().await.unwrap();
         let facts: Vec<Value> = session.list(&worker, "artifact").await.unwrap();
@@ -933,4 +957,157 @@ fn every_operation_locates_its_bytes_and_passes_the_compiler() {
             Err(Error::Invalid(_))
         ));
     }
+}
+
+// ---------------------------------------------------------------------------
+// One service model per stage
+// ---------------------------------------------------------------------------
+
+fn stage_table(stages: &[ModelStage]) -> BTreeMap<ModelStage, (String, String)> {
+    stages
+        .iter()
+        .map(|stage| {
+            (
+                *stage,
+                (
+                    hash(format!("model-{stage:?}").as_bytes()),
+                    hash(format!("sampling-{stage:?}").as_bytes()),
+                ),
+            )
+        })
+        .collect()
+}
+
+const REFLECTIONS: [ModelStage; 2] = [ModelStage::ReflectFailure, ModelStage::ReflectSuccess];
+
+/// Five suggestions for one batch, and the first of the pool when asked to rank.
+fn five_then_rank() -> Scripted {
+    Scripted::new(|request, _| {
+        if request.stage == ModelStage::Rank {
+            let pool: Vec<Value> = serde_json::from_str(&request.input[2].content).unwrap();
+            return json!([pool[0]["id"]]).to_string();
+        }
+        let items: Vec<Value> = (0..5)
+            .map(|index| {
+                suggestion(
+                    &format!("edit-{index}"),
+                    "run-failure",
+                    "content",
+                    json!({"op": "insert", "at": "end", "text": format!("{index}")}),
+                )
+            })
+            .collect();
+        Value::Array(items).to_string()
+    })
+}
+
+fn ranking_world() -> World {
+    let mut world = World::new(skill(PARENT), 1);
+    world.max_suggestions = 8;
+    world.allow_rank_call = true;
+    world
+}
+
+fn prepared_step(facts: &[StageFact]) -> &StageFact {
+    facts
+        .iter()
+        .find(|fact| fact.kind == StageFactKind::StepPrepared)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn each_call_is_frozen_with_the_models_of_its_own_stage() {
+    let stages = stage_table(&[
+        ModelStage::ReflectFailure,
+        ModelStage::ReflectSuccess,
+        ModelStage::Rank,
+    ]);
+    let model = five_then_rank();
+    let (outcome, facts) = ranking_world().run_with(&model, Some(&stages)).await;
+    assert!(
+        matches!(outcome, OptimizationStepOutcome::CurrentCandidate { .. }),
+        "{outcome:?}"
+    );
+    let requests = model.requests();
+    assert_eq!(
+        requests.iter().map(|r| r.stage).collect::<Vec<_>>(),
+        [ModelStage::ReflectFailure, ModelStage::Rank]
+    );
+    for request in &requests {
+        assert_eq!(
+            (&request.model_digest, &request.sampling_digest),
+            (&stages[&request.stage].0, &stages[&request.stage].1)
+        );
+    }
+    // The step's own input covers the table.
+    let prepared = prepared_step(&facts);
+    assert_eq!(
+        prepared.payload["stage_models"],
+        serde_json::to_value(&stages).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn an_empty_stage_table_changes_no_byte() {
+    let plain_model = five_then_rank();
+    let (_, plain) = ranking_world().run(&plain_model).await;
+    let empty_model = five_then_rank();
+    let (_, empty) = ranking_world()
+        .run_with(&empty_model, Some(&BTreeMap::new()))
+        .await;
+    assert_eq!(
+        serde_json::to_value(plain_model.requests()).unwrap(),
+        serde_json::to_value(empty_model.requests()).unwrap()
+    );
+    for request in plain_model.requests() {
+        assert_eq!(request.model_digest, hash(b"model"));
+        assert_eq!(request.sampling_digest, hash(b"sampling"));
+    }
+    let digests = |facts: &[StageFact]| {
+        facts
+            .iter()
+            .map(|fact| (fact.artifact_id.clone(), fact.input_digest.clone()))
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(digests(&plain), digests(&empty));
+    assert!(prepared_step(&empty).payload.get("stage_models").is_none());
+    // Another table is another step input.
+    let tabled_model = five_then_rank();
+    let mut stages = stage_table(&REFLECTIONS);
+    stages.extend(stage_table(&[ModelStage::Rank]));
+    let (_, tabled) = ranking_world().run_with(&tabled_model, Some(&stages)).await;
+    assert_ne!(
+        prepared_step(&tabled).input_digest,
+        prepared_step(&plain).input_digest
+    );
+}
+
+#[tokio::test]
+async fn a_stage_missing_from_the_table_is_refused_before_its_dispatch() {
+    // Ranking is needed and has no entry: the reflection call was made, no rank call.
+    let model = five_then_rank();
+    let (outcome, facts) = ranking_world()
+        .run_with(&model, Some(&stage_table(&REFLECTIONS)))
+        .await;
+    assert_eq!(class_of(&outcome), "step_error_conflict", "{outcome:?}");
+    assert_eq!(
+        model.requests().iter().map(|r| r.stage).collect::<Vec<_>>(),
+        [ModelStage::ReflectFailure]
+    );
+    assert!(
+        facts
+            .iter()
+            .all(|fact| fact.request_id.starts_with("optrank-").eq(&false))
+    );
+
+    // A reflection stage without an entry stops the step before any call, also
+    // when an earlier batch has one.
+    let mut world = World::new(skill(PARENT), 2);
+    world.max_suggestions = 1;
+    let model = answering(json!([]));
+    let (outcome, _) = world
+        .run_with(&model, Some(&stage_table(&[ModelStage::ReflectFailure])))
+        .await;
+    assert_eq!(class_of(&outcome), "step_error_conflict", "{outcome:?}");
+    assert!(model.requests().is_empty());
 }

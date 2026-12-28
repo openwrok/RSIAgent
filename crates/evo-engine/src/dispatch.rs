@@ -1937,6 +1937,8 @@ pub(crate) struct ManagementOptimizationClaim {
     billing_scope: String,
     root_budget_id: String,
     control: WorkerControl,
+    routing_policy_digest: Option<String>,
+    routing_model_digest: Option<String>,
 }
 
 pub(crate) enum ManagementOptimizationCallSource<'a> {
@@ -2102,6 +2104,13 @@ impl ManagementOptimizationClaim {
             return Err(Error::Conflict(
                 "management_optimization_origin_unknown".into(),
             ));
+        }
+        // Written with the first stage record, so before any dispatch.
+        if job.routing_policy_digest.is_none() {
+            job.routing_policy_digest = self.routing_policy_digest.clone();
+        }
+        if job.routing_model_digest.is_none() {
+            job.routing_model_digest = self.routing_model_digest.clone();
         }
         let digest = hash(row.body.as_bytes());
         match &job.optimization {
@@ -2734,6 +2743,8 @@ async fn run_optimization_management(
         billing_scope: budget.billing_scope,
         root_budget_id: budget.root_budget_id,
         control: control.clone(),
+        routing_policy_digest: runtime.routing_policy_digest().map(str::to_owned),
+        routing_model_digest: runtime.routing_model_digest().map(str::to_owned),
     });
     let (completed, compiled) = runtime.run_claimed(store, claim, &inputs).await?;
     let outcome = optimization_terminal_outcome(&completed, &compiled)?;

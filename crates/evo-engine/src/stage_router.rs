@@ -4,7 +4,10 @@
 //! All slots charge one root budget at one price version. A request reaches the
 //! slot of its own stage unchanged: a stage without a service is refused before
 //! anything is reserved, and no failure is retried or moved to another service.
-use crate::broker::{BrokerConfig, PersistentModelBroker};
+use crate::broker::{
+    BrokerConfig, BudgetPortBinding, ManagementOptimizationModelPort, PersistentModelBroker,
+};
+use crate::dispatch::ManagementOptimizationClaim;
 use crate::model::{
     BoundModelRequest, DevelopmentControlSelector, ModelPort, ModelRejectionKind, ModelResponse,
     ReadBoundModelRequest, RejectedDispatch,
@@ -193,6 +196,79 @@ impl StageBrokerRouter {
             ModelStage::Merge => &self.merge,
             ModelStage::Rank => &self.ranking,
             ModelStage::Consolidate => &self.consolidation,
+        }
+    }
+
+    /// The root every slot charges, read through the reflection slot.
+    pub(crate) async fn budget_binding(&self, namespace: &str) -> Result<BudgetPortBinding> {
+        match &self.reflection {
+            Some(broker) => broker.budget_binding(namespace).await,
+            None => Err(Error::Conflict("optimization_backend_unconfigured".into())),
+        }
+    }
+
+    /// Every slot behind the job's own claim.
+    pub(crate) fn for_management(
+        &self,
+        claim: Arc<ManagementOptimizationClaim>,
+    ) -> ManagementStageBrokerPort {
+        let port = |slot: &Slot| {
+            slot.as_ref()
+                .map(|broker| broker.for_management(claim.clone()))
+        };
+        ManagementStageBrokerPort {
+            reflection: port(&self.reflection),
+            merge: port(&self.merge),
+            ranking: port(&self.ranking),
+            consolidation: port(&self.consolidation),
+        }
+    }
+}
+
+type ManagementSlot = Option<ManagementOptimizationModelPort<RoutedServiceTransport>>;
+
+pub(crate) struct ManagementStageBrokerPort {
+    reflection: ManagementSlot,
+    merge: ManagementSlot,
+    ranking: ManagementSlot,
+    consolidation: ManagementSlot,
+}
+
+impl ManagementStageBrokerPort {
+    fn slot(&self, stage: ModelStage) -> &ManagementSlot {
+        match stage {
+            ModelStage::ReflectFailure | ModelStage::ReflectSuccess => &self.reflection,
+            ModelStage::Merge => &self.merge,
+            ModelStage::Rank => &self.ranking,
+            ModelStage::Consolidate => &self.consolidation,
+        }
+    }
+}
+
+#[async_trait]
+impl ModelPort for ManagementStageBrokerPort {
+    async fn dispatch(&self, _request: ModelRequest) -> Result<ModelResponse> {
+        Err(Error::Forbidden)
+    }
+
+    async fn dispatch_compiler_bound(&self, bound: ReadBoundModelRequest) -> Result<ModelResponse> {
+        match self.slot(bound.request.stage) {
+            Some(port) => port.dispatch_compiler_bound(bound).await,
+            None => Ok(no_service(bound.request.request_id.clone())),
+        }
+    }
+
+    async fn dispatch_compiler_bound_with_development_control(
+        &self,
+        bound: ReadBoundModelRequest,
+        selector: Option<DevelopmentControlSelector>,
+    ) -> Result<ModelResponse> {
+        match self.slot(bound.request.stage) {
+            Some(port) => {
+                port.dispatch_compiler_bound_with_development_control(bound, selector)
+                    .await
+            }
+            None => Ok(no_service(bound.request.request_id.clone())),
         }
     }
 }

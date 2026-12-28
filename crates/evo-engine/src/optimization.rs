@@ -16,6 +16,7 @@ use evo_core::{Context, Error, Result, Role, Strategy, fingerprint, identifier};
 use evo_storage::lifecycle::{RevokeTombstone, redacted_object_body};
 use evo_storage::{Session, Store};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -754,9 +755,10 @@ fn optimization_job_member(
     group_id: &str,
     request: &OptimizationStepRequest<'_>,
     inputs: crate::model::CurrentCompilerInputUse,
+    stage_models: &BTreeMap<ModelStage, (String, String)>,
 ) -> Result<(OptimizationGroupScopeV2, OptimizationJobMember)> {
     let context = &request.model_context;
-    let input_digest = optimization_bound_request_digest(request, &inputs)?;
+    let input_digest = staged_bound_request_digest(request, &inputs, stage_models)?;
     let group = OptimizationGroupScopeV2 {
         group_id: group_id.into(),
         episode_id: context.episode_id.clone(),
@@ -765,7 +767,7 @@ fn optimization_job_member(
         attempt: context.attempt,
         input_digest: input_digest.clone(),
     };
-    let mut input = optimization_request_input(request);
+    let mut input = optimization_request_input(request, stage_models)?;
     input["compiler_request"] =
         serde_json::to_value(&inputs.request).map_err(|_| Error::Internal)?;
     input["compiler_binding"] =
@@ -848,7 +850,7 @@ pub(crate) async fn prepare_group_job(
                 request.compiler_input_request(),
                 resolved.binding().clone(),
             );
-            optimization_job_member(group_id, request, inputs)
+            optimization_job_member(group_id, request, inputs, &NO_STAGE_MODELS)
         }
         .await;
         match member {
@@ -2547,11 +2549,24 @@ pub struct ManagementOptimizationSettings {
     pub allow_rank_call: bool,
 }
 
+/// Settings of a routed runtime: the model and sampling digests come from the
+/// router, one pair for each stage.
+#[derive(Clone)]
+pub struct RoutedOptimizationSettings {
+    pub max_suggestions: usize,
+    pub protected_ranges: Vec<ProtectedTextRange>,
+    pub allow_rank_call: bool,
+}
+
 #[derive(Clone)]
 pub struct ManagementOptimizationRuntime {
     backend: std::sync::Arc<dyn ManagementOptimizationBackend>,
     journal_context: Context,
     settings: ManagementOptimizationSettings,
+    /// Empty for a single backend: every stage then uses the settings' pair.
+    stage_models: BTreeMap<ModelStage, (String, String)>,
+    routing_policy_digest: Option<String>,
+    routing_model_digest: Option<String>,
 }
 
 #[async_trait]
@@ -2597,12 +2612,51 @@ impl<T: crate::broker::ModelTransport + 'static> ManagementOptimizationBackend
     }
 }
 
+struct RoutedOptimizationBackends {
+    router: std::sync::Arc<crate::stage_router::StageBrokerRouter>,
+    runner: std::sync::Arc<crate::development::RegisteredDevelopmentRunner>,
+}
+
+#[async_trait]
+impl ManagementOptimizationBackend for RoutedOptimizationBackends {
+    async fn budget_binding(&self, namespace: &str) -> Result<crate::broker::BudgetPortBinding> {
+        self.router.budget_binding(namespace).await
+    }
+    async fn development_control(&self) -> Result<crate::development::DevelopmentControlV1> {
+        self.runner.management_control().await
+    }
+    fn model(
+        &self,
+        claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
+    ) -> std::sync::Arc<dyn ModelPort> {
+        std::sync::Arc::new(self.router.for_management(claim))
+    }
+    fn runner(
+        &self,
+        claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
+    ) -> std::sync::Arc<dyn DevRunner> {
+        std::sync::Arc::new(self.runner.for_management(claim))
+    }
+}
+
 impl ManagementOptimizationRuntime {
     /// Takes already configured ordinary backends and their real Context.
     /// The private live claim is created later by the dispatcher, not here.
     pub fn new<T: crate::broker::ModelTransport + 'static>(
         broker: std::sync::Arc<crate::broker::PersistentModelBroker<T>>,
         runner: std::sync::Arc<crate::development::RegisteredDevelopmentRunner>,
+        journal_context: Context,
+        settings: ManagementOptimizationSettings,
+    ) -> Result<Self> {
+        Self::from_backend(
+            std::sync::Arc::new(ManagementOptimizationBackends { broker, runner }),
+            journal_context,
+            settings,
+        )
+    }
+
+    fn from_backend(
+        backend: std::sync::Arc<dyn ManagementOptimizationBackend>,
         journal_context: Context,
         settings: ManagementOptimizationSettings,
     ) -> Result<Self> {
@@ -2615,10 +2669,55 @@ impl ManagementOptimizationRuntime {
             ));
         }
         Ok(Self {
-            backend: std::sync::Arc::new(ManagementOptimizationBackends { broker, runner }),
+            backend,
             journal_context,
             settings,
+            stage_models: BTreeMap::new(),
+            routing_policy_digest: None,
+            routing_model_digest: None,
         })
+    }
+
+    /// The runtime of a routing policy: each stage is frozen with, and sent to,
+    /// its own service. Without a ranking service the step runs with ranking off.
+    pub fn routed(
+        router: std::sync::Arc<crate::stage_router::StageBrokerRouter>,
+        runner: std::sync::Arc<crate::development::RegisteredDevelopmentRunner>,
+        journal_context: Context,
+        settings: RoutedOptimizationSettings,
+    ) -> Result<Self> {
+        let stage_models = router.stage_models().clone();
+        let Some((model_digest, sampling_digest)) =
+            stage_models.get(&ModelStage::ReflectFailure).cloned()
+        else {
+            return Err(Error::Conflict("optimization_backend_unconfigured".into()));
+        };
+        let routing_policy_digest = router.routing_policy_digest().to_owned();
+        let routing_model_digest = router.routing_model_digest().to_owned();
+        let allow_rank_call = settings.allow_rank_call && router.has_ranking();
+        let mut runtime = Self::from_backend(
+            std::sync::Arc::new(RoutedOptimizationBackends { router, runner }),
+            journal_context,
+            ManagementOptimizationSettings {
+                model_digest,
+                sampling_digest,
+                max_suggestions: settings.max_suggestions,
+                protected_ranges: settings.protected_ranges,
+                allow_rank_call,
+            },
+        )?;
+        runtime.stage_models = stage_models;
+        runtime.routing_policy_digest = Some(routing_policy_digest);
+        runtime.routing_model_digest = Some(routing_model_digest);
+        Ok(runtime)
+    }
+
+    pub(crate) fn routing_policy_digest(&self) -> Option<&str> {
+        self.routing_policy_digest.as_deref()
+    }
+
+    pub(crate) fn routing_model_digest(&self) -> Option<&str> {
+        self.routing_model_digest.as_deref()
     }
 
     pub(crate) async fn resolve_inputs(
@@ -2814,11 +2913,12 @@ impl ManagementOptimizationRuntime {
             self.journal_context.actor(),
         )?
         .for_management(claim.clone());
-        let outcome = run_optimization_step(
+        let outcome = run_optimization_step_with_stage_models(
             Some(model.as_ref()),
             Some(runner.as_ref()),
             Some(&journal),
             inputs.as_request(),
+            &self.stage_models,
         )
         .await?;
         let mut session = store.session().await?;
@@ -3126,6 +3226,7 @@ async fn run_optimization_step_inner(
     runner: Option<&dyn DevRunner>,
     journal: Option<&dyn OptimizationJournal>,
     request: OptimizationStepRequest<'_>,
+    stage_models: &BTreeMap<ModelStage, (String, String)>,
 ) -> Result<OptimizationStepOutcome> {
     let model = model.ok_or(Error::NotFound)?;
     let runner = runner.ok_or(Error::NotFound)?;
@@ -3169,17 +3270,24 @@ async fn run_optimization_step_inner(
         .model_context
         .max_suggestions
         .min(pool_limit / reflection.batches.len());
-    let mut suggestions = Vec::new();
-    for (index, batch) in reflection.batches.iter().enumerate() {
-        let stage = call_stage(
+    let stage_of = |batch: &ReflectionBatch| {
+        call_stage(
             request.model_context.stage,
             match batch.kind {
                 ReflectionBatchKind::Failure => ModelStage::ReflectFailure,
                 ReflectionBatchKind::Success => ModelStage::ReflectSuccess,
             },
-        );
-        let context =
-            model_context_for_batch(&request.model_context, batch, stage, index, per_batch_limit);
+        )
+    };
+    // All batches, before the first of them is sent and paid for.
+    for batch in &reflection.batches {
+        stage_context(&request.model_context, stage_models, stage_of(batch))?;
+    }
+    let mut suggestions = Vec::new();
+    for (index, batch) in reflection.batches.iter().enumerate() {
+        let stage = stage_of(batch);
+        let base = stage_context(&request.model_context, stage_models, stage)?;
+        let context = model_context_for_batch(&base, batch, stage, index, per_batch_limit);
         let payload = serde_json::to_string(batch).map_err(|_| Error::Internal)?;
         validate_batch_grant(request.source_selection, batch)?;
         let model_request = ModelRequest::build(
@@ -3346,10 +3454,15 @@ async fn run_optimization_step_inner(
         return Ok(OptimizationStepOutcome::Rejected { class });
     }
     let selected_ids: Vec<String> = if suggestions.len() > MAX_FINAL_EDITS {
+        let rank_base = stage_context(
+            &request.model_context,
+            stage_models,
+            call_stage(request.model_context.stage, ModelStage::Rank),
+        )?;
         match rank_suggestions(
             model,
             journal,
-            &request.model_context,
+            &rank_base,
             &reflection.batches,
             &suggestions,
             request.parent_skill,
@@ -4580,8 +4693,11 @@ fn decode_current_outcome(value: serde_json::Value) -> Result<OptimizationStepOu
     }
 }
 
-fn optimization_request_input(request: &OptimizationStepRequest<'_>) -> serde_json::Value {
-    serde_json::json!({"evidence":request.evidence, "selection":request.source_selection,
+fn optimization_request_input(
+    request: &OptimizationStepRequest<'_>,
+    stage_models: &BTreeMap<ModelStage, (String, String)>,
+) -> Result<serde_json::Value> {
+    let mut input = serde_json::json!({"evidence":request.evidence, "selection":request.source_selection,
         "bindings":request.source_bindings.iter().map(|b| (&b.source_id,&b.source_digest,&b.parent_family)).collect::<Vec<_>>(),
         "traces":request.traces, "context":request.model_context, "parent":request.parent_skill,
         "trusted_edit_context":format!("{:?}",request.edit_context), "edit_template":request.edit_batch_template,
@@ -4589,11 +4705,16 @@ fn optimization_request_input(request: &OptimizationStepRequest<'_>) -> serde_js
         "baseline":request.bundle_context.baseline,"parent_strategy":request.bundle_context.parent_strategy,
         "baseline_strategy":request.bundle_context.baseline_strategy,"improver":request.bundle_context.improver_patch,
         "caps":request.bundle_context.caps,"revoked":request.bundle_context.revoked,
-        "development":request.development_request,"allow_rank":request.allow_rank_call})
+        "development":request.development_request,"allow_rank":request.allow_rank_call});
+    // Absent without a table: those inputs keep their bytes.
+    if !stage_models.is_empty() {
+        input["stage_models"] = serde_json::to_value(stage_models).map_err(|_| Error::Internal)?;
+    }
+    Ok(input)
 }
 
 pub(crate) fn optimization_request_digest(request: &OptimizationStepRequest<'_>) -> Result<String> {
-    fingerprint(&optimization_request_input(request))
+    fingerprint(&optimization_request_input(request, &NO_STAGE_MODELS)?)
 }
 
 /// Producer and consolidation consumer share the exact complete input identity.
@@ -4602,10 +4723,19 @@ pub(crate) fn optimization_bound_request_digest(
     request: &OptimizationStepRequest<'_>,
     inputs: &crate::model::CurrentCompilerInputUse,
 ) -> Result<String> {
+    staged_bound_request_digest(request, inputs, &NO_STAGE_MODELS)
+}
+
+fn staged_bound_request_digest(
+    request: &OptimizationStepRequest<'_>,
+    inputs: &crate::model::CurrentCompilerInputUse,
+    stage_models: &BTreeMap<ModelStage, (String, String)>,
+) -> Result<String> {
     if fingerprint(&request.compiler_input_request())? != fingerprint(&inputs.request)? {
         return Err(Error::Conflict("step and compiler request differ".into()));
     }
-    fingerprint(&(optimization_request_digest(request)?, &inputs.binding))
+    let input = optimization_request_input(request, stage_models)?;
+    fingerprint(&(fingerprint(&input)?, &inputs.binding))
 }
 
 pub(crate) fn historical_optimization_bound_request_digest(
@@ -4682,12 +4812,46 @@ pub fn run_optimization_step<'a>(
     journal: Option<&'a dyn OptimizationJournal>,
     request: OptimizationStepRequest<'a>,
 ) -> StepFuture<'a, OptimizationStepOutcome> {
+    run_optimization_step_with_stage_models(model, runner, journal, request, &NO_STAGE_MODELS)
+}
+
+static NO_STAGE_MODELS: BTreeMap<ModelStage, (String, String)> = BTreeMap::new();
+
+/// [`run_optimization_step`] with the model and sampling digests of each stage.
+/// An empty table leaves every request, fact and digest on the base context; a
+/// table that lacks a stage the step needs ends it before that stage is sent.
+#[doc(hidden)]
+pub fn run_optimization_step_with_stage_models<'a>(
+    model: Option<&'a dyn ModelPort>,
+    runner: Option<&'a dyn DevRunner>,
+    journal: Option<&'a dyn OptimizationJournal>,
+    request: OptimizationStepRequest<'a>,
+    stage_models: &'a BTreeMap<ModelStage, (String, String)>,
+) -> StepFuture<'a, OptimizationStepOutcome> {
     Box::pin(async move {
         if request.model_context.stage == ModelStage::Consolidate {
             return Err(Error::Forbidden);
         }
-        run_step(model, runner, journal, request, None).await
+        run_step(model, runner, journal, request, None, stage_models).await
     })
+}
+
+/// The base context as a call of `stage` has to be frozen.
+fn stage_context<'a>(
+    base: &'a ModelRequestContext,
+    stage_models: &BTreeMap<ModelStage, (String, String)>,
+    stage: ModelStage,
+) -> Result<Cow<'a, ModelRequestContext>> {
+    if stage_models.is_empty() {
+        return Ok(Cow::Borrowed(base));
+    }
+    let (model_digest, sampling_digest) = stage_models
+        .get(&stage)
+        .ok_or_else(|| Error::Conflict("optimization_stage_model_missing".into()))?;
+    let mut context = base.clone();
+    context.model_digest.clone_from(model_digest);
+    context.sampling_digest.clone_from(sampling_digest);
+    Ok(Cow::Owned(context))
 }
 
 /// Entry of `MonitoringCoordinator::run_consolidation`. The step must carry the
@@ -4745,7 +4909,8 @@ async fn run_consolidation_step_unboxed(
             "consolidation child binding differs from captured claim".into(),
         ));
     }
-    Ok(run_step(model, runner, Some(journal), request, Some(fixed)).await)
+    let routed = &NO_STAGE_MODELS;
+    Ok(run_step(model, runner, Some(journal), request, Some(fixed), routed).await)
 }
 
 fn run_step<'a>(
@@ -4754,6 +4919,7 @@ fn run_step<'a>(
     journal: Option<&'a dyn OptimizationJournal>,
     request: OptimizationStepRequest<'a>,
     fixed_consolidation_inputs: Option<FixedConsolidationInputs<'a>>,
+    stage_models: &'a BTreeMap<ModelStage, (String, String)>,
 ) -> StepFuture<'a, OptimizationStepOutcome> {
     Box::pin(run_step_unboxed(
         model,
@@ -4761,6 +4927,7 @@ fn run_step<'a>(
         journal,
         request,
         fixed_consolidation_inputs,
+        stage_models,
     ))
 }
 
@@ -4770,6 +4937,7 @@ async fn run_step_unboxed(
     journal: Option<&dyn OptimizationJournal>,
     request: OptimizationStepRequest<'_>,
     fixed_consolidation_inputs: Option<FixedConsolidationInputs<'_>>,
+    stage_models: &BTreeMap<ModelStage, (String, String)>,
 ) -> Result<OptimizationStepOutcome> {
     let journal = journal.ok_or(Error::NotFound)?;
     let compiler_use = match fixed_consolidation_inputs {
@@ -4784,7 +4952,7 @@ async fn run_step_unboxed(
             )
         }
     };
-    let mut input = optimization_request_input(&request);
+    let mut input = optimization_request_input(&request, stage_models)?;
     input["compiler_request"] =
         serde_json::to_value(&compiler_use.request).map_err(|_| Error::Internal)?;
     input["compiler_binding"] =
@@ -4795,7 +4963,7 @@ async fn run_step_unboxed(
         OptimizationJournalStage::Merge,
         StageFactKind::StepPrepared,
         context.request_id.clone(),
-        optimization_bound_request_digest(&request, &compiler_use)?,
+        staged_bound_request_digest(&request, &compiler_use, stage_models)?,
         input,
     )?;
     let mut terminal = recovery_fact(
@@ -4888,6 +5056,7 @@ async fn run_step_unboxed(
                     &group_id,
                     &request,
                     compiler_use.clone(),
+                    stage_models,
                 )?],
             )?;
             journal
@@ -4936,8 +5105,14 @@ async fn run_step_unboxed(
         context: &context,
         uncertain: &uncertain,
     };
-    let result =
-        run_optimization_step_inner(Some(&model), Some(&runner), Some(&recovery), request).await;
+    let result = run_optimization_step_inner(
+        Some(&model),
+        Some(&runner),
+        Some(&recovery),
+        request,
+        stage_models,
+    )
+    .await;
     // A refused clock forbids a terminal write even if a later audit clock recovers.
     if matches!(&result, Err(Error::ClockRegressed)) {
         return Err(Error::ClockRegressed);
