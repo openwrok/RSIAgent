@@ -9,7 +9,7 @@
     "harness": {
       "name": "claude-code",
       "version_exact": "2.1.12",
-      "hook_config_sha256": "5555555555555555555555555555555555555555555555555555555555555555"
+      "hook_config_sha256": "f973376ba2a73f3318ab0e5be799ebf214c8ce79d54777d25896e8ccbf167399"
     },
     "host_class": "claude-code",
     "model_version_string": "claude-sonnet-5-6",
@@ -138,7 +138,7 @@
     "input_tokens": 3000000,
     "output_tokens": 80000
   },
-  "budget_authorization_sha256": "f749301192a10026e44eaf8f6692a830887c06b4a3fb8d404d964c870be10485",
+  "budget_authorization_sha256": "5e4a17e069c8188f28180e0602d2f414ad3db09274cde41ca869454ccdb19ea4",
   "network_allowlist": [
     "api.example.com",
     "registry.npmjs.org"
