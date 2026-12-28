@@ -402,6 +402,20 @@ After editing, "content" must be non-empty and at most 16384 bytes; "applicabili
 Example of the shape only; replace every value with real ones:
 [{"id":"edit-1","hypothesis":"Placeholder reason.","batch_ids":["BATCH-ID"],"support":[{"id":"run-example","digest":"0000000000000000000000000000000000000000000000000000000000000000"}],"counterexamples":[],"dependencies":[{"id":"run-example","digest":"0000000000000000000000000000000000000000000000000000000000000000"}],"edit":{"field":"content","operation":{"op":"replace","find":"old placeholder text","text":"new placeholder text"}}}]"#;
 
+/// The output contract of the ranking call (plan2:D-120). A change of the text
+/// is a new constant name.
+pub const RANKING_CONTRACT_V1: &str = r#"Answer with exactly one JSON array and nothing else: no text before or after it, no code fences, no comments.
+
+The array holds 1 to 4 strings. Each is the "id" of a suggestion in the list of suggested edits given above, copied exactly. No string may appear twice.
+
+The edits you choose are applied together to the parent skill given above. Each has "start" and "end", byte positions in the original text of its "field"; equal values mean an insertion. Choose edits that are compatible:
+- within one field, no two replaced or deleted stretches may overlap, no two insertions may be at the same position, and no insertion may be inside a replaced or deleted stretch or at either of its edges;
+- the bytes removed (end minus start) plus the bytes added (the operation's "text") of all chosen edits total at most 4096;
+- after editing, "content" must be non-empty and at most 16384 bytes, "applicability" and "counterexample" at most 4096 bytes each, and no field may be left holding only whitespace.
+
+Example of the shape only:
+["ID-OF-FIRST-CHOICE","ID-OF-SECOND-CHOICE"]"#;
+
 pub async fn request_suggestions(
     port: Option<&dyn ModelPort>,
     request: ModelRequest,
@@ -433,13 +447,6 @@ async fn suggestion_outcome(
     let port = port.ok_or(Error::NotFound)?;
     let response = port.dispatch(request.clone()).await?;
     response.validate_against(&request)?;
-    if is_retired_service_refusal(&response) {
-        let outcome = SuggestionOutcome::Rejected {
-            kind: ModelRejectionKind::Unauthorized,
-            dependency_ids: vec![],
-        };
-        return Ok(Some((outcome, true)));
-    }
     let (response_id, output, output_digest, execution_receipt) = match response {
         ModelResponse::Completed {
             response_id,
@@ -448,40 +455,7 @@ async fn suggestion_outcome(
             execution_receipt,
             ..
         } => (response_id, output, output_digest, execution_receipt),
-        ModelResponse::Rejected { kind, dispatch, .. } => {
-            let dependency_ids = match dispatch {
-                crate::model::RejectedDispatch::NotDispatched => vec![],
-                crate::model::RejectedDispatch::Dispatched { receipt } => vec![
-                    receipt.call_id,
-                    receipt.dispatch_id,
-                    receipt.root_budget_id,
-                    receipt.provider_request_id,
-                    receipt.usage_record_id,
-                ],
-            };
-            return Ok(Some((
-                SuggestionOutcome::Rejected {
-                    kind,
-                    dependency_ids,
-                },
-                false,
-            )));
-        }
-        ModelResponse::Uncertain {
-            dispatch_id,
-            root_budget_id,
-            provider_request_id,
-            usage_record_id,
-            ..
-        } => {
-            let mut dependency_ids = vec![dispatch_id, root_budget_id];
-            dependency_ids.extend(provider_request_id);
-            dependency_ids.extend(usage_record_id);
-            return Ok(Some((
-                SuggestionOutcome::Uncertain { dependency_ids },
-                false,
-            )));
-        }
+        other => return incomplete_outcome(other).map(Some),
     };
     let Ok(answered) = parse_model_suggestions(&output) else {
         return Ok(None);
@@ -533,6 +507,44 @@ async fn suggestion_outcome(
         },
         false,
     )))
+}
+
+/// The outcome of a call whose answer is not complete, of either stage that
+/// makes one, and whether it is the engine's own refusal of a retired service.
+fn incomplete_outcome(response: ModelResponse) -> Result<(SuggestionOutcome, bool)> {
+    let retired = is_retired_service_refusal(&response);
+    let outcome = match response {
+        ModelResponse::Completed { .. } => return Err(Error::Internal),
+        ModelResponse::Rejected { kind, dispatch, .. } => {
+            let dependency_ids = match dispatch {
+                crate::model::RejectedDispatch::NotDispatched => vec![],
+                crate::model::RejectedDispatch::Dispatched { receipt } => vec![
+                    receipt.call_id,
+                    receipt.dispatch_id,
+                    receipt.root_budget_id,
+                    receipt.provider_request_id,
+                    receipt.usage_record_id,
+                ],
+            };
+            SuggestionOutcome::Rejected {
+                kind,
+                dependency_ids,
+            }
+        }
+        ModelResponse::Uncertain {
+            dispatch_id,
+            root_budget_id,
+            provider_request_id,
+            usage_record_id,
+            ..
+        } => {
+            let mut dependency_ids = vec![dispatch_id, root_budget_id];
+            dependency_ids.extend(provider_request_id);
+            dependency_ids.extend(usage_record_id);
+            SuggestionOutcome::Uncertain { dependency_ids }
+        }
+    };
+    Ok((outcome, retired))
 }
 
 fn validate_model_source_scope(request: &ModelRequest, batches: &[ReflectionBatch]) -> Result<()> {
@@ -3681,22 +3693,60 @@ async fn run_optimization_step_inner(
                 request.bundle_context.parent_strategy,
             )
         })
-        .await
+        .await?
         {
-            Ok(Some(selected)) => selected,
-            Ok(None) => {
+            Ranking::Selected(selected) => selected,
+            // As for an answer that is no suggestion list: no fact of its own.
+            Ranking::ShapeInvalid => {
+                return Ok(OptimizationStepOutcome::Rejected {
+                    class: StepTerminalClass::SuggestionShapeInvalid,
+                });
+            }
+            Ranking::ServiceRetired => {
                 let class = StepTerminalClass::RoutingServiceRetired;
-                commit_terminal(
-                    journal,
-                    &request.model_context,
-                    StageFactKind::TerminalRejected,
-                    &class,
-                    vec![],
-                )
+                crate::boxed(|| {
+                    commit_terminal(
+                        journal,
+                        &request.model_context,
+                        StageFactKind::TerminalRejected,
+                        &class,
+                        vec![],
+                    )
+                })
                 .await?;
                 return Ok(OptimizationStepOutcome::Rejected { class });
             }
-            Err(error) => return Err(error),
+            Ranking::Rejected {
+                kind,
+                dependency_ids,
+            } => {
+                let class = StepTerminalClass::ModelRejected { kind };
+                crate::boxed(|| {
+                    commit_terminal(
+                        journal,
+                        &request.model_context,
+                        StageFactKind::TerminalRejected,
+                        &class,
+                        dependency_ids,
+                    )
+                })
+                .await?;
+                return Ok(OptimizationStepOutcome::Rejected { class });
+            }
+            Ranking::Uncertain { dependency_ids } => {
+                let class = StepTerminalClass::ModelUsageUnknown;
+                crate::boxed(|| {
+                    commit_terminal(
+                        journal,
+                        &request.model_context,
+                        StageFactKind::TerminalUncertain,
+                        &class,
+                        dependency_ids,
+                    )
+                })
+                .await?;
+                return Ok(OptimizationStepOutcome::Uncertain { class });
+            }
         }
     } else {
         suggestions.iter().map(|item| item.id.clone()).collect()
@@ -4129,7 +4179,22 @@ fn validate_batch_grant(
     Ok(())
 }
 
-/// `None` when the ranking service was retired before the call was reserved.
+/// What the ranking call came to. A refused or unfinished call has its response
+/// fact written already; the step writes the terminal one.
+enum Ranking {
+    Selected(Vec<String>),
+    ShapeInvalid,
+    /// Retired before the call was reserved.
+    ServiceRetired,
+    Rejected {
+        kind: ModelRejectionKind,
+        dependency_ids: Vec<String>,
+    },
+    Uncertain {
+        dependency_ids: Vec<String>,
+    },
+}
+
 async fn rank_suggestions(
     model: &dyn ModelPort,
     journal: &dyn OptimizationJournal,
@@ -4138,7 +4203,7 @@ async fn rank_suggestions(
     suggestions: &[EditSuggestion],
     parent: &SkillSnapshot,
     strategy: &Strategy,
-) -> Result<Option<Vec<String>>> {
+) -> Result<Ranking> {
     let source_closure: Vec<_> = batches
         .iter()
         .flat_map(|batch| batch.source_closure.iter().cloned())
@@ -4186,6 +4251,11 @@ async fn rank_suggestions(
                 content: "return 1..=4 suggestion ids; preserve provenance and counterexamples"
                     .into(),
             },
+            ModelInputPart {
+                role: ModelInputRole::System,
+                label: "output-contract".into(),
+                content: RANKING_CONTRACT_V1.into(),
+            },
         ],
     )?;
     let payload = serde_json::to_value(&request).map_err(|_| Error::Internal)?;
@@ -4202,48 +4272,72 @@ async fn rank_suggestions(
     .await?;
     let response = model.dispatch(request.clone()).await?;
     response.validate_against(&request)?;
-    let response_payload = serde_json::to_value(&response).map_err(|_| Error::Internal)?;
-    let retired = is_retired_service_refusal(&response);
-    let ModelResponse::Completed {
-        output,
-        output_digest,
-        execution_receipt,
-        response_id,
-        ..
-    } = response
-    else {
-        commit_model_fact(
-            journal,
-            &request,
-            StageFactKind::ResponseObserved,
-            None,
-            vec![],
-            response_payload,
-        )
-        .await?;
-        if retired {
-            return Ok(None);
+    let (output, output_digest, execution_receipt, response_id) = match &response {
+        ModelResponse::Completed {
+            output,
+            output_digest,
+            execution_receipt,
+            response_id,
+            ..
+        } => (output, output_digest, execution_receipt, response_id),
+        _ => {
+            // Kept as the reflection stages keep it: without the provider's words.
+            let (outcome, retired) = incomplete_outcome(response)?;
+            let payload = serde_json::to_value(&outcome).map_err(|_| Error::Internal)?;
+            let (ranking, dependency_ids) = match outcome {
+                SuggestionOutcome::Rejected { dependency_ids, .. } if retired => {
+                    (Ranking::ServiceRetired, dependency_ids)
+                }
+                SuggestionOutcome::Rejected {
+                    kind,
+                    dependency_ids,
+                } => (
+                    Ranking::Rejected {
+                        kind,
+                        dependency_ids: dependency_ids.clone(),
+                    },
+                    dependency_ids,
+                ),
+                SuggestionOutcome::Uncertain { dependency_ids } => (
+                    Ranking::Uncertain {
+                        dependency_ids: dependency_ids.clone(),
+                    },
+                    dependency_ids,
+                ),
+                _ => return Err(Error::Internal),
+            };
+            commit_model_fact(
+                journal,
+                &request,
+                StageFactKind::ResponseObserved,
+                None,
+                dependency_ids,
+                payload,
+            )
+            .await?;
+            return Ok(ranking);
         }
-        return Err(Error::Invalid("ranking model did not complete".into()));
     };
     commit_model_fact(
         journal,
         &request,
         StageFactKind::ResponseObserved,
-        Some(output_digest),
+        Some(output_digest.clone()),
         vec![
-            response_id,
-            execution_receipt.call_id,
-            execution_receipt.dispatch_id,
-            execution_receipt.root_budget_id,
-            execution_receipt.provider_request_id,
-            execution_receipt.usage_record_id,
+            response_id.clone(),
+            execution_receipt.call_id.clone(),
+            execution_receipt.dispatch_id.clone(),
+            execution_receipt.root_budget_id.clone(),
+            execution_receipt.provider_request_id.clone(),
+            execution_receipt.usage_record_id.clone(),
         ],
-        response_payload,
+        serde_json::to_value(&response).map_err(|_| Error::Internal)?,
     )
     .await?;
-    let selected: Vec<String> = serde_json::from_str(&output)
-        .map_err(|error| Error::Invalid(format!("invalid ranking response: {error}")))?;
+    // The text of the parser's error is not kept: it echoes the answer.
+    let Ok(selected) = serde_json::from_str::<Vec<String>>(output) else {
+        return Ok(Ranking::ShapeInvalid);
+    };
     let available: BTreeSet<&str> = suggestions.iter().map(|item| item.id.as_str()).collect();
     let unique: BTreeSet<&str> = selected.iter().map(String::as_str).collect();
     if selected.is_empty()
@@ -4251,11 +4345,9 @@ async fn rank_suggestions(
         || unique.len() != selected.len()
         || !unique.iter().all(|id| available.contains(id))
     {
-        return Err(Error::Invalid(
-            "ranking selected invalid suggestion ids".into(),
-        ));
+        return Ok(Ranking::ShapeInvalid);
     }
-    Ok(Some(selected))
+    Ok(Ranking::Selected(selected))
 }
 
 async fn commit_model_fact(

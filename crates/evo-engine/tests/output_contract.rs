@@ -1,5 +1,5 @@
-//! The output contract of candidate generation and the model-side edit structure
-//! (plan2:D-97, plan2:D-120, plan2:H2-13).
+//! The output contracts of candidate generation and of ranking, and the model-side
+//! edit structure (plan2:D-97, plan2:D-120, plan2:H2-13, plan2:H2-05).
 
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
@@ -20,12 +20,13 @@ use evo_core::skill_edit::{
 };
 use evo_core::{Context, Error, Result, Role, Strategy, fingerprint, hash};
 use evo_engine::model::{
-    ModelExecutionProvenance, ModelExecutionReceipt, ModelPort, ModelResponse,
+    ModelExecutionProvenance, ModelExecutionReceipt, ModelPort, ModelRejectionKind, ModelResponse,
+    RejectedDispatch,
 };
 use evo_engine::optimization::{
     BundleCompileContext, DevRunner, DevelopmentManifest, DevelopmentRunReport,
     DevelopmentRunRequest, DevelopmentTask, OUTPUT_CONTRACT_V1, OptimizationStepOutcome,
-    OptimizationStepRequest, StageFact, StageFactKind, run_optimization_step,
+    OptimizationStepRequest, RANKING_CONTRACT_V1, StageFact, StageFactKind, run_optimization_step,
     run_optimization_step_with_stage_models,
 };
 use evo_storage::Store;
@@ -362,14 +363,14 @@ impl World {
     }
 
     /// Runs the step once on its own store and returns the facts it journalled.
-    async fn run(&self, model: &Scripted) -> (OptimizationStepOutcome, Vec<StageFact>) {
+    async fn run(&self, model: &dyn ModelPort) -> (OptimizationStepOutcome, Vec<StageFact>) {
         self.run_with(model, None).await
     }
 
     /// `run`, through the per-stage entry when a table is given.
     async fn run_with(
         &self,
-        model: &Scripted,
+        model: &dyn ModelPort,
         stages: Option<&BTreeMap<ModelStage, (String, String)>>,
     ) -> (OptimizationStepOutcome, Vec<StageFact>) {
         use evo_engine::evidence::{
@@ -1110,4 +1111,355 @@ async fn a_stage_missing_from_the_table_is_refused_before_its_dispatch() {
         .await;
     assert_eq!(class_of(&outcome), "step_error_conflict", "{outcome:?}");
     assert!(model.requests().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The ranking call
+// ---------------------------------------------------------------------------
+
+type RankResponse = dyn Fn(ModelRequest) -> ModelResponse + Send + Sync;
+
+/// Reflection answers with a pool of seven suggestions; the ranking call gets
+/// what `rank` says.
+struct Ranker {
+    pool: Scripted,
+    rank: Box<RankResponse>,
+    ranked: Mutex<Vec<ModelRequest>>,
+}
+
+impl Ranker {
+    fn new(rank: impl Fn(ModelRequest) -> ModelResponse + Send + Sync + 'static) -> Self {
+        Self {
+            pool: Scripted::new(|_, _| {
+                let big = "x".repeat(2100);
+                let operations = [
+                    json!({"op": "replace", "find": "打开", "text": "翻开"}),
+                    json!({"op": "insert_after", "find": "账本", "text": "首页"}),
+                    json!({"op": "replace", "find": "金额", "text": "日期"}),
+                    json!({"op": "insert", "at": "end", "text": "结清。"}),
+                    json!({"op": "delete", "find": "开"}),
+                    json!({"op": "insert", "at": "start", "text": big}),
+                    json!({"op": "insert_before", "find": "金额", "text": big}),
+                ];
+                let items = operations
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, operation)| {
+                        suggestion(
+                            &format!("item-{index}"),
+                            "run-failure",
+                            "content",
+                            operation,
+                        )
+                    });
+                Value::Array(items.collect()).to_string()
+            }),
+            rank: Box::new(rank),
+            ranked: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn answering(output: String) -> Self {
+        Self::new(move |request| ModelResponse::Completed {
+            request_id: request.request_id,
+            response_id: "response-rank".into(),
+            actual_model_digest: request.model_digest,
+            input_digest: request.input_digest,
+            output_digest: hash(output.as_bytes()),
+            output: output.clone(),
+            execution_receipt: rank_receipt(),
+        })
+    }
+
+    fn ranked(&self) -> Vec<ModelRequest> {
+        self.ranked.lock().unwrap().clone()
+    }
+}
+
+fn rank_receipt() -> ModelExecutionReceipt {
+    ModelExecutionReceipt {
+        call_id: "call-rank".into(),
+        dispatch_id: "dispatch-rank".into(),
+        root_budget_id: "budget".into(),
+        provider_request_id: "provider-rank".into(),
+        usage_record_id: "usage-rank".into(),
+        provenance: ModelExecutionProvenance::Fixture,
+    }
+}
+
+#[async_trait]
+impl ModelPort for Ranker {
+    async fn dispatch_bound(
+        &self,
+        request: evo_engine::model::BoundModelRequest,
+    ) -> Result<ModelResponse> {
+        request.validate()?;
+        self.dispatch(request.request).await
+    }
+
+    async fn dispatch_compiler_bound(
+        &self,
+        request: evo_engine::model::ReadBoundModelRequest,
+    ) -> Result<ModelResponse> {
+        request.validate()?;
+        self.dispatch(request.request.clone()).await
+    }
+
+    async fn dispatch(&self, request: ModelRequest) -> Result<ModelResponse> {
+        if request.stage != ModelStage::Rank {
+            return self.pool.dispatch(request).await;
+        }
+        self.ranked.lock().unwrap().push(request.clone());
+        Ok((self.rank)(request))
+    }
+}
+
+fn pool_id(index: usize) -> String {
+    format!("reflection-failure:item-{index}")
+}
+
+fn ids(indexes: &[usize]) -> String {
+    json!(
+        indexes
+            .iter()
+            .map(|index| pool_id(*index))
+            .collect::<Vec<_>>()
+    )
+    .to_string()
+}
+
+/// No fact holds `text`, but for those of the kinds that keep the answer itself.
+#[track_caller]
+fn assert_kept_out(facts: &[StageFact], text: &str, answer_kinds: &[StageFactKind], name: &str) {
+    for fact in facts {
+        let stored = serde_json::to_string(fact).unwrap();
+        if !answer_kinds.contains(&fact.kind) {
+            assert!(!stored.contains(text), "{name}: {stored}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_ranking_request_ends_with_its_output_contract() {
+    assert_eq!(
+        hash(RANKING_CONTRACT_V1.as_bytes()),
+        "22745dd8078a3b5ec2e3bc291033814c2fb157b9f425109f757dfd069034ec5e"
+    );
+    let model = Ranker::answering(ids(&[3]));
+    let (_, facts) = ranking_world().run(&model).await;
+    let request = &model.ranked()[0];
+    assert_eq!(
+        request
+            .input
+            .iter()
+            .map(|part| part.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "generation-strategy",
+            "parent-skill",
+            "suggestion-pool",
+            "rank-controls",
+            "output-contract"
+        ]
+    );
+    let last = &request.input[4];
+    assert_eq!(last.role, evo_core::optimization::ModelInputRole::System);
+    assert_eq!(last.content.as_bytes(), RANKING_CONTRACT_V1.as_bytes());
+    let prepared = facts
+        .iter()
+        .find(|fact| {
+            fact.kind == StageFactKind::RequestPrepared && fact.request_id == request.request_id
+        })
+        .unwrap();
+    assert_eq!(
+        fingerprint(&(&request.input, request.source_closure.as_slice())).unwrap(),
+        prepared.input_digest
+    );
+}
+
+#[tokio::test]
+async fn one_to_four_ids_of_the_pool_are_applied_in_the_chosen_order() {
+    for (chosen, content) in [
+        (vec![4], "打账本。\n记金额。\n"),
+        (vec![3, 1, 0, 2], "翻开账本首页。\n记日期。\n结清。"),
+    ] {
+        // Space around the array is still the array and nothing else.
+        let model = Ranker::answering(format!("\n {}\n", ids(&chosen)));
+        let (outcome, facts) = ranking_world().run(&model).await;
+        assert!(
+            matches!(outcome, OptimizationStepOutcome::CurrentCandidate { .. }),
+            "{chosen:?}: {outcome:?}"
+        );
+        assert_eq!(model.ranked().len(), 1);
+        assert_eq!(compiled_output(&facts).unwrap().content, content);
+        let compiled = facts
+            .iter()
+            .find(|fact| fact.kind == StageFactKind::EditCompiled)
+            .unwrap();
+        assert_eq!(
+            compiled.payload["merge"]["selected_suggestion_ids"],
+            json!(
+                chosen
+                    .iter()
+                    .map(|index| pool_id(*index))
+                    .collect::<Vec<_>>()
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_ranking_answer_that_is_no_list_of_pool_ids_is_shape_invalid() {
+    let one = pool_id(0);
+    let cases = [
+        ("not json", format!("words of the model {MARK}")),
+        ("broken json", format!("[\"{MARK}\"")),
+        ("an object", json!({"ids": [one]}).to_string()),
+        ("a string", json!(one).to_string()),
+        ("a number as element", "[1]".into()),
+        ("an object as element", json!([{"id": one}]).to_string()),
+        ("empty array", "[]".into()),
+        ("five ids", ids(&[0, 1, 2, 3, 4])),
+        ("an id twice", ids(&[0, 0])),
+        ("an id outside the pool", json!([one, MARK]).to_string()),
+        ("an id without its batch", json!(["item-0"]).to_string()),
+        ("text before", format!("{MARK} {}", ids(&[0]))),
+        ("text after", format!("{} {MARK}", ids(&[0]))),
+        ("a code fence", format!("```json\n{}\n```", ids(&[0]))),
+    ];
+    for (name, answer) in cases {
+        let model = Ranker::answering(answer);
+        let (outcome, facts) = ranking_world().run(&model).await;
+        assert!(
+            matches!(outcome, OptimizationStepOutcome::Rejected { .. }),
+            "{name}: {outcome:?}"
+        );
+        assert_eq!(class_of(&outcome), "suggestion_shape_invalid", "{name}");
+        assert_eq!(model.ranked().len(), 1, "{name}");
+        assert!(compiled_output(&facts).is_none(), "{name}");
+        assert_kept_out(
+            &facts,
+            MARK,
+            &[
+                StageFactKind::DispatchObserved,
+                StageFactKind::ResponseObserved,
+            ],
+            name,
+        );
+    }
+}
+
+#[tokio::test]
+async fn chosen_edits_that_do_not_fit_together_are_the_compilers_to_refuse() {
+    for (name, chosen) in [("overlap", [0, 4]), ("over 4096 bytes", [5, 6])] {
+        let model = Ranker::answering(ids(&chosen));
+        let (outcome, _) = ranking_world().run(&model).await;
+        assert_eq!(class_of(&outcome), "edit_compile_failed", "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_ranking_call_is_classed_by_the_kind_of_the_refusal() {
+    use ModelRejectionKind::*;
+    for (kind, code) in [
+        (Unauthorized, "model_rejected_unauthorized"),
+        (BudgetUnavailable, "model_rejected_budget_unavailable"),
+        (InvalidRequest, "model_rejected_invalid_request"),
+        (ProviderRejected, "model_rejected_provider_rejected"),
+        (
+            CancelledBeforeDispatch,
+            "model_rejected_cancelled_before_dispatch",
+        ),
+        (
+            CancelledAfterDispatch,
+            "model_rejected_cancelled_after_dispatch",
+        ),
+    ] {
+        let model = Ranker::new(move |request| ModelResponse::Rejected {
+            request_id: request.request_id,
+            kind,
+            reason: format!("provider words {MARK}"),
+            dispatch: match kind {
+                ProviderRejected | CancelledAfterDispatch => RejectedDispatch::Dispatched {
+                    receipt: rank_receipt(),
+                },
+                _ => RejectedDispatch::NotDispatched,
+            },
+        });
+        let (outcome, facts) = ranking_world().run(&model).await;
+        assert!(
+            matches!(outcome, OptimizationStepOutcome::Rejected { .. }),
+            "{code}: {outcome:?}"
+        );
+        assert_eq!(class_of(&outcome), code);
+        assert_eq!(model.ranked().len(), 1, "{code}");
+        assert!(
+            facts
+                .iter()
+                .any(|fact| fact.kind == StageFactKind::TerminalRejected),
+            "{code}"
+        );
+        assert_kept_out(&facts, MARK, &[], code);
+    }
+}
+
+/// The released reservation of a retired service reads as that refusal; a call
+/// that was already sent does not, whatever its service is by then.
+#[tokio::test]
+async fn a_retired_ranking_service_is_told_apart_from_a_refused_call() {
+    use ModelRejectionKind::*;
+    for (sent, kind, code) in [
+        (false, Unauthorized, "routing_service_retired"),
+        (true, ProviderRejected, "model_rejected_provider_rejected"),
+    ] {
+        let model = Ranker::new(move |request| ModelResponse::Rejected {
+            request_id: request.request_id,
+            kind,
+            reason: "broker_pre_dispatch_v1.routing_service_retired".into(),
+            dispatch: if sent {
+                RejectedDispatch::Dispatched {
+                    receipt: rank_receipt(),
+                }
+            } else {
+                RejectedDispatch::NotDispatched
+            },
+        });
+        let (outcome, facts) = ranking_world().run(&model).await;
+        assert!(
+            matches!(outcome, OptimizationStepOutcome::Rejected { .. }),
+            "{code}: {outcome:?}"
+        );
+        assert_eq!(class_of(&outcome), code);
+        assert_eq!(model.ranked().len(), 1, "{code}");
+        assert!(compiled_output(&facts).is_none(), "{code}");
+    }
+}
+
+#[tokio::test]
+async fn a_ranking_call_of_unknown_usage_leaves_the_step_uncertain() {
+    let model = Ranker::new(|request| ModelResponse::Uncertain {
+        request_id: request.request_id,
+        dispatch_id: "dispatch-rank".into(),
+        root_budget_id: "budget".into(),
+        provider_request_id: None,
+        usage_record_id: None,
+    });
+    let (outcome, _) = ranking_world().run(&model).await;
+    assert!(
+        matches!(outcome, OptimizationStepOutcome::Uncertain { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(class_of(&outcome), "model_usage_unknown");
+}
+
+#[tokio::test]
+async fn a_blank_or_oversized_ranking_answer_keeps_the_code_of_the_port() {
+    for (name, answer) in [
+        ("blank", " \n ".to_string()),
+        ("over 256 KiB", format!("[\"{}\"]", "a".repeat(256 * 1024))),
+    ] {
+        let model = Ranker::answering(answer);
+        let (outcome, _) = ranking_world().run(&model).await;
+        assert_eq!(class_of(&outcome), "step_error_invalid", "{name}");
+    }
 }
