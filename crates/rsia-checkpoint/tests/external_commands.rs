@@ -125,6 +125,35 @@ impl Planted {
         );
         assert_eq!(code, 0, "{out}");
         assert!(!self.marker().exists(), "a configured command ran");
+        // Restoring writes files, which is where a smudge filter would run.
+        let field = |value: &Value| value.as_str().unwrap().to_string();
+        let (code, out) = self.run(
+            &[
+                "rollback",
+                "--pre-ref",
+                &field(&pre["ref"]),
+                "--expected-post-ref",
+                &field(&post["ref"]),
+                "--expected-index-sha256",
+                &field(&post["real_index_sha256"]),
+                "--expected-head",
+                &field(&post["head_sha"]),
+                "--expected-branch",
+                &field(&post["branch_ref"]),
+                "--expected-worktree-state-sha256",
+                &field(&post["worktree_state_sha256"]),
+            ],
+            env,
+        );
+        // A dirty submodule refuses the rollback.
+        let dirty = gaps(&post).iter().any(|g| g.starts_with("submodule_dirty"));
+        assert_eq!(code, if dirty { 20 } else { 0 }, "{out}");
+        assert!(
+            !self.marker().exists(),
+            "a configured command ran during rollback"
+        );
+        let expected: &[u8] = if dirty { b"six\n" } else { b"two\n" };
+        assert_eq!(fs::read(self.root.join("a.t")).unwrap(), expected);
         (pre, post)
     }
 
@@ -872,6 +901,55 @@ fn a_recorded_pre_is_not_replaced() {
     ];
     let (code, out) = repo.run(&args, &[]);
     assert_eq!(code, 11, "{out}");
+}
+
+#[test]
+fn a_filter_added_while_a_rollback_runs_does_not_run() {
+    let repo = Planted::new();
+    many_files(&repo);
+    repo.attribute("* filter=late");
+    let capture = |phase: &str| {
+        let args = [phase, "--run-id", "r", "--step-key", "s", "--turn", "0"];
+        let (code, out) = repo.run(&args, &[]);
+        assert_eq!(code, 0, "{out}");
+        out
+    };
+    let pre = capture("capture-pre");
+    for n in 0..3000 {
+        fs::write(repo.root.join(format!("f{n:04}")), "turn\n").unwrap();
+    }
+    let post = capture("capture-post");
+    let config = repo.root.join(".git/config");
+    let added = format!("[filter \"late\"]\n\tsmudge = {:?}\n", repo.command());
+    let watcher = during_a_capture(&repo, move || {
+        let mut file = fs::File::options().append(true).open(config).unwrap();
+        std::io::Write::write_all(&mut file, added.as_bytes()).unwrap();
+    });
+    let field = |value: &Value| value.as_str().unwrap().to_string();
+    let (code, out) = repo.run(
+        &[
+            "rollback",
+            "--pre-ref",
+            &field(&pre["ref"]),
+            "--expected-post-ref",
+            &field(&post["ref"]),
+            "--expected-index-sha256",
+            &field(&post["real_index_sha256"]),
+            "--expected-head",
+            &field(&post["head_sha"]),
+            "--expected-branch",
+            &field(&post["branch_ref"]),
+            "--expected-worktree-state-sha256",
+            &field(&post["worktree_state_sha256"]),
+        ],
+        &[],
+    );
+    watcher.join().unwrap();
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        !repo.marker().exists(),
+        "a filter added during the rollback ran"
+    );
 }
 
 /// Where a worktree's temporary directories go.

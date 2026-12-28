@@ -16,10 +16,13 @@
 //! write the worktree should have ended before a capture. Git 2.41 or later is
 //! required.
 //!
+//! `rollback` puts the worktree back to the `pre` tree of a turn.
+//!
 //! Exit codes: 0 done; 2 arguments or path; 10 not a worktree; 11 the ref or
 //! record exists; 12 no `pre`; 13 the patch does not replay; 14 an object is
-//! missing or is not what its id names; 21 the real index changed during a
-//! capture; 1 anything else.
+//! missing or is not what its id names; 20 `rollback` refuses and has changed
+//! nothing; 21 the real index changed during a capture, or a rollback stopped
+//! or did not verify; 1 anything else.
 
 mod private;
 
@@ -32,6 +35,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
+
+mod rollback;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -122,6 +127,7 @@ fn sha256(bytes: &[u8]) -> String {
     hex(Sha256::new_with_prefix(bytes))
 }
 
+#[derive(Clone)]
 struct Git {
     dir: PathBuf,
     index: Option<PathBuf>,
@@ -288,6 +294,8 @@ impl Git {
 struct Worktree {
     git: Git,
     top: PathBuf,
+    /// Directories the contained program writes.
+    contained: Vec<PathBuf>,
     state: PathBuf,
     scratch_root: PathBuf,
     /// Held while anything under `scratch_root` is in use.
@@ -322,6 +330,7 @@ fn open_worktree(dir: &OsStr) -> Result<Worktree, Failure> {
         filters_disabled,
         git: Git::at(&top),
         top,
+        contained,
         state,
         scratch_root,
         _in_use: in_use,
@@ -484,6 +493,18 @@ pub fn run(args: Vec<OsString>) -> Result<Report, Failure> {
                 "--redact-rules",
             ],
         )?),
+        Some("rollback") => rollback::rollback(&Options::parse(
+            rest,
+            &[
+                "--worktree",
+                "--pre-ref",
+                "--expected-post-ref",
+                "--expected-index-sha256",
+                "--expected-head",
+                "--expected-branch",
+                "--expected-worktree-state-sha256",
+            ],
+        )?),
         _ => Err(fail(2, "unknown subcommand")),
     }
 }
@@ -522,6 +543,77 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
         None => (Rules::read(&worktree.top)?, Vec::new(), Vec::new()),
     };
 
+    let snapshot = snapshot(&worktree, &rules, &known)?;
+    let tree = &snapshot.tree;
+    if phase == "post" {
+        refuse_respelled(&snapshot.temporary, &worktree.top, &known, &untracked)?;
+    }
+    if phase == "pre" {
+        let listed = |args: &[&str]| -> Result<Vec<Vec<u8>>, Failure> {
+            let out = snapshot.temporary.bytes(args)?;
+            Ok(records(&out).map(<[u8]>::to_vec).collect())
+        };
+        let record = Record {
+            tree: tree.clone(),
+            paths: listed(&["ls-files", "-z"])?,
+            // Without the exclude rules: everything on disk the tree leaves out.
+            untracked: listed(&["ls-files", "-z", "--others"])?,
+            rules,
+        };
+        if !record.create(&recorded)? {
+            return Err(fail(11, format!("{base}/pre is already recorded")));
+        }
+    }
+    // An empty old value: create only, never overwrite.
+    if !git
+        .output(&["update-ref", &name, tree, ""])?
+        .status
+        .success()
+    {
+        if phase == "pre" {
+            fs::remove_file(&recorded).map_err(io)?;
+        }
+        return Err(if exists(&name)? {
+            fail(11, format!("{name} already exists"))
+        } else {
+            fail(1, format!("cannot write {name}"))
+        });
+    }
+
+    Ok(Report {
+        json: json!({
+            "schema": "rsia.checkpoint.v1",
+            "ref": name,
+            "tree_sha": tree,
+            "head_sha": snapshot.head,
+            "branch_ref": snapshot.branch,
+            "real_index_sha256": snapshot.index_sha256,
+            "staged_state_sha256": snapshot.staged_sha256,
+            "worktree_state_sha256": snapshot.state_sha256,
+            "gap_reasons": snapshot.gaps,
+        }),
+        code: 0,
+    })
+}
+
+/// The worktree as it is now, read without writing anything the user has.
+struct Snapshot {
+    head: Option<String>,
+    branch: String,
+    index_sha256: String,
+    staged_sha256: String,
+    state_sha256: String,
+    tree: String,
+    gaps: Vec<String>,
+    /// Submodules and nested repositories holding changes no tree records.
+    unclean: usize,
+    /// An index of the tool's own with the whole worktree staged.
+    temporary: Git,
+    _scratch: Scratch,
+}
+
+fn snapshot(worktree: &Worktree, rules: &Rules, known: &[Vec<u8>]) -> Result<Snapshot, Failure> {
+    let git = &worktree.git;
     let index = worktree.top.join(OsString::from_vec(git.line(&[
         "rev-parse",
         "--git-path",
@@ -551,14 +643,16 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
         .count();
 
     let scratch = Scratch::new(&worktree.scratch_root)?;
-    let (temporary, empty_nested) =
-        stage_worktree(&worktree.top, &scratch.0, false, &rules, &known)?;
+    let (temporary, left_out) = stage_worktree(&worktree.top, &scratch.0, false, rules, known)?;
     let tree = temporary.text(&["write-tree"])?;
-    if phase == "post" {
-        refuse_respelled(&temporary, &worktree.top, &known, &untracked)?;
+    let (state_digest, dirty_submodules, nested, dirty_nested) =
+        worktree_state(&temporary, &worktree.top, &submodules, &scratch.0, rules)?;
+    // What is in a repository without a commit is in no tree.
+    let mut unclean = dirty_submodules + dirty_nested;
+    for path in &left_out {
+        let mut entries = fs::read_dir(worktree.top.join(OsStr::from_bytes(path))).map_err(io)?;
+        unclean += usize::from(entries.any(|e| e.is_ok_and(|e| e.file_name() != ".git")));
     }
-    let (state_digest, dirty_submodules, nested) =
-        worktree_state(&temporary, &worktree.top, &submodules, &scratch.0, &rules)?;
     let ignored = records(&temporary.bytes(&[
         "ls-files",
         "-z",
@@ -576,42 +670,11 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
     if sha256(now.as_deref().unwrap_or_default()) != index_sha256 {
         return Err(fail(21, "the real index changed during the capture"));
     }
-    if phase == "pre" {
-        let listing = temporary.bytes(&["ls-files", "-z"])?;
-        let record = Record {
-            tree: tree.clone(),
-            rules,
-            paths: records(&listing).map(<[u8]>::to_vec).collect(),
-            // Without the exclude rules: everything on disk.
-            untracked: records(&temporary.bytes(&["ls-files", "-z", "--others"])?)
-                .map(<[u8]>::to_vec)
-                .collect(),
-        };
-        if !record.create(&recorded)? {
-            return Err(fail(11, format!("{base}/pre is already recorded")));
-        }
-    }
-    // An empty old value: create only, never overwrite.
-    if !git
-        .output(&["update-ref", &name, &tree, ""])?
-        .status
-        .success()
-    {
-        if phase == "pre" {
-            fs::remove_file(&recorded).map_err(io)?;
-        }
-        return Err(if exists(&name)? {
-            fail(11, format!("{name} already exists"))
-        } else {
-            fail(1, format!("cannot write {name}"))
-        });
-    }
-
     let gaps: Vec<String> = [
         ("ignored_files", ignored),
         ("submodule_dirty", dirty_submodules),
         ("nested_repositories", nested),
-        ("empty_nested_repositories", empty_nested),
+        ("empty_nested_repositories", left_out.len()),
         ("skip_worktree_files", skipped),
         ("filters_disabled", worktree.filters_disabled),
     ]
@@ -619,19 +682,17 @@ fn capture(options: &Options, phase: &str) -> Result<Report, Failure> {
     .filter(|(_, count)| *count > 0)
     .map(|(kind, count)| format!("{kind}:{count}"))
     .collect();
-    Ok(Report {
-        json: json!({
-            "schema": "rsia.checkpoint.v1",
-            "ref": name,
-            "tree_sha": tree,
-            "head_sha": head,
-            "branch_ref": branch,
-            "real_index_sha256": index_sha256,
-            "staged_state_sha256": staged,
-            "worktree_state_sha256": state_digest,
-            "gap_reasons": gaps,
-        }),
-        code: 0,
+    Ok(Snapshot {
+        head,
+        branch,
+        index_sha256,
+        staged_sha256: staged,
+        state_sha256: state_digest,
+        tree,
+        gaps,
+        unclean,
+        temporary,
+        _scratch: scratch,
     })
 }
 
@@ -689,7 +750,7 @@ fn stage_worktree(
     apart: bool,
     rules: &Rules,
     known: &[Vec<u8>],
-) -> Result<(Git, usize), Failure> {
+) -> Result<(Git, Vec<Vec<u8>>), Failure> {
     let real = Git::at(top);
     let git = isolated(top, scratch, apart, rules)?;
 
@@ -802,7 +863,7 @@ fn is_dirty(top: &Path, scratch: &Path, rules: &Rules) -> Result<bool, Failure> 
     let known: Vec<Vec<u8>> = records(&head.stdout).map(<[u8]>::to_vec).collect();
     let (git, left_out) = stage_worktree(top, scratch, true, &rules, &known)?;
     let commit = real.ask(&["rev-parse", "-q", "--verify", "HEAD^{tree}"])?;
-    if left_out > 0 || commit != Some(git.text(&["write-tree"])?) {
+    if !left_out.is_empty() || commit != Some(git.text(&["write-tree"])?) {
         return Ok(true);
     }
     let listing = git.bytes(&["ls-files", "--stage", "-z"])?;
@@ -817,11 +878,14 @@ fn is_dirty(top: &Path, scratch: &Path, rules: &Rules) -> Result<bool, Failure> 
 }
 
 /// The pathspecs of `git add -A` without the nested repositories that have no
-/// commit, which Git cannot record; also returns how many those are.
-fn everything_but_empty_repositories(git: &Git, top: &Path) -> Result<(Vec<u8>, usize), Failure> {
+/// commit, which Git cannot record; also returns those.
+fn everything_but_empty_repositories(
+    git: &Git,
+    top: &Path,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), Failure> {
     let others = git.bytes(&["ls-files", "-z", "--others", "--exclude-standard"])?;
     let mut pathspecs = b".\0".to_vec();
-    let mut left_out = 0;
+    let mut left_out = Vec::new();
     if let Some(path) = records(&others).find(|p| p.split(|b| *b == b'/').any(reads_as_git)) {
         return Err(fail(
             1,
@@ -840,7 +904,7 @@ fn everything_but_empty_repositories(git: &Git, top: &Path) -> Result<(Vec<u8>, 
             pathspecs.extend_from_slice(b":(exclude,literal)");
             pathspecs.extend_from_slice(path);
             pathspecs.push(0);
-            left_out += 1;
+            left_out.push(path.to_vec());
         }
     }
     Ok((pathspecs, left_out))
@@ -1035,11 +1099,12 @@ fn worktree_state(
     submodules: &[&[u8]],
     scratch: &Path,
     rules: &Rules,
-) -> Result<(String, usize, usize), Failure> {
+) -> Result<(String, usize, usize, usize), Failure> {
     let listing = git.bytes(&["ls-files", "--stage", "-z"])?;
     let mut digest = Sha256::new();
     let mut dirty = 0;
     let mut nested = 0;
+    let mut dirty_nested = 0;
     for record in records(&listing) {
         let tab = record
             .iter()
@@ -1061,9 +1126,10 @@ fn worktree_state(
                     if let Some(head) = inner.ask(&["rev-parse", "-q", "--verify", "HEAD"])? {
                         content = head.into_bytes();
                     }
-                    if registered && is_dirty(&file, scratch, rules)? {
+                    if is_dirty(&file, scratch, rules)? {
                         content.extend_from_slice(b"+dirty");
-                        dirty += 1;
+                        dirty += usize::from(registered);
+                        dirty_nested += usize::from(!registered);
                     }
                 }
                 content
@@ -1080,7 +1146,7 @@ fn worktree_state(
             digest.update([0]);
         }
     }
-    Ok((hex(digest), dirty, nested))
+    Ok((hex(digest), dirty, nested, dirty_nested))
 }
 
 /// The digest of a regular file's bytes. A skip-worktree entry has no file and
