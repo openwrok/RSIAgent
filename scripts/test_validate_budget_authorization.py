@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,28 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 HEX_A = "a" * 64
 HEX_B = "b" * 64
 DEFAULT_TS = "2027-06-01T00:00:00Z"
+
+
+_VALIDATE_FILES = vba.validate_files
+
+
+def _validate_files_checked(*args: object, **kwargs: object) -> dict:
+    """Every report built in this module: no refused file is reported effective."""
+    report = _VALIDATE_FILES(*args, **kwargs)
+    for entry in report["files"]:
+        if entry["effective"] is True and not entry["valid"]:
+            raise AssertionError(f"effective beside a refusal: {entry['path']}: {entry['errors']}")
+        if entry["effective"] is not True and entry["effective"] is not False:
+            assert entry["effective"] is None and "effective" in entry["not_checked"], entry
+    return report
+
+
+def setUpModule() -> None:
+    vba.validate_files = _validate_files_checked
+
+
+def tearDownModule() -> None:
+    vba.validate_files = _VALIDATE_FILES
 
 
 class BudgetGitHub(FakeGitHub):
@@ -3845,7 +3868,7 @@ class EffectiveFileTests(_RepoCase):
         report = self.assert_rejected("successor_on_main", self.VERIFY, first)
         entry = self.only_entry(report)
         self.assertEqual(self.codes(report), {"successor_on_main"})
-        self.assertIs(entry["effective"], True)
+        self.assertIsNone(entry["effective"])
         self.assertEqual(entry["unapproved_successors"], [self.SECOND])
         self.assertIn("deleted_approval_comments", entry["not_checked"])
         newest = str(self.root / self.SECOND)
@@ -6570,6 +6593,226 @@ IF_REVOKED_TESTS = {
     "offline": (T_ + "test_a_revoked_over_cap_file_is_repaired_by_the_next",
                 T_ + "test_offline_the_newest_file_stays_red"),
 }
+
+
+class RefusedIsNeverEffectiveTests(_RepoCase):
+    """effective is true only for the newest file, faultless, on a faultless line."""
+
+    FIRST = "eval/budget/budget-auth-a1-gold.json"
+    SECOND = "eval/budget/budget-auth-a1-gold-s2.json"
+    OTHER = "eval/budget/budget-auth-a2-l1.json"  # B-06
+    VERIFY = "--verify-git-commit"
+    REASON = "effective_needs_a_faultless_file_and_line"
+
+    def one_file(self) -> tuple[BudgetGitHub, str]:
+        github = self.git_repo(None)
+        self.put(make_valid_doc("B-05", limit_usd_micros=1_000_000))
+        self.records("reports/budget/B-05", [])
+        self.commit()
+        self.approve_all(github, self.FIRST)
+        return github, github.comments[0]["body"]
+
+    def entry(self, report: dict, rel: str) -> dict:
+        found, = [e for e in report["files"] if e["path"].endswith(rel)]
+        return found
+
+    def assert_withheld(self, entry: dict) -> None:
+        self.assertFalse(entry["valid"], entry)
+        self.assertIsNone(entry["effective"])
+        self.assertLessEqual({"effective", self.REASON}, set(entry["not_checked"]))
+
+    def test_every_refused_approval_withholds_the_file(self) -> None:
+        github, approval = self.one_file()
+        later = "2027-06-10T00:00:00Z"
+        cases = {
+            "approval_missing": [],
+            "approval_revoked": [approval, f"RSIA revoke file {self.FIRST}"],
+            "approval_digest_mismatch": [approval[:-64] + HEX_A],
+            "approval_malformed": [approval + " please"],
+        }
+        for code_name, bodies in cases.items():
+            with self.subTest(code_name):
+                github.comments = [comment(body, n, later) for n, body in enumerate(bodies, 1)]
+                for named in ((str(self.root / self.FIRST),), ()):
+                    report = self.assert_rejected(code_name, self.VERIFY, *named)
+                    self.assert_withheld(self.entry(report, self.FIRST))
+        github.comments = [comment(approval, 1, later)]
+        report = self.assert_accepted(self.VERIFY, str(self.root / self.FIRST))
+        self.assertIs(report["files"][0]["effective"], True)
+
+    def test_a_newer_unapproved_file_withholds_both(self) -> None:
+        github, _ = self.one_file()
+        self.put(self.renew(self.root / self.FIRST, "B-05", 2, settled=0, limit_usd_micros=1_000_000))
+        self.commit()
+        report = self.assert_rejected("successor_on_main", self.VERIFY)
+        self.assert_withheld(self.entry(report, self.FIRST))
+        self.assert_withheld(self.entry(report, self.SECOND))
+
+    def test_a_superseded_file_stays_false(self) -> None:
+        github, _ = self.one_file()
+        self.put(self.renew(self.root / self.FIRST, "B-05", 2, settled=0, limit_usd_micros=1_000_000))
+        self.commit()
+        self.approve_all(github, self.FIRST, self.SECOND)
+        report = self.assert_rejected(
+            "superseded_authorization", self.VERIFY, str(self.root / self.FIRST)
+        )
+        self.assertIs(report["files"][0]["effective"], False)
+
+    def test_a_fault_of_one_line_does_not_reach_another(self) -> None:
+        github = self.git_repo(None)
+        for line in ("B-05", "B-06"):
+            self.put(make_valid_doc(line))
+        self.records("reports/budget/B-05", [])
+        self.commit()
+        self.approve_all(github, self.FIRST, self.OTHER)
+        report = self.assert_accepted(self.VERIFY)
+        for rel in (self.FIRST, self.OTHER):
+            self.assertIs(self.entry(report, rel)["effective"], True)
+        github.comments = github.comments[1:]
+        report = self.assert_rejected("approval_missing", self.VERIFY)
+        self.assert_withheld(self.entry(report, self.FIRST))
+        self.assertIs(self.entry(report, self.OTHER)["effective"], True)
+
+    def test_a_wrong_line_in_a_successor_slot_withholds_the_earlier_file(self) -> None:
+        for name, line in (
+            ("another line", "B-06"), ("unknown line", "B-99"), ("list", ["B-05"]),
+            ("object", {"x": 1}), ("null", None),
+        ):
+            for both in (False, True):
+                with self.subTest(name, both=both):
+                    self.setUp()  # an authorization file is written once: a fresh repository
+                    github, _ = self.one_file()
+                    doc = self.renew(self.root / self.FIRST, "B-05", 2, settled=0, limit_usd_micros=1_000_000)
+                    write_json(self.root / self.SECOND, {**doc, "budget_line": line})
+                    self.commit()
+                    self.approve_all(github, *((self.FIRST, self.SECOND) if both else (self.FIRST,)))
+                    code, report = self.scan(self.VERIFY)
+                    self.assertEqual(code, 1, report)
+                    entry = self.entry(report, self.FIRST)
+                    self.assertIsNone(entry["effective"], entry)
+                    self.assertIn(self.REASON, entry["not_checked"])
+
+    def successor(self, line: str = "B-05", first: str = FIRST, **fields) -> dict:
+        return self.renew(self.root / first, line, 2, settled=0, **fields)
+
+    def assert_withheld_line(self, entry: dict) -> None:
+        self.assertIsNone(entry["effective"], entry)
+        self.assertIn(self.REASON, entry["not_checked"])
+
+    def test_an_unusable_sequence_in_a_successor_slot_withholds_the_earlier_file(self) -> None:
+        for name, seq in (
+            ("missing", ...), ("string", "2"), ("zero", 0), ("true", True),
+            ("float", 2.0), ("null", None),
+        ):
+            for both in (False, True):
+                with self.subTest(name, both=both):
+                    self.setUp()  # an authorization file is written once: a fresh repository
+                    github, _ = self.one_file()
+                    doc = self.successor(limit_usd_micros=1_000_000)
+                    if seq is ...:
+                        del doc["authorization_seq"]
+                    else:
+                        doc["authorization_seq"] = seq
+                    write_json(self.root / self.SECOND, doc)
+                    self.commit()
+                    self.approve_all(github, *((self.FIRST, self.SECOND) if both else (self.FIRST,)))
+                    code, report = self.scan(self.VERIFY)
+                    self.assertEqual(code, 1, report)
+                    entry = self.entry(report, self.FIRST)
+                    self.assertIsNone(entry["effective"], entry)
+                    self.assertIn(self.REASON, entry["not_checked"])
+
+    def gate0_files(self, *lines: str) -> tuple[BudgetGitHub, list[str]]:
+        github = self.git_repo(None)
+        rels = []
+        for line in lines:
+            doc = make_valid_doc(line)
+            rels.append(self.put(doc).relative_to(self.root).as_posix())
+            self.records(f"reports/gate0/{doc['registration_id']}", [])
+        return github, rels
+
+    def test_an_unordered_file_in_a_gate0_successor_slot_withholds_the_earlier_file(self) -> None:
+        for name, lines, taken in (
+            ("B-01 without a sequence", ("B-01",), 0),
+            ("B-12 without a sequence", ("B-01", "B-12"), 1),
+            ("another registration's B-12 file", ("B-01",), 0),
+        ):
+            with self.subTest(name):
+                self.setUp()
+                github, rels = self.gate0_files(*lines)
+                slot = rels[taken].replace(".json", "-s2.json")
+                if name.startswith("another"):
+                    doc = make_valid_doc("B-12")
+                    self.seed(doc)
+                else:
+                    doc = self.successor(lines[taken], rels[taken])
+                    del doc["authorization_seq"]
+                write_json(self.root / slot, doc)
+                self.commit()
+                self.approve_all(github, *rels)
+                code, report = self.scan(self.VERIFY)
+                self.assertEqual(code, 1, report)
+                for rel in rels:
+                    self.assert_withheld_line(self.entry(report, rel))
+
+    def test_an_unordered_file_of_this_line_in_another_lines_place_withholds_it(self) -> None:
+        github, _ = self.one_file()
+        doc = self.successor(limit_usd_micros=1_000_000)
+        del doc["authorization_seq"]
+        write_json(self.root / self.OTHER, doc)
+        self.commit()
+        self.approve_all(github, self.FIRST)
+        for named in ((str(self.root / self.FIRST),), ()):
+            with self.subTest(named=bool(named)):
+                code, report = self.scan(self.VERIFY, *named)
+                self.assertEqual(code, 1, report)
+                self.assert_withheld_line(self.entry(report, self.FIRST))
+
+    def test_an_unreadable_file_in_another_lines_place_is_left_to_that_line(self) -> None:
+        github, _ = self.one_file()
+        (self.root / self.OTHER).write_bytes(b"{")
+        self.commit()
+        self.approve_all(github, self.FIRST)
+        for named in ((str(self.root / self.FIRST),), ()):
+            with self.subTest(named=bool(named)):
+                code, report = self.scan(self.VERIFY, *named)
+                self.assertEqual(code, 1, report)
+                self.assertIs(self.entry(report, self.FIRST)["effective"], True)
+
+    def test_which_lines_a_collection_error_reaches(self) -> None:
+        record = "reports/budget/B-05/dispatches.jsonl"
+        history = {"violations": [{"path": record, "lines": ["B-05"]}]}
+        for source, expected in (
+            ("a.json", {"B-05"}),
+            (record, {"B-05"}),
+            ("reports/budget/B-02/dispatches.jsonl", {"B-02"}),
+            (self.OTHER, {"B-06"}),
+            (self.SECOND, {"B-05"}),
+            ("eval/budget/unknown.json", None),
+            ("reports/gate0/g/dispatches.jsonl", None),
+            ("somewhere else", None),
+            (None, None),
+        ):
+            with self.subTest(source=source):
+                got = vba._lines_reached(
+                    vba._error("x", "y", source=source), {"a.json": "B-05"}, history
+                )
+                self.assertEqual(set(got), expected or set(vba.BUDGET_LINE_RULES))
+
+    def test_the_gate_withholds_for_any_error_code(self) -> None:
+        source = Path(vba.__file__).read_text(encoding="utf-8")
+        codes = sorted(set(re.findall(r'"([a-z][a-z0-9]*(?:_[a-z0-9]+)+)"', source)))
+        self.assertIn("approval_missing", source)
+        for code_name in [*codes, "a_code_added_later"]:
+            for own, shared in ((True, False), (False, True)):
+                entry = {
+                    "path": "a.json", "budget_line": "B-05", "effective": True,
+                    "valid": not own, "not_checked": [],
+                    "errors": [vba._error(code_name, "x", source="a.json")] if own else [],
+                }
+                errors = [vba._error(code_name, "x")] if shared else []
+                vba._withhold_effective([entry], errors, {}, None, superseded=set())
+                self.assertIsNone(entry["effective"], (code_name, own, shared))
 
 
 class N9P1CoverageTests(unittest.TestCase):
