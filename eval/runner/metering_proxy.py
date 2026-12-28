@@ -385,7 +385,7 @@ def _strict_json_loads(raw: bytes) -> Any:
             object_pairs_hook=_unique_pairs,
             parse_constant=_reject_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise ValueError(f"invalid strict JSON: {exc}") from exc
 
 
@@ -405,6 +405,31 @@ class PriceSnapshot:
     input_field: str = "input_tokens"
     output_field: str = "output_tokens"
     subset_fields: tuple[str, ...] = ()
+    aggregate_subsets: tuple[tuple[str, tuple[str, ...]], ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.aggregate_subsets is None:
+            seen_fields = self.priced_fields
+            agg_pairs: list[tuple[str, tuple[str, ...]]] = []
+            if "cache_creation_input_tokens" not in seen_fields:
+                cache_write_members = tuple(
+                    c.usage_field
+                    for c in self.other
+                    if c.usage_field.startswith("cache_creation.")
+                    or c.category.startswith("cache_write")
+                )
+                if cache_write_members:
+                    agg_pairs.append(("cache_creation_input_tokens", cache_write_members))
+            object.__setattr__(self, "aggregate_subsets", tuple(agg_pairs))
+        else:
+            seen_fields = self.priced_fields
+            for agg_field, members in self.aggregate_subsets:
+                if not isinstance(agg_field, str) or not agg_field or agg_field in seen_fields:
+                    raise ValueError(f"invalid aggregate_subsets key: {agg_field!r}")
+                if not members or not all(isinstance(m, str) and m in seen_fields for m in members):
+                    raise ValueError(
+                        f"aggregate_subsets[{agg_field!r}] must name non-empty priced member fields"
+                    )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PriceSnapshot:
@@ -462,6 +487,27 @@ class PriceSnapshot:
             isinstance(s, str) and s for s in raw_subsets
         ):
             raise ValueError("subset_fields must be a sequence of non-empty strings")
+
+        raw_agg = data.get("aggregate_subsets", usage_fields.get("aggregate_subsets"))
+        agg_value: tuple[tuple[str, tuple[str, ...]], ...] | None = None
+        if raw_agg is not None:
+            if not isinstance(raw_agg, Mapping):
+                raise ValueError("aggregate_subsets must be a mapping")
+            agg_pairs: list[tuple[str, tuple[str, ...]]] = []
+            for agg_field, members in raw_agg.items():
+                if not isinstance(agg_field, str) or not agg_field or agg_field in seen_fields:
+                    raise ValueError(f"invalid aggregate_subsets key: {agg_field!r}")
+                if (
+                    not isinstance(members, (list, tuple))
+                    or not members
+                    or not all(isinstance(m, str) and m in seen_fields for m in members)
+                ):
+                    raise ValueError(
+                        f"aggregate_subsets[{agg_field!r}] must name non-empty priced member fields"
+                    )
+                agg_pairs.append((agg_field, tuple(members)))
+            agg_value = tuple(agg_pairs)
+
         return cls(
             p_in=p_in,
             p_out=p_out,
@@ -469,6 +515,7 @@ class PriceSnapshot:
             input_field=input_field,
             output_field=output_field,
             subset_fields=tuple(raw_subsets),
+            aggregate_subsets=agg_value,
         )
 
     @property
@@ -668,8 +715,12 @@ def _deep_merge_into(target: dict[str, Any], patch: Mapping[str, Any]) -> None:
 def find_unpriced_token_fields(
     prices: PriceSnapshot, usage: Mapping[str, Any]
 ) -> tuple[str, ...]:
-    """Return sorted dotted paths of positive *_tokens fields neither priced nor subset."""
-    known = prices.priced_fields | frozenset(prices.subset_fields)
+    """Return sorted dotted paths of positive numeric usage fields neither priced nor declared subset."""
+    known = (
+        prices.priced_fields
+        | frozenset(prices.subset_fields)
+        | frozenset(agg for agg, _ in prices.aggregate_subsets)
+    )
     unpriced: set[str] = set()
 
     def walk(node: Mapping[str, Any], prefix: str) -> None:
@@ -678,8 +729,7 @@ def find_unpriced_token_fields(
             if isinstance(value, Mapping):
                 walk(value, path)
             elif (
-                key.endswith("_tokens")
-                and not isinstance(value, bool)
+                not isinstance(value, bool)
                 and isinstance(value, (int, float))
                 and value > 0
                 and path not in known
@@ -769,6 +819,18 @@ def settle_response(
     by_cat = dict(zeros)
     by_cat["input"] = base_in
     by_cat["output"] = base_out
+    priced_counts: dict[str, int] = {
+        prices.input_field: base_in,
+        prices.output_field: base_out,
+    }
+    rate_by_field: dict[str, int] = {
+        prices.input_field: prices.p_in,
+        prices.output_field: prices.p_out,
+    }
+    kind_by_field: dict[str, str] = {
+        prices.input_field: "input",
+        prices.output_field: "output",
+    }
 
     for cat in prices.other:
         present, raw_val = _get_nested(usage, cat.usage_field)
@@ -789,6 +851,9 @@ def settle_response(
                 output_tokens=0,
                 usage_by_category=zeros,
             )
+        priced_counts[cat.usage_field] = count
+        rate_by_field[cat.usage_field] = cat.micros_per_mtok
+        kind_by_field[cat.usage_field] = cat.kind
         numerator += count * cat.micros_per_mtok
         by_cat[cat.category] = by_cat.get(cat.category, 0) + count
         if cat.kind == "input":
@@ -796,8 +861,41 @@ def settle_response(
         else:
             total_out += count
 
+    # Aggregate-subset residual pricing (e.g., bare cache_creation_input_tokens without tier breakdown):
+    # residual = aggregate - sum(members); when residual > 0, price at max member rate and flag unclassified.
+    residual_unclassified: set[str] = set()
+    for agg_field, member_fields in prices.aggregate_subsets:
+        present, raw_agg = _get_nested(usage, agg_field)
+        if not present:
+            continue
+        if not _is_nonneg_int(raw_agg):
+            return SettlementResult(
+                usage_incomplete=True,
+                settled=reserve_u,
+                counts_layer3=0,
+                settled_by="reserve",
+                terminal_reason="usage_incomplete",
+                unpriced_token_fields=(),
+                over_reserve=False,
+                input_tokens=0,
+                output_tokens=0,
+                usage_by_category=zeros,
+            )
+        member_sum = sum(priced_counts.get(mf, 0) for mf in member_fields)
+        residual = raw_agg - member_sum
+        if residual > 0:
+            max_member_rate = max(rate_by_field[mf] for mf in member_fields)
+            numerator += residual * max_member_rate
+            if any(kind_by_field.get(mf) == "input" for mf in member_fields):
+                total_in += residual
+            else:
+                total_out += residual
+            residual_unclassified.add(agg_field)
+
     actual_cost = ceil_div_million(numerator)
-    unpriced = find_unpriced_token_fields(prices, usage)
+    unpriced = tuple(
+        sorted(set(find_unpriced_token_fields(prices, usage)) | residual_unclassified)
+    )
     return SettlementResult(
         usage_incomplete=False,
         settled=actual_cost,
@@ -888,6 +986,12 @@ class SSEParseResult:
     broken_before_message_delta: bool
     text_output: str
     input_mismatch_fields: tuple[str, ...] = ()
+    missing_message_stop: bool = False
+    malformed_usage_event: bool = False
+    duplicate_message_start: bool = False
+    delta_after_stop: bool = False
+    decreasing_usage_fields: tuple[str, ...] = ()
+    models_seen: tuple[str, ...] = ()
 
 
 def parse_sse_usage(
@@ -896,18 +1000,101 @@ def parse_sse_usage(
     *,
     stream_complete: bool = True,
 ) -> SSEParseResult:
-    """Extract input usage ONLY from message_start and output usage ONLY from last message_delta."""
+    """Extract SSE usage taking monotonic max across all events; never raises.
+
+    Stricter than the literal message_start/last-message_delta clause: every
+    numeric usage field takes the maximum observed across all events so
+    duplicate message_start, shrinking message_delta, or post-stop deltas can
+    never undercount spend, while every anomaly is counted and escalated.
+    Corrupted or unparseable usage events settle as usage_incomplete at u.
+    """
     text = raw_stream.decode("utf-8", errors="replace").replace("\r\n", "\n")
     blocks = text.split("\n\n")
-    # Only fully delimited SSE events (ending in a blank line) are dispatched.
     complete_blocks = blocks[:-1]
+    trailing_fragment = blocks[-1]
 
-    start_usage: dict[str, Any] | None = None
-    last_delta_usage: dict[str, Any] | None = None
-    saw_start = False
+    input_fields = {prices.input_field} | {
+        cat.usage_field for cat in prices.other if cat.kind == "input"
+    }
+    aggregate_fields = {agg for agg, _ in prices.aggregate_subsets}
+    strict_int_fields = (
+        prices.priced_fields | aggregate_fields | frozenset(prices.subset_fields)
+    )
+
+    max_numeric: dict[str, int | float] = {}
+    preserved_meta: dict[str, Any] = {}
+    start_input_values: dict[str, int] = {}
+    decreasing_fields: set[str] = set()
+    input_mismatch_fields: set[str] = set()
+
+    start_count = 0
     saw_delta = False
+    saw_stop = False
+    saw_start_input = False
+    saw_delta_output = False
+    duplicate_message_start = False
+    delta_after_stop = False
+    malformed_usage_event = False
     model: str | None = None
+    models_seen_list: list[str] = []
     text_parts: list[str] = []
+
+    def _merge_usage(usage_obj: Any, *, is_start: bool, is_delta: bool) -> None:
+        nonlocal malformed_usage_event, saw_start_input, saw_delta_output
+        if not isinstance(usage_obj, Mapping):
+            malformed_usage_event = True
+            return
+        leaves = _flatten_leaves(usage_obj)
+        for path, val in leaves.items():
+            if path in strict_int_fields or path.endswith("_tokens"):
+                if not _is_nonneg_int(val):
+                    malformed_usage_event = True
+                    continue
+                if is_start and path == prices.input_field:
+                    saw_start_input = True
+                if is_delta and path == prices.output_field:
+                    saw_delta_output = True
+                if is_start and (path in input_fields or path in aggregate_fields):
+                    prev_s = start_input_values.get(path)
+                    if prev_s is None:
+                        start_input_values[path] = val
+                    else:
+                        if val < prev_s:
+                            decreasing_fields.add(path)
+                        if val > prev_s:
+                            start_input_values[path] = val
+                elif is_delta and (
+                    path in input_fields
+                    or path in aggregate_fields
+                    or path in start_input_values
+                ):
+                    if path not in start_input_values or val != start_input_values[path]:
+                        input_mismatch_fields.add(path)
+                prev = max_numeric.get(path)
+                if prev is not None:
+                    if val < prev:
+                        decreasing_fields.add(path)
+                    elif val > prev:
+                        max_numeric[path] = val
+                else:
+                    max_numeric[path] = val
+            elif not isinstance(val, bool) and isinstance(val, (int, float)):
+                if isinstance(val, float) and (val != val or val in (float("inf"), float("-inf"))):
+                    malformed_usage_event = True
+                    continue
+                if val < 0:
+                    malformed_usage_event = True
+                    continue
+                prev = max_numeric.get(path)
+                if prev is not None:
+                    if val < prev:
+                        decreasing_fields.add(path)
+                    elif val > prev:
+                        max_numeric[path] = val
+                else:
+                    max_numeric[path] = val
+            else:
+                preserved_meta[path] = val
 
     for block in complete_blocks:
         if not block.strip():
@@ -931,29 +1118,52 @@ def parse_sse_usage(
         data_text = "\n".join(data_lines)
         if data_text == "[DONE]":
             continue
+        looks_usage_bearing = (
+            event_name in ("message_start", "message_delta")
+            or "usage" in data_text
+            or "message_start" in data_text
+            or "message_delta" in data_text
+        )
         try:
-            payload = json.loads(data_text)
-        except json.JSONDecodeError:
+            payload = _strict_json_loads(data_text.encode("utf-8"))
+        except ValueError:
+            if looks_usage_bearing:
+                malformed_usage_event = True
             continue
         if not isinstance(payload, dict):
+            if looks_usage_bearing:
+                malformed_usage_event = True
             continue
+
         ev_type = event_name or payload.get("type")
+        if ev_type == "message_stop":
+            saw_stop = True
+            continue
         if ev_type == "message_start":
-            saw_start = True
+            start_count += 1
+            if start_count > 1:
+                duplicate_message_start = True
+            if saw_stop:
+                delta_after_stop = True
             message = payload.get("message")
             if isinstance(message, dict):
                 if isinstance(message.get("model"), str):
-                    model = message["model"]
-                if isinstance(message.get("usage"), dict):
-                    start_usage = _deep_copy_dict(message["usage"])
-            elif isinstance(payload.get("usage"), dict):
-                start_usage = _deep_copy_dict(payload["usage"])
+                    if model is None:
+                        model = message["model"]
+                    models_seen_list.append(message["model"])
+                _merge_usage(message.get("usage"), is_start=True, is_delta=False)
+            elif "usage" in payload:
+                _merge_usage(payload.get("usage"), is_start=True, is_delta=False)
+            else:
+                malformed_usage_event = True
         elif ev_type == "message_delta":
             saw_delta = True
-            if isinstance(payload.get("usage"), dict):
-                last_delta_usage = _deep_copy_dict(payload["usage"])
+            if saw_stop:
+                delta_after_stop = True
+            if "usage" in payload:
+                _merge_usage(payload.get("usage"), is_start=False, is_delta=True)
             else:
-                last_delta_usage = {}
+                malformed_usage_event = True
         elif ev_type == "content_block_delta":
             delta = payload.get("delta")
             if (
@@ -962,53 +1172,60 @@ def parse_sse_usage(
                 and isinstance(delta.get("text"), str)
             ):
                 text_parts.append(delta["text"])
+        elif "usage" in payload:
+            if saw_stop:
+                delta_after_stop = True
+            _merge_usage(payload.get("usage"), is_start=False, is_delta=True)
 
-    broken = not (stream_complete and saw_start and saw_delta)
-    if broken or start_usage is None or last_delta_usage is None:
+    # An unterminated trailing usage-bearing SSE fragment marks the stream malformed.
+    if trailing_fragment.strip() and (
+        '"usage"' in trailing_fragment
+        or "message_start" in trailing_fragment
+        or "message_delta" in trailing_fragment
+    ):
+        malformed_usage_event = True
+
+    missing_stop = bool(saw_delta and not saw_stop)
+    broken = not (stream_complete and start_count >= 1 and saw_delta and not malformed_usage_event)
+    if broken:
         return SSEParseResult(
             usage=None,
             model=model,
-            broken_before_message_delta=broken,
+            broken_before_message_delta=True,
             text_output="".join(text_parts),
+            input_mismatch_fields=tuple(sorted(input_mismatch_fields)),
+            missing_message_stop=missing_stop,
+            malformed_usage_event=malformed_usage_event,
+            duplicate_message_start=duplicate_message_start,
+            delta_after_stop=delta_after_stop,
+            decreasing_usage_fields=tuple(sorted(decreasing_fields)),
+            models_seen=tuple(models_seen_list),
         )
 
-    output_fields = {prices.output_field} | {
-        cat.usage_field for cat in prices.other if cat.kind == "output"
-    }
-    input_fields = {prices.input_field} | {
-        cat.usage_field for cat in prices.other if cat.kind == "input"
-    }
-
-    # Input fields come exclusively from message_start; strip any output fields from it.
-    merged = _deep_copy_dict(start_usage)
-    for out_field in output_fields:
-        _delete_nested(merged, out_field)
-
-    # Output fields come exclusively from the last message_delta.
-    for out_field in output_fields:
-        present, val = _get_nested(last_delta_usage, out_field)
-        if present:
-            _set_nested(merged, out_field, val)
-
-    # Never let message_delta overwrite message_start input fields; count & report mismatches.
-    mismatch_fields: list[str] = []
-    start_leaves = _flatten_leaves(start_usage)
-    delta_leaves = _flatten_leaves(last_delta_usage)
-    for dpath, dval in sorted(delta_leaves.items()):
-        if dpath in output_fields:
-            continue
-        if dpath in input_fields or dpath in start_leaves:
-            if dpath not in start_leaves or start_leaves[dpath] != dval:
-                mismatch_fields.append(dpath)
-        else:
-            _set_nested(merged, dpath, dval)
+    merged: dict[str, Any] = {}
+    for path, val in preserved_meta.items():
+        _set_nested(merged, path, val)
+    for path, val in max_numeric.items():
+        _set_nested(merged, path, val)
+    # Output must appear in at least one message_delta (cannot rely solely on message_start's placeholder),
+    # and input must appear in at least one message_start.
+    if not saw_delta_output:
+        _delete_nested(merged, prices.output_field)
+    if not saw_start_input:
+        _delete_nested(merged, prices.input_field)
 
     return SSEParseResult(
         usage=merged,
         model=model,
         broken_before_message_delta=False,
         text_output="".join(text_parts),
-        input_mismatch_fields=tuple(mismatch_fields),
+        input_mismatch_fields=tuple(sorted(input_mismatch_fields)),
+        missing_message_stop=missing_stop,
+        malformed_usage_event=False,
+        duplicate_message_start=duplicate_message_start,
+        delta_after_stop=delta_after_stop,
+        decreasing_usage_fields=tuple(sorted(decreasing_fields)),
+        models_seen=tuple(models_seen_list),
     )
 
 
@@ -1154,6 +1371,9 @@ class DispatchGate(Protocol):
         thread-safe across concurrent arm runs.
     """
 
+    @property
+    def budget_line(self) -> str: ...
+
     def before_forward(self, ctx: PreForwardContext) -> PreForwardDecision: ...
 
     def after_settle(
@@ -1174,6 +1394,8 @@ class MeteringProxyConfig:
     prices: PriceSnapshot
     profile_max_output_tokens: int
     bound_context: BoundDispatchContext
+    dispatch_gate: DispatchGate
+    expected_model_version: str
     bind_host: str = "127.0.0.1"
     bind_port: int = 0
     credential_file: Path | None = None
@@ -1192,7 +1414,6 @@ class MeteringProxyConfig:
     max_response_body_bytes: int = MAX_RESPONSE_BODY_BYTES
     client_socket_timeout_secs: float = CLIENT_SOCKET_TIMEOUT_SECS
     upstream_timeout_secs: float = 120.0
-    dispatch_gate: DispatchGate | None = None
     clock_ms: Callable[[], int] = field(
         default_factory=lambda: (lambda: time.monotonic_ns() // 1_000_000)
     )
@@ -1211,6 +1432,13 @@ class ArmMeteringState:
     unclassified_usage_requests: int = 0
     compressed_response_requests: int = 0
     sse_input_mismatch_requests: int = 0
+    sse_missing_message_stop_requests: int = 0
+    sse_malformed_usage_requests: int = 0
+    sse_duplicate_message_start_requests: int = 0
+    sse_decreasing_usage_requests: int = 0
+    sse_delta_after_stop_requests: int = 0
+    request_model_mismatch_requests: int = 0
+    response_model_mismatch_requests: int = 0
     token_cap_exceeded: bool = False
     truncation_reason: str = "none"
     y_forced: int | None = None
@@ -1293,9 +1521,24 @@ class MeteringProxyServer:
     def __init__(self, config: MeteringProxyConfig) -> None:
         if not isinstance(config.bound_context, BoundDispatchContext):
             raise ValueError("bound_context must be a BoundDispatchContext instance")
+        if (
+            config.dispatch_gate is None
+            or not callable(getattr(config.dispatch_gate, "before_forward", None))
+            or not callable(getattr(config.dispatch_gate, "after_settle", None))
+        ):
+            raise ValueError("dispatch_gate is required and must implement DispatchGate")
+        gate_budget_line = getattr(config.dispatch_gate, "budget_line", None)
+        if gate_budget_line != config.bound_context.budget_line:
+            raise ValueError(
+                f"dispatch_gate budget_line ({gate_budget_line!r}) must match "
+                f"bound_context.budget_line ({config.bound_context.budget_line!r})"
+            )
+        if type(config.expected_model_version) is not str or not config.expected_model_version:
+            raise ValueError("expected_model_version must be a non-empty string")
         self.config = config
         self._bound_context = config.bound_context
         self._bound_unit_id = config.bound_context.unit_id
+        self._expected_model_bytes = config.expected_model_version.encode("utf-8")
         self.bind_host = _validate_loopback_bind(config.bind_host)
         if not _is_nonneg_int(config.profile_max_output_tokens):
             raise ValueError("profile_max_output_tokens must be a non-negative integer")
@@ -1390,6 +1633,13 @@ class MeteringProxyServer:
                 unclassified_usage_requests=state.unclassified_usage_requests,
                 compressed_response_requests=state.compressed_response_requests,
                 sse_input_mismatch_requests=state.sse_input_mismatch_requests,
+                sse_missing_message_stop_requests=state.sse_missing_message_stop_requests,
+                sse_malformed_usage_requests=state.sse_malformed_usage_requests,
+                sse_duplicate_message_start_requests=state.sse_duplicate_message_start_requests,
+                sse_decreasing_usage_requests=state.sse_decreasing_usage_requests,
+                sse_delta_after_stop_requests=state.sse_delta_after_stop_requests,
+                request_model_mismatch_requests=state.request_model_mismatch_requests,
+                response_model_mismatch_requests=state.response_model_mismatch_requests,
                 token_cap_exceeded=state.token_cap_exceeded,
                 truncation_reason=state.truncation_reason,
                 y_forced=state.y_forced,
@@ -1836,8 +2086,88 @@ class MeteringProxyServer:
                         close_conn=True,
                     )
                     return
+                try:
+                    parsed_req = _strict_json_loads(raw_body)
+                except ValueError as exc:
+                    self._write_json(
+                        handler,
+                        400,
+                        {"error": "invalid_request_body", "detail": str(exc)},
+                        close_conn=True,
+                    )
+                    return
+                if not isinstance(parsed_req, dict):
+                    self._write_json(
+                        handler,
+                        400,
+                        {"error": "invalid_request_body", "detail": "request body must be a JSON object"},
+                        close_conn=True,
+                    )
+                    return
+                req_model = parsed_req.get("model")
+                if (
+                    type(req_model) is not str
+                    or req_model.encode("utf-8") != self._expected_model_bytes
+                ):
+                    with self._lock:
+                        arm = self._get_or_create_arm_locked(arm_run_id)
+                        arm.request_model_mismatch_requests += 1
+                        arm.escalations.append(
+                            {
+                                "reason": "request_model_mismatch",
+                                "seen": req_model,
+                                "expected": self.config.expected_model_version,
+                            }
+                        )
+                    self._write_json(
+                        handler,
+                        400,
+                        {"error": "request_model_mismatch"},
+                        close_conn=True,
+                    )
+                    return
                 reserve_u = decision.reserve_micros
             else:
+                try:
+                    parsed_req = _strict_json_loads(raw_body)
+                except ValueError as exc:
+                    self._write_json(
+                        handler,
+                        400,
+                        {"error": "invalid_request_body", "detail": str(exc)},
+                        close_conn=True,
+                    )
+                    return
+                if not isinstance(parsed_req, dict):
+                    self._write_json(
+                        handler,
+                        400,
+                        {"error": "invalid_request_body", "detail": "request body must be a JSON object"},
+                        close_conn=True,
+                    )
+                    return
+                req_model = parsed_req.get("model")
+                if (
+                    type(req_model) is not str
+                    or req_model.encode("utf-8") != self._expected_model_bytes
+                ):
+                    with self._lock:
+                        arm = self._get_or_create_arm_locked(arm_run_id)
+                        arm.request_model_mismatch_requests += 1
+                        arm.escalations.append(
+                            {
+                                "reason": "request_model_mismatch",
+                                "seen": req_model,
+                                "expected": self.config.expected_model_version,
+                            }
+                        )
+                    self._write_json(
+                        handler,
+                        400,
+                        {"error": "request_model_mismatch"},
+                        close_conn=True,
+                    )
+                    return
                 try:
                     declared_max_out = extract_declared_max_out(raw_body)
                 except ValueError as exc:
@@ -1858,26 +2188,53 @@ class MeteringProxyServer:
 
             ctx = PreForwardContext(bound_context=bound, reserve_u=reserve_u)
             gate = self.config.dispatch_gate
-            gate_token: Any = None
-            if gate is not None:
+            try:
                 gate_decision = gate.before_forward(ctx)
-                if not gate_decision.allowed:
-                    if 3 in gate_decision.layers_hit:
-                        with self._lock:
-                            arm = self._get_or_create_arm_locked(arm_run_id)
-                            if arm.truncation_reason == "none":
-                                arm.truncation_reason = "truncated_cost_cap"
-                                arm.y_forced = 0
-                    self._write_json(
-                        handler,
-                        gate_decision.http_status,
-                        {
-                            "error": gate_decision.reason or "dispatch_refused",
-                            "layers_hit": list(gate_decision.layers_hit),
-                        },
+            except Exception as exc:
+                with self._lock:
+                    arm = self._get_or_create_arm_locked(arm_run_id)
+                    arm.escalations.append(
+                        {"reason": "dispatch_gate_error", "detail": str(exc)}
                     )
-                    return
-                gate_token = gate_decision.token
+                self._write_json(
+                    handler,
+                    503,
+                    {"error": "dispatch_gate_error"},
+                    close_conn=True,
+                )
+                return
+            if not isinstance(gate_decision, PreForwardDecision) or not gate_decision.allowed:
+                layers_hit = (
+                    gate_decision.layers_hit
+                    if isinstance(gate_decision, PreForwardDecision)
+                    else ()
+                )
+                http_status = (
+                    gate_decision.http_status
+                    if isinstance(gate_decision, PreForwardDecision)
+                    else 503
+                )
+                reason = (
+                    gate_decision.reason
+                    if isinstance(gate_decision, PreForwardDecision)
+                    else "dispatch_gate_invalid_decision"
+                )
+                if 3 in layers_hit:
+                    with self._lock:
+                        arm = self._get_or_create_arm_locked(arm_run_id)
+                        if arm.truncation_reason == "none":
+                            arm.truncation_reason = "truncated_cost_cap"
+                            arm.y_forced = 0
+                self._write_json(
+                    handler,
+                    http_status,
+                    {
+                        "error": reason or "dispatch_refused",
+                        "layers_hit": list(layers_hit),
+                    },
+                )
+                return
+            gate_token = gate_decision.token
 
             with self._lock:
                 self._egress_log.append(
@@ -1903,6 +2260,13 @@ class MeteringProxyServer:
                 total_resp_bytes = 0
                 max_resp = self.config.max_response_body_bytes
                 stream_complete = True
+                declared_resp_cl: int | None = None
+                if not getattr(resp, "chunked", False):
+                    raw_cl = resp.getheader("Content-Length")
+                    if raw_cl is not None:
+                        cleaned_cl = raw_cl.strip()
+                        if _DIGITS_RE.fullmatch(cleaned_cl):
+                            declared_resp_cl = int(cleaned_cl)
                 try:
                     while True:
                         chunk = resp.read(16_384)
@@ -1921,19 +2285,20 @@ class MeteringProxyServer:
                         else:
                             response_too_large = True
                     stream_complete = False
+                if declared_resp_cl is not None and total_resp_bytes != declared_resp_cl:
+                    stream_complete = False
                 resp_body = b"".join(chunks)
             except (http.client.HTTPException, OSError):
                 with self._lock:
                     arm = self._get_or_create_arm_locked(arm_run_id)
                     arm.reserve_settled_usd_micros += reserve_u
-                if gate is not None:
-                    gate.after_settle(
-                        ctx,
-                        gate_token,
-                        settled_usd_micros=reserve_u,
-                        settled_by="reserve",
-                        terminal_reason="no_response",
-                    )
+                gate.after_settle(
+                    ctx,
+                    gate_token,
+                    settled_usd_micros=reserve_u,
+                    settled_by="reserve",
+                    terminal_reason="no_response",
+                )
                 self._write_json(handler, 502, {"error": "upstream_no_response"})
                 return
             finally:
@@ -1941,9 +2306,14 @@ class MeteringProxyServer:
 
             response_compressed = _is_non_identity_encoding(content_encoding)
             usage: Mapping[str, Any] | None = None
-            model_seen: str | None = None
+            models_seen_in_resp: list[Any] = []
             broken_sse = False
             sse_input_mismatch_fields: tuple[str, ...] = ()
+            sse_missing_message_stop = False
+            sse_malformed_usage_event = False
+            sse_duplicate_message_start = False
+            sse_delta_after_stop = False
+            sse_decreasing_usage_fields: tuple[str, ...] = ()
 
             if response_too_large:
                 broken_sse = True
@@ -1956,17 +2326,22 @@ class MeteringProxyServer:
                         resp_body, self.config.prices, stream_complete=stream_complete
                     )
                     usage = sse.usage
-                    model_seen = sse.model
+                    models_seen_in_resp.extend(sse.models_seen)
                     broken_sse = sse.broken_before_message_delta
                     sse_input_mismatch_fields = sse.input_mismatch_fields
+                    sse_missing_message_stop = sse.missing_message_stop
+                    sse_malformed_usage_event = sse.malformed_usage_event
+                    sse_duplicate_message_start = sse.duplicate_message_start
+                    sse_delta_after_stop = sse.delta_after_stop
+                    sse_decreasing_usage_fields = sse.decreasing_usage_fields
                 elif stream_complete:
                     try:
                         parsed_resp = _strict_json_loads(resp_body)
                     except ValueError:
                         parsed_resp = None
                     if isinstance(parsed_resp, dict):
-                        if isinstance(parsed_resp.get("model"), str):
-                            model_seen = parsed_resp["model"]
+                        if "model" in parsed_resp:
+                            models_seen_in_resp.append(parsed_resp["model"])
                         raw_usage = parsed_resp.get("usage")
                         if isinstance(raw_usage, dict):
                             usage = raw_usage
@@ -1985,23 +2360,27 @@ class MeteringProxyServer:
                 arm_run_id=arm_run_id,
                 part=part,
                 is_canary=is_canary,
-                model_seen=model_seen,
+                models_seen=tuple(models_seen_in_resp),
                 settlement=settlement,
                 reserve_u=reserve_u,
                 response_compressed=response_compressed,
                 content_encoding=content_encoding,
                 response_too_large=response_too_large,
                 sse_input_mismatch_fields=sse_input_mismatch_fields,
+                sse_missing_message_stop=sse_missing_message_stop,
+                sse_malformed_usage_event=sse_malformed_usage_event,
+                sse_duplicate_message_start=sse_duplicate_message_start,
+                sse_delta_after_stop=sse_delta_after_stop,
+                sse_decreasing_usage_fields=sse_decreasing_usage_fields,
             )
 
-            if gate is not None:
-                gate.after_settle(
-                    ctx,
-                    gate_token,
-                    settled_usd_micros=settlement.settled,
-                    settled_by=settlement.settled_by,
-                    terminal_reason=settlement.terminal_reason,
-                )
+            gate.after_settle(
+                ctx,
+                gate_token,
+                settled_usd_micros=settlement.settled,
+                settled_by=settlement.settled_by,
+                terminal_reason=settlement.terminal_reason,
+            )
 
         if response_too_large:
             self._write_json(
@@ -2017,18 +2396,43 @@ class MeteringProxyServer:
         arm_run_id: str,
         part: str | None,
         is_canary: bool,
-        model_seen: str | None,
+        model_seen: str | None = None,
+        models_seen: tuple[Any, ...] = (),
         settlement: SettlementResult,
         reserve_u: int,
         response_compressed: bool = False,
         content_encoding: str = "",
         response_too_large: bool = False,
         sse_input_mismatch_fields: tuple[str, ...] = (),
+        sse_missing_message_stop: bool = False,
+        sse_malformed_usage_event: bool = False,
+        sse_duplicate_message_start: bool = False,
+        sse_delta_after_stop: bool = False,
+        sse_decreasing_usage_fields: tuple[str, ...] = (),
     ) -> None:
         with self._lock:
             arm = self._get_or_create_arm_locked(arm_run_id)
-            if model_seen is not None:
-                arm.models_seen.append(model_seen)
+            all_models: list[Any] = list(models_seen)
+            if model_seen is not None and not all_models:
+                all_models.append(model_seen)
+            mismatched_models: list[Any] = []
+            for seen in all_models:
+                if isinstance(seen, str):
+                    arm.models_seen.append(seen)
+                    if seen.encode("utf-8") != self._expected_model_bytes:
+                        mismatched_models.append(seen)
+                else:
+                    mismatched_models.append(seen)
+            if mismatched_models:
+                arm.response_model_mismatch_requests += 1
+                for seen in mismatched_models:
+                    arm.escalations.append(
+                        {
+                            "reason": "response_model_mismatch",
+                            "seen": seen,
+                            "expected": self.config.expected_model_version,
+                        }
+                    )
             if settlement.usage_incomplete:
                 arm.usage_incomplete_requests += 1
                 arm.reserve_settled_usd_micros += settlement.settled
@@ -2060,6 +2464,26 @@ class MeteringProxyServer:
                     {
                         "reason": "sse_input_usage_mismatch",
                         "fields": list(sse_input_mismatch_fields),
+                    }
+                )
+            if sse_missing_message_stop:
+                arm.sse_missing_message_stop_requests += 1
+                arm.escalations.append({"reason": "sse_missing_message_stop"})
+            if sse_malformed_usage_event:
+                arm.sse_malformed_usage_requests += 1
+                arm.escalations.append({"reason": "sse_malformed_usage_event"})
+            if sse_duplicate_message_start:
+                arm.sse_duplicate_message_start_requests += 1
+                arm.escalations.append({"reason": "sse_duplicate_message_start"})
+            if sse_delta_after_stop:
+                arm.sse_delta_after_stop_requests += 1
+                arm.escalations.append({"reason": "sse_delta_after_stop"})
+            if sse_decreasing_usage_fields:
+                arm.sse_decreasing_usage_requests += 1
+                arm.escalations.append(
+                    {
+                        "reason": "sse_decreasing_usage",
+                        "fields": list(sse_decreasing_usage_fields),
                     }
                 )
             if settlement.over_reserve:
