@@ -3364,7 +3364,7 @@ pub mod findings {
         fn packaged_key_vectors() {
             let file = vectors("finding-key.json");
             let cases = file["cases"].as_array().unwrap();
-            assert_eq!(cases.len(), 10);
+            assert_eq!(cases.len(), 12);
             for case in cases {
                 let input = &case["input"];
                 let got = finding_key(
@@ -3382,6 +3382,75 @@ pub mod findings {
             }
             for case in file["identifier_fallback"].as_array().unwrap() {
                 assert_eq!(shown(case["input"].as_str().unwrap()), case["replacement"]);
+            }
+        }
+
+        #[test]
+        fn packaged_capacity_vectors() {
+            let file = vectors("findings-selection.json");
+            let section = &file["capacity_near_limit"];
+            let limit = |name: &Value| match name.as_str().unwrap() {
+                "runs" => Limit::Runs,
+                "events" => Limit::Events,
+                "skills" => Limit::Skills,
+                other => panic!("unknown limit {other}"),
+            };
+            let near = |limit: Limit, used: &Value, cap: &Value| Condition::CapacityNearLimit {
+                limit,
+                used: used.as_u64().unwrap(),
+                cap: cap.as_u64().unwrap(),
+            };
+            for name in ["thresholds", "after_revoke_cleanup", "month"] {
+                let cases = section[name].as_array().unwrap();
+                assert!(!cases.is_empty(), "{name}");
+                for case in cases {
+                    let at = match case["month"].as_str().unwrap() {
+                        "2026-12" => DEC,
+                        "2027-01" => JAN,
+                        other => panic!("unknown month {other}"),
+                    };
+                    let condition = near(limit(&case["limit_name"]), &case["used"], &case["limit"]);
+                    let got = describe(&condition, at).unwrap();
+                    let id = &case["id"];
+                    assert_eq!(got.is_some(), case["listed"] == true, "{id}");
+                    let Some(got) = got else { continue };
+                    let severity = serde_json::to_value(got.severity).unwrap();
+                    assert_eq!(severity, case["severity"], "{id}");
+                    assert_eq!(got.subject_id, case["subject_id"], "{id}");
+                    assert_eq!(got.occurrence, case["occurrence"], "{id}");
+                    assert_eq!(got.finding_key, case["finding_key"], "{id}");
+                }
+            }
+
+            let carried = &section["warn_ack_not_carried"];
+            let next = near(Limit::Skills, &carried["used"], &carried["limit"]);
+            let acked_key = carried["acked_finding_key"].as_str().unwrap();
+            let selection = select(vec![found(&next, DEC)], |key| key == acked_key);
+            assert_eq!(
+                selection.items[0].finding.finding_key,
+                carried["finding_key"]
+            );
+            assert_eq!(selection.items[0].acked, carried["acked"] == true);
+
+            for case in section["candidate_order"].as_array().unwrap() {
+                let full = |limit: Limit| found(&near(limit, &10.into(), &10.into()), DEC);
+                // Banks come in first, so only the ordering brings the instance forward.
+                let mut all: Vec<Finding> = (0..case["bank_listed_count"].as_u64().unwrap())
+                    .map(|n| full(Limit::RecordsTotal(format!("bank-{n}"))))
+                    .collect();
+                let instance = case["instance_listed"].as_array().unwrap();
+                all.extend(instance.iter().map(|name| full(limit(name))));
+                assert_eq!(case["acked_count"], 0);
+                let selection = select(all, |_| false);
+                assert_eq!(selection.items.len() as u64, case["returned_count"]);
+                let returned = selection
+                    .items
+                    .iter()
+                    .filter(|item| item.finding.subject_id.ends_with(":instance"))
+                    .count();
+                assert_eq!(returned as u64, case["instance_in_returned"]);
+                let truncated = !selection.truncated_kinds.is_empty();
+                assert_eq!(truncated, case["truncated"] == true);
             }
         }
 
