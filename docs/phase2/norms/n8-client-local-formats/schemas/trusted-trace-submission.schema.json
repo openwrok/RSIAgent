@@ -10,7 +10,8 @@
     "plan2:RV-80",
     "plan2:AM-57",
     "plan2:D-120",
-    "plan2:D-121"
+    "plan2:D-121",
+    "plan2:AM-32"
   ],
   "x-see": [
     "crates/evo-engine/src/evidence.rs:117-126@df5fc78",
@@ -64,6 +65,7 @@
           },
           "x-note": "首行为头行；上限为初值",
           "x-processing-order": [
+            "echo_strip",
             "redact",
             "keep_tail_whole_lines",
             "drop_head_whole_lines_if_request_over",
@@ -127,16 +129,27 @@
           "x-maxBytes": 12000,
           "pattern": "[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
           "not": {
-            "pattern": "\\u0000"
+            "anyOf": [
+              {
+                "pattern": "\\u0000"
+              },
+              {
+                "pattern": "[<＜][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][mMｍＭ][eEｅＥ][mMｍＭ][oOｏＯ][rRｒＲ][yYｙＹ][_＿][cCｃＣ][oOｏＯ][nNｎＮ][tTｔＴ][eEｅＥ][xXｘＸ][tTｔＴ]|[<＜][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][sSｓＳ][kKｋＫ][iIｉＩ][lLｌＬ][lLｌＬ][_＿][cCｃＣ][oOｏＯ][nNｎＮ][tTｔＴ][eEｅＥ][xXｘＸ][tTｔＴ]|[<＜][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][nNｎＮ][oOｏＯ][tTｔＴ][iIｉＩ][cCｃＣ][eEｅＥ]|[<＜][/／][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][mMｍＭ][eEｅＥ][mMｍＭ][oOｏＯ][rRｒＲ][yYｙＹ][_＿][cCｃＣ][oOｏＯ][nNｎＮ][tTｔＴ][eEｅＥ][xXｘＸ][tTｔＴ][>＞]|[<＜][/／][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][sSｓＳ][kKｋＫ][iIｉＩ][lLｌＬ][lLｌＬ][_＿][cCｃＣ][oOｏＯ][nNｎＮ][tTｔＴ][eEｅＥ][xXｘＸ][tTｔＴ][>＞]|[<＜][/／][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][nNｎＮ][oOｏＯ][tTｔＴ][iIｉＩ][cCｃＣ][eEｅＥ][>＞]"
+              }
+            ]
           },
-          "x-note": "body 中头行之后的部分；非空白判断同源码 trim()",
+          "x-note": "取 body 头行以后的内容；非空白判断同源码 trim()；经 NFKC 与大小写折叠后仍含回声标签串的服务端返 400 invalid_input，只拒不改；模式只覆盖不分大小写的半角与全角写法，其余见 vectors/trusted-trace.json#excerpt_cases",
           "x-cases": {
             "accept": [
               "﻿"
             ],
             "reject": [
               "",
-              "a\u0000"
+              "a\u0000",
+              "<rsia_notice",
+              "<rsia_memory_context",
+              "</rsia_skill_context>",
+              "<RSIA_Notice"
             ]
           }
         },
