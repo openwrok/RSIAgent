@@ -126,14 +126,28 @@ class NonRustDeliveryTests(unittest.TestCase):
         (self.root / "frontend/hub/bff.mjs").unlink()
         self.assertTrue(delivery.inspect_contract(self.root))
 
-    def test_zsh_job_is_pinned_downloads_no_shell_and_cannot_skip(self):
-        job = delivery.WORKFLOW.split("  zsh-round-trip:\n")[1]
-        self.assertIn("runs-on: macos-15-intel\n", job)
-        self.assertIn("RSIA_REQUIRE_ZSH: '1'\n", job)
-        self.assertIn("run: zsh --version\n", job)
-        self.assertIn("run: node --test frontend/hub/tests/render.test.mjs\n", job)
-        for install in ("apt", "brew", "curl", "wget", "pip "):
-            self.assertNotIn(install, job)
+    def test_zsh_jobs_are_pinned_and_only_the_manual_one_may_be_skipped(self):
+        jobs = delivery.WORKFLOW.split("  zsh-round-trip:\n")[1]
+        linux, manual = jobs.split("  macos-system-shells-manual:\n")
+        run = "run: node --test frontend/hub/tests/render.test.mjs\n"
+        self.assertIn("runs-on: ubuntu-24.04\n", linux)
+        self.assertIn("RSIA_REQUIRE_ZSH: '1'\n", linux)
+        for line in (
+            "sudo apt-get -o Acquire::Retries=3 update",
+            "sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends zsh",
+            "dpkg-query -W zsh zsh-common",
+            "zsh --version | grep -E '^zsh 5\\.9 '",
+        ):
+            self.assertIn("          " + line + "\n", linux)
+        self.assertIn(run, linux)
+        for banned in ("brew", "curl", "wget", "pip ", "docker", "if:", "continue-on-error"):
+            self.assertNotIn(banned, linux)
+        self.assertIn("    if: github.event_name == 'workflow_dispatch'\n", manual)
+        self.assertIn("runs-on: macos-15\n", manual)
+        self.assertIn("RSIA_REQUIRE_ZSH: '1'\n", manual)
+        self.assertIn(run, manual)
+        for install in ("apt", "brew", "curl", "wget", "pip ", "docker", "continue-on-error"):
+            self.assertNotIn(install, manual)
         path = self.root / delivery.WORKFLOW_PATH
         source = path.read_text()
         for changed in (source.split("  zsh-round-trip:\n")[0], source.replace("RSIA_REQUIRE_ZSH: '1'", "RSIA_REQUIRE_ZSH: '0'")):

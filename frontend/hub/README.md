@@ -23,6 +23,20 @@ Test: `node --test frontend/hub/tests/*.test.mjs`.
 `node frontend/hub/tests/mock-serve.mjs <port> <token>` stands in for serve
 during page work.
 
+## Shells the rendered commands were tested with
+
+The round trip test runs on Linux for every pull request, under `/bin/sh`
+(dash), bash 5.2 and zsh 5.9. The shells that come with macOS (`/bin/zsh`,
+`/bin/bash` 3.2.57 and `/bin/sh`, which is bash 3.2 in POSIX mode) are **not
+tested**. Before running a rendered command on a Mac for the first time, run
+`RSIA_REQUIRE_ZSH=1 node --test frontend/hub/tests/render.test.mjs` on that
+machine. It must report 0 failures and 0 skips.
+
+In the same workflow, the `frontend` job has no zsh and marks the zsh case as
+skipped; the `zsh-round-trip` job installs zsh and fails without it. The
+`macos-system-shells-manual` job runs only when started by hand, so a skipped
+entry for it on a pull request is not a test result.
+
 ## Routes
 
 | Path | Method | Answer |

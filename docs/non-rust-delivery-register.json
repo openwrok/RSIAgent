@@ -11,13 +11,20 @@
   "python_version": "3.12",
   "zsh_job": {
     "job": "zsh-round-trip",
-    "runs_on": "macos-15-intel",
+    "runs_on": "ubuntu-24.04",
+    "zsh_source": "Ubuntu archive package zsh, apt-get, version asserted 5.9",
     "command": [
       "node",
       "--test",
       "frontend/hub/tests/render.test.mjs"
     ],
     "evidence": "that job's own log, with the zsh version; not part of the frontend receipt"
+  },
+  "macos_manual_job": {
+    "job": "macos-system-shells-manual",
+    "runs_on": "macos-15",
+    "trigger": "workflow_dispatch only",
+    "evidence": "none on pull requests"
   },
   "groups": {
     "frontend": {
