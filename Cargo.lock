@@ -1678,6 +1678,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsia-bench"
+version = "0.2.0"
+
+[[package]]
 name = "rsia-checkpoint"
 version = "0.2.0"
 dependencies = [
