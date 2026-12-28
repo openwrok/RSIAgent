@@ -1,0 +1,103 @@
+# Tripwire rules (plan2:AM-11, plan2:D-64). Text that matches is replaced by
+# `[REDACTED:<rule_id>]` before anything is extracted from it. Any change here
+# means rerunning the plan2:A1-07 check.
+#
+# Each `[[rule]]` has rule_id ([a-z0-9_]+, unique), class ("secret"|"rubric") and
+# pattern: Rust `regex` syntax, ASCII semantics. A group named `value` is the
+# part replaced; without one, the whole match is. `min_entropy` (bits per byte of
+# `value`) is an initial value, as are the lengths in the patterns. Where hits
+# overlap, the earliest start wins, then the earliest rule in this file.
+# Only the TOML used here is read: single-quoted strings and plain numbers.
+
+# Through the END line when there is one, else to the end of the base64 block:
+# header lines, then lines of 16 or more characters, or a padded last line.
+[[rule]]
+rule_id = 'private_key'
+class = 'secret'
+pattern = '-----BEGIN[ A-Z0-9]*PRIVATE KEY[ A-Z0-9]*-----(?:(?:[^-]|-{1,4}[^-])*-*-----END[ A-Z0-9]*PRIVATE KEY[ A-Z0-9]*-----|(?:(?:[ \t]*(?:\r?\n|\\r|\\n))+[-+ \t]*(?:[A-Za-z-]+: [^\r\n\\]*|[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]+={1,2}))*)'
+
+[[rule]]
+rule_id = 'aws_access_key'
+class = 'secret'
+pattern = '(?:AKIA|ASIA)[0-9A-Z]{16}'
+
+[[rule]]
+rule_id = 'google_api_key'
+class = 'secret'
+pattern = 'AIza[0-9A-Za-z_-]{35,}'
+
+[[rule]]
+rule_id = 'azure_account_key'
+class = 'secret'
+pattern = '(?i:AccountKey)=(?P<value>[A-Za-z0-9+/]{20,}={0,2})'
+
+[[rule]]
+rule_id = 'github_token'
+class = 'secret'
+pattern = 'gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,}'
+
+[[rule]]
+rule_id = 'gitlab_token'
+class = 'secret'
+pattern = 'gl(?:pat|dt|rt|cbt|ptt|ft|imt|agent|oas|soat)-[A-Za-z0-9_-]{20,}'
+
+[[rule]]
+rule_id = 'jwt'
+class = 'secret'
+pattern = 'eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*'
+
+[[rule]]
+rule_id = 'authorization_header'
+class = 'secret'
+pattern = '(?i:authorization)(?:\\?[\x22\x27]\]?)?[ \t]*[:=][ \t]*(?:\\?[\x22\x27])?(?i:bearer|basic|token)[ \t]+(?P<value>[A-Za-z0-9._~+/=-]{8,})'
+
+[[rule]]
+rule_id = 'url_password'
+class = 'secret'
+pattern = '://[^\s/?#@:\x22\x27]*:(?P<value>(?:[^\s/?#\x22\x27\[]|\[[^R\s/?#\x22\x27])[^\s/?#\x22\x27]*)@'
+
+# The three assignment rules never start a value with `[R`, so that a marker is
+# not taken for one. A quoted value may follow a type annotation.
+[[rule]]
+rule_id = 'assignment_double_quoted'
+class = 'secret'
+pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\\?[\x22\x27]\]?)?[ \t]*(?::[ \t]*&?[A-Za-z0-9_<>\x27 ]+=|=>|:=|=|:)[ \t]*\\?\x22(?P<value>(?:[^\x22\\\r\n\[]|\\[^\r\n]|\[[^R\x22\\\r\n])(?:[^\x22\\\r\n]|\\[^\r\n]){7,})'
+min_entropy = 2.5
+
+[[rule]]
+rule_id = 'assignment_single_quoted'
+class = 'secret'
+pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\\?[\x22\x27]\]?)?[ \t]*(?::[ \t]*&?[A-Za-z0-9_<>\x27 ]+=|=>|:=|=|:)[ \t]*\\?\x27(?P<value>(?:[^\x27\\\r\n\[]|\\[^\r\n]|\[[^R\x27\\\r\n])(?:[^\x27\\\r\n]|\\[^\r\n]){7,})'
+min_entropy = 2.5
+
+# A value starting with `:` or `=` is a path (`::`) or a comparison (`==`).
+[[rule]]
+rule_id = 'assignment_unquoted'
+class = 'secret'
+pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\\?[\x22\x27]\]?)?[ \t]*(?:=>|:=|=|:)[ \t]*(?P<value>(?:[^\s\x22\x27`=:\[]|\[[^R\s\x22\x27`])[^\s\x22\x27`]{7,})'
+min_entropy = 2.5
+
+[[rule]]
+rule_id = 'rubric_f2p'
+class = 'rubric'
+pattern = '(?i:fail_to_pass)'
+
+[[rule]]
+rule_id = 'rubric_p2p'
+class = 'rubric'
+pattern = '(?i:pass_to_pass)'
+
+[[rule]]
+rule_id = 'rubric_grader_field'
+class = 'rubric'
+pattern = '(?:grader|oracle|scorer)_(?:receipt_ids?|receipt_digest|payload_digest|code_digest|digest|answer_json|answer)|hidden_tests_sha256|solution_sha256|expected_text_digest'
+
+[[rule]]
+rule_id = 'rubric_hidden_test_path'
+class = 'rubric'
+pattern = '(?:eval/grader|eval/tasks/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:hidden|solution))[A-Za-z0-9_./-]*|hidden[_-]tests?/[A-Za-z0-9_./-]*'
+
+[[rule]]
+rule_id = 'rubric_gold_marker'
+class = 'rubric'
+pattern = '(?:HIDDEN_EVAL|GROUND_TRUTH|oracle_eval|oracle_solution):|\bANSWER:|(?i:\bgold[_ -](?:patch|solution))'
