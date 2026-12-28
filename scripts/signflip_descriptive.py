@@ -66,6 +66,21 @@ VALID_TRUNCATION_REASONS = frozenset(
     )
 )
 
+# F1 of the pilot (plan2:D-105): the registered attempt limit M picks the quantile.
+F1_Z_ALPHA = {
+    1: Fraction("1.6448536270"),
+    2: Fraction("1.9599639846"),
+    3: Fraction("2.1280452342"),
+}
+F1_Z_POWER = Fraction("0.8416212336")
+F1_KAPPA_REPO = Fraction(23, 20)
+F1_MAIN_CLUSTERS = 80
+F1_MAX_MDE_SQUARED = Fraction(9, 400)
+F1_MIN_VALID_CLUSTERS = 23
+F1_PILOT_RUNS = 2
+F1_MAIN_RUNS = 3
+_F1_CLUSTER_KEYS = frozenset(("cluster_id", "invalid", "treatment_y", "control_y"))
+
 SYMMETRY_NULL_HYPOTHESIS = (
     "The distribution of equal-repo-weighted cluster-level paired differences "
     "d_i is symmetric about 0. This is a symmetry null hypothesis, not a "
@@ -1322,6 +1337,102 @@ def recompute_from_outcomes(
         "R_c": r_c,
         "R_l": r_l,
         "any_ratio_uncomputable": (r_c["status"] != "ok" or r_l["status"] != "ok"),
+    }
+
+
+def _rational_pair(value: Fraction) -> dict[str, int]:
+    return {"num": value.numerator, "den": value.denominator}
+
+
+def pilot_mde(sigma_d_squared: Fraction, *, m: int) -> dict[str, Any]:
+    """Exact F1 decision for a main-trial variance of d_i (plan2:D-105).
+
+    mde_squared = (z_{1-alpha_m} + z_0.80)^2 * kappa^2 * sigma_d^2 / 80;
+    ``mde_ceil4`` is the MDE rounded up to four decimals, in ten-thousandths.
+    """
+    if type(m) is not int or m not in F1_Z_ALPHA:
+        raise ValueError(f"m must be one of {sorted(F1_Z_ALPHA)}, got {m!r}")
+    z = F1_Z_ALPHA[m] + F1_Z_POWER
+    mde_squared = z**2 * F1_KAPPA_REPO**2 * sigma_d_squared / F1_MAIN_CLUSTERS
+    target = math.ceil(mde_squared * 10**8)
+    ceil4 = math.isqrt(target)
+    if ceil4 * ceil4 < target:
+        ceil4 += 1
+    return {
+        "m": m,
+        "mde_squared": _rational_pair(mde_squared),
+        "mde_ceil4": ceil4,
+        "passed": mde_squared <= F1_MAX_MDE_SQUARED,
+    }
+
+
+def _sample_variance(values: Sequence[Fraction]) -> Fraction:
+    mean = sum(values, Fraction(0)) / len(values)
+    return sum(((v - mean) ** 2 for v in values), Fraction(0)) / (len(values) - 1)
+
+
+def pilot_sigma_d_for_k3(
+    clusters: Sequence[Mapping[str, Any]], *, m: int
+) -> dict[str, Any]:
+    """Convert a k=2 pilot to the k=3 variance of d_i and apply F1.
+
+    Each cluster is ``{cluster_id, invalid, treatment_y, control_y}`` with two
+    0/1 outcomes per arm. Invalid clusters are left out. With fewer than 23
+    valid clusters the estimate is reported and ``passed`` is ``None``.
+    """
+    if not isinstance(clusters, Sequence) or isinstance(clusters, (str, bytes)):
+        raise ValueError("clusters must be a sequence")
+    seen: set[str] = set()
+    means_diff: list[Fraction] = []
+    within: dict[str, list[Fraction]] = {"treatment_y": [], "control_y": []}
+    for idx, item in enumerate(clusters):
+        where = f"clusters[{idx}]"
+        if not isinstance(item, Mapping) or set(item) != _F1_CLUSTER_KEYS:
+            raise ValueError(f"{where} needs exactly {sorted(_F1_CLUSTER_KEYS)}")
+        cid = _validate_nonempty_str(item["cluster_id"], field_name=f"{where}.cluster_id")
+        if cid in seen:
+            raise ValueError(f"duplicate cluster_id: {cid!r}")
+        seen.add(cid)
+        if not isinstance(item["invalid"], bool):
+            raise ValueError(f"{where}.invalid must be bool")
+        for key in within:
+            ys = item[key]
+            if (
+                not isinstance(ys, list)
+                or len(ys) != F1_PILOT_RUNS
+                or any(type(y) is not int or y not in (0, 1) for y in ys)
+            ):
+                raise ValueError(f"{where}.{key} must hold {F1_PILOT_RUNS} outcomes, 0 or 1")
+        if item["invalid"]:
+            continue
+        for key, values in within.items():
+            values.append(_sample_variance([Fraction(y) for y in item[key]]))
+        means_diff.append(
+            Fraction(sum(item["treatment_y"]) - sum(item["control_y"]), F1_PILOT_RUNS)
+        )
+
+    n_valid = len(means_diff)
+    if n_valid < 2:
+        raise ValueError(f"at least 2 valid clusters are needed, got {n_valid}")
+    sigma2_t = sum(within["treatment_y"], Fraction(0)) / n_valid
+    sigma2_c = sum(within["control_y"], Fraction(0)) / n_valid
+    s2_d = _sample_variance(means_diff)
+    tau2_untruncated = s2_d - (sigma2_t + sigma2_c) / F1_PILOT_RUNS
+    tau2 = max(Fraction(0), tau2_untruncated)
+    sigma_d_squared = tau2 + (sigma2_t + sigma2_c) / F1_MAIN_RUNS
+    decision = pilot_mde(sigma_d_squared, m=m)
+    if n_valid < F1_MIN_VALID_CLUSTERS:
+        decision["passed"] = None
+    return {
+        "n_valid": n_valid,
+        "sigma2_t": _rational_pair(sigma2_t),
+        "sigma2_c": _rational_pair(sigma2_c),
+        "s2_d": _rational_pair(s2_d),
+        "tau2_untruncated": _rational_pair(tau2_untruncated),
+        "tau2_truncated_to_zero": tau2_untruncated < 0,
+        "tau2": _rational_pair(tau2),
+        "sigma_d_squared": _rational_pair(sigma_d_squared),
+        **decision,
     }
 
 
