@@ -1,5 +1,5 @@
 {
-  "note": "输入为示例",
+  "note": "输入为示例；工具定义的键与次序同各协议构造器所出，其中的参数 schema 从简",
   "schema": "rsia.norms.derivation_vectors.v1",
   "canonicalization": "RFC 8785",
   "x-source": "crates/evo-core/src/lib.rs:128-138@df5fc78",
@@ -29,24 +29,32 @@
               "definitions": [
                 {
                   "name": "evo_prepare",
+                  "path": "/v1/tools/prepare",
+                  "method": "POST",
                   "input_schema": {
                     "type": "object"
                   }
                 },
                 {
                   "name": "evo_feedback",
+                  "path": "/v1/tools/feedback",
+                  "method": "POST",
                   "input_schema": {
                     "type": "object"
                   }
                 },
                 {
                   "name": "evo_propose",
+                  "path": "/v1/tools/propose",
+                  "method": "POST",
                   "input_schema": {
                     "type": "object"
                   }
                 },
                 {
                   "name": "evo_inspect",
+                  "path": "/v1/tools/inspect",
+                  "method": "POST",
                   "input_schema": {
                     "type": "object"
                   }
@@ -64,10 +72,10 @@
             },
             "capability_level": "tool_only"
           },
-          "jcs": "[\"rsia.delivery_surface.v1\",{\"capability_level\":\"tool_only\",\"host_capabilities\":{\"available\":[\"fs_read\",\"fs_write\"],\"granted\":[\"fs_read\"]},\"host_id\":\"host-a\",\"host_surface_projection_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"mandatory_context_digest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"model_id\":\"model-x\",\"namespace\":\"default\",\"profile_id\":\"prof\",\"schema_version\":\"rsia.delivery_surface.v1\",\"tool_source\":{\"definitions\":[{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_prepare\"},{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_feedback\"},{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_propose\"},{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_inspect\"}],\"domain\":\"http_protocol\",\"producer_id\":\"evo-http.typed_routes\",\"producer_version\":\"rsia.http_typed_routes.v1\",\"schema_version\":\"rsia.tool_source.v1\"}}]",
-          "jcs_hex": "5b22727369612e64656c69766572795f737572666163652e7631222c7b226361706162696c6974795f6c6576656c223a22746f6f6c5f6f6e6c79222c22686f73745f6361706162696c6974696573223a7b22617661696c61626c65223a5b2266735f72656164222c2266735f7772697465225d2c226772616e746564223a5b2266735f72656164225d7d2c22686f73745f6964223a22686f73742d61222c22686f73745f737572666163655f70726f6a656374696f6e5f646967657374223a2261616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161222c226d616e6461746f72795f636f6e746578745f646967657374223a2262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262222c226d6f64656c5f6964223a226d6f64656c2d78222c226e616d657370616365223a2264656661756c74222c2270726f66696c655f6964223a2270726f66222c22736368656d615f76657273696f6e223a22727369612e64656c69766572795f737572666163652e7631222c22746f6f6c5f736f75726365223a7b22646566696e6974696f6e73223a5b7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f70726570617265227d2c7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f666565646261636b227d2c7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f70726f706f7365227d2c7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f696e7370656374227d5d2c22646f6d61696e223a22687474705f70726f746f636f6c222c2270726f64756365725f6964223a2265766f2d687474702e74797065645f726f75746573222c2270726f64756365725f76657273696f6e223a22727369612e687474705f74797065645f726f757465732e7631222c22736368656d615f76657273696f6e223a22727369612e746f6f6c5f736f757263652e7631227d7d5d",
-          "sha256": "da917195c85b23228a1d7fb6f731cdd8624bcf98a6c3e617fa7d7fa9d6823fc9",
-          "value": "delivery-surface-da917195c85b23228a1d7fb6f731cdd8624bcf98a6c3e617fa7d7fa9d6823fc9"
+          "jcs": "[\"rsia.delivery_surface.v1\",{\"capability_level\":\"tool_only\",\"host_capabilities\":{\"available\":[\"fs_read\",\"fs_write\"],\"granted\":[\"fs_read\"]},\"host_id\":\"host-a\",\"host_surface_projection_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"mandatory_context_digest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"model_id\":\"model-x\",\"namespace\":\"default\",\"profile_id\":\"prof\",\"schema_version\":\"rsia.delivery_surface.v1\",\"tool_source\":{\"definitions\":[{\"input_schema\":{\"type\":\"object\"},\"method\":\"POST\",\"name\":\"evo_prepare\",\"path\":\"/v1/tools/prepare\"},{\"input_schema\":{\"type\":\"object\"},\"method\":\"POST\",\"name\":\"evo_feedback\",\"path\":\"/v1/tools/feedback\"},{\"input_schema\":{\"type\":\"object\"},\"method\":\"POST\",\"name\":\"evo_propose\",\"path\":\"/v1/tools/propose\"},{\"input_schema\":{\"type\":\"object\"},\"method\":\"POST\",\"name\":\"evo_inspect\",\"path\":\"/v1/tools/inspect\"}],\"domain\":\"http_protocol\",\"producer_id\":\"evo-http.typed_routes\",\"producer_version\":\"rsia.http_typed_routes.v1\",\"schema_version\":\"rsia.tool_source.v1\"}}]",
+          "jcs_hex": "5b22727369612e64656c69766572795f737572666163652e7631222c7b226361706162696c6974795f6c6576656c223a22746f6f6c5f6f6e6c79222c22686f73745f6361706162696c6974696573223a7b22617661696c61626c65223a5b2266735f72656164222c2266735f7772697465225d2c226772616e746564223a5b2266735f72656164225d7d2c22686f73745f6964223a22686f73742d61222c22686f73745f737572666163655f70726f6a656374696f6e5f646967657374223a2261616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161222c226d616e6461746f72795f636f6e746578745f646967657374223a2262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262222c226d6f64656c5f6964223a226d6f64656c2d78222c226e616d657370616365223a2264656661756c74222c2270726f66696c655f6964223a2270726f66222c22736368656d615f76657273696f6e223a22727369612e64656c69766572795f737572666163652e7631222c22746f6f6c5f736f75726365223a7b22646566696e6974696f6e73223a5b7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226d6574686f64223a22504f5354222c226e616d65223a2265766f5f70726570617265222c2270617468223a222f76312f746f6f6c732f70726570617265227d2c7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226d6574686f64223a22504f5354222c226e616d65223a2265766f5f666565646261636b222c2270617468223a222f76312f746f6f6c732f666565646261636b227d2c7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226d6574686f64223a22504f5354222c226e616d65223a2265766f5f70726f706f7365222c2270617468223a222f76312f746f6f6c732f70726f706f7365227d2c7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226d6574686f64223a22504f5354222c226e616d65223a2265766f5f696e7370656374222c2270617468223a222f76312f746f6f6c732f696e7370656374227d5d2c22646f6d61696e223a22687474705f70726f746f636f6c222c2270726f64756365725f6964223a2265766f2d687474702e74797065645f726f75746573222c2270726f64756365725f76657273696f6e223a22727369612e687474705f74797065645f726f757465732e7631222c22736368656d615f76657273696f6e223a22727369612e746f6f6c5f736f757263652e7631227d7d5d",
+          "sha256": "4fb5d35e9d0a447854145e2f2b71248b2aae4867d0a5a8283b76bb98e963ffff",
+          "value": "delivery-surface-4fb5d35e9d0a447854145e2f2b71248b2aae4867d0a5a8283b76bb98e963ffff"
         },
         {
           "name": "mcp_surface",
@@ -86,26 +94,30 @@
               "producer_version": "rmcp-3.9.0",
               "definitions": [
                 {
-                  "name": "evo_prepare",
-                  "input_schema": {
-                    "type": "object"
-                  }
-                },
-                {
                   "name": "evo_feedback",
-                  "input_schema": {
-                    "type": "object"
-                  }
-                },
-                {
-                  "name": "evo_propose",
-                  "input_schema": {
+                  "description": "Record self-reported run feedback without treating it as independent scoring",
+                  "inputSchema": {
                     "type": "object"
                   }
                 },
                 {
                   "name": "evo_inspect",
-                  "input_schema": {
+                  "description": "Inspect an authorized redacted object in the caller's fixed scope",
+                  "inputSchema": {
+                    "type": "object"
+                  }
+                },
+                {
+                  "name": "evo_prepare",
+                  "description": "Prepare a fixed run snapshot and return only approved active skills",
+                  "inputSchema": {
+                    "type": "object"
+                  }
+                },
+                {
+                  "name": "evo_propose",
+                  "description": "Submit a bounded proposal for validation; this never approves or releases it",
+                  "inputSchema": {
                     "type": "object"
                   }
                 }
@@ -122,10 +134,10 @@
             },
             "capability_level": "tool_only"
           },
-          "jcs": "[\"rsia.delivery_surface.v1\",{\"capability_level\":\"tool_only\",\"host_capabilities\":{\"available\":[\"fs_read\",\"fs_write\"],\"granted\":[\"fs_read\"]},\"host_id\":\"host-b\",\"host_surface_projection_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"mandatory_context_digest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"model_id\":\"model-x\",\"namespace\":\"default\",\"profile_id\":\"prof\",\"schema_version\":\"rsia.delivery_surface.v1\",\"tool_source\":{\"definitions\":[{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_prepare\"},{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_feedback\"},{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_propose\"},{\"input_schema\":{\"type\":\"object\"},\"name\":\"evo_inspect\"}],\"domain\":\"mcp_protocol\",\"producer_id\":\"rmcp.ToolRouter.list_all\",\"producer_version\":\"rmcp-3.9.0\",\"schema_version\":\"rsia.tool_source.v1\"}}]",
-          "jcs_hex": "5b22727369612e64656c69766572795f737572666163652e7631222c7b226361706162696c6974795f6c6576656c223a22746f6f6c5f6f6e6c79222c22686f73745f6361706162696c6974696573223a7b22617661696c61626c65223a5b2266735f72656164222c2266735f7772697465225d2c226772616e746564223a5b2266735f72656164225d7d2c22686f73745f6964223a22686f73742d62222c22686f73745f737572666163655f70726f6a656374696f6e5f646967657374223a2261616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161222c226d616e6461746f72795f636f6e746578745f646967657374223a2262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262222c226d6f64656c5f6964223a226d6f64656c2d78222c226e616d657370616365223a2264656661756c74222c2270726f66696c655f6964223a2270726f66222c22736368656d615f76657273696f6e223a22727369612e64656c69766572795f737572666163652e7631222c22746f6f6c5f736f75726365223a7b22646566696e6974696f6e73223a5b7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f70726570617265227d2c7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f666565646261636b227d2c7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f70726f706f7365227d2c7b22696e7075745f736368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f696e7370656374227d5d2c22646f6d61696e223a226d63705f70726f746f636f6c222c2270726f64756365725f6964223a22726d63702e546f6f6c526f757465722e6c6973745f616c6c222c2270726f64756365725f76657273696f6e223a22726d63702d332e392e30222c22736368656d615f76657273696f6e223a22727369612e746f6f6c5f736f757263652e7631227d7d5d",
-          "sha256": "731d9966a72b082e8fa7d32c578cd0e9bd107877eb854d02d91ce6ae4ce966ae",
-          "value": "delivery-surface-731d9966a72b082e8fa7d32c578cd0e9bd107877eb854d02d91ce6ae4ce966ae"
+          "jcs": "[\"rsia.delivery_surface.v1\",{\"capability_level\":\"tool_only\",\"host_capabilities\":{\"available\":[\"fs_read\",\"fs_write\"],\"granted\":[\"fs_read\"]},\"host_id\":\"host-b\",\"host_surface_projection_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"mandatory_context_digest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"model_id\":\"model-x\",\"namespace\":\"default\",\"profile_id\":\"prof\",\"schema_version\":\"rsia.delivery_surface.v1\",\"tool_source\":{\"definitions\":[{\"description\":\"Record self-reported run feedback without treating it as independent scoring\",\"inputSchema\":{\"type\":\"object\"},\"name\":\"evo_feedback\"},{\"description\":\"Inspect an authorized redacted object in the caller's fixed scope\",\"inputSchema\":{\"type\":\"object\"},\"name\":\"evo_inspect\"},{\"description\":\"Prepare a fixed run snapshot and return only approved active skills\",\"inputSchema\":{\"type\":\"object\"},\"name\":\"evo_prepare\"},{\"description\":\"Submit a bounded proposal for validation; this never approves or releases it\",\"inputSchema\":{\"type\":\"object\"},\"name\":\"evo_propose\"}],\"domain\":\"mcp_protocol\",\"producer_id\":\"rmcp.ToolRouter.list_all\",\"producer_version\":\"rmcp-3.9.0\",\"schema_version\":\"rsia.tool_source.v1\"}}]",
+          "jcs_hex": "5b22727369612e64656c69766572795f737572666163652e7631222c7b226361706162696c6974795f6c6576656c223a22746f6f6c5f6f6e6c79222c22686f73745f6361706162696c6974696573223a7b22617661696c61626c65223a5b2266735f72656164222c2266735f7772697465225d2c226772616e746564223a5b2266735f72656164225d7d2c22686f73745f6964223a22686f73742d62222c22686f73745f737572666163655f70726f6a656374696f6e5f646967657374223a2261616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161222c226d616e6461746f72795f636f6e746578745f646967657374223a2262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262222c226d6f64656c5f6964223a226d6f64656c2d78222c226e616d657370616365223a2264656661756c74222c2270726f66696c655f6964223a2270726f66222c22736368656d615f76657273696f6e223a22727369612e64656c69766572795f737572666163652e7631222c22746f6f6c5f736f75726365223a7b22646566696e6974696f6e73223a5b7b226465736372697074696f6e223a225265636f72642073656c662d7265706f727465642072756e20666565646261636b20776974686f7574207472656174696e6720697420617320696e646570656e64656e742073636f72696e67222c22696e707574536368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f666565646261636b227d2c7b226465736372697074696f6e223a22496e737065637420616e20617574686f72697a6564207265646163746564206f626a65637420696e207468652063616c6c657227732066697865642073636f7065222c22696e707574536368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f696e7370656374227d2c7b226465736372697074696f6e223a225072657061726520612066697865642072756e20736e617073686f7420616e642072657475726e206f6e6c7920617070726f7665642061637469766520736b696c6c73222c22696e707574536368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f70726570617265227d2c7b226465736372697074696f6e223a225375626d6974206120626f756e6465642070726f706f73616c20666f722076616c69646174696f6e3b2074686973206e6576657220617070726f766573206f722072656c6561736573206974222c22696e707574536368656d61223a7b2274797065223a226f626a656374227d2c226e616d65223a2265766f5f70726f706f7365227d5d2c22646f6d61696e223a226d63705f70726f746f636f6c222c2270726f64756365725f6964223a22726d63702e546f6f6c526f757465722e6c6973745f616c6c222c2270726f64756365725f76657273696f6e223a22726d63702d332e392e30222c22736368656d615f76657273696f6e223a22727369612e746f6f6c5f736f757263652e7631227d7d5d",
+          "sha256": "bb843b35bd0bbb64132bec04e089c2c6b9be184678ec61a47fac95ee17f69602",
+          "value": "delivery-surface-bb843b35bd0bbb64132bec04e089c2c6b9be184678ec61a47fac95ee17f69602"
         }
       ]
     }
