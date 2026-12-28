@@ -182,6 +182,11 @@ pub trait ModelTransport: Send + Sync {
     }
     /// `None` means no external or fixture dispatch is authorized.
     fn provenance(&self) -> Option<ModelExecutionProvenance>;
+    /// The digest of the only model this transport serves (plan2:AM-49).
+    /// `None` leaves the model of a request unjudged before the reservation.
+    fn served_model_digest(&self) -> Option<&str> {
+        None
+    }
 
     async fn execute(
         &self,
@@ -874,6 +879,19 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         }
     }
 
+    /// The refusal of a request frozen for a model the transport does not serve,
+    /// answered as a released `configuration_mismatch` would be, before anything
+    /// is reserved.
+    fn unserved_model_refusal(&self, request: &ModelRequest) -> Option<ModelResponse> {
+        let served = self.transport.served_model_digest()?;
+        (served != request.model_digest).then(|| ModelResponse::Rejected {
+            request_id: request.request_id.clone(),
+            kind: ModelRejectionKind::Unauthorized,
+            reason: format!("{PRE_DISPATCH_REASON_PREFIX}configuration_mismatch"),
+            dispatch: RejectedDispatch::NotDispatched,
+        })
+    }
+
     async fn release_pre_dispatch(
         &self,
         mut session: Session,
@@ -962,6 +980,7 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
             Ok(existing) => existing,
             Err(refusal) => return Ok(pre_dispatch_refusal(&request, &refusal)),
         };
+        let recorded = existing.is_some();
         if let Some(existing) = existing {
             if existing.request_artifact.as_ref().is_some_and(|artifact| {
                 matches!(
@@ -1001,6 +1020,10 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
                 dispatch: RejectedDispatch::NotDispatched,
             });
         };
+        // A call already on the ledger is not judged again: it may be paid for.
+        if !recorded && let Some(refusal) = self.unserved_model_refusal(&request) {
+            return Ok(refusal);
+        }
         let now = self.now()?;
         let lease_until = now
             .checked_add(self.config.lease_seconds)
@@ -1256,10 +1279,11 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             .root_budget(&ctx, &self.config.billing_scope)
             .await?
             .ok_or(Error::Budget)?;
-        if let Some(call) = session
+        let recorded = session
             .budget_call(&ctx, &self.config.billing_scope, &request.request_id)
-            .await?
-        {
+            .await?;
+        let unrecorded = recorded.is_none();
+        if let Some(call) = recorded {
             if call.actual_input_digest != request.cache_key_digest
                 || call
                     .request_artifact
@@ -1332,6 +1356,9 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                 return Ok(response);
             }
             return Err(error);
+        }
+        if unrecorded && let Some(refusal) = self.unserved_model_refusal(&request) {
+            return Ok(refusal);
         }
         let attribution = match development_control {
             Some(selector) => StagePlanAttribution::Control(StagePlanControlSelector {

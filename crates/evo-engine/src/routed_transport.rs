@@ -126,6 +126,10 @@ impl ModelTransport for RoutedServiceTransport {
         Some(ModelExecutionProvenance::ExternalProvider)
     }
 
+    fn served_model_digest(&self) -> Option<&str> {
+        Some(self.model_digest())
+    }
+
     async fn execute(
         &self,
         request: &ModelRequest,

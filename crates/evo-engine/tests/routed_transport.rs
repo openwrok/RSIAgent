@@ -498,10 +498,15 @@ async fn provider_failures_are_uncertain_and_never_resent() {
 async fn a_request_frozen_for_another_model_is_not_sent() {
     let fixture = Fixture::new(Reply::Json(answer("fixture-model", "stop")));
     let transport = transport(&registration(&fixture.endpoint)).unwrap();
-    let (_dir, _store, broker) = broker(transport, 10 * CAP).await;
+    assert_eq!(
+        transport.served_model_digest(),
+        Some(transport.model_digest())
+    );
+    let (_dir, store, broker) = broker(transport, 10 * CAP).await;
     let response = broker.dispatch(request(&hash(b"other"))).await.unwrap();
-    assert!(!matches!(response, ModelResponse::Completed { .. }));
+    assert!(matches!(response, ModelResponse::Rejected { .. }));
     assert_eq!(fixture.count(), 0);
+    assert!(calls(&store).await.is_empty());
 }
 
 #[tokio::test]

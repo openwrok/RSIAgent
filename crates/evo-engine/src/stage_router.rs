@@ -81,14 +81,18 @@ impl StageBrokerRouter {
         registrations: &BTreeMap<String, ServiceRegistration>,
         account: StageBrokerAccount,
     ) -> Result<Self> {
+        // The whole table, routed or not: no entry may stand under another id.
+        for (id, registration) in registrations {
+            let stored = verify_stored_registration(namespace, registration)?.0;
+            if &stored.service_id != id {
+                return Err(Error::Invalid("routing_service_invalid".into()));
+            }
+        }
         let mut prices = BTreeMap::new();
         let mut models = BTreeMap::new();
         for id in policy.service_ids() {
             let registration = registrations.get(id).ok_or(Error::NotFound)?;
             let stored = verify_stored_registration(namespace, registration)?.0;
-            if stored.service_id != id {
-                return Err(Error::Invalid("routing_service_invalid".into()));
-            }
             let price: Price = serde_json::from_value(stored.price).map_err(|_| Error::Internal)?;
             prices.insert(
                 id.to_owned(),
