@@ -204,3 +204,174 @@ fn the_gate_runs_on_prepared_events() {
     let prepared = prepare(&events, None).unwrap();
     assert_eq!(gate(&prepared.events).passed_event_indexes, [1]);
 }
+
+/// Each form is refused when it reads a file and passes when it runs `make`.
+fn refused_unless_make(forms: &[&str]) {
+    for form in forms {
+        let read = form.replace('@', "cat x");
+        assert!(!passes(&read), "{read:?}");
+        let run = form.replace('@', "make");
+        assert!(passes(&run), "{run:?}");
+    }
+}
+
+#[test]
+fn an_input_redirection_or_backticks_do_not_hide_the_program() {
+    for command in [
+        "cat<x",
+        "head<x",
+        "cat x>&2",
+        "make; echo `cat x`",
+        "`cat x`",
+        "make | wc `cat x`",
+        "echo `#`; cat x",
+        "echo $'\\''; cat x #'",
+        "cat x '>' f",
+        "cat x \\> f",
+    ] {
+        assert!(!passes(command), "{command:?}");
+    }
+    for command in [
+        "make<x",
+        "make; echo `make`",
+        "make '<' x",
+        "make `# cat x`",
+    ] {
+        assert!(passes(command), "{command:?}");
+    }
+}
+
+#[test]
+fn options_of_wrappers_that_take_a_value_are_stepped_over() {
+    refused_unless_make(&[
+        "sudo -Eu root @",
+        "sudo -uroot @",
+        "sudo -nu root @",
+        "sudo --user root @",
+        "sudo --user=root @",
+        "sudo --us root @",
+        "sudo --group g @",
+        "sudo --group=g @",
+        "sudo --host h @",
+        "sudo --host=h @",
+        "sudo --prompt p @",
+        "sudo --prompt=p @",
+        "sudo --chdir d @",
+        "sudo --chdir=d @",
+        "sudo --chroot d @",
+        "sudo --chroot=d @",
+        "sudo --close-from 3 @",
+        "sudo --close-from=3 @",
+        "sudo --role r @",
+        "sudo --role=r @",
+        "sudo --type t @",
+        "sudo --type=t @",
+        "sudo --other-user u @",
+        "sudo --other-user=u @",
+        "sudo --command-timeout 9 @",
+        "sudo --command-timeout=9 @",
+        "sudo --auth-type a @",
+        "sudo --login-class=c @",
+        "sudo -R d @",
+        "sudo -T 9 @",
+        "sudo --preserve-env @",
+        "sudo --preserve-env=A @",
+        "sudo -- @",
+        "env --unset A @",
+        "env --unset=A @",
+        "env -iu A @",
+        "env -uA @",
+        "env --chdir d @",
+        "env --chdir=d @",
+        "env --argv0 n @",
+        "env -a n @",
+        "env --ignore-signal=INT @",
+        "env - @",
+        "time --output f @",
+        "time --output=f @",
+        "time --format %e @",
+        "time --format=%e @",
+        "time -po f @",
+    ]);
+}
+
+#[test]
+fn the_string_env_splits_is_judged_as_a_command_line() {
+    refused_unless_make(&[
+        "env -S '@'",
+        "env -S'@'",
+        "env -iS '@'",
+        "env --split-string '@'",
+        "env --split-string='@'",
+        "env --split='@'",
+        "env -S '-i @'",
+        "env -S '-u A' @",
+        "env -S -i @",
+        "env -S 'sh -c' '@'",
+        "env -S 'sudo -u' root @",
+    ]);
+    for command in [
+        "env -S 'make; cat x'",
+        "env -S 'cat\\_x'",
+        "env -S '${A} x'",
+        "env -S",
+        "env -S ''",
+        "env -S -i -S -i -S -i -S -i -S -i make",
+    ] {
+        assert!(!passes(command), "{command:?}");
+    }
+}
+
+#[test]
+fn the_options_of_a_shell_are_read_before_its_command_line() {
+    refused_unless_make(&[
+        "bash -c -- '@'",
+        "bash -c - '@'",
+        "bash -o pipefail -c '@'",
+        "bash -co pipefail '@'",
+        "bash -ec '@'",
+        "bash -c -e '@'",
+        "bash +e -c '@'",
+        "bash --rcfile f -c '@'",
+        "zsh -oerrexit -c '@'",
+    ]);
+    assert!(passes("bash build.sh -c 'cat x'"));
+}
+
+#[test]
+fn the_command_of_a_result_is_judged_too() {
+    let got = |call: Value, result: &str| {
+        gate(&[
+            event(
+                json!({"event_index": 0, "kind": "tool_call", "tool_class": "exec",
+                "call_id": "a", "command": call}),
+            ),
+            event(
+                json!({"event_index": 1, "kind": "tool_result", "tool_class": "exec",
+                "call_id": "a", "command": result, "outcome": "ok", "content": "done"}),
+            ),
+        ])
+        .passed_event_indexes
+    };
+    for call in [Value::Null, json!("make")] {
+        assert!(got(call.clone(), "cat x").is_empty(), "{call}");
+        assert_eq!(got(call.clone(), "make"), [1], "{call}");
+    }
+}
+
+#[test]
+fn a_very_long_command_line_is_judged_in_near_linear_time() {
+    let fill = |unit: &str| unit.repeat((2 << 20) / unit.len());
+    let start = std::time::Instant::now();
+    for command in [
+        fill("cat>f<<A\n"),
+        fill(";"),
+        fill("`"),
+        fill("sudo -"),
+        format!("env -S {}", fill("-S ")),
+        format!("{} make", fill("sh -c ")),
+    ] {
+        exec(&command);
+    }
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}

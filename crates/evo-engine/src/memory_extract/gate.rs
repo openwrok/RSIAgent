@@ -2,14 +2,14 @@
 //! results of commands and edits, never what a model or a person said.
 use super::prepare::{EventKind, ToolClass, TraceEvent};
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Their output is the text of a file or a page (an initial list).
 const READ_ONLY: [&str; 10] = [
     "cat", "less", "head", "tail", "curl", "wget", "grep", "rg", "find", "ls",
 ];
 const READ_ONLY_GIT: [&str; 3] = ["log", "show", "diff"];
-/// How deep `sh -c` may nest before the command is refused.
+/// How deep `sh -c` and `env -S` may nest before the command is refused.
 const SHELL_DEPTH: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,83 +84,154 @@ fn only_questions(content: &str) -> bool {
 }
 
 /// Whether a command line runs a read-only program, so that its output is refused
-/// whole. Each command between `;`, `&`, `&&`, `||`, newlines and parentheses is
-/// judged by the first stage of its pipeline; `sudo`, `env`, `time`, `nohup` and
-/// `sh -c` are looked through. An unclosed quote or no command at all counts as
-/// read-only.
+/// whole. Each command between `;`, `&`, `&&`, `||`, newlines, backticks and
+/// parentheses is judged by the first stage of its pipeline; `sudo`, `env`,
+/// `time`, `nohup` and `sh -c` are looked through. An unclosed quote or no
+/// command at all counts as read-only.
 fn reads_verbatim(command: &str, depth: usize) -> bool {
     let Some(commands) = first_stages(command) else {
         return true;
     };
-    if commands.is_empty() {
-        return true;
-    }
-    commands.iter().any(|words| {
-        let mut words = words.iter().map(String::as_str);
-        let mut wrapper = "";
-        while let Some(word) = words.next() {
-            // A redirection and, when it stands alone, its target.
-            let redirect = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
-            if redirect.starts_with(['<', '>']) {
-                if redirect
-                    .trim_start_matches(['<', '>', '&', '|', '-'])
-                    .is_empty()
-                {
-                    words.next();
-                }
-                continue;
-            }
-            if matches!(
-                word,
-                "!" | "{" | "}" | "if" | "then" | "else" | "elif" | "do"
-            ) || matches!(word, "while" | "until")
-                || is_assignment(word)
-            {
-                continue;
-            }
-            if word.starts_with('-') {
-                let takes_value = match wrapper {
-                    "sudo" => ["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"].as_slice(),
-                    "env" => &["-u", "-C", "-S"],
-                    "time" => &["-o", "-f"],
-                    _ => &[],
-                };
-                if takes_value.contains(&word) {
-                    words.next();
-                }
-                continue;
-            }
-            let program = word.rsplit('/').next().unwrap_or(word);
-            match program {
-                "sudo" | "env" | "time" | "nohup" => wrapper = program,
-                "sh" | "bash" | "zsh" | "dash" => {
-                    let inline = words
-                        .by_ref()
-                        .any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'));
-                    return match words.next() {
-                        Some(script) if inline => {
-                            depth >= SHELL_DEPTH || reads_verbatim(script, depth + 1)
-                        }
-                        _ => false,
-                    };
-                }
-                "git" => {
-                    while let Some(word) = words.next() {
-                        if ["-C", "-c", "--git-dir", "--work-tree", "--namespace"].contains(&word)
-                            || word == "--config-env"
-                        {
-                            words.next();
-                        } else if !word.starts_with('-') {
-                            return READ_ONLY_GIT.contains(&word);
-                        }
-                    }
-                    return false;
-                }
-                _ => return READ_ONLY.contains(&program),
-            }
+    commands.is_empty() || commands.iter().any(|words| runs_read_only(words, depth))
+}
+
+/// The verdict on one simple command, given as its words.
+fn runs_read_only(words: &[String], mut depth: usize) -> bool {
+    let mut words: VecDeque<String> = words.iter().cloned().collect();
+    let mut wrapper = "";
+    while let Some(word) = words.pop_front() {
+        let word = word.as_str();
+        if matches!(
+            word,
+            "!" | "{" | "}" | "if" | "then" | "else" | "elif" | "do"
+        ) || matches!(word, "while" | "until")
+            || is_assignment(word)
+        {
+            continue;
         }
-        false
-    })
+        if word.starts_with('-') {
+            let Some((option, joined)) = value_option(wrapper, word) else {
+                continue;
+            };
+            let value = joined.map(str::to_owned).or_else(|| words.pop_front());
+            if wrapper == "env" && matches!(option, "S" | "split-string") {
+                // The value is a command line, and env also reads its words as
+                // further arguments of its own. Its escapes and variables are
+                // not followed.
+                let Some(line) = value else {
+                    return true;
+                };
+                if line.contains(['\\', '$'])
+                    || depth >= SHELL_DEPTH
+                    || reads_verbatim(&line, depth + 1)
+                {
+                    return true;
+                }
+                depth += 1;
+                let split = first_stages(&line).unwrap_or_default();
+                for word in split.into_iter().flatten().rev() {
+                    words.push_front(word);
+                }
+            }
+            continue;
+        }
+        let program = word.rsplit('/').next().unwrap_or(word);
+        match program {
+            "sudo" => wrapper = "sudo",
+            "env" => wrapper = "env",
+            "time" => wrapper = "time",
+            "nohup" => wrapper = "nohup",
+            "sh" | "bash" | "zsh" | "dash" => {
+                return shell_script(words).is_some_and(|script| {
+                    depth >= SHELL_DEPTH || reads_verbatim(&script, depth + 1)
+                });
+            }
+            "git" => {
+                while let Some(word) = words.pop_front() {
+                    if ["-C", "-c", "--git-dir", "--work-tree", "--namespace"]
+                        .contains(&word.as_str())
+                        || word == "--config-env"
+                    {
+                        words.pop_front();
+                    } else if !word.starts_with('-') {
+                        return READ_ONLY_GIT.contains(&word.as_str());
+                    }
+                }
+                return false;
+            }
+            _ => return READ_ONLY.contains(&program),
+        }
+    }
+    false
+}
+
+/// The option of a wrapper in `word` that takes a value, and the value when it
+/// is joined to it. Long names may be shortened; short options may be joined.
+fn value_option<'a>(wrapper: &str, word: &'a str) -> Option<(&'a str, Option<&'a str>)> {
+    let (short, long): (&str, &[&str]) = match wrapper {
+        "sudo" => (
+            "aCcDghpRrTtUu",
+            &[
+                "auth-type",
+                "chdir",
+                "chroot",
+                "close-from",
+                "command-timeout",
+                "group",
+                "host",
+                "login-class",
+                "other-user",
+                "prompt",
+                "role",
+                "type",
+                "user",
+            ],
+        ),
+        "env" => ("aCPSu", &["argv0", "chdir", "split-string", "unset"]),
+        "time" => ("fo", &["format", "output"]),
+        _ => return None,
+    };
+    if let Some(name) = word.strip_prefix("--") {
+        let (name, value) = match name.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (name, None),
+        };
+        let full = long.iter().find(|full| full.starts_with(name))?;
+        // `--` alone ends the options.
+        return (!name.is_empty()).then_some((
+            if *full == "split-string" {
+                "split-string"
+            } else {
+                name
+            },
+            value,
+        ));
+    }
+    let at = word.find(|c| short.contains(c))?;
+    let value = &word[at + 1..];
+    Some((&word[at..at + 1], (!value.is_empty()).then_some(value)))
+}
+
+/// The command line a shell takes from `-c`, given the shell's arguments.
+fn shell_script(words: VecDeque<String>) -> Option<String> {
+    let mut words = words.into_iter().peekable();
+    let mut inline = false;
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--rcfile" | "--init-file" => {
+                words.next();
+            }
+            long if long.starts_with("--") => {}
+            flags if flags.starts_with(['-', '+']) => {
+                inline |= flags.starts_with('-') && flags.contains('c');
+                for _ in flags.matches(['o', 'O']) {
+                    words.next_if(|name| !name.starts_with(['-', '+']));
+                }
+            }
+            _ => return inline.then_some(word),
+        }
+    }
+    None
 }
 
 fn is_assignment(word: &str) -> bool {
@@ -170,22 +241,34 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
-/// The words of the first pipeline stage of each command, unquoted. `None` when
-/// a quote is left open.
+/// The words of the first pipeline stage of each command, unquoted and without
+/// its redirections. `None` when a quote is left open.
 fn first_stages(command: &str) -> Option<Vec<Vec<String>>> {
     let mut commands = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut word: Option<String> = None;
+    // Whether the word was quoted or escaped in part.
+    let mut quoted = false;
+    // Whether the next word is the target of a redirection, and whether this
+    // command has had one.
+    let (mut target, mut redirected) = (false, false);
     let mut piped = false;
+    // The unquoted `$` characters just read, for `$'…'`.
+    let mut dollars = 0usize;
+    let mut backtick = false;
     let mut chars = command.chars().peekable();
     loop {
         let c = chars.next();
+        let ansi = dollars % 2 == 1;
+        dollars = if c == Some('$') { dollars + 1 } else { 0 };
         match c {
             Some('\'') => {
                 let word = word.get_or_insert_default();
+                quoted = true;
                 loop {
                     match chars.next()? {
                         '\'' => break,
+                        '\\' if ansi => word.extend(['\\', chars.next()?]),
                         c => word.push(c),
                     }
                 }
@@ -193,6 +276,7 @@ fn first_stages(command: &str) -> Option<Vec<Vec<String>>> {
             }
             Some('"') => {
                 let word = word.get_or_insert_default();
+                quoted = true;
                 loop {
                     match chars.next()? {
                         '"' => break,
@@ -211,44 +295,67 @@ fn first_stages(command: &str) -> Option<Vec<Vec<String>>> {
                     && c != '\n'
                 {
                     word.get_or_insert_default().push(c);
+                    quoted = true;
                 }
                 continue;
             }
             Some('#') if word.is_none() => {
-                while chars.next_if(|&c| c != '\n').is_some() {}
+                // A comment inside backticks ends where they do.
+                while chars
+                    .next_if(|&c| c != '\n' && !(backtick && c == '`'))
+                    .is_some()
+                {}
                 continue;
             }
-            // Part of a redirection such as `2>&1` or `&>log`.
-            Some('&')
-                if word.as_deref().is_some_and(|w| w.ends_with(['<', '>']))
-                    || chars.peek() == Some(&'>') =>
+            Some(c)
+                if !matches!(
+                    c,
+                    ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`'
+                ) =>
             {
-                word.get_or_insert_default().push('&');
-                continue;
-            }
-            Some(c) if !matches!(c, ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')') => {
                 word.get_or_insert_default().push(c);
                 continue;
             }
             _ => {}
         }
+        let redirect = matches!(c, Some('<' | '>')) || c == Some('&') && chars.peek() == Some(&'>');
+        // Digits that touch the operator name its descriptor.
+        if redirect
+            && !quoted
+            && word
+                .as_deref()
+                .is_some_and(|w| w.bytes().all(|b| b.is_ascii_digit()))
+        {
+            word = None;
+        }
         if let Some(word) = word.take()
+            && !std::mem::take(&mut target)
             && !piped
         {
             words.push(word);
+        }
+        quoted = false;
+        if redirect {
+            while chars
+                .next_if(|&c| matches!(c, '<' | '>' | '&' | '|' | '-'))
+                .is_some()
+            {}
+            (target, redirected) = (true, true);
+            continue;
         }
         match c {
             Some(' ' | '\t' | '\r') => {}
             // `||` ends the command; `|` and `|&` start a later stage.
             Some('|') if chars.next_if_eq(&'|').is_none() => {
                 chars.next_if_eq(&'&');
-                piped = true;
+                (target, piped) = (false, true);
             }
             _ => {
-                if !words.is_empty() {
+                backtick ^= c == Some('`');
+                if !words.is_empty() || redirected && !piped {
                     commands.push(std::mem::take(&mut words));
                 }
-                piped = false;
+                (target, redirected, piped) = (false, false, false);
                 if c.is_none() {
                     return Some(commands);
                 }
