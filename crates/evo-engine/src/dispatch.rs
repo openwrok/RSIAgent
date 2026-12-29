@@ -2097,27 +2097,63 @@ fn keep_end_reason(job: &mut ManagementJobV2, code: &str, at: i64) {
     }
 }
 
-/// The code the job would end with had its ledger balanced, when one is known:
-/// the pending end, else what the observed exit says. A success has none.
+/// The code a job would have ended with had its ledger balanced.
+struct EndReason {
+    code: String,
+    /// Concluded from the cancel flag or from the worker being gone, and not
+    /// taken from an outcome: it gives way to anything already recorded.
+    inferred: bool,
+}
+
+/// The first of these that concludes: the recorded code, the outcome of the
+/// committed terminal facts, the observed exit's own outcome, and for a restart
+/// the lost worker itself. A success has none.
 fn original_end_code(
     job: &ManagementJobV2,
+    committed: &ConsumerProgress,
     observed: &ObservedWorkerExit,
-) -> Result<Option<String>> {
-    if job.error_code.is_some() {
-        return Ok(job.error_code.clone());
+) -> Result<Option<EndReason>> {
+    let reason = |code: String| EndReason {
+        inferred: job.cancel_requested && code == "cancelled",
+        code,
+    };
+    let of = |outcome: &JobOutcome| -> Result<Option<EndReason>> {
+        let mut ended = job.clone();
+        apply_completed_outcome(&mut ended, outcome)?;
+        Ok(ended.error_code.map(reason))
+    };
+    if let Some(code) = &job.error_code {
+        return Ok(Some(reason(code.clone())));
     }
-    let cancelled = job.cancel_requested.then(|| "cancelled".to_owned());
+    if let ConsumerProgress::Committed(outcome) = committed {
+        return of(outcome);
+    }
+    let cancelled = job.cancel_requested.then(|| reason("cancelled".into()));
     Ok(match observed {
         ObservedWorkerExit::Completed(outcome)
         | ObservedWorkerExit::BeforeConsumerFailed(outcome)
-        | ObservedWorkerExit::BeforeCommitFailed(outcome) => {
-            let mut ended = job.clone();
-            apply_completed_outcome(&mut ended, outcome)?;
-            ended.error_code
-        }
-        ObservedWorkerExit::Failed(code) => cancelled.or_else(|| Some(code.clone())),
-        ObservedWorkerExit::NeverStarted | ObservedWorkerExit::Restarted => cancelled,
+        | ObservedWorkerExit::BeforeCommitFailed(outcome) => of(outcome)?,
+        ObservedWorkerExit::Failed(code) => cancelled.or_else(|| Some(reason(code.clone()))),
+        ObservedWorkerExit::NeverStarted => cancelled,
+        ObservedWorkerExit::Restarted => cancelled.or_else(|| {
+            Some(EndReason {
+                code: "management_worker_exited".into(),
+                inferred: true,
+            })
+        }),
     })
+}
+
+/// An inferred reason is kept only when the two ledger codes are all a job
+/// has recorded so far.
+fn keep_original_end(job: &mut ManagementJobV2, reason: &EndReason, at: i64) {
+    let recorded = job
+        .diagnostics
+        .iter()
+        .any(|one| one.code != RECORD_TOO_LARGE_CODE && one.code != LEDGER_MISSING_CODE);
+    if !(reason.inferred && recorded) {
+        keep_end_reason(job, &reason.code, at);
+    }
 }
 
 async fn drain_for_closing(
@@ -8332,6 +8368,8 @@ impl ManagementDispatcher {
             session.commit().await?;
             return Ok(None);
         };
+        // What the committed facts end with, read before the rows are changed.
+        let committed = optimization_accounting_progress(&facts, &record)?;
         let mut current = record.into_unfinished_v2()?;
         if !same_claim_fields(&current, claimed) {
             return Err(Error::Conflict("management job lease fence changed".into()));
@@ -8372,8 +8410,8 @@ impl ManagementDispatcher {
             }
         }
         // In the same write that drains or ends the job for its ledger.
-        if let Some(code) = original_end_code(&current, observed)? {
-            keep_end_reason(&mut current, &code, at);
+        if let Some(reason) = original_end_code(&current, &committed, observed)? {
+            keep_original_end(&mut current, &reason, at);
         }
         if facts.rows().any(ledger_row_open) {
             current.state = ManagementJobState::Draining;
@@ -10343,8 +10381,15 @@ mod tests {
     #[test]
     fn the_original_end_is_the_pending_code_else_the_observed_exit() {
         let mut job = diagnostic_job("optimization.step");
-        let code = |job: &ManagementJobV2, observed| original_end_code(job, &observed).unwrap();
-        assert_eq!(code(&job, ObservedWorkerExit::Restarted), None);
+        let code = |job: &ManagementJobV2, observed| {
+            original_end_code(job, &ConsumerProgress::NotCommitted, &observed)
+                .unwrap()
+                .map(|reason| reason.code)
+        };
+        assert_eq!(
+            code(&job, ObservedWorkerExit::Restarted),
+            Some("management_worker_exited".into())
+        );
         assert_eq!(
             code(&job, ObservedWorkerExit::Failed("not_found".into())),
             Some("not_found".into())
@@ -10354,6 +10399,80 @@ mod tests {
             code(&job, ObservedWorkerExit::Restarted),
             Some("no_edit_suggestions".into())
         );
+    }
+
+    #[test]
+    fn committed_facts_come_before_the_observed_exit() {
+        let job = diagnostic_job("optimization.step");
+        let ends = |state, error_code: Option<&str>| {
+            ConsumerProgress::Committed(Box::new(JobOutcome {
+                state,
+                step: "optimization_completed".into(),
+                result: None,
+                error_code: error_code.map(str::to_owned),
+            }))
+        };
+        let lost = ObservedWorkerExit::Failed("not_found".into());
+        let rejected = ends(ManagementJobState::Blocked, Some("no_edit_suggestions"));
+        assert_eq!(
+            original_end_code(&job, &rejected, &lost)
+                .unwrap()
+                .map(|reason| reason.code),
+            Some("no_edit_suggestions".into())
+        );
+        // A success ends the search: the exit adds no reason of its own.
+        let succeeded = ends(ManagementJobState::Succeeded, None);
+        for observed in [lost, ObservedWorkerExit::Restarted] {
+            assert!(
+                original_end_code(&job, &succeeded, &observed)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn an_inferred_reason_gives_way_to_anything_but_the_ledger_codes() {
+        let reason = |job: &ManagementJobV2| {
+            original_end_code(
+                job,
+                &ConsumerProgress::NotCommitted,
+                &ObservedWorkerExit::Restarted,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let codes = |job: &ManagementJobV2| {
+            job.diagnostics
+                .iter()
+                .map(|one| one.code.clone())
+                .collect::<Vec<_>>()
+        };
+        for cancelled in [false, true] {
+            let inferred = if cancelled {
+                "cancelled"
+            } else {
+                "management_worker_exited"
+            };
+            let mut job = diagnostic_job("optimization.step");
+            job.cancel_requested = cancelled;
+            push_diagnostic(&mut job, RECORD_TOO_LARGE_CODE, 1);
+            push_diagnostic(&mut job, LEDGER_MISSING_CODE, 2);
+            let end = reason(&job);
+            keep_original_end(&mut job, &end, 3);
+            keep_original_end(&mut job, &end, 4);
+            assert_eq!(
+                codes(&job),
+                [RECORD_TOO_LARGE_CODE, LEDGER_MISSING_CODE, inferred]
+            );
+
+            let mut job = diagnostic_job("optimization.step");
+            job.cancel_requested = cancelled;
+            push_diagnostic(&mut job, "conflict", 1);
+            let end = reason(&job);
+            keep_original_end(&mut job, &end, 2);
+            assert_eq!(codes(&job), ["conflict"]);
+        }
     }
 
     #[tokio::test]

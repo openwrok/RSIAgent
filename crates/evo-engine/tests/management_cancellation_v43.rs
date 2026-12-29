@@ -3728,6 +3728,117 @@ async fn a_full_diagnostic_list_keeps_the_reason_and_the_ledger_entry() {
     );
 }
 
+async fn restart(fx: &PaidFixture) {
+    let restarted = ManagementDispatcher::new(fx.store.clone(), vec![fx.admin.clone()]).unwrap();
+    restarted.recover_pending().await.unwrap();
+}
+
+/// What the process held before its worker could be heard from: the call is
+/// dispatched, no terminal fact exists.
+async fn dies_in_the_call(cancelled: bool, recorded: Option<&str>) -> Vec<String> {
+    let fx = paid_fixture(3).await;
+    let claimed = paid_start(&fx).await;
+    foreign_row(&fx, &group_of(&fx), "foreign-call", Foreign::Uncertain).await;
+    if let Some(code) = recorded {
+        let entry = json!([{"code": code, "observed_generation": 1, "recorded_at": 1}]);
+        sqlx::query("UPDATE objects SET body=json_set(body,'$.diagnostics',json(?)) WHERE id=?")
+            .bind(entry.to_string())
+            .bind(&claimed.id)
+            .execute(&sql(&fx).await)
+            .await
+            .unwrap();
+    }
+    if cancelled {
+        fx.dispatcher.cancel(&fx.admin, &claimed.id).await.unwrap();
+    }
+    restart(&fx).await;
+    held_when(&fx, &claimed.id, |job| {
+        job.state == ManagementJobState::Draining
+    })
+    .await;
+    // The recovery's own write, not the cancel's, is what is read.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    shown_codes(&fx, &claimed.id).await
+}
+
+#[tokio::test]
+async fn a_restart_without_a_terminal_fact_records_how_the_worker_was_lost() {
+    let (plain, cancelled, recorded) = tokio::join!(
+        Box::pin(dies_in_the_call(false, None)),
+        Box::pin(dies_in_the_call(true, None)),
+        Box::pin(dies_in_the_call(false, Some("not_found"))),
+    );
+    assert_eq!(plain, ["management_worker_exited"]);
+    assert_eq!(cancelled, ["cancelled"]);
+    assert_eq!(recorded, ["not_found"]);
+}
+
+/// The step commits its terminal fact, the job row is left as if the process
+/// had died before taking its outcome, and the group also holds a row the job did not register.
+async fn dies_after_its_terminal_fact(mode: u8) -> Vec<String> {
+    let fx = paid_fixture(mode).await;
+    let pool = sql(&fx).await;
+    sqlx::query(
+        "CREATE TRIGGER lost BEFORE UPDATE ON objects
+         WHEN NEW.kind='job' AND json_extract(NEW.body,'$.state')
+         IN ('succeeded','failed','blocked','cancelled')
+         BEGIN SELECT RAISE(ABORT,'injected'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let claimed = paid_start(&fx).await;
+    let started = Instant::now();
+    while count(
+        &fx,
+        "SELECT COUNT(*) FROM objects WHERE kind='artifact'
+         AND json_extract(body,'$.kind')='step_completed'",
+    )
+    .await
+        == 0
+    {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The worker has returned and its own closing has been refused.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The row as it was before it took the outcome.
+    let done = sqlx::query(
+        "UPDATE objects SET body=json_set(json_remove(body,'$.pending_terminal_state'),
+         '$.state','running','$.error_code',NULL,'$.result',NULL) WHERE kind='job' AND id=?",
+    )
+    .bind(&claimed.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    foreign_row(&fx, &group_of(&fx), "foreign-call", Foreign::Uncertain).await;
+    sqlx::query("DROP TRIGGER lost")
+        .execute(&pool)
+        .await
+        .unwrap();
+    restart(&fx).await;
+    held_when(&fx, &claimed.id, |job| {
+        job.state == ManagementJobState::Draining
+    })
+    .await;
+    let first = shown_codes(&fx, &claimed.id).await;
+    restart(&fx).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(shown_codes(&fx, &claimed.id).await, first);
+    first
+}
+
+#[tokio::test]
+async fn a_restart_after_a_terminal_fact_records_what_the_fact_ends_with() {
+    let (rejected, succeeded) = tokio::join!(
+        Box::pin(dies_after_its_terminal_fact(5)),
+        Box::pin(dies_after_its_terminal_fact(4)),
+    );
+    assert_eq!(rejected, ["suggestion_shape_invalid"]);
+    assert!(succeeded.is_empty(), "{succeeded:?}");
+}
+
 /// One change to a drained step's row, reference or root, and the names both
 /// entries of the call are then listed with.
 async fn differs_in(name: &'static str) {
