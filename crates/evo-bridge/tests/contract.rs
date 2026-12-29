@@ -3692,8 +3692,7 @@ async fn known_divergences_pin_current_real_serve_gaps() {
 
     // 2. 65,537-byte body (1 byte over 64 KiB) across all four tool routes
     //    (prepare, feedback, propose, inspect):
-    //    mock returns normative JSON 413 payload_too_large;
-    //    real currently returns non-JSON text/plain 413 "length limit exceeded".
+    //    both mock and real return normative JSON 413 payload_too_large.
     let over_64k = padded_prepare_json("rk-over-64k", MAX_HTTP_BODY_BYTES + 1);
     let over_64k_tool_cases = [
         (
@@ -3803,35 +3802,45 @@ async fn known_divergences_pin_current_real_serve_gaps() {
             )
             .unwrap();
 
-        let r_over = send_raw(
+        let r_over = send_case(
             &client,
             &real.base_url,
-            Method::POST,
-            path,
-            Some(AGENT_TOKEN),
-            &[],
-            Some(&r_body),
+            &CaseSpec {
+                name: case_name,
+                method: Method::POST,
+                path,
+                token: Some(AGENT_TOKEN),
+                extra_headers: &[],
+                raw_body: Some(r_body),
+                expected_status: 413,
+                expected_error_code: Some("payload_too_large"),
+                response_schema: None,
+            },
         )
         .await;
         assert_eq!(
             r_over.status, 413,
-            "[{case_name}] real server must reject 65,537 B with 413"
-        );
-        assert!(
-            serde_json::from_slice::<Value>(&r_over.bytes).is_err(),
-            "[{case_name}] known divergence resolved: real server now returns JSON on 413 ({:?}); update contract test to exact parity",
-            String::from_utf8_lossy(&r_over.bytes)
+            "[{case_name}] real server must reject 65,537 B with 413; body={}",
+            r_over.body
         );
         assert_eq!(
-            String::from_utf8_lossy(&r_over.bytes),
-            "length limit exceeded",
-            "[{case_name}] real server 413 body changed from expected plain text"
+            r_over.error_code.as_deref(),
+            Some("payload_too_large"),
+            "[{case_name}] real server must return JSON payload_too_large; body={}",
+            r_over.body
         );
+        errors
+            .validate_error(
+                &format!("POST {path}"),
+                r_over.status,
+                &r_over.body,
+                &schemas,
+            )
+            .unwrap();
     }
 
     // 3. 65,537-byte body to a nonexistent route:
-    //    mock returns 404 (route check runs first);
-    //    real currently returns non-JSON 413 (RequestBodyLimitLayer wraps router).
+    //    both mock and real return 404 (route check runs before body limit).
     let m_unmounted_over = send_raw(
         &client,
         &mock.base_url,
@@ -3857,16 +3866,8 @@ async fn known_divergences_pin_current_real_serve_gaps() {
     )
     .await;
     assert_eq!(
-        r_unmounted_over.status, 413,
-        "known divergence changed: real server no longer returns 413 before routing on /v1/does-not-exist"
-    );
-    assert!(
-        serde_json::from_slice::<Value>(&r_unmounted_over.bytes).is_err(),
-        "known divergence resolved: real server now returns JSON on unmounted 413"
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&r_unmounted_over.bytes),
-        "length limit exceeded"
+        r_unmounted_over.status, 404,
+        "real server must return 404 before body limit on /v1/does-not-exist"
     );
 
     // 4. POST /v1/tools/prepare with protocol_version: 2:
@@ -4140,7 +4141,7 @@ async fn known_divergences_pin_current_real_serve_gaps() {
         r_nul.body
     );
 
-    // >64 KiB body on POST /v1/host/trace: mock 413 JSON, real 413 plain text.
+    // >64 KiB body on POST /v1/host/trace: both mock and real return JSON 413 payload_too_large.
     let m_trace_over = send_case(
         &client,
         &mock.base_url,
@@ -4162,22 +4163,35 @@ async fn known_divergences_pin_current_real_serve_gaps() {
         m_trace_over.error_code.as_deref(),
         Some("payload_too_large")
     );
-    let r_trace_over = send_raw(
+    let r_trace_over = send_case(
         &client,
         &real.base_url,
-        Method::POST,
-        "/v1/host/trace",
-        Some(HOST_TOKEN),
-        &[],
-        Some(&over_64k),
+        &CaseSpec {
+            name: "host_trace_65537_bytes_real",
+            method: Method::POST,
+            path: "/v1/host/trace",
+            token: Some(HOST_TOKEN),
+            extra_headers: &[],
+            raw_body: Some(over_64k.clone()),
+            expected_status: 413,
+            expected_error_code: Some("payload_too_large"),
+            response_schema: None,
+        },
     )
     .await;
-    assert_eq!(r_trace_over.status, 413);
-    assert!(serde_json::from_slice::<Value>(&r_trace_over.bytes).is_err());
+    assert_eq!(r_trace_over.status, 413, "body={}", r_trace_over.body);
     assert_eq!(
-        String::from_utf8_lossy(&r_trace_over.bytes),
-        "length limit exceeded"
+        r_trace_over.error_code.as_deref(),
+        Some("payload_too_large")
     );
+    errors
+        .validate_error(
+            "POST /v1/host/trace",
+            r_trace_over.status,
+            &r_trace_over.body,
+            &schemas,
+        )
+        .unwrap();
 }
 
 #[tokio::test]

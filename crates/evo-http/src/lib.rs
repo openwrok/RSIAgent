@@ -16,7 +16,7 @@ use evo_core::{
 };
 use evo_engine::dispatch::{
     CommandError, CommandRefusal, ManagementOutcome, VIEW_REQUEST_MAX_BYTES, ViewContext,
-    authorize_command, command_refusal, is_view_wired,
+    command_refusal, is_view_wired,
 };
 use evo_engine::evidence::StoredTraceAuthority;
 use evo_engine::release_store::{AppliedRequestMaterial, TrustedHostExecutionEvidence};
@@ -382,7 +382,12 @@ pub fn router_with_health(state: HttpState, health: HealthControl) -> Router {
     let router = register_host_routes(router);
     let router = register_host_memory_routes(router);
     let router = register_management_routes(router);
-    let router = router.layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES));
+    // Apply the 64 KiB body cap only to matched routes so unknown paths still
+    // answer 404 before body limits, and normalize any 413 to normative JSON
+    // `{"error":{"code":"payload_too_large"}}` (`plan2:A0A-08`).
+    let router = router
+        .route_layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
+        .route_layer(axum::middleware::map_response(normalize_payload_too_large));
     // Registered after the shared body limit: this group sets its own.
     let router = register_memory_ingest_routes(router);
     router.with_state(AppState {
@@ -445,6 +450,13 @@ fn register_management_routes(router: Router<AppState>) -> Router<AppState> {
 /// Trace ingest route group, outside the shared body limit; no route yet.
 fn register_memory_ingest_routes(router: Router<AppState>) -> Router<AppState> {
     router
+}
+
+async fn normalize_payload_too_large(response: Response) -> Response {
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return HttpError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large").into_response();
+    }
+    response
 }
 
 fn reject_identity_headers(headers: &HeaderMap) -> std::result::Result<(), HttpError> {
@@ -787,21 +799,45 @@ async fn management(
         return management_view(&state, identity, entry.name, body).await;
     }
     let caller = identity.context()?;
-    if matches!(
-        operation.as_str(),
-        "backup.create"
-            | "budget.root.authorize"
-            | "budget.stage_plan.bind"
-            | "budget.calls.list_open"
-            | "budget.call.reconcile"
-    ) {
-        caller.require(&[Role::Admin])?;
-    }
-    authorize_command(&caller, &operation)?;
+    authorize_management_operation(&caller, &operation)?;
     let body = parse_unique_value(&body, "invalid_management_payload")?;
     reject_body_identity(&body)?;
     let outcome = state.management.execute(&caller, &operation, body).await;
     management_response(&operation, outcome)
+}
+
+/// Enforces the catalog-declared role for every Dispatch-plane management
+/// operation before JSON body parsing or wiring lookup (`plan2:AM-27`,
+/// `plan2:H1-02`). Non-Dispatch planes and unknown names fall through so their
+/// existing `management_operation_plane_mismatch` /
+/// `unknown_management_operation` order is preserved.
+fn authorize_management_operation(
+    caller: &Context,
+    operation: &str,
+) -> std::result::Result<(), HttpError> {
+    let Some(entry) = evo_core::management_registry::lookup(operation) else {
+        return Ok(());
+    };
+    if entry.plane != evo_core::management_registry::Plane::Dispatch {
+        return Ok(());
+    }
+    use evo_core::management_registry::RoleRequirement;
+    match entry.role {
+        RoleRequirement::Admin
+        | RoleRequirement::AdminNotExecutorOrGrader
+        | RoleRequirement::AdminWithApprovalSubjectSeparation
+        | RoleRequirement::TrustedGatewayAdmin => caller.require(&[Role::Admin])?,
+        RoleRequirement::Evaluator => caller.require(&[Role::Evaluator])?,
+        RoleRequirement::HostOrAdmin => caller.require(&[Role::Host, Role::Admin])?,
+        RoleRequirement::ViewReader => caller.require(&[Role::Admin, Role::Evaluator])?,
+        RoleRequirement::JobOwner => {}
+        RoleRequirement::FixedFormalHost
+        | RoleRequirement::FixedFormalEvaluator
+        | RoleRequirement::OperatingSystemOperator
+        | RoleRequirement::HealthReader
+        | RoleRequirement::FormalPeer => return Err(Error::Forbidden.into()),
+    }
+    Ok(())
 }
 
 async fn management_view(
@@ -886,6 +922,7 @@ async fn management_status(
     State(state): State<HttpState>,
     Path(job_id): Path<String>,
     headers: HeaderMap,
+    _body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
     let caller = state.auth.authenticate(&headers)?;
     to_json(state.management.status_view(&caller, &job_id).await?)

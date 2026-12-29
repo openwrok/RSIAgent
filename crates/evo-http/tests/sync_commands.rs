@@ -141,9 +141,14 @@ async fn command_role_is_checked_before_the_body_and_before_wiring() {
         }
         let (status, answer) = send(&app, &uri, Some(ADMIN_TOKEN), "{}").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+        let expected_empty_code = if name == "findings.ack" {
+            "invalid_input"
+        } else {
+            "management_operation_not_wired"
+        };
         assert_eq!(
             answer,
-            json!({"error": {"code": "management_operation_not_wired"}}),
+            json!({"error": {"code": expected_empty_code}}),
             "{name}"
         );
         let (status, answer) = send(&app, &uri, Some(ADMIN_TOKEN), "{not json").await;
