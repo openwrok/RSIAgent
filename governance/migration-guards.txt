@@ -91,7 +91,7 @@ crates/evo-storage/src/lib.rs	const FROZEN_MIGRATIONS: [(&str, &[u8]); 9] = [	FR
 crates/evo-storage/src/lib.rs	include_bytes!("../migrations/0009_memory_substrate.sql"),	0009
 crates/evo-storage/src/lib.rs	include_bytes!("../migrations/0010_model_routing.sql"),	0010
 crates/evo-storage/src/lib.rs	pub const PLAN2_MIGRATIONS_FROZEN: bool = false;	PLAN2_MIGRATIONS_FROZEN
-crates/evo-storage/src/occurrence.rs	assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 37);	37
+crates/evo-storage/src/occurrence.rs	assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 38);	38
 crates/evo-storage/tests/formal_parent_kind_migration_v42.rs	// 0009 adds exactly its six indexes on `objects`, and its new tables are empty.	0009
 crates/evo-storage/tests/formal_parent_kind_migration_v42.rs	const CURRENT_VERSIONS: [i64; 9] = [1, 2, 4, 5, 6, 7, 8, 9, 10];	1, 2, 4, 5, 6, 7
 crates/evo-storage/tests/memory_schema.rs	if PLAN2_MIGRATIONS_FROZEN {	PLAN2_MIGRATIONS_FROZEN
