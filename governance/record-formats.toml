@@ -946,3 +946,18 @@ pattern = '''(all_names|dispatch_names|admin_ops)\(\)\.len\(\), [0-9]+|(REGISTER
 "crates/evo-core/tests/management_registry_v43.rs::counts_are_109_names_over_48_families_and_91_14_3_1_planes" = 2
 "crates/evo-core/tests/support_scope.rs::expected_merge_for_pr" = 2
 "crates/evo-engine/tests/management_registry_boundary_v43.rs::classify_projects_every_registered_dispatch_name_to_the_admin_surface" = 1
+
+[[not_a_format_added]]
+name = "rsia.hook_input.v1"
+reason = "neutral recall hook stdin payload passed from a host adapter to the command; never stored as a record"
+anchor = "plan2:D-115"
+
+[[not_a_format_added]]
+name = "rsia.hook_event.v1"
+reason = "neutral capture hook stdin event payload passed from a host adapter to the command; never stored as a record"
+anchor = "plan2:D-115"
+
+[[not_a_format_added]]
+name = "rsia.session_scope.v1"
+reason = "canonical digest preimage schema string used to derive sess: ScopeId values; never stored as a record"
+anchor = "plan2:D-53"
