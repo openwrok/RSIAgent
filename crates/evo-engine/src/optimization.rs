@@ -3265,16 +3265,19 @@ async fn run_optimization_step_inner(
     let runner = runner.ok_or(Error::NotFound)?;
     let journal = journal.ok_or(Error::NotFound)?;
     let compiler_request = request.compiler_input_request();
-    let compiler_inputs = journal.current_compiler_inputs(&compiler_request).await?;
+    let compiler_inputs =
+        crate::boxed(|| journal.current_compiler_inputs(&compiler_request)).await?;
     if validate_outbound_grant(request.source_selection).is_err() {
         let class = StepTerminalClass::GrantUnavailable;
-        commit_terminal(
-            journal,
-            &request.model_context,
-            StageFactKind::TerminalRejected,
-            &class,
-            vec![],
-        )
+        crate::boxed(|| {
+            commit_terminal(
+                journal,
+                &request.model_context,
+                StageFactKind::TerminalRejected,
+                &class,
+                vec![],
+            )
+        })
         .await?;
         return Ok(OptimizationStepOutcome::Rejected { class });
     }
@@ -3282,13 +3285,15 @@ async fn run_optimization_step_inner(
         build_reflection_batches(request.evidence, request.source_bindings, request.traces)?;
     if reflection.batches.is_empty() {
         let class = StepTerminalClass::NoEligibleReflectionBatch;
-        commit_terminal(
-            journal,
-            &request.model_context,
-            StageFactKind::TerminalNoChange,
-            &class,
-            vec![],
-        )
+        crate::boxed(|| {
+            commit_terminal(
+                journal,
+                &request.model_context,
+                StageFactKind::TerminalNoChange,
+                &class,
+                vec![],
+            )
+        })
         .await?;
         return Ok(OptimizationStepOutcome::NoChange { class });
     }
@@ -3366,11 +3371,13 @@ async fn run_optimization_step_inner(
             serde_json::to_value(&model_request).map_err(|_| Error::Internal)?,
         )
         .await?;
-        let (outcome, retired) = match suggestion_outcome(
-            Some(model),
-            model_request.clone(),
-            std::slice::from_ref(batch),
-        )
+        let (outcome, retired) = match crate::boxed(|| {
+            suggestion_outcome(
+                Some(model),
+                model_request.clone(),
+                std::slice::from_ref(batch),
+            )
+        })
         .await
         {
             Ok(Some(answer)) => answer,
@@ -3407,86 +3414,100 @@ async fn run_optimization_step_inner(
                 } else {
                     StepTerminalClass::ModelRejected { kind }
                 };
-                commit_model_fact(
-                    journal,
-                    &model_request,
-                    StageFactKind::ResponseObserved,
-                    None,
-                    dependency_ids.clone(),
-                    outcome_payload,
-                )
+                crate::boxed(|| {
+                    commit_model_fact(
+                        journal,
+                        &model_request,
+                        StageFactKind::ResponseObserved,
+                        None,
+                        dependency_ids.clone(),
+                        outcome_payload,
+                    )
+                })
                 .await?;
-                commit_terminal(
-                    journal,
-                    &request.model_context,
-                    StageFactKind::TerminalRejected,
-                    &class,
-                    dependency_ids,
-                )
+                crate::boxed(|| {
+                    commit_terminal(
+                        journal,
+                        &request.model_context,
+                        StageFactKind::TerminalRejected,
+                        &class,
+                        dependency_ids,
+                    )
+                })
                 .await?;
                 return Ok(OptimizationStepOutcome::Rejected { class });
             }
             SuggestionOutcome::Uncertain { dependency_ids } => {
                 let class = StepTerminalClass::ModelUsageUnknown;
-                commit_model_fact(
-                    journal,
-                    &model_request,
-                    StageFactKind::ResponseObserved,
-                    None,
-                    dependency_ids.clone(),
-                    outcome_payload,
-                )
+                crate::boxed(|| {
+                    commit_model_fact(
+                        journal,
+                        &model_request,
+                        StageFactKind::ResponseObserved,
+                        None,
+                        dependency_ids.clone(),
+                        outcome_payload,
+                    )
+                })
                 .await?;
-                commit_terminal(
-                    journal,
-                    &request.model_context,
-                    StageFactKind::TerminalUncertain,
-                    &class,
-                    dependency_ids,
-                )
+                crate::boxed(|| {
+                    commit_terminal(
+                        journal,
+                        &request.model_context,
+                        StageFactKind::TerminalUncertain,
+                        &class,
+                        dependency_ids,
+                    )
+                })
                 .await?;
                 return Ok(OptimizationStepOutcome::Uncertain { class });
             }
         };
-        commit_model_fact(
-            journal,
-            &model_request,
-            StageFactKind::ResponseObserved,
-            Some(output_digest),
-            vec![
-                response_id,
-                receipt.call_id,
-                receipt.dispatch_id,
-                receipt.root_budget_id,
-                receipt.provider_request_id,
-                receipt.usage_record_id,
-            ],
-            outcome_payload,
-        )
+        crate::boxed(|| {
+            commit_model_fact(
+                journal,
+                &model_request,
+                StageFactKind::ResponseObserved,
+                Some(output_digest),
+                vec![
+                    response_id,
+                    receipt.call_id,
+                    receipt.dispatch_id,
+                    receipt.root_budget_id,
+                    receipt.provider_request_id,
+                    receipt.usage_record_id,
+                ],
+                outcome_payload,
+            )
+        })
         .await?;
         suggestions.append(&mut items);
     }
     if suggestions.is_empty() {
         let class = StepTerminalClass::NoEditSuggestions;
-        commit_terminal(
-            journal,
-            &request.model_context,
-            StageFactKind::TerminalNoChange,
-            &class,
-            vec![],
-        )
+        crate::boxed(|| {
+            commit_terminal(
+                journal,
+                &request.model_context,
+                StageFactKind::TerminalNoChange,
+                &class,
+                vec![],
+            )
+        })
         .await?;
         return Ok(OptimizationStepOutcome::NoChange { class });
     }
     if suggestions.len() > MAX_FINAL_EDITS && !request.allow_rank_call {
         let class = StepTerminalClass::SuggestionPoolUnranked;
-        commit_terminal(
-            journal,
-            &request.model_context,
-            StageFactKind::TerminalRejected,
-            &class,
-            vec![],
-        )
+        crate::boxed(|| {
+            commit_terminal(
+                journal,
+                &request.model_context,
+                StageFactKind::TerminalRejected,
+                &class,
+                vec![],
+            )
+        })
         .await?;
         return Ok(OptimizationStepOutcome::Rejected { class });
     }
@@ -3496,15 +3517,17 @@ async fn run_optimization_step_inner(
             stage_models,
             call_stage(request.model_context.stage, ModelStage::Rank),
         )?;
-        match rank_suggestions(
-            model,
-            journal,
-            &rank_base,
-            &reflection.batches,
-            &suggestions,
-            request.parent_skill,
-            request.bundle_context.parent_strategy,
-        )
+        match crate::boxed(|| {
+            rank_suggestions(
+                model,
+                journal,
+                &rank_base,
+                &reflection.batches,
+                &suggestions,
+                request.parent_skill,
+                request.bundle_context.parent_strategy,
+            )
+        })
         .await
         {
             Ok(Some(selected)) => selected,
@@ -3538,7 +3561,7 @@ async fn run_optimization_step_inner(
         current_edit_compiled_input_digest(&edit_batch, Some(compiler_inputs.binding()))?,
         serde_json::json!({}),
     )?;
-    let saved_compile = journal.lookup(&compile_key.artifact_id).await?;
+    let saved_compile = crate::boxed(|| journal.lookup(&compile_key.artifact_id)).await?;
     if let Some(saved) = &saved_compile
         && saved.input_digest != compile_key.input_digest
     {
@@ -3564,13 +3587,15 @@ async fn run_optimization_step_inner(
             Ok(compiled) if !compiled.output.content.is_empty() => compiled,
             _ => {
                 let class = StepTerminalClass::EditCompileFailed;
-                commit_terminal(
-                    journal,
-                    &request.model_context,
-                    StageFactKind::TerminalRejected,
-                    &class,
-                    vec![],
-                )
+                crate::boxed(|| {
+                    commit_terminal(
+                        journal,
+                        &request.model_context,
+                        StageFactKind::TerminalRejected,
+                        &class,
+                        vec![],
+                    )
+                })
                 .await?;
                 return Ok(OptimizationStepOutcome::Rejected { class });
             }
@@ -3578,13 +3603,15 @@ async fn run_optimization_step_inner(
     };
     if compiled.report.status == evo_core::skill_edit::EditApplyStatus::NoChange {
         let class = StepTerminalClass::EditProducedNoChange;
-        commit_terminal(
-            journal,
-            &request.model_context,
-            StageFactKind::TerminalNoChange,
-            &class,
-            vec![],
-        )
+        crate::boxed(|| {
+            commit_terminal(
+                journal,
+                &request.model_context,
+                StageFactKind::TerminalNoChange,
+                &class,
+                vec![],
+            )
+        })
         .await?;
         return Ok(OptimizationStepOutcome::NoChange { class });
     }
@@ -3600,13 +3627,15 @@ async fn run_optimization_step_inner(
             Ok(bundle) => bundle,
             Err(_) => {
                 let class = StepTerminalClass::BundleCompileFailed;
-                commit_terminal(
-                    journal,
-                    &request.model_context,
-                    StageFactKind::TerminalRejected,
-                    &class,
-                    vec![],
-                )
+                crate::boxed(|| {
+                    commit_terminal(
+                        journal,
+                        &request.model_context,
+                        StageFactKind::TerminalRejected,
+                        &class,
+                        vec![],
+                    )
+                })
                 .await?;
                 return Ok(OptimizationStepOutcome::Rejected { class });
             }
@@ -3614,8 +3643,7 @@ async fn run_optimization_step_inner(
     };
     let mut output_request = compiler_request.clone();
     output_request.search_parent = bundle.skill.clone();
-    journal
-        .current_compiler_inputs(&output_request)
+    crate::boxed(|| journal.current_compiler_inputs(&output_request))
         .await?
         .replay(&bundle)?;
     let compile_fact = StageFact {
@@ -3643,7 +3671,7 @@ async fn run_optimization_step_inner(
         payload: serde_json::json!({"output":compiled.output,"patch":compiled.patch,"report":compiled.report,"bundle":bundle,
             "merge":merge_record,"compiler_request":compiler_request,"compiler_binding":compiler_inputs.binding()}),
     };
-    commit_stage(journal, compile_fact).await?;
+    crate::boxed(|| commit_stage(journal, compile_fact)).await?;
 
     let mut development_request = request.development_request;
     development_request.request_id = format!(
@@ -3701,7 +3729,7 @@ async fn run_optimization_step_inner(
         },
     )
     .await?;
-    let report = match runner.run(development_request.clone()).await {
+    let report = match crate::boxed(|| runner.run(development_request.clone())).await {
         Ok(report) => report,
         Err(error) => return Err(error),
     };
@@ -3710,13 +3738,15 @@ async fn run_optimization_step_inner(
             Ok(selected) => selected,
             Err(_) => {
                 let class = StepTerminalClass::DevelopmentReportRejected;
-                commit_terminal(
-                    journal,
-                    &request.model_context,
-                    StageFactKind::TerminalRejected,
-                    &class,
-                    vec![bundle.digest.clone()],
-                )
+                crate::boxed(|| {
+                    commit_terminal(
+                        journal,
+                        &request.model_context,
+                        StageFactKind::TerminalRejected,
+                        &class,
+                        vec![bundle.digest.clone()],
+                    )
+                })
                 .await?;
                 return Ok(OptimizationStepOutcome::Rejected { class });
             }
@@ -3790,17 +3820,19 @@ async fn run_optimization_step_inner(
         )?;
         fact.dependencies
             .push(dependency("artifact", dev_fact.artifact_id));
-        commit_stage(journal, fact).await?;
+        crate::boxed(|| commit_stage(journal, fact)).await?;
         Ok(outcome)
     } else {
         let class = keep_incumbent_class(&selection, preserves_passes);
-        commit_terminal(
-            journal,
-            &request.model_context,
-            StageFactKind::TerminalRejected,
-            &class,
-            vec![bundle.digest],
-        )
+        crate::boxed(|| {
+            commit_terminal(
+                journal,
+                &request.model_context,
+                StageFactKind::TerminalRejected,
+                &class,
+                vec![bundle.digest],
+            )
+        })
         .await?;
         Ok(OptimizationStepOutcome::Rejected { class })
     }
@@ -4003,14 +4035,17 @@ async fn rank_suggestions(
             },
         ],
     )?;
-    commit_model_fact(
-        journal,
-        &request,
-        StageFactKind::RequestPrepared,
-        None,
-        vec![],
-        serde_json::to_value(&request).map_err(|_| Error::Internal)?,
-    )
+    let payload = serde_json::to_value(&request).map_err(|_| Error::Internal)?;
+    crate::boxed(|| {
+        commit_model_fact(
+            journal,
+            &request,
+            StageFactKind::RequestPrepared,
+            None,
+            vec![],
+            payload,
+        )
+    })
     .await?;
     let response = model.dispatch(request.clone()).await?;
     response.validate_against(&request)?;
@@ -5033,9 +5068,9 @@ async fn run_step_unboxed(
     )?;
     // No outbound action, including a cached continuation, is allowed without the current grant.
     if validate_outbound_grant(request.source_selection).is_err() {
-        if let Some(old) = journal
-            .lookup_source_bound(&terminal.artifact_id, &compiler_use)
-            .await?
+        if let Some(old) =
+            crate::boxed(|| journal.lookup_source_bound(&terminal.artifact_id, &compiler_use))
+                .await?
         {
             if old.input_digest != terminal.input_digest {
                 return Err(Error::Conflict("terminal input differs".into()));
@@ -5043,29 +5078,31 @@ async fn run_step_unboxed(
             return decode_current_outcome(old.payload);
         }
         let class = StepTerminalClass::GrantUnavailable;
-        commit_terminal(
-            journal,
-            &request.model_context,
-            StageFactKind::TerminalRejected,
-            &class,
-            vec![],
-        )
+        crate::boxed(|| {
+            commit_terminal(
+                journal,
+                &request.model_context,
+                StageFactKind::TerminalRejected,
+                &class,
+                vec![],
+            )
+        })
         .await?;
         terminal.payload = encode_outcome(&OptimizationStepOutcome::Rejected { class })?;
-        journal
-            .commit_source_bound(terminal.seal()?, &compiler_use)
-            .await?;
+        let sealed = terminal.seal()?;
+        crate::boxed(|| journal.commit_source_bound(sealed, &compiler_use)).await?;
         return Ok(OptimizationStepOutcome::Rejected { class });
     }
-    journal
-        .verify_sources(
+    crate::boxed(|| {
+        journal.verify_sources(
             request.source_selection,
             request.evidence,
             request.source_bindings,
             &request.traces,
             request.model_context.revoke_watermark,
         )
-        .await?;
+    })
+    .await?;
     if request.model_context.namespace != request.development_request.namespace
         || request.model_context.episode_id != request.development_request.episode_id
         || request.model_context.step != request.development_request.step
@@ -5074,15 +5111,13 @@ async fn run_step_unboxed(
     {
         return Err(Error::Conflict("step/development scope differs".into()));
     }
-    let legacy_prepared = journal
-        .lookup_source_bound(&prepared.artifact_id, &compiler_use)
-        .await?;
+    let legacy_prepared =
+        crate::boxed(|| journal.lookup_source_bound(&prepared.artifact_id, &compiler_use)).await?;
     let mut current_prepared = prepared.clone();
     current_prepared.schema_version = OPTIMIZATION_STAGE_FACT_SCHEMA_V2.into();
     let current_id = canonical_stage_artifact_id(&current_prepared)?;
-    let current_prepared = journal
-        .lookup_source_bound(&current_id, &compiler_use)
-        .await?;
+    let current_prepared =
+        crate::boxed(|| journal.lookup_source_bound(&current_id, &compiler_use)).await?;
     let existing_prepared = legacy_prepared.or(current_prepared);
     if let Some(old) = &existing_prepared
         && old.input_digest != prepared.input_digest
@@ -5091,9 +5126,8 @@ async fn run_step_unboxed(
             "same optimization key has different full input".into(),
         ));
     }
-    if let Some(old) = journal
-        .lookup_source_bound(&terminal.artifact_id, &compiler_use)
-        .await?
+    if let Some(old) =
+        crate::boxed(|| journal.lookup_source_bound(&terminal.artifact_id, &compiler_use)).await?
     {
         if old.input_digest != prepared.input_digest {
             return Err(Error::Conflict("terminal input differs".into()));
@@ -5116,8 +5150,7 @@ async fn run_step_unboxed(
                     stage_models,
                 )?],
             )?;
-            journal
-                .claim_optimization_job(intent)
+            crate::boxed(|| journal.claim_optimization_job(intent))
                 .await?
                 .into_iter()
                 .next()
@@ -5134,14 +5167,14 @@ async fn run_step_unboxed(
         compiler_use: compiler_use.clone(),
         fixed_consolidation_inputs,
     };
-    if let Some(old) = recovery.lookup(&prepared.artifact_id).await?
+    if let Some(old) = crate::boxed(|| recovery.lookup(&prepared.artifact_id)).await?
         && old.input_digest != prepared.input_digest
     {
         return Err(Error::Conflict(
             "same optimization key has different full input".into(),
         ));
     }
-    if let Some(old) = recovery.lookup(&terminal.artifact_id).await? {
+    if let Some(old) = crate::boxed(|| recovery.lookup(&terminal.artifact_id)).await? {
         if old.input_digest != prepared.input_digest {
             return Err(Error::Conflict("terminal input differs".into()));
         }
@@ -5162,13 +5195,15 @@ async fn run_step_unboxed(
         context: &context,
         uncertain: &uncertain,
     };
-    let result = run_optimization_step_inner(
-        Some(&model),
-        Some(&runner),
-        Some(&recovery),
-        request,
-        stage_models,
-    )
+    let result = crate::boxed(|| {
+        run_optimization_step_inner(
+            Some(&model),
+            Some(&runner),
+            Some(&recovery),
+            request,
+            stage_models,
+        )
+    })
     .await;
     // A refused clock forbids a terminal write even if a later audit clock recovers.
     if matches!(&result, Err(Error::ClockRegressed)) {
@@ -5197,7 +5232,8 @@ async fn run_step_unboxed(
             .iter()
             .map(|id| dependency("artifact", id.clone())),
     );
-    recovery.commit(terminal.seal()?).await?;
+    let sealed = terminal.seal()?;
+    crate::boxed(|| recovery.commit(sealed)).await?;
     Ok(outcome)
 }
 

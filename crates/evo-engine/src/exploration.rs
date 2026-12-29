@@ -1096,22 +1096,24 @@ impl PersistentCoordinator {
                 .await?;
         }
         {
-            let mut session = self.store.session().await?;
+            let mut session = crate::boxed(|| self.store.session()).await?;
             let inputs = resolve_compiler_inputs_boxed(
                 &mut session,
                 &self.context,
                 &request.compiler_input_request(),
             )
             .await?;
-            let world: ExplorationWorldV1 = need_record(
-                &mut session,
-                &self.context,
-                WORLD_RECORD_KIND,
-                &request.model_context.episode_id,
-            )
+            let world: ExplorationWorldV1 = crate::boxed(|| {
+                need_record(
+                    &mut session,
+                    &self.context,
+                    WORLD_RECORD_KIND,
+                    &request.model_context.episode_id,
+                )
+            })
             .await?;
             world.validate()?;
-            check_world_live(&mut session, &self.context, &world).await?;
+            crate::boxed(|| check_world_live(&mut session, &self.context, &world)).await?;
             if world.approved_parent_digest != inputs.binding().parent_digest
                 || world.environment_digest != inputs.binding().environment_digest
             {
@@ -1128,9 +1130,10 @@ impl PersistentCoordinator {
         // that can fail may run between the paid step and the node's write.
         let (request_fact_id, observed_fact_id) =
             development_stage_fact_ids(&request.model_context, &request.development_request)?;
-        let prior = self
-            .dispatch_for_request(&world_id, &request.model_context.request_id)
-            .await?;
+        let prior = crate::boxed(|| {
+            self.dispatch_for_request(&world_id, &request.model_context.request_id)
+        })
+        .await?;
         let decision = if let Some(existing) = &prior {
             if existing.request_digest != request_digest {
                 return Err(Error::Conflict(
@@ -1145,7 +1148,7 @@ impl PersistentCoordinator {
             if model.is_none() || runner.is_none() || journal.is_none() {
                 return Err(Error::NotFound);
             }
-            self.decide_next(&world_id).await?
+            crate::boxed(|| self.decide_next(&world_id)).await?
         };
         if model.is_none() || runner.is_none() || journal.is_none() {
             return Err(Error::NotFound);
@@ -1179,7 +1182,7 @@ impl PersistentCoordinator {
             "dispatch-{}",
             &fingerprint(&(world_id.as_str(), action_seq))?[..32]
         );
-        let mut session = self.store.session().await?;
+        let mut session = crate::boxed(|| self.store.session()).await?;
         let inputs = resolve_compiler_inputs_boxed(
             &mut session,
             &self.context,
@@ -1187,9 +1190,10 @@ impl PersistentCoordinator {
         )
         .await?;
         let world: ExplorationWorldV1 =
-            need_record(&mut session, &self.context, WORLD_RECORD_KIND, &world_id).await?;
+            crate::boxed(|| need_record(&mut session, &self.context, WORLD_RECORD_KIND, &world_id))
+                .await?;
         world.validate()?;
-        check_world_live(&mut session, &self.context, &world).await?;
+        crate::boxed(|| check_world_live(&mut session, &self.context, &world)).await?;
         if world.approved_parent_digest != inputs.binding().parent_digest
             || world.environment_digest != inputs.binding().environment_digest
         {
@@ -1200,7 +1204,10 @@ impl PersistentCoordinator {
         let mut history = Vec::with_capacity(world.history_ids.len());
         for entry_id in &world.history_ids {
             history.push(
-                need_record(&mut session, &self.context, HISTORY_RECORD_KIND, entry_id).await?,
+                crate::boxed(|| {
+                    need_record(&mut session, &self.context, HISTORY_RECORD_KIND, entry_id)
+                })
+                .await?,
             );
         }
         if deterministic_retry_decision(
@@ -1220,17 +1227,20 @@ impl PersistentCoordinator {
                 outcome: "deterministic_diagnostic_reused".into(),
             });
         }
-        let nodes_before = self.load_nodes_in_session(&mut session, &world).await?;
-        let facts_before = self
-            .load_facts_in_session(&mut session, &world, &nodes_before)
-            .await?;
-        let readiness_before = evaluate_repair_readiness(
-            &mut session,
-            &self.context,
-            &world,
-            &nodes_before,
-            &facts_before,
-        )
+        let nodes_before =
+            crate::boxed(|| self.load_nodes_in_session(&mut session, &world)).await?;
+        let facts_before =
+            crate::boxed(|| self.load_facts_in_session(&mut session, &world, &nodes_before))
+                .await?;
+        let readiness_before = crate::boxed(|| {
+            evaluate_repair_readiness(
+                &mut session,
+                &self.context,
+                &world,
+                &nodes_before,
+                &facts_before,
+            )
+        })
         .await?;
         let legal_before = derive_legal_actions_with_readiness(
             &world,
@@ -1245,7 +1255,8 @@ impl PersistentCoordinator {
             repair_readiness: readiness_before,
             legal: legal_before,
         };
-        let stored_dispatch = get_dispatch_fact(&mut session, &self.context, &dispatch_id).await?;
+        let stored_dispatch =
+            crate::boxed(|| get_dispatch_fact(&mut session, &self.context, &dispatch_id)).await?;
         // A request that finds its own claim open resumes it. That claim may already
         // have been paid for (nobody knows how far the step got), so the inputs that
         // no longer hold are not a reason to leave it open: it is a used opportunity
@@ -1279,8 +1290,8 @@ impl PersistentCoordinator {
                         session.commit().await?;
                         return Ok(terminal_result(claim));
                     }
-                    let settled = self
-                        .settle(
+                    let settled = crate::boxed(|| {
+                        self.settle(
                             &mut session,
                             state,
                             &dispatch_id,
@@ -1290,7 +1301,8 @@ impl PersistentCoordinator {
                                 StepTerminalClass::ClaimInputsChangedAfterDispatch,
                             ),
                         )
-                        .await;
+                    })
+                    .await;
                     // A settlement that cannot be written leaves the claim open and
                     // resumable, with the error the guards gave.
                     return match settled {
@@ -1325,15 +1337,16 @@ impl PersistentCoordinator {
                 // E16.5: this dispatch derives one new exploration node and starts
                 // one optimization job. Refuse inside the session, before the
                 // dispatch fact and before any model call, at either instance bound.
-                session
-                    .admit_capacity(&[
+                crate::boxed(|| {
+                    session.admit_capacity(&[
                         (evo_core::capacity::CapacityItem::ExplorationNode, 1),
                         (
                             evo_core::capacity::CapacityItem::ConcurrentOptimizationJob,
                             1,
                         ),
                     ])
-                    .await?;
+                })
+                .await?;
                 let fact = ExplorationDispatchFact {
                     schema_version: DISPATCH_SCHEMA.into(),
                     id: dispatch_id.clone(),
@@ -1355,31 +1368,37 @@ impl PersistentCoordinator {
                     repair_provenance: None,
                 };
                 world.dispatch_ids.push(dispatch_id.clone());
-                put_record(
-                    &mut session,
-                    &self.context,
-                    DISPATCH_RECORD_KIND,
-                    &dispatch_id,
-                    &self.owner,
-                    &fact,
-                )
+                crate::boxed(|| {
+                    put_record(
+                        &mut session,
+                        &self.context,
+                        DISPATCH_RECORD_KIND,
+                        &dispatch_id,
+                        &self.owner,
+                        &fact,
+                    )
+                })
                 .await?;
-                put_world_edge(
-                    &mut session,
-                    &self.context,
-                    DISPATCH_RECORD_KIND,
-                    &dispatch_id,
-                    &world.id,
-                )
+                crate::boxed(|| {
+                    put_world_edge(
+                        &mut session,
+                        &self.context,
+                        DISPATCH_RECORD_KIND,
+                        &dispatch_id,
+                        &world.id,
+                    )
+                })
                 .await?;
-                put_record(
-                    &mut session,
-                    &self.context,
-                    WORLD_RECORD_KIND,
-                    &world.id,
-                    &self.owner,
-                    &world,
-                )
+                crate::boxed(|| {
+                    put_record(
+                        &mut session,
+                        &self.context,
+                        WORLD_RECORD_KIND,
+                        &world.id,
+                        &self.owner,
+                        &world,
+                    )
+                })
                 .await?;
                 fact
             }
@@ -1389,7 +1408,7 @@ impl PersistentCoordinator {
         }
         session.commit().await?;
         let task_count = request.development_request.manifest.tasks.len();
-        let outcome = run_optimization_step(model, runner, journal, request).await;
+        let outcome = crate::boxed(|| run_optimization_step(model, runner, journal, request)).await;
         if matches!(&outcome, Err(Error::ClockRegressed)) {
             return Err(Error::ClockRegressed);
         }
@@ -1399,11 +1418,12 @@ impl PersistentCoordinator {
         // step produced and whatever became of the world meanwhile. Only a failure of
         // the store itself returns an error, and it leaves the claim as it was,
         // resumable by the same request.
-        let mut session = self.store.session().await?;
+        let mut session = crate::boxed(|| self.store.session()).await?;
         let world: ExplorationWorldV1 =
-            need_record(&mut session, &self.context, WORLD_RECORD_KIND, &world_id).await?;
+            crate::boxed(|| need_record(&mut session, &self.context, WORLD_RECORD_KIND, &world_id))
+                .await?;
         let (outcome, closure_changed) =
-            match check_world_live(&mut session, &self.context, &world).await {
+            match crate::boxed(|| check_world_live(&mut session, &self.context, &world)).await {
                 Ok(()) => (outcome, false),
                 // What the closure check refused with is not kept: it names a source.
                 Err(_) => (
@@ -1413,7 +1433,8 @@ impl PersistentCoordinator {
                     true,
                 ),
             };
-        dispatch = need_dispatch_fact(&mut session, &self.context, &dispatch_id).await?;
+        dispatch =
+            crate::boxed(|| need_dispatch_fact(&mut session, &self.context, &dispatch_id)).await?;
         // The same request may have more than one resumer: the one that finishes
         // first writes the node. A later one finds the dispatch already terminal and
         // returns that terminal state, as a reconnect does.
@@ -1421,12 +1442,13 @@ impl PersistentCoordinator {
             session.commit().await?;
             return Ok(terminal_result(dispatch));
         }
-        let nodes = self.load_nodes_in_session(&mut session, &world).await?;
-        let facts = self
-            .load_facts_in_session(&mut session, &world, &nodes)
-            .await?;
-        let repair_readiness =
-            evaluate_repair_readiness(&mut session, &self.context, &world, &nodes, &facts).await?;
+        let nodes = crate::boxed(|| self.load_nodes_in_session(&mut session, &world)).await?;
+        let facts =
+            crate::boxed(|| self.load_facts_in_session(&mut session, &world, &nodes)).await?;
+        let repair_readiness = crate::boxed(|| {
+            evaluate_repair_readiness(&mut session, &self.context, &world, &nodes, &facts)
+        })
+        .await?;
         let legal = derive_legal_actions_with_readiness(&world, &nodes, &facts, &repair_readiness)?;
         let prefix_moved = fingerprint(&prefix_projection_with_readiness(
             &world,
@@ -1440,14 +1462,16 @@ impl PersistentCoordinator {
         let settlement = if prefix_moved && !closure_changed {
             Settlement::uncertain(StepTerminalClass::ExplorationPrefixChangedAfterDispatch)
         } else {
-            settlement_for(
-                &mut session,
-                &self.context,
-                outcome,
-                &request_fact_id,
-                &observed_fact_id,
-                task_count,
-            )
+            crate::boxed(|| {
+                settlement_for(
+                    &mut session,
+                    &self.context,
+                    outcome,
+                    &request_fact_id,
+                    &observed_fact_id,
+                    task_count,
+                )
+            })
             .await
         };
         // The error a moved prefix always gave stays the error of a settlement the
@@ -1460,8 +1484,8 @@ impl PersistentCoordinator {
             }
         };
         let current_content = settlement.evidence == ExplorationEvidenceV1::Trusted;
-        let result = self
-            .settle(
+        let result = crate::boxed(|| {
+            self.settle(
                 &mut session,
                 LoadedWorld {
                     world,
@@ -1475,17 +1499,19 @@ impl PersistentCoordinator {
                 cost,
                 settlement,
             )
-            .await
-            .map_err(original_error)?;
+        })
+        .await
+        .map_err(original_error)?;
         if current_content
             && result.outcome == StepTerminalClass::CandidateObserved.code()
             && let Some(node_id) = &result.node_id
         {
             let stored = storage_id(NODE_RECORD_KIND, node_id)?;
             for fact_id in [&request_fact_id, &observed_fact_id] {
-                session
-                    .put_edge(&self.context, "artifact", &stored, "artifact", fact_id)
-                    .await?;
+                crate::boxed(|| {
+                    session.put_edge(&self.context, "artifact", &stored, "artifact", fact_id)
+                })
+                .await?;
             }
         }
         session.commit().await.map_err(original_error)?;
