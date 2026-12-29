@@ -42,7 +42,10 @@ jobs:
           test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
           /usr/bin/unshare --user --map-root-user /usr/bin/true 2>&1 | grep -F 'write failed /proc/self/uid_map: Operation not permitted'
       - name: Isolation tried from inside the sandbox
-        run: /usr/bin/python3 -B -m unittest -v eval.tests.test_sandbox_bwrap
+        run: |
+          /usr/bin/python3 -B -m unittest -v eval.tests.test_sandbox_bwrap 2>&1 | tee "$RUNNER_TEMP/sandbox.txt"
+          grep -q '^Ran 12 tests in ' "$RUNNER_TEMP/sandbox.txt"
+          test "$(tail -n 1 "$RUNNER_TEMP/sandbox.txt")" = OK
   zsh-round-trip:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

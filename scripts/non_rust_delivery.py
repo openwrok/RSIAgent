@@ -145,7 +145,10 @@ WORKFLOW = (
     "          test \"$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)\" = 1\n"
     "          /usr/bin/unshare --user --map-root-user /usr/bin/true 2>&1 | grep -F 'write failed /proc/self/uid_map: Operation not permitted'\n"
     "      - name: Isolation tried from inside the sandbox\n"
-    "        run: /usr/bin/python3 -B -m unittest -v eval.tests.test_sandbox_bwrap\n"
+    "        run: |\n"
+    "          /usr/bin/python3 -B -m unittest -v eval.tests.test_sandbox_bwrap 2>&1 | tee \"$RUNNER_TEMP/sandbox.txt\"\n"
+    "          grep -q '^Ran 12 tests in ' \"$RUNNER_TEMP/sandbox.txt\"\n"
+    "          test \"$(tail -n 1 \"$RUNNER_TEMP/sandbox.txt\")\" = OK\n"
     # Every pull request runs zsh on Linux; the macOS job only runs when started by hand.
     "  zsh-round-trip:\n"
     "    runs-on: ubuntu-24.04\n"

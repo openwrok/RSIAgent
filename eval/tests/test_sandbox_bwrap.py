@@ -1,13 +1,14 @@
 """The kernel isolation a paid evaluation needs, tried from inside the sandbox (plan2:P0-5, plan2:D-80).
 
 Linux only. A machine without bwrap, or one that forbids user namespaces, fails
-here; no test may pass without having run. The `sandbox-bwrap` job prepares such a machine.
+here. The `sandbox-bwrap` job prepares such a machine.
 """
 from __future__ import annotations
 
 import ctypes
 import json
 import os
+import signal
 import socket
 import stat
 import struct
@@ -165,9 +166,17 @@ print(json.dumps({"namespaces": {k: os.readlink(f"/proc/self/ns/{k}") for k in k
 
     def test_only_the_named_mounts_are_there(self) -> None:
         """/usr of the host, read-only; device nodes; and file systems made for this sandbox."""
-        code = "print(open('/proc/self/mountinfo').read())"
-        done = inside(code)
-        self.assertEqual(done.returncode, 0, done.stderr)
+        nodes = ("null", "zero", "full", "random", "urandom", "tty")
+        code = """
+import json, os, sys
+def node(path):
+    info = os.stat(path)
+    return [info.st_mode & 0o170000, info.st_rdev]
+print(json.dumps({"mounts": open("/proc/self/mountinfo").read(), "tmp": os.listdir("/tmp"),
+  "nodes": {path: node(path) for path in sys.argv[1:] if os.path.exists(path)}}))
+"""
+        seen = self.report(code, *(f"/dev/{name}" for name in nodes), "/proc/keys", "/proc/key-users")
+        self.assertEqual(seen["tmp"], [])
 
         def mounts(text: str) -> dict[str, dict[str, str]]:
             found = {}
@@ -180,7 +189,7 @@ print(json.dumps({"namespaces": {k: os.readlink(f"/proc/self/ns/{k}") for k in k
             return found
 
         here = mounts(Path("/proc/self/mountinfo").read_text())
-        there = mounts(done.stdout)
+        there = mounts(seen["mounts"])
         # Mounts below /usr come along with it, from the same place of the host.
         for point in [p for p in there if p == "/usr" or p.startswith("/usr/")]:
             mount = there.pop(point)
@@ -191,11 +200,12 @@ print(json.dumps({"namespaces": {k: os.readlink(f"/proc/self/ns/{k}") for k in k
                 self.assertEqual(mount["root"], here[point]["root"])
             else:
                 self.assertEqual((point, mount["root"][-4:]), ("/usr", "/usr"))
-        for name in ("null", "zero", "full", "random", "urandom", "tty"):
-            if mount := there.pop(f"/dev/{name}", None):
-                self.assertTrue(mount["root"].endswith(f"/{name}"), mount)
-        for point in ("/proc/keys", "/proc/key-users"):
-            self.assertTrue(there.pop(point)["root"].endswith("/null"), point)
+        # A file of another content could be mounted under such a name: the node itself is compared.
+        for point, node in seen["nodes"].items():
+            info = os.stat("/dev/null" if point.startswith("/proc/") else point)
+            self.assertEqual(node, [stat.S_IFCHR, info.st_rdev], point)
+            there.pop(point, None)
+        self.assertLessEqual({"/dev/null", "/dev/zero", "/proc/keys", "/proc/key-users"}, set(seen["nodes"]))
         self.assertEqual({point: mount["type"] for point, mount in there.items()},
                          {"/": "tmpfs", "/tmp": "tmpfs", "/dev": "tmpfs", "/dev/pts": "devpts", "/proc": "proc"})  # fmt: skip
         devices = {mount["device"] for mount in here.values()}
@@ -243,6 +253,22 @@ print(json.dumps({"search": call(control, 10, -3, *mark, 0), "request": call(req
                                                       "add": ["done", 0], "listed": True})  # fmt: skip
         self.assertEqual(self.report(code, *numbers), {"search": ["refused", 1], "request": ["refused", 1],
                                                        "add": ["refused", 1], "listed": "unreadable"})  # fmt: skip
+
+    def test_the_key_filter_holds_for_the_other_ways_to_call_the_kernel(self) -> None:
+        if os.uname().machine != "x86_64":
+            return self.assertEqual(os.uname().machine, "aarch64")  # It has neither of the two.
+        x32 = "import ctypes; l = ctypes.CDLL(None, use_errno=True); print([l.syscall(0x40000000 + 39), ctypes.get_errno()])"
+        self.assertEqual(self.report(x32), [-1, 1])
+        # getpid through the 32-bit entry: mov eax, 20; int 0x80; ret.
+        entry = """
+import ctypes, mmap
+page = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+page.write(bytes.fromhex("b814000000cd80c3"))
+print(ctypes.CFUNCTYPE(ctypes.c_int)(ctypes.addressof(ctypes.c_char.from_buffer(page)))())
+"""
+        outside = subprocess.run([PYTHON, "-I", "-c", entry], capture_output=True, text=True, timeout=60)
+        self.assertEqual(outside.returncode, 0, "this machine has no 32-bit entry to try")
+        self.assertEqual(inside(entry).returncode, 128 + signal.SIGSYS)
 
     def test_no_capability_no_new_privileges_and_no_further_namespace(self) -> None:
         code = """
