@@ -7,7 +7,7 @@ use evo_storage::Store;
 use evo_storage::memory::banks::{
     ArchiveBankRequest, ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind,
 };
-use evo_storage::memory::cleanup::{DeletedReceipt, MAX_CLEANUP_PAGE};
+use evo_storage::memory::cleanup::{DeletedReceipt, MAX_CLEANUP_PAGE, PostingPage};
 use evo_storage::memory::error::MemoryError;
 use evo_storage::memory::ingest::{IngestCandidate, IngestInput};
 use evo_storage::sqlx::{self, Connection, SqliteConnection};
@@ -132,7 +132,7 @@ async fn snapshots(f: &Fixture, prefix: &str, count: usize, watermark: u64, expi
 async fn receipt(f: &Fixture, id: &str, recorded: i64, items: &[(&str, u32, &str)]) {
     let (bank, epoch, d) = (&f.bank, &f.epoch, digest());
     let delivered = items.iter().filter(|item| item.0 == "delivered").count();
-    let offered = items.len().max(delivered);
+    let offered = items.len().clamp(delivered, 50);
     let context = if delivered == 0 {
         "NULL".into()
     } else {
@@ -211,7 +211,10 @@ async fn page_as(
     let mut session = f.store.session().await.unwrap();
     let out = match step {
         Step::Snapshots => session.cleanup_expired_snapshots(who, bank).await,
-        Step::Postings => session.cleanup_token_postings(who, bank).await,
+        Step::Postings => session
+            .cleanup_token_postings(who, bank, 0)
+            .await
+            .map(|out| out.deleted),
         Step::Session(days) => session.archive_session_memory(who, bank, days).await,
         Step::Idle(days) => session.archive_idle_memory(who, bank, days).await,
         Step::Receipts(days) => {
@@ -229,9 +232,28 @@ async fn page(f: &Fixture, step: Step) -> u64 {
     page_as(f, &admin("n"), &f.bank, step).await.unwrap().0
 }
 
-/// Pages until one changes nothing.
+async fn postings(f: &Fixture, from: u64) -> PostingPage {
+    let mut session = f.store.session().await.unwrap();
+    let out = session
+        .cleanup_token_postings(&admin("n"), &f.bank, from)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    out
+}
+
+/// Pages until one changes nothing; postings follow the cursor to its end.
 async fn drain(f: &Fixture, step: Step) -> Vec<u64> {
     let mut pages = Vec::new();
+    if let Step::Postings = step {
+        let mut from = Some(0);
+        while let Some(seq) = from {
+            let out = postings(f, seq).await;
+            pages.extend(Some(out.deleted).filter(|deleted| *deleted > 0));
+            from = out.next;
+        }
+        return pages;
+    }
     loop {
         match page(f, step).await {
             0 => return pages,
@@ -431,6 +453,141 @@ async fn postings_stay_while_an_unexpired_snapshot_sees_their_record() {
     assert_eq!(page(&f, Step::Postings).await, 0);
     assert_eq!(count(&f, "memory_diff_events WHERE op='cleanup'").await, 1);
     counters_match(&f).await;
+}
+
+/// `count` postings of one record.
+async fn tokens(f: &Fixture, record: &str, count: usize) {
+    let bank = &f.bank;
+    execute(f, &format!(
+        "{} INSERT INTO memory_token_postings(bank_id,token,record_id,term_freq,doc_len,tokenizer_version) SELECT '{bank}','t'||i,'{record}',1,1,'v' FROM n",
+        numbers(count)
+    ))
+    .await;
+}
+
+/// Ends every record with the prefix, so that no snapshot to come sees it.
+async fn end(f: &Fixture, prefix: &str, state: &str) {
+    execute(f, &format!(
+        "UPDATE memory_records SET state='{state}', ended_seq=commit_seq+1 WHERE record_id GLOB '{prefix}*'"
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_posting_page_stops_inside_a_record_at_the_row_limit() {
+    let f = fixture().await;
+    records(&f, "a", 1, "project", NOW).await;
+    records(&f, "b", 1, "project", NOW).await;
+    end(&f, "a", "superseded").await;
+    end(&f, "b", "archived").await;
+    tokens(&f, "a1", 300).await;
+    tokens(&f, "b1", 300).await;
+
+    let first = postings(&f, 0).await;
+    assert_eq!((first.deleted, first.next), (500, Some(2)));
+    assert_eq!(
+        count(&f, "memory_token_postings WHERE record_id='b1'").await,
+        100
+    );
+    let second = postings(&f, 2).await;
+    assert_eq!((second.deleted, second.next), (100, None));
+    assert_eq!(count(&f, "memory_token_postings").await, 0);
+    assert_eq!(count(&f, "memory_diff_events WHERE op='cleanup'").await, 2);
+}
+
+#[tokio::test]
+async fn a_posting_page_stops_between_records_at_the_row_limit() {
+    let f = fixture().await;
+    for prefix in ["a", "b", "live", "c"] {
+        records(&f, prefix, 1, "project", NOW).await;
+    }
+    for prefix in ["a", "b", "c"] {
+        end(&f, prefix, "superseded").await;
+    }
+    tokens(&f, "a1", 250).await;
+    tokens(&f, "b1", 250).await;
+    tokens(&f, "live1", 2).await;
+    tokens(&f, "c1", 1).await;
+
+    let first = postings(&f, 0).await;
+    assert_eq!((first.deleted, first.next), (500, Some(4)));
+    let second = postings(&f, 4).await;
+    assert_eq!((second.deleted, second.next), (1, None));
+    assert_eq!(
+        texts(&f, "SELECT DISTINCT record_id FROM memory_token_postings").await,
+        ["live1"]
+    );
+}
+
+#[tokio::test]
+async fn a_posting_page_looks_at_no_more_records_than_a_page() {
+    let f = fixture().await;
+    records(&f, "bare", MAX_CLEANUP_PAGE + 1, "project", NOW).await;
+    records(&f, "live", 1, "project", NOW).await;
+    records(&f, "last", 1, "project", NOW).await;
+    end(&f, "bare", "superseded").await;
+    end(&f, "last", "superseded").await;
+    tokens(&f, "live1", 2).await;
+    tokens(&f, "last1", 3).await;
+    let before = state(&f).await;
+
+    let first = postings(&f, 0).await;
+    let next = MAX_CLEANUP_PAGE as u64 + 1;
+    assert_eq!((first.deleted, first.next), (0, Some(next)));
+    assert_eq!(state(&f).await, before, "no event for an empty page");
+    let second = postings(&f, next).await;
+    assert_eq!((second.deleted, second.next), (3, None));
+    assert_eq!(count(&f, "memory_token_postings").await, 2);
+    let end = postings(&f, u64::MAX).await;
+    assert_eq!((end.deleted, end.next), (0, None));
+}
+
+/// `count` receipts `r000..`, each with `offered` and `delivered` items.
+async fn full_receipts(f: &Fixture, count: usize, offered: u32, delivered: u32) {
+    records(f, "rec", offered as usize, "project", NOW).await;
+    let names: Vec<String> = (1..=offered).map(|i| format!("rec{i}")).collect();
+    let mut items = Vec::new();
+    for (role, ranks) in [("offered", offered), ("delivered", delivered)] {
+        for rank in 1..=ranks {
+            items.push((role, rank, names[rank as usize - 1].as_str()));
+        }
+    }
+    for i in 0..count {
+        receipt(f, &format!("r{i:03}"), NOW - 30 * DAY, &items).await;
+    }
+}
+
+#[tokio::test]
+async fn a_receipt_page_counts_items_and_holds_whole_receipts() {
+    let f = fixture().await;
+    full_receipts(&f, 20, 50, 5).await;
+    let mut pages = Vec::new();
+    let mut seen = Vec::new();
+    loop {
+        let (changed, receipts) = page_as(&f, &admin("n"), &f.bank, Step::Receipts(30))
+            .await
+            .unwrap();
+        if changed == 0 {
+            break;
+        }
+        assert!(receipts.iter().all(|r| r.items.len() == 55));
+        pages.push(changed);
+        seen.extend(receipts.into_iter().map(|r| r.receipt_id));
+    }
+    // 8 receipts of 56 rows are 448; a ninth would make 504.
+    assert_eq!(pages, [8, 8, 4]);
+    let all: Vec<String> = (0..20).map(|i| format!("r{i:03}")).collect();
+    assert_eq!(seen, all);
+    assert_eq!(count(&f, "memory_recall_receipts").await, 0);
+    assert_eq!(count(&f, "memory_recall_receipt_items").await, 0);
+}
+
+#[tokio::test]
+async fn receipts_may_fill_a_page_exactly_and_a_single_one_goes() {
+    let f = fixture().await;
+    full_receipts(&f, 11, 45, 4).await;
+    assert_eq!(drain(&f, Step::Receipts(30)).await, [10, 1]);
+    assert_eq!(count(&f, "memory_recall_receipt_items").await, 0);
 }
 
 #[tokio::test]
@@ -649,6 +806,22 @@ async fn page_time_probe() {
     let f = fixture().await;
     let (bank, d) = (f.bank.clone(), digest());
     let old = NOW - 100 * DAY;
+    // The items table with the bank in its key, as the pages expect it.
+    let table = texts(
+        &f,
+        "SELECT sql FROM sqlite_master WHERE name='memory_recall_receipt_items'",
+    )
+    .await
+    .remove(0);
+    let keyed = table.replace(
+        "PRIMARY KEY(receipt_id, role, rank)",
+        "PRIMARY KEY(receipt_id, bank_id, role, rank)",
+    );
+    assert_ne!(keyed, table);
+    execute(&f, &format!(
+        "DROP TABLE memory_recall_receipt_items; {keyed}; CREATE INDEX memory_recall_receipt_items_record ON memory_recall_receipt_items(bank_id, record_id)"
+    ))
+    .await;
     // The newest of the records are active; the rest are superseded.
     records(&f, "gone", RECORDS, "project", old).await;
     execute(&f, "UPDATE memory_records SET state='superseded', ended_seq=commit_seq+1; UPDATE memory_banks SET active_count=0").await;
@@ -673,46 +846,43 @@ async fn page_time_probe() {
     ))
     .await;
     // Idle first, so that its pages read the receipts as well.
-    for (step, pages) in [
-        (Step::Idle(30), 4),
-        (Step::Session(1), 2),
-        (Step::Snapshots, PAGES),
-        (Step::Postings, PAGES),
+    let full = MAX_CLEANUP_PAGE as u64;
+    for (step, pages, changed) in [
+        (Step::Idle(30), 4, full),
+        (Step::Session(1), 2, full),
+        (Step::Snapshots, PAGES, full),
+        // Whole receipts of 56 rows.
+        (Step::Receipts(30), PAGES, full / 56),
     ] {
-        time_pages(&f, step, pages, "as migrated").await;
+        let mut times = Vec::new();
+        for _ in 0..pages {
+            let started = std::time::Instant::now();
+            assert_eq!(page(&f, step).await, changed, "{step:?}");
+            times.push(started.elapsed());
+        }
+        report(&format!("{step:?}, {changed} a page"), times);
     }
-    // Deleting a receipt searches its items by (receipt_id, bank_id), for which
-    // the schema has no index, so it reads every item of the bank. One page as
-    // migrated takes too long to repeat: it is timed last, on the half that the
-    // indexed pages leave.
-    execute(
-        &f,
-        "CREATE INDEX probe_items ON memory_recall_receipt_items(receipt_id,bank_id)",
-    )
-    .await;
-    time_pages(&f, Step::Receipts(30), PAGES, "with an item index").await;
-    execute(&f, "DROP INDEX probe_items").await;
-    time_pages(
-        &f,
-        Step::Receipts(30),
-        1,
-        "as migrated, 10,000 receipts left",
-    )
-    .await;
+    // Posting pages over records with nothing to delete, then over full ones.
+    for (from, deleted) in [(0, 0), (first as u64 + 1, full)] {
+        let mut from = from;
+        let mut times = Vec::new();
+        for _ in 0..PAGES {
+            let started = std::time::Instant::now();
+            let out = postings(&f, from).await;
+            times.push(started.elapsed());
+            assert_eq!(out.deleted, deleted);
+            from = out.next.unwrap_or(from);
+        }
+        report(&format!("Postings, {deleted} a page"), times);
+    }
 }
 
-async fn time_pages(f: &Fixture, step: Step, pages: usize, schema: &str) {
-    let mut times = Vec::new();
-    for _ in 0..pages {
-        let started = std::time::Instant::now();
-        let changed = page(f, step).await;
-        times.push(started.elapsed());
-        assert_eq!(changed, MAX_CLEANUP_PAGE as u64, "{step:?}");
-    }
+fn report(what: &str, mut times: Vec<Duration>) {
     times.sort();
     println!(
-        "{step:?}, {schema}: {pages} pages of {MAX_CLEANUP_PAGE}: median {:?}, max {:?}",
-        times[pages / 2],
-        times[pages - 1]
+        "{what}: {} pages: median {:?}, max {:?}",
+        times.len(),
+        times[times.len() / 2],
+        times[times.len() - 1]
     );
 }
