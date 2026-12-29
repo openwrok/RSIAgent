@@ -6867,11 +6867,13 @@ fn formal_ordinary_inner_version(
 
 #[cfg(test)]
 mod service_record_shape_tests {
-    use super::{service_feedback_body, service_proposal_body};
-    use serde_json::json;
+    use super::{
+        StoredFeedbackStrict, StoredProposalStrict, service_feedback_body, service_proposal_body,
+    };
+    use serde::Deserialize;
+    use serde_json::{Value, json};
 
-    #[test]
-    fn a_record_is_recognised_only_under_its_own_id() {
+    fn records() -> (Value, Value) {
         let feedback = json!({"id":"f","owner":"agent","verification":"v",
             "request":{"request_key":"k","run_id":"r","outcome":"failure","details":"d",
                 "failure_class":"reasoning"}});
@@ -6881,9 +6883,36 @@ mod service_record_shape_tests {
                 "parent_snapshot":"s","hypothesis":"h","applicability":"a",
                 "counterexample":"c","content":"t","evidence_refs":[],
                 "required_capabilities":[],"dependencies":[]}});
+        (feedback, proposal)
+    }
+
+    #[test]
+    fn a_record_is_recognised_only_under_its_own_id() {
+        let (feedback, proposal) = records();
         assert!(service_feedback_body("f", &feedback));
         assert!(!service_feedback_body("other", &feedback));
         assert!(service_proposal_body("c", &proposal));
         assert!(!service_proposal_body("other", &proposal));
+    }
+
+    #[test]
+    fn a_string_outside_an_enum_is_not_recognised() {
+        let (mut feedback, mut proposal) = records();
+        feedback["request"]["outcome"] = json!("other");
+        proposal["state"] = json!("other");
+        assert!(!service_feedback_body("f", &feedback));
+        assert!(!service_proposal_body("c", &proposal));
+    }
+
+    #[test]
+    fn an_inner_object_given_as_an_array_is_not_recognised() {
+        let (mut feedback, mut proposal) = records();
+        // In declared order serde reads the struct from the array all the same.
+        feedback["request"] = json!(["k", "r", "failure", "d", "reasoning"]);
+        proposal["proposal"] = json!(["k", "r", "skill", "s", "h", "a", "c", "t", [], [], []]);
+        assert!(StoredFeedbackStrict::deserialize(&feedback).is_ok());
+        assert!(StoredProposalStrict::deserialize(&proposal).is_ok());
+        assert!(!service_feedback_body("f", &feedback));
+        assert!(!service_proposal_body("c", &proposal));
     }
 }

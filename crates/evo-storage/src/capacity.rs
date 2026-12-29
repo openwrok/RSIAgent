@@ -60,7 +60,8 @@ fn redaction_shape(kind: &str, id: &str, value: &Value) -> bool {
 }
 
 /// Whether `value` is the whole of what a cleanup leaves of a proposal that is
-/// not a skill: it took no skill place before either. Anything less keeps one.
+/// not a skill: it took no skill place before either. Anything less keeps one,
+/// and so does this form without the record of that cleanup.
 fn non_skill_proposal_placeholder(id: &str, value: &Value) -> bool {
     let metadata = &value["metadata"];
     value.as_object().is_some_and(|object| object.len() == 7)
@@ -625,6 +626,36 @@ async fn stored(
     .map_err(internal)
 }
 
+/// The proposals among `judged` that are not skills and that a completed
+/// cleanup recorded replacing. Such a cleanup leaves a null schema, which
+/// `judge` does not accept of a candidate.
+async fn cleared_non_skill_proposals(
+    tx: &mut Transaction<'_, Sqlite>,
+    judged: &HashMap<Node, Option<Occupant>>,
+) -> Result<HashSet<Node>> {
+    let claimed: Vec<(&Node, &Value)> = judged
+        .iter()
+        .filter_map(|(node, occupant)| Some((node, occupant.as_ref()?.value.as_ref()?)))
+        .filter(|(node, value)| {
+            node.1 == "candidate" && non_skill_proposal_placeholder(&node.2, value)
+        })
+        .collect();
+    let nodes: Vec<&Node> = claimed.iter().map(|(node, _)| *node).collect();
+    let proofs = proofs(tx, &nodes).await?;
+    Ok(claimed
+        .into_iter()
+        .filter(|(node, value)| {
+            proofs.get(*node).into_iter().flatten().any(|proof| {
+                // Details that do not parse prove nothing.
+                proof.event == "content_redacted"
+                    && crate::lifecycle::parse_strict_json(&proof.details)
+                        .is_ok_and(|details| details["original_digest"] == value["original_digest"])
+            })
+        })
+        .map(|(node, _)| node.clone())
+        .collect())
+}
+
 /// Skill births: Skill candidates (never Improver ones), release candidates
 /// and staged Skill packages. A staged projection proven by its edge from a
 /// Current release candidate is the same Skill.
@@ -648,6 +679,7 @@ async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
         let text = |column| row.try_get::<String, _>(column).map_err(internal);
         judged.insert((text("namespace")?, text("kind")?, text("id")?), occupant);
     }
+    let cleared = cleared_non_skill_proposals(tx, &judged).await?;
     let mut ids = BTreeSet::new();
     let mut unmarked_releases = BTreeSet::new();
     let mut staged = Vec::new();
@@ -666,10 +698,7 @@ async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
             let Some(occupant) = judged.remove(&node).flatten() else {
                 continue;
             };
-            if kind == "candidate"
-                && (occupant.value.as_ref())
-                    .is_some_and(|value| non_skill_proposal_placeholder(&id, value))
-            {
+            if cleared.contains(&node) {
                 continue;
             }
             Some(occupant)
