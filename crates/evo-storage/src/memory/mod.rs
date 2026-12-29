@@ -5,5 +5,6 @@ pub mod cleanup;
 pub mod error;
 pub mod ids;
 pub mod ingest;
+mod revoke;
 pub mod signal;
 pub mod tokens;

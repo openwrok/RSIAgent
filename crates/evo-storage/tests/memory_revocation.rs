@@ -1,13 +1,16 @@
-//! A memory record as a revocable source (plan2:A1-19, plan2:D-63,
-//! plan2:D-104, plan2:AM-39). Its content cleanup is not built yet.
+//! A memory record as a revocable source and the cleanup of what a revocation
+//! reaches (plan2:A1-09, plan2:A1-19, plan2:D-63, plan2:D-104, plan2:AM-39,
+//! plan2:RV-47).
 use evo_core::evidence::{Purpose, RevocableSourceKind};
 use evo_core::{Context, Error, Role, hash};
 use evo_storage::Store;
 use evo_storage::lifecycle::{CleanupState, CleanupStatus, LifecycleStore, TypedObjectRef};
-use evo_storage::memory::banks::{ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind};
+use evo_storage::memory::banks::{
+    ArchiveBankRequest, ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind,
+};
 use evo_storage::memory::error::MemoryError;
 use evo_storage::memory::ids::extracted_record_id;
-use evo_storage::memory::ingest::{IngestCandidate, IngestInput, IngestResponse};
+use evo_storage::memory::ingest::{CodeRoundInput, IngestCandidate, IngestInput, IngestResponse};
 use evo_storage::revocation::{RevocationCause, RevocationFinding};
 use evo_storage::sqlx::{self, Connection, SqliteConnection};
 use serde_json::{Value, json};
@@ -245,24 +248,28 @@ async fn a_directly_revoked_record_revokes_every_dependent() {
     );
     session.commit().await.unwrap();
 
-    // Its content is not cleaned yet, so the job cannot complete.
-    let done = finish(&f, status).await;
-    assert_eq!(done.state, CleanupState::Failed);
-    assert!(done.last_error.unwrap().contains("memory_record"));
-}
-
-#[tokio::test]
-async fn a_run_cleanup_does_not_complete_over_a_derived_record() {
-    let f = fixture().await;
-    record(&f, "i1", "one").await;
-    let status = revoke(&f, "n", "artifact", "run1").await.unwrap();
+    // The record is cleaned; the job still stops at the dependent artifact,
+    // whose schema no cleanup knows.
     let done = finish(&f, status).await;
     assert_eq!(done.state, CleanupState::Failed);
     assert!(
         done.last_error
             .unwrap()
-            .contains("blocked_unknown_scope:memory_record")
+            .starts_with("blocked_unknown_scope:artifact")
     );
+    assert_eq!(state_of(&f, &first).await, "revoked");
+    // The second is a later version of the first.
+    assert_eq!(state_of(&f, &second).await, "revoked");
+}
+
+#[tokio::test]
+async fn a_run_cleanup_completes_once_the_derived_record_is_cleaned() {
+    let f = fixture().await;
+    let id = record(&f, "i1", "one").await;
+    let status = revoke(&f, "n", "artifact", "run1").await.unwrap();
+    let done = finish(&f, status).await;
+    assert_eq!(done.state, CleanupState::Complete, "{done:?}");
+    assert_eq!(state_of(&f, &id).await, "revoked");
 }
 
 #[tokio::test]
@@ -477,5 +484,381 @@ async fn an_ingest_never_writes_a_record_under_the_id_of_another_source() {
             "{kind}: {refused:?}"
         );
         assert_eq!(counts(&f).await, before, "{kind}");
+    }
+}
+
+/// Rows of a query that returns one JSON text per row.
+async fn rows(f: &Fixture, sql: &str) -> Vec<Value> {
+    let mut connection = connect(f).await;
+    sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql.to_owned()))
+        .fetch_all(&mut connection)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| serde_json::from_str(row).unwrap())
+        .collect()
+}
+
+async fn execute(f: &Fixture, sql: &str) {
+    let mut connection = connect(f).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(&mut connection)
+        .await
+        .unwrap();
+}
+
+async fn state_of(f: &Fixture, record: &str) -> String {
+    let mut connection = connect(f).await;
+    sqlx::query_scalar("SELECT state FROM memory_records WHERE record_id=?")
+        .bind(record)
+        .fetch_one(&mut connection)
+        .await
+        .unwrap()
+}
+
+const RECORDS: &str = "SELECT json_object('id',record_id,'state',state,'commit',commit_seq,'ended',ended_seq,'summary',narrative_summary,'details',own_details,'inherited',inherited_details_block,'digest',content_sha256,'signal',signal_sha256,'lineage',lineage_id,'run',run_id,'ingest',ingest_id) FROM memory_records ORDER BY commit_seq";
+const POSTINGS: &str = "SELECT json_object('id',record_id,'n',COUNT(*)) FROM memory_token_postings GROUP BY record_id ORDER BY record_id";
+const ROUNDS: &str = "SELECT json_object('run',t.run_id,'step',t.step_key,'seq',r.round_seq,'record',r.record_id,'patch',CAST(r.patch_blob AS TEXT),'original',r.original_patch_sha256) FROM code_rounds r JOIN code_threads t ON t.thread_id=r.thread_id ORDER BY t.run_id,t.step_key,r.round_seq";
+const EVENTS: &str = "SELECT json_object('seq',commit_seq,'op',op,'id',record_id,'actor',actor,'digest',payload_sha256) FROM memory_diff_events ORDER BY commit_seq";
+const BANK: &str = "SELECT json_object('seq',current_seq,'records',record_count,'active',active_count,'session',session_active_count) FROM memory_banks";
+const RECOUNT: &str = "SELECT json_object('seq',(SELECT MAX(commit_seq) FROM memory_diff_events),'records',COUNT(*),'active',COALESCE(SUM(state='active'),0),'session',COALESCE(SUM(state='active' AND scope_id GLOB 'sess:*'),0)) FROM memory_records";
+/// What a cleanup leaves as it was.
+const KEPT: &str = "SELECT json_object('ingests',(SELECT json_group_array(json_array(ingest_id,run_id,payload_sha256,first_response_json)) FROM memory_ingests),'threads',(SELECT json_group_array(json_array(thread_id,run_id,state)) FROM code_threads))";
+
+fn round(step_key: &str) -> CodeRoundInput {
+    CodeRoundInput {
+        step_key: step_key.into(),
+        pre_tree_sha: "1".repeat(40),
+        post_tree_sha: "2".repeat(40),
+        worktree_side: "none".into(),
+        worktree_state_sha256: None,
+        patch: "@@ -1 +1 @@".into(),
+        original_patch_sha256: "c".repeat(64),
+        redacted_patch_sha256: None,
+        exact_replayable: true,
+        gap_reasons: Vec::new(),
+    }
+}
+
+async fn second_run(f: &Fixture) {
+    put(
+        f,
+        "artifact",
+        "run2",
+        &json!({"id": "run2", "owner": "agent", "goal": "g", "snapshot_id": "snapshot",
+            "improver_version": "unavailable", "capabilities": [], "status": "prepared",
+            "source": "trusted_host_snapshot", "created_at": 1,
+            "host_class": "claude", "ingress": "http"}),
+    )
+    .await;
+    edge(f, ("artifact", "run2"), ("artifact", "snapshot")).await;
+}
+
+/// One ingest of `run` with a round of `step`; the record it wrote, if any.
+async fn traced(
+    f: &Fixture,
+    run: &str,
+    ingest_id: &str,
+    scope: &str,
+    signal: &str,
+    summary: &str,
+    step: &str,
+) -> Option<String> {
+    let mut request = input(f, ingest_id, summary);
+    request.run_id = run.into();
+    request.scope_id = scope.into();
+    request.candidates[0].signal_sha256 = hash(signal.as_bytes());
+    request.code_round = Some(round(step));
+    let response = ingest(f, &request).await.unwrap();
+    response.records.first().map(|r| r.record_id.clone())
+}
+
+struct Traced {
+    /// Superseded by `second`, which carries its summary forward.
+    first: String,
+    second: String,
+    session: String,
+    other: String,
+}
+
+/// Records and rounds of `run1`, one of them without a record, and of `run2`.
+async fn traces(f: &Fixture) -> Traced {
+    second_run(f).await;
+    let first = traced(f, "run1", "i1", "project", "a", "one", "s1").await;
+    let second = traced(f, "run1", "i2", "project", "a", "two", "s1").await;
+    // Nothing new to say: the round has no record.
+    assert_eq!(
+        traced(f, "run1", "i3", "project", "a", "two", "s2").await,
+        None
+    );
+    let session = traced(f, "run1", "i4", "sess:1", "b", "three", "s3").await;
+    let other = traced(f, "run2", "i5", "project", "c", "four", "s1").await;
+    execute(f, "INSERT INTO idempotency(namespace,actor,operation,request_key,payload_hash,subject_id,response) VALUES('n','admin','op','k1','h','run1','{\"goal\":\"g\"}'),('n','admin','op','k2','h','run2','{\"goal\":\"g\"}')").await;
+    Traced {
+        first: first.unwrap(),
+        second: second.unwrap(),
+        session: session.unwrap(),
+        other: other.unwrap(),
+    }
+}
+
+const IDEMPOTENCY: &str = "SELECT json_array(subject_id,response,redacted) FROM idempotency WHERE operation='op' ORDER BY subject_id";
+
+/// The rows as the cleanup of `revoked` must leave them.
+fn cleaned(records: &[Value], revoked: &[(&str, u64)]) -> Vec<Value> {
+    let mut out = records.to_vec();
+    for row in &mut out {
+        let Some((_, seq)) = revoked.iter().find(|(id, _)| row["id"] == *id) else {
+            continue;
+        };
+        row["state"] = json!("revoked");
+        if row["ended"].is_null() {
+            row["ended"] = json!(seq);
+        }
+        for text in ["summary", "details", "inherited"] {
+            row[text] = Value::Null;
+        }
+    }
+    out
+}
+
+/// One `revoke` event per record, numbered on from `before`.
+fn revoke_events(f: &Fixture, events: &[Value], before: usize) -> Vec<(String, u64)> {
+    events[before..]
+        .iter()
+        .enumerate()
+        .map(|(place, event)| {
+            let id = event["id"].as_str().unwrap();
+            assert_eq!(event["op"], "revoke");
+            assert_eq!(event["seq"], json!(before + place + 1));
+            assert_eq!(event["actor"], "admin");
+            let digest = evo_core::canonical_fingerprint(&json!({
+                "schema": "rsia.memory_record_revoke.v1", "bank_id": f.bank, "record_id": id}))
+            .unwrap();
+            assert_eq!(event["digest"], digest);
+            (id.to_owned(), event["seq"].as_u64().unwrap())
+        })
+        .collect()
+}
+
+fn seqs(revoked: &[(String, u64)]) -> Vec<(&str, u64)> {
+    revoked
+        .iter()
+        .map(|(id, seq)| (id.as_str(), *seq))
+        .collect()
+}
+
+fn ids(revoked: &[(String, u64)]) -> std::collections::BTreeSet<&str> {
+    revoked.iter().map(|(id, _)| id.as_str()).collect()
+}
+
+#[tokio::test]
+async fn a_revoked_run_leaves_no_content_of_its_records_and_rounds() {
+    let f = fixture().await;
+    let t = traces(&f).await;
+    let records = rows(&f, RECORDS).await;
+    assert!(records[1]["inherited"].is_string());
+    let events = rows(&f, EVENTS).await;
+    let postings = rows(&f, POSTINGS).await;
+    let rounds = rows(&f, ROUNDS).await;
+    assert!(rounds.iter().any(|row| row["record"].is_null()));
+    let kept = rows(&f, KEPT).await;
+
+    let status = revoke(&f, "n", "artifact", "run1").await.unwrap();
+    let done = finish(&f, status).await;
+    assert_eq!(done.state, CleanupState::Complete, "{done:?}");
+
+    let after = rows(&f, EVENTS).await;
+    assert_eq!(after[..events.len()], events);
+    let revoked = revoke_events(&f, &after, events.len());
+    assert_eq!(
+        ids(&revoked),
+        [&t.first, &t.second, &t.session].map(String::as_str).into()
+    );
+    let now = rows(&f, RECORDS).await;
+    assert_eq!(now, cleaned(&records, &seqs(&revoked)));
+    // The superseded record keeps the end it already had.
+    assert_eq!(now[0]["ended"], records[1]["commit"]);
+    assert_eq!(
+        rows(&f, POSTINGS).await,
+        postings
+            .into_iter()
+            .filter(|row| row["id"] == t.other.as_str())
+            .collect::<Vec<_>>()
+    );
+    let expected: Vec<Value> = rounds
+        .into_iter()
+        .map(|mut row| {
+            if row["run"] == "run1" {
+                row["patch"] = Value::Null;
+            }
+            row
+        })
+        .collect();
+    assert_eq!(rows(&f, ROUNDS).await, expected);
+    assert_eq!(rows(&f, BANK).await, rows(&f, RECOUNT).await);
+    assert_eq!(rows(&f, KEPT).await, kept);
+    assert_eq!(
+        rows(&f, IDEMPOTENCY).await,
+        [
+            json!(["run1", "null", 1]),
+            json!(["run2", "{\"goal\":\"g\"}", 0])
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_revoked_record_takes_its_later_versions_and_no_other_content() {
+    let f = fixture().await;
+    let t = traces(&f).await;
+    let records = rows(&f, RECORDS).await;
+    let events = rows(&f, EVENTS).await;
+    let rounds = rows(&f, ROUNDS).await;
+    let idempotency = rows(&f, IDEMPOTENCY).await;
+
+    let status = revoke(&f, "n", "memory_record", &t.first).await.unwrap();
+    let done = finish(&f, status).await;
+    assert_eq!(done.state, CleanupState::Complete, "{done:?}");
+
+    let after = rows(&f, EVENTS).await;
+    let revoked = revoke_events(&f, &after, events.len());
+    assert_eq!(
+        ids(&revoked),
+        [&t.first, &t.second].map(String::as_str).into()
+    );
+    assert_eq!(rows(&f, RECORDS).await, cleaned(&records, &seqs(&revoked)));
+    let expected: Vec<Value> = rounds
+        .into_iter()
+        .map(|mut row| {
+            if row["record"] == t.first.as_str() || row["record"] == t.second.as_str() {
+                row["patch"] = Value::Null;
+            }
+            row
+        })
+        .collect();
+    assert_eq!(rows(&f, ROUNDS).await, expected);
+    assert!(
+        expected
+            .iter()
+            .any(|row| row["record"].is_null() && row["patch"].is_string())
+    );
+    assert_eq!(rows(&f, BANK).await, rows(&f, RECOUNT).await);
+    assert_eq!(rows(&f, IDEMPOTENCY).await, idempotency);
+}
+
+#[tokio::test]
+async fn an_archived_bank_is_cleaned_too() {
+    let f = fixture().await;
+    let id = record(&f, "i1", "one").await;
+    let mut session = f.store.session().await.unwrap();
+    session
+        .archive_memory_bank(
+            &admin("n"),
+            &ArchiveBankRequest {
+                request_key: "archive".into(),
+                bank_id: f.bank.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    let status = revoke(&f, "n", "memory_record", &id).await.unwrap();
+    let done = finish(&f, status).await;
+    assert_eq!(done.state, CleanupState::Complete, "{done:?}");
+    assert_eq!(state_of(&f, &id).await, "revoked");
+    assert_eq!(rows(&f, BANK).await, rows(&f, RECOUNT).await);
+    assert!(rows(&f, POSTINGS).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_tombstone_and_the_watermark_are_written_together_and_before_the_cleanup() {
+    let f = fixture().await;
+    let id = record(&f, "i1", "one").await;
+    let written = "SELECT json_array((SELECT seq FROM revoke_watermark WHERE namespace='n'),(SELECT COUNT(*) FROM objects WHERE kind='tombstone'),(SELECT COUNT(*) FROM revoke_cleanup_jobs))";
+    let before = rows(&f, written).await;
+    let records = rows(&f, RECORDS).await;
+    for commit in [false, true] {
+        let mut session = f.store.session().await.unwrap();
+        let source = TypedObjectRef {
+            kind: "memory_record".into(),
+            id: id.clone(),
+        };
+        LifecycleStore::begin_revoke_in_session(&admin("n"), &mut session, source, "revoked", 7)
+            .await
+            .unwrap();
+        if commit {
+            session.commit().await.unwrap();
+        } else {
+            drop(session);
+            assert_eq!(rows(&f, written).await, before);
+        }
+    }
+    assert_eq!(rows(&f, written).await, [json!([1, 1, 1])]);
+    assert_eq!(rows(&f, RECORDS).await, records);
+}
+
+#[tokio::test]
+async fn a_page_is_bounded_and_the_cleanup_resumes_after_a_restart() {
+    let mut f = fixture().await;
+    let mut request = input(&f, "i1", "one");
+    let details: String = (0..1300)
+        .map(|i| char::from_u32(0x4E00 + i).unwrap())
+        .collect();
+    request.candidates[0].own_details = Some(details);
+    request.code_round = Some(round("s1"));
+    let id = ingest(&f, &request).await.unwrap().records[0]
+        .record_id
+        .clone();
+    execute(&f, "INSERT INTO code_rounds(thread_id,bank_id,round_seq,pre_tree_sha,post_tree_sha,patch_blob,original_patch_sha256,exact_replayable,gap_reasons_json,recorded_at_ms)
+        WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<1201)
+        SELECT thread_id,bank_id,i,pre_tree_sha,post_tree_sha,patch_blob,original_patch_sha256,exact_replayable,gap_reasons_json,recorded_at_ms FROM code_rounds,n WHERE round_seq=1").await;
+    let left = "SELECT json_array((SELECT COUNT(*) FROM memory_token_postings),(SELECT COUNT(*) FROM code_rounds WHERE patch_blob IS NOT NULL))";
+    let total = |row: &[Value]| row[0][0].as_u64().unwrap() + row[0][1].as_u64().unwrap();
+    let mut remaining = total(&rows(&f, left).await);
+    assert!(remaining > 3000, "{remaining}");
+
+    let mut status = revoke(&f, "n", "artifact", "run1").await.unwrap();
+    let mut pages = 0;
+    for now in 8..80 {
+        status = LifecycleStore::cleanup_step(&admin("n"), &f.store, &status.job_id, 16, now)
+            .await
+            .unwrap();
+        let next = total(&rows(&f, left).await);
+        assert!(remaining - next <= 500, "{remaining} {next}");
+        if next < remaining {
+            pages += 1;
+        }
+        remaining = next;
+        if status.state == CleanupState::Complete {
+            break;
+        }
+        assert_eq!(status.state, CleanupState::Running, "{status:?}");
+        f.store.close().await;
+        f.store = Store::open(&f.path).await.unwrap();
+    }
+    assert_eq!(status.state, CleanupState::Complete, "{status:?}");
+    assert_eq!(remaining, 0);
+    assert!(pages > 6, "{pages}");
+    assert_eq!(state_of(&f, &id).await, "revoked");
+    assert_eq!(rows(&f, BANK).await, rows(&f, RECOUNT).await);
+
+    // The pages of the same job run again change no memory row.
+    let memory = [RECORDS, ROUNDS, EVENTS, BANK];
+    let mut before = Vec::new();
+    for sql in memory {
+        before.push(rows(&f, sql).await);
+    }
+    execute(&f, "UPDATE revoke_cleanup_frontier SET expanded=0,cursor_src_kind=NULL,cursor_src_id=NULL; UPDATE revoke_cleanup_jobs SET state='running'").await;
+    for now in 80..100 {
+        status = LifecycleStore::cleanup_step(&admin("n"), &f.store, &status.job_id, 16, now)
+            .await
+            .unwrap();
+        if status.state == CleanupState::Complete {
+            break;
+        }
+    }
+    assert_eq!(status.state, CleanupState::Complete, "{status:?}");
+    for (sql, rows_before) in memory.into_iter().zip(before) {
+        assert_eq!(rows(&f, sql).await, rows_before);
     }
 }

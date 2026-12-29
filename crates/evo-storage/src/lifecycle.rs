@@ -1210,6 +1210,7 @@ impl LifecycleStore {
         .execute(&mut **tx)
         .await
         .map_err(internal)?;
+        let mut memory_rows = crate::memory::cleanup::MAX_CLEANUP_PAGE;
         for _ in 0..edge_page_limit.min(128) {
             let frontier = sqlx::query(
                 "SELECT seq,node_kind,node_id,cursor_src_kind,cursor_src_id
@@ -1218,22 +1219,27 @@ impl LifecycleStore {
             )
             .bind(ctx.namespace())
             .bind(job_id)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(&mut *session.tx)
             .await
             .map_err(internal)?;
             let Some(frontier) = frontier else { break };
-            expand_frontier(
-                tx,
+            let page_left = expand_frontier(
+                session,
                 store,
                 ctx,
                 job_id,
                 &status.source,
                 &frontier,
+                &mut memory_rows,
                 edge_page_limit,
                 now,
             )
             .await?;
+            if !page_left {
+                break;
+            }
         }
+        let tx = &mut session.tx;
         let formal_caught_up =
             catch_up_old_formal_cleanup(tx, ctx, job_id, edge_page_limit, now).await?;
         let pending: i64 = sqlx::query_scalar(
@@ -2079,24 +2085,27 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// `false`: the memory rows of the step are used up and the node stays queued.
 #[allow(clippy::too_many_arguments)]
 async fn expand_frontier(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session: &mut crate::Session,
     store: &Store,
     ctx: &Context,
     job_id: &str,
     source: &TypedObjectRef,
     frontier: &sqlx::sqlite::SqliteRow,
+    memory_rows: &mut usize,
     limit: usize,
     now: i64,
-) -> Result<()> {
+) -> Result<bool> {
+    let tx = &mut session.tx;
     let seq: i64 = frontier.try_get("seq").map_err(internal)?;
     let node_kind: String = frontier.try_get("node_kind").map_err(internal)?;
     let node_id: String = frontier.try_get("node_id").map_err(internal)?;
     let cursor_kind: Option<String> = frontier.try_get("cursor_src_kind").map_err(internal)?;
     let cursor_id: Option<String> = frontier.try_get("cursor_src_id").map_err(internal)?;
     if node_kind == "__world_scan" {
-        return expand_world_scan(
+        expand_world_scan(
             tx,
             ctx,
             job_id,
@@ -2106,10 +2115,11 @@ async fn expand_frontier(
             limit,
             now,
         )
-        .await;
+        .await?;
+        return Ok(true);
     }
     if node_kind == "__budget_scan" {
-        return expand_budget_scan(
+        expand_budget_scan(
             tx,
             ctx,
             job_id,
@@ -2122,7 +2132,8 @@ async fn expand_frontier(
             limit,
             now,
         )
-        .await;
+        .await?;
+        return Ok(true);
     }
     let query_limit =
         i64::try_from(limit.checked_add(1).ok_or(Error::Internal)?).map_err(|_| Error::Internal)?;
@@ -2175,11 +2186,6 @@ async fn expand_frontier(
         .await
         .map_err(internal)?;
     } else {
-        sqlx::query("UPDATE revoke_cleanup_frontier SET expanded=1 WHERE seq=?")
-            .bind(seq)
-            .execute(&mut **tx)
-            .await
-            .map_err(internal)?;
         sqlx::query(
             "UPDATE idempotency SET response='null',redacted=1
              WHERE namespace=? AND subject_id=?",
@@ -2189,19 +2195,23 @@ async fn expand_frontier(
         .execute(&mut **tx)
         .await
         .map_err(internal)?;
-        cleanup_node_content(
-            tx,
-            store,
-            ctx,
-            job_id,
-            source,
-            &TypedObjectRef {
-                kind: node_kind.clone(),
-                id: node_id.clone(),
-            },
-            now,
-        )
-        .await?;
+        let node = TypedObjectRef {
+            kind: node_kind.clone(),
+            id: node_id.clone(),
+        };
+        if !session
+            .revoke_memory_page(ctx, source, &node, memory_rows)
+            .await?
+        {
+            return Ok(false);
+        }
+        let tx = &mut session.tx;
+        sqlx::query("UPDATE revoke_cleanup_frontier SET expanded=1 WHERE seq=?")
+            .bind(seq)
+            .execute(&mut **tx)
+            .await
+            .map_err(internal)?;
+        cleanup_node_content(tx, store, ctx, job_id, source, &node, now).await?;
         sqlx::query(
             "UPDATE revoke_cleanup_jobs SET processed_nodes=processed_nodes+1,updated_at=?
              WHERE namespace=? AND job_id=?",
@@ -2226,7 +2236,7 @@ async fn expand_frontier(
         )
         .await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// A private per-job frontier cursor, not a DataObject kind or a new source.
@@ -4080,18 +4090,9 @@ async fn cleanup_node_content(
     if node.kind == "blob" {
         return cleanup_e16_blob(tx, store, ctx, job_id, node, now).await;
     }
-    // Its content is not in `objects` and nothing here redacts it yet: the job
-    // must not complete over it.
+    // Its content is in the memory tables, which `revoke_memory_page` cleans.
     if node.kind == "memory_record" {
-        return mark_unknown_scope(
-            tx,
-            ctx,
-            job_id,
-            node,
-            "blocked_unknown_scope:memory_record",
-            now,
-        )
-        .await;
+        return Ok(());
     }
     let row: Option<(String, i64, String)> = sqlx::query_as(
         "SELECT body, CASE WHEN objects.kind='artifact' AND json_valid(objects.body)
