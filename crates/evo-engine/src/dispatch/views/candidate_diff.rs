@@ -833,7 +833,8 @@ mod tests {
         Ok((start, count))
     }
 
-    /// Verify response invariants matching `view.candidate.diff.response.schema.json`.
+    /// Verify provisional response shape invariants (pending frozen schema in
+    /// `docs/phase2/norms/n7-views-findings/views.json`).
     fn assert_schema_invariants(response: &Value) {
         let obj = response.as_object().expect("response must be JSON object");
         let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
@@ -1315,6 +1316,274 @@ mod tests {
         assert_eq!(
             snake.added_bytes as i128 - snake.removed_bytes as i128,
             new_snake.len() as i128 - old_snake.len() as i128
+        );
+    }
+
+    #[test]
+    fn cumulative_raw_256k_cap_spans_multiple_files() {
+        // Two ~200 KiB plain-ASCII files each fit individually in DIFF_MAX_BYTES (262,144)
+        // and together fit in RESPONSE_MAX_BYTES (458,752), so only the cumulative
+        // DIFF_MAX_BYTES budget across files triggers truncation on the second file.
+        let first_body = format!("{}\n", "a".repeat(200 * 1024));
+        let second_body = format!("{}\n", "b".repeat(200 * 1024));
+        let old = map(&[("03_third.txt", "old\n")]);
+        let new = map(&[
+            ("01_first.txt", &first_body),
+            ("02_second.txt", &second_body),
+            ("03_third.txt", "new_tail\n"),
+        ]);
+
+        let resp = build_candidate_diff_response(meta("cand-cumul"), &old, &new).unwrap();
+        assert_schema_invariants(&resp);
+        assert_eq!(resp["truncated"], true);
+        let items = resp["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+
+        let diff0 = items[0]["unified_diff"].as_str().unwrap();
+        let diff1 = items[1]["unified_diff"].as_str().unwrap();
+        let diff2 = items[2]["unified_diff"].as_str().unwrap();
+        assert_eq!(items[0]["truncated"], false);
+        assert_eq!(apply_unified_diff("", diff0).unwrap(), first_body);
+        assert_eq!(items[0]["added_bytes"], first_body.len() as u64);
+        assert_eq!(items[0]["removed_bytes"], 0);
+
+        assert_eq!(items[1]["truncated"], true);
+        assert!(!diff1.is_empty());
+        assert_eq!(diff0.len() + diff1.len(), DIFF_MAX_BYTES);
+        assert_eq!(items[1]["added_bytes"], second_body.len() as u64);
+        assert_eq!(items[1]["removed_bytes"], 0);
+
+        assert_eq!(items[2]["truncated"], true);
+        assert!(diff2.is_empty());
+        assert_eq!(items[2]["added_bytes"], "new_tail\n".len() as u64);
+        assert_eq!(items[2]["removed_bytes"], "old\n".len() as u64);
+    }
+
+    #[test]
+    fn context_window_hunk_merging_and_common_suffix_stripping_are_exact() {
+        // 1. Exact CONTEXT_LINES = 3 before and after a single middle-line change.
+        let old_ctx = "l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n";
+        let new_ctx = "l0\nl1\nl2\nl3\nl4\nL5\nl6\nl7\nl8\nl9\n";
+        let ctx_res = compute_single_file_diff("ctx.txt", DiffChange::Modified, old_ctx, new_ctx);
+        assert_eq!(
+            ctx_res.unified_diff,
+            "--- a/ctx.txt\n+++ b/ctx.txt\n@@ -3,7 +3,7 @@\n l2\n l3\n l4\n-l5\n+L5\n l6\n l7\n l8\n"
+        );
+        assert_eq!(
+            apply_unified_diff(old_ctx, &ctx_res.unified_diff).unwrap(),
+            new_ctx
+        );
+
+        // 2. Hunk merge boundary: exactly 6 equal lines (2 * CONTEXT_LINES) must merge
+        // into one hunk (`start <= last.1`); 7 equal lines must split into two hunks.
+        let old_6 = "a\ne1\ne2\ne3\ne4\ne5\ne6\nb\n";
+        let new_6 = "A\ne1\ne2\ne3\ne4\ne5\ne6\nB\n";
+        let merged = compute_single_file_diff("m6.txt", DiffChange::Modified, old_6, new_6);
+        assert_eq!(
+            merged.unified_diff.matches("\n@@ ").count(),
+            1,
+            "6 equal lines between changes must merge into one hunk:\n{}",
+            merged.unified_diff
+        );
+        assert_eq!(
+            apply_unified_diff(old_6, &merged.unified_diff).unwrap(),
+            new_6
+        );
+
+        let old_7 = "a\ne1\ne2\ne3\ne4\ne5\ne6\ne7\nb\n";
+        let new_7 = "A\ne1\ne2\ne3\ne4\ne5\ne6\ne7\nB\n";
+        let split = compute_single_file_diff("m7.txt", DiffChange::Modified, old_7, new_7);
+        assert_eq!(
+            split.unified_diff.matches("\n@@ ").count(),
+            2,
+            "7 equal lines between changes must remain two separate hunks:\n{}",
+            split.unified_diff
+        );
+        assert_eq!(
+            apply_unified_diff(old_7, &split.unified_diff).unwrap(),
+            new_7
+        );
+
+        // 3. Common suffix stripping: 300 differing leading lines (600 edits > 512,
+        // forcing bounded fallback) followed by 100 identical suffix lines must keep
+        // suffix lines as Equal so added_bytes/removed_bytes exclude the suffix.
+        let mut old_head = String::new();
+        let mut new_head = String::new();
+        for i in 0..300 {
+            old_head.push_str(&format!("old_{i}\n"));
+            new_head.push_str(&format!("new_{i}\n"));
+        }
+        let mut suffix = String::new();
+        for i in 0..100 {
+            suffix.push_str(&format!("suf_{i}\n"));
+        }
+        let old_suf = format!("{old_head}{suffix}");
+        let new_suf = format!("{new_head}{suffix}");
+        let suf_res = compute_single_file_diff("suf.txt", DiffChange::Modified, &old_suf, &new_suf);
+        assert!(suf_res.fell_back);
+        assert_eq!(suf_res.added_bytes, new_head.len() as u64);
+        assert_eq!(suf_res.removed_bytes, old_head.len() as u64);
+        assert!(!suf_res.unified_diff.contains("-suf_"));
+        assert!(!suf_res.unified_diff.contains("+suf_"));
+        assert_eq!(
+            apply_unified_diff(&old_suf, &suf_res.unified_diff).unwrap(),
+            new_suf
+        );
+    }
+
+    #[test]
+    fn exact_409_response_boundaries_and_boolean_savings_accounting() {
+        // 1. Multi-file metadata skeleton at exact RESPONSE_MAX_BYTES (relying on the
+        // `-(count + 1)` false->true boolean savings): exact fit returns Ok, +1 byte returns 409.
+        let mut base_files = BTreeMap::new();
+        for i in 0..450 {
+            base_files.insert(format!("dir/{i:04}/{}", "p".repeat(880)), "x\n".to_owned());
+        }
+        let all_trunc_items: Vec<Value> = base_files
+            .keys()
+            .map(|p| make_item(p, DiffChange::Added, String::new(), 2, 0, true))
+            .collect();
+        let base_all_trunc_len =
+            canonical(&build_envelope(meta("cand-skel"), all_trunc_items, true))
+                .unwrap()
+                .len();
+        assert!(base_all_trunc_len < RESPONSE_MAX_BYTES);
+        let spare = RESPONSE_MAX_BYTES - base_all_trunc_len;
+
+        let mut exact_files = base_files.clone();
+        let (last_key, last_val) = exact_files.pop_last().unwrap();
+        exact_files.insert(format!("{last_key}{}", "q".repeat(spare)), last_val);
+
+        let exact_resp =
+            build_candidate_diff_response(meta("cand-skel"), &BTreeMap::new(), &exact_files)
+                .unwrap();
+        assert_schema_invariants(&exact_resp);
+        assert_eq!(canonical(&exact_resp).unwrap().len(), RESPONSE_MAX_BYTES);
+        assert_eq!(exact_resp["truncated"], true);
+        for item in exact_resp["items"].as_array().unwrap() {
+            assert_eq!(item["truncated"], true);
+            assert_eq!(item["unified_diff"], "");
+        }
+
+        let mut over_files = base_files;
+        let (last_key, last_val) = over_files.pop_last().unwrap();
+        over_files.insert(format!("{last_key}{}", "q".repeat(spare + 1)), last_val);
+        let over_err =
+            build_candidate_diff_response(meta("cand-skel"), &BTreeMap::new(), &over_files);
+        assert!(
+            matches!(over_err, Err(Error::Conflict(_))),
+            "expected 409 Conflict at RESPONSE_MAX_BYTES + 1, got {over_err:?}"
+        );
+
+        // 2. Empty items (`count == 0`) exact boundary: RESPONSE_MAX_BYTES Ok, +1 byte 409.
+        let empty_base = canonical(&build_envelope(meta(""), Vec::new(), false))
+            .unwrap()
+            .len();
+        let empty_spare = RESPONSE_MAX_BYTES - empty_base;
+        let exact_empty = build_candidate_diff_response(
+            meta(&"c".repeat(empty_spare)),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_schema_invariants(&exact_empty);
+        assert_eq!(canonical(&exact_empty).unwrap().len(), RESPONSE_MAX_BYTES);
+        let over_empty = build_candidate_diff_response(
+            meta(&"c".repeat(empty_spare + 1)),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        assert!(matches!(over_empty, Err(Error::Conflict(_))));
+
+        // 3. Revoked response exact boundary: RESPONSE_MAX_BYTES Ok, +2 bytes 409.
+        let rev_base_0 = canonical(&revoked_candidate_diff_response("", 0).unwrap())
+            .unwrap()
+            .len();
+        let rev_ts = if (RESPONSE_MAX_BYTES - rev_base_0) % 2 == 1 {
+            10
+        } else {
+            0
+        };
+        let rev_base = canonical(&revoked_candidate_diff_response("", rev_ts).unwrap())
+            .unwrap()
+            .len();
+        let rev_half = (RESPONSE_MAX_BYTES - rev_base) / 2;
+        let rev_exact = revoked_candidate_diff_response(&"r".repeat(rev_half), rev_ts).unwrap();
+        assert_schema_invariants(&rev_exact);
+        assert_eq!(canonical(&rev_exact).unwrap().len(), RESPONSE_MAX_BYTES);
+        let rev_over = revoked_candidate_diff_response(&"r".repeat(rev_half + 1), rev_ts);
+        assert!(matches!(rev_over, Err(Error::Conflict(_))));
+
+        // 4. `future_savings`: with 3 files, size item 0 so `skeleton_untruncated + json(diff0)`
+        // equals `RESPONSE_MAX_BYTES + 3` (using all 3 bytes saved when items 1, 2 and top-level
+        // flip false -> true). Item 0 must remain untruncated while items 1 and 2 truncate.
+        let base_01 = format!("{}\n", "\u{0001}".repeat(75_500));
+        let skel_items = vec![
+            make_item(
+                "01.txt",
+                DiffChange::Added,
+                String::new(),
+                base_01.len() as u64,
+                0,
+                false,
+            ),
+            make_item("02.txt", DiffChange::Added, String::new(), 4, 0, false),
+            make_item("03.txt", DiffChange::Added, String::new(), 6, 0, false),
+        ];
+        let skel_untrunc = canonical(&build_envelope(meta("cand-fs"), skel_items, false))
+            .unwrap()
+            .len();
+        let base_diff0 = compute_single_file_diff("01.txt", DiffChange::Added, "", &base_01);
+        let base_diff0_json_len = canonical(&json!(base_diff0.unified_diff)).unwrap().len() - 2;
+        let extra_a = (RESPONSE_MAX_BYTES - (skel_untrunc + base_diff0_json_len)) + 3;
+        let payload_01 = format!("{}{}\n", "\u{0001}".repeat(75_500), "a".repeat(extra_a));
+        assert_eq!(
+            payload_01.len().to_string().len(),
+            base_01.len().to_string().len(),
+            "added_bytes digit width must remain invariant"
+        );
+        let fs_resp = build_candidate_diff_response(
+            meta("cand-fs"),
+            &BTreeMap::new(),
+            &map(&[
+                ("01.txt", &payload_01),
+                ("02.txt", "two\n"),
+                ("03.txt", "three\n"),
+            ]),
+        )
+        .unwrap();
+        assert_schema_invariants(&fs_resp);
+        let fs_items = fs_resp["items"].as_array().unwrap();
+        assert_eq!(fs_items[0]["truncated"], false);
+        assert_eq!(
+            apply_unified_diff("", fs_items[0]["unified_diff"].as_str().unwrap()).unwrap(),
+            payload_01
+        );
+        assert_eq!(fs_items[1]["truncated"], true);
+        assert_eq!(fs_items[1]["unified_diff"], "");
+        assert_eq!(fs_items[2]["truncated"], true);
+        assert_eq!(fs_items[2]["unified_diff"], "");
+        assert_eq!(fs_resp["truncated"], true);
+        assert_eq!(canonical(&fs_resp).unwrap().len(), RESPONSE_MAX_BYTES);
+
+        // 5. `trunc_savings`: when item 0 truncates mid-ASCII `'a'` against RESPONSE_MAX_BYTES,
+        // accounting for every `false -> true` flip fills the response to exact RESPONSE_MAX_BYTES.
+        let trunc_payload = format!("{}{}\n", "\u{0001}".repeat(75_500), "a".repeat(20_000));
+        let ts_resp = build_candidate_diff_response(
+            meta("cand-ts"),
+            &BTreeMap::new(),
+            &map(&[("01.txt", &trunc_payload), ("02.txt", "tail\n")]),
+        )
+        .unwrap();
+        assert_schema_invariants(&ts_resp);
+        assert_eq!(ts_resp["truncated"], true);
+        assert_eq!(ts_resp["items"][0]["truncated"], true);
+        assert_eq!(ts_resp["items"][1]["truncated"], true);
+        assert_eq!(ts_resp["items"][1]["unified_diff"], "");
+        assert_eq!(
+            canonical(&ts_resp).unwrap().len(),
+            RESPONSE_MAX_BYTES,
+            "trunc_savings must fill ASCII truncation to the exact RESPONSE_MAX_BYTES boundary"
         );
     }
 

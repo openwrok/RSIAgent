@@ -77,17 +77,47 @@
 //! # }
 //! ```
 //!
+//! Forbidden: calling `pool()` on [`ReadOnlyStore`]:
+//! ```compile_fail
+//! # fn check(store: &evo_storage::Store) {
+//! let mut ro = evo_storage::views::ReadOnlyStore::from_store(store);
+//! let _same = ro.pool();
+//! # }
+//! ```
+//!
+//! Forbidden: calling `into_pool()` on [`ReadOnlyStore`]:
+//! ```compile_fail
+//! # fn check(store: &evo_storage::Store) {
+//! let mut ro = evo_storage::views::ReadOnlyStore::from_store(store);
+//! let _same = ro.into_pool();
+//! # }
+//! ```
+//!
 //! Positive twin (reads namespace from [`ReadOnlyTx`]):
 //! ```no_run
-//! # fn check(tx: &evo_storage::views::ReadOnlyTx) {
+//! # fn check(tx: &mut evo_storage::views::ReadOnlyTx) {
 //! let _value = tx.namespace();
 //! # }
 //! ```
 //!
 //! Forbidden: accessing private `tx` field on [`ReadOnlyTx`]:
 //! ```compile_fail
-//! # fn check(tx: &evo_storage::views::ReadOnlyTx) {
+//! # fn check(tx: &mut evo_storage::views::ReadOnlyTx) {
 //! let _value = &tx.tx;
+//! # }
+//! ```
+//!
+//! Forbidden: calling `transaction()` on [`ReadOnlyTx`]:
+//! ```compile_fail
+//! # fn check(tx: &mut evo_storage::views::ReadOnlyTx) {
+//! let _value = tx.transaction();
+//! # }
+//! ```
+//!
+//! Forbidden: calling `connection()` on [`ReadOnlyTx`]:
+//! ```compile_fail
+//! # fn check(tx: &mut evo_storage::views::ReadOnlyTx) {
+//! let _value = tx.connection();
 //! # }
 //! ```
 //!
@@ -201,6 +231,19 @@ use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use std::fmt;
 
 /// Read-only view handle derived from a [`Store`].
+///
+/// # Concurrency and lifetime discipline
+///
+/// [`Store`] owns a single pooled SQLite connection (`max_connections(1)`).
+/// While a [`ReadOnlyTx`] opened from this handle is alive, any
+/// [`Store::session`] or nested [`ReadOnlyStore::begin_read`] on the **same**
+/// [`Store`] waits for that single connection and fails with
+/// [`evo_core::Error::Internal`] once the pool acquire timeout (~30 s) elapses.
+///
+/// Callers must finish all database reads, call [`ReadOnlyTx::close`] (or drop
+/// the transaction), and **only then** run CPU-intensive work such as diff
+/// computation. Never nest [`ReadOnlyStore::begin_read`] on the same [`Store`],
+/// and never hold a [`ReadOnlyTx`] across long-running computation.
 #[derive(Clone)]
 pub struct ReadOnlyStore {
     pool: SqlitePool,
@@ -224,6 +267,11 @@ impl ReadOnlyStore {
 
     /// Begin a namespace-scoped read-only transaction pinned immediately to
     /// the current SQLite WAL snapshot.
+    ///
+    /// Because [`Store`] uses a single connection (`max_connections(1)`),
+    /// callers must not nest `begin_read` calls on the same [`Store`] and must
+    /// [`ReadOnlyTx::close`] (or drop) the transaction before starting any
+    /// write session or CPU-heavy computation (such as unified diffing).
     pub async fn begin_read(&self, namespace: &str) -> Result<ReadOnlyTx> {
         identifier(namespace)?;
         let mut tx = self
@@ -246,6 +294,12 @@ impl ReadOnlyStore {
 }
 
 /// One namespace-scoped read-only transaction pinned to a single SQLite WAL snapshot.
+///
+/// Holds the single pooled connection of its parent [`Store`] until
+/// [`ReadOnlyTx::close`] is awaited or the handle is dropped. Read the needed
+/// rows, close the transaction, and only then run CPU-heavy work such as diff
+/// formatting; never nest read transactions or perform long computation while
+/// holding this handle.
 pub struct ReadOnlyTx {
     tx: Transaction<'static, Sqlite>,
     namespace: String,
@@ -533,6 +587,119 @@ mod tests {
             );
         }
         drop(conn);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn same_store_blocks_write_and_nested_read_until_close_or_drop() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.sqlite3");
+        let store = Store::open(&db).await.unwrap();
+        seed_artifact(&store, "ns_a", "art_0", "initial").await;
+
+        let ro = ReadOnlyStore::from_store(&store);
+        let mut tx = ro.begin_read("ns_a").await.unwrap();
+        assert!(tx.object_row("artifact", "art_0").await.unwrap().is_some());
+
+        // Single-connection Store: both a write session and a nested read wait while tx is open.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), store.session())
+                .await
+                .is_err(),
+            "Store::session() must wait while ReadOnlyTx holds the single connection"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), ro.begin_read("ns_a"))
+                .await
+                .is_err(),
+            "nested begin_read() on the same Store must wait while ReadOnlyTx is open"
+        );
+
+        // Closing the read transaction releases the connection immediately for writes.
+        tx.close().await.unwrap();
+        let ctx = Context::new("ns_a", "admin_1", Role::Admin).unwrap();
+        let mut session = tokio::time::timeout(Duration::from_secs(2), store.session())
+            .await
+            .expect("Store::session() must succeed after ReadOnlyTx::close()")
+            .unwrap();
+        session
+            .put(
+                &ctx,
+                "artifact",
+                "art_after_close",
+                "admin_1",
+                &json!({"id": "art_after_close", "v": 1}),
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+
+        // Dropping a ReadOnlyTx without calling close() also releases the connection for writes.
+        let tx2 = ro.begin_read("ns_a").await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), store.session())
+                .await
+                .is_err(),
+            "Store::session() must wait while second ReadOnlyTx is open"
+        );
+        drop(tx2);
+
+        let mut session2 = tokio::time::timeout(Duration::from_secs(2), store.session())
+            .await
+            .expect("Store::session() must succeed after ReadOnlyTx is dropped")
+            .unwrap();
+        session2
+            .put(
+                &ctx,
+                "artifact",
+                "art_after_drop",
+                "admin_1",
+                &json!({"id": "art_after_drop", "v": 2}),
+            )
+            .await
+            .unwrap();
+        session2.commit().await.unwrap();
+
+        let mut verify = ro.begin_read("ns_a").await.unwrap();
+        assert!(
+            verify
+                .object_row("artifact", "art_after_close")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            verify
+                .object_row("artifact", "art_after_drop")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        verify.close().await.unwrap();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn debug_formatting_hides_pool_and_transaction_internals() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.sqlite3");
+        let store = Store::open(&db).await.unwrap();
+        let ro = ReadOnlyStore::from_store(&store);
+
+        let ro_debug = format!("{ro:?}");
+        assert_eq!(ro_debug, "ReadOnlyStore { .. }");
+        assert!(!ro_debug.contains("Pool"));
+        assert!(!ro_debug.contains("Sqlite"));
+
+        let tx = ro.begin_read("ns_a").await.unwrap();
+        let tx_debug = format!("{tx:?}");
+        assert_eq!(tx_debug, "ReadOnlyTx { namespace: \"ns_a\", .. }");
+        assert!(!tx_debug.contains("Transaction"));
+        assert!(!tx_debug.contains("Sqlite"));
+        tx.close().await.unwrap();
+
         store.close().await;
     }
 }
