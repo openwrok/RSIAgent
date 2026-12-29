@@ -1648,6 +1648,33 @@ impl StoreOptimizationJournal {
     }
 }
 
+const MANAGEMENT_EPISODE_PREFIX: &str = "management-episode-";
+
+/// The dispatch group of a management job: the prefix and the job identity,
+/// a SHA-256 in lowercase hex.
+pub(crate) fn management_episode_id(job_identity: &str) -> String {
+    format!("{MANAGEMENT_EPISODE_PREFIX}{job_identity}")
+}
+
+/// A dispatch that carries no job claim may not write under a job's group
+/// (plan2:D-122). A name that only resembles one is an ordinary group.
+pub(crate) fn refuse_job_group(group: &str) -> Result<()> {
+    let reserved = group
+        .strip_prefix(MANAGEMENT_EPISODE_PREFIX)
+        .is_some_and(|identity| {
+            identity.len() == 64
+                && identity
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+    if reserved {
+        return Err(Error::Conflict(
+            "management_job_group_requires_claim".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn prepare_fact_compiler_use(
     s: &mut Session,
     ctx: &Context,
@@ -2182,6 +2209,14 @@ impl StoreOptimizationJournal {
                     claim
                         .record_observed_stage(&mut session, &fact, &self.owner)
                         .await?
+                }
+            }
+            if fact.kind == StageFactKind::TerminalCandidate {
+                match crate::boxed(|| claim.check_candidate_ledger(&mut session)).await? {
+                    crate::dispatch::CandidateLedger::Equal => {}
+                    // Nothing stages a candidate yet, so withholding one writes
+                    // no record here.
+                    crate::dispatch::CandidateLedger::DoNotStage => {}
                 }
             }
         }
@@ -2861,7 +2896,7 @@ impl ManagementOptimizationRuntime {
             namespace: caller.namespace().into(),
             purpose: Purpose::Development,
             stage: ModelStage::Merge,
-            episode_id: format!("management-episode-{identity}"),
+            episode_id: management_episode_id(&identity),
             step: 0,
             attempt: 0,
             parent_skill_digest: evo_core::skill_edit::skill_snapshot_digest(parent)?,
@@ -3212,6 +3247,54 @@ impl StepTerminalClass {
         }
     }
 }
+
+/// Every [`StepTerminalClass::code`].
+pub(crate) const STEP_TERMINAL_CODES: &[&str] = &[
+    "no_eligible_reflection_batch",
+    "no_edit_suggestions",
+    "edit_produced_no_change",
+    "keep_incumbent_not_improved",
+    "keep_incumbent_retention_broken",
+    "grant_unavailable",
+    "model_rejected_unauthorized",
+    "model_rejected_budget_unavailable",
+    "model_rejected_invalid_request",
+    "model_rejected_provider_rejected",
+    "model_rejected_cancelled_before_dispatch",
+    "model_rejected_cancelled_after_dispatch",
+    "suggestion_shape_invalid",
+    "suggestion_pool_unranked",
+    "edit_compile_failed",
+    "bundle_compile_failed",
+    "development_report_rejected",
+    "step_error_invalid",
+    "step_error_forbidden",
+    "step_error_not_found",
+    "step_error_budget",
+    "step_error_conflict",
+    "step_error_cancelled",
+    "step_error_internal",
+    "model_usage_unknown",
+    "model_dispatch_unrecorded",
+    "model_dispatch_concurrent",
+    "model_transport_outcome_unknown",
+    "development_execution_unrecorded",
+    "development_execution_concurrent",
+    "development_execution_outcome_unknown",
+    "cancelled_or_uncertain",
+    "optimization_dispatch_outcome_uncertain",
+    "exploration_source_closure_changed_after_dispatch",
+    "exploration_prefix_changed_after_dispatch",
+    "claim_inputs_changed_after_dispatch",
+    "recover_target_missing",
+    "development_evidence_unverified",
+    "candidate_material_unavailable",
+    "candidate_observed",
+    "fixture_evidence_not_accepted",
+    "development_evidence_rejected",
+    "legacy_unclassified",
+    "routing_service_retired",
+];
 
 /// The code of a rejection kind: what a journaled rejection keeps where the provider's
 /// own words were (`journaled_response`).
@@ -5623,6 +5706,13 @@ mod step_terminal_class_tests {
             C::LegacyUnclassified => 31,
             C::RoutingServiceRetired => 32,
         }
+    }
+
+    #[test]
+    fn the_terminal_code_list_names_every_class() {
+        let codes: BTreeSet<&str> = every_class().iter().map(StepTerminalClass::code).collect();
+        let listed: BTreeSet<&str> = STEP_TERMINAL_CODES.iter().copied().collect();
+        assert_eq!(codes, listed);
     }
 
     #[test]
