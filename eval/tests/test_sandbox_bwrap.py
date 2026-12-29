@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BWRAP = "/usr/bin/bwrap"
 # An empty root: only what is named here exists inside.
@@ -32,11 +33,17 @@ HINT = (
 )
 
 
-def inside(code: str, *args: str) -> subprocess.CompletedProcess[str]:
+def start(*command: str) -> subprocess.CompletedProcess[str]:
+    # `--clearenv` clears what the command gets. bwrap itself is process 1 inside, and its own
+    # environment can be read there in /proc/1/environ, so bwrap must be started without one.
     return subprocess.run(
-        [*SANDBOX, "--", PYTHON, "-I", "-c", code, *args],
-        capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+        [*SANDBOX, "--", *command],
+        capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, env={},
     )  # fmt: skip
+
+
+def inside(code: str, *args: str) -> subprocess.CompletedProcess[str]:
+    return start(PYTHON, "-I", "-c", code, *args)
 
 
 class SandboxBwrapTests(unittest.TestCase):
@@ -64,7 +71,7 @@ class SandboxBwrapTests(unittest.TestCase):
         self.assertFalse(info.st_mode & (stat.S_ISUID | stat.S_ISGID | stat.S_IWGRP | stat.S_IWOTH))
 
     def test_the_sandbox_starts(self) -> None:
-        done = subprocess.run([*SANDBOX, "--", "/usr/bin/true"], capture_output=True, text=True, timeout=60)
+        done = start("/usr/bin/true")
         self.assertEqual(done.returncode, 0, f"{HINT}\n{done.stderr}")
 
     def test_there_is_no_way_out_over_the_network(self) -> None:
@@ -104,19 +111,50 @@ print(json.dumps({"root": sorted(os.listdir("/")), "seen": [os.path.exists(p) fo
         self.assertEqual(seen["seen"], [False] * 5)
         self.assertEqual(seen["environment"], [])
 
+    def test_no_process_inside_shows_a_variable_of_the_host(self) -> None:
+        code = """
+import json, os
+print(json.dumps({pid: open(f"/proc/{pid}/environ").read() for pid in os.listdir("/proc") if pid.isdigit()}))
+"""
+        with mock.patch.dict(os.environ, {"RSIA_HOST_MARK": "host-value"}):
+            seen = self.report(code)
+        self.assertEqual(sorted(seen), ["1", "2"])
+        self.assertEqual(seen["1"], "")
+        self.assertNotIn("RSIA_HOST_MARK", seen["2"])
+
+    def test_every_namespace_and_mount_is_its_own(self) -> None:
+        code = """
+import json, os
+kinds = ("user", "pid", "net", "ipc", "uts", "mnt")
+print(json.dumps({"namespaces": {k: os.readlink(f"/proc/self/ns/{k}") for k in kinds},
+  "pids": sorted(int(p) for p in os.listdir("/proc") if p.isdigit()), "self": os.getpid(), "session": os.getsid(0),
+  "mounts": [l.split()[4:6] for l in open("/proc/self/mountinfo")]}))
+"""
+        seen = self.report(code)
+        for kind, name in seen["namespaces"].items():
+            self.assertNotEqual(name, os.readlink(f"/proc/self/ns/{kind}"), kind)
+        # Process 1 is bwrap. The session would read 0 if its leader were outside.
+        self.assertEqual((seen["pids"], seen["self"]), ([1, 2], 2))
+        self.assertGreater(seen["session"], 0)
+        mounts = dict(seen["mounts"])
+        for point in [p for p in mounts if p == "/usr" or p.startswith("/usr/")]:
+            self.assertIn("ro", mounts.pop(point).split(","), point)
+        devices = {f"/dev/{name}" for name in ("null", "zero", "full", "random", "urandom", "tty", "pts")}
+        self.assertEqual(set(mounts) - devices, {"/", "/proc", "/dev", "/tmp"})
+
     def test_no_capability_no_new_privileges_and_no_further_namespace(self) -> None:
         code = """
 import json, os, subprocess
 status = {k: v.strip() for k, _, v in (l.partition(":") for l in open("/proc/self/status"))}
-nested = subprocess.run(["/usr/bin/unshare", "--user", "--map-root-user", "/usr/bin/true"], capture_output=True)
+nested = subprocess.run(["/usr/bin/unshare", "--user", "--map-root-user", "/usr/bin/true"], capture_output=True, text=True)
 print(json.dumps({"caps": [status[k] for k in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")],
-  "locked": status["NoNewPrivs"], "nested": nested.returncode, "pids": sorted(int(p) for p in os.listdir("/proc") if p.isdigit())[0]}))
+  "locked": status["NoNewPrivs"], "nested": [nested.returncode, nested.stderr]}))
 """
         seen = self.report(code)
         self.assertEqual(set(seen["caps"]), {"0" * 16})
         self.assertEqual(seen["locked"], "1")
-        self.assertNotEqual(seen["nested"], 0)
-        self.assertEqual(seen["pids"], 1)
+        # The limit of zero further namespaces, not some other failure of the program.
+        self.assertEqual(seen["nested"], [1, "unshare: unshare failed: No space left on device\n"])
 
     def test_a_detached_descendant_ends_with_the_sandbox(self) -> None:
         mark = f"rsia-sandbox-{os.getpid()}-{os.urandom(8).hex()}"
