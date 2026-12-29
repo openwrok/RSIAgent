@@ -39,6 +39,18 @@ COLUMNS = {
     "May remain on the medium": set(),
     "Copies outside the engine": set(),
 }
+# Not in the plan's list, but kept all the same.
+KEPT_BESIDES_THE_LIST = {
+    "worktree_state_sha256",
+    "request_payload_sha256",
+    "memory_context_sha256",
+    "request_digest",
+    "first_response_digest",
+    "acceptance_attestation_digest",
+    "ns_revoke_digest",
+    "policy_digest",
+    "first_response_json",
+}
 # Not a table or a column: a field of a stored body, a record format, a host's field.
 OTHER = {
     "Cleared": {"goal"},
@@ -84,7 +96,19 @@ class RevocationResidueDoc(unittest.TestCase):
         want = {
             title: TABLES[title] | COLUMNS[title] | OTHER.get(title, set()) for title in TABLES
         }
+        want["Kept, without text"] |= KEPT_BESIDES_THE_LIST
         self.assertEqual(paragraphs(self.section), want)
+
+    def test_no_digest_column_of_a_memory_table_is_left_out(self):
+        digests = {
+            column
+            for table, columns in schema().items()
+            if table.startswith(("memory_", "code_"))
+            for column in columns
+            if column.endswith(("_sha256", "_digest"))
+        }
+        listed = COLUMNS["Kept, without text"] | KEPT_BESIDES_THE_LIST
+        self.assertEqual(digests, listed - {"first_response_json"})
 
     def test_every_name_is_in_the_database(self):
         tables = schema()
