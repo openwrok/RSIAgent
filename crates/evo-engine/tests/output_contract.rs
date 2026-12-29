@@ -36,7 +36,7 @@ use trusted_compiler_inputs::StoreOptimizationJournal;
 
 const NAMESPACE: &str = "tenant";
 const MARK: &str = "RAW-ANSWER-MARK";
-const PARENT: &str = "先跑测试。\n再提交。\n";
+const PARENT: &str = "打开账本。\n记金额。\n";
 
 // ---------------------------------------------------------------------------
 // The step harness
@@ -467,7 +467,7 @@ fn failure_edit(operation: Value) -> Value {
 }
 
 fn good() -> Value {
-    failure_edit(json!({"op": "replace", "find": "先跑测试", "text": "先跑全部测试"}))
+    failure_edit(json!({"op": "replace", "find": "打开账本", "text": "打开总账本"}))
 }
 
 fn answering(items: Value) -> Scripted {
@@ -622,7 +622,7 @@ async fn an_answer_that_fails_by_itself_is_one_call_and_shape_invalid() {
         ),
         (
             "delete carrying a text",
-            json!([op(json!({"op": "delete", "find": "再提交", "text": "x"}))]),
+            json!([op(json!({"op": "delete", "find": "记金额", "text": "x"}))]),
         ),
         (
             "empty find",
@@ -641,7 +641,7 @@ async fn an_answer_that_fails_by_itself_is_one_call_and_shape_invalid() {
             json!([patched(
                 good(),
                 "/edit",
-                json!(["content", {"op": "delete", "find": "再提交"}])
+                json!(["content", {"op": "delete", "find": "记金额"}])
             )]),
         ),
         ("five over a limit of four", {
@@ -708,15 +708,15 @@ async fn what_only_the_compiler_can_see_is_edit_compile_failed() {
         (
             "overlapping edits",
             pair(
-                json!({"op": "delete", "find": "先跑测试"}),
-                json!({"op": "delete", "find": "测试。"}),
+                json!({"op": "delete", "find": "打开账本"}),
+                json!({"op": "delete", "find": "账本。"}),
             ),
         ),
         (
             "two insertions at one position",
             pair(
                 json!({"op": "insert", "at": "start", "text": "x"}),
-                json!({"op": "insert_before", "find": "先跑", "text": "y"}),
+                json!({"op": "insert_before", "find": "打开", "text": "y"}),
             ),
         ),
         (
@@ -749,7 +749,7 @@ async fn the_two_edits_of_the_example_apply_byte_for_byte() {
     let answer = json!([
         patched(good(), "/id", json!("a")),
         patched(
-            failure_edit(json!({"op": "insert_before", "find": "再提交", "text": "先看差分。\n"})),
+            failure_edit(json!({"op": "insert_before", "find": "记金额", "text": "核对日期。\n"})),
             "/id",
             json!("b")
         ),
@@ -761,7 +761,7 @@ async fn the_two_edits_of_the_example_apply_byte_for_byte() {
     ));
     assert_eq!(
         compiled_output(&facts).unwrap().content,
-        "先跑全部测试。\n先看差分。\n再提交。\n"
+        "打开总账本。\n核对日期。\n记金额。\n"
     );
 }
 
@@ -773,7 +773,7 @@ async fn equal_ids_of_two_batches_do_not_collide() {
         let operation = if run == "run-failure" {
             json!({"op": "insert", "at": "start", "text": "a"})
         } else {
-            json!({"op": "insert_after", "find": "再提交", "text": "b"})
+            json!({"op": "insert_after", "find": "记金额", "text": "b"})
         };
         json!([suggestion(&"i".repeat(109), &run, "content", operation)]).to_string()
     });
@@ -807,7 +807,7 @@ async fn a_colon_in_a_model_id_stays_behind_the_batch_prefix() {
             let operation = if run == "run-failure" {
                 json!({"op": "insert", "at": "start", "text": "a"})
             } else {
-                json!({"op": "insert_after", "find": "再提交", "text": "b"})
+                json!({"op": "insert_after", "find": "记金额", "text": "b"})
             };
             json!([suggestion(&answered, &run, "content", operation)]).to_string()
         });
