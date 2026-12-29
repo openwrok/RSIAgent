@@ -3620,6 +3620,11 @@ async fn an_ending_without_ledger_rows_writes_what_it_always_wrote() {
         expected.state = state;
         expected.step = step.into();
         expected.error_code = Some(code.into());
+        assert!(
+            done.finished_at.is_some_and(|at| at >= queued.created_at),
+            "{ending:?}: terminal job must record finished_at >= created_at"
+        );
+        expected.finished_at = done.finished_at;
         match ending {
             Ending::Cancel => {
                 expected.cancel_requested = true;
