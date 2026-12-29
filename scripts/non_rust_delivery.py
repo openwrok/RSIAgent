@@ -99,6 +99,7 @@ PYTHON_PATHS = (
     'scripts/test_gate0_validate.py',
     'scripts/test_gen_anchor_index.py',
     'scripts/test_gen_ledger.py',
+    'scripts/test_kernel_fixture.py',
     'scripts/test_list_migration_guards.py',
     'scripts/test_mcp_stdio.py',
     'scripts/test_metering_proxy.py',

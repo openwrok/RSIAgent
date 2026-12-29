@@ -33,6 +33,20 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 PROXY_PATH = ROOT / "eval" / "runner" / "metering_proxy.py"
+_TEST_BODY_KEYS = (
+    "model",
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "messages",
+    "prompt",
+    "stream",
+    "tools",
+    "cache_control",
+    "payload",
+    "text",
+)
+_TEST_REQ_HEADERS = ("content-type", "accept", "user-agent", "x-api-version", "x-custom-test")
 METERING_VECTORS_PATH = (
     ROOT / "docs" / "phase2" / "norms" / "n9-evidence-interfaces" / "vectors" / "metering.json"
 )
@@ -512,6 +526,8 @@ class CredentialAndBindGuardTests(unittest.TestCase):
                             bound_context=ctx,
                             dispatch_gate=_SpyGate(budget_line=ctx.budget_line),
                             expected_model_version="example-model-v1",
+                            allowed_request_body_keys=_TEST_BODY_KEYS,
+                            allowed_request_headers=_TEST_REQ_HEADERS,
                             bind_host=bad_host,
                         )
                     )
@@ -527,6 +543,8 @@ class CredentialAndBindGuardTests(unittest.TestCase):
                     bound_context=ctx,
                     dispatch_gate=_SpyGate(budget_line=ctx.budget_line),
                     expected_model_version="example-model-v1",
+                    allowed_request_body_keys=_TEST_BODY_KEYS,
+                    allowed_request_headers=_TEST_REQ_HEADERS,
                 )
             )
         # Non-loopback https:// model_endpoint is allowed to construct.
@@ -539,6 +557,8 @@ class CredentialAndBindGuardTests(unittest.TestCase):
                 bound_context=ctx,
                 dispatch_gate=_SpyGate(budget_line=ctx.budget_line),
                 expected_model_version="example-model-v1",
+                allowed_request_body_keys=_TEST_BODY_KEYS,
+                allowed_request_headers=_TEST_REQ_HEADERS,
             )
         )
         self.assertEqual(https_proxy.bound_context, ctx)
@@ -573,6 +593,8 @@ class CredentialAndBindGuardTests(unittest.TestCase):
                     bound_context=ctx,
                     dispatch_gate=_SpyGate(budget_line=ctx.budget_line),
                     expected_model_version="example-model-v1",
+                    allowed_request_body_keys=_TEST_BODY_KEYS,
+                    allowed_request_headers=_TEST_REQ_HEADERS,
                 )
             )
 
@@ -626,6 +648,8 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
             bound_context=ctx,
             dispatch_gate=gate,
             expected_model_version=expected_model_version,
+            allowed_request_body_keys=_TEST_BODY_KEYS,
+            allowed_request_headers=_TEST_REQ_HEADERS,
             credential_file=self.cred_path if credential_file is None else credential_file,
             credential_header="x-api-key",
             wall_clock_limit_ms=wall_clock_limit_ms,
@@ -993,6 +1017,8 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
             bound_context=_arm_context(self.mp),
             dispatch_gate=spy,
             expected_model_version="example-model-v1",
+            allowed_request_body_keys=_TEST_BODY_KEYS,
+            allowed_request_headers=_TEST_REQ_HEADERS,
             credential_file=self.cred_path,
             upstream_timeout_secs=2.0,
         )
@@ -1488,6 +1514,8 @@ class Round2AdversarialFixTests(unittest.TestCase):
             expected_model_version=(
                 self.reg_model if expected_model_version is None else expected_model_version
             ),
+            allowed_request_body_keys=_TEST_BODY_KEYS,
+            allowed_request_headers=_TEST_REQ_HEADERS,
             credential_file=self.cred_path,
         )
         proxy = self.mp.MeteringProxyServer(cfg)
@@ -1542,6 +1570,8 @@ class Round2AdversarialFixTests(unittest.TestCase):
                     bound_context=_arm_context(self.mp),
                     dispatch_gate=None,
                     expected_model_version=self.reg_model,
+                    allowed_request_body_keys=_TEST_BODY_KEYS,
+                    allowed_request_headers=_TEST_REQ_HEADERS,
                     credential_file=self.cred_path,
                 )
             )
@@ -1867,6 +1897,1202 @@ class Round2AdversarialFixTests(unittest.TestCase):
         self.assertEqual(arm.reserve_settled_usd_micros, expected_u)
         self.assertEqual(gate.after_calls[-1]["settled_by"], "reserve")
         self.assertEqual(gate.after_calls[-1]["terminal_reason"], "usage_incomplete")
+
+
+class FollowUpHardeningProxyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mp = _load_proxy()
+        cls.prices = cls.mp.PriceSnapshot.from_dict(_default_registration_prices())
+        cls.reg_model = "syn-model-v1"
+        cls.default_body_keys = ("model", "max_tokens", "messages", "stream", "tools")
+        cls.default_req_headers = ("content-type", "accept", "user-agent", "x-api-version")
+
+    def _make_gate(self, *, budget_line: str = "B-01", before_fn: Any = None) -> Any:
+        mp = self.mp
+
+        class _Gate:
+            def __init__(self) -> None:
+                self.budget_line = budget_line
+                self.before_calls: list[Any] = []
+                self.after_calls: list[dict[str, Any]] = []
+
+            def before_forward(self, ctx: Any) -> Any:
+                self.before_calls.append(ctx)
+                if before_fn is not None:
+                    return before_fn(ctx)
+                return mp.PreForwardDecision(allowed=True, token=f"tok-{len(self.before_calls)}")
+
+            def after_settle(self, ctx: Any, token: Any, **kwargs: Any) -> None:
+                self.after_calls.append({"ctx": ctx, "token": token, **kwargs})
+
+        return _Gate()
+
+    def _bound_ctx(self) -> Any:
+        return self.mp.BoundDispatchContext(
+            budget_line="B-01",
+            registration_id="reg-g0-01",
+            preimage=self.mp.ArmRunPreimage("reg-g0-01", "c-h", "Mem-Min", None, 0, 0),
+            part="main",
+            attempt_no=0,
+            c_cap_usd_micros=5_000_000,
+        )
+
+    def _start_h_proxy(
+        self,
+        upstream: _FakeUpstream,
+        *,
+        gate: Any = None,
+        bound_ctx: Any = None,
+        allowed_body_keys: Any = None,
+        allowed_req_headers: Any = None,
+        allowed_tool_types: tuple[str, ...] = (),
+        expected_model_version: str | None = None,
+        prices: Any = None,
+    ) -> Any:
+        if gate is None:
+            gate = self._make_gate()
+        if bound_ctx is None:
+            bound_ctx = self._bound_ctx()
+        cfg = self.mp.MeteringProxyConfig(
+            model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
+            network_allowlist=(f"{upstream.host}:{upstream.port}",),
+            prices=prices or self.prices,
+            profile_max_output_tokens=32_000,
+            bound_context=bound_ctx,
+            dispatch_gate=gate,
+            expected_model_version=(
+                self.reg_model if expected_model_version is None else expected_model_version
+            ),
+            allowed_request_body_keys=(
+                self.default_body_keys if allowed_body_keys is None else allowed_body_keys
+            ),
+            allowed_request_headers=(
+                self.default_req_headers if allowed_req_headers is None else allowed_req_headers
+            ),
+            allowed_tool_types=allowed_tool_types,
+            bind_host="127.0.0.1",
+            bind_port=0,
+        )
+        proxy = self.mp.MeteringProxyServer(cfg)
+        proxy.start()
+        self.addCleanup(proxy.close)
+        return proxy
+
+    def _raw_post(
+        self,
+        proxy: Any,
+        body: bytes,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5)
+        try:
+            headers = {"Content-Type": "application/json", "Accept": "application/json"}
+            if extra_headers:
+                headers.update(extra_headers)
+            conn.request("POST", "/v1/messages", body=body, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    def test_h_allowlist_request_body_keys_mandatory_and_enforced_normal_and_canary(self) -> None:
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+        gate = self._make_gate()
+
+        # 1) Missing allowed_request_body_keys -> TypeError!
+        with self.assertRaises(TypeError):
+            self.mp.MeteringProxyConfig(
+                model_endpoint=f"http://{up.host}:{up.port}/v1/messages",
+                network_allowlist=(f"{up.host}:{up.port}",),
+                prices=self.prices,
+                profile_max_output_tokens=32_000,
+                bound_context=self._bound_ctx(),
+                dispatch_gate=gate,
+                expected_model_version=self.reg_model,
+                allowed_request_headers=self.default_req_headers,
+            )
+
+        # 2) Omitting model or max_tokens from allowed_request_body_keys -> ValueError!
+        for bad_keys in (("model",), ("max_tokens",), ()):
+            with self.assertRaises(ValueError):
+                self._start_h_proxy(up, gate=gate, allowed_body_keys=bad_keys)
+
+        # 3) Normal path: disallowed pricing-tier key refused 400, 0 outbound, 0 gate calls, counted!
+        proxy = self._start_h_proxy(up, gate=gate)
+        bad_body = json.dumps(
+            {"model": self.reg_model, "max_tokens": 100, "service_tier": "priority"}
+        ).encode("utf-8")
+        st, _ = self._raw_post(proxy, bad_body)
+        self.assertEqual(st, 400)
+        self.assertEqual(len(up.requests), 0)
+        self.assertEqual(len(gate.before_calls), 0)
+        self.assertEqual(proxy.arm_state().disallowed_request_key_requests, 1)
+        self.assertTrue(
+            any(e.get("reason") == "request_disallowed_body_key" for e in proxy.arm_state().escalations)
+        )
+
+        # 4) Allowed body forwarded BYTE-FOR-BYTE untouched (preserving custom spacing)!
+        raw_ok = b'{  "model" : "syn-model-v1" ,  "max_tokens" : 64  }'
+        st_ok, _ = self._raw_post(proxy, raw_ok)
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(len(up.requests), 1)
+        self.assertEqual(up.requests[0]["body"], raw_ok)
+
+        # 5) Canary path ALSO enforces allowed_request_body_keys BEFORE gate with 0 outbound!
+        canary_gate = self._make_gate()
+        canary_ctx = self.mp.BoundDispatchContext(
+            budget_line="B-01",
+            registration_id="reg-g0-01",
+            preimage=self.mp.CallUnitPreimage("B-01", "reg-g0-01", "canary", "c-allow-01", 0),
+            part="canary",
+            attempt_no=0,
+        )
+        canary_proxy = self._start_h_proxy(up, gate=canary_gate, bound_ctx=canary_ctx)
+        canary_bad_body = json.dumps(
+            {"model": self.reg_model, "max_tokens": 2000, "service_tier": "priority"}
+        ).encode("utf-8")
+        st_c_bad, _ = self._raw_post(canary_proxy, canary_bad_body)
+        self.assertEqual(st_c_bad, 400)
+        self.assertEqual(len(up.requests), 1)
+        self.assertEqual(len(canary_gate.before_calls), 0)
+        self.assertEqual(canary_proxy.arm_state().disallowed_request_key_requests, 1)
+
+    def test_h_allowlist_tools_types_custom_default_and_explicit_extra(self) -> None:
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+        gate = self._make_gate()
+        proxy = self._start_h_proxy(up, gate=gate)
+
+        # Tools with omitted type or type=="custom" are allowed.
+        ok_tools = json.dumps(
+            {
+                "model": self.reg_model,
+                "max_tokens": 50,
+                "tools": [{"name": "fn1"}, {"name": "fn2", "type": "custom"}],
+            }
+        ).encode("utf-8")
+        self.assertEqual(self._raw_post(proxy, ok_tools)[0], 200)
+        self.assertEqual(len(up.requests), 1)
+
+        # Non-custom tool type refused 400 with 0 outbound and 0 gate calls unless explicitly listed!
+        bad_tool = json.dumps(
+            {
+                "model": self.reg_model,
+                "max_tokens": 50,
+                "tools": [{"name": "search", "type": "web_search_v1"}],
+            }
+        ).encode("utf-8")
+        self.assertEqual(self._raw_post(proxy, bad_tool)[0], 400)
+        self.assertEqual(len(up.requests), 1)
+        self.assertEqual(len(gate.before_calls), 1)
+        self.assertEqual(proxy.arm_state().disallowed_tool_type_requests, 1)
+
+        # Explicitly listing that tool type allows it cleanly!
+        proxy_extra = self._start_h_proxy(
+            up, gate=self._make_gate(), allowed_tool_types=("web_search_v1",)
+        )
+        self.assertEqual(self._raw_post(proxy_extra, bad_tool)[0], 200)
+        self.assertEqual(len(up.requests), 2)
+
+    def test_h_allowlist_request_headers_mandatory_and_blocks_disallowed_headers(self) -> None:
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+        gate = self._make_gate()
+
+        # Missing allowed_request_headers -> TypeError!
+        with self.assertRaises(TypeError):
+            self.mp.MeteringProxyConfig(
+                model_endpoint=f"http://{up.host}:{up.port}/v1/messages",
+                network_allowlist=(f"{up.host}:{up.port}",),
+                prices=self.prices,
+                profile_max_output_tokens=32_000,
+                bound_context=self._bound_ctx(),
+                dispatch_gate=gate,
+                expected_model_version=self.reg_model,
+                allowed_request_body_keys=self.default_body_keys,
+            )
+
+        # Putting auth or reserved headers in allowed_request_headers -> ValueError!
+        for bad_hdrs in (("authorization",), ("x-api-key",), ("x-rsia-arm-run-id",)):
+            with self.assertRaises(ValueError):
+                self._start_h_proxy(up, gate=gate, allowed_req_headers=bad_hdrs)
+
+        proxy = self._start_h_proxy(up, gate=gate)
+        req_body = json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8")
+
+        # Disallowed pricing-beta header -> 400, 0 outbound, 0 gate calls, counted & escalated!
+        st_bad, _ = self._raw_post(proxy, req_body, extra_headers={"X-Pricing-Beta": "fast-mode"})
+        self.assertEqual(st_bad, 400)
+        self.assertEqual(len(up.requests), 0)
+        self.assertEqual(len(gate.before_calls), 0)
+        self.assertEqual(proxy.arm_state().disallowed_request_header_requests, 1)
+        self.assertTrue(
+            any(e.get("reason") == "request_disallowed_header" for e in proxy.arm_state().escalations)
+        )
+
+        # Canary path ALSO blocks disallowed header BEFORE gate (valid canary payload max_tokens=2000)!
+        canary_gate = self._make_gate()
+        canary_ctx = self.mp.BoundDispatchContext(
+            budget_line="B-01",
+            registration_id="reg-g0-01",
+            preimage=self.mp.CallUnitPreimage("B-01", "reg-g0-01", "canary", "c-hdr-01", 0),
+            part="canary",
+            attempt_no=0,
+        )
+        canary_proxy = self._start_h_proxy(up, gate=canary_gate, bound_ctx=canary_ctx)
+        canary_req_body = json.dumps({"model": self.reg_model, "max_tokens": 2000}).encode("utf-8")
+        st_ch, body_ch = self._raw_post(
+            canary_proxy, canary_req_body, extra_headers={"X-Pricing-Beta": "fast-mode"}
+        )
+        self.assertEqual(st_ch, 400)
+        self.assertIn(b"request_disallowed_header", body_ch)
+        self.assertEqual(len(up.requests), 0)
+        self.assertEqual(len(canary_gate.before_calls), 0)
+        self.assertFalse(canary_proxy.arm_state().canary_oversize)
+        self.assertEqual(canary_proxy.arm_state().disallowed_request_header_requests, 1)
+        self.assertTrue(
+            any(
+                e.get("reason") == "request_disallowed_header"
+                for e in canary_proxy.arm_state().escalations
+            )
+        )
+
+        # Explicitly allowed header forwarded cleanly, and Accept-Encoding is ALWAYS forced to identity!
+        st_ok, _ = self._raw_post(
+            proxy,
+            req_body,
+            extra_headers={"X-Api-Version": "2025-01-01", "Accept-Encoding": "gzip, br"},
+        )
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(up.requests[0]["headers"].get("x-api-version"), "2025-01-01")
+        self.assertEqual(up.requests[0]["headers"].get("accept-encoding"), "identity")
+        # Direct check on _forward_headers so Accept-Encoding: identity is explicitly injected
+        # by the proxy itself rather than relying on http.client defaults!
+        fake_h = type(
+            "_H",
+            (),
+            {"headers": {"Content-Type": "application/json", "Accept-Encoding": "gzip, br"}},
+        )()
+        fwd_h = proxy._forward_headers(fake_h, inject_credential=True)
+        self.assertEqual(fwd_h.get("Accept-Encoding"), "identity")
+
+        # Constructor MUST refuse accept-encoding in allowed_request_headers!
+        with self.assertRaises(ValueError):
+            self._start_h_proxy(up, allowed_req_headers=("content-type", "accept-encoding"))
+        with self.assertRaises(ValueError):
+            self._start_h_proxy(up, allowed_req_headers=("content-type", "Accept-Encoding"))
+
+    def test_h_item4_post_gate_5000_digit_content_length_and_exception_settle_no_response(
+        self,
+    ) -> None:
+        # Upstream returns a 5,000-digit Content-Length header on call 1, then normal JSON on call 2!
+        giant_cl = "9" * 5_000
+        call_n = [0]
+
+        def handler(h: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            call_n[0] += 1
+            if call_n[0] == 1:
+                raw = (
+                    f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {giant_cl}\r\nConnection: close\r\n\r\n{{}}"
+                ).encode("ascii")
+                h.wfile.write(raw)
+                h.wfile.flush()
+                h.close_connection = True
+                return
+            _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 40, "output_tokens": 20}}
+            )
+
+        up = _FakeUpstream(handler)
+        self.addCleanup(up.close)
+        gate = self._make_gate()
+        proxy = self._start_h_proxy(up, gate=gate)
+        req_body = json.dumps({"model": self.reg_model, "max_tokens": 100}).encode("utf-8")
+
+        # Call 1 MUST handle 5,000-digit Content-Length safely across Python 3.12.x security
+        # patch levels (200 usage_incomplete or 502 no_response): settled exactly once at full
+        # reserve_u, arm never wedged in 409, and subsequent requests succeed!
+        st1, _ = self._raw_post(proxy, req_body)
+        self.assertIn(st1, (200, 502))
+        self.assertEqual(len(gate.after_calls), 1)
+        self.assertEqual(gate.after_calls[0]["settled_by"], "reserve")
+        self.assertEqual(gate.after_calls[0]["settled_usd_micros"], gate.before_calls[0].reserve_u)
+        self.assertIn(gate.after_calls[0]["terminal_reason"], ("usage_incomplete", "no_response"))
+
+        # Call 2 succeeds normally (arm is NOT wedged in 409)!
+        st2, _ = self._raw_post(proxy, req_body)
+        self.assertEqual(st2, 200)
+        self.assertEqual(len(gate.after_calls), 2)
+        self.assertEqual(gate.after_calls[1]["settled_by"], "usage")
+
+        # Unexpected exception after gate.before_forward also falls back to reserve/no_response!
+        gate2 = self._make_gate()
+        proxy2 = self._start_h_proxy(up, gate=gate2)
+        with mock.patch.object(proxy2, "_open_connection", side_effect=RuntimeError("boom")):
+            st3, _ = self._raw_post(proxy2, req_body)
+        self.assertEqual(st3, 502)
+        self.assertEqual(len(gate2.after_calls), 1)
+        self.assertEqual(gate2.after_calls[0]["settled_by"], "reserve")
+        self.assertEqual(gate2.after_calls[0]["terminal_reason"], "no_response")
+
+    def test_h_item8_aggregate_subsets_merges_on_top_of_defaults_unless_explicitly_excluded(
+        self,
+    ) -> None:
+        # 1) Explicit aggregate_subsets=() STILL keeps default cache_creation_input_tokens!
+        d_empty = _default_registration_prices()
+        d_empty["aggregate_subsets"] = {}
+        p_empty = self.mp.PriceSnapshot.from_dict(d_empty)
+        res = self.mp.settle_response(
+            p_empty,
+            status=200,
+            usage={"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 1_000_000},
+            reserve_u=10_000_000,
+        )
+        self.assertEqual(res.settled, 4_000_000)
+        self.assertIn("cache_creation_input_tokens", res.unpriced_token_fields)
+
+        # 2) Direct PriceSnapshot(..., aggregate_subsets=...) merges on top of defaults!
+        p_custom = self.mp.PriceSnapshot(
+            p_in=2_000_000,
+            p_out=10_000_000,
+            other=(
+                self.mp.PriceCategory("cache_creation.ephemeral_5m_input_tokens", "input", 2_500_000, "cache_write_5m"),
+                self.mp.PriceCategory("cache_creation.ephemeral_1h_input_tokens", "input", 4_000_000, "cache_write_1h"),
+                self.mp.PriceCategory("cache_read_input_tokens", "input", 200_000, "cache_read"),
+            ),
+            aggregate_subsets=(("custom_read_total", ("cache_read_input_tokens",)),),
+        )
+        res2 = self.mp.settle_response(
+            p_custom,
+            status=200,
+            usage={
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_creation_input_tokens": 1_000_000,
+                "custom_read_total": 1_000_000,
+            },
+            reserve_u=10_000_000,
+        )
+        self.assertEqual(res2.settled, 4_200_000)
+
+        # 3) Explicit exclude_default_aggregates removes the default aggregate cleanly!
+        p_excl = self.mp.PriceSnapshot(
+            p_in=2_000_000,
+            p_out=10_000_000,
+            other=(
+                self.mp.PriceCategory("cache_creation.ephemeral_5m_input_tokens", "input", 2_500_000, "cache_write_5m"),
+                self.mp.PriceCategory("cache_creation.ephemeral_1h_input_tokens", "input", 4_000_000, "cache_write_1h"),
+            ),
+            exclude_default_aggregates=("cache_creation_input_tokens",),
+        )
+        self.assertEqual(p_excl.aggregate_subsets, ())
+
+    def test_h_proxy_7_missing_mutation_killers(self) -> None:
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+        ok_req = json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8")
+
+        # 1) Gate returning invalid non-PreForwardDecision value -> 503, 0 outbound, AND escalated!
+        bad_gate = self._make_gate(before_fn=lambda _ctx: "invalid-decision")
+        p_bad_gate = self._start_h_proxy(up, gate=bad_gate)
+        st_bg, _ = self._raw_post(p_bad_gate, ok_req)
+        self.assertEqual(st_bg, 503)
+        self.assertEqual(len(up.requests), 0)
+        self.assertTrue(
+            any(
+                e.get("reason") == "dispatch_gate_invalid_decision"
+                for e in p_bad_gate.arm_state().escalations
+            )
+        )
+
+        # 2) Canary path checks model version strictly (wrong model -> 400, 0 outbound)!
+        canary_ctx = self.mp.BoundDispatchContext(
+            budget_line="B-01",
+            registration_id="reg-g0-01",
+            preimage=self.mp.CallUnitPreimage("B-01", "reg-g0-01", "canary", "c-model-01", 0),
+            part="canary",
+            attempt_no=0,
+        )
+        p_canary = self._start_h_proxy(up, bound_ctx=canary_ctx)
+        wrong_model_req = json.dumps(
+            {"model": "wrong-expensive-model", "max_tokens": 2000}
+        ).encode("utf-8")
+        st_cm, _ = self._raw_post(p_canary, wrong_model_req)
+        self.assertEqual(st_cm, 400)
+        self.assertEqual(len(up.requests), 0)
+        self.assertEqual(p_canary.arm_state().request_model_mismatch_requests, 1)
+
+        # 3) Duplicate keys in request body -> 400 invalid_request_body, 0 outbound!
+        # Put the valid model SECOND so a broken parser using dict() would falsely accept 200!
+        p_dup = self._start_h_proxy(up)
+        dup_body = b'{"model":"evil-model","model":"syn-model-v1","max_tokens":50}'
+        st_dup, body_dup = self._raw_post(p_dup, dup_body)
+        self.assertEqual(st_dup, 400)
+        self.assertIn(b"invalid_request_body", body_dup)
+        self.assertEqual(len(up.requests), 0)
+
+        # 4) Decreasing SSE usage increments arm.sse_decreasing_usage_requests explicitly!
+        dec_sse = (
+            b'event: message_start\ndata: {"type":"message_start","message":{"model":"syn-model-v1","usage":{"input_tokens":100}}}\n\n'
+            b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":50}}\n\n'
+            b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":10}}\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+        # 6) Trailing unterminated usage SSE fragment (no trailing \n\n) -> usage_incomplete!
+        trailing_sse = (
+            b'event: message_start\ndata: {"type":"message_start","message":{"model":"syn-model-v1","usage":{"input_tokens":100}}}\n\n'
+            b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":50}}\n\n'
+            b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":99'
+        )
+        sse_payloads = [dec_sse, trailing_sse]
+
+        def sse_h(h: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            raw = sse_payloads.pop(0)
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.send_header("Content-Length", str(len(raw)))
+            h.end_headers()
+            h.wfile.write(raw)
+
+        up_sse = _FakeUpstream(sse_h)
+        self.addCleanup(up_sse.close)
+        p_sse = self._start_h_proxy(up_sse)
+        self.assertEqual(self._raw_post(p_sse, ok_req)[0], 200)
+        self.assertEqual(p_sse.arm_state().sse_decreasing_usage_requests, 1)
+        self.assertEqual(p_sse.arm_state().output_tokens, 50)
+
+        self.assertEqual(self._raw_post(p_sse, ok_req)[0], 200)
+        self.assertEqual(p_sse.arm_state().usage_incomplete_requests, 1)
+        self.assertEqual(p_sse.arm_state().sse_malformed_usage_requests, 1)
+
+        # 5) Non-integer token counts (float/string/bool) settle usage_incomplete (NEVER ignored)!
+        for bad_usage in (
+            {"input_tokens": 12.5, "output_tokens": 5},
+            {"input_tokens": 10, "output_tokens": "5"},
+            {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 1.5},
+            {"input_tokens": True, "output_tokens": 5},
+        ):
+            r_bad = self.mp.settle_response(
+                self.prices, status=200, usage=bad_usage, reserve_u=999_999
+            )
+            self.assertTrue(r_bad.usage_incomplete, f"expected usage_incomplete for {bad_usage!r}")
+            self.assertEqual(r_bad.settled, 999_999)
+        bad_sse_nonint = self.mp.parse_sse_usage(
+            b'event: message_start\ndata: {"type":"message_start","message":{"model":"syn-model-v1","usage":{"input_tokens":10.5}}}\n\n'
+            b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":5}}\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            self.prices,
+        )
+        self.assertTrue(bad_sse_nonint.malformed_usage_event)
+        self.assertTrue(bad_sse_nonint.broken_before_message_delta)
+
+        # 7) Empty expected_model_version rejected at construction!
+        with self.assertRaises(ValueError):
+            self._start_h_proxy(up, expected_model_version="")
+
+    def test_h_r1_1_close_blocks_post_close_body_and_drains_inflight_dispatch(self) -> None:
+        import socket
+
+        class _ObservableLock:
+            """Synchronization helper detecting when a waiter queues on _dispatch_serial_lock."""
+
+            def __init__(self) -> None:
+                self._inner = threading.Lock()
+                self.waiter_queued = threading.Event()
+
+            def __enter__(self) -> _ObservableLock:
+                if not self._inner.acquire(blocking=False):
+                    self.waiter_queued.set()
+                    self._inner.acquire()
+                return self
+
+            def __exit__(self, *_exc: Any) -> None:
+                self._inner.release()
+
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+
+        # 1) Normal AND canary paths: send ONLY headers, synchronize via _read_request_body event
+        #    (no fixed sleep!), close(), then send body -> 503 proxy_closing, 0 outbound, 0 gate calls!
+        for is_canary in (False, True):
+            with self.subTest(is_canary=is_canary):
+                gate = self._make_gate()
+                ctx = (
+                    self.mp.BoundDispatchContext(
+                        budget_line="B-01",
+                        registration_id="reg-g0-01",
+                        preimage=self.mp.CallUnitPreimage("B-01", "reg-g0-01", "canary", "c-close", 0),
+                        part="canary",
+                        attempt_no=0,
+                    )
+                    if is_canary
+                    else None
+                )
+                proxy = self._start_h_proxy(up, gate=gate, bound_ctx=ctx)
+                reading_body = threading.Event()
+                orig_read = proxy._read_request_body
+
+                def _obs_read(*args: Any, _orig: Any = orig_read, _ev: Any = reading_body, **kwargs: Any) -> bytes:
+                    _ev.set()
+                    return _orig(*args, **kwargs)
+
+                proxy._read_request_body = _obs_read  # type: ignore[method-assign]
+                body = json.dumps(
+                    {"model": self.reg_model, "max_tokens": 2000 if is_canary else 50}
+                ).encode("utf-8")
+                sock = socket.create_connection(("127.0.0.1", proxy.port), timeout=5)
+                try:
+                    hdrs = (
+                        f"POST http://{up.host}:{up.port}/v1/messages HTTP/1.1\r\n"
+                        f"Host: {up.host}:{up.port}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    sock.sendall(hdrs)
+                    self.assertTrue(reading_body.wait(timeout=5))
+                    proxy.close()
+                    sock.sendall(body)
+                    raw_resp = b""
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        raw_resp += chunk
+                finally:
+                    sock.close()
+                self.assertIn(b" 503 ", raw_resp)
+                self.assertIn(b"proxy_closing", raw_resp)
+                self.assertEqual(len(up.requests), 0)
+                self.assertEqual(len(gate.before_calls), 0)
+
+        # 2) close() MUST drain an already in-flight dispatch BEFORE unregistering from gate
+        #    (event-synchronized via _ObservableLock, zero fixed sleep!).
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_handler(h: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            entered.set()
+            release.wait(timeout=5)
+            _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 20, "output_tokens": 10}}
+            )
+
+        slow_up = _FakeUpstream(slow_handler)
+        self.addCleanup(slow_up.close)
+        events: list[str] = []
+
+        class _TrackingGate:
+            budget_line = "B-01"
+
+            def register_proxy(self, pid: str) -> None:
+                events.append(f"register:{pid}")
+
+            def unregister_proxy(self, pid: str) -> None:
+                events.append(f"unregister:{pid}")
+
+            def before_forward(self, ctx: Any) -> Any:
+                events.append("before")
+                return self.mp.PreForwardDecision(allowed=True, token="t-1")
+
+            def after_settle(self, ctx: Any, token: Any, **kwargs: Any) -> None:
+                events.append("after")
+
+        tgate = _TrackingGate()
+        tgate.mp = self.mp
+        p_drain = self._start_h_proxy(slow_up, gate=tgate)
+        obs_drain = _ObservableLock()
+        p_drain._dispatch_serial_lock = obs_drain  # type: ignore[assignment]
+        req_body = json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8")
+        req_status: list[int] = []
+
+        def _send() -> None:
+            st, _ = self._raw_post(p_drain, req_body)
+            req_status.append(st)
+
+        t_req = threading.Thread(target=_send, daemon=True)
+        t_req.start()
+        self.assertTrue(entered.wait(timeout=5))
+
+        close_done = threading.Event()
+
+        def _do_close() -> None:
+            p_drain.close()
+            close_done.set()
+
+        t_close = threading.Thread(target=_do_close, daemon=True)
+        t_close.start()
+        # Wait until close() actually blocks on _dispatch_serial_lock behind in-flight request 1!
+        self.assertTrue(obs_drain.waiter_queued.wait(timeout=5))
+        self.assertFalse(close_done.is_set())
+        self.assertFalse(any(e.startswith("unregister:") for e in events))
+
+        release.set()
+        self.assertTrue(close_done.wait(timeout=5))
+        t_req.join(timeout=5)
+        self.assertEqual(req_status, [200])
+        self.assertLess(events.index("after"), next(i for i, e in enumerate(events) if e.startswith("unregister:")))
+
+    def test_h_r2_closing_check_inside_serial_lock_and_flag_set_at_start_of_close(self) -> None:
+        import socket
+
+        class _ObservableLock:
+            def __init__(self) -> None:
+                self._inner = threading.Lock()
+                self.waiter_queued = threading.Event()
+
+            def __enter__(self) -> _ObservableLock:
+                if not self._inner.acquire(blocking=False):
+                    self.waiter_queued.set()
+                    self._inner.acquire()
+                return self
+
+            def __exit__(self, *_exc: Any) -> None:
+                self._inner.release()
+
+        # 1) Closing check MUST be INSIDE _dispatch_serial_lock:
+        #    req 1 holds lock in upstream; req 2 arrives and queues on _dispatch_serial_lock;
+        #    another thread calls close(); release req 1 -> req 2 MUST get 503 proxy_closing,
+        #    upstream receives only 1 call, gate.before_forward called only 1 time!
+        req1_in_up = threading.Event()
+        release_req1 = threading.Event()
+
+        def _up_fn(h: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            if not req1_in_up.is_set():
+                req1_in_up.set()
+                release_req1.wait(timeout=5)
+            _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+
+        up1 = _FakeUpstream(_up_fn)
+        self.addCleanup(up1.close)
+        gate1 = self._make_gate()
+        p1 = self._start_h_proxy(up1, gate=gate1)
+        obs_lock = _ObservableLock()
+        p1._dispatch_serial_lock = obs_lock  # type: ignore[assignment]
+        req_body = json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8")
+
+        res1: list[tuple[int, bytes]] = []
+        res2: list[tuple[int, bytes]] = []
+        t1 = threading.Thread(target=lambda: res1.append(self._raw_post(p1, req_body)), daemon=True)
+        t1.start()
+        self.assertTrue(req1_in_up.wait(timeout=5))
+
+        t2 = threading.Thread(target=lambda: res2.append(self._raw_post(p1, req_body)), daemon=True)
+        t2.start()
+        # Wait deterministically until req 2 is parked waiting on _dispatch_serial_lock!
+        self.assertTrue(obs_lock.waiter_queued.wait(timeout=5))
+
+        close_done = threading.Event()
+        t_close = threading.Thread(target=lambda: (p1.close(), close_done.set()), daemon=True)
+        t_close.start()
+        # Deadline poll until close() sets _closing = True (and shuts down server accept loop).
+        deadline = time.monotonic() + 5.0
+        while not p1._closing and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(p1._closing)
+
+        release_req1.set()
+        self.assertTrue(close_done.wait(timeout=5))
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        self.assertEqual(res1[0][0], 200)
+        self.assertEqual(res2[0][0], 503)
+        self.assertIn(b"proxy_closing", res2[0][1])
+        self.assertEqual(len(up1.requests), 1)
+        self.assertEqual(len(gate1.before_calls), 1)
+
+        # 2) _closing flag MUST be set at the START of close() (BEFORE unregister_proxy returns!):
+        #    Gate stub blocks inside unregister_proxy with an event; client that already sent
+        #    headers sends its body while close() is blocked in unregister_proxy -> MUST get
+        #    503 proxy_closing, 0 outbound, 0 before_forward calls!
+        up2 = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up2.close)
+        in_unreg = threading.Event()
+        release_unreg = threading.Event()
+        before_calls_2: list[Any] = []
+
+        class _BlockingUnregGate:
+            budget_line = "B-01"
+
+            def register_proxy(self, _pid: str) -> None:
+                return
+
+            def unregister_proxy(self, _pid: str) -> None:
+                in_unreg.set()
+                release_unreg.wait(timeout=5)
+
+            def before_forward(self, ctx: Any) -> Any:
+                before_calls_2.append(ctx)
+                return self.mp.PreForwardDecision(allowed=True, token="t-unreg")
+
+            def after_settle(self, _ctx: Any, _tok: Any, **_kw: Any) -> None:
+                return
+
+        g2 = _BlockingUnregGate()
+        g2.mp = self.mp
+        p2 = self._start_h_proxy(up2, gate=g2)
+        reading_body_2 = threading.Event()
+        orig_read_2 = p2._read_request_body
+
+        def _obs_read_2(*args: Any, **kwargs: Any) -> bytes:
+            reading_body_2.set()
+            return orig_read_2(*args, **kwargs)
+
+        p2._read_request_body = _obs_read_2  # type: ignore[method-assign]
+
+        sock = socket.create_connection(("127.0.0.1", p2.port), timeout=5)
+        try:
+            hdrs = (
+                f"POST http://{up2.host}:{up2.port}/v1/messages HTTP/1.1\r\n"
+                f"Host: {up2.host}:{up2.port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(req_body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(hdrs)
+            self.assertTrue(reading_body_2.wait(timeout=5))
+
+            close2_done = threading.Event()
+            t_close2 = threading.Thread(target=lambda: (p2.close(), close2_done.set()), daemon=True)
+            t_close2.start()
+            # Wait deterministically until close() is blocked inside unregister_proxy!
+            self.assertTrue(in_unreg.wait(timeout=5))
+
+            # Now deliver the request body BEFORE close() finishes unregister_proxy!
+            sock.sendall(req_body)
+            raw_resp_2 = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw_resp_2 += chunk
+        finally:
+            sock.close()
+            release_unreg.set()
+            t_close2.join(timeout=5)
+
+        self.assertIn(b" 503 ", raw_resp_2)
+        self.assertIn(b"proxy_closing", raw_resp_2)
+        self.assertEqual(len(up2.requests), 0)
+        self.assertEqual(len(before_calls_2), 0)
+
+    def test_h_r1_5_6_lone_surrogate_model_folded_headers_and_malformed_tools(self) -> None:
+        import socket
+
+        # 1) Response model containing lone surrogate "\ud800" with actual cost > reserve_u:
+        #    MUST NOT raise, MUST settle by usage at higher actual cost, and MUST report mismatch!
+        def surrogate_resp_handler(h: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            raw = b'{"model":"\\ud800","usage":{"input_tokens":1000000,"output_tokens":500000}}'
+            h.send_response(200)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(raw)))
+            h.end_headers()
+            h.wfile.write(raw)
+
+        up_surr = _FakeUpstream(surrogate_resp_handler)
+        self.addCleanup(up_surr.close)
+        gate_surr = self._make_gate()
+        p_surr = self._start_h_proxy(up_surr, gate=gate_surr)
+
+        # Request side: lone surrogate "\ud800" -> 400, 0 outbound, counted & escalated (no crash)!
+        st_req_surr, body_req_surr = self._raw_post(
+            p_surr, b'{"model":"\\ud800","max_tokens":50}'
+        )
+        self.assertEqual(st_req_surr, 400)
+        self.assertIn(b"request_model_mismatch", body_req_surr)
+        self.assertEqual(len(up_surr.requests), 0)
+        self.assertEqual(p_surr.arm_state().request_model_mismatch_requests, 1)
+
+        # Response side: valid request -> upstream returns lone surrogate model with actual > reserve!
+        ok_req = json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8")
+        st_resp_surr, _ = self._raw_post(p_surr, ok_req)
+        self.assertEqual(st_resp_surr, 200)
+        expected_actual = 1_000_000 * 2 + 500_000 * 10  # 2_000_000 + 5_000_000 = 7_000_000 micros
+        self.assertGreater(expected_actual, gate_surr.before_calls[0].reserve_u)
+        self.assertEqual(len(gate_surr.after_calls), 1)
+        self.assertEqual(gate_surr.after_calls[0]["settled_by"], "usage")
+        self.assertEqual(gate_surr.after_calls[0]["settled_usd_micros"], expected_actual)
+        self.assertEqual(p_surr.arm_state().cost_usd_micros, expected_actual)
+        self.assertEqual(p_surr.arm_state().response_model_mismatch_requests, 1)
+        self.assertTrue(
+            any(e.get("reason") == "response_model_mismatch" for e in p_surr.arm_state().escalations)
+        )
+
+        # 2) Folded headers and control characters in header values -> 400, 0 outbound, 0 gate calls!
+        up_ok = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up_ok.close)
+        gate_fold = self._make_gate()
+        p_fold = self._start_h_proxy(up_ok, gate=gate_fold)
+
+        for raw_hdr_line in (
+            b"Content-Type: application/json\r\n X-Pricing-Beta: x\r\n",
+            b"Content-Type: application/json\x07\r\n",
+            b"Content-Type: application/json\x7f\r\n",
+        ):
+            with self.subTest(raw_hdr_line=raw_hdr_line):
+                sock = socket.create_connection(("127.0.0.1", p_fold.port), timeout=5)
+                try:
+                    raw_req = (
+                        f"POST http://{up_ok.host}:{up_ok.port}/v1/messages HTTP/1.1\r\n"
+                        f"Host: {up_ok.host}:{up_ok.port}\r\n"
+                    ).encode("ascii") + raw_hdr_line + (
+                        f"Content-Length: {len(ok_req)}\r\nConnection: close\r\n\r\n"
+                    ).encode("ascii") + ok_req
+                    sock.sendall(raw_req)
+                    raw_resp = b""
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        raw_resp += chunk
+                finally:
+                    sock.close()
+                self.assertIn(b" 400 ", raw_resp)
+                self.assertEqual(len(up_ok.requests), 0)
+                self.assertEqual(len(gate_fold.before_calls), 0)
+
+        # 3) Malformed tools shapes: tools not a list, tools containing non-object, tool with type=null!
+        gate_tools = self._make_gate()
+        p_tools = self._start_h_proxy(
+            up_ok,
+            gate=gate_tools,
+            allowed_body_keys=("model", "max_tokens", "tools"),
+        )
+        for bad_tools in (
+            {},
+            {"name": "not-a-list"},
+            ["not-an-object"],
+            [{"name": "t1", "type": None}],
+        ):
+            with self.subTest(bad_tools=bad_tools):
+                body_t = json.dumps(
+                    {"model": self.reg_model, "max_tokens": 50, "tools": bad_tools}
+                ).encode("utf-8")
+                st_t, resp_t = self._raw_post(p_tools, body_t)
+                self.assertEqual(st_t, 400)
+                self.assertIn(b"request_disallowed_tool_type", resp_t)
+                self.assertEqual(len(up_ok.requests), 0)
+                self.assertEqual(len(gate_tools.before_calls), 0)
+        self.assertEqual(p_tools.arm_state().disallowed_tool_type_requests, 4)
+
+    def test_concurrent_close_serialized_no_attribute_error_single_unregister(self) -> None:
+        """Concurrent proxy.close() calls serialize cleanly, drain in-flight dispatch, and unregister once."""
+        in_upstream = threading.Event()
+        release_upstream = threading.Event()
+
+        def slow_handler(h: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            in_upstream.set()
+            release_upstream.wait(timeout=5)
+            _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+
+        up = _FakeUpstream(slow_handler)
+        self.addCleanup(up.close)
+
+        unreg_count = 0
+        unreg_lock = threading.Lock()
+        unreg_done = threading.Event()
+
+        class _CountingGate:
+            budget_line = "B-01"
+
+            def __init__(self) -> None:
+                self.before_calls: list[Any] = []
+                self.after_calls: list[dict[str, Any]] = []
+
+            def register_proxy(self, _proxy_id: str) -> None:
+                return None
+
+            def unregister_proxy(self, _proxy_id: str) -> None:
+                nonlocal unreg_count
+                with unreg_lock:
+                    unreg_count += 1
+                unreg_done.set()
+
+            def before_forward(self, ctx: Any) -> Any:
+                self.before_calls.append(ctx)
+                return self.mp_ref.PreForwardDecision(
+                    allowed=True, token=f"tok-{len(self.before_calls)}"
+                )
+
+            def after_settle(self, ctx: Any, token: str, **kwargs: Any) -> None:
+                self.after_calls.append({"token": token, **kwargs})
+
+        gate = _CountingGate()
+        gate.mp_ref = self.mp  # type: ignore[attr-defined]
+        proxy = self._start_h_proxy(up, gate=gate)
+
+        class _ObsLock:
+            def __init__(self) -> None:
+                self._inner = threading.Lock()
+                self.waiter_queued = threading.Event()
+
+            def __enter__(self) -> _ObsLock:
+                if not self._inner.acquire(blocking=False):
+                    self.waiter_queued.set()
+                    self._inner.acquire()
+                return self
+
+            def __exit__(self, *_exc: Any) -> None:
+                self._inner.release()
+
+        obs_serial = _ObsLock()
+        proxy._dispatch_serial_lock = obs_serial  # type: ignore[assignment]
+
+        req_body = json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8")
+        req_result: dict[str, Any] = {}
+
+        def _do_req() -> None:
+            req_result["resp"] = self._raw_post(proxy, req_body)
+
+        t_req = threading.Thread(target=_do_req, daemon=True)
+        t_req.start()
+        self.assertTrue(in_upstream.wait(timeout=5))
+
+        n_closers = 8
+        barrier = threading.Barrier(n_closers)
+        close_errors: list[BaseException] = []
+        close_returned_early: list[bool] = []
+        err_lock = threading.Lock()
+
+        def _do_close() -> None:
+            barrier.wait(timeout=5)
+            try:
+                proxy.close()
+                if not unreg_done.is_set():
+                    with err_lock:
+                        close_returned_early.append(True)
+            except BaseException as exc:  # pragma: no cover
+                with err_lock:
+                    close_errors.append(exc)
+
+        closers = [threading.Thread(target=_do_close, daemon=True) for _ in range(n_closers)]
+        for t in closers:
+            t.start()
+        # Wait deterministically until the lock holder hits _dispatch_serial_lock behind in-flight request!
+        self.assertTrue(obs_serial.waiter_queued.wait(timeout=5))
+        self.assertTrue(all(t.is_alive() for t in closers))
+        release_upstream.set()
+        t_req.join(timeout=5)
+        for t in closers:
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive())
+
+        self.assertEqual(close_errors, [])
+        self.assertEqual(close_returned_early, [])
+        self.assertEqual(unreg_count, 1)
+        self.assertEqual(req_result["resp"][0], 200)
+        self.assertEqual(len(gate.after_calls), 1)
+
+        # Rapid 20-round barrier stress to deterministically catch unlocked concurrent close() races.
+        for _ in range(20):
+            up_r = _FakeUpstream(
+                lambda h, r: _send_json_response(
+                    h, 200, {"model": self.reg_model, "usage": {"input_tokens": 1, "output_tokens": 1}}
+                )
+            )
+            self.addCleanup(up_r.close)
+            unreg_r = 0
+
+            class _SimpleCountGate:
+                budget_line = "B-01"
+
+                def register_proxy(self, _pid: str) -> None:
+                    return None
+
+                def unregister_proxy(self, _pid: str) -> None:
+                    nonlocal unreg_r
+                    unreg_r += 1
+
+                def before_forward(self, ctx: Any) -> Any:
+                    return self.mp_ref.PreForwardDecision(allowed=True, token="tok")
+
+                def after_settle(self, ctx: Any, token: str, **kwargs: Any) -> None:
+                    return None
+
+            g_r = _SimpleCountGate()
+            g_r.mp_ref = self.mp  # type: ignore[attr-defined]
+            p_r = self._start_h_proxy(up_r, gate=g_r)
+            b_r = threading.Barrier(8)
+            errs_r: list[BaseException] = []
+
+            def _close_r(p_obj: Any = p_r, bar: Any = b_r, bag: list[BaseException] = errs_r) -> None:
+                bar.wait(timeout=5)
+                try:
+                    p_obj.close()
+                except BaseException as exc:  # pragma: no cover
+                    bag.append(exc)
+
+            threads_r = [threading.Thread(target=_close_r, daemon=True) for _ in range(8)]
+            for t in threads_r:
+                t.start()
+            for t in threads_r:
+                t.join(timeout=5)
+            self.assertEqual(errs_r, [])
+            self.assertEqual(unreg_r, 1)
+
+    def test_non_model_path_refuses_503_when_closing_and_rejects_surrogate_expected_model(self) -> None:
+        """Non-model path checks _closing (503, 0 outbound) and expected_model_version rejects surrogates."""
+        import socket
+
+        # 1) expected_model_version with lone surrogate must raise ValueError (not UnicodeEncodeError).
+        up_m = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 1, "output_tokens": 1}}
+            )
+        )
+        self.addCleanup(up_m.close)
+        cfg_surr = self.mp.MeteringProxyConfig(
+            model_endpoint=f"http://{up_m.host}:{up_m.port}/v1/messages",
+            network_allowlist=(f"{up_m.host}:{up_m.port}",),
+            prices=self.prices,
+            profile_max_output_tokens=200,
+            wall_clock_limit_ms=60_000,
+            bound_context=self._bound_ctx(),
+            dispatch_gate=self._make_gate(),
+            expected_model_version="\ud800",
+            allowed_request_body_keys=("model", "max_tokens"),
+            allowed_request_headers=("content-type",),
+        )
+        with self.assertRaises(ValueError) as cm_surr:
+            self.mp.MeteringProxyServer(cfg_surr)
+        self.assertNotIsInstance(cm_surr.exception, UnicodeEncodeError)
+
+        # 2) Non-model allowlisted host:port succeeds when open, refuses 503 with 0 outbound when _closing=True.
+        non_model_up = _FakeUpstream(
+            lambda h, r: _send_json_response(h, 200, {"mirror": "ok"})
+        )
+        self.addCleanup(non_model_up.close)
+
+        in_unreg = threading.Event()
+        release_unreg = threading.Event()
+
+        class _HoldUnregGate:
+            budget_line = "B-01"
+
+            def register_proxy(self, _pid: str) -> None:
+                return None
+
+            def unregister_proxy(self, _pid: str) -> None:
+                in_unreg.set()
+                release_unreg.wait(timeout=5)
+
+            def before_forward(self, ctx: Any) -> Any:
+                return self.mp_ref.PreForwardDecision(allowed=True, token="tok")
+
+            def after_settle(self, ctx: Any, token: str, **kwargs: Any) -> None:
+                return None
+
+        gate_nm = _HoldUnregGate()
+        gate_nm.mp_ref = self.mp  # type: ignore[attr-defined]
+        cfg_nm = self.mp.MeteringProxyConfig(
+            model_endpoint=f"http://{up_m.host}:{up_m.port}/v1/messages",
+            network_allowlist=(
+                f"{up_m.host}:{up_m.port}",
+                f"{non_model_up.host}:{non_model_up.port}",
+            ),
+            prices=self.prices,
+            profile_max_output_tokens=200,
+            wall_clock_limit_ms=60_000,
+            bound_context=self._bound_ctx(),
+            dispatch_gate=gate_nm,
+            expected_model_version=self.reg_model,
+            allowed_request_body_keys=("model", "max_tokens"),
+            allowed_request_headers=("content-type",),
+        )
+        p_nm = self.mp.MeteringProxyServer(cfg_nm)
+        p_nm.start()
+        self.addCleanup(p_nm.close)
+
+        # Positive control: non-model GET succeeds while open.
+        conn_ok = http.client.HTTPConnection("127.0.0.1", p_nm.port, timeout=5)
+        try:
+            conn_ok.request("GET", f"http://{non_model_up.host}:{non_model_up.port}/pkg/index.json")
+            r_ok = conn_ok.getresponse()
+            r_ok.read()
+            self.assertEqual(r_ok.status, 200)
+        finally:
+            conn_ok.close()
+        self.assertEqual(len(non_model_up.requests), 1)
+
+        # Now deterministically pause inside _read_request_body on a non-model request,
+        # invoke close() so _closing=True while socket is still open, then deliver body -> 503, 0 new outbound!
+        reading_body = threading.Event()
+        orig_read_body = p_nm._read_request_body
+
+        def _wrapped_read_body(*args: Any, **kwargs: Any) -> bytes:
+            reading_body.set()
+            return orig_read_body(*args, **kwargs)
+
+        p_nm._read_request_body = _wrapped_read_body  # type: ignore[method-assign]
+        nm_body = b"ping=1"
+        sock = socket.create_connection(("127.0.0.1", p_nm.port), timeout=5)
+        t_close: threading.Thread | None = None
+        try:
+            hdrs = (
+                f"POST http://{non_model_up.host}:{non_model_up.port}/pkg/upload HTTP/1.1\r\n"
+                f"Host: {non_model_up.host}:{non_model_up.port}\r\n"
+                f"Content-Length: {len(nm_body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(hdrs)
+            self.assertTrue(reading_body.wait(timeout=5))
+
+            t_close = threading.Thread(target=p_nm.close, daemon=True)
+            t_close.start()
+            self.assertTrue(in_unreg.wait(timeout=5))
+
+            sock.sendall(nm_body)
+            raw_resp = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw_resp += chunk
+        finally:
+            sock.close()
+            release_unreg.set()
+            if t_close is not None:
+                t_close.join(timeout=5)
+
+        self.assertIn(b" 503 ", raw_resp)
+        self.assertIn(b"proxy_closing", raw_resp)
+        self.assertEqual(len(non_model_up.requests), 1)
 
 
 if __name__ == "__main__":

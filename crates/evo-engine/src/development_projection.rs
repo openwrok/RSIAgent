@@ -764,22 +764,26 @@ async fn load_bundles(
     ctx: &Context,
     c: &ConfigControl,
     request: &DevelopmentRunRequest,
-) -> Result<ConfigBundles> {
+) -> Result<Box<ConfigBundles>> {
     c.bind(request)?;
-    require_live_sources(s, ctx, &c.record.source_ids, request.revoke_watermark).await?;
-    let (request_fact_id, practice_closure) = require_request_fact(s, ctx, c, request).await?;
+    crate::boxed(|| require_live_sources(s, ctx, &c.record.source_ids, request.revoke_watermark))
+        .await?;
+    let (request_fact_id, practice_closure) =
+        crate::boxed(|| require_request_fact(s, ctx, c, request)).await?;
     let mut records = Vec::with_capacity(2);
     for digest in [
         &request.parent_bundle_digest,
         &request.candidate_bundle_digest,
     ] {
-        let record = crate::compiler::verify_current_bundle_in_session(
-            s,
-            ctx,
-            digest,
-            &request.environment_digest,
-            request.revoke_watermark,
-        )
+        let record = crate::boxed(|| {
+            crate::compiler::verify_current_bundle_in_session(
+                s,
+                ctx,
+                digest,
+                &request.environment_digest,
+                request.revoke_watermark,
+            )
+        })
         .await
         .map_err(|error| match error {
             Error::NotFound | Error::Invalid(_) | Error::Conflict(_) => projection_mismatch(),
@@ -803,12 +807,12 @@ async fn load_bundles(
     }
     let candidate = records.pop().ok_or(Error::Internal)?;
     let parent = records.pop().ok_or(Error::Internal)?;
-    Ok(ConfigBundles {
+    Ok(Box::new(ConfigBundles {
         parent,
         candidate,
         request_fact_id,
         practice_closure,
-    })
+    }))
 }
 
 fn freeze_request(
@@ -818,7 +822,7 @@ fn freeze_request(
     task: &ConfigProjectionTaskV1,
     case: &GeneratedConfigCase,
     side: DevelopmentSide,
-) -> Result<ConfigProjectionExecutionRequestV1> {
+) -> Result<Box<ConfigProjectionExecutionRequestV1>> {
     let record = match side {
         DevelopmentSide::Parent => &bundles.parent,
         DevelopmentSide::Candidate => &bundles.candidate,
@@ -839,7 +843,7 @@ fn freeze_request(
             })
         })
         .collect();
-    Ok(ConfigProjectionExecutionRequestV1 {
+    Ok(Box::new(ConfigProjectionExecutionRequestV1 {
         schema_version: CONFIG_PROJECTION_REQUEST_SCHEMA.into(),
         control_id: c.record.id.clone(),
         control_digest: c.digest.clone(),
@@ -856,7 +860,7 @@ fn freeze_request(
             "layers":case.layer_count().names(), "key_type":case.key_type().registration(),
             "query_segments":case.query_segments(), "files":files}),
         source_ids: c.record.source_ids.clone(),
-    })
+    }))
 }
 
 fn execute_frozen(
@@ -1090,7 +1094,7 @@ pub async fn read_config_projection_execution_receipt_in_session(
 
 struct ConfigSide {
     receipt: ConfigProjectionExecutionReceiptV1,
-    frozen: ConfigProjectionExecutionRequestV1,
+    frozen: Box<ConfigProjectionExecutionRequestV1>,
     score: u32,
 }
 
@@ -1105,7 +1109,7 @@ async fn verify_side(
 ) -> Result<ConfigSide> {
     let (task, case) = task_case;
     let id = config_projection_execution_receipt_id(&request.request_id, &task.task_id, side)?;
-    let receipt = need_config_execution(s, ctx, &id).await?;
+    let receipt = crate::boxed(|| need_config_execution(s, ctx, &id)).await?;
     let base = &receipt.execution;
     let frozen = freeze_request(c, request, bundles, task, case, side)?;
     if receipt.request_projection_digest != projection_content_digest(&frozen.projection)? {
@@ -1135,11 +1139,10 @@ async fn verify_side(
     {
         return Err(projection_mismatch());
     }
-    let call = s
-        .budget_call(ctx, &c.record.billing_scope, &base.budget_call_id)
+    let call = crate::boxed(|| s.budget_call(ctx, &c.record.billing_scope, &base.budget_call_id))
         .await?
         .ok_or(Error::NotFound)?;
-    require_call_sources(s, ctx, c, &call, false).await?;
+    crate::boxed(|| require_call_sources(s, ctx, c, &call, false)).await?;
     if call.dispatch_id.as_deref() != Some(base.dispatch_id.as_str())
         || call.usage_record_id.as_deref() != Some(base.usage_record_id.as_str())
         || cost_state_from_call(&call)? != base.cost_state
@@ -1149,7 +1152,8 @@ async fn verify_side(
         ));
     }
     let output: DevelopmentExecutionOutputV1 =
-        need_record(s, ctx, EXECUTION_OUTPUT_KIND, &base.output_artifact_id).await?;
+        crate::boxed(|| need_record(s, ctx, EXECUTION_OUTPUT_KIND, &base.output_artifact_id))
+            .await?;
     validate_output_artifact(base, &output)?;
     // Re-execute independently of the persisted output, outer hashes and score DTO.
     if execute_frozen(case, &frozen)? != output.output_utf8 {
@@ -1422,13 +1426,17 @@ async fn execute_side(
     let frozen = freeze_request(c, request, bundles, task, case, side)?;
     let receipt_id =
         config_projection_execution_receipt_id(&request.request_id, &task.task_id, side)?;
-    let mut s = store.session().await?;
-    if get_record::<serde_json::Value>(&mut s, ctx, EXECUTION_RECEIPT_KIND, &receipt_id)
-        .await?
-        .is_some()
+    let mut s = crate::boxed(|| store.session()).await?;
+    if crate::boxed(|| {
+        get_record::<serde_json::Value>(&mut s, ctx, EXECUTION_RECEIPT_KIND, &receipt_id)
+    })
+    .await?
+    .is_some()
     {
-        let current = load_bundles(&mut s, ctx, c, request).await?;
-        let verified = verify_side(&mut s, ctx, c, request, &current, (task, case), side).await?;
+        let current = crate::boxed(|| load_bundles(&mut s, ctx, c, request)).await?;
+        let verified =
+            crate::boxed(|| verify_side(&mut s, ctx, c, request, &current, (task, case), side))
+                .await?;
         s.commit().await?;
         return Ok(verified.receipt);
     }
@@ -1452,12 +1460,11 @@ async fn execute_side(
         lease_until: now.checked_add(lease_seconds).ok_or(Error::Internal)?,
         now,
     };
-    let current = load_bundles(&mut s, ctx, c, request).await?;
+    let current = crate::boxed(|| load_bundles(&mut s, ctx, c, request)).await?;
     if fingerprint(&freeze_request(c, request, &current, task, case, side)?)? != request_digest {
         return Err(projection_mismatch());
     }
-    let new_call = s
-        .budget_call(ctx, &c.record.billing_scope, &call_id)
+    let new_call = crate::boxed(|| s.budget_call(ctx, &c.record.billing_scope, &call_id))
         .await?
         .is_none();
     let attribution = StagePlanAttribution::Control(StagePlanControlSelector {
@@ -1465,21 +1472,22 @@ async fn execute_side(
         namespace: ctx.namespace().into(),
         control_id: c.record.id.clone(),
     });
-    let call = match s
-        .reserve_budget_call_with_stage_plan_typed(
+    let call = match crate::boxed(|| {
+        s.reserve_budget_call_with_stage_plan_typed(
             ctx,
             &reservation,
             &c.record.source_ids,
             &attribution,
         )
-        .await?
+    })
+    .await?
     {
         Ok(call) => call,
         Err(refusal) => {
             if let evo_storage::budget::BudgetPreDispatchRefusal::StagePlan { kind, .. } = &refusal
             {
                 drop(s);
-                let mut events = store.session().await?;
+                let mut events = crate::boxed(|| store.session()).await?;
                 events
                     .append_stage_plan_refusal(
                         ctx,
@@ -1496,7 +1504,7 @@ async fn execute_side(
         }
     };
     // Official reserve has checked root, actor, fixed id and this exact artifact.
-    require_call_sources(&mut s, ctx, c, &call, new_call).await?;
+    crate::boxed(|| require_call_sources(&mut s, ctx, c, &call, new_call)).await?;
     s.commit().await?;
     let fence = BudgetCallFence {
         billing_scope: call.billing_scope.clone(),
@@ -1516,13 +1524,14 @@ async fn execute_side(
         Ok(output) => output,
         Err(error) => {
             if call.state == BudgetCallState::Reserved {
-                store
-                    .release_undispatched_budget_call(
+                crate::boxed(|| {
+                    store.release_undispatched_budget_call(
                         ctx,
                         &fence,
                         "development_pre_dispatch_v1.target_execution_failed",
                     )
-                    .await?;
+                })
+                .await?;
             }
             return Err(error);
         }
@@ -1532,17 +1541,17 @@ async fn execute_side(
         call.state,
         BudgetCallState::Reserved | BudgetCallState::Dispatched
     ) {
-        let mut s = store.session().await?;
-        let gate = async {
-            let current = load_bundles(&mut s, ctx, c, request).await?;
+        let mut s = crate::boxed(|| store.session()).await?;
+        let gate = crate::boxed(|| async {
+            let current = crate::boxed(|| load_bundles(&mut s, ctx, c, request)).await?;
             if fingerprint(&freeze_request(c, request, &current, task, case, side)?)?
                 != request_digest
             {
                 return Err(projection_mismatch());
             }
-            require_call_sources(&mut s, ctx, c, &call, false).await?;
+            crate::boxed(|| require_call_sources(&mut s, ctx, c, &call, false)).await?;
             Ok(())
-        }
+        })
         .await;
         if let Err(error) = gate {
             if call.state == BudgetCallState::Reserved
@@ -1551,17 +1560,19 @@ async fn execute_side(
                     Error::Forbidden | Error::Conflict(_) | Error::NotFound
                 )
             {
-                s.release_undispatched_budget_call(
-                    ctx,
-                    &fence,
-                    "development_pre_dispatch_v1.compiler_inputs_changed",
-                )
+                crate::boxed(|| {
+                    s.release_undispatched_budget_call(
+                        ctx,
+                        &fence,
+                        "development_pre_dispatch_v1.compiler_inputs_changed",
+                    )
+                })
                 .await?;
                 s.commit().await?;
             }
             return Err(error);
         }
-        let decision = match s.begin_budget_dispatch_typed(ctx, &fence).await? {
+        let decision = match crate::boxed(|| s.begin_budget_dispatch_typed(ctx, &fence)).await? {
             Ok(decision) => decision,
             Err(refusal) => {
                 if call.state == BudgetCallState::Reserved
@@ -1625,18 +1636,19 @@ async fn execute_side(
             usage_record_id: execution_usage_record_id(&request.request_id, &task.task_id, side)?,
             output_digest: Some(output_digest.clone()),
         };
-        store
-            .settle_registered_execution_call(ctx, &fence, &charge, &settlement)
+        crate::boxed(|| store.settle_registered_execution_call(ctx, &fence, &charge, &settlement))
             .await?;
     }
-    let mut s = store.session().await?;
-    require_live_sources(&mut s, ctx, &c.record.source_ids, request.revoke_watermark).await?;
-    let call = s
-        .budget_call(ctx, &c.record.billing_scope, &call_id)
+    let mut s = crate::boxed(|| store.session()).await?;
+    crate::boxed(|| {
+        require_live_sources(&mut s, ctx, &c.record.source_ids, request.revoke_watermark)
+    })
+    .await?;
+    let call = crate::boxed(|| s.budget_call(ctx, &c.record.billing_scope, &call_id))
         .await?
         .ok_or(Error::NotFound)?;
     let fact = validate_call(ctx, c, &call, &frozen, &output_digest)?;
-    require_call_sources(&mut s, ctx, c, &call, false).await?;
+    crate::boxed(|| require_call_sources(&mut s, ctx, c, &call, false)).await?;
     let output = DevelopmentExecutionOutputV1 {
         schema_version: DEVELOPMENT_EXECUTION_OUTPUT_SCHEMA.into(),
         id: execution_output_id(&request.request_id, &task.task_id, side)?,
@@ -1679,27 +1691,32 @@ async fn execute_side(
             issued_at_unix_seconds: now,
         },
     };
-    if let Some(existing) =
+    if let Some(existing) = crate::boxed(|| {
         get_record::<DevelopmentExecutionOutputV1>(&mut s, ctx, EXECUTION_OUTPUT_KIND, &output.id)
-            .await?
+    })
+    .await?
         && fingerprint(&existing)? != fingerprint(&output)?
     {
         return Err(Error::Conflict(
             "execution output id reused with different bytes".into(),
         ));
     }
-    let output_id = put_record(&mut s, ctx, EXECUTION_OUTPUT_KIND, &output.id, &output).await?;
-    let receipt_id = put_record(
-        &mut s,
-        ctx,
-        EXECUTION_RECEIPT_KIND,
-        &receipt.execution.receipt_id,
-        &receipt,
-    )
+    let output_id =
+        crate::boxed(|| put_record(&mut s, ctx, EXECUTION_OUTPUT_KIND, &output.id, &output))
+            .await?;
+    let receipt_id = crate::boxed(|| {
+        put_record(
+            &mut s,
+            ctx,
+            EXECUTION_RECEIPT_KIND,
+            &receipt.execution.receipt_id,
+            &receipt,
+        )
+    })
     .await?;
     for source in &c.record.source_ids {
         for id in [&output_id, &receipt_id] {
-            s.put_edge(ctx, "artifact", id, "run", source).await?;
+            crate::boxed(|| s.put_edge(ctx, "artifact", id, "run", source)).await?;
         }
     }
     for target in [
@@ -1710,14 +1727,15 @@ async fn execute_side(
         bundles.parent.id.clone(),
         bundles.candidate.id.clone(),
     ] {
-        s.put_edge(ctx, "artifact", &receipt_id, "artifact", &target)
-            .await?;
+        crate::boxed(|| s.put_edge(ctx, "artifact", &receipt_id, "artifact", &target)).await?;
     }
-    s.audit(
-        ctx,
-        "development.execution_receipt.issue",
-        &receipt.execution.receipt_id,
-    )
+    crate::boxed(|| {
+        s.audit(
+            ctx,
+            "development.execution_receipt.issue",
+            &receipt.execution.receipt_id,
+        )
+    })
     .await?;
     s.commit().await?;
     Ok(receipt)
@@ -1734,32 +1752,36 @@ async fn issue_grader(
     if c.record.grader_actor != ctx.actor() || ctx.role() != Role::Evaluator {
         return Err(Error::Forbidden);
     }
-    let mut s = store.session().await?;
-    let bundles = load_bundles(&mut s, ctx, c, request).await?;
+    let mut s = crate::boxed(|| store.session()).await?;
+    let bundles = crate::boxed(|| load_bundles(&mut s, ctx, c, request)).await?;
     let (task, case) = c.task(task_id)?;
-    let parent = verify_side(
-        &mut s,
-        ctx,
-        c,
-        request,
-        &bundles,
-        (task, case),
-        DevelopmentSide::Parent,
-    )
+    let parent = crate::boxed(|| {
+        verify_side(
+            &mut s,
+            ctx,
+            c,
+            request,
+            &bundles,
+            (task, case),
+            DevelopmentSide::Parent,
+        )
+    })
     .await?;
-    let candidate = verify_side(
-        &mut s,
-        ctx,
-        c,
-        request,
-        &bundles,
-        (task, case),
-        DevelopmentSide::Candidate,
-    )
+    let candidate = crate::boxed(|| {
+        verify_side(
+            &mut s,
+            ctx,
+            c,
+            request,
+            &bundles,
+            (task, case),
+            DevelopmentSide::Candidate,
+        )
+    })
     .await?;
     let id = grader_receipt_id(&request.request_id, task_id)?;
     let existing: Option<DevelopmentGraderReceiptV1> =
-        get_record(&mut s, ctx, GRADER_RECEIPT_KIND, &id).await?;
+        crate::boxed(|| get_record(&mut s, ctx, GRADER_RECEIPT_KIND, &id)).await?;
     let receipt = grader_for_pair(
         c,
         request,
@@ -1777,16 +1799,18 @@ async fn issue_grader(
             ));
         }
     } else {
-        let stored = put_record(
-            &mut s,
-            ctx,
-            GRADER_RECEIPT_KIND,
-            &receipt.receipt_id,
-            &receipt,
-        )
+        let stored = crate::boxed(|| {
+            put_record(
+                &mut s,
+                ctx,
+                GRADER_RECEIPT_KIND,
+                &receipt.receipt_id,
+                &receipt,
+            )
+        })
         .await?;
         for source in &c.record.source_ids {
-            s.put_edge(ctx, "artifact", &stored, "run", source).await?;
+            crate::boxed(|| s.put_edge(ctx, "artifact", &stored, "run", source)).await?;
         }
         for target in [
             storage_id(EXECUTION_RECEIPT_KIND, &parent.receipt.execution.receipt_id)?,
@@ -1796,10 +1820,9 @@ async fn issue_grader(
             )?,
             storage_id(CONTROL_KIND, &c.record.id)?,
         ] {
-            s.put_edge(ctx, "artifact", &stored, "artifact", &target)
-                .await?;
+            crate::boxed(|| s.put_edge(ctx, "artifact", &stored, "artifact", &target)).await?;
         }
-        s.audit(ctx, "development.grader_receipt.issue", &receipt.receipt_id)
+        crate::boxed(|| s.audit(ctx, "development.grader_receipt.issue", &receipt.receipt_id))
             .await?;
     }
     s.commit().await?;
@@ -1959,10 +1982,13 @@ impl DevRunner for ConfigProjectionDevelopmentRunner {
 
     async fn run(&self, request: DevelopmentRunRequest) -> Result<DevelopmentRunReport> {
         validate_development_request(&request)?;
-        let (c, root) = self.control().await?;
-        let mut s = self.store.session().await?;
-        let bundles = load_bundles(&mut s, &self.executor, &c, &request).await?;
-        reject_legacy_request_in_session(&mut s, &self.executor, &c, &request, &bundles).await?;
+        let (c, root) = crate::boxed(|| self.control()).await?;
+        let mut s = crate::boxed(|| self.store.session()).await?;
+        let bundles = crate::boxed(|| load_bundles(&mut s, &self.executor, &c, &request)).await?;
+        crate::boxed(|| {
+            reject_legacy_request_in_session(&mut s, &self.executor, &c, &request, &bundles)
+        })
+        .await?;
         s.commit().await?;
         let mut results = Vec::with_capacity(c.record.tasks.len());
         let mut executions = BTreeSet::new();
@@ -1973,32 +1999,31 @@ impl DevRunner for ConfigProjectionDevelopmentRunner {
             for side in [DevelopmentSide::Parent, DevelopmentSide::Candidate] {
                 // Both issuers are boxed: unoptimized builds otherwise keep their
                 // large futures on every polling caller's stack.
-                let receipt = Box::pin(execute_side(
-                    &self.store,
-                    &self.executor,
-                    &c,
-                    &root,
-                    &request,
-                    &bundles,
-                    task,
-                    case,
-                    side,
-                    self.lease_seconds,
-                    self.now()?,
-                ))
+                let now = self.now()?;
+                let receipt = crate::boxed(|| {
+                    execute_side(
+                        &self.store,
+                        &self.executor,
+                        &c,
+                        &root,
+                        &request,
+                        &bundles,
+                        task,
+                        case,
+                        side,
+                        self.lease_seconds,
+                        now,
+                    )
+                })
                 .await?;
                 executions.insert(receipt.execution.receipt_id);
                 calls.insert(receipt.execution.budget_call_id);
                 usages.insert(receipt.execution.usage_record_id);
             }
-            let grader = Box::pin(issue_grader(
-                &self.grader,
-                &self.store,
-                &c,
-                &request,
-                &task.task_id,
-                self.now()?,
-            ))
+            let now = self.now()?;
+            let grader = crate::boxed(|| {
+                issue_grader(&self.grader, &self.store, &c, &request, &task.task_id, now)
+            })
             .await?;
             graders.insert(grader.receipt_id.clone());
             results.push(PairedTaskResult {
@@ -2028,7 +2053,7 @@ impl DevRunner for ConfigProjectionDevelopmentRunner {
             executor_actor: self.executor.actor().into(),
             issued_at_unix_seconds: self.now()?,
         };
-        let mut s = self.store.session().await?;
+        let mut s = crate::boxed(|| self.store.session()).await?;
         let report = DevelopmentRunReport {
             request_id: request.request_id.clone(),
             manifest_digest: request.manifest.digest.clone(),
@@ -2041,16 +2066,19 @@ impl DevRunner for ConfigProjectionDevelopmentRunner {
             usage_record_ids: usages.into_iter().collect(),
             provenance: DevelopmentExecutionProvenance::RegisteredPureFunction,
         };
-        if let Some(existing) =
+        if let Some(existing) = crate::boxed(|| {
             get_record::<DevelopmentRunReceiptV1>(&mut s, &self.executor, RUN_RECEIPT_KIND, &run.id)
-                .await?
+        })
+        .await?
         {
-            require_live_sources(
-                &mut s,
-                &self.executor,
-                &c.record.source_ids,
-                request.revoke_watermark,
-            )
+            crate::boxed(|| {
+                require_live_sources(
+                    &mut s,
+                    &self.executor,
+                    &c.record.source_ids,
+                    request.revoke_watermark,
+                )
+            })
             .await?;
             run.issued_at_unix_seconds = existing.issued_at_unix_seconds;
             if fingerprint(&existing)? != fingerprint(&run)? {
@@ -2059,34 +2087,30 @@ impl DevRunner for ConfigProjectionDevelopmentRunner {
                 ));
             }
         } else {
-            load_bundles(&mut s, &self.executor, &c, &request).await?;
-            let stored =
-                put_record(&mut s, &self.executor, RUN_RECEIPT_KIND, &run.id, &run).await?;
+            crate::boxed(|| load_bundles(&mut s, &self.executor, &c, &request)).await?;
+            let stored = crate::boxed(|| {
+                put_record(&mut s, &self.executor, RUN_RECEIPT_KIND, &run.id, &run)
+            })
+            .await?;
             for source in &c.record.source_ids {
-                s.put_edge(&self.executor, "artifact", &stored, "run", source)
+                crate::boxed(|| s.put_edge(&self.executor, "artifact", &stored, "run", source))
                     .await?;
             }
             for id in &run.execution_receipt_ids {
-                s.put_edge(
-                    &self.executor,
-                    "artifact",
-                    &stored,
-                    "artifact",
-                    &storage_id(EXECUTION_RECEIPT_KIND, id)?,
-                )
+                let target = storage_id(EXECUTION_RECEIPT_KIND, id)?;
+                crate::boxed(|| {
+                    s.put_edge(&self.executor, "artifact", &stored, "artifact", &target)
+                })
                 .await?;
             }
             for id in &run.grader_receipt_ids {
-                s.put_edge(
-                    &self.executor,
-                    "artifact",
-                    &stored,
-                    "artifact",
-                    &storage_id(GRADER_RECEIPT_KIND, id)?,
-                )
+                let target = storage_id(GRADER_RECEIPT_KIND, id)?;
+                crate::boxed(|| {
+                    s.put_edge(&self.executor, "artifact", &stored, "artifact", &target)
+                })
                 .await?;
             }
-            s.audit(&self.executor, "development.run_receipt.issue", &run.id)
+            crate::boxed(|| s.audit(&self.executor, "development.run_receipt.issue", &run.id))
                 .await?;
         }
         s.commit().await?;
