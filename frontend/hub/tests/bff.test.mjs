@@ -7,7 +7,7 @@ import { connect, createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CREDENTIAL_VARIABLES, FLAGS, LIMITS, VIEWS, createBff, parseArgs, readObserverToken, startBff } from '../bff.mjs';
+import { CREDENTIAL_VARIABLES, FLAGS, H1_VIEWS, LIMITS, StartupError, VIEWS, createBff, parseArgs, readObserverToken, startBff } from '../bff.mjs';
 import { RESPONSES, startMockServe } from './mock-serve.mjs';
 import { check, responseSchema } from './schema-check.mjs';
 
@@ -85,13 +85,17 @@ const assertSecurity = (answer) => {
   assert.equal(answer.headers['access-control-allow-origin'], undefined);
 };
 
-test('the view list is the twelve H-1 names', () => {
-  assert.equal(VIEWS.length, 12);
-  assert.deepEqual([...VIEWS].sort(), Object.keys(RESPONSES).sort());
-  assert.ok(VIEWS.includes('view.candidates.pending'));
-  assert.ok(!VIEWS.includes('view.findings.list'));
+test('the view list is the twelve H-1 names plus view.findings.list for H-3', () => {
   const frozen = JSON.parse(readFileSync(new URL('../../../docs/phase2/norms/n7-views-findings/views.json', import.meta.url)));
-  assert.deepEqual([...VIEWS].sort(), frozen.views.filter((v) => v.wired_stage !== 'H-3').map((v) => v.name).sort());
+  assert.equal(H1_VIEWS.length, 12);
+  assert.ok(H1_VIEWS.includes('view.candidates.pending'));
+  assert.ok(!H1_VIEWS.includes('view.findings.list'));
+  assert.deepEqual([...H1_VIEWS].sort(), frozen.views.filter((v) => v.wired_stage !== 'H-3').map((v) => v.name).sort());
+
+  assert.equal(VIEWS.length, 13);
+  assert.deepEqual([...VIEWS].sort(), Object.keys(RESPONSES).sort());
+  assert.ok(VIEWS.includes('view.findings.list'));
+  assert.deepEqual([...VIEWS].sort(), frozen.views.map((v) => v.name).sort());
 });
 
 test('mock responses match the frozen response schemas', () => {
@@ -100,8 +104,29 @@ test('mock responses match the frozen response schemas', () => {
     assert.deepEqual(check(responseSchema(view), RESPONSES[view]), [], view);
     checked += 1;
   }
-  assert.equal(checked, 12);
+  assert.equal(checked, 13);
   assert.notDeepEqual(check(responseSchema('view.skills.list'), { items: [{ id: 'x' }], next_cursor: null, as_of_ms: 0 }), []);
+  // Conditional rules in view.findings.list.response (allOf + if/then/else).
+  const badAck = {
+    items: [{
+      finding_key: 'a'.repeat(32), kind: 'budget_low', severity: 'warn', subject_id: 's',
+      occurrence: 'o', summary: 'x', since_ms: null, acked: true, ack: null,
+    }],
+    next_cursor: null,
+    as_of_ms: 1,
+    truncated_kinds: [],
+  };
+  assert.notDeepEqual(check(responseSchema('view.findings.list'), badAck), []);
+  const badSkillsLevel = {
+    items: [{
+      finding_key: 'a'.repeat(32), kind: 'capacity_near_limit', severity: 'warn', subject_id: 'skills:instance',
+      occurrence: 'skills:instance:2026-12#critical', summary: 'x', since_ms: null, acked: false, ack: null,
+    }],
+    next_cursor: null,
+    as_of_ms: 1,
+    truncated_kinds: [],
+  };
+  assert.notDeepEqual(check(responseSchema('view.findings.list'), badSkillsLevel), []);
 });
 
 test('candidate diff, skill search and job list schemas accept and refuse', () => {
@@ -282,9 +307,10 @@ test('the checks run in order: host, fetch site, origin, route, size', async (t)
 test('step 4: only the four route groups exist', async (t) => {
   const { mock, bff } = await setup(t);
   const missing = [
-    '/api', '/api/health/', '/api/health?x=1', '/api/view/', '/api/view/view.findings.list', '/api/view/source.revoke',
+    '/api', '/api/health/', '/api/health?x=1', '/api/view/', '/api/view/view.unknown', '/api/view/findings.ack',
+    '/api/view/source.revoke',
     '/api/view/view.jobs.list/..', '/api/view/view%2ejobs.list', '/api/commands', '/api/commands/render/', '/v1/health',
-    '/v2/health', '/v1/manage/view.jobs.list', '/healthz', '/static', '/static/', '/favicon.ico',
+    '/v2/health', '/v1/manage/view.jobs.list', '/v1/manage/findings.ack', '/healthz', '/static', '/static/', '/favicon.ico',
     `http://${bff.authority}/api/health`,
   ];
   for (const path of missing) {
@@ -294,12 +320,70 @@ test('step 4: only the four route groups exist', async (t) => {
     assertSecurity(answer);
     assert.equal((await send(bff, { path })).status, 404, path);
   }
-  for (const [method, path] of [['POST', '/'], ['POST', '/static/app.mjs'], ['POST', '/api/health'], ['GET', '/api/view/view.jobs.list'], ['GET', '/api/commands/render'], ['PUT', '/api/view/view.jobs.list'], ['DELETE', '/api/health'], ['OPTIONS', '/api/view/view.jobs.list'], ['HEAD', '/api/health']]) {
+  for (const [method, path] of [['POST', '/'], ['POST', '/static/app.mjs'], ['POST', '/api/health'], ['GET', '/api/view/view.jobs.list'], ['GET', '/api/view/view.findings.list'], ['GET', '/api/commands/render'], ['PUT', '/api/view/view.jobs.list'], ['DELETE', '/api/health'], ['OPTIONS', '/api/view/view.jobs.list'], ['HEAD', '/api/health']]) {
     const answer = await send(bff, { method, path });
     assert.equal(answer.status, 405, `${method} ${path}`);
     assertSecurity(answer);
   }
   assert.equal(mock.requests.length, 0);
+});
+
+test('H-1 view whitelist excludes view.findings.list while H-3 forwards it', async (t) => {
+  const h1 = await setup(t, { options: { views: H1_VIEWS } });
+  const refused = await send(h1.bff, { method: 'POST', path: '/api/view/view.findings.list', body: '{}' });
+  assert.equal(refused.status, 404);
+  assert.equal(refused.body.length, 0);
+  assertSecurity(refused);
+  assert.equal(h1.mock.requests.length, 0);
+
+  const h3 = await setup(t);
+  const allowed = await send(h3.bff, { method: 'POST', path: '/api/view/view.findings.list', body: JSON.stringify({ include_acked: false }) });
+  assert.equal(allowed.status, 200);
+  assert.deepEqual(JSON.parse(allowed.text), RESPONSES['view.findings.list']);
+  assertSecurity(allowed);
+  assert.deepEqual(h3.mock.requests.map((r) => `${r.method} ${r.url}`), ['POST /v1/manage/view.findings.list']);
+  assert.equal(h3.mock.requests[0].headers.authorization, `Bearer ${TOKEN}`);
+});
+
+test('createBff/startBff refuse unknown or write view names and freeze the whitelist', async (t) => {
+  const dir = scratch(t);
+  writeFileSync(join(dir, 'token'), TOKEN, { mode: 0o600 });
+  const mock = await startMockServe({ token: TOKEN });
+  t.after(() => mock.close());
+  const argv = ['--listen', '127.0.0.1:0', '--rsia-url', mock.url, '--observer-token-file', join(dir, 'token')];
+  for (const badViews of [
+    ['findings.ack'],
+    ['view.jobs.list', 'release.approve'],
+    ['view.nonexistent'],
+    [''],
+    [123],
+    'view.jobs.list',
+  ]) {
+    assert.throws(
+      () => createBff({
+        listen: { host: '127.0.0.1', port: 0 },
+        upstream: { host: '127.0.0.1', port: 7788 },
+        config: { rsiaUrl: mock.url, namespace: 'default', formal: null },
+        token: TOKEN,
+        staticDir: dir,
+        views: badViews,
+      }),
+      (err) => err instanceof StartupError && err.code === 'bff_invalid_arguments',
+      String(badViews),
+    );
+    await assert.rejects(
+      () => startBff(argv, {}, { allowPortZero: true, views: badViews }),
+      (err) => err instanceof StartupError && err.code === 'bff_invalid_arguments',
+      String(badViews),
+    );
+  }
+  const mutable = ['view.jobs.list'];
+  const bff = await startBff(argv, {}, { allowPortZero: true, views: mutable });
+  t.after(() => bff.close());
+  mutable.push('findings.ack', 'view.findings.list');
+  assert.equal((await send(bff, { method: 'POST', path: '/api/view/findings.ack', body: '{}' })).status, 404);
+  assert.equal((await send(bff, { method: 'POST', path: '/api/view/view.findings.list', body: '{}' })).status, 404);
+  assert.equal((await send(bff, { method: 'POST', path: '/api/view/view.jobs.list', body: '{}' })).status, 200);
 });
 
 test('step 5: bodies over 16 KiB, and over 72 KiB for render, are refused', async (t) => {
