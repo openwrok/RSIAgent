@@ -8,8 +8,8 @@ use evo_core::Result;
 use evo_core::capacity::CapacityItem;
 use serde::Deserialize;
 use serde_json::Value;
-use sqlx::{Row, Sqlite, Transaction};
-use std::collections::{BTreeMap, BTreeSet};
+use sqlx::{Row, Sqlite, Transaction, sqlite::SqliteRow};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 fn digest(value: &Value) -> bool {
     value.as_str().is_some_and(|s| {
@@ -19,16 +19,8 @@ fn digest(value: &Value) -> bool {
     })
 }
 
-/// A tag or cleanup event alone cannot free content capacity. The persisted
-/// cleanup must have reached this exact node and completed under its tombstone.
-pub(crate) async fn lawfully_redacted(
-    tx: &mut Transaction<'_, Sqlite>,
-    namespace: &str,
-    kind: &str,
-    id: &str,
-    owner: &str,
-    value: &Value,
-) -> Result<bool> {
+/// The shape a lawful redaction has. Without it no cleanup history is read.
+fn redaction_shape(kind: &str, id: &str, value: &Value) -> bool {
     let fields = if kind == "replay_world" {
         [
             "schema_version",
@@ -51,61 +43,68 @@ pub(crate) async fn lawfully_redacted(
         ]
     };
     let Some(object) = value.as_object() else {
-        return Ok(false);
+        return false;
     };
-    if object.len() != fields.len()
-        || fields.iter().any(|field| !object.contains_key(*field))
-        || value["schema_version"] != "rsia.redacted.v1"
-        || !matches!(value["state"].as_str(), Some("source_revoked" | "revoked"))
-        || !digest(&value["original_digest"])
-        || !value["original_schema"].is_string()
-        || !value["metadata"].is_object()
-        || (kind != "replay_world" && value["id"].as_str() != Some(id))
-        || (kind == "replay_world" && !value["historical_transitions"].is_array())
-    {
+    object.len() == fields.len()
+        && fields.iter().all(|field| object.contains_key(*field))
+        && value["schema_version"] == "rsia.redacted.v1"
+        && matches!(value["state"].as_str(), Some("source_revoked" | "revoked"))
+        && digest(&value["original_digest"])
+        // A service run is bare content: its redaction keeps a null schema,
+        // which only a `content_redacted` event can prove below.
+        && (value["original_schema"].is_string()
+            || (kind == "artifact" && value["original_schema"].is_null()))
+        && value["metadata"].is_object()
+        && (kind == "replay_world" || value["id"].as_str() == Some(id))
+        && (kind != "replay_world" || value["historical_transitions"].is_array())
+}
+
+/// A tombstone that is well formed on its own.
+fn tombstone(raw: &str) -> Option<crate::lifecycle::RevokeTombstone> {
+    let parsed = crate::lifecycle::parse_strict_json(raw).ok()?;
+    let tombstone: crate::lifecycle::RevokeTombstone = serde_json::from_value(parsed).ok()?;
+    (tombstone.schema_version == crate::lifecycle::REVOKE_TOMBSTONE_SCHEMA
+        && matches!(tombstone.source_kind.as_str(), "run" | "artifact")
+        && !tombstone.reason.trim().is_empty()
+        && tombstone.reason.len() <= 512
+        && tombstone.created_at >= 0
+        && tombstone.watermark_seq != 0)
+        .then_some(tombstone)
+}
+
+/// Whether the completed job in `row` ran under this tombstone.
+fn under_tombstone(tombstone: &crate::lifecycle::RevokeTombstone, row: &SqliteRow) -> Result<bool> {
+    let text = |column| row.try_get::<String, _>(column).map_err(internal);
+    Ok(tombstone.id == text("source_id")?
+        && tombstone.source_kind == text("source_kind")?
+        && tombstone.watermark_seq
+            == row.try_get::<i64, _>("watermark_seq").map_err(internal)? as u64
+        && tombstone.watermark_digest == text("watermark_digest")?
+        && digest(&Value::String(tombstone.watermark_digest.clone())))
+}
+
+/// A cleanup event that reached one node, from a completed job under its
+/// tombstone.
+struct Proof {
+    event: String,
+    details: String,
+}
+
+/// Whether `proofs` show that `value` is what a cleanup left of this node.
+fn judge(
+    namespace: &str,
+    kind: &str,
+    id: &str,
+    owner: &str,
+    value: &Value,
+    proofs: &[Proof],
+) -> Result<bool> {
+    if !redaction_shape(kind, id, value) {
         return Ok(false);
     }
-    let rows = sqlx::query(
-        "SELECT j.source_kind,j.source_id,j.watermark_seq,j.watermark_digest,t.body,e.event_kind,e.details
-         FROM revoke_cleanup_jobs j
-         JOIN revoke_cleanup_frontier f ON f.namespace=j.namespace AND f.job_id=j.job_id
-         JOIN revoke_cleanup_events e ON e.namespace=f.namespace AND e.job_id=f.job_id
-              AND e.node_kind=f.node_kind AND e.node_id=f.node_id
-         JOIN objects t ON t.namespace=j.namespace AND t.kind='tombstone' AND t.id=j.source_id
-         WHERE j.namespace=? AND j.state='complete' AND f.node_kind=? AND f.node_id=? AND f.expanded=1
-           AND e.event_kind IN ('content_redacted','e16_content_redacted','world_content_redacted')",
-    ).bind(namespace).bind(kind).bind(id).fetch_all(&mut **tx).await.map_err(internal)?;
-    for row in rows {
-        let raw: String = row.try_get("body").map_err(internal)?;
-        let Ok(parsed) = crate::lifecycle::parse_strict_json(&raw) else {
-            continue;
-        };
-        let Ok(tombstone) = serde_json::from_value::<crate::lifecycle::RevokeTombstone>(parsed)
-        else {
-            continue;
-        };
-        if tombstone.schema_version != crate::lifecycle::REVOKE_TOMBSTONE_SCHEMA
-            || !matches!(tombstone.source_kind.as_str(), "run" | "artifact")
-            || tombstone.id != row.try_get::<String, _>("source_id").map_err(internal)?
-            || tombstone.source_kind != row.try_get::<String, _>("source_kind").map_err(internal)?
-            || tombstone.reason.trim().is_empty()
-            || tombstone.reason.len() > 512
-            || tombstone.created_at < 0
-            || tombstone.watermark_seq == 0
-            || tombstone.watermark_seq
-                != row.try_get::<i64, _>("watermark_seq").map_err(internal)? as u64
-            || tombstone.watermark_digest
-                != row
-                    .try_get::<String, _>("watermark_digest")
-                    .map_err(internal)?
-            || !digest(&Value::String(tombstone.watermark_digest))
-        {
-            continue;
-        }
-        let event: String = row.try_get("event_kind").map_err(internal)?;
+    for Proof { event, details } in proofs {
         if event == "content_redacted" {
-            let details: String = row.try_get("details").map_err(internal)?;
-            let details = crate::lifecycle::parse_strict_json(&details)?;
+            let details = crate::lifecycle::parse_strict_json(details)?;
             if value["original_kind"].as_str() != Some(kind)
                 || details["original_digest"] != value["original_digest"]
             {
@@ -122,8 +121,7 @@ pub(crate) async fn lawfully_redacted(
             let original_kind = value["original_schema"]
                 .as_str()
                 .and_then(crate::lifecycle::e16_schema_kind);
-            let details: String = row.try_get("details").map_err(internal)?;
-            let details = crate::lifecycle::parse_strict_json(&details)?;
+            let details = crate::lifecycle::parse_strict_json(details)?;
             if kind != "artifact"
                 || metadata.len() != 9
                 || original_kind.is_none()
@@ -156,9 +154,171 @@ pub(crate) async fn lawfully_redacted(
     Ok(false)
 }
 
+macro_rules! proving_events {
+    () => {
+        "e.event_kind IN ('content_redacted','e16_content_redacted','world_content_redacted')"
+    };
+}
+
+/// A tag or cleanup event alone cannot free content capacity. The persisted
+/// cleanup must have reached this exact node and completed under its tombstone.
+pub(crate) async fn lawfully_redacted(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    kind: &str,
+    id: &str,
+    owner: &str,
+    value: &Value,
+) -> Result<bool> {
+    if !redaction_shape(kind, id, value) {
+        return Ok(false);
+    }
+    let rows = sqlx::query(concat!(
+        "SELECT j.source_kind,j.source_id,j.watermark_seq,j.watermark_digest,t.body,e.event_kind,e.details
+         FROM revoke_cleanup_jobs j
+         JOIN revoke_cleanup_frontier f ON f.namespace=j.namespace AND f.job_id=j.job_id
+         JOIN revoke_cleanup_events e ON e.namespace=f.namespace AND e.job_id=f.job_id
+              AND e.node_kind=f.node_kind AND e.node_id=f.node_id
+         JOIN objects t ON t.namespace=j.namespace AND t.kind='tombstone' AND t.id=j.source_id
+         WHERE j.namespace=? AND j.state='complete' AND f.node_kind=? AND f.node_id=? AND f.expanded=1
+           AND ",
+        proving_events!()
+    ))
+    .bind(namespace).bind(kind).bind(id).fetch_all(&mut **tx).await.map_err(internal)?;
+    let mut proofs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let raw: String = row.try_get("body").map_err(internal)?;
+        let Some(tombstone) = tombstone(&raw) else {
+            continue;
+        };
+        if under_tombstone(&tombstone, &row)? {
+            proofs.push(Proof {
+                event: row.try_get("event_kind").map_err(internal)?,
+                details: row.try_get("details").map_err(internal)?,
+            });
+        }
+    }
+    judge(namespace, kind, id, owner, value, &proofs)
+}
+
+/// Namespace, kind and id.
+type Node = (String, String, String);
+
+/// What `lawfully_redacted` reads, for all of `nodes` together. Each completed
+/// job is checked against its tombstone once, and the events are read in one
+/// pass, so the cost does not grow with the number of nodes times events.
+async fn proofs(
+    tx: &mut Transaction<'_, Sqlite>,
+    nodes: &[&Node],
+) -> Result<HashMap<Node, Vec<Proof>>> {
+    let mut proofs = HashMap::<Node, Vec<Proof>>::new();
+    if nodes.is_empty() {
+        return Ok(proofs);
+    }
+    let rows = sqlx::query(
+        "SELECT j.namespace,j.job_id,j.source_kind,j.source_id,j.watermark_seq,j.watermark_digest,t.body
+         FROM revoke_cleanup_jobs j
+         JOIN objects t ON t.namespace=j.namespace AND t.kind='tombstone' AND t.id=j.source_id
+         WHERE j.state='complete'",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(internal)?;
+    let mut tombstones = HashMap::new();
+    let mut jobs = HashSet::new();
+    for row in rows {
+        let namespace: String = row.try_get("namespace").map_err(internal)?;
+        let source: String = row.try_get("source_id").map_err(internal)?;
+        let raw: String = row.try_get("body").map_err(internal)?;
+        let tombstone = tombstones
+            .entry((namespace.clone(), source))
+            .or_insert_with(|| tombstone(&raw));
+        if let Some(tombstone) = tombstone
+            && under_tombstone(tombstone, &row)?
+        {
+            let job: String = row.try_get("job_id").map_err(internal)?;
+            jobs.insert((namespace, job));
+        }
+    }
+    let wanted = serde_json::to_string(nodes).map_err(internal)?;
+    let rows = sqlx::query(concat!(
+        "SELECT e.namespace,e.job_id,e.node_kind,e.node_id,e.event_kind,e.details
+         FROM revoke_cleanup_events e
+         CROSS JOIN revoke_cleanup_frontier f ON f.namespace=e.namespace AND f.job_id=e.job_id
+              AND f.node_kind=e.node_kind AND f.node_id=e.node_id
+         WHERE f.expanded=1 AND ",
+        proving_events!(),
+        " AND (e.namespace,e.node_kind,e.node_id) IN
+              (SELECT value->>0,value->>1,value->>2 FROM json_each(?))"
+    ))
+    .bind(wanted)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(internal)?;
+    for row in rows {
+        let text = |column| row.try_get::<String, _>(column).map_err(internal);
+        let namespace = text("namespace")?;
+        if !jobs.contains(&(namespace.clone(), text("job_id")?)) {
+            continue;
+        }
+        proofs
+            .entry((namespace, text("node_kind")?, text("node_id")?))
+            .or_default()
+            .push(Proof {
+                event: text("event_kind")?,
+                details: text("details")?,
+            });
+    }
+    Ok(proofs)
+}
+
+macro_rules! schema {
+    () => {
+        "(CASE WHEN json_extract(body,'$.schema_version')='rsia.redacted.v1' \
+         THEN json_extract(body,'$.original_schema') ELSE json_extract(body,'$.schema_version') END)"
+    };
+}
+macro_rules! marker {
+    () => {
+        "json_extract(body,'$.schema_version') IS 'rsia.redacted.v1'"
+    };
+}
 /// The schema a row was written under, also after its content was redacted.
-const SCHEMA: &str = "(CASE WHEN json_extract(body,'$.schema_version')='rsia.redacted.v1' \
-     THEN json_extract(body,'$.original_schema') ELSE json_extract(body,'$.schema_version') END)";
+const SCHEMA: &str = schema!();
+
+// Each predicate and column is repeated verbatim in the capacity indexes of the
+// migration: SQLite uses a partial index only for the same expressions.
+const MARKER: &str = marker!();
+/// A skill-index row that is a staged package.
+const STAGED: &str = concat!(schema!(), " IS 'rsia.e16.staged_asset.v1'");
+/// A redacted service run keeps no `source`. A marked artifact keeps a run slot
+/// unless it has every redaction field and names the `rsia.` schema it replaced;
+/// a lawful cleanup is what frees the rest.
+const RUN_PREDICATE: &str = concat!(
+    "kind='run' OR (kind='artifact' AND ((json_extract(body,'$.schema_version') IS NULL \
+     AND json_extract(body,'$.source')='trusted_host_snapshot') OR (",
+    marker!(),
+    " AND (json_extract(body,'$.source')='trusted_host_snapshot' OR \
+     json_type(body,'$.original_schema') IS NOT 'text' \
+     OR substr(json_extract(body,'$.original_schema'),1,5) IS NOT 'rsia.' \
+     OR json_extract(body,'$.state') IS NULL OR json_extract(body,'$.original_kind') IS NULL \
+     OR json_extract(body,'$.original_digest') IS NULL OR json_extract(body,'$.metadata') IS NULL))))"
+);
+const EVENT_PREDICATE: &str = concat!(
+    "kind='event' OR (kind='artifact' AND ",
+    schema!(),
+    " IN ('rsia.e16.import_result.v1','rsia.e16.import_result.v2','rsia.e16.import_result.v3'))"
+);
+const SKILL_PREDICATE: &str = concat!(
+    "(kind='candidate' AND (json_extract(body,'$.proposal.kind')='skill' \
+     OR json_extract(body,'$.schema_version')='rsia.redacted.v1')) OR (kind='artifact' AND ",
+    schema!(),
+    " IN ('rsia.release_candidate.v1','rsia.release_candidate.v2')) \
+     OR (kind='artifact' AND ",
+    schema!(),
+    "='rsia.e16.staged_asset.v1' AND COALESCE(json_extract(body,'$.metadata.payload.package_kind'),\
+     json_extract(body,'$.payload.package_kind'))='skill')"
+);
 /// The record kind of a typed envelope, also after its content was redacted.
 const RECORD_KIND: &str =
     "COALESCE(json_extract(body,'$.metadata.record_kind'),json_extract(body,'$.record_kind'))";
@@ -186,6 +346,46 @@ impl Occupant {
     }
 }
 
+/// The occupant each stored row is, in order, or `None` once a lawful cleanup
+/// redacted it.
+async fn occupy(
+    tx: &mut Transaction<'_, Sqlite>,
+    rows: &[SqliteRow],
+) -> Result<Vec<Option<Occupant>>> {
+    let mut parsed = Vec::with_capacity(rows.len());
+    for row in rows {
+        let text = |column| row.try_get::<String, _>(column).map_err(internal);
+        let node = (text("namespace")?, text("kind")?, text("id")?);
+        let value = crate::lifecycle::parse_strict_json(&text("body")?).ok();
+        parsed.push((node, text("owner")?, value));
+    }
+    let redactions: Vec<&Node> = parsed
+        .iter()
+        .filter(|((_, kind, id), _, value)| {
+            value.as_ref().is_some_and(|v| redaction_shape(kind, id, v))
+        })
+        .map(|(node, ..)| node)
+        .collect();
+    let proofs = proofs(tx, &redactions).await?;
+    let mut occupants = Vec::with_capacity(parsed.len());
+    for (node, owner, value) in parsed {
+        if let Some(value) = &value
+            && let Some(proofs) = proofs.get(&node)
+            && judge(&node.0, &node.1, &node.2, &owner, value, proofs)?
+        {
+            occupants.push(None);
+            continue;
+        }
+        let (namespace, _, id) = node;
+        occupants.push(Some(Occupant {
+            namespace,
+            id,
+            value,
+        }));
+    }
+    Ok(occupants)
+}
+
 /// Every row `filter` selects occupies capacity until a lawful cleanup has
 /// redacted it. Only the selected rows are read and parsed.
 async fn occupants(tx: &mut Transaction<'_, Sqlite>, filter: &str) -> Result<Vec<Occupant>> {
@@ -196,27 +396,125 @@ async fn occupants(tx: &mut Transaction<'_, Sqlite>, filter: &str) -> Result<Vec
     .fetch_all(&mut **tx)
     .await
     .map_err(internal)?;
+    Ok(occupy(tx, &rows).await?.into_iter().flatten().collect())
+}
+
+/// The stored rows of the identities `query` names, read in one statement.
+async fn indexed_rows(tx: &mut Transaction<'_, Sqlite>, query: String) -> Result<Vec<SqliteRow>> {
+    // Audited: every query is built in this module from constants alone.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT o.namespace,o.kind,o.id,o.owner,o.body FROM ({query}) i CROSS JOIN objects o \
+         ON o.namespace=i.namespace AND o.kind=i.kind AND o.id=i.id"
+    )))
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(internal)
+}
+
+/// The identities `query` names whose stored rows still occupy, with their kind.
+async fn read_indexed(
+    tx: &mut Transaction<'_, Sqlite>,
+    query: String,
+) -> Result<Vec<(String, Occupant)>> {
+    let rows = indexed_rows(tx, query).await?;
     let mut occupants = Vec::with_capacity(rows.len());
-    for row in rows {
-        let namespace: String = row.try_get("namespace").map_err(internal)?;
-        let kind: String = row.try_get("kind").map_err(internal)?;
-        let id: String = row.try_get("id").map_err(internal)?;
-        let owner: String = row.try_get("owner").map_err(internal)?;
-        let raw: String = row.try_get("body").map_err(internal)?;
-        let value = crate::lifecycle::parse_strict_json(&raw).ok();
-        if let Some(value) = &value
-            && value["schema_version"] == "rsia.redacted.v1"
-            && lawfully_redacted(tx, &namespace, &kind, &id, &owner, value).await?
-        {
-            continue;
+    for (row, occupant) in rows.iter().zip(occupy(tx, &rows).await?) {
+        if let Some(occupant) = occupant {
+            occupants.push((row.try_get("kind").map_err(internal)?, occupant));
         }
-        occupants.push(Occupant {
-            namespace,
-            id,
-            value,
-        });
     }
     Ok(occupants)
+}
+
+async fn count(tx: &mut Transaction<'_, Sqlite>, query: String) -> Result<u64> {
+    // Audited: every query is built in this module from constants alone.
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(internal)?;
+    u64::try_from(count).map_err(|_| evo_core::Error::Internal)
+}
+
+// The marker is tested in HAVING: a `WHERE` term beyond the index predicate
+// makes SQLite load every body, and the scan is no longer covering.
+
+/// Run identities with an unmarked row.
+fn run_count_query() -> String {
+    format!(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM objects INDEXED BY objects_capacity_run \
+         WHERE {RUN_PREDICATE} GROUP BY namespace,id HAVING MIN({MARKER})=0)"
+    )
+}
+
+fn run_marked_query() -> String {
+    format!(
+        "SELECT namespace,kind,id FROM objects INDEXED BY objects_capacity_run \
+         WHERE {RUN_PREDICATE} GROUP BY namespace,id,kind HAVING MAX({MARKER})=1"
+    )
+}
+
+/// Unmarked event objects.
+fn event_count_query() -> String {
+    format!(
+        "SELECT COALESCE(SUM(kind='event' AND ({MARKER})=0),0) \
+         FROM objects INDEXED BY objects_capacity_event WHERE {EVENT_PREDICATE}"
+    )
+}
+
+/// The rows of the event index that need their body: import results, and
+/// marked event objects.
+fn event_read_query() -> String {
+    format!(
+        "SELECT namespace,kind,id FROM objects INDEXED BY objects_capacity_event \
+         WHERE {EVENT_PREDICATE} GROUP BY namespace,id,kind \
+         HAVING kind='artifact' OR MAX({MARKER})=1"
+    )
+}
+
+fn skill_query() -> String {
+    format!(
+        "SELECT namespace,kind,id,{MARKER} AS marked,{STAGED} AS staged \
+         FROM objects INDEXED BY objects_capacity_skill WHERE {SKILL_PREDICATE}"
+    )
+}
+
+/// Every identity in the run index, marked or not: never fewer than `runs`.
+fn run_bound_query() -> String {
+    format!(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM objects INDEXED BY objects_capacity_run \
+         WHERE {RUN_PREDICATE} GROUP BY namespace,id)"
+    )
+}
+
+/// Every row in the skill index: never fewer than `skills`.
+fn skill_bound_query() -> String {
+    format!(
+        "SELECT COUNT(*) FROM objects INDEXED BY objects_capacity_skill WHERE {SKILL_PREDICATE}"
+    )
+}
+
+/// Service and source runs, one per identity.
+async fn runs(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+    let mut used = count(tx, run_count_query()).await?;
+    let marked: BTreeSet<_> = read_indexed(tx, run_marked_query())
+        .await?
+        .into_iter()
+        .map(|(_, row)| (row.namespace, row.id))
+        .collect();
+    for (namespace, id) in marked {
+        // An unmarked row of the same identity is already counted.
+        let counted: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM objects INDEXED BY objects_capacity_run \
+             WHERE ({RUN_PREDICATE}) AND namespace=? AND id=? AND NOT ({MARKER}))"
+        )))
+        .bind(&namespace)
+        .bind(&id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(internal)?;
+        used += u64::from(counted == 0);
+    }
+    Ok(used)
 }
 
 fn distinct<'a>(ids: impl Iterator<Item = (&'a str, &'a str)>) -> u64 {
@@ -231,9 +529,6 @@ fn row_class(item: CapacityItem) -> Option<String> {
         format!("kind='artifact' AND {SCHEMA} IN ({schemas}) AND {RECORD_KIND}='{kind}'")
     };
     Some(match item {
-        Run => "kind='run' OR (kind='artifact' AND json_extract(body,'$.schema_version') IS NULL \
-                AND json_extract(body,'$.source')='trusted_host_snapshot')"
-            .into(),
         StagingPackage => artifact("'rsia.e16.staged_asset.v1'"),
         ManagementJobRecord => {
             format!(
@@ -279,65 +574,110 @@ fn row_class(item: CapacityItem) -> Option<String> {
 /// Event objects plus the events every import result version declares. A
 /// result whose count is unreadable occupies one event.
 async fn events(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
-    let objects = occupants(tx, "kind='event'").await?.len() as u64;
-    let results = occupants(
-        tx,
-        &format!(
-            "kind='artifact' AND {SCHEMA} IN ('rsia.e16.import_result.v1','rsia.e16.import_result.v2','rsia.e16.import_result.v3')"
-        ),
+    let mut used = count(tx, event_count_query()).await?;
+    for (kind, row) in read_indexed(tx, event_read_query()).await? {
+        let declared = if kind == "event" {
+            1
+        } else {
+            row.header()["payload"]["aggregate_summary"]["total_events"]
+                .as_u64()
+                .unwrap_or(1)
+        };
+        used = used.saturating_add(declared);
+    }
+    Ok(used)
+}
+
+/// The stored row `namespace`/`kind`/`id`.
+async fn stored(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    kind: &str,
+    id: &str,
+) -> Result<SqliteRow> {
+    sqlx::query(
+        "SELECT namespace,kind,id,owner,body FROM objects WHERE namespace=? AND kind=? AND id=?",
     )
-    .await?;
-    Ok(results.iter().fold(objects, |sum, result| {
-        let declared = result.header()["payload"]["aggregate_summary"]["total_events"].as_u64();
-        sum.saturating_add(declared.unwrap_or(1))
-    }))
+    .bind(namespace)
+    .bind(kind)
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal)
 }
 
 /// Skill births: Skill candidates (never Improver ones), release candidates
 /// and staged Skill packages. A staged projection proven by its edge from a
 /// Current release candidate is the same Skill.
 async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
-    let mut ids = BTreeSet::new();
-    for row in occupants(
+    // Audited: the query is built in this module from constants alone.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(skill_query()))
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal)?;
+    // Marked rows and staged packages are judged by their bodies, together.
+    let bodies = indexed_rows(
         tx,
-        "kind='candidate' AND (json_extract(body,'$.proposal.kind')='skill' OR json_extract(body,'$.schema_version')='rsia.redacted.v1')",
-    )
-    .await?
-    {
-        ids.insert((row.namespace, format!("candidate:{}", row.id)));
-    }
-    let mut current = BTreeSet::new();
-    for row in occupants(
-        tx,
-        &format!(
-            "kind='artifact' AND {SCHEMA} IN ('rsia.release_candidate.v1','rsia.release_candidate.v2')"
-        ),
-    )
-    .await?
-    {
-        if row.value.as_ref().is_some_and(|v| v["schema_version"] != "rsia.redacted.v1") {
-            current.insert((row.namespace.clone(), row.id.clone()));
-        }
-        ids.insert((row.namespace, format!("artifact:{}", row.id)));
-    }
-    let staged = occupants(
-        tx,
-        &format!(
-            "kind='artifact' AND {SCHEMA}='rsia.e16.staged_asset.v1' AND COALESCE(\
-             json_extract(body,'$.metadata.payload.package_kind'),\
-             json_extract(body,'$.payload.package_kind'))='skill'"
+        format!(
+            "SELECT namespace,kind,id FROM ({}) WHERE marked OR (kind='artifact' AND staged)",
+            skill_query()
         ),
     )
     .await?;
+    let mut judged = HashMap::<Node, Option<Occupant>>::new();
+    for (row, occupant) in bodies.iter().zip(occupy(tx, &bodies).await?) {
+        let text = |column| row.try_get::<String, _>(column).map_err(internal);
+        judged.insert((text("namespace")?, text("kind")?, text("id")?), occupant);
+    }
+    let mut ids = BTreeSet::new();
+    let mut unmarked_releases = BTreeSet::new();
+    let mut staged = Vec::new();
+    for row in rows {
+        let namespace: String = row.try_get("namespace").map_err(internal)?;
+        let kind: String = row.try_get("kind").map_err(internal)?;
+        let id: String = row.try_get("id").map_err(internal)?;
+        let marked: bool = row.try_get("marked").map_err(internal)?;
+        let is_staged = kind == "artifact"
+            && row
+                .try_get::<Option<bool>, _>("staged")
+                .map_err(internal)?
+                .unwrap_or(false);
+        let occupant = if marked || is_staged {
+            let node = (namespace.clone(), kind.clone(), id.clone());
+            let Some(occupant) = judged.remove(&node).flatten() else {
+                continue;
+            };
+            Some(occupant)
+        } else {
+            None
+        };
+        ids.insert((namespace.clone(), format!("{kind}:{id}")));
+        if let (true, Some(occupant)) = (is_staged, occupant) {
+            staged.push(occupant);
+        } else if kind == "artifact" && !marked {
+            unmarked_releases.insert((namespace, id));
+        }
+    }
     for row in staged {
-        ids.insert((row.namespace.clone(), format!("artifact:{}", row.id)));
         let Some(candidate) = row.header()["payload"]["candidate_ref"].as_str() else {
             continue;
         };
+        let release = (row.namespace.clone(), candidate.to_owned());
+        if !unmarked_releases.contains(&release) {
+            continue;
+        }
         let edge: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM dependencies WHERE namespace=? AND src_kind='artifact' AND src_id=? AND dst_kind='artifact' AND dst_id=?)")
             .bind(&row.namespace).bind(candidate).bind(&row.id).fetch_one(&mut **tx).await.map_err(internal)?;
-        if edge != 0 && current.contains(&(row.namespace.clone(), candidate.to_owned())) {
-            ids.remove(&(row.namespace.clone(), format!("artifact:{candidate}")));
+        if edge == 0 {
+            continue;
+        }
+        // Current only if its body parses strictly and is not redacted.
+        let body = stored(tx, &row.namespace, "artifact", candidate).await?;
+        let raw: String = body.try_get("body").map_err(internal)?;
+        if crate::lifecycle::parse_strict_json(&raw)
+            .is_ok_and(|v| v["schema_version"] != "rsia.redacted.v1")
+        {
+            ids.remove(&(release.0, format!("artifact:{candidate}")));
         }
     }
     Ok(ids.len() as u64)
@@ -459,7 +799,7 @@ struct GroupScope {
 
 /// Jobs whose server scope is not closed yet. A legacy v1 claim has no server
 /// scope: it occupies the slot only while a live lease still runs for it.
-async fn active_optimization_jobs(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+async fn active_optimization_jobs(tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<u64> {
     // Audited: the text interpolates only a constant.
     let rows: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT namespace,id,body FROM objects WHERE kind='artifact' AND {SCHEMA} IN \
@@ -469,7 +809,6 @@ async fn active_optimization_jobs(tx: &mut Transaction<'_, Sqlite>) -> Result<u6
     .fetch_all(&mut **tx)
     .await
     .map_err(internal)?;
-    let now = evo_core::now()?;
     let mut active = 0;
     let mut jobs = BTreeMap::<(String, String), Option<Value>>::new();
     for (namespace, id, raw) in rows {
@@ -874,20 +1213,27 @@ impl Session {
             ));
         }
         match item {
-            ActiveLease => crate::count_active_leases(&mut self.tx, evo_core::now()?).await,
-            ConcurrentManagementDispatch => Ok(crate::count_management_job_capacity(
-                &mut self.tx,
-                evo_core::now()?,
-            )
-            .await?
-            .concurrent_dispatches),
+            ActiveLease => {
+                let now = self.now()?;
+                crate::count_active_leases(&mut self.tx, now).await
+            }
+            ConcurrentManagementDispatch => {
+                let now = self.now()?;
+                Ok(crate::count_management_job_capacity(&mut self.tx, now)
+                    .await?
+                    .concurrent_dispatches)
+            }
+            Run => runs(&mut self.tx).await,
             ReplayWorld => replay_worlds(&mut self.tx).await,
             Event => events(&mut self.tx).await,
             Skill => skills(&mut self.tx).await,
             ExplorationNode => exploration_nodes(&mut self.tx).await,
             DevelopmentCycle => development_cycles(&mut self.tx).await,
             FailureRecord => failure_records(&mut self.tx).await,
-            ConcurrentOptimizationJob => active_optimization_jobs(&mut self.tx).await,
+            ConcurrentOptimizationJob => {
+                let now = self.now()?;
+                active_optimization_jobs(&mut self.tx, now).await
+            }
             // Prepare slots live in the Store guard; owner-scoped items are
             // admitted against their owner; the rest have no producer yet.
             _ => Ok(0),
@@ -899,11 +1245,35 @@ impl Session {
     pub async fn admit_capacity(&mut self, intent: &[(CapacityItem, u64)]) -> Result<()> {
         for &(item, delta) in intent {
             if delta != 0 {
-                let used = self.capacity_used(item).await?;
-                item.admit(used, delta)?;
+                let limit = match item {
+                    CapacityItem::Run => self.limits().runs,
+                    _ => item.limit(),
+                };
+                self.admit_within(item, limit, delta).await?;
             }
         }
         Ok(())
+    }
+
+    /// Admits `delta` more of `item`, whose limit only a test passes otherwise.
+    /// A run or skill whose index bound fits is admitted without proving any
+    /// cleanup; anything else, so every refusal, is decided on the exact count.
+    /// Returns whether the bound answered.
+    async fn admit_within(&mut self, item: CapacityItem, limit: u64, delta: u64) -> Result<bool> {
+        let bound = match item {
+            CapacityItem::Run => Some(run_bound_query()),
+            CapacityItem::Skill => Some(skill_bound_query()),
+            _ => None,
+        };
+        if let Some(query) = bound {
+            let bound = count(&mut self.tx, query).await?;
+            if item.admit_within(limit, bound, delta).is_ok() {
+                return Ok(true);
+            }
+        }
+        let used = self.capacity_used(item).await?;
+        item.admit_within(limit, used, delta)?;
+        Ok(false)
     }
 }
 
@@ -945,3 +1315,7 @@ impl crate::Store {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "capacity_tests.rs"]
+mod tests;

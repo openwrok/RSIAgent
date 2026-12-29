@@ -12,14 +12,16 @@ use evo_engine::development::projection::{
     CONFIG_PROJECTION_CONTROL_SCHEMA, ConfigProjectionControlV1, ConfigProjectionDevelopmentRunner,
     ConfigProjectionExecutionIssueRequest, ConfigProjectionExecutionRequestV1,
     ConfigProjectionTaskV1, config_projection_runner_contract,
-    issue_config_projection_execution_receipt, load_config_projection_execution_receipt,
-    read_config_projection_execution_receipt_in_session, register_config_projection_control,
+    issue_config_projection_execution_receipt, load_config_projection_control,
+    load_config_projection_execution_receipt, read_config_projection_execution_receipt_in_session,
+    register_config_projection_control,
 };
 use evo_engine::development::{
-    CandidateConsumption, DevelopmentExecutionReceiptVersion, DevelopmentSide,
+    CONTROL_KIND, CandidateConsumption, DevelopmentExecutionReceiptVersion, DevelopmentSide,
     EXECUTION_OUTPUT_KIND, EXECUTION_RECEIPT_KIND, ExecutionReceiptIssueRequest,
-    execution_budget_call_id, execution_output_id, execution_receipt_id, issue_execution_receipt,
-    load_execution_output, registered_runner_digest, storage_id, typed_receipt_closure,
+    GRADER_RECEIPT_KIND, RUN_RECEIPT_KIND, execution_budget_call_id, execution_output_id,
+    execution_receipt_id, grader_receipt_id, issue_execution_receipt, load_execution_output,
+    registered_runner_digest, run_receipt_id, storage_id, typed_receipt_closure,
 };
 use evo_engine::evidence::{StoredRunRecord, StoredTraceAuthority, store_trace_authority};
 use evo_engine::lifecycle::LifecycleCoordinator;
@@ -34,6 +36,7 @@ use evo_storage::budget::{BudgetCallRecord, BudgetCallState, RootBudgetAuthoriza
 use evo_storage::lifecycle::CleanupState;
 use serde_json::{Value, json};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
@@ -81,7 +84,8 @@ fn source() -> StoredTraceAuthority {
 }
 
 struct Fixture {
-    directory: tempfile::TempDir,
+    directory: PathBuf,
+    _temporary: Option<tempfile::TempDir>,
     store: Store,
     admin: Context,
     executor: Context,
@@ -93,8 +97,14 @@ struct Fixture {
 
 impl Fixture {
     async fn new(parent: &str, candidate: &str, with_source: bool) -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::open(&directory.path().join("config.sqlite3"))
+        let temporary = tempfile::tempdir().unwrap();
+        let mut fixture = Self::new_in(temporary.path(), parent, candidate, with_source).await;
+        fixture._temporary = Some(temporary);
+        fixture
+    }
+
+    async fn new_in(directory: &Path, parent: &str, candidate: &str, with_source: bool) -> Self {
+        let store = Store::open(&directory.join("config.sqlite3"))
             .await
             .unwrap();
         let admin = ctx("admin", Role::Admin);
@@ -167,7 +177,8 @@ impl Fixture {
         )
         .await;
         Self {
-            directory,
+            directory: directory.into(),
+            _temporary: None,
             store,
             admin,
             executor,
@@ -431,7 +442,7 @@ c=sqlite3.connect(sys.argv[1])
 c.execute('UPDATE root_budget_calls SET request_artifact_body=?,request_artifact_digest=? WHERE billing_scope=? AND call_id=?',(x['body'],x['digest'],x['scope'],x['call_id']))
 c.commit()
 c.close()
-"#]).arg(self.directory.path().join("config.sqlite3")).stdin(Stdio::piped()).spawn().unwrap();
+"#]).arg(self.directory.join("config.sqlite3")).stdin(Stdio::piped()).spawn().unwrap();
         child
             .stdin
             .take()
@@ -1710,7 +1721,7 @@ async fn source_revocation_redacts_real_projection_execution_and_cannot_upgrade_
     );
     let pool = evo_storage::sqlx::SqlitePool::connect(&format!(
         "sqlite://{}",
-        f.directory.path().join("config.sqlite3").display()
+        f.directory.join("config.sqlite3").display()
     ))
     .await
     .unwrap();
@@ -2013,4 +2024,172 @@ async fn legacy_clamp_contracts_and_receipt_wire_keep_identity_only_semantics() 
     assert!(
         matches!(register_development_control(&f.admin,&f.store,legacy).await,Err(Error::Invalid(ref message)) if message=="legacy development runner contract cannot register a new control")
     );
+}
+
+fn source_digest(file: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file);
+    hash(&std::fs::read(path).unwrap())
+}
+
+#[tokio::test]
+async fn registered_target_digest_is_the_target_file_and_no_other_source() {
+    let _workspace = CONFIG_WORKSPACE_TEST_GATE.lock().await;
+    let f = Fixture::new(LOW, HIGH, false).await;
+    assert_eq!(
+        f.control.target_digest,
+        source_digest("config_precedence_target.rs")
+    );
+    assert_ne!(f.control.target_digest, source_digest("hosts.rs"));
+    let refusal = |result: Result<()>| {
+        assert!(
+            matches!(result, Err(Error::Invalid(ref m)) if m == "unregistered config projection contract"),
+            "{result:?}"
+        );
+    };
+    let mut other = f.control.clone();
+    other.id = "config-control-hosts".into();
+    other.target_digest = source_digest("hosts.rs");
+    refusal(
+        register_config_projection_control(&f.admin, &f.store, other)
+            .await
+            .map(|_| ()),
+    );
+    // The stored record is held to the same digest each time it is read.
+    load_config_projection_control(&f.store, &f.admin, &f.control.id)
+        .await
+        .unwrap();
+    let stored = storage_id(CONTROL_KIND, &f.control.id).unwrap();
+    let mut envelope = f.raw("artifact", &stored).await;
+    envelope["payload"]["target_digest"] = json!(source_digest("hosts.rs"));
+    f.put("artifact", &stored, &envelope).await;
+    refusal(
+        load_config_projection_control(&f.store, &f.admin, &f.control.id)
+            .await
+            .map(|_| ()),
+    );
+}
+
+/// What one build leaves behind for a later one.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Handoff {
+    parent: ResolvedBundleV3,
+    candidate: ResolvedBundleV3,
+    request: DevelopmentRunRequest,
+    prepared: String,
+    observed: String,
+    report: Value,
+    verified: String,
+}
+
+async fn write_registered_report(directory: &Path) {
+    let f = Fixture::new_in(directory, LOW, HIGH, true).await;
+    let request = f.request("across-builds");
+    let (report, prepared, observed) = f.execute(&request).await;
+    let verified = format!("{:?}", f.verify(&prepared, &observed).await.unwrap());
+    let handoff = Handoff {
+        parent: f.parent.clone(),
+        candidate: f.candidate.clone(),
+        request,
+        prepared,
+        observed,
+        report: serde_json::to_value(report).unwrap(),
+        verified,
+    };
+    std::fs::write(
+        directory.join("handoff.json"),
+        serde_json::to_vec(&handoff).unwrap(),
+    )
+    .unwrap();
+}
+
+async fn verify_registered_report(directory: &Path) {
+    let handoff: Handoff =
+        serde_json::from_slice(&std::fs::read(directory.join("handoff.json")).unwrap()).unwrap();
+    let database = directory.join("config.sqlite3");
+    assert!(database.is_file(), "the write phase left no database");
+    let store = Store::open(&database).await.unwrap();
+    let admin = ctx("admin", Role::Admin);
+    let control = load_config_projection_control(&store, &admin, "config-control")
+        .await
+        .unwrap();
+    let f = Fixture {
+        directory: directory.into(),
+        _temporary: None,
+        store,
+        admin,
+        executor: ctx("executor", Role::Worker),
+        grader: ctx("grader", Role::Evaluator),
+        control,
+        parent: handoff.parent,
+        candidate: handoff.candidate,
+    };
+    let verified = f
+        .verify(&handoff.prepared, &handoff.observed)
+        .await
+        .unwrap();
+    assert_eq!(format!("{verified:?}"), handoff.verified);
+    let recovered = f.runner().run(handoff.request).await.unwrap();
+    assert_eq!(serde_json::to_value(recovered).unwrap(), handoff.report);
+    // The control registered before still admits a new execution.
+    let next = f.request("after-rebuild");
+    let (_, prepared, observed) = f.execute(&next).await;
+    f.verify(&prepared, &observed).await.unwrap();
+}
+
+/// Only for a build whose workspace snapshot was deliberately altered.
+async fn expect_snapshot_refusal(directory: &Path) {
+    let f = Fixture::new_in(directory, LOW, HIGH, false).await;
+    let request = f.request("altered-snapshot");
+    f.journal(f.facts(&request, None), &request).await;
+    let error = f.runner().run(request.clone()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("snapshot layer order differs"),
+        "{error:?}"
+    );
+    let calls = f.calls(&request).await;
+    assert!(!calls.is_empty());
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.state == BudgetCallState::Released),
+        "{calls:?}"
+    );
+    let task = &f.control.tasks[0].task_id;
+    let mut s = f.store.session().await.unwrap();
+    for id in [
+        storage_id(
+            GRADER_RECEIPT_KIND,
+            &grader_receipt_id(&request.request_id, task).unwrap(),
+        )
+        .unwrap(),
+        storage_id(
+            RUN_RECEIPT_KIND,
+            &run_receipt_id(&request.request_id).unwrap(),
+        )
+        .unwrap(),
+    ] {
+        let record = s.get::<Value>(&f.admin, "artifact", &id).await.unwrap();
+        assert!(record.is_none(), "{record:?}");
+    }
+    s.commit().await.unwrap();
+}
+
+/// With no environment set, both halves run here in one build. The rebuild
+/// check sets a directory and a phase to run them in two different builds.
+#[tokio::test]
+async fn registered_control_and_report_hold_when_reopened() {
+    let _workspace = CONFIG_WORKSPACE_TEST_GATE.lock().await;
+    let directory = std::env::var_os("RSIA_TARGET_DECOUPLING_DIR").map(PathBuf::from);
+    let phase = std::env::var("RSIA_TARGET_DECOUPLING_PHASE").ok();
+    match (directory, phase.as_deref()) {
+        (None, None) => {
+            let temporary = tempfile::tempdir().unwrap();
+            write_registered_report(temporary.path()).await;
+            verify_registered_report(temporary.path()).await;
+        }
+        (Some(directory), Some("write")) => write_registered_report(&directory).await,
+        (Some(directory), Some("verify")) => verify_registered_report(&directory).await,
+        (Some(directory), Some("refused")) => expect_snapshot_refusal(&directory).await,
+        (directory, phase) => panic!("unusable directory {directory:?} and phase {phase:?}"),
+    }
 }

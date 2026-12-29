@@ -6,3 +6,16 @@ publish.workspace = true
 license-file.workspace = true
 [lints]
 workspace = true
+[dependencies]
+evo-core = { path = "../evo-core" }
+evo-mcp-schema = { path = "../evo-mcp-schema" }
+reqwest.workspace = true
+rmcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true

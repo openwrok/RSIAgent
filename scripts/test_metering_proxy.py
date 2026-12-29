@@ -1,0 +1,2814 @@
+"""Tests for eval/runner/metering_proxy.py forwarding and metering.
+
+Consumes docs/phase2/norms/n9-evidence-interfaces/vectors/metering.json and
+exercises credential isolation, exact model-endpoint matching, runner-bound
+immutable dispatch contexts, auth-header stripping, compression defenses,
+SSE streaming usage extraction, framing hardening, canary checks, wall-clock
+truncation, token caps, and DispatchGate hooks over local loopback fake
+servers only (zero paid calls).
+
+Covers plan2:P0-5, plan2:D-66, plan2:D-105, plan2:D-116, plan2:D-121,
+plan2:AS-06, plan2:RV-98, plan2:RV-99, plan2:RV-104, and plan2:LC-02a.
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+PROXY_PATH = ROOT / "eval" / "runner" / "metering_proxy.py"
+_TEST_BODY_KEYS = (
+    "model",
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "messages",
+    "prompt",
+    "stream",
+    "tools",
+    "cache_control",
+    "payload",
+    "text",
+)
+_TEST_REQ_HEADERS = ("content-type", "accept", "user-agent", "x-api-version", "x-custom-test")
+METERING_VECTORS_PATH = (
+    ROOT / "docs" / "phase2" / "norms" / "n9-evidence-interfaces" / "vectors" / "metering.json"
+)
+
+
+def _load_proxy() -> Any:
+    existing = sys.modules.get("rsia_metering_proxy")
+    if existing is not None:
+        return existing
+    if not PROXY_PATH.is_file():
+        raise FileNotFoundError(f"metering proxy module missing: {PROXY_PATH}")
+    spec = importlib.util.spec_from_file_location("rsia_metering_proxy", PROXY_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    previous, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        sys.modules["rsia_metering_proxy"] = module
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
+def _fake_secret(tag: str) -> str:
+    return "zz-test-" + hashlib.sha256(tag.encode("utf-8")).hexdigest()[:32]
+
+
+def _default_registration_prices() -> dict[str, Any]:
+    return {
+        "input_micros_per_mtok": 2_000_000,
+        "output_micros_per_mtok": 10_000_000,
+        "usage_fields": {
+            "input": "input_tokens",
+            "output": "output_tokens",
+        },
+        "other_categories": [
+            {
+                "usage_field": "cache_creation.ephemeral_5m_input_tokens",
+                "kind": "input",
+                "category": "cache_write_5m",
+                "micros_per_mtok": 2_500_000,
+            },
+            {
+                "usage_field": "cache_creation.ephemeral_1h_input_tokens",
+                "kind": "input",
+                "category": "cache_write_1h",
+                "micros_per_mtok": 4_000_000,
+            },
+            {
+                "usage_field": "cache_read_input_tokens",
+                "kind": "input",
+                "category": "cache_read",
+                "micros_per_mtok": 100_000,
+            },
+        ],
+        "subset_fields": [
+            "cache_creation_input_tokens",
+            "output_tokens_details.thinking_tokens",
+        ],
+    }
+
+
+def _arm_context(
+    mp: Any,
+    *,
+    budget_line: str = "B-01",
+    registration_id: str = "reg-g0-01",
+    cluster_id: str = "c-001",
+    arm: str = "Mem-Min",
+    candidate_id: str | None = None,
+    run_index: int = 0,
+    attempt_no: int = 0,
+    part: str | None = "main",
+    c_cap_usd_micros: int | None = 1_000_000,
+) -> Any:
+    return mp.BoundDispatchContext(
+        budget_line=budget_line,
+        registration_id=registration_id,
+        preimage=mp.ArmRunPreimage(
+            registration_id=registration_id,
+            cluster_id=cluster_id,
+            arm=arm,
+            candidate_id=candidate_id,
+            run_index=run_index,
+            attempt_no=attempt_no,
+        ),
+        part=part,
+        attempt_no=attempt_no,
+        c_cap_usd_micros=c_cap_usd_micros,
+    )
+
+
+def _call_unit_context(
+    mp: Any,
+    *,
+    budget_line: str = "B-01",
+    registration_id: str | None = "reg-g0-01",
+    kind: str = "canary",
+    name: str = "cp1:p0:r0",
+    part: str | None = "canary",
+    attempt_no: int = 0,
+) -> Any:
+    return mp.BoundDispatchContext(
+        budget_line=budget_line,
+        registration_id=registration_id,
+        preimage=mp.CallUnitPreimage(
+            budget_line=budget_line,
+            registration_id=registration_id,
+            kind=kind,
+            name=name,
+            attempt_no=attempt_no,
+        ),
+        part=part,
+        attempt_no=attempt_no,
+        c_cap_usd_micros=None,
+    )
+
+
+class _FakeUpstream:
+    """Local loopback HTTP server recording every received request."""
+
+    def __init__(self, handler_fn: Any) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+        self._handler_fn = handler_fn
+
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _dispatch(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length) if length > 0 else b""
+                record = {
+                    "method": self.command,
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": body,
+                }
+                with outer._lock:
+                    outer.requests.append(record)
+                outer._handler_fn(self, record)
+
+            def do_POST(self) -> None:  # noqa: N802
+                self._dispatch()
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._dispatch()
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.host, self.port = self._server.server_address
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
+def _send_json_response(
+    handler: BaseHTTPRequestHandler, status: int, payload: dict[str, Any]
+) -> None:
+    raw = json.dumps(payload).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(raw)))
+    handler.end_headers()
+    handler.wfile.write(raw)
+
+
+class _SpyGate:
+    """Thread-safe spy DispatchGate recording before_forward and after_settle."""
+
+    def __init__(self, decision_fn: Any = None, *, budget_line: str = "B-01") -> None:
+        self.budget_line = budget_line
+        self._lock = threading.Lock()
+        self._decision_fn = decision_fn
+        self.before_calls: list[Any] = []
+        self.after_calls: list[dict[str, Any]] = []
+
+    def before_forward(self, ctx: Any) -> Any:
+        with self._lock:
+            self.before_calls.append(ctx)
+            idx = len(self.before_calls)
+        if self._decision_fn is not None:
+            return self._decision_fn(ctx, idx)
+        mp = _load_proxy()
+        return mp.PreForwardDecision(allowed=True, token=f"tok-{idx}")
+
+    def after_settle(
+        self,
+        ctx: Any,
+        token: Any,
+        *,
+        settled_usd_micros: int,
+        settled_by: str,
+        terminal_reason: str,
+    ) -> None:
+        with self._lock:
+            self.after_calls.append(
+                {
+                    "arm_run_id": ctx.arm_run_id,
+                    "token": token,
+                    "settled_usd_micros": settled_usd_micros,
+                    "settled_by": settled_by,
+                    "terminal_reason": terminal_reason,
+                }
+            )
+
+
+class MeteringVectorsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mp = _load_proxy()
+        cls.vectors = json.loads(METERING_VECTORS_PATH.read_text(encoding="utf-8"))
+
+    def test_reserve_vectors(self) -> None:
+        for case in self.vectors["reserve"]:
+            with self.subTest(name=case["name"]):
+                inp = case["input"]
+                prices = self.mp.PriceSnapshot.from_dict(inp["prices"])
+                actual = self.mp.compute_general_reserve(
+                    prices,
+                    body_bytes=inp["body_bytes"],
+                    declared_max_out=inp["declared_max_out"],
+                    profile_max_out=inp["profile_max_out"],
+                    margin_bytes=inp["margin_bytes"],
+                )
+                self.assertEqual(actual, case["expected"])
+
+    def test_settlement_vectors(self) -> None:
+        for case in self.vectors["settlement"]:
+            with self.subTest(name=case["name"]):
+                inp = case["input"]
+                prices = self.mp.PriceSnapshot.from_dict(inp["prices"])
+                result = self.mp.settle_response(
+                    prices,
+                    status=inp["status"],
+                    usage=inp["usage"],
+                    reserve_u=inp["reserve"],
+                    broken_before_message_delta=inp.get(
+                        "broken_before_message_delta", False
+                    ),
+                )
+                exp = case["expected"]
+                self.assertEqual(result.usage_incomplete, exp["usage_incomplete"])
+                self.assertEqual(result.settled, exp["settled"])
+                self.assertEqual(result.counts_layer3, exp["counts_layer3"])
+                self.assertEqual(
+                    list(result.unpriced_token_fields), exp["unpriced_token_fields"]
+                )
+
+    def test_wall_clock_vectors(self) -> None:
+        for case in self.vectors["wall_clock"]:
+            with self.subTest(name=case["name"]):
+                inp = case["input"]
+                actual = self.mp.evaluate_wall_clock(
+                    [tuple(pair) for pair in inp["sessions_ms"]],
+                    limit_ms=inp["limit_ms"],
+                )
+                self.assertEqual(actual, case["expected"])
+
+    def test_canary_vectors(self) -> None:
+        for case in self.vectors["canary"]:
+            with self.subTest(name=case["name"]):
+                inp = case["input"]
+                prices = self.mp.PriceSnapshot.from_dict(inp["prices"])
+                decision = self.mp.evaluate_canary_request(
+                    prices,
+                    body_bytes=inp["body_bytes"],
+                    body_bytes_max=inp["body_bytes_max"],
+                    probe_in_tokens=inp["probe_in_tokens"],
+                    probe_out_tokens=inp["probe_out_tokens"],
+                )
+                exp = case["expected"]
+                self.assertEqual(decision.dispatch, exp["dispatch"])
+                self.assertEqual(decision.mark, exp["mark"])
+                if exp["reserve_exact"] is None:
+                    self.assertIsNone(decision.reserve_micros)
+                    self.assertIsNone(decision.num_micro_times_1e6)
+                else:
+                    self.assertEqual(
+                        decision.num_micro_times_1e6,
+                        exp["reserve_exact"]["num_micro_times_1e6"],
+                    )
+                    self.assertEqual(
+                        decision.reserve_micros,
+                        exp["reserve_exact"]["exact_micros"],
+                    )
+
+    def test_arm_token_totals_vectors(self) -> None:
+        for case in self.vectors["arm_token_totals"]:
+            with self.subTest(name=case["name"]):
+                inp = case["input"]
+                prices = self.mp.PriceSnapshot.from_dict(inp["prices"])
+                actual = self.mp.sum_arm_token_totals(prices, inp["usages"])
+                self.assertEqual(actual, case["expected"])
+
+    def test_canary_reserve_vectors(self) -> None:
+        for case in self.vectors["canary_reserve"]:
+            with self.subTest(name=case["name"]):
+                inp = case["input"]
+                actual = self.mp.compute_canary_reserve(
+                    p_in=inp["p_in"],
+                    p_out=inp["p_out"],
+                    probe_in_tokens=inp["probe_in_tokens"],
+                    probe_out_tokens=inp["probe_out_tokens"],
+                )
+                self.assertEqual(actual, case["expected"])
+
+    def test_declared_max_out_uses_max_not_min(self) -> None:
+        raw = json.dumps(
+            {"max_tokens": 500, "max_output_tokens": 2_000, "max_completion_tokens": 900}
+        ).encode("utf-8")
+        self.assertEqual(self.mp.extract_declared_max_out(raw), 2_000)
+
+    def test_rejects_invalid_prices_and_negative_inputs(self) -> None:
+        bad_prices = [
+            {**_default_registration_prices(), "input_micros_per_mtok": 0},
+            {**_default_registration_prices(), "output_micros_per_mtok": -1},
+            {**_default_registration_prices(), "input_micros_per_mtok": True},
+        ]
+        for bad in bad_prices:
+            with self.subTest(bad=bad["input_micros_per_mtok"]):
+                with self.assertRaises(ValueError):
+                    self.mp.PriceSnapshot.from_dict(bad)
+
+        prices = self.mp.PriceSnapshot.from_dict(_default_registration_prices())
+        with self.assertRaises(ValueError):
+            self.mp.compute_general_reserve(prices, -1, 100, 100)
+        with self.assertRaises(ValueError):
+            self.mp.evaluate_wall_clock([(500, 400)], limit_ms=1000)
+        with self.assertRaises(ValueError):
+            self.mp.evaluate_wall_clock([(0, 100)], limit_ms=0)
+
+    def test_zero_unpriced_token_field_allowed_and_negative_other_marks_incomplete(
+        self,
+    ) -> None:
+        prices = self.mp.PriceSnapshot.from_dict(_default_registration_prices())
+        ok = self.mp.settle_response(
+            prices,
+            200,
+            {"input_tokens": 10, "output_tokens": 5, "novel_zero_tokens": 0},
+            reserve_u=100,
+        )
+        self.assertFalse(ok.usage_incomplete)
+        self.assertEqual(ok.unpriced_token_fields, ())
+
+        bad_other = self.mp.settle_response(
+            prices,
+            200,
+            {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": -3},
+            reserve_u=100,
+        )
+        self.assertTrue(bad_other.usage_incomplete)
+        self.assertEqual(bad_other.settled, 100)
+        self.assertEqual(bad_other.counts_layer3, 0)
+
+    def test_sse_output_from_delta_input_from_start_and_stream_completeness_enforced(
+        self,
+    ) -> None:
+        prices = self.mp.PriceSnapshot.from_dict(_default_registration_prices())
+        # Output missing from message_delta must NOT fall back to message_start.
+        sse_missing_out = (
+            b"event: message_start\n"
+            b'data: {"type":"message_start","message":{"usage":{"input_tokens":50,"output_tokens":5}}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{}}\n\n'
+        )
+        parsed = self.mp.parse_sse_usage(sse_missing_out, prices, stream_complete=True)
+        self.assertFalse(parsed.broken_before_message_delta)
+        settlement = self.mp.settle_response(
+            prices, 200, parsed.usage, reserve_u=77, broken_before_message_delta=False
+        )
+        self.assertTrue(settlement.usage_incomplete)
+        self.assertEqual(settlement.settled, 77)
+        self.assertEqual(settlement.counts_layer3, 0)
+
+        # Input in message_delta MUST NOT overwrite message_start input; mismatch is reported!
+        sse_conflicting_in = (
+            b"event: message_start\n"
+            b'data: {"type":"message_start","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":200,"output_tokens":1}}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"input_tokens":0,"output_tokens":120}}\n\n'
+        )
+        parsed_conflict = self.mp.parse_sse_usage(
+            sse_conflicting_in, prices, stream_complete=True
+        )
+        self.assertFalse(parsed_conflict.broken_before_message_delta)
+        self.assertEqual(parsed_conflict.usage["input_tokens"], 1000)
+        self.assertEqual(parsed_conflict.usage["cache_read_input_tokens"], 200)
+        self.assertEqual(parsed_conflict.usage["output_tokens"], 120)
+        self.assertIn("input_tokens", parsed_conflict.input_mismatch_fields)
+
+        # stream_complete=False MUST mark broken even if events were seen!
+        parsed_incomplete = self.mp.parse_sse_usage(
+            sse_conflicting_in, prices, stream_complete=False
+        )
+        self.assertTrue(parsed_incomplete.broken_before_message_delta)
+        self.assertIsNone(parsed_incomplete.usage)
+
+
+class CredentialAndBindGuardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mp = _load_proxy()
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_credential_file_0600_owner_symlink_and_fifo_guards(self) -> None:
+        secret = _fake_secret("cred-perm")
+        cred_path = self.root / "cred.key"
+        cred_path.write_text(secret + "\n", encoding="utf-8")
+        os.chmod(cred_path, 0o600)
+        self.assertEqual(self.mp.load_credential_file(cred_path), secret)
+
+        # Owner mismatch MUST be rejected.
+        st_uid = os.stat(cred_path).st_uid
+        with mock.patch.object(os, "geteuid", return_value=st_uid + 1):
+            with self.assertRaises(ValueError):
+                self.mp.load_credential_file(cred_path)
+
+        for bad_mode in (0o644, 0o640, 0o660, 0o666):
+            with self.subTest(mode=oct(bad_mode)):
+                os.chmod(cred_path, bad_mode)
+                with self.assertRaises(ValueError) as ctx:
+                    self.mp.load_credential_file(cred_path)
+                self.assertNotIn(secret, str(ctx.exception))
+
+        os.chmod(cred_path, 0o600)
+        link = self.root / "cred.link"
+        os.symlink(cred_path, link)
+        with self.assertRaises(OSError):
+            self.mp.load_credential_file(link)
+
+        # FIFO must fail immediately without blocking (O_NONBLOCK + S_ISREG).
+        fifo_path = self.root / "cred.fifo"
+        os.mkfifo(fifo_path, 0o600)
+        t0 = time.monotonic()
+        with self.assertRaises((ValueError, OSError)):
+            self.mp.load_credential_file(fifo_path)
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+        empty = self.root / "empty.key"
+        empty.write_text("\n", encoding="utf-8")
+        os.chmod(empty, 0o600)
+        with self.assertRaises(ValueError):
+            self.mp.load_credential_file(empty)
+
+    def test_refuses_non_loopback_bind_plaintext_remote_http_and_bad_bound_context(self) -> None:
+        prices = self.mp.PriceSnapshot.from_dict(_default_registration_prices())
+        ctx = _arm_context(self.mp)
+
+        for bad_host in ("0.0.0.0", "192.0.2.1", "example.com"):
+            with self.subTest(bind_host=bad_host):
+                with self.assertRaises(ValueError):
+                    self.mp.MeteringProxyServer(
+                        self.mp.MeteringProxyConfig(
+                            model_endpoint="http://127.0.0.1:19999/v1/messages",
+                            network_allowlist=("127.0.0.1:19999",),
+                            prices=prices,
+                            profile_max_output_tokens=32_000,
+                            bound_context=ctx,
+                            dispatch_gate=_SpyGate(budget_line=ctx.budget_line),
+                            expected_model_version="example-model-v1",
+                            allowed_request_body_keys=_TEST_BODY_KEYS,
+                            allowed_request_headers=_TEST_REQ_HEADERS,
+                            bind_host=bad_host,
+                        )
+                    )
+
+        # Non-loopback plaintext http:// model_endpoint MUST refuse startup.
+        with self.assertRaises(ValueError):
+            self.mp.MeteringProxyServer(
+                self.mp.MeteringProxyConfig(
+                    model_endpoint="http://api.example.invalid/v1/messages",
+                    network_allowlist=("api.example.invalid",),
+                    prices=prices,
+                    profile_max_output_tokens=32_000,
+                    bound_context=ctx,
+                    dispatch_gate=_SpyGate(budget_line=ctx.budget_line),
+                    expected_model_version="example-model-v1",
+                    allowed_request_body_keys=_TEST_BODY_KEYS,
+                    allowed_request_headers=_TEST_REQ_HEADERS,
+                )
+            )
+        # Non-loopback https:// model_endpoint is allowed to construct.
+        https_proxy = self.mp.MeteringProxyServer(
+            self.mp.MeteringProxyConfig(
+                model_endpoint="https://api.example.invalid/v1/messages",
+                network_allowlist=("api.example.invalid",),
+                prices=prices,
+                profile_max_output_tokens=32_000,
+                bound_context=ctx,
+                dispatch_gate=_SpyGate(budget_line=ctx.budget_line),
+                expected_model_version="example-model-v1",
+                allowed_request_body_keys=_TEST_BODY_KEYS,
+                allowed_request_headers=_TEST_REQ_HEADERS,
+            )
+        )
+        self.assertEqual(https_proxy.bound_context, ctx)
+
+        # BoundDispatchContext validation: missing part, missing c_cap, bad kind, unhashable budget_line.
+        with self.assertRaises(ValueError):
+            _arm_context(self.mp, budget_line="B-01", part=None)
+        with self.assertRaises(ValueError):
+            _arm_context(self.mp, budget_line="B-01", part="main", c_cap_usd_micros=None)
+        with self.assertRaises(ValueError):
+            _call_unit_context(self.mp, kind="unknown")
+        with self.assertRaises(ValueError):
+            self.mp.BoundDispatchContext(
+                budget_line=["B-01"],  # type: ignore[arg-type]
+                registration_id="reg-1",
+                preimage=ctx.preimage,
+                part="main",
+                attempt_no=0,
+                c_cap_usd_micros=100,
+            )
+
+    def test_refuses_model_endpoint_outside_allowlist(self) -> None:
+        prices = self.mp.PriceSnapshot.from_dict(_default_registration_prices())
+        ctx = _arm_context(self.mp)
+        with self.assertRaises(ValueError):
+            self.mp.MeteringProxyServer(
+                self.mp.MeteringProxyConfig(
+                    model_endpoint="http://127.0.0.1:19999/v1/messages",
+                    network_allowlist=("127.0.0.1:18888",),
+                    prices=prices,
+                    profile_max_output_tokens=32_000,
+                    bound_context=ctx,
+                    dispatch_gate=_SpyGate(budget_line=ctx.budget_line),
+                    expected_model_version="example-model-v1",
+                    allowed_request_body_keys=_TEST_BODY_KEYS,
+                    allowed_request_headers=_TEST_REQ_HEADERS,
+                )
+            )
+
+
+class LoopbackMeteringProxyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mp = _load_proxy()
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.secret = _fake_secret("model-key")
+        self.cred_path = self.root / "model.key"
+        self.cred_path.write_text(self.secret + "\n", encoding="utf-8")
+        os.chmod(self.cred_path, 0o600)
+        self.prices = self.mp.PriceSnapshot.from_dict(_default_registration_prices())
+
+    def _start_proxy(
+        self,
+        model_upstream: _FakeUpstream,
+        *,
+        bound_context: Any = None,
+        extra_allowlist: tuple[str, ...] = (),
+        credential_file: Path | None = None,
+        wall_clock_limit_ms: int = 3_600_000,
+        main_cap_in: int | None = None,
+        main_cap_out: int | None = None,
+        pilot_cap_in: int = 3_000_000,
+        pilot_cap_out: int = 80_000,
+        margin_bytes: int = 4_096,
+        max_request_body_bytes: int = 16 * 1024 * 1024,
+        max_response_body_bytes: int = 32 * 1024 * 1024,
+        dispatch_gate: Any = None,
+        expected_model_version: str = "example-model-v1",
+        clock_ms: Any = None,
+        model_endpoint_override: str | None = None,
+    ) -> Any:
+        allowlist = (f"127.0.0.1:{model_upstream.port}", *extra_allowlist)
+        kwargs: dict[str, Any] = {}
+        if clock_ms is not None:
+            kwargs["clock_ms"] = clock_ms
+        ctx = bound_context if bound_context is not None else _arm_context(self.mp)
+        gate = dispatch_gate if dispatch_gate is not None else _SpyGate(budget_line=ctx.budget_line)
+        cfg = self.mp.MeteringProxyConfig(
+            model_endpoint=model_endpoint_override or f"{model_upstream.base_url}/v1/messages",
+            network_allowlist=allowlist,
+            prices=self.prices,
+            profile_max_output_tokens=32_000,
+            bound_context=ctx,
+            dispatch_gate=gate,
+            expected_model_version=expected_model_version,
+            allowed_request_body_keys=_TEST_BODY_KEYS,
+            allowed_request_headers=_TEST_REQ_HEADERS,
+            credential_file=self.cred_path if credential_file is None else credential_file,
+            credential_header="x-api-key",
+            wall_clock_limit_ms=wall_clock_limit_ms,
+            main_cap_in=main_cap_in,
+            main_cap_out=main_cap_out,
+            pilot_cap_in=pilot_cap_in,
+            pilot_cap_out=pilot_cap_out,
+            margin_bytes=margin_bytes,
+            max_request_body_bytes=max_request_body_bytes,
+            max_response_body_bytes=max_response_body_bytes,
+            **kwargs,
+        )
+        proxy = self.mp.MeteringProxyServer(cfg)
+        proxy.start()
+        self.addCleanup(proxy.close)
+        return proxy
+
+    def _post(
+        self,
+        proxy: Any,
+        path: str,
+        raw_body: bytes,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection(proxy.bind_host, proxy.port, timeout=10)
+        try:
+            req_headers = {"Content-Type": "application/json", **(headers or {})}
+            conn.request("POST", path, body=raw_body, headers=req_headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_headers, data
+        finally:
+            conn.close()
+
+    def test_json_forwarding_injects_credential_only_to_model_and_strips_all_client_auth_headers(
+        self,
+    ) -> None:
+        def model_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            _send_json_response(
+                handler,
+                200,
+                {
+                    "id": "msg_1",
+                    "model": "example-model-v1",
+                    "usage": {
+                        "input_tokens": 1_000,
+                        "output_tokens": 100,
+                        "cache_read_input_tokens": 500,
+                        "cache_creation_input_tokens": 200,
+                        "cache_creation": {
+                            "ephemeral_5m_input_tokens": 150,
+                            "ephemeral_1h_input_tokens": 50,
+                        },
+                        "output_tokens_details": {"thinking_tokens": 10},
+                    },
+                },
+            )
+
+        def pkg_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            _send_json_response(handler, 200, {"pkg": "ok"})
+
+        model_up = _FakeUpstream(model_handler)
+        self.addCleanup(model_up.close)
+        pkg_up = _FakeUpstream(pkg_handler)
+        self.addCleanup(pkg_up.close)
+
+        proxy = self._start_proxy(
+            model_up, extra_allowlist=(f"127.0.0.1:{pkg_up.port}",)
+        )
+        raw_body = b'{ "model": "example-model-v1", "max_tokens" : 1000,  "messages": [ { "role": "user", "content": "hi" } ] }'
+        status, resp_headers, resp_bytes = self._post(
+            proxy,
+            "/v1/messages",
+            raw_body,
+            headers={
+                "Authorization": "Bearer rogue-account-token",
+                "api-key": "rogue-api-key",
+                "x-goog-api-key": "rogue-goog-key",
+                "Accept-Encoding": "gzip, deflate, br",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn(self.secret.encode("utf-8"), resp_bytes)
+        self.assertNotIn(self.secret, json.dumps(resp_headers))
+
+        self.assertEqual(len(model_up.requests), 1)
+        sent = model_up.requests[0]
+        self.assertEqual(sent["body"], raw_body)
+        # Only configured credential injected; ALL client auth headers stripped; Accept-Encoding forced identity!
+        self.assertEqual(sent["headers"].get("x-api-key"), self.secret)
+        self.assertNotIn("authorization", sent["headers"])
+        self.assertNotIn("api-key", sent["headers"])
+        self.assertNotIn("x-goog-api-key", sent["headers"])
+        self.assertEqual(sent["headers"].get("accept-encoding"), "identity")
+
+        arm = proxy.arm_state()
+        self.assertEqual(arm.cost_usd_micros, 3_625)
+        self.assertEqual(arm.input_tokens, 1_700)
+        self.assertEqual(arm.output_tokens, 100)
+        self.assertEqual(
+            arm.usage_by_category,
+            {
+                "input": 1_000,
+                "output": 100,
+                "cache_write_5m": 150,
+                "cache_write_1h": 50,
+                "cache_read": 500,
+            },
+        )
+        self.assertEqual(arm.models_seen, ["example-model-v1"])
+
+        # Allowlisted non-model host receives ZERO credentials and ALL auth headers stripped.
+        conn = http.client.HTTPConnection(proxy.bind_host, proxy.port, timeout=10)
+        try:
+            conn.request(
+                "GET",
+                f"{pkg_up.base_url}/index.json",
+                headers={
+                    "x-api-key": "client-supplied-should-strip",
+                    "Authorization": "Bearer strip-me",
+                    "api-key": "strip-me-2",
+                },
+            )
+            pkg_resp = conn.getresponse()
+            self.assertEqual(pkg_resp.status, 200)
+            pkg_resp.read()
+        finally:
+            conn.close()
+        self.assertEqual(len(pkg_up.requests), 1)
+        for bad_hdr in ("x-api-key", "authorization", "api-key"):
+            self.assertNotIn(bad_hdr, pkg_up.requests[0]["headers"])
+        self.assertEqual(proxy.disallowed_egress_attempts, 0)
+
+    def test_compressed_model_response_settles_usage_incomplete_and_escalates(self) -> None:
+        def gzip_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            raw = gzip.compress(
+                json.dumps({"usage": {"input_tokens": 500, "output_tokens": 100}}).encode("utf-8")
+            )
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Encoding", "gzip")
+            handler.send_header("Content-Length", str(len(raw)))
+            handler.end_headers()
+            handler.wfile.write(raw)
+
+        model_up = _FakeUpstream(gzip_handler)
+        self.addCleanup(model_up.close)
+        spy = _SpyGate()
+        proxy = self._start_proxy(model_up, dispatch_gate=spy)
+
+        req_body = b'{"model":"example-model-v1","max_tokens":100}'
+        expected_u = self.mp.compute_general_reserve(
+            self.prices, len(req_body), 100, 32_000, margin_bytes=4_096
+        )
+        st, _, _ = self._post(proxy, "/v1/messages", req_body)
+        self.assertEqual(st, 200)
+        arm = proxy.arm_state()
+        self.assertEqual(arm.compressed_response_requests, 1)
+        self.assertEqual(arm.usage_incomplete_requests, 1)
+        self.assertEqual(arm.reserve_settled_usd_micros, expected_u)
+        self.assertEqual(arm.cost_usd_micros, 0)
+        self.assertTrue(
+            any(e.get("reason") == "compressed_model_response" for e in arm.escalations)
+        )
+        self.assertEqual(spy.after_calls[0]["settled_usd_micros"], expected_u)
+        self.assertEqual(spy.after_calls[0]["terminal_reason"], "usage_incomplete")
+
+    def test_blocks_non_exact_model_paths_methods_schemes_uppercase_hosts_and_x_rsia_headers(
+        self,
+    ) -> None:
+        model_up = _FakeUpstream(lambda h, r: _send_json_response(h, 200, {}))
+        self.addCleanup(model_up.close)
+        forbidden_up = _FakeUpstream(lambda h, r: _send_json_response(h, 200, {}))
+        self.addCleanup(forbidden_up.close)
+
+        proxy = self._start_proxy(model_up)
+
+        # 1) Non-exact paths on model host -> 403, ZERO outbound.
+        for bad_path in ("/v1/messages/batches", "/v1/files", "/admin/keys", "/v1/messages?extra=1"):
+            with self.subTest(bad_path=bad_path):
+                st, _, _ = self._post(proxy, bad_path, b'{"max_tokens":10}')
+                self.assertEqual(st, 403)
+
+        # 2) Non-POST method on exact model path -> 403, ZERO outbound.
+        conn = http.client.HTTPConnection(proxy.bind_host, proxy.port, timeout=10)
+        try:
+            conn.request("GET", "/v1/messages")
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 403)
+        finally:
+            conn.close()
+
+        # 3) Uppercase HTTP:// non-allowlisted host -> 403, ZERO outbound.
+        conn = http.client.HTTPConnection(proxy.bind_host, proxy.port, timeout=10)
+        try:
+            conn.request("POST", f"HTTP://{forbidden_up.host}:{forbidden_up.port}/x", body=b"{}")
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 403)
+        finally:
+            conn.close()
+
+        # 4) Wrong scheme on model host (https requested against http endpoint) -> 403, ZERO outbound.
+        conn = http.client.HTTPConnection(proxy.bind_host, proxy.port, timeout=10)
+        try:
+            conn.request(
+                "POST",
+                f"https://{model_up.host}:{model_up.port}/v1/messages",
+                body=b'{"max_tokens":10}',
+            )
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 403)
+        finally:
+            conn.close()
+
+        # 5) HTTPS-configured model endpoint receiving http:// request -> 403, ZERO outbound.
+        https_proxy = self._start_proxy(
+            model_up,
+            model_endpoint_override=f"https://127.0.0.1:{model_up.port}/v1/messages",
+        )
+        conn = http.client.HTTPConnection(https_proxy.bind_host, https_proxy.port, timeout=10)
+        try:
+            conn.request(
+                "POST",
+                f"http://127.0.0.1:{model_up.port}/v1/messages",
+                body=b'{"max_tokens":10}',
+            )
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 403)
+        finally:
+            conn.close()
+
+        # 6) Any client-supplied X-RSIA-* header -> 400, ZERO outbound.
+        for bad_hdr in (
+            {"X-RSIA-Target-Url": f"{model_up.base_url}/admin/keys"},
+            {"X-RSIA-Arm-Run-Id": "f" * 32},
+            {"X-RSIA-Part": ""},
+            {"X-RSIA-Attempt-No": "2"},
+        ):
+            with self.subTest(bad_hdr=bad_hdr):
+                st, _, _ = self._post(proxy, "/v1/messages", b'{"max_tokens":10}', headers=bad_hdr)
+                self.assertEqual(st, 400)
+
+        self.assertEqual(len(model_up.requests), 0)
+        self.assertEqual(len(forbidden_up.requests), 0)
+
+    def test_streaming_sse_extracts_message_start_and_last_message_delta_and_flags_mismatch(
+        self,
+    ) -> None:
+        sse_chunks = [
+            (
+                b"event: message_start\n"
+                b'data: {"type":"message_start","message":{"model":"stream-model-1","usage":{'
+                b'"input_tokens":500,"cache_read_input_tokens":1000,'
+                b'"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":0},'
+                b'"cache_creation_input_tokens":100,"output_tokens":1}}}\n\n'
+            ),
+            (
+                b"event: content_block_delta\n"
+                b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}\n\n'
+            ),
+            (
+                b"event: message_delta\n"
+                b'data: {"type":"message_delta","usage":{"output_tokens":10}}\n\n'
+            ),
+            (
+                b"event: message_delta\n"
+                b'data: {"type":"message_delta","usage":{"input_tokens":0,"output_tokens":250}}\n\n'
+            ),
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ]
+
+        def sse_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            payload = b"".join(sse_chunks)
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            handler.wfile.write(payload)
+
+        model_up = _FakeUpstream(sse_handler)
+        self.addCleanup(model_up.close)
+        proxy = self._start_proxy(model_up)
+
+        status, _, body = self._post(
+            proxy, "/v1/messages", b'{"model":"example-model-v1","stream":true,"max_tokens":1000}'
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"".join(sse_chunks))
+        arm = proxy.arm_state()
+        self.assertEqual(arm.usage_incomplete_requests, 0)
+        # message_delta's input_tokens=0 MUST NOT overwrite message_start's 500!
+        self.assertEqual(arm.input_tokens, 1600)
+        self.assertEqual(arm.output_tokens, 250)
+        self.assertEqual(arm.cost_usd_micros, 3850)
+        self.assertEqual(arm.sse_input_mismatch_requests, 1)
+        self.assertTrue(
+            any(e.get("reason") == "sse_input_usage_mismatch" for e in arm.escalations)
+        )
+
+    def test_broken_sse_and_truncated_json_settle_reserve_without_voiding_arm(self) -> None:
+        responses = [
+            (
+                "text/event-stream",
+                b"event: message_start\n"
+                b'data: {"type":"message_start","message":{"usage":{"input_tokens":50}}}\n\n',
+            ),
+            ("application/json", b'{"usage":{"input_tokens":10'),
+            (
+                "application/json",
+                json.dumps(
+                    {"model": "m1", "usage": {"input_tokens": 10, "output_tokens": 20}}
+                ).encode("utf-8"),
+            ),
+        ]
+
+        def seq_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            ctype, body = responses.pop(0)
+            handler.send_response(200)
+            handler.send_header("Content-Type", ctype)
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+
+        model_up = _FakeUpstream(seq_handler)
+        self.addCleanup(model_up.close)
+        proxy = self._start_proxy(model_up)
+
+        req_body = b'{"model":"example-model-v1","stream":true,"max_tokens":100}'
+        expected_u = self.mp.compute_general_reserve(
+            self.prices, len(req_body), 100, 32_000, margin_bytes=4_096
+        )
+        self.assertEqual(self._post(proxy, "/v1/messages", req_body)[0], 200)
+        self.assertEqual(self._post(proxy, "/v1/messages", req_body)[0], 200)
+        arm = proxy.arm_state()
+        self.assertEqual(arm.usage_incomplete_requests, 2)
+        self.assertEqual(arm.cost_usd_micros, 0)
+        self.assertEqual(arm.reserve_settled_usd_micros, 2 * expected_u)
+
+        # Third request completes normally.
+        self.assertEqual(
+            self._post(proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":100}')[0],
+            200,
+        )
+        arm = proxy.arm_state()
+        self.assertEqual(arm.usage_incomplete_requests, 2)
+        self.assertGreater(arm.cost_usd_micros, 0)
+
+    def test_no_response_bills_reserve_u_and_calls_gate_after_settle_with_reserve(self) -> None:
+        # Allocate a closed loopback port so upstream connection fails with no_response.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            dead_port = s.getsockname()[1]
+
+        spy = _SpyGate()
+        cfg = self.mp.MeteringProxyConfig(
+            model_endpoint=f"http://127.0.0.1:{dead_port}/v1/messages",
+            network_allowlist=(f"127.0.0.1:{dead_port}",),
+            prices=self.prices,
+            profile_max_output_tokens=32_000,
+            bound_context=_arm_context(self.mp),
+            dispatch_gate=spy,
+            expected_model_version="example-model-v1",
+            allowed_request_body_keys=_TEST_BODY_KEYS,
+            allowed_request_headers=_TEST_REQ_HEADERS,
+            credential_file=self.cred_path,
+            upstream_timeout_secs=2.0,
+        )
+        proxy = self.mp.MeteringProxyServer(cfg)
+        proxy.start()
+        self.addCleanup(proxy.close)
+
+        req_body = b'{"model":"example-model-v1","max_tokens":100}'
+        expected_u = self.mp.compute_general_reserve(
+            self.prices, len(req_body), 100, 32_000, margin_bytes=4_096
+        )
+        self.assertGreater(expected_u, 0)
+        st, _, _ = self._post(proxy, "/v1/messages", req_body)
+        self.assertEqual(st, 502)
+        # MUST record reserve_u (NOT 0) both in proxy state and in gate.after_settle!
+        self.assertEqual(proxy.arm_state().reserve_settled_usd_micros, expected_u)
+        self.assertEqual(len(spy.after_calls), 1)
+        self.assertEqual(spy.after_calls[0]["settled_usd_micros"], expected_u)
+        self.assertEqual(spy.after_calls[0]["settled_by"], "reserve")
+        self.assertEqual(spy.after_calls[0]["terminal_reason"], "no_response")
+        self.assertEqual(spy.after_calls[0]["token"], "tok-1")
+
+    def test_gate_refusal_layer3_marker_and_after_settle_contract(self) -> None:
+        model_up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": "m1", "usage": {"input_tokens": 100, "output_tokens": 50}}
+            )
+        )
+        self.addCleanup(model_up.close)
+
+        # First call allowed, second call refused by Layer 3.
+        def decide(_ctx: Any, idx: int) -> Any:
+            if idx == 1:
+                return self.mp.PreForwardDecision(allowed=True, token="tok-ok")
+            return self.mp.PreForwardDecision(
+                allowed=False,
+                http_status=429,
+                reason="arm_run_cost_cap_exceeded",
+                layers_hit=(3,),
+            )
+
+        spy = _SpyGate(decision_fn=decide)
+        proxy = self._start_proxy(model_up, dispatch_gate=spy)
+
+        s1, _, _ = self._post(proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":100}')
+        self.assertEqual(s1, 200)
+        self.assertEqual(len(spy.after_calls), 1)
+        self.assertEqual(spy.after_calls[0]["token"], "tok-ok")
+        self.assertEqual(spy.after_calls[0]["settled_by"], "usage")
+        self.assertEqual(spy.after_calls[0]["terminal_reason"], "completed")
+
+        s2, _, b2 = self._post(proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":100}')
+        self.assertEqual(s2, 429)
+        self.assertIn(b"arm_run_cost_cap_exceeded", b2)
+        self.assertEqual(len(model_up.requests), 1)  # Zero upstream dispatch on refusal!
+        arm = proxy.arm_state()
+        self.assertEqual(arm.truncation_reason, "truncated_cost_cap")
+        self.assertEqual(arm.y_forced, 0)
+
+    def test_non_2xx_over_reserve_and_unclassified_usage_are_recorded(self) -> None:
+        responses = [
+            (529, {"error": "overloaded"}),
+            (
+                200,
+                {
+                    "usage": {
+                        "input_tokens": 500_000,
+                        "output_tokens": 50_000,
+                        "extra": {"mystery_tokens": 7},
+                    }
+                },
+            ),
+        ]
+
+        def seq_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            status, payload = responses.pop(0)
+            _send_json_response(handler, status, payload)
+
+        model_up = _FakeUpstream(seq_handler)
+        self.addCleanup(model_up.close)
+        proxy = self._start_proxy(model_up, margin_bytes=16)
+
+        self.assertEqual(
+            self._post(proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":10}')[0],
+            529,
+        )
+        arm = proxy.arm_state()
+        self.assertEqual(arm.cost_usd_micros, 0)
+        self.assertEqual(arm.reserve_settled_usd_micros, 0)
+
+        self.assertEqual(
+            self._post(proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":10}')[0],
+            200,
+        )
+        arm = proxy.arm_state()
+        self.assertEqual(arm.over_reserve_requests, 1)
+        self.assertEqual(arm.unclassified_usage_requests, 1)
+
+    def test_canary_oversize_refused_before_dispatch_and_post_response_input_over_limit(
+        self,
+    ) -> None:
+        def canary_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            _send_json_response(
+                handler,
+                200,
+                {"model": "m1", "usage": {"input_tokens": 4_001, "output_tokens": 10}},
+            )
+
+        model_up = _FakeUpstream(canary_handler)
+        self.addCleanup(model_up.close)
+
+        p1 = self._start_proxy(model_up, bound_context=_call_unit_context(self.mp, name="c1"))
+        oversize = json.dumps({"max_tokens": 2000, "prompt": "x" * 4000}).encode("utf-8")
+        s1, _, b1 = self._post(p1, "/v1/messages", oversize)
+        self.assertEqual(s1, 400)
+        self.assertIn(b"canary_oversize", b1)
+        self.assertEqual(len(model_up.requests), 0)
+        self.assertTrue(p1.arm_state().canary_oversize)
+
+        p2 = self._start_proxy(model_up, bound_context=_call_unit_context(self.mp, name="c2"))
+        cached = json.dumps(
+            {"max_tokens": 2000, "cache_control": {"type": "ephemeral"}}
+        ).encode("utf-8")
+        s2, _, b2 = self._post(p2, "/v1/messages", cached)
+        self.assertEqual(s2, 400)
+        self.assertIn(b"canary_oversize", b2)
+        self.assertEqual(len(model_up.requests), 0)
+
+        p3 = self._start_proxy(model_up, bound_context=_call_unit_context(self.mp, name="c3"))
+        good_probe = json.dumps(
+            {"model": "example-model-v1", "max_tokens": 2000, "prompt": "ok"}
+        ).encode("utf-8")
+        s3, _, _ = self._post(p3, "/v1/messages", good_probe)
+        self.assertEqual(s3, 200)
+        self.assertEqual(len(model_up.requests), 1)
+        self.assertTrue(p3.arm_state().canary_oversize)
+
+    def test_wall_clock_2s_and_live_session_truncation(self) -> None:
+        now = [1_000]
+        model_up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(model_up.close)
+        proxy = self._start_proxy(
+            model_up, wall_clock_limit_ms=2_000, clock_ms=lambda: now[0]
+        )
+
+        # Two completed sessions: 900 + 900 = 1800ms (< 2000ms), 50s gap excluded.
+        proxy.record_session(None, 0, 900)
+        proxy.record_session(None, 50_000, 50_900)
+        self.assertEqual(
+            self._post(proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":10}')[0],
+            200,
+        )
+        self.assertEqual(proxy.arm_state().truncation_reason, "none")
+
+        # Live session pushes elapsed to 2000ms -> truncated_wall_clock.
+        proxy.start_session()
+        now[0] = 1_200
+        s2, _, b2 = self._post(
+            proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":10}'
+        )
+        self.assertEqual(s2, 429)
+        self.assertIn(b"truncated_wall_clock", b2)
+        self.assertEqual(proxy.arm_state().y_forced, 0)
+        self.assertEqual(len(model_up.requests), 1)
+
+    def test_pilot_and_main_cap_exact_equality_boundaries(self) -> None:
+        usages = [
+            {"input_tokens": 999, "output_tokens": 10},  # pilot: 999 < 1000 -> NOT truncated
+            {"input_tokens": 1, "output_tokens": 0},  # pilot: 1000 == 1000 -> TRUNCATED!
+            {"input_tokens": 1_000, "output_tokens": 500},  # main: == cap -> NOT exceeded
+            {"input_tokens": 1, "output_tokens": 0},  # main: 1001 > 1000 -> exceeded, NOT truncated
+        ]
+
+        def seq_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            _send_json_response(handler, 200, {"usage": usages.pop(0)})
+
+        model_up = _FakeUpstream(seq_handler)
+        self.addCleanup(model_up.close)
+
+        # Pilot equality check: input == pilot_cap_in triggers truncation; pilot_cap_in - 1 does not.
+        pilot_ctx = _arm_context(
+            self.mp, cluster_id="c-pilot", part="pilot", c_cap_usd_micros=None
+        )
+        p_pilot = self._start_proxy(
+            model_up, bound_context=pilot_ctx, pilot_cap_in=1_000, pilot_cap_out=500
+        )
+        m_body = b'{"model":"example-model-v1","max_tokens":10}'
+        self.assertEqual(self._post(p_pilot, "/v1/messages", m_body)[0], 200)
+        self.assertEqual(p_pilot.arm_state().truncation_reason, "none")
+        self.assertEqual(self._post(p_pilot, "/v1/messages", m_body)[0], 200)
+        self.assertEqual(p_pilot.arm_state().truncation_reason, "truncated_pilot")
+        self.assertEqual(p_pilot.arm_state().y_forced, 0)
+        self.assertEqual(self._post(p_pilot, "/v1/messages", m_body)[0], 429)
+
+        # Main equality check: == main_cap_in/out is NOT exceeded; +1 IS exceeded without truncation!
+        main_ctx = _arm_context(
+            self.mp, cluster_id="c-main", part="main", c_cap_usd_micros=5_000_000
+        )
+        p_main = self._start_proxy(
+            model_up, bound_context=main_ctx, main_cap_in=1_000, main_cap_out=500
+        )
+        self.assertEqual(self._post(p_main, "/v1/messages", m_body)[0], 200)
+        self.assertFalse(p_main.arm_state().token_cap_exceeded)
+        self.assertEqual(self._post(p_main, "/v1/messages", m_body)[0], 200)
+        self.assertTrue(p_main.arm_state().token_cap_exceeded)
+        self.assertEqual(p_main.arm_state().truncation_reason, "none")
+        self.assertIsNone(p_main.arm_state().y_forced)
+
+    def test_framing_hardening_size_caps_and_client_disconnect_without_traceback(self) -> None:
+        release_upstream = threading.Event()
+        upstream_started = threading.Event()
+
+        def slow_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            upstream_started.set()
+            release_upstream.wait(timeout=3)
+            _send_json_response(
+                handler, 200, {"usage": {"input_tokens": 100, "output_tokens": 50}}
+            )
+
+        model_up = _FakeUpstream(slow_handler)
+        self.addCleanup(model_up.close)
+        spy = _SpyGate()
+        proxy = self._start_proxy(
+            model_up,
+            max_request_body_bytes=128,
+            max_response_body_bytes=512,
+            dispatch_gate=spy,
+        )
+
+        # 1) Content-Length shorter than declared body (EOF early) -> 400 + close, ZERO outbound!
+        with socket.create_connection((proxy.bind_host, proxy.port), timeout=5) as sock:
+            sock.sendall(
+                b"POST /v1/messages HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 50\r\n\r\n"
+                b'{"short":1}'
+            )
+            sock.shutdown(socket.SHUT_WR)
+            resp_raw = sock.recv(4096)
+        self.assertIn(b"400", resp_raw.splitlines()[0])
+        self.assertEqual(len(model_up.requests), 0)
+
+        # 2) Both Content-Length and Transfer-Encoding -> 400 + close, ZERO outbound!
+        with socket.create_connection((proxy.bind_host, proxy.port), timeout=5) as sock:
+            sock.sendall(
+                b"POST /v1/messages HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 2\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+                b"0\r\n\r\n"
+            )
+            resp_raw = sock.recv(4096)
+        self.assertIn(b"400", resp_raw.splitlines()[0])
+        self.assertEqual(len(model_up.requests), 0)
+
+        # 3) Oversize request body -> 413 + close, ZERO outbound!
+        st_big, _, _ = self._post(proxy, "/v1/messages", b'{"p":"' + b"x" * 200 + b'"}')
+        self.assertEqual(st_big, 413)
+        self.assertEqual(len(model_up.requests), 0)
+
+        # 4) Client disconnects while upstream is answering -> NO traceback, accounting still settles!
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_buf):
+            sock = socket.create_connection((proxy.bind_host, proxy.port), timeout=5)
+            body = b'{"model":"example-model-v1","max_tokens":50}'
+            sock.sendall(
+                (
+                    f"POST /v1/messages HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{proxy.port}\r\n"
+                    f"Content-Length: {len(body)}\r\n\r\n"
+                ).encode("ascii")
+                + body
+            )
+            self.assertTrue(upstream_started.wait(timeout=3))
+            sock.close()
+            release_upstream.set()
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and len(spy.after_calls) == 0:
+                time.sleep(0.02)
+        self.assertEqual(len(spy.after_calls), 1)
+        self.assertEqual(proxy.arm_state().input_tokens, 100)
+        self.assertEqual(proxy.arm_state().output_tokens, 50)
+        self.assertNotIn("Traceback", err_buf.getvalue())
+
+        # 5) Oversize response body -> 502 + settled at reserve_u + escalation!
+        big_up = _FakeUpstream(
+            lambda h, r: _send_json_response(h, 200, {"pad": "x" * 2_000})
+        )
+        self.addCleanup(big_up.close)
+        p_small_resp = self._start_proxy(big_up, max_response_body_bytes=128)
+        st_r, _, _ = self._post(
+            p_small_resp, "/v1/messages", b'{"model":"example-model-v1","max_tokens":50}'
+        )
+        self.assertEqual(st_r, 502)
+        self.assertEqual(p_small_resp.arm_state().usage_incomplete_requests, 1)
+        self.assertTrue(
+            any(
+                e.get("reason") == "response_body_too_large"
+                for e in p_small_resp.arm_state().escalations
+            )
+        )
+
+    def test_per_arm_serialization_prevents_concurrent_truncation_bypass_and_races(self) -> None:
+        in_flight = 0
+        max_concurrent = 0
+        lock = threading.Lock()
+
+        def delayed_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            nonlocal in_flight, max_concurrent
+            with lock:
+                in_flight += 1
+                max_concurrent = max(max_concurrent, in_flight)
+            time.sleep(0.05)
+            with lock:
+                in_flight -= 1
+            _send_json_response(
+                handler, 200, {"usage": {"input_tokens": 1_000, "output_tokens": 100}}
+            )
+
+        model_up = _FakeUpstream(delayed_handler)
+        self.addCleanup(model_up.close)
+        # Pilot cap = 1_000: FIRST request trips pilot truncation; concurrent 2nd MUST wait & get 429!
+        pilot_ctx = _arm_context(
+            self.mp, cluster_id="c-race", part="pilot", c_cap_usd_micros=None
+        )
+        proxy = self._start_proxy(model_up, bound_context=pilot_ctx, pilot_cap_in=1_000)
+
+        statuses: list[int] = []
+        barrier = threading.Barrier(2)
+
+        def worker() -> None:
+            barrier.wait()
+            st, _, _ = self._post(
+                proxy, "/v1/messages", b'{"model":"example-model-v1","max_tokens":100}'
+            )
+            statuses.append(st)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        self.assertEqual(sorted(statuses), [200, 429])
+        self.assertEqual(max_concurrent, 1)
+        self.assertEqual(len(model_up.requests), 1)
+        self.assertEqual(proxy.arm_state().input_tokens, 1_000)
+
+        # 10 concurrent non-truncating requests on main arm sum exact totals without lost updates.
+        fast_up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"usage": {"input_tokens": 100, "output_tokens": 10}}
+            )
+        )
+        self.addCleanup(fast_up.close)
+        p_main = self._start_proxy(fast_up)
+        b10 = threading.Barrier(10)
+        res10: list[int] = []
+
+        def w10() -> None:
+            b10.wait()
+            res10.append(
+                self._post(
+                    p_main, "/v1/messages", b'{"model":"example-model-v1","max_tokens":50}'
+                )[0]
+            )
+
+        ts = [threading.Thread(target=w10) for _ in range(10)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=10)
+        self.assertEqual(res10, [200] * 10)
+        self.assertEqual(p_main.arm_state().input_tokens, 1_000)
+        self.assertEqual(p_main.arm_state().output_tokens, 100)
+
+        # Verify _record_settlement acquires proxy._lock (catches removing lock in settlement).
+        done = threading.Event()
+        fake_settlement = self.mp.SettlementResult(
+            usage_incomplete=False,
+            settled=10,
+            counts_layer3=10,
+            settled_by="usage",
+            terminal_reason="completed",
+            unpriced_token_fields=(),
+            over_reserve=False,
+            input_tokens=1,
+            output_tokens=1,
+            usage_by_category={"input": 1, "output": 1},
+        )
+        with p_main._lock:
+            t_lock = threading.Thread(
+                target=lambda: (
+                    p_main._record_settlement(
+                        arm_run_id=p_main.bound_context.unit_id,
+                        part="main",
+                        is_canary=False,
+                        model_seen="m1",
+                        settlement=fake_settlement,
+                        reserve_u=100,
+                    ),
+                    done.set(),
+                )
+            )
+            t_lock.start()
+            self.assertFalse(done.wait(timeout=0.1))
+        self.assertTrue(done.wait(timeout=2.0))
+        t_lock.join(timeout=2.0)
+
+    def test_chunked_request_body_forwarded_verbatim(self) -> None:
+        model_up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"usage": {"input_tokens": 20, "output_tokens": 10}}
+            )
+        )
+        self.addCleanup(model_up.close)
+        proxy = self._start_proxy(model_up)
+
+        payload = b'{"model":"example-model-v1","max_tokens":50,"messages":[{"role":"user","content":"chunked"}]}'
+        chunked = (
+            f"{len(payload[:20]):x}\r\n".encode("ascii")
+            + payload[:20]
+            + b"\r\n"
+            + f"{len(payload[20:]):x}\r\n".encode("ascii")
+            + payload[20:]
+            + b"\r\n0\r\n\r\n"
+        )
+        conn = http.client.HTTPConnection(proxy.bind_host, proxy.port, timeout=10)
+        try:
+            conn.putrequest("POST", "/v1/messages")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Transfer-Encoding", "chunked")
+            conn.endheaders()
+            conn.send(chunked)
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 200)
+        finally:
+            conn.close()
+        self.assertEqual(len(model_up.requests), 1)
+        self.assertEqual(model_up.requests[0]["body"], payload)
+
+
+class Round2AdversarialFixTests(unittest.TestCase):
+    """Red-first tests covering every round-2 PR #124 review item and missing mutation check."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mp = _load_proxy()
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.secret = _fake_secret("r2-model-key")
+        self.cred_path = self.root / "model.key"
+        self.cred_path.write_text(self.secret + "\n", encoding="utf-8")
+        os.chmod(self.cred_path, 0o600)
+        self.prices = self.mp.PriceSnapshot.from_dict(_default_registration_prices())
+        self.reg_model = "syn-model-v1"
+
+    def _make_gate(
+        self,
+        *,
+        budget_line: str = "B-01",
+        decision_fn: Any = None,
+    ) -> Any:
+        gate = _SpyGate(decision_fn=decision_fn)
+        gate.budget_line = budget_line
+        return gate
+
+    def _start_r2_proxy(
+        self,
+        upstream: _FakeUpstream,
+        *,
+        gate: Any = None,
+        bound_context: Any = None,
+        expected_model_version: str | None = None,
+    ) -> Any:
+        ctx = bound_context if bound_context is not None else _arm_context(self.mp)
+        resolved_gate = gate if gate is not None else self._make_gate(budget_line=ctx.budget_line)
+        cfg = self.mp.MeteringProxyConfig(
+            model_endpoint=f"{upstream.base_url}/v1/messages",
+            network_allowlist=(f"127.0.0.1:{upstream.port}",),
+            prices=self.prices,
+            profile_max_output_tokens=32_000,
+            bound_context=ctx,
+            dispatch_gate=resolved_gate,
+            expected_model_version=(
+                self.reg_model if expected_model_version is None else expected_model_version
+            ),
+            allowed_request_body_keys=_TEST_BODY_KEYS,
+            allowed_request_headers=_TEST_REQ_HEADERS,
+            credential_file=self.cred_path,
+        )
+        proxy = self.mp.MeteringProxyServer(cfg)
+        proxy.start()
+        self.addCleanup(proxy.close)
+        return proxy
+
+    def _post(self, proxy: Any, body: bytes) -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection(proxy.bind_host, proxy.port, timeout=10)
+        try:
+            conn.request(
+                "POST",
+                "/v1/messages",
+                body=body,
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    def test_124_1_dispatch_gate_mandatory_budget_line_checked_and_exception_refuses_zero_outbound(
+        self,
+    ) -> None:
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+
+        # Omitting dispatch_gate MUST fail (no None default).
+        with self.assertRaises((TypeError, ValueError)):
+            cfg_omit = self.mp.MeteringProxyConfig(
+                model_endpoint=f"{up.base_url}/v1/messages",
+                network_allowlist=(f"127.0.0.1:{up.port}",),
+                prices=self.prices,
+                profile_max_output_tokens=32_000,
+                bound_context=_arm_context(self.mp),
+                credential_file=self.cred_path,
+            )
+            self.mp.MeteringProxyServer(cfg_omit)
+
+        # Explicit dispatch_gate=None MUST be refused.
+        with self.assertRaises(ValueError):
+            self.mp.MeteringProxyServer(
+                self.mp.MeteringProxyConfig(
+                    model_endpoint=f"{up.base_url}/v1/messages",
+                    network_allowlist=(f"127.0.0.1:{up.port}",),
+                    prices=self.prices,
+                    profile_max_output_tokens=32_000,
+                    bound_context=_arm_context(self.mp),
+                    dispatch_gate=None,
+                    expected_model_version=self.reg_model,
+                    allowed_request_body_keys=_TEST_BODY_KEYS,
+                    allowed_request_headers=_TEST_REQ_HEADERS,
+                    credential_file=self.cred_path,
+                )
+            )
+
+        # Budget-line mismatch between gate and bound_context MUST be refused at startup.
+        wrong_gate = self._make_gate(budget_line="B-06")
+        with self.assertRaises(ValueError):
+            self._start_r2_proxy(up, gate=wrong_gate, bound_context=_arm_context(self.mp, budget_line="B-01"))
+
+        # Gate raising an exception MUST refuse dispatch with zero upstream calls.
+        def exploding(_ctx: Any, _idx: int) -> Any:
+            raise RuntimeError("ledger crashed")
+
+        proxy = self._start_r2_proxy(up, gate=self._make_gate(decision_fn=exploding))
+        st, _ = self._post(
+            proxy, json.dumps({"model": self.reg_model, "max_tokens": 100}).encode("utf-8")
+        )
+        self.assertGreaterEqual(st, 500)
+        self.assertEqual(len(up.requests), 0)
+
+    def test_124_2_request_model_must_match_registered_version_byte_for_byte(self) -> None:
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+        proxy = self._start_r2_proxy(up)
+
+        # Reject wrong model, whitespace-padded model, missing model, and non-string model (zero outbound).
+        bad_bodies = [
+            json.dumps({"model": "expensive-model-v9", "max_tokens": 100}).encode("utf-8"),
+            json.dumps({"model": f" {self.reg_model}", "max_tokens": 100}).encode("utf-8"),
+            json.dumps({"max_tokens": 100}).encode("utf-8"),
+            json.dumps({"model": 123, "max_tokens": 100}).encode("utf-8"),
+        ]
+        for body in bad_bodies:
+            st, _ = self._post(proxy, body)
+            self.assertTrue(400 <= st < 500, f"expected 4xx for {body!r}, got {st}")
+        self.assertEqual(len(up.requests), 0)
+        self.assertEqual(proxy.arm_state().request_model_mismatch_requests, len(bad_bodies))
+
+        # Exact byte-for-byte match is forwarded.
+        st_ok, _ = self._post(
+            proxy, json.dumps({"model": self.reg_model, "max_tokens": 100}).encode("utf-8")
+        )
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(len(up.requests), 1)
+
+    def test_124_3_sse_message_delta_without_message_stop_settles_complete_and_escalates(
+        self,
+    ) -> None:
+        stream = (
+            b"event: message_start\n"
+            b'data: {"type":"message_start","message":{"model":"syn-model-v1","usage":'
+            b'{"input_tokens":1000,"output_tokens":1}}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":200}}\n\n'
+        )
+
+        def sse_no_stop(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(stream)))
+            handler.end_headers()
+            handler.wfile.write(stream)
+
+        up = _FakeUpstream(sse_no_stop)
+        self.addCleanup(up.close)
+        gate = self._make_gate()
+        proxy = self._start_r2_proxy(up, gate=gate)
+        st, _ = self._post(
+            proxy, json.dumps({"model": self.reg_model, "stream": True, "max_tokens": 500}).encode("utf-8")
+        )
+        self.assertEqual(st, 200)
+        arm = proxy.arm_state()
+        self.assertEqual(arm.usage_incomplete_requests, 0)
+        self.assertEqual(arm.input_tokens, 1000)
+        self.assertEqual(arm.output_tokens, 200)
+        self.assertEqual(arm.cost_usd_micros, 4000)
+        self.assertEqual(gate.after_calls[-1]["settled_by"], "usage")
+        self.assertEqual(gate.after_calls[-1]["terminal_reason"], "completed")
+        self.assertEqual(arm.sse_missing_message_stop_requests, 1)
+        self.assertTrue(
+            any(e.get("reason") == "sse_missing_message_stop" for e in arm.escalations)
+        )
+
+    def test_124_4_bare_cache_creation_input_tokens_billed_at_max_member_price_and_flagged_unclassified(
+        self,
+    ) -> None:
+        # 1) Direct settlement: bare cache_creation_input_tokens = 1_000_000 (no 5m/1h breakdown).
+        # Max member price is 4_000_000 micros/MTok (cache_write_1h).
+        res_bare = self.mp.settle_response(
+            self.prices,
+            status=200,
+            usage={
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_creation_input_tokens": 1_000_000,
+            },
+            reserve_u=10_000_000,
+        )
+        self.assertFalse(res_bare.usage_incomplete)
+        self.assertEqual(res_bare.settled_by, "usage")
+        self.assertEqual(res_bare.settled, 4_000_000)
+        self.assertEqual(res_bare.counts_layer3, 4_000_000)
+        self.assertIn("cache_creation_input_tokens", res_bare.unpriced_token_fields)
+
+        # 1b) Direct PriceSnapshot(...) construction (without from_dict) gets the same default inclusion!
+        direct_prices = self.mp.PriceSnapshot(
+            p_in=2_000_000,
+            p_out=10_000_000,
+            other=(
+                self.mp.PriceCategory("cache_creation.ephemeral_5m_input_tokens", "input", 2_500_000, "cache_write_5m"),
+                self.mp.PriceCategory("cache_creation.ephemeral_1h_input_tokens", "input", 4_000_000, "cache_write_1h"),
+            ),
+        )
+        res_direct = self.mp.settle_response(
+            direct_prices,
+            status=200,
+            usage={"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 1_000_000},
+            reserve_u=10_000_000,
+        )
+        self.assertEqual(res_direct.settled, 4_000_000)
+        self.assertIn("cache_creation_input_tokens", res_direct.unpriced_token_fields)
+
+        # 2) Partial breakdown: 1_000_000 total, 400_000 @ 5m (2.5M) -> residual 600_000 @ max 4M.
+        # Expected: 400k*2.5 + 600k*4.0 = 1_000_000 + 2_400_000 = 3_400_000 micros.
+        res_partial = self.mp.settle_response(
+            self.prices,
+            status=200,
+            usage={
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_creation_input_tokens": 1_000_000,
+                "cache_creation": {"ephemeral_5m_input_tokens": 400_000},
+            },
+            reserve_u=10_000_000,
+        )
+        self.assertEqual(res_partial.settled, 3_400_000)
+        self.assertIn("cache_creation_input_tokens", res_partial.unpriced_token_fields)
+
+        # 3) SSE with bare cache_creation_input_tokens behaves identically to JSON!
+        sse_bare = (
+            b"event: message_start\n"
+            b'data: {"type":"message_start","message":{"model":"syn-model-v1","usage":'
+            b'{"input_tokens":0,"cache_creation_input_tokens":1000000}}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":0}}\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+
+        def sse_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(sse_bare)))
+            handler.end_headers()
+            handler.wfile.write(sse_bare)
+
+        up = _FakeUpstream(sse_handler)
+        self.addCleanup(up.close)
+        proxy = self._start_r2_proxy(up)
+        st, _ = self._post(
+            proxy, json.dumps({"model": self.reg_model, "stream": True, "max_tokens": 100}).encode("utf-8")
+        )
+        self.assertEqual(st, 200)
+        arm = proxy.arm_state()
+        self.assertEqual(arm.cost_usd_micros, 4_000_000)
+        self.assertEqual(arm.unclassified_usage_requests, 1)
+
+    def test_124_5_sse_monotonic_max_anomaly_counting_and_5000_digit_number_recovery(
+        self,
+    ) -> None:
+        big_num = "9" * 5_000
+        # 1) Second message_start smaller, decreasing message_delta, delta after stop, larger input in delta!
+        tricky_sse = (
+            b"event: message_start\n"
+            b'data: {"type":"message_start","message":{"model":"syn-model-v1","usage":'
+            b'{"input_tokens":1000,"output_tokens":1}}}\n\n'
+            b"event: message_start\n"
+            b'data: {"type":"message_start","message":{"model":"syn-model-v1","usage":'
+            b'{"input_tokens":100,"output_tokens":1}}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"input_tokens":2000,"output_tokens":500}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":100}}\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":800}}\n\n'
+        )
+        # 2) Corrupted JSON in a usage-bearing event after an earlier small delta -> MUST be usage_incomplete!
+        corrupt_sse = (
+            b"event: message_start\n"
+            b'data: {"type":"message_start","message":{"model":"syn-model-v1","usage":'
+            b'{"input_tokens":100}}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":10}}\n\n'
+            b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":BROKEN\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+        # 3) 5,000-digit integer in SSE event -> MUST NOT throw; settles usage_incomplete; next request succeeds!
+        giant_sse = (
+            b"event: message_start\n"
+            + f'data: {{"type":"message_start","message":{{"model":"syn-model-v1","usage":{{"input_tokens":{big_num}}}}}}}\n\n'.encode("ascii")
+            + b"event: message_delta\n"
+            b'data: {"type":"message_delta","usage":{"output_tokens":10}}\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+        # 4) Normal JSON response right after the 5,000-digit response MUST still work!
+        ok_json = json.dumps(
+            {"model": self.reg_model, "usage": {"input_tokens": 50, "output_tokens": 25}}
+        ).encode("utf-8")
+
+        seq = [
+            ("text/event-stream", tricky_sse),
+            ("text/event-stream", corrupt_sse),
+            ("text/event-stream", giant_sse),
+            ("application/json", ok_json),
+        ]
+
+        def seq_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            ctype, payload = seq.pop(0)
+            handler.send_response(200)
+            handler.send_header("Content-Type", ctype)
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            handler.wfile.write(payload)
+
+        up = _FakeUpstream(seq_handler)
+        self.addCleanup(up.close)
+        proxy = self._start_r2_proxy(up)
+        req_body = json.dumps({"model": self.reg_model, "max_tokens": 100}).encode("utf-8")
+
+        # Req 1: max per field -> input=2000, output=800; all anomaly counters & escalations recorded!
+        self.assertEqual(self._post(proxy, req_body)[0], 200)
+        arm = proxy.arm_state()
+        self.assertEqual(arm.input_tokens, 2000)
+        self.assertEqual(arm.output_tokens, 800)
+        self.assertEqual(arm.usage_incomplete_requests, 0)
+        reasons = {e.get("reason") for e in arm.escalations}
+        self.assertIn("sse_duplicate_message_start", reasons)
+        self.assertIn("sse_decreasing_usage", reasons)
+        self.assertIn("sse_delta_after_stop", reasons)
+        self.assertIn("sse_input_usage_mismatch", reasons)
+
+        # Req 2: corrupt usage event -> usage_incomplete (NOT small earlier 10 output_tokens!).
+        self.assertEqual(self._post(proxy, req_body)[0], 200)
+        self.assertEqual(proxy.arm_state().usage_incomplete_requests, 1)
+        self.assertEqual(proxy.arm_state().output_tokens, 800)
+
+        # Req 3: 5,000-digit integer -> no crash, settled usage_incomplete.
+        self.assertEqual(self._post(proxy, req_body)[0], 200)
+        self.assertEqual(proxy.arm_state().usage_incomplete_requests, 2)
+
+        # Req 4: next request after 5,000-digit number succeeds normally!
+        self.assertEqual(self._post(proxy, req_body)[0], 200)
+        self.assertEqual(proxy.arm_state().input_tokens, 2050)
+        self.assertEqual(proxy.arm_state().output_tokens, 825)
+
+    def test_124_6_non_tokens_positive_unpriced_usage_fields_counted_unclassified(self) -> None:
+        res = self.mp.settle_response(
+            self.prices,
+            status=200,
+            usage={
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "server_tool_use": {"web_search_requests": 2, "zero_counter": 0},
+            },
+            reserve_u=100_000,
+        )
+        self.assertIn("server_tool_use.web_search_requests", res.unpriced_token_fields)
+        self.assertNotIn("server_tool_use.zero_counter", res.unpriced_token_fields)
+
+    def test_124_7_response_model_mismatch_counted_and_escalated(self) -> None:
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": "wrong-upstream-model", "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+        proxy = self._start_r2_proxy(up)
+        st, _ = self._post(
+            proxy, json.dumps({"model": self.reg_model, "max_tokens": 100}).encode("utf-8")
+        )
+        self.assertEqual(st, 200)
+        arm = proxy.arm_state()
+        self.assertEqual(arm.response_model_mismatch_requests, 1)
+        self.assertTrue(
+            any(e.get("reason") == "response_model_mismatch" for e in arm.escalations)
+        )
+
+    def test_124_missing_truncated_valid_json_with_short_content_length_settles_reserve(
+        self,
+    ) -> None:
+        # Upstream sends a COMPLETE parseable JSON body, but declares Content-Length: 500
+        # and closes early so stream_complete=False. Kills mutating `elif stream_complete:`!
+        valid_json = json.dumps(
+            {"model": self.reg_model, "usage": {"input_tokens": 100, "output_tokens": 50}}
+        ).encode("utf-8")
+
+        def short_json_handler(handler: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(valid_json) + 400))
+            handler.end_headers()
+            handler.wfile.write(valid_json)
+            handler.wfile.flush()
+            handler.close_connection = True
+
+        up = _FakeUpstream(short_json_handler)
+        self.addCleanup(up.close)
+        gate = self._make_gate()
+        proxy = self._start_r2_proxy(up, gate=gate)
+        req_body = json.dumps({"model": self.reg_model, "max_tokens": 100}).encode("utf-8")
+        expected_u = self.mp.compute_general_reserve(
+            self.prices, len(req_body), 100, 32_000, margin_bytes=4_096
+        )
+        self._post(proxy, req_body)
+        arm = proxy.arm_state()
+        self.assertEqual(arm.usage_incomplete_requests, 1)
+        self.assertEqual(arm.cost_usd_micros, 0)
+        self.assertEqual(arm.reserve_settled_usd_micros, expected_u)
+        self.assertEqual(gate.after_calls[-1]["settled_by"], "reserve")
+        self.assertEqual(gate.after_calls[-1]["terminal_reason"], "usage_incomplete")
+
+
+class FollowUpHardeningProxyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mp = _load_proxy()
+        cls.prices = cls.mp.PriceSnapshot.from_dict(_default_registration_prices())
+        cls.reg_model = "syn-model-v1"
+        cls.default_body_keys = ("model", "max_tokens", "messages", "stream", "tools")
+        cls.default_req_headers = ("content-type", "accept", "user-agent", "x-api-version")
+
+    def _make_gate(self, *, budget_line: str = "B-01", before_fn: Any = None) -> Any:
+        mp = self.mp
+
+        class _Gate:
+            def __init__(self) -> None:
+                self.budget_line = budget_line
+                self.before_calls: list[Any] = []
+                self.after_calls: list[dict[str, Any]] = []
+
+            def before_forward(self, ctx: Any) -> Any:
+                self.before_calls.append(ctx)
+                if before_fn is not None:
+                    return before_fn(ctx)
+                return mp.PreForwardDecision(allowed=True, token=f"tok-{len(self.before_calls)}")
+
+            def after_settle(self, ctx: Any, token: Any, **kwargs: Any) -> None:
+                self.after_calls.append({"ctx": ctx, "token": token, **kwargs})
+
+        return _Gate()
+
+    def _bound_ctx(self) -> Any:
+        return self.mp.BoundDispatchContext(
+            budget_line="B-01",
+            registration_id="reg-g0-01",
+            preimage=self.mp.ArmRunPreimage("reg-g0-01", "c-h", "Mem-Min", None, 0, 0),
+            part="main",
+            attempt_no=0,
+            c_cap_usd_micros=5_000_000,
+        )
+
+    def _start_h_proxy(
+        self,
+        upstream: _FakeUpstream,
+        *,
+        gate: Any = None,
+        bound_ctx: Any = None,
+        allowed_body_keys: Any = None,
+        allowed_req_headers: Any = None,
+        allowed_tool_types: tuple[str, ...] = (),
+        expected_model_version: str | None = None,
+        prices: Any = None,
+    ) -> Any:
+        if gate is None:
+            gate = self._make_gate()
+        if bound_ctx is None:
+            bound_ctx = self._bound_ctx()
+        cfg = self.mp.MeteringProxyConfig(
+            model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
+            network_allowlist=(f"{upstream.host}:{upstream.port}",),
+            prices=prices or self.prices,
+            profile_max_output_tokens=32_000,
+            bound_context=bound_ctx,
+            dispatch_gate=gate,
+            expected_model_version=(
+                self.reg_model if expected_model_version is None else expected_model_version
+            ),
+            allowed_request_body_keys=(
+                self.default_body_keys if allowed_body_keys is None else allowed_body_keys
+            ),
+            allowed_request_headers=(
+                self.default_req_headers if allowed_req_headers is None else allowed_req_headers
+            ),
+            allowed_tool_types=allowed_tool_types,
+            bind_host="127.0.0.1",
+            bind_port=0,
+        )
+        proxy = self.mp.MeteringProxyServer(cfg)
+        proxy.start()
+        self.addCleanup(proxy.close)
+        return proxy
+
+    def _raw_post(
+        self,
+        proxy: Any,
+        body: bytes,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5)
+        try:
+            headers = {"Content-Type": "application/json", "Accept": "application/json"}
+            if extra_headers:
+                headers.update(extra_headers)
+            conn.request("POST", "/v1/messages", body=body, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    def test_h_allowlist_request_body_keys_mandatory_and_enforced_normal_and_canary(self) -> None:
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+        gate = self._make_gate()
+
+        # 1) Missing allowed_request_body_keys -> TypeError!
+        with self.assertRaises(TypeError):
+            self.mp.MeteringProxyConfig(
+                model_endpoint=f"http://{up.host}:{up.port}/v1/messages",
+                network_allowlist=(f"{up.host}:{up.port}",),
+                prices=self.prices,
+                profile_max_output_tokens=32_000,
+                bound_context=self._bound_ctx(),
+                dispatch_gate=gate,
+                expected_model_version=self.reg_model,
+                allowed_request_headers=self.default_req_headers,
+            )
+
+        # 2) Omitting model or max_tokens from allowed_request_body_keys -> ValueError!
+        for bad_keys in (("model",), ("max_tokens",), ()):
+            with self.assertRaises(ValueError):
+                self._start_h_proxy(up, gate=gate, allowed_body_keys=bad_keys)
+
+        # 3) Normal path: disallowed pricing-tier key refused 400, 0 outbound, 0 gate calls, counted!
+        proxy = self._start_h_proxy(up, gate=gate)
+        bad_body = json.dumps(
+            {"model": self.reg_model, "max_tokens": 100, "service_tier": "priority"}
+        ).encode("utf-8")
+        st, _ = self._raw_post(proxy, bad_body)
+        self.assertEqual(st, 400)
+        self.assertEqual(len(up.requests), 0)
+        self.assertEqual(len(gate.before_calls), 0)
+        self.assertEqual(proxy.arm_state().disallowed_request_key_requests, 1)
+        self.assertTrue(
+            any(e.get("reason") == "request_disallowed_body_key" for e in proxy.arm_state().escalations)
+        )
+
+        # 4) Allowed body forwarded BYTE-FOR-BYTE untouched (preserving custom spacing)!
+        raw_ok = b'{  "model" : "syn-model-v1" ,  "max_tokens" : 64  }'
+        st_ok, _ = self._raw_post(proxy, raw_ok)
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(len(up.requests), 1)
+        self.assertEqual(up.requests[0]["body"], raw_ok)
+
+        # 5) Canary path ALSO enforces allowed_request_body_keys BEFORE gate with 0 outbound!
+        canary_gate = self._make_gate()
+        canary_ctx = self.mp.BoundDispatchContext(
+            budget_line="B-01",
+            registration_id="reg-g0-01",
+            preimage=self.mp.CallUnitPreimage("B-01", "reg-g0-01", "canary", "c-allow-01", 0),
+            part="canary",
+            attempt_no=0,
+        )
+        canary_proxy = self._start_h_proxy(up, gate=canary_gate, bound_ctx=canary_ctx)
+        canary_bad_body = json.dumps(
+            {"model": self.reg_model, "max_tokens": 2000, "service_tier": "priority"}
+        ).encode("utf-8")
+        st_c_bad, _ = self._raw_post(canary_proxy, canary_bad_body)
+        self.assertEqual(st_c_bad, 400)
+        self.assertEqual(len(up.requests), 1)
+        self.assertEqual(len(canary_gate.before_calls), 0)
+        self.assertEqual(canary_proxy.arm_state().disallowed_request_key_requests, 1)
+
+    def test_h_allowlist_tools_types_custom_default_and_explicit_extra(self) -> None:
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+        gate = self._make_gate()
+        proxy = self._start_h_proxy(up, gate=gate)
+
+        # Tools with omitted type or type=="custom" are allowed.
+        ok_tools = json.dumps(
+            {
+                "model": self.reg_model,
+                "max_tokens": 50,
+                "tools": [{"name": "fn1"}, {"name": "fn2", "type": "custom"}],
+            }
+        ).encode("utf-8")
+        self.assertEqual(self._raw_post(proxy, ok_tools)[0], 200)
+        self.assertEqual(len(up.requests), 1)
+
+        # Non-custom tool type refused 400 with 0 outbound and 0 gate calls unless explicitly listed!
+        bad_tool = json.dumps(
+            {
+                "model": self.reg_model,
+                "max_tokens": 50,
+                "tools": [{"name": "search", "type": "web_search_v1"}],
+            }
+        ).encode("utf-8")
+        self.assertEqual(self._raw_post(proxy, bad_tool)[0], 400)
+        self.assertEqual(len(up.requests), 1)
+        self.assertEqual(len(gate.before_calls), 1)
+        self.assertEqual(proxy.arm_state().disallowed_tool_type_requests, 1)
+
+        # Explicitly listing that tool type allows it cleanly!
+        proxy_extra = self._start_h_proxy(
+            up, gate=self._make_gate(), allowed_tool_types=("web_search_v1",)
+        )
+        self.assertEqual(self._raw_post(proxy_extra, bad_tool)[0], 200)
+        self.assertEqual(len(up.requests), 2)
+
+    def test_h_allowlist_request_headers_mandatory_and_blocks_disallowed_headers(self) -> None:
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+        gate = self._make_gate()
+
+        # Missing allowed_request_headers -> TypeError!
+        with self.assertRaises(TypeError):
+            self.mp.MeteringProxyConfig(
+                model_endpoint=f"http://{up.host}:{up.port}/v1/messages",
+                network_allowlist=(f"{up.host}:{up.port}",),
+                prices=self.prices,
+                profile_max_output_tokens=32_000,
+                bound_context=self._bound_ctx(),
+                dispatch_gate=gate,
+                expected_model_version=self.reg_model,
+                allowed_request_body_keys=self.default_body_keys,
+            )
+
+        # Putting auth or reserved headers in allowed_request_headers -> ValueError!
+        for bad_hdrs in (("authorization",), ("x-api-key",), ("x-rsia-arm-run-id",)):
+            with self.assertRaises(ValueError):
+                self._start_h_proxy(up, gate=gate, allowed_req_headers=bad_hdrs)
+
+        proxy = self._start_h_proxy(up, gate=gate)
+        req_body = json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8")
+
+        # Disallowed pricing-beta header -> 400, 0 outbound, 0 gate calls, counted & escalated!
+        st_bad, _ = self._raw_post(proxy, req_body, extra_headers={"X-Pricing-Beta": "fast-mode"})
+        self.assertEqual(st_bad, 400)
+        self.assertEqual(len(up.requests), 0)
+        self.assertEqual(len(gate.before_calls), 0)
+        self.assertEqual(proxy.arm_state().disallowed_request_header_requests, 1)
+        self.assertTrue(
+            any(e.get("reason") == "request_disallowed_header" for e in proxy.arm_state().escalations)
+        )
+
+        # Canary path ALSO blocks disallowed header BEFORE gate (valid canary payload max_tokens=2000)!
+        canary_gate = self._make_gate()
+        canary_ctx = self.mp.BoundDispatchContext(
+            budget_line="B-01",
+            registration_id="reg-g0-01",
+            preimage=self.mp.CallUnitPreimage("B-01", "reg-g0-01", "canary", "c-hdr-01", 0),
+            part="canary",
+            attempt_no=0,
+        )
+        canary_proxy = self._start_h_proxy(up, gate=canary_gate, bound_ctx=canary_ctx)
+        canary_req_body = json.dumps({"model": self.reg_model, "max_tokens": 2000}).encode("utf-8")
+        st_ch, body_ch = self._raw_post(
+            canary_proxy, canary_req_body, extra_headers={"X-Pricing-Beta": "fast-mode"}
+        )
+        self.assertEqual(st_ch, 400)
+        self.assertIn(b"request_disallowed_header", body_ch)
+        self.assertEqual(len(up.requests), 0)
+        self.assertEqual(len(canary_gate.before_calls), 0)
+        self.assertFalse(canary_proxy.arm_state().canary_oversize)
+        self.assertEqual(canary_proxy.arm_state().disallowed_request_header_requests, 1)
+        self.assertTrue(
+            any(
+                e.get("reason") == "request_disallowed_header"
+                for e in canary_proxy.arm_state().escalations
+            )
+        )
+
+        # Explicitly allowed header forwarded cleanly, and Accept-Encoding is ALWAYS forced to identity!
+        st_ok, _ = self._raw_post(
+            proxy,
+            req_body,
+            extra_headers={"X-Api-Version": "2025-01-01", "Accept-Encoding": "gzip, br"},
+        )
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(up.requests[0]["headers"].get("x-api-version"), "2025-01-01")
+        self.assertEqual(up.requests[0]["headers"].get("accept-encoding"), "identity")
+        # Direct check on _forward_headers so Accept-Encoding: identity is explicitly injected
+        # by the proxy itself rather than relying on http.client defaults!
+        fake_h = type(
+            "_H",
+            (),
+            {"headers": {"Content-Type": "application/json", "Accept-Encoding": "gzip, br"}},
+        )()
+        fwd_h = proxy._forward_headers(fake_h, inject_credential=True)
+        self.assertEqual(fwd_h.get("Accept-Encoding"), "identity")
+
+        # Constructor MUST refuse accept-encoding in allowed_request_headers!
+        with self.assertRaises(ValueError):
+            self._start_h_proxy(up, allowed_req_headers=("content-type", "accept-encoding"))
+        with self.assertRaises(ValueError):
+            self._start_h_proxy(up, allowed_req_headers=("content-type", "Accept-Encoding"))
+
+    def test_h_item4_post_gate_5000_digit_content_length_and_exception_settle_no_response(
+        self,
+    ) -> None:
+        # Upstream returns a 5,000-digit Content-Length header on call 1, then normal JSON on call 2!
+        giant_cl = "9" * 5_000
+        call_n = [0]
+
+        def handler(h: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            call_n[0] += 1
+            if call_n[0] == 1:
+                raw = (
+                    f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {giant_cl}\r\nConnection: close\r\n\r\n{{}}"
+                ).encode("ascii")
+                h.wfile.write(raw)
+                h.wfile.flush()
+                h.close_connection = True
+                return
+            _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 40, "output_tokens": 20}}
+            )
+
+        up = _FakeUpstream(handler)
+        self.addCleanup(up.close)
+        gate = self._make_gate()
+        proxy = self._start_h_proxy(up, gate=gate)
+        req_body = json.dumps({"model": self.reg_model, "max_tokens": 100}).encode("utf-8")
+
+        # Call 1 MUST handle 5,000-digit Content-Length safely across Python 3.12.x security
+        # patch levels (200 usage_incomplete or 502 no_response): settled exactly once at full
+        # reserve_u, arm never wedged in 409, and subsequent requests succeed!
+        st1, _ = self._raw_post(proxy, req_body)
+        self.assertIn(st1, (200, 502))
+        self.assertEqual(len(gate.after_calls), 1)
+        self.assertEqual(gate.after_calls[0]["settled_by"], "reserve")
+        self.assertEqual(gate.after_calls[0]["settled_usd_micros"], gate.before_calls[0].reserve_u)
+        self.assertIn(gate.after_calls[0]["terminal_reason"], ("usage_incomplete", "no_response"))
+
+        # Call 2 succeeds normally (arm is NOT wedged in 409)!
+        st2, _ = self._raw_post(proxy, req_body)
+        self.assertEqual(st2, 200)
+        self.assertEqual(len(gate.after_calls), 2)
+        self.assertEqual(gate.after_calls[1]["settled_by"], "usage")
+
+        # Unexpected exception after gate.before_forward also falls back to reserve/no_response!
+        gate2 = self._make_gate()
+        proxy2 = self._start_h_proxy(up, gate=gate2)
+        with mock.patch.object(proxy2, "_open_connection", side_effect=RuntimeError("boom")):
+            st3, _ = self._raw_post(proxy2, req_body)
+        self.assertEqual(st3, 502)
+        self.assertEqual(len(gate2.after_calls), 1)
+        self.assertEqual(gate2.after_calls[0]["settled_by"], "reserve")
+        self.assertEqual(gate2.after_calls[0]["terminal_reason"], "no_response")
+
+    def test_h_item8_aggregate_subsets_merges_on_top_of_defaults_unless_explicitly_excluded(
+        self,
+    ) -> None:
+        # 1) Explicit aggregate_subsets=() STILL keeps default cache_creation_input_tokens!
+        d_empty = _default_registration_prices()
+        d_empty["aggregate_subsets"] = {}
+        p_empty = self.mp.PriceSnapshot.from_dict(d_empty)
+        res = self.mp.settle_response(
+            p_empty,
+            status=200,
+            usage={"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 1_000_000},
+            reserve_u=10_000_000,
+        )
+        self.assertEqual(res.settled, 4_000_000)
+        self.assertIn("cache_creation_input_tokens", res.unpriced_token_fields)
+
+        # 2) Direct PriceSnapshot(..., aggregate_subsets=...) merges on top of defaults!
+        p_custom = self.mp.PriceSnapshot(
+            p_in=2_000_000,
+            p_out=10_000_000,
+            other=(
+                self.mp.PriceCategory("cache_creation.ephemeral_5m_input_tokens", "input", 2_500_000, "cache_write_5m"),
+                self.mp.PriceCategory("cache_creation.ephemeral_1h_input_tokens", "input", 4_000_000, "cache_write_1h"),
+                self.mp.PriceCategory("cache_read_input_tokens", "input", 200_000, "cache_read"),
+            ),
+            aggregate_subsets=(("custom_read_total", ("cache_read_input_tokens",)),),
+        )
+        res2 = self.mp.settle_response(
+            p_custom,
+            status=200,
+            usage={
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_creation_input_tokens": 1_000_000,
+                "custom_read_total": 1_000_000,
+            },
+            reserve_u=10_000_000,
+        )
+        self.assertEqual(res2.settled, 4_200_000)
+
+        # 3) Explicit exclude_default_aggregates removes the default aggregate cleanly!
+        p_excl = self.mp.PriceSnapshot(
+            p_in=2_000_000,
+            p_out=10_000_000,
+            other=(
+                self.mp.PriceCategory("cache_creation.ephemeral_5m_input_tokens", "input", 2_500_000, "cache_write_5m"),
+                self.mp.PriceCategory("cache_creation.ephemeral_1h_input_tokens", "input", 4_000_000, "cache_write_1h"),
+            ),
+            exclude_default_aggregates=("cache_creation_input_tokens",),
+        )
+        self.assertEqual(p_excl.aggregate_subsets, ())
+
+    def test_h_proxy_7_missing_mutation_killers(self) -> None:
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+        ok_req = json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8")
+
+        # 1) Gate returning invalid non-PreForwardDecision value -> 503, 0 outbound, AND escalated!
+        bad_gate = self._make_gate(before_fn=lambda _ctx: "invalid-decision")
+        p_bad_gate = self._start_h_proxy(up, gate=bad_gate)
+        st_bg, _ = self._raw_post(p_bad_gate, ok_req)
+        self.assertEqual(st_bg, 503)
+        self.assertEqual(len(up.requests), 0)
+        self.assertTrue(
+            any(
+                e.get("reason") == "dispatch_gate_invalid_decision"
+                for e in p_bad_gate.arm_state().escalations
+            )
+        )
+
+        # 2) Canary path checks model version strictly (wrong model -> 400, 0 outbound)!
+        canary_ctx = self.mp.BoundDispatchContext(
+            budget_line="B-01",
+            registration_id="reg-g0-01",
+            preimage=self.mp.CallUnitPreimage("B-01", "reg-g0-01", "canary", "c-model-01", 0),
+            part="canary",
+            attempt_no=0,
+        )
+        p_canary = self._start_h_proxy(up, bound_ctx=canary_ctx)
+        wrong_model_req = json.dumps(
+            {"model": "wrong-expensive-model", "max_tokens": 2000}
+        ).encode("utf-8")
+        st_cm, _ = self._raw_post(p_canary, wrong_model_req)
+        self.assertEqual(st_cm, 400)
+        self.assertEqual(len(up.requests), 0)
+        self.assertEqual(p_canary.arm_state().request_model_mismatch_requests, 1)
+
+        # 3) Duplicate keys in request body -> 400 invalid_request_body, 0 outbound!
+        # Put the valid model SECOND so a broken parser using dict() would falsely accept 200!
+        p_dup = self._start_h_proxy(up)
+        dup_body = b'{"model":"evil-model","model":"syn-model-v1","max_tokens":50}'
+        st_dup, body_dup = self._raw_post(p_dup, dup_body)
+        self.assertEqual(st_dup, 400)
+        self.assertIn(b"invalid_request_body", body_dup)
+        self.assertEqual(len(up.requests), 0)
+
+        # 4) Decreasing SSE usage increments arm.sse_decreasing_usage_requests explicitly!
+        dec_sse = (
+            b'event: message_start\ndata: {"type":"message_start","message":{"model":"syn-model-v1","usage":{"input_tokens":100}}}\n\n'
+            b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":50}}\n\n'
+            b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":10}}\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+        # 6) Trailing unterminated usage SSE fragment (no trailing \n\n) -> usage_incomplete!
+        trailing_sse = (
+            b'event: message_start\ndata: {"type":"message_start","message":{"model":"syn-model-v1","usage":{"input_tokens":100}}}\n\n'
+            b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":50}}\n\n'
+            b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":99'
+        )
+        sse_payloads = [dec_sse, trailing_sse]
+
+        def sse_h(h: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            raw = sse_payloads.pop(0)
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.send_header("Content-Length", str(len(raw)))
+            h.end_headers()
+            h.wfile.write(raw)
+
+        up_sse = _FakeUpstream(sse_h)
+        self.addCleanup(up_sse.close)
+        p_sse = self._start_h_proxy(up_sse)
+        self.assertEqual(self._raw_post(p_sse, ok_req)[0], 200)
+        self.assertEqual(p_sse.arm_state().sse_decreasing_usage_requests, 1)
+        self.assertEqual(p_sse.arm_state().output_tokens, 50)
+
+        self.assertEqual(self._raw_post(p_sse, ok_req)[0], 200)
+        self.assertEqual(p_sse.arm_state().usage_incomplete_requests, 1)
+        self.assertEqual(p_sse.arm_state().sse_malformed_usage_requests, 1)
+
+        # 5) Non-integer token counts (float/string/bool) settle usage_incomplete (NEVER ignored)!
+        for bad_usage in (
+            {"input_tokens": 12.5, "output_tokens": 5},
+            {"input_tokens": 10, "output_tokens": "5"},
+            {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 1.5},
+            {"input_tokens": True, "output_tokens": 5},
+        ):
+            r_bad = self.mp.settle_response(
+                self.prices, status=200, usage=bad_usage, reserve_u=999_999
+            )
+            self.assertTrue(r_bad.usage_incomplete, f"expected usage_incomplete for {bad_usage!r}")
+            self.assertEqual(r_bad.settled, 999_999)
+        bad_sse_nonint = self.mp.parse_sse_usage(
+            b'event: message_start\ndata: {"type":"message_start","message":{"model":"syn-model-v1","usage":{"input_tokens":10.5}}}\n\n'
+            b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":5}}\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            self.prices,
+        )
+        self.assertTrue(bad_sse_nonint.malformed_usage_event)
+        self.assertTrue(bad_sse_nonint.broken_before_message_delta)
+
+        # 7) Empty expected_model_version rejected at construction!
+        with self.assertRaises(ValueError):
+            self._start_h_proxy(up, expected_model_version="")
+
+    def test_h_r1_1_close_blocks_post_close_body_and_drains_inflight_dispatch(self) -> None:
+        import socket
+
+        class _ObservableLock:
+            """Synchronization helper detecting when a waiter queues on _dispatch_serial_lock."""
+
+            def __init__(self) -> None:
+                self._inner = threading.Lock()
+                self.waiter_queued = threading.Event()
+
+            def __enter__(self) -> _ObservableLock:
+                if not self._inner.acquire(blocking=False):
+                    self.waiter_queued.set()
+                    self._inner.acquire()
+                return self
+
+            def __exit__(self, *_exc: Any) -> None:
+                self._inner.release()
+
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+
+        # 1) Normal AND canary paths: send ONLY headers, synchronize via _read_request_body event
+        #    (no fixed sleep!), close(), then send body -> 503 proxy_closing, 0 outbound, 0 gate calls!
+        for is_canary in (False, True):
+            with self.subTest(is_canary=is_canary):
+                gate = self._make_gate()
+                ctx = (
+                    self.mp.BoundDispatchContext(
+                        budget_line="B-01",
+                        registration_id="reg-g0-01",
+                        preimage=self.mp.CallUnitPreimage("B-01", "reg-g0-01", "canary", "c-close", 0),
+                        part="canary",
+                        attempt_no=0,
+                    )
+                    if is_canary
+                    else None
+                )
+                proxy = self._start_h_proxy(up, gate=gate, bound_ctx=ctx)
+                reading_body = threading.Event()
+                orig_read = proxy._read_request_body
+
+                def _obs_read(*args: Any, _orig: Any = orig_read, _ev: Any = reading_body, **kwargs: Any) -> bytes:
+                    _ev.set()
+                    return _orig(*args, **kwargs)
+
+                proxy._read_request_body = _obs_read  # type: ignore[method-assign]
+                body = json.dumps(
+                    {"model": self.reg_model, "max_tokens": 2000 if is_canary else 50}
+                ).encode("utf-8")
+                sock = socket.create_connection(("127.0.0.1", proxy.port), timeout=5)
+                try:
+                    hdrs = (
+                        f"POST http://{up.host}:{up.port}/v1/messages HTTP/1.1\r\n"
+                        f"Host: {up.host}:{up.port}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    sock.sendall(hdrs)
+                    self.assertTrue(reading_body.wait(timeout=5))
+                    proxy.close()
+                    sock.sendall(body)
+                    raw_resp = b""
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        raw_resp += chunk
+                finally:
+                    sock.close()
+                self.assertIn(b" 503 ", raw_resp)
+                self.assertIn(b"proxy_closing", raw_resp)
+                self.assertEqual(len(up.requests), 0)
+                self.assertEqual(len(gate.before_calls), 0)
+
+        # 2) close() MUST drain an already in-flight dispatch BEFORE unregistering from gate
+        #    (event-synchronized via _ObservableLock, zero fixed sleep!).
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_handler(h: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            entered.set()
+            release.wait(timeout=5)
+            _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 20, "output_tokens": 10}}
+            )
+
+        slow_up = _FakeUpstream(slow_handler)
+        self.addCleanup(slow_up.close)
+        events: list[str] = []
+
+        class _TrackingGate:
+            budget_line = "B-01"
+
+            def register_proxy(self, pid: str) -> None:
+                events.append(f"register:{pid}")
+
+            def unregister_proxy(self, pid: str) -> None:
+                events.append(f"unregister:{pid}")
+
+            def before_forward(self, ctx: Any) -> Any:
+                events.append("before")
+                return self.mp.PreForwardDecision(allowed=True, token="t-1")
+
+            def after_settle(self, ctx: Any, token: Any, **kwargs: Any) -> None:
+                events.append("after")
+
+        tgate = _TrackingGate()
+        tgate.mp = self.mp
+        p_drain = self._start_h_proxy(slow_up, gate=tgate)
+        obs_drain = _ObservableLock()
+        p_drain._dispatch_serial_lock = obs_drain  # type: ignore[assignment]
+        req_body = json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8")
+        req_status: list[int] = []
+
+        def _send() -> None:
+            st, _ = self._raw_post(p_drain, req_body)
+            req_status.append(st)
+
+        t_req = threading.Thread(target=_send, daemon=True)
+        t_req.start()
+        self.assertTrue(entered.wait(timeout=5))
+
+        close_done = threading.Event()
+
+        def _do_close() -> None:
+            p_drain.close()
+            close_done.set()
+
+        t_close = threading.Thread(target=_do_close, daemon=True)
+        t_close.start()
+        # Wait until close() actually blocks on _dispatch_serial_lock behind in-flight request 1!
+        self.assertTrue(obs_drain.waiter_queued.wait(timeout=5))
+        self.assertFalse(close_done.is_set())
+        self.assertFalse(any(e.startswith("unregister:") for e in events))
+
+        release.set()
+        self.assertTrue(close_done.wait(timeout=5))
+        t_req.join(timeout=5)
+        self.assertEqual(req_status, [200])
+        self.assertLess(events.index("after"), next(i for i, e in enumerate(events) if e.startswith("unregister:")))
+
+    def test_h_r2_closing_check_inside_serial_lock_and_flag_set_at_start_of_close(self) -> None:
+        import socket
+
+        class _ObservableLock:
+            def __init__(self) -> None:
+                self._inner = threading.Lock()
+                self.waiter_queued = threading.Event()
+
+            def __enter__(self) -> _ObservableLock:
+                if not self._inner.acquire(blocking=False):
+                    self.waiter_queued.set()
+                    self._inner.acquire()
+                return self
+
+            def __exit__(self, *_exc: Any) -> None:
+                self._inner.release()
+
+        # 1) Closing check MUST be INSIDE _dispatch_serial_lock:
+        #    req 1 holds lock in upstream; req 2 arrives and queues on _dispatch_serial_lock;
+        #    another thread calls close(); release req 1 -> req 2 MUST get 503 proxy_closing,
+        #    upstream receives only 1 call, gate.before_forward called only 1 time!
+        req1_in_up = threading.Event()
+        release_req1 = threading.Event()
+
+        def _up_fn(h: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            if not req1_in_up.is_set():
+                req1_in_up.set()
+                release_req1.wait(timeout=5)
+            _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+
+        up1 = _FakeUpstream(_up_fn)
+        self.addCleanup(up1.close)
+        gate1 = self._make_gate()
+        p1 = self._start_h_proxy(up1, gate=gate1)
+        obs_lock = _ObservableLock()
+        p1._dispatch_serial_lock = obs_lock  # type: ignore[assignment]
+        req_body = json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8")
+
+        res1: list[tuple[int, bytes]] = []
+        res2: list[tuple[int, bytes]] = []
+        t1 = threading.Thread(target=lambda: res1.append(self._raw_post(p1, req_body)), daemon=True)
+        t1.start()
+        self.assertTrue(req1_in_up.wait(timeout=5))
+
+        t2 = threading.Thread(target=lambda: res2.append(self._raw_post(p1, req_body)), daemon=True)
+        t2.start()
+        # Wait deterministically until req 2 is parked waiting on _dispatch_serial_lock!
+        self.assertTrue(obs_lock.waiter_queued.wait(timeout=5))
+
+        close_done = threading.Event()
+        t_close = threading.Thread(target=lambda: (p1.close(), close_done.set()), daemon=True)
+        t_close.start()
+        # Deadline poll until close() sets _closing = True (and shuts down server accept loop).
+        deadline = time.monotonic() + 5.0
+        while not p1._closing and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(p1._closing)
+
+        release_req1.set()
+        self.assertTrue(close_done.wait(timeout=5))
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        self.assertEqual(res1[0][0], 200)
+        self.assertEqual(res2[0][0], 503)
+        self.assertIn(b"proxy_closing", res2[0][1])
+        self.assertEqual(len(up1.requests), 1)
+        self.assertEqual(len(gate1.before_calls), 1)
+
+        # 2) _closing flag MUST be set at the START of close() (BEFORE unregister_proxy returns!):
+        #    Gate stub blocks inside unregister_proxy with an event; client that already sent
+        #    headers sends its body while close() is blocked in unregister_proxy -> MUST get
+        #    503 proxy_closing, 0 outbound, 0 before_forward calls!
+        up2 = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up2.close)
+        in_unreg = threading.Event()
+        release_unreg = threading.Event()
+        before_calls_2: list[Any] = []
+
+        class _BlockingUnregGate:
+            budget_line = "B-01"
+
+            def register_proxy(self, _pid: str) -> None:
+                return
+
+            def unregister_proxy(self, _pid: str) -> None:
+                in_unreg.set()
+                release_unreg.wait(timeout=5)
+
+            def before_forward(self, ctx: Any) -> Any:
+                before_calls_2.append(ctx)
+                return self.mp.PreForwardDecision(allowed=True, token="t-unreg")
+
+            def after_settle(self, _ctx: Any, _tok: Any, **_kw: Any) -> None:
+                return
+
+        g2 = _BlockingUnregGate()
+        g2.mp = self.mp
+        p2 = self._start_h_proxy(up2, gate=g2)
+        reading_body_2 = threading.Event()
+        orig_read_2 = p2._read_request_body
+
+        def _obs_read_2(*args: Any, **kwargs: Any) -> bytes:
+            reading_body_2.set()
+            return orig_read_2(*args, **kwargs)
+
+        p2._read_request_body = _obs_read_2  # type: ignore[method-assign]
+
+        sock = socket.create_connection(("127.0.0.1", p2.port), timeout=5)
+        try:
+            hdrs = (
+                f"POST http://{up2.host}:{up2.port}/v1/messages HTTP/1.1\r\n"
+                f"Host: {up2.host}:{up2.port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(req_body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(hdrs)
+            self.assertTrue(reading_body_2.wait(timeout=5))
+
+            close2_done = threading.Event()
+            t_close2 = threading.Thread(target=lambda: (p2.close(), close2_done.set()), daemon=True)
+            t_close2.start()
+            # Wait deterministically until close() is blocked inside unregister_proxy!
+            self.assertTrue(in_unreg.wait(timeout=5))
+
+            # Now deliver the request body BEFORE close() finishes unregister_proxy!
+            sock.sendall(req_body)
+            raw_resp_2 = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw_resp_2 += chunk
+        finally:
+            sock.close()
+            release_unreg.set()
+            t_close2.join(timeout=5)
+
+        self.assertIn(b" 503 ", raw_resp_2)
+        self.assertIn(b"proxy_closing", raw_resp_2)
+        self.assertEqual(len(up2.requests), 0)
+        self.assertEqual(len(before_calls_2), 0)
+
+    def test_h_r1_5_6_lone_surrogate_model_folded_headers_and_malformed_tools(self) -> None:
+        import socket
+
+        # 1) Response model containing lone surrogate "\ud800" with actual cost > reserve_u:
+        #    MUST NOT raise, MUST settle by usage at higher actual cost, and MUST report mismatch!
+        def surrogate_resp_handler(h: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            raw = b'{"model":"\\ud800","usage":{"input_tokens":1000000,"output_tokens":500000}}'
+            h.send_response(200)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(raw)))
+            h.end_headers()
+            h.wfile.write(raw)
+
+        up_surr = _FakeUpstream(surrogate_resp_handler)
+        self.addCleanup(up_surr.close)
+        gate_surr = self._make_gate()
+        p_surr = self._start_h_proxy(up_surr, gate=gate_surr)
+
+        # Request side: lone surrogate "\ud800" -> 400, 0 outbound, counted & escalated (no crash)!
+        st_req_surr, body_req_surr = self._raw_post(
+            p_surr, b'{"model":"\\ud800","max_tokens":50}'
+        )
+        self.assertEqual(st_req_surr, 400)
+        self.assertIn(b"request_model_mismatch", body_req_surr)
+        self.assertEqual(len(up_surr.requests), 0)
+        self.assertEqual(p_surr.arm_state().request_model_mismatch_requests, 1)
+
+        # Response side: valid request -> upstream returns lone surrogate model with actual > reserve!
+        ok_req = json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8")
+        st_resp_surr, _ = self._raw_post(p_surr, ok_req)
+        self.assertEqual(st_resp_surr, 200)
+        expected_actual = 1_000_000 * 2 + 500_000 * 10  # 2_000_000 + 5_000_000 = 7_000_000 micros
+        self.assertGreater(expected_actual, gate_surr.before_calls[0].reserve_u)
+        self.assertEqual(len(gate_surr.after_calls), 1)
+        self.assertEqual(gate_surr.after_calls[0]["settled_by"], "usage")
+        self.assertEqual(gate_surr.after_calls[0]["settled_usd_micros"], expected_actual)
+        self.assertEqual(p_surr.arm_state().cost_usd_micros, expected_actual)
+        self.assertEqual(p_surr.arm_state().response_model_mismatch_requests, 1)
+        self.assertTrue(
+            any(e.get("reason") == "response_model_mismatch" for e in p_surr.arm_state().escalations)
+        )
+
+        # 2) Folded headers and control characters in header values -> 400, 0 outbound, 0 gate calls!
+        up_ok = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up_ok.close)
+        gate_fold = self._make_gate()
+        p_fold = self._start_h_proxy(up_ok, gate=gate_fold)
+
+        for raw_hdr_line in (
+            b"Content-Type: application/json\r\n X-Pricing-Beta: x\r\n",
+            b"Content-Type: application/json\x07\r\n",
+            b"Content-Type: application/json\x7f\r\n",
+        ):
+            with self.subTest(raw_hdr_line=raw_hdr_line):
+                sock = socket.create_connection(("127.0.0.1", p_fold.port), timeout=5)
+                try:
+                    raw_req = (
+                        f"POST http://{up_ok.host}:{up_ok.port}/v1/messages HTTP/1.1\r\n"
+                        f"Host: {up_ok.host}:{up_ok.port}\r\n"
+                    ).encode("ascii") + raw_hdr_line + (
+                        f"Content-Length: {len(ok_req)}\r\nConnection: close\r\n\r\n"
+                    ).encode("ascii") + ok_req
+                    sock.sendall(raw_req)
+                    raw_resp = b""
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        raw_resp += chunk
+                finally:
+                    sock.close()
+                self.assertIn(b" 400 ", raw_resp)
+                self.assertEqual(len(up_ok.requests), 0)
+                self.assertEqual(len(gate_fold.before_calls), 0)
+
+        # 3) Malformed tools shapes: tools not a list, tools containing non-object, tool with type=null!
+        gate_tools = self._make_gate()
+        p_tools = self._start_h_proxy(
+            up_ok,
+            gate=gate_tools,
+            allowed_body_keys=("model", "max_tokens", "tools"),
+        )
+        for bad_tools in (
+            {},
+            {"name": "not-a-list"},
+            ["not-an-object"],
+            [{"name": "t1", "type": None}],
+        ):
+            with self.subTest(bad_tools=bad_tools):
+                body_t = json.dumps(
+                    {"model": self.reg_model, "max_tokens": 50, "tools": bad_tools}
+                ).encode("utf-8")
+                st_t, resp_t = self._raw_post(p_tools, body_t)
+                self.assertEqual(st_t, 400)
+                self.assertIn(b"request_disallowed_tool_type", resp_t)
+                self.assertEqual(len(up_ok.requests), 0)
+                self.assertEqual(len(gate_tools.before_calls), 0)
+        self.assertEqual(p_tools.arm_state().disallowed_tool_type_requests, 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

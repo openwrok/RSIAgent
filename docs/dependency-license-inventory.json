@@ -1,16 +1,17 @@
 {
   "inputs": {
-    "cargo_lock_sha256": "3fe75f9944f0451bfca6336814cfc6ae2c3a565e2b3998c8f43c1d692f428fbb",
+    "cargo_lock_sha256": "64dd6b5c6d8c54b81ffce8cf31adf00a5fb7e2794c07cf8651aac11d67f9f53e",
     "manifests": {
-      "Cargo.toml": "55d5bea9dd24ae7ab072117849976d0bf124f72c75e31949f64404e2eb3d7fe8",
-      "apps/rsia/Cargo.toml": "f7a01045b14b22b99d6f1b0d442013ff836392a159226613f8fa21674935bc46",
-      "crates/evo-bridge/Cargo.toml": "d791cfe5fad07b57f25e1f93e5f9cf9ec7457e7624bd4f71e0dd1b2b30e13d59",
-      "crates/evo-core/Cargo.toml": "1e53067bdd36e742e729d53b757c090df1ee30b599da58627dcfd1f471fad371",
+      "Cargo.toml": "8f8ad1fafb93be0a211f1ee74a2e2fbec674dbbf4f1de3b89d3432dfcc4fd063",
+      "apps/rsia/Cargo.toml": "709d1d9fdd4355b78f61428ee05aa9c154e2ee1549e297fe186dc96a9d9a5912",
+      "apps/rsia-bench/Cargo.toml": "0f0ff9fc6c7f04520412f21621f518e9fe1a2826c076c91a04800e1d35a8124d",
+      "crates/evo-bridge/Cargo.toml": "86fa8a96f293d7f5a265a6567e600fff8db87203b0150915f3267b2ba4fad775",
+      "crates/evo-core/Cargo.toml": "8590eff19bfdfb84533c5ba625f6878cbea53658ebcac06f78a6370ca6890dbd",
       "crates/evo-engine/Cargo.toml": "f113680f8179d1b8089df666e6d6aa8b4034cab65575e340ee153b8c9afd7d73",
       "crates/evo-http/Cargo.toml": "d75104c7dc6eb959f820df2c40e5d470166fe003fc2d4cdd3086bf90f463dc68",
       "crates/evo-mcp/Cargo.toml": "733aa65f247ea23431aa5da8accf0f7cd02144d4dd3be7d5282b0caf9614d0bf",
-      "crates/evo-mcp-schema/Cargo.toml": "b935cfb2c1420fc0cc9cde2f3f4863513de512a0da9586f9c7aaac224fda31aa",
-      "crates/evo-storage/Cargo.toml": "0ee7dfe6949cee028508f5b2f121cbdcab4edf3b240245d1613f1cde62a29a6d",
+      "crates/evo-mcp-schema/Cargo.toml": "3d410d4f3b0a2c01fa65f3cb5172de9f83612ff3d4a0e78e90588b2fdcc08821",
+      "crates/evo-storage/Cargo.toml": "40d39fdfa37b24990e2f2a21b872ae19b19c9e1fc0d2651dbe97ba26a44dee7d",
       "crates/rsia-checkpoint/Cargo.toml": "81af9cafeb6d0b521821b3b33d6d9d9e2800c72125b198f8f40fe10cbdf6357a"
     }
   },
@@ -5385,6 +5386,15 @@
       },
       "manifest": "apps/rsia/Cargo.toml",
       "name": "rsia",
+      "version": "0.2.0"
+    },
+    {
+      "license_file": {
+        "path": "LICENSE",
+        "sha256": "164d42969d38c372e7cd85fe0daf749b6e8409fbd28afd36d1d2b098c5e9debb"
+      },
+      "manifest": "apps/rsia-bench/Cargo.toml",
+      "name": "rsia-bench",
       "version": "0.2.0"
     },
     {

@@ -410,6 +410,21 @@ reason = "content of model_routing_policies table rows and preimage of the polic
 anchor = "plan2:AM-29"
 
 [[not_a_format_added]]
+name = "rsia.model_service_registration.v1"
+reason = "content of model_service_registrations table rows and preimage of the registration digest, not an object node; the migration guard and the time column registration cover the table"
+anchor = "plan2:AM-38"
+
+[[not_a_format_added]]
+name = "rsia.routed_model_identity.v1"
+reason = "preimage of the model digest inside a service registration; nothing stores it"
+anchor = "plan2:RV-134"
+
+[[not_a_format_added]]
+name = "rsia.single_service_price.v1"
+reason = "preimage of the price version inside a service registration; nothing stores it"
+anchor = "plan2:D-70"
+
+[[not_a_format_added]]
 name = "rsia.view_cursor.v1"
 reason = "version inside a paging cursor handed to the caller; nothing stores it"
 anchor = "plan2:H1-04"
@@ -443,6 +458,11 @@ anchor = "plan2:AM-48"
 name = "rsia.memory_policy_patch.v1"
 reason = "compile-time input held in memory; never stored and not part of any record"
 anchor = "plan2:AM-48"
+
+[[not_a_format_added]]
+name = "rsia.host_capability_surface.v1"
+reason = "the digest input of the host capability surface projection; never stored"
+anchor = "plan2:AM-41"
 
 [[format]]
 schema = "rsia.release_candidate.v3"
@@ -478,7 +498,7 @@ class = "stored"
 capacity = "management_job_records"
 counted_as = "rsia.management_job.v2"
 cleanup = "redact"
-occurrence_time = ""
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.development_step_control.v1"
@@ -520,11 +540,36 @@ pattern = 'rsia\.registered_formal_host\.v3|\bHOST_SCHEMA_V3\b|\bRegisteredForma
 
 [[format]]
 schema = "rsia.host_certification.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
 capacity = ""
 cleanup = "keep_metadata"
 occurrence_time = ""
+[format.named_only]
+reason = "the record type and its admission checks exist; nothing writes or reads a stored record"
+anchor = "plan2:AM-41"
+pattern = 'rsia\.host_certification\.v1|\bHOST_CERTIFICATION_SCHEMA\b|\bHostCertificationV1\b'
+[format.named_only.sites]
+"crates/evo-engine/src/host_certification.rs::const HOST_CERTIFICATION_SCHEMA" = 1
+"crates/evo-engine/src/host_certification.rs::digests" = 1
+"crates/evo-engine/src/host_certification.rs::exact_version" = 1
+"crates/evo-engine/src/host_certification.rs::first_hand_terms" = 1
+"crates/evo-engine/src/host_certification.rs::host_keys" = 1
+"crates/evo-engine/src/host_certification.rs::impl HostCertificationV1" = 1
+"crates/evo-engine/src/host_certification.rs::manifest_digest" = 1
+"crates/evo-engine/src/host_certification.rs::next_certification_id" = 1
+"crates/evo-engine/src/host_certification.rs::ninety_days" = 1
+"crates/evo-engine/src/host_certification.rs::parse" = 1
+"crates/evo-engine/src/host_certification.rs::renews_same_minor" = 1
+"crates/evo-engine/src/host_certification.rs::same_surface_and_terms" = 1
+"crates/evo-engine/src/host_certification.rs::select_certification" = 2
+"crates/evo-engine/src/host_certification.rs::struct CertificationInput" = 1
+"crates/evo-engine/src/host_certification.rs::struct HostCertificationV1" = 1
+"crates/evo-engine/src/host_certification.rs::struct PriorCertification" = 1
+"crates/evo-engine/src/host_certification.rs::surface_digest" = 1
+"crates/evo-engine/src/host_certification.rs::top" = 1
+"crates/evo-engine/src/host_certification.rs::within_grace" = 1
+"crates/evo-engine/src/host_certification.rs::within_validity" = 1
 
 [[format]]
 schema = "rsia.service_run_archive.v1"
@@ -855,13 +900,14 @@ pattern = '''RevocableSourceKind::|ManagementRevocationSourceKind|\bvalidate_sou
 "crates/evo-engine/src/optimization.rs::compiler_source_revoked" = 1
 "crates/evo-engine/src/optimization.rs::put_stage_content_edges" = 1
 "crates/evo-engine/src/review.rs::read_stage" = 1
+"crates/evo-engine/src/service.rs::refuse_trusted_run_id" = 1
 "crates/evo-engine/src/seeds.rs::revalidate" = 1
 "crates/evo-engine/src/streaming_evaluator.rs::validate_node_shape" = 1
-"crates/evo-storage/src/capacity.rs::lawfully_redacted" = 1
+"crates/evo-storage/src/capacity.rs::tombstone" = 1
 "crates/evo-storage/src/lib.rs::enum ManagementRevocationResultV2" = 2
 "crates/evo-storage/src/lib.rs::enum ManagementRevocationSourceKind" = 1
 "crates/evo-storage/src/lib.rs::upstream_rows_in_tx" = 3
-"crates/evo-storage/src/lifecycle.rs::begin_revoke_in_session" = 2
+"crates/evo-storage/src/lifecycle.rs::begin_revoke_in_session" = 3
 "crates/evo-storage/src/lifecycle.rs::validate_source" = 1
 "crates/evo-storage/src/revocation.rs::namespace_collision_in_tx" = 2
 "crates/evo-storage/src/revocation.rs::registered_source_in_tx" = 2
@@ -931,7 +977,7 @@ pattern = '''ResolvedBundleV3\b|AuthenticatedBundleRecordV3\b|BUNDLE_COMPILER_VE
 "crates/evo-engine/src/release_store.rs::struct CurrentStageBundleRequest" = 1
 "crates/evo-engine/src/release_store.rs::validate_current_bundle_identity" = 2
 "crates/evo-engine/src/service.rs::project_current_skill_material" = 1
-"crates/evo-storage/src/capacity.rs::skills" = 1
+"crates/evo-storage/src/capacity.rs::const SKILL_PREDICATE" = 1
 "crates/evo-storage/src/lib.rs::struct PersistentContractVersion" = 2
 "crates/evo-storage/src/lifecycle.rs::cleanup_node_content" = 4
 "crates/evo-storage/src/lifecycle.rs::redact_candidate_bundle" = 2
@@ -946,3 +992,18 @@ pattern = '''(all_names|dispatch_names|admin_ops)\(\)\.len\(\), [0-9]+|(REGISTER
 "crates/evo-core/tests/management_registry_v43.rs::counts_are_109_names_over_48_families_and_91_14_3_1_planes" = 2
 "crates/evo-core/tests/support_scope.rs::expected_merge_for_pr" = 2
 "crates/evo-engine/tests/management_registry_boundary_v43.rs::classify_projects_every_registered_dispatch_name_to_the_admin_surface" = 1
+
+[[not_a_format_added]]
+name = "rsia.hook_input.v1"
+reason = "neutral recall hook stdin payload passed from a host adapter to the command; never stored as a record"
+anchor = "plan2:D-115"
+
+[[not_a_format_added]]
+name = "rsia.hook_event.v1"
+reason = "neutral capture hook stdin event payload passed from a host adapter to the command; never stored as a record"
+anchor = "plan2:D-115"
+
+[[not_a_format_added]]
+name = "rsia.session_scope.v1"
+reason = "canonical digest preimage schema string used to derive sess: ScopeId values; never stored as a record"
+anchor = "plan2:D-53"

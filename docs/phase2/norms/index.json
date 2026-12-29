@@ -1316,6 +1316,50 @@
       "files": [
         "n8-client-local-formats/cli.json"
       ]
+    },
+    {
+      "id": "N6-P1",
+      "topic": "默认采样档的发送写法与摘要",
+      "result": "请求体不带 temperature；采样摘要写明档名；另一档不变",
+      "ids": [
+        "n6:n6-q19"
+      ],
+      "files": [
+        "n6-control-plane/vectors/sampling-projection.json"
+      ]
+    },
+    {
+      "id": "N7-P1",
+      "topic": "候选差异视图的字段与截断",
+      "result": "文件全部列出，只截正文；增减字节含行尾换行，按未截断的差异计",
+      "ids": [
+        "n7:OQ-33"
+      ],
+      "files": [
+        "n7-views-findings/schemas/view.candidate.diff.response.schema.json"
+      ]
+    },
+    {
+      "id": "N7-P2",
+      "topic": "技能检索视图的字段",
+      "result": "沿用 view.skills.list 的五个字段，加 score",
+      "ids": [
+        "n7:OQ-34"
+      ],
+      "files": [
+        "n7-views-findings/schemas/view.skills.search.response.schema.json"
+      ]
+    },
+    {
+      "id": "N7-P3",
+      "topic": "作业视图的键名与缺省 finished_at 的写法",
+      "result": "发起者用 actor；finished_at 与 error_code 必填，无值为 null",
+      "ids": [
+        "n7:OQ-07"
+      ],
+      "files": [
+        "n7-views-findings/schemas/view.jobs.list.response.schema.json"
+      ]
     }
   ],
   "open_rulings": [],
@@ -1650,36 +1694,6 @@
       ],
       "package": "n5-memory-manage-ops",
       "id": "N5-P08"
-    },
-    {
-      "task": [
-        "H-1"
-      ],
-      "acceptance": [
-        "H1-04"
-      ],
-      "package": "n7-views-findings",
-      "id": "N7-P1"
-    },
-    {
-      "task": [
-        "H-1"
-      ],
-      "acceptance": [
-        "H1-10"
-      ],
-      "package": "n7-views-findings",
-      "id": "N7-P2"
-    },
-    {
-      "task": [
-        "H-1"
-      ],
-      "acceptance": [
-        "H1-04"
-      ],
-      "package": "n7-views-findings",
-      "id": "N7-P3"
     },
     {
       "task": [

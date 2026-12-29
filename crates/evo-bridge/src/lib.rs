@@ -3,5 +3,7 @@
 //! So far: the hook command line, and the decisions of `rsia recall`.
 
 pub mod findings;
+pub mod mcp_config;
 pub mod quote;
 pub mod recall_gate;
+pub mod scope;
