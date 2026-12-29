@@ -452,6 +452,7 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
                 | "rsia.monitoring.consolidation_staging.v1"
                 | "rsia.monitoring.consolidation_run.v1"
                 | "rsia.monitoring.environment_drift.v1"
+                | "rsia.finding_ack.v1"
                 | "rsia.authenticated_bundle.v1"
                 | "rsia.authenticated_bundle.v2"
                 | "rsia.authenticated_bundle.v3"

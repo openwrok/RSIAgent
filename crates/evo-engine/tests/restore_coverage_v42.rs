@@ -1921,7 +1921,13 @@ fn private_input_v2_fact() -> Fact {
 fn the_formats_the_restore_knows_but_does_not_compare_are_in_no_protected_list() {
     let script = std::fs::read_to_string(RESTORE_SCRIPT).unwrap();
     let not_protected = python_tuple(&script, "NOT_PROTECTED_SCHEMAS = (");
-    assert_eq!(not_protected, [PRIVATE_INPUT_SCHEMA_V2]);
+    assert_eq!(
+        not_protected,
+        [
+            PRIVATE_INPUT_SCHEMA_V2,
+            evo_storage::views::FINDING_ACK_SCHEMA
+        ]
+    );
     let protected = &script[script.find("def protected_facts").unwrap()..];
     let protected = &protected[..protected.find("def verify_delta").unwrap()];
     let in_script = python_tuple(protected, "schema in (");
