@@ -794,7 +794,7 @@ class TaskSandboxTests(unittest.TestCase):
         self.assertFalse(codex_dir.exists())
         self.assertFalse(claude_settings.exists())
 
-        # Moved .codex tree must have owner rwx restored (required on Linux rename across parents & cross-fs copy),
+        # Moved .codex tree must have owner rwx restored on directories without modifying regular file modes,
         # while the external symlink target MUST keep its original 0444 mode untouched!
         recheck_dirs = list(sb.moved_out_dir.glob("recheck-*"))
         self.assertEqual(len(recheck_dirs), 1)
@@ -802,7 +802,7 @@ class TaskSandboxTests(unittest.TestCase):
         self.assertTrue(moved_codex.is_dir())
         self.assertEqual(stat.S_IMODE(os.lstat(moved_codex).st_mode) & 0o700, 0o700)
         self.assertEqual(stat.S_IMODE(os.lstat(moved_codex / "nested").st_mode) & 0o700, 0o700)
-        self.assertEqual(stat.S_IMODE(os.lstat(moved_codex / "nested" / "config.toml").st_mode) & 0o600, 0o600)
+        self.assertEqual(stat.S_IMODE(os.lstat(moved_codex / "nested" / "config.toml").st_mode), 0o400)
         self.assertEqual(stat.S_IMODE(os.lstat(ext_file).st_mode), 0o444)
 
         # Any remaining OSError during move MUST be wrapped in SandboxSetupError (never raw PermissionError).
@@ -812,6 +812,138 @@ class TaskSandboxTests(unittest.TestCase):
                 self.sb.remove_reappeared_host_configs(sb)
             with self.assertRaisesRegex(self.sb.SandboxSetupError, "failed to move host-config path"):
                 self.sb._move_host_configs_out(sb.worktree_dir, sb.moved_out_dir, (".mcp.json",))
+
+    def test_hardlinked_0444_preserved_nested_0000_0300_dirs_symlink_mcp_and_worktree_root_perms(
+        self,
+    ) -> None:
+        """Verify regular files are never chmodded, external .mcp.json symlinks stay intact, nested 0000..0300 dirs move cleanly, and restricted worktree roots (0500/0200/0000) are restored."""
+        import errno as _errno
+
+        sb = self.sb.prepare_sandbox(self._spec("e" * 32))
+
+        # 1) Hardlinked 0444 regular files outside worktree MUST stay 0444 after moving .mcp.json and .codex/.
+        ext_hard_mcp = self.root / "external_hardlinked_mcp.json"
+        ext_hard_mcp.write_text('{"hard":"mcp"}\n', encoding="utf-8")
+        os.chmod(ext_hard_mcp, 0o444)
+
+        ext_hard_nested = self.root / "external_hardlinked_nested.toml"
+        ext_hard_nested.write_text("hard = true\n", encoding="utf-8")
+        os.chmod(ext_hard_nested, 0o444)
+
+        # 2) Nested 0000, 0100, 0200, 0300 directories inside .codex/ plus hardlinked 0444 leaf.
+        codex_root = sb.worktree_dir / ".codex"
+        d0100 = codex_root / "d0100"
+        d0200 = d0100 / "d0200"
+        d0300 = d0200 / "d0300"
+        d0000 = d0300 / "d0000"
+        d0000.mkdir(parents=True)
+        os.link(ext_hard_mcp, sb.worktree_dir / ".mcp.json")
+        os.link(ext_hard_nested, d0000 / "hard.toml")
+
+        def _cleanup_perms() -> None:
+            for p in (sb.worktree_dir, codex_root, d0100, d0200, d0300, d0000):
+                if p.exists() and not p.is_symlink():
+                    try:
+                        os.chmod(p, 0o700)
+                    except OSError:
+                        pass
+            for p in (ext_hard_mcp, ext_hard_nested):
+                if p.exists():
+                    try:
+                        os.chmod(p, 0o644)
+                    except OSError:
+                        pass
+
+        self.addCleanup(_cleanup_perms)
+
+        os.chmod(d0000, 0o000)
+        os.chmod(d0300, 0o300)
+        os.chmod(d0200, 0o200)
+        os.chmod(d0100, 0o100)
+        os.chmod(codex_root, 0o000)
+
+        moved_1 = self.sb.remove_reappeared_host_configs(sb)
+        self.assertEqual(moved_1, (".codex/", ".mcp.json"))
+        self.assertFalse((sb.worktree_dir / ".mcp.json").exists())
+        self.assertFalse(codex_root.exists())
+        self.assertEqual(stat.S_IMODE(os.lstat(ext_hard_mcp).st_mode), 0o444)
+        self.assertEqual(stat.S_IMODE(os.lstat(ext_hard_nested).st_mode), 0o444)
+
+        recheck_1 = next(iter(sb.moved_out_dir.glob("recheck-*")))
+        moved_codex = recheck_1 / ".codex"
+        for sub in (
+            moved_codex,
+            moved_codex / "d0100",
+            moved_codex / "d0100" / "d0200",
+            moved_codex / "d0100" / "d0200" / "d0300",
+            moved_codex / "d0100" / "d0200" / "d0300" / "d0000",
+        ):
+            self.assertEqual(stat.S_IMODE(os.lstat(sub).st_mode) & 0o700, 0o700)
+        self.assertEqual(
+            stat.S_IMODE(
+                os.lstat(moved_codex / "d0100" / "d0200" / "d0300" / "d0000" / "hard.toml").st_mode
+            ),
+            0o444,
+        )
+        self.assertEqual(stat.S_IMODE(os.lstat(recheck_1 / ".mcp.json").st_mode), 0o444)
+
+        # 3) .mcp.json as a symlink pointing outside the tree (both 0444 target and inside 0000 external dir).
+        ext_sym_target = self.root / "external_sym_mcp.json"
+        ext_sym_target.write_text('{"sym":"outside"}\n', encoding="utf-8")
+        os.chmod(ext_sym_target, 0o444)
+        self.addCleanup(lambda: ext_sym_target.exists() and os.chmod(ext_sym_target, 0o644))
+
+        (sb.worktree_dir / ".mcp.json").symlink_to(ext_sym_target)
+        moved_sym = self.sb.remove_reappeared_host_configs(sb)
+        self.assertEqual(moved_sym, (".mcp.json",))
+        self.assertFalse((sb.worktree_dir / ".mcp.json").is_symlink())
+        self.assertEqual(stat.S_IMODE(os.lstat(ext_sym_target).st_mode), 0o444)
+        self.assertEqual(ext_sym_target.read_text(encoding="utf-8"), '{"sym":"outside"}\n')
+
+        ext_0000_dir = self.root / "external_0000_dir"
+        ext_0000_dir.mkdir()
+        (ext_0000_dir / "secret.json").write_text("{}\n", encoding="utf-8")
+        os.chmod(ext_0000_dir, 0o000)
+        self.addCleanup(lambda: ext_0000_dir.exists() and os.chmod(ext_0000_dir, 0o700))
+
+        (sb.worktree_dir / ".mcp.json").symlink_to(ext_0000_dir / "secret.json")
+        moved_sym2 = self.sb.remove_reappeared_host_configs(sb)
+        self.assertEqual(moved_sym2, (".mcp.json",))
+        self.assertFalse((sb.worktree_dir / ".mcp.json").is_symlink())
+        self.assertEqual(stat.S_IMODE(os.lstat(ext_0000_dir).st_mode), 0o000)
+
+        # 4) Worktree root restricted to 0500, 0200, and 0000 -> restored to 0700 BEFORE first access!
+        for root_mode, plant_mcp in ((0o500, True), (0o200, True), (0o000, False)):
+            with self.subTest(worktree_root_mode=oct(root_mode), plant_mcp=plant_mcp):
+                if plant_mcp:
+                    (sb.worktree_dir / ".mcp.json").write_text('{"r":1}\n', encoding="utf-8")
+                os.chmod(sb.worktree_dir, root_mode)
+                moved_r = self.sb.remove_reappeared_host_configs(sb)
+                self.assertEqual(stat.S_IMODE(os.lstat(sb.worktree_dir).st_mode) & 0o700, 0o700)
+                if plant_mcp:
+                    self.assertEqual(moved_r, (".mcp.json",))
+                    self.assertFalse((sb.worktree_dir / ".mcp.json").exists())
+                else:
+                    self.assertEqual(moved_r, ())
+
+        # 5) Cross-filesystem move failing on unreadable 0000 regular file raises SandboxSetupError without chmodding file.
+        if os.geteuid() != 0:
+            unreadable_mcp = sb.worktree_dir / ".mcp.json"
+            unreadable_mcp.write_text('{"locked":true}\n', encoding="utf-8")
+            os.chmod(unreadable_mcp, 0o000)
+            self.addCleanup(
+                lambda: unreadable_mcp.exists() and os.chmod(unreadable_mcp, 0o600)
+            )
+            with mock.patch.object(
+                self.sb.shutil.os,
+                "rename",
+                side_effect=OSError(_errno.EXDEV, "Invalid cross-device link"),
+            ):
+                with self.assertRaisesRegex(self.sb.SandboxSetupError, "failed to move host-config path"):
+                    self.sb.remove_reappeared_host_configs(sb)
+            self.assertEqual(stat.S_IMODE(os.lstat(unreadable_mcp).st_mode), 0o000)
+            os.chmod(unreadable_mcp, 0o600)
+            unreadable_mcp.unlink()
 
 
 if __name__ == "__main__":

@@ -54,8 +54,11 @@ fn current_management_job(record: evo_storage::VersionedManagementJob) -> Manage
     }
 }
 
+#[path = "support/model_answer.rs"]
+mod model_answer;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
+
 use async_trait::async_trait;
 use evo_core::contract::{HostCapabilities, ImproverPatch, Profile, SkillSnapshot};
 use evo_core::evidence::{
@@ -510,9 +513,8 @@ fn world_for(id: &str) -> ExplorationWorldV1 {
 enum ModelScript {
     /// One bounded insertion per reflection batch.
     Edits,
-    /// One insertion per batch whose preimage digest is not the text's: it cannot
-    /// compile.
-    BadPreimage,
+    /// One insertion per batch over the byte limit: it cannot compile.
+    OversizeEdit,
     /// One replacement per batch that puts the text it replaces back: it compiles
     /// to no change.
     Identity,
@@ -623,14 +625,15 @@ fn suggestions_for(request: &ModelRequest, script: &ModelScript) -> Result<Vec<E
                     field,
                     start: text.len(),
                     end: text.len(),
-                    expected_text_digest: if matches!(other, ModelScript::BadPreimage) {
-                        hash(b"not the preimage")
-                    } else {
-                        hash(b"")
-                    },
+                    expected_text_digest: hash(b""),
                     exact_anchor: None,
                     operation: TextEditOperation::Insert {
-                        text: " [repair]".into(),
+                        // One edit over the byte limit is the compiler's to refuse.
+                        text: if matches!(other, ModelScript::OversizeEdit) {
+                            "x".repeat(4097)
+                        } else {
+                            " [repair]".into()
+                        },
                     },
                 },
             };
@@ -697,11 +700,11 @@ impl ModelPort for ScriptedModel {
         }
         match &self.script {
             ModelScript::Edits
-            | ModelScript::BadPreimage
+            | ModelScript::OversizeEdit
             | ModelScript::Identity
             | ModelScript::Many(_) => {
                 let items = suggestions_for(&request, &self.script)?;
-                let output = serde_json::to_string(&items).map_err(|_| Error::Internal)?;
+                let output = crate::model_answer::model_answer(&request, &items);
                 Ok(completed(request, output, tag))
             }
             ModelScript::Raw(output) => Ok(completed(request, output.clone(), tag)),
@@ -1792,11 +1795,10 @@ async fn every_exit_of_a_step_ends_in_a_fixed_code_and_a_typed_class() {
             },
             Expect::new(
                 Kind::Rejected,
-                "suggestion_pool_unranked",
-                class("suggestion_pool_unranked"),
+                "suggestion_shape_invalid",
+                class("suggestion_shape_invalid"),
             )
-            .is(StepTerminalClass::SuggestionPoolUnranked)
-            .terminal(StageFactKind::TerminalRejected)
+            .is(StepTerminalClass::SuggestionShapeInvalid)
             .forbidding(&["suggestion pool exceeds four"]),
         )
         .await,
@@ -1805,7 +1807,7 @@ async fn every_exit_of_a_step_ends_in_a_fixed_code_and_a_typed_class() {
         run(
             "the atomic edit does not compile",
             Setup {
-                model: ModelScript::BadPreimage,
+                model: ModelScript::OversizeEdit,
                 ..Setup::default()
             },
             Expect::new(
@@ -2423,7 +2425,7 @@ fn scenarios() -> Vec<Scenario> {
         ),
         plain(
             "world-compile-failed",
-            ModelScript::BadPreimage,
+            ModelScript::OversizeEdit,
             improving.clone(),
             "edit_compile_failed",
             class("edit_compile_failed"),
@@ -2946,11 +2948,18 @@ fn reflection_request() -> (ModelRequest, ReflectionBatch) {
             revoke_watermark: 1,
             max_suggestions: 4,
         },
-        vec![ModelInputPart {
-            role: ModelInputRole::Evidence,
-            label: "failure".into(),
-            content: "complete fixture payload".into(),
-        }],
+        vec![
+            ModelInputPart {
+                role: ModelInputRole::Evidence,
+                label: "failure".into(),
+                content: "complete fixture payload".into(),
+            },
+            ModelInputPart {
+                role: ModelInputRole::User,
+                label: "parent-skill".into(),
+                content: serde_json::to_string(&parent_skill()).unwrap(),
+            },
+        ],
     )
     .unwrap();
     let batch = ReflectionBatch {
@@ -2988,7 +2997,7 @@ fn pool_of(count: usize) -> String {
             },
         })
         .collect();
-    serde_json::to_string(&items).unwrap()
+    crate::model_answer::model_answer(&reflection_request().0, &items)
 }
 
 #[tokio::test]
@@ -3932,7 +3941,7 @@ mod consolidation {
                     },
                 },
             };
-            serde_json::to_string(&vec![suggestion]).map_err(|_| Error::Internal)
+            Ok(crate::model_answer::model_answer(request, &[suggestion]))
         }
     }
 
@@ -4914,4 +4923,54 @@ async fn ag129_exploration_returns_initial_clock_refusal_without_new_node_or_rou
 #[tokio::test]
 async fn ag129_exploration_keeps_dispatched_budget_on_clock_refusal_without_settlement() {
     ag129_r7_exploration_clock_refusal(true).await;
+}
+
+const RETIRED_REASON: &str = "broker_pre_dispatch_v1.routing_service_retired";
+
+#[tokio::test]
+async fn only_the_engines_own_refusal_ends_a_step_as_a_retired_service() {
+    // The step is replayed from its journaled answer after a crash, so the
+    // journal has to keep the fixed reason.
+    let driven = Setup {
+        model: ModelScript::Reject {
+            kind: ModelRejectionKind::Unauthorized,
+            reason: RETIRED_REASON.into(),
+        },
+        fault: JournalFault::Crash {
+            kind: StageFactKind::ResponseObserved,
+            stage: None,
+            message: "crash".into(),
+        },
+        ..Setup::default()
+    }
+    .drive()
+    .await;
+    assert_eq!(driven.model_calls, 1);
+    let class = class_of(driven.outcome.as_ref().unwrap());
+    assert_eq!(class, Some(StepTerminalClass::RoutingServiceRetired));
+    assert_eq!(class.unwrap().code(), "routing_service_retired");
+
+    // A refusal after dispatch, or of another kind, is not that refusal.
+    for kind in [
+        ModelRejectionKind::ProviderRejected,
+        ModelRejectionKind::CancelledBeforeDispatch,
+    ] {
+        let driven = Setup {
+            model: ModelScript::Reject {
+                kind,
+                reason: RETIRED_REASON.into(),
+            },
+            ..Setup::default()
+        }
+        .drive()
+        .await;
+        assert_eq!(
+            class_of(driven.outcome.as_ref().unwrap()),
+            Some(StepTerminalClass::ModelRejected { kind })
+        );
+        let facts = stage_facts(&driven.env.store).await;
+        for fact in fact_of(&facts, StageFactKind::DispatchObserved) {
+            assert!(!fact.payload.to_string().contains(RETIRED_REASON));
+        }
+    }
 }

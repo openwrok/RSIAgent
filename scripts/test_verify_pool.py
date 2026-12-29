@@ -994,6 +994,7 @@ class GraderIsolationAndHardeningTests(unittest.TestCase):
                 hidden_test_file=hidden,
                 test_command=[sys.executable, "test_deep.py"],
                 timeout_secs=15,
+                max_copy_depth=1_200,
             )
         self.assertTrue(outcome.passed)
         self.assertEqual(list(custom_tmp.iterdir()), [], "grader temp dir remained after 1100-deep test!")
@@ -2088,6 +2089,7 @@ class PoolVerifyVectorAndFixtureTests(unittest.TestCase):
             hidden_test_file=hidden,
             test_command=[sys.executable, "test_pass.py"],
             timeout_secs=15.0,
+            max_copy_depth=1_600,
         )
         self.assertTrue(res.passed)
         self.assertGreaterEqual(res.skipped_entries, 1)
@@ -2289,6 +2291,300 @@ class PoolVerifyVectorAndFixtureTests(unittest.TestCase):
                         timeout_secs=10.0,
                     )
                 self.assertNotIsInstance(cm.exception, self.grader.GraderCleanupError)
+
+    def test_spawn_errno_allowlist_and_enotdir_vs_infra_errnos(self) -> None:
+        """Only submission-caused spawn errnos return failed GradeOutcome; infra errnos (EAGAIN/ENOMEM/EMFILE/EIO/E2BIG) raise GraderError."""
+        import errno as _errno
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo_spawn_allowlist")
+
+        sub = root / "sub_spawn_allowlist"
+        sub.mkdir()
+        (sub / "notadir").write_text("file\n", encoding="utf-8")
+        (sub / "somedir").mkdir()
+        (sub / "loop.sh").symlink_to("./loop.sh")
+        bad_exec = sub / "bad_exec.sh"
+        bad_exec.write_bytes(b"\x00\x01\x02not-executable-binary\n")
+        os.chmod(bad_exec, 0o755)
+        ok_run = sub / "run.sh"
+        ok_run.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(ok_run, 0o755)
+
+        # 1) Real ENOTDIR on ./notadir/run.sh -> GradeOutcome(passed=False, returncode=127).
+        res_enotdir = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub,
+            test_command=["./notadir/run.sh"],
+            timeout_secs=10.0,
+        )
+        self.assertFalse(res_enotdir.passed)
+        self.assertEqual(res_enotdir.returncode, 127)
+        self.assertEqual(res_enotdir.rejected_reason, "")
+
+        # 2) Real EISDIR/EACCES (./somedir), ELOOP (./loop.sh), and ENOEXEC (./bad_exec.sh) -> returncode 126.
+        for label, cmd in (
+            ("dir", ["./somedir"]),
+            ("eloop", ["./loop.sh"]),
+            ("enoexec", ["./bad_exec.sh"]),
+        ):
+            with self.subTest(real_case=label):
+                res = self.grader.grade_worktree_copy(
+                    repo_source=repo,
+                    base_commit=base_commit,
+                    worktree_dir=sub,
+                    test_command=cmd,
+                    timeout_secs=10.0,
+                )
+                self.assertFalse(res.passed)
+                self.assertEqual(res.returncode, 126)
+
+        # 3) Real E2BIG on in-tree ./run.sh (oversized argument) MUST raise GraderError, not GradeOutcome!
+        with self.assertRaises(self.grader.GraderError) as cm_e2big:
+            self.grader.grade_worktree_copy(
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=sub,
+                test_command=["./run.sh", "x" * (2 * 1024 * 1024)],
+                timeout_secs=10.0,
+            )
+        self.assertNotIsInstance(cm_e2big.exception, self.grader.GraderCleanupError)
+
+        # 4) Deterministic matrix of all 8 allowed submission errnos via supervisor JSON result.
+        expected_allowed = [
+            (_errno.ENOENT, 127),
+            (_errno.ENOTDIR, 127),
+            (_errno.EACCES, 126),
+            (_errno.ENOEXEC, 126),
+            (_errno.ELOOP, 126),
+            (_errno.EISDIR, 126),
+            (_errno.ETXTBSY, 126),
+            (_errno.ENAMETOOLONG, 126),
+        ]
+        for err_num, expected_rc in expected_allowed:
+            with self.subTest(allowed_errno=err_num):
+                fake_res = {
+                    "timed_out": False,
+                    "returncode": -1,
+                    "duration_ms": 1,
+                    "cleanup_confirmed": True,
+                    "spawn_errno": err_num,
+                    "spawn_error": os.strerror(err_num),
+                }
+                with mock.patch.object(
+                    self.grader, "_parse_supervisor_result", return_value=fake_res
+                ):
+                    out = self.grader.grade_worktree_copy(
+                        repo_source=repo,
+                        base_commit=base_commit,
+                        worktree_dir=sub,
+                        test_command=["./run.sh"],
+                        timeout_secs=10.0,
+                    )
+                self.assertFalse(out.passed)
+                self.assertEqual(out.returncode, expected_rc)
+
+        # 5) Host/infra errnos (EAGAIN, ENOMEM, EMFILE, EIO, E2BIG, and unknown 0) MUST raise GraderError!
+        for infra_err in (
+            _errno.EAGAIN,
+            _errno.ENOMEM,
+            _errno.EMFILE,
+            _errno.EIO,
+            _errno.E2BIG,
+            0,
+        ):
+            with self.subTest(infra_errno=infra_err):
+                fake_res = {
+                    "timed_out": False,
+                    "returncode": -1,
+                    "duration_ms": 1,
+                    "cleanup_confirmed": True,
+                    "spawn_errno": infra_err,
+                    "spawn_error": os.strerror(infra_err) if infra_err else "unknown spawn error",
+                }
+                with mock.patch.object(
+                    self.grader, "_parse_supervisor_result", return_value=fake_res
+                ):
+                    with self.assertRaises(self.grader.GraderError) as cm_infra:
+                        self.grader.grade_worktree_copy(
+                            repo_source=repo,
+                            base_commit=base_commit,
+                            worktree_dir=sub,
+                            test_command=["./run.sh"],
+                            timeout_secs=10.0,
+                        )
+                    self.assertNotIsInstance(cm_infra.exception, self.grader.GraderCleanupError)
+
+    def test_temp_dir_root_0400_and_0500_subdir_removed_cleanly(self) -> None:
+        """_rmtree_iterative removes a grading temp dir whose root itself is chmod 0400 and contains 0500 subdirs."""
+        if os.geteuid() == 0:
+            self.skipTest("requires non-root execution (euid == 0 bypasses 0400/0500 directory permissions)")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo_root_0400")
+
+        # 1) Direct _rmtree_iterative on a 0400 root containing files and a 0500 subdir.
+        direct_root = root / "direct_0400_root"
+        sub_0500 = direct_root / "sub_0500"
+        sub_0500.mkdir(parents=True)
+        (sub_0500 / "inner.txt").write_text("inner\n", encoding="utf-8")
+        (direct_root / "top.txt").write_text("top\n", encoding="utf-8")
+        os.chmod(sub_0500, 0o500)
+        os.chmod(direct_root, 0o400)
+
+        def _restore_direct() -> None:
+            for d in (direct_root, sub_0500):
+                if d.exists():
+                    try:
+                        os.chmod(d, 0o700)
+                    except OSError:
+                        pass
+
+        self.addCleanup(_restore_direct)
+        self.grader._rmtree_iterative(direct_root)
+        self.assertFalse(direct_root.exists())
+
+        # 2) End-to-end grade_worktree_copy where test leaves a 0500 subdir AND chmods tmp_root (..) to 0400!
+        hidden = root / "test_chmod_root_0400.py"
+        hidden.write_text(
+            "import os, pathlib, sys\n"
+            "d5 = pathlib.Path('leftover_0500') / 'nested_0500'\n"
+            "d5.mkdir(parents=True)\n"
+            "(d5 / 'f.txt').write_text('x')\n"
+            "os.chmod(d5, 0o500)\n"
+            "os.chmod(d5.parent, 0o500)\n"
+            "os.chmod('..', 0o400)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        created_roots: list[Path] = []
+        orig_mkdtemp = self.grader.tempfile.mkdtemp
+
+        def _track_mkdtemp(*args: Any, **kwargs: Any) -> str:
+            p = orig_mkdtemp(*args, **kwargs)
+            created_roots.append(Path(p))
+            return p
+
+        def _restore_created() -> None:
+            for p in created_roots:
+                if p.exists():
+                    try:
+                        os.chmod(p, 0o700)
+                    except OSError:
+                        pass
+                    self.grader._rmtree_iterative(p)
+
+        self.addCleanup(_restore_created)
+
+        with mock.patch.object(self.grader.tempfile, "mkdtemp", side_effect=_track_mkdtemp):
+            res = self.grader.grade_worktree_copy(
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=repo,
+                hidden_test_file=hidden,
+                test_command=[sys.executable, "test_chmod_root_0400.py"],
+                timeout_secs=10.0,
+            )
+        self.assertTrue(res.passed)
+        self.assertEqual(len(created_roots), 1)
+        self.assertFalse(created_roots[0].exists(), "0400 grading temp dir root remained on disk!")
+
+    def test_deep_empty_directory_exceeding_default_max_copy_depth_rejected_and_cleaned(
+        self,
+    ) -> None:
+        """Empty directory deeper than DEFAULT_MAX_COPY_DEPTH (1,000) returns submission_too_large and cleans up temp dir."""
+        self.assertEqual(self.grader.DEFAULT_MAX_COPY_DEPTH, 1_000)
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo_depth_cap")
+
+        # 1) 1,005-level empty directory with default max_copy_depth -> submission_too_large, test never runs, temp dir removed!
+        sub_deep = root / "sub_1005"
+        sub_deep.mkdir()
+        self.addCleanup(lambda: self.grader._rmtree_iterative(sub_deep))
+        cur_fd = os.open(os.fsencode(str(sub_deep)), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for _ in range(1_005):
+                os.mkdir("d", 0o755, dir_fd=cur_fd)
+                nxt = os.open("d", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = nxt
+        finally:
+            os.close(cur_fd)
+
+        ran_marker = root / "depth_ran.txt"
+        hidden = root / "test_depth_mark.py"
+        hidden.write_text(
+            f"import pathlib, sys; pathlib.Path({str(ran_marker)!r}).write_text('ran'); sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        custom_tmp = root / "custom-tmp-depth"
+        custom_tmp.mkdir()
+        with mock.patch.object(tempfile, "tempdir", str(custom_tmp)):
+            out = self.grader.grade_worktree_copy(
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=sub_deep,
+                hidden_test_file=hidden,
+                test_command=[sys.executable, "test_depth_mark.py"],
+                timeout_secs=10.0,
+            )
+        self.assertFalse(out.passed)
+        self.assertEqual(out.returncode, -1)
+        self.assertEqual(out.rejected_reason, "submission_too_large")
+        self.assertFalse(ran_marker.exists())
+        self.assertEqual(list(custom_tmp.iterdir()), [], "grader temp dir remained after depth-cap rejection!")
+
+        # 2) Exact boundary check: depth == max_copy_depth passes (including leaf file inside), depth == max_copy_depth + 1 rejects.
+        sub_exact = root / "sub_exact_10"
+        sub_exact.mkdir()
+        p = sub_exact
+        for _ in range(10):
+            p = p / "d"
+            p.mkdir()
+        (p / "leaf.txt").write_text("ok\n", encoding="utf-8")
+
+        out_ok = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub_exact,
+            test_command=[sys.executable, "-c", "import sys; sys.exit(0)"],
+            timeout_secs=10.0,
+            max_copy_depth=10,
+        )
+        self.assertTrue(out_ok.passed)
+        self.assertEqual(out_ok.rejected_reason, "")
+
+        (p / "d").mkdir()  # depth 11 > 10
+        out_over = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub_exact,
+            test_command=[sys.executable, "-c", "import sys; sys.exit(0)"],
+            timeout_secs=10.0,
+            max_copy_depth=10,
+        )
+        self.assertFalse(out_over.passed)
+        self.assertEqual(out_over.rejected_reason, "submission_too_large")
+
+        # 3) Invalid max_copy_depth values raise ValueError.
+        for bad_depth in (0, -5, True, False):
+            with self.subTest(bad_depth=bad_depth):
+                with self.assertRaises(ValueError):
+                    self.grader.grade_worktree_copy(
+                        repo_source=repo,
+                        base_commit=base_commit,
+                        worktree_dir=repo,
+                        test_command=[sys.executable, "-c", "pass"],
+                        timeout_secs=10.0,
+                        max_copy_depth=bad_depth,
+                    )
 
 
 if __name__ == "__main__":
