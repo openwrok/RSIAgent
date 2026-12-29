@@ -171,9 +171,10 @@ impl Hidden {
         }
         let path = normalize_path(path)?;
         Some(match self.paths.get(&path) {
+            // Its section names it, so `rule` is not after a rule of its own.
             Some(&rule) => Changed {
                 path: None,
-                taken: Some(taken.map_or(rule, |own| own.min(rule))),
+                taken: Some(rule),
             },
             None => Changed {
                 path: Some(path.into()),

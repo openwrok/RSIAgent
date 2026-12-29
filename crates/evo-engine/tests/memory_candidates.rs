@@ -1162,6 +1162,15 @@ fn of_several_rules_the_first_in_the_rule_file_is_the_reason() {
 }
 
 #[test]
+fn a_path_hidden_by_two_sections_takes_the_first_rule_of_both() {
+    let graded = renamed("FAIL_TO_PASS.json", "n.py");
+    let hidden = renamed(HIDDEN, "n.py");
+    for diff in [format!("{graded}{hidden}"), format!("{hidden}{graded}")] {
+        assert_withheld(&fixed(&["n.py"], &diff), "rubric_f2p");
+    }
+}
+
+#[test]
 fn a_failed_edit_leaves_nothing_over() {
     let mut trace = Trace::default();
     trace.run_at(1, "make", "error", json!(1), "error: x");
@@ -1206,6 +1215,10 @@ fn a_withheld_fix_is_judged_by_the_changes_of_its_own_runs() {
     trace.change(8, HIDDEN);
     trace.run_at(9, "c", "ok", Value::Null, "");
     trace.change(10, &secret);
+    // A hidden file of an earlier run does not reach into this one.
+    trace.run_at(11, "d", "error", json!(1), "error: x");
+    trace.change(12, &secret);
+    trace.run_at(13, "d", "ok", Value::Null, "");
     // One reason for each, repeats too, in the order of the fixes.
     assert_eq!(
         trace.extract().gap_reasons,
@@ -1505,4 +1518,44 @@ fn fix_details_end_at_2000_bytes() {
     trace.run_at(3, "make", "ok", Value::Null, "");
     let got = trace.extract();
     assert_eq!(got.candidates[0].own_details.as_ref().unwrap().len(), 2000);
+}
+
+#[test]
+fn extraction_is_given_the_events_and_the_diff_and_cannot_read_the_trace_again() {
+    let _: fn(&[TraceEvent], Option<DiffInput<'_>>) -> evo_core::Result<Extraction> = extract;
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/memory_extract");
+    let mut files = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let source = std::fs::read_to_string(&path).unwrap();
+        for name in ["read_event_fragment", "Session", "Store", "EventFragment"] {
+            assert!(!source.contains(name), "{path:?}: {name}");
+        }
+        files += 1;
+    }
+    assert!(files >= 6);
+}
+
+#[test]
+fn no_trace_leaves_a_fragment_budget_reason() {
+    let mut large = Trace::default();
+    for at in 1..200 {
+        large.run_at(at, "make", "error", json!(1), &"error: x\n".repeat(2_000));
+    }
+    let odd = [
+        call(9, "a", Value::Null),
+        result(1, "a", Value::Null, "ok", ""),
+        result(u64::MAX, "none", Value::Null, "error", &"x".repeat(1 << 20)),
+        result(3, "a", json!("cat x"), "ok", "?"),
+        result(3, "a", json!("make"), "error", ""),
+    ];
+    for events in [&large.events[..], &odd, &[]] {
+        let got = extract(events, None).unwrap();
+        let skipped = |r: &String| r.starts_with("fragment_budget_skipped");
+        assert!(
+            !got.gap_reasons.iter().any(skipped),
+            "{:?}",
+            got.gap_reasons
+        );
+    }
 }
