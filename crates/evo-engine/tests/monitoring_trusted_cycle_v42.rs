@@ -21,8 +21,11 @@
 //! AG-187 (§11.5 Q-58, V121.e): a consolidation does not start on cycles whose runner
 //! contract declares `identity_only`; the last test pins that admission refusal.
 
+#[path = "support/model_answer.rs"]
+mod model_answer;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
+
 use async_trait::async_trait;
 use evo_core::contract::{
     CapabilityLevel, HostCapabilities, HostSurfaceManifest, ImproverPatch, Profile, SkillSnapshot,
@@ -1071,7 +1074,7 @@ impl ModelPort for EditingModelPort {
                 },
             },
         };
-        let output = serde_json::to_string(&vec![suggestion]).unwrap();
+        let output = crate::model_answer::model_answer(&request, &[suggestion]);
         Ok(ModelResponse::Completed {
             request_id: request.request_id,
             response_id: format!("fixture-response-{id}"),
@@ -1577,16 +1580,15 @@ impl ModelPort for ConfigConsolidationModel {
             ..
         } = &mut response
         {
-            let mut edits: Vec<EditSuggestion> =
+            let mut edits: Vec<serde_json::Value> =
                 serde_json::from_str(output).map_err(|_| Error::Internal)?;
             for edit in &mut edits {
-                if edit.edit.field == SkillTextField::Content {
-                    edit.edit.start = 0;
-                    edit.edit.end = parent.content.len();
-                    edit.edit.expected_text_digest = hash(parent.content.as_bytes());
-                    edit.edit.operation = TextEditOperation::Replace {
-                        text: CONFIG_HIGH.into(),
-                    };
+                if edit["edit"]["field"] == "content" {
+                    edit["edit"]["operation"] = serde_json::json!({
+                        "op": "replace",
+                        "find": parent.content,
+                        "text": CONFIG_HIGH,
+                    });
                 }
             }
             *output = serde_json::to_string(&edits).map_err(|_| Error::Internal)?;
