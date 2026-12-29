@@ -50,9 +50,16 @@ impl MemorySignal {
 
     /// A command that failed and then succeeded, with the failing line.
     pub fn fix(command: &str, error_line: &str) -> Option<Self> {
+        Self::command(command)?.fix_of(error_line)
+    }
+
+    /// `fix` for the command of this command signal, which is not normalized
+    /// again. `None` for another family.
+    pub fn fix_of(&self, error_line: &str) -> Option<Self> {
+        (self.family == SignalFamily::Command).then_some(())?;
         Some(Self::new(
             SignalFamily::Fix,
-            normalize_command(command)?,
+            self.subject.clone(),
             Some(normalize_error_line(error_line)?),
         ))
     }
@@ -227,7 +234,12 @@ fn replace_volatile(text: &str) -> String {
             "<tmp>",
         ))
     });
+    // A run is only counted where it may begin a word: counting it from each
+    // of its bytes is quadratic.
     let text = replace(&text, |before, rest| {
+        if inside_word(before) {
+            return None;
+        }
         let length = match rest.strip_prefix("0x") {
             Some(digits) => 2 + run(digits, u8::is_ascii_hexdigit),
             None => run(rest, |b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
@@ -236,6 +248,9 @@ fn replace_volatile(text: &str) -> String {
         (length >= long_enough && bounded(before, rest, length)).then_some((length, "<hex>"))
     });
     replace(&text, |before, rest| {
+        if inside_word(before) {
+            return None;
+        }
         let length = run(rest, u8::is_ascii_digit);
         (length >= 6 && bounded(before, rest, length)).then_some((length, "<num>"))
     })
@@ -268,9 +283,13 @@ fn is_word(byte: &u8) -> bool {
     byte.is_ascii_alphanumeric() || *byte == b'_'
 }
 
+fn inside_word(before: Option<u8>) -> bool {
+    before.is_some_and(|b| is_word(&b))
+}
+
 /// ASCII word boundaries on both sides of `rest[..length]`.
 fn bounded(before: Option<u8>, rest: &str, length: usize) -> bool {
-    !before.is_some_and(|b| is_word(&b)) && !rest.as_bytes().get(length).is_some_and(is_word)
+    !inside_word(before) && !rest.as_bytes().get(length).is_some_and(is_word)
 }
 
 fn run(text: &str, accept: impl Fn(&u8) -> bool) -> usize {
@@ -459,6 +478,54 @@ mod tests {
             Some("a:<n>:<n> b: 3 c:x")
         );
         assert_eq!(normalize_command("a:12").as_deref(), Some("a:12"));
+    }
+
+    #[test]
+    fn long_runs_stay_near_linear() {
+        let glued = |unit: &str, n: usize| format!("{}x", unit.repeat(n / unit.len()));
+        let free = |unit: &str, n: usize| format!("{} x", unit.repeat(n / unit.len()));
+        let time = |raw: &str| {
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    normalize_command(raw);
+                    normalize_error_line(raw);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        for (head, unit) in [
+            ("", "1"),
+            ("", "a1"),
+            ("0x", "a1"),
+            ("2026-01-02T03:04:05.", "1"),
+            ("", "2026-01-02T03:04:05.123456789"),
+        ] {
+            for (shape, end) in [
+                ("glued", glued as fn(&str, usize) -> String),
+                ("free", free),
+            ] {
+                let raw = |n| format!("{head}{}", end(unit, n));
+                let small = time(&raw(5_000)).max(std::time::Duration::from_millis(2));
+                let large = time(&raw(40_000));
+                assert!(
+                    large < small * 24,
+                    "{head}{unit} {shape}: {small:?} {large:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_fix_of_a_command_signal_is_the_fix_of_its_command() {
+        let command = MemorySignal::command("A=1 make 0xff").unwrap();
+        assert_eq!(
+            command.fix_of("error: a:1"),
+            MemorySignal::fix("A=1 make 0xff", "error: a:1")
+        );
+        assert_eq!(command.fix_of(""), None);
+        assert_eq!(MemorySignal::path("a").unwrap().fix_of("error"), None);
     }
 
     #[test]

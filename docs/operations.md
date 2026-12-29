@@ -76,6 +76,33 @@ including the warning not to freeze the old `profile_id`.
 To check a provider record, compare its `transport_code_digest` with the SHA-256 of
 `crates/evo-engine/src/bounded_chat.rs` in the source your programs were built from.
 
+## What a revocation leaves behind
+
+This is about memory (plan2:D-77, plan2:K-19). For candidates, packages and evaluations see
+[Revocation cleanup](known-limits.md#revocation-cleanup).
+
+A revoked source is refused for use at once. Its stored text is cleared by the cleanup job.
+`cleanup_state: complete` means that no row that can still be queried holds text derived only from
+that source. **It does not mean that the text is gone from the disk.**
+
+- **Cleared:** the three text columns of each reached row of `memory_records`
+  (`narrative_summary`, `own_details`, `inherited_details_block`), the patches in
+  `code_rounds.patch_blob`, and the rows of `memory_token_postings` for those records. If the
+  source is a service run, also its `goal`, the stored response in `idempotency`, and the patches
+  of all its code rounds. Patches cannot be recovered.
+- **Kept, without text:** the digest columns (`content_sha256`, `signal_sha256`,
+  `payload_sha256`, `original_patch_sha256`, `redacted_patch_sha256`); the ids, times and owners
+  in `memory_recall_receipts`, `memory_recall_receipt_items`, `memory_diff_events`,
+  `memory_ingests`, `memory_promotions` and `memory_snapshots`; and `rsia.memory_acceptance.v1`
+  records. Someone who can guess a short text can check the guess against its digest.
+- **May remain on the medium:** old content in free pages of the SQLite file, in the write-ahead
+  log and on the storage device. Backups made before the revocation and exported files are not
+  changed either.
+- **Copies outside the engine:** memory text that a host has already put into a session stays in
+  the host's own session record; for Claude Code that is the file `transcript_path` names. Delete
+  that session with the host's own means. A session started after the revocation does not get the
+  record.
+
 ## Phase-2 plan pin
 
 `governance/plan2-manifest.json` pins the two private phase-2 plan documents by digest (plan2:D-91, plan2:A0A-14). It holds ids, digests, sizes, dates and a numeric account id, never text.
