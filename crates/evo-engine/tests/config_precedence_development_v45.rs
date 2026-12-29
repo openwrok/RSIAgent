@@ -200,6 +200,16 @@ impl Fixture {
             content: content.into(),
             ..SkillSnapshot::empty()
         };
+        Self::skill_bundle(store, executor, environment, skill, profile_id).await
+    }
+
+    async fn skill_bundle(
+        store: &Store,
+        executor: &Context,
+        environment: &str,
+        skill: SkillSnapshot,
+        profile_id: &str,
+    ) -> ResolvedBundleV3 {
         let profile = Profile {
             id: profile_id.into(),
             evolution_enabled: true,
@@ -523,7 +533,9 @@ async fn equal_content_reaches_equal_real_projection_inputs_across_execution_ide
     assert_ne!(f.parent.digest, f.candidate.digest);
     let first = f.request("equal-a");
     let second = f.request("equal-b");
-    let (_, p, o) = f.execute(&first).await;
+    let (report, p, o) = f.execute(&first).await;
+    let result = &report.results[0];
+    assert_eq!(result.parent_score_micros, result.candidate_score_micros);
     let a = f.verify(&p, &o).await.unwrap();
     let (_, p, o) = f.execute(&second).await;
     let b = f.verify(&p, &o).await.unwrap();
@@ -2191,5 +2203,109 @@ async fn registered_control_and_report_hold_when_reopened() {
         (Some(directory), Some("verify")) => verify_registered_report(&directory).await,
         (Some(directory), Some("refused")) => expect_snapshot_refusal(&directory).await,
         (directory, phase) => panic!("unusable directory {directory:?} and phase {phase:?}"),
+    }
+}
+
+/// Both sides compiled from one authorized empty root, as a first step compiles
+/// them.
+async fn same_root(parent: &str, candidate: &str) -> Fixture {
+    let mut f = Fixture::new(LOW, HIGH, false).await;
+    let environment = f.control.environment_digest.clone();
+    f.parent = Fixture::bundle_in(&f.store, &f.executor, &environment, parent, "one-root").await;
+    f.candidate =
+        Fixture::bundle_in(&f.store, &f.executor, &environment, candidate, "one-root").await;
+    f
+}
+
+#[tokio::test]
+async fn zero_skill_parent_scores_zero_with_the_full_record_set() {
+    let _workspace = CONFIG_WORKSPACE_TEST_GATE.lock().await;
+    let f = same_root("", HIGH).await;
+    assert_eq!(f.parent.parent_digest, f.candidate.parent_digest);
+    let request = f.request("zero-parent");
+    let (report, p, o) = f.execute(&request).await;
+    let result = &report.results[0];
+    assert_eq!(
+        (
+            result.parent_score_micros,
+            result.parent_passed,
+            result.candidate_score_micros,
+            result.candidate_passed
+        ),
+        (0, false, 1_000_000, true)
+    );
+    let task = &f.control.tasks[0].task_id;
+    let output = load_execution_output(
+        &f.store,
+        &f.executor,
+        &execution_output_id(&request.request_id, task, DevelopmentSide::Parent).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output.output_utf8, "null");
+    let calls = f.calls(&request).await;
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|call| {
+        call.state == BudgetCallState::Finalized && call.actual_cost_micros == Some(0)
+    }));
+    // Every replay path accepts the same parent.
+    f.verify(&p, &o).await.unwrap();
+    verify_development_observation(&f.store, &f.executor, &p, &o)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.runner().run(request.clone()).await.unwrap().results[0].parent_score_micros,
+        0
+    );
+    issue_config_projection_execution_receipt(
+        &f.executor,
+        &f.store,
+        ConfigProjectionExecutionIssueRequest {
+            control_id: f.control.id.clone(),
+            request: request.clone(),
+            task_id: task.clone(),
+            side: DevelopmentSide::Parent,
+            lease_seconds: 600,
+            issued_at_unix_seconds: 100,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn only_the_zero_skill_baseline_may_be_an_empty_parent() {
+    let _workspace = CONFIG_WORKSPACE_TEST_GATE.lock().await;
+    // An empty candidate, and the zero-skill bundle on both sides.
+    let empty_candidate = same_root(HIGH, "").await;
+    let both = same_root("", "").await;
+    // Empty content alone is not the baseline.
+    let mut applicability = same_root("", HIGH).await;
+    applicability.parent = Fixture::skill_bundle(
+        &applicability.store,
+        &applicability.executor,
+        &applicability.control.environment_digest,
+        SkillSnapshot {
+            applicability: "always".into(),
+            ..SkillSnapshot::empty()
+        },
+        "one-root",
+    )
+    .await;
+    // A zero-skill bundle of another profile is not this candidate's baseline.
+    let mut foreign = same_root("", HIGH).await;
+    foreign.parent = Fixture::bundle_in(
+        &foreign.store,
+        &foreign.executor,
+        &foreign.control.environment_digest,
+        "",
+        "another-root",
+    )
+    .await;
+    for f in [empty_candidate, both, applicability, foreign] {
+        let request = f.request("refused-empty");
+        f.journal(f.facts(&request, None), &request).await;
+        projection_refusal(f.runner().run(request.clone()).await);
+        assert!(f.calls(&request).await.is_empty());
     }
 }

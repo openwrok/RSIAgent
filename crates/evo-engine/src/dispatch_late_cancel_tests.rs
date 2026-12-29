@@ -38,7 +38,7 @@ fn d(label: &str) -> String {
     hash(label.as_bytes())
 }
 
-mod compiler_fixture {
+pub(super) mod compiler_fixture {
     use crate::formal_authority::{
         CompilerInputRequest, EmptyRootAuthorization, FormalRegistry, FrozenCompilerProfile,
         HOST_SCHEMA, PROFILE_SCHEMA, PROVIDER_SCHEMA, ROOT_SCHEMA, RegisteredExternalProvider,

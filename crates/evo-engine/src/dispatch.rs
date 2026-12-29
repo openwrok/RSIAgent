@@ -2530,6 +2530,8 @@ struct WorkerControl {
     stop_error: Arc<Mutex<Option<Error>>>,
     #[cfg(test)]
     backup_pause: Arc<Mutex<Option<backup::TestPause>>>,
+    #[cfg(test)]
+    dispatch_pause: Arc<Mutex<Option<claim_fixture::DispatchPause>>>,
 }
 
 impl WorkerControl {
@@ -2539,6 +2541,8 @@ impl WorkerControl {
             stop_error: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             backup_pause: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            dispatch_pause: Arc::new(Mutex::new(None)),
         }
     }
     fn stop(&self) {
@@ -9970,6 +9974,10 @@ print(json.dumps(result,sort_keys=True))
 #[cfg(test)]
 #[path = "dispatch_late_cancel_tests.rs"]
 mod late_cancel_tests;
+
+#[cfg(test)]
+#[path = "dispatch_claim_fixture.rs"]
+pub(crate) mod claim_fixture;
 
 // The original public_evaluation_status and worker durable result stay unchanged.
 fn public_evaluation_status_read(

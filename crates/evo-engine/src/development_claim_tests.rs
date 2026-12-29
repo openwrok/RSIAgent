@@ -1,0 +1,631 @@
+//! Both registered development evaluators, driven under a real job claim.
+use super::*;
+use crate::development::{
+    DevelopmentControlV1, DevelopmentEvidenceScope, DevelopmentTaskSpecV1,
+    RegisteredDevelopmentRunner, RegisteredPureFunctionProfileV1, RegisteredTargetInputV1,
+    register_development_control, registered_runner_digest, verify_management_budget_call,
+};
+use crate::dispatch::OptimizationStepManagementRequest;
+use crate::dispatch::claim_fixture::{ClaimedJob, claimed_job, root_bundle};
+use crate::evidence::{StoredRunRecord, StoredTraceAuthority, store_trace_authority};
+use crate::optimization::{OptimizationJournal, StageDependency, StoreOptimizationJournal};
+use crate::streaming_evaluator::{FixedGraderMethod, FixedGraderSpec};
+use evo_core::evidence::{ExecutionAttestation, TaskOrigin};
+use evo_core::optimization::{ModelRequestContext, ModelStage, OptimizationTrace, TraceOutcome};
+use evo_storage::budget::RootBudgetAuthorization;
+
+const NS: &str = "n";
+const SCOPE: &str = "claim-scope";
+const HIGH: &str = "config_precedence.v1: highest_layer_first";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Evaluator {
+    ConfigProjection,
+    Registered,
+}
+const EVALUATORS: [Evaluator; 2] = [Evaluator::ConfigProjection, Evaluator::Registered];
+
+static WORKSPACE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct World {
+    _directory: tempfile::TempDir,
+    store: Store,
+    admin: Context,
+    executor: Context,
+    grader: Context,
+    evaluator: Evaluator,
+    request: DevelopmentRunRequest,
+    job: ClaimedJob,
+}
+
+impl World {
+    async fn new(evaluator: Evaluator) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("claim.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new(NS, "admin", Role::Admin).unwrap();
+        let executor = Context::new(NS, "executor", Role::Worker).unwrap();
+        let grader = Context::new(NS, "grader", Role::Evaluator).unwrap();
+        let body = b"claim source".to_vec();
+        store_trace_authority(
+            &store,
+            &Context::new(NS, "host", Role::Host).unwrap(),
+            &StoredTraceAuthority {
+                schema_version: "rsia.optimization.source.v1".into(),
+                record: StoredRunRecord {
+                    id: "claim-source".into(),
+                    body: body.clone(),
+                    parent_family: "claim-family".into(),
+                    task_origin: TaskOrigin::TrustedRun,
+                    execution_attestation: ExecutionAttestation::TrustedHost,
+                    purpose: Purpose::Development,
+                },
+                trace: OptimizationTrace {
+                    run_id: "claim-source".into(),
+                    parent_family: "claim-family".into(),
+                    source_digest: hash(&body),
+                    purpose: Purpose::Development,
+                    outcome: TraceOutcome::Success,
+                    diagnosis: None,
+                    excerpt: String::from_utf8(body.clone()).unwrap(),
+                    seed: 1,
+                },
+                excerpt_start: 0,
+                excerpt_end: body.len(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut session = store.session().await.unwrap();
+        session
+            .bump_watermark(&admin, "claim-initial")
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        store
+            .authorize_root_budget(
+                &admin,
+                &RootBudgetAuthorization {
+                    root_budget_id: "claim-root".into(),
+                    billing_scope: SCOPE.into(),
+                    allowed_namespaces: vec![NS.into()],
+                    currency: "USD".into(),
+                    pricing_version: "local-zero-v1".into(),
+                    payment_subject: "software-fixture".into(),
+                    authorization_receipt_digest: hash(b"claim-budget"),
+                    per_call_cap_micros: 10,
+                    total_limit_micros: 1000,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let environment = hash(b"claim-environment");
+        let (manifest, grader_digest, rules_digest, tools_digest) = match evaluator {
+            Evaluator::ConfigProjection => {
+                let control = ConfigProjectionControlV1::registered(
+                    "claim-control",
+                    NS,
+                    SCOPE,
+                    "claim-root",
+                    "executor",
+                    "grader",
+                    "optimizer",
+                    "claim-manifest",
+                    vec![
+                        ConfigProjectionTaskV1::registered(
+                            "claim-family",
+                            serde_json::json!({"template":"F","layer_count":2,"key_type":"B",
+                                "placement":"E","seed":1}),
+                        )
+                        .unwrap(),
+                    ],
+                    environment.clone(),
+                    hash(b"rules"),
+                    hash(b"tools"),
+                    vec!["claim-source".into()],
+                    1,
+                )
+                .unwrap();
+                register_config_projection_control(&admin, &store, control.clone())
+                    .await
+                    .unwrap();
+                (
+                    control.manifest().unwrap(),
+                    control.grader_digest,
+                    control.rules_digest,
+                    control.tools_digest,
+                )
+            }
+            Evaluator::Registered => {
+                let profile = RegisteredPureFunctionProfileV1::clamp_i64();
+                let fixed_grader = FixedGraderSpec {
+                    schema_version: FixedGraderSpec::SCHEMA.into(),
+                    version: "exact-json-v1".into(),
+                    method: FixedGraderMethod::ExactJsonAnswerV1,
+                };
+                let mut control = DevelopmentControlV1 {
+                    schema_version: DevelopmentControlV1::SCHEMA.into(),
+                    id: "claim-control".into(),
+                    namespace: NS.into(),
+                    billing_scope: SCOPE.into(),
+                    root_budget_id: "claim-root".into(),
+                    executor_actor: "executor".into(),
+                    grader_actor: "grader".into(),
+                    proposer_actor: "optimizer".into(),
+                    manifest_id: "claim-manifest".into(),
+                    manifest_digest: String::new(),
+                    tasks: vec![
+                        DevelopmentTaskSpecV1::registered(
+                            "task-a",
+                            "claim-family",
+                            RegisteredTargetInputV1::ClampI64 {
+                                value: 2,
+                                min: -1,
+                                max: 1,
+                            },
+                        )
+                        .unwrap(),
+                    ],
+                    environment_digest: environment.clone(),
+                    grader_digest: fingerprint(&fixed_grader).unwrap(),
+                    fixed_grader,
+                    oracle_digest: profile.oracle_digest,
+                    target_digest: profile.target_digest,
+                    runner_digest: registered_runner_digest().unwrap(),
+                    rules_digest: hash(b"rules"),
+                    tools_digest: hash(b"tools"),
+                    source_ids: vec!["claim-source".into()],
+                    evidence_scope: DevelopmentEvidenceScope::RegisteredPureFunctionExecution,
+                    created_at_unix_seconds: 1,
+                };
+                control.manifest_digest = control.manifest().unwrap().digest;
+                register_development_control(&admin, &store, control.clone())
+                    .await
+                    .unwrap();
+                (
+                    control.manifest().unwrap(),
+                    control.grader_digest,
+                    control.rules_digest,
+                    control.tools_digest,
+                )
+            }
+        };
+        let parent = root_bundle(&store, &executor, &environment, "", 1).await;
+        let candidate = root_bundle(&store, &executor, &environment, HIGH, 1).await;
+        let request = DevelopmentRunRequest {
+            request_id: "claim-request".into(),
+            namespace: NS.into(),
+            purpose: Purpose::Development,
+            episode_id: "claim-episode".into(),
+            step: 0,
+            attempt: 0,
+            manifest,
+            parent_bundle_digest: parent,
+            candidate_bundle_digest: candidate,
+            environment_digest: environment.clone(),
+            grader_digest,
+            rules_digest,
+            tools_digest,
+            revoke_watermark: 1,
+            idempotency_key: "claim-key".into(),
+        };
+        let mut session = store.session().await.unwrap();
+        let record = crate::compiler::verify_current_bundle_in_session(
+            &mut session,
+            &executor,
+            &request.candidate_bundle_digest,
+            &environment,
+            1,
+        )
+        .await
+        .unwrap();
+        session.commit().await.unwrap();
+        let job = claimed_job(
+            &store,
+            &admin,
+            &OptimizationStepManagementRequest {
+                schema_version: "rsia.management.optimization_step.v1".into(),
+                request_key: "claim-step".into(),
+                compiler: record.input.clone(),
+                source_selection_ref: "claim-selection".into(),
+                edit_template_ref: "claim-template".into(),
+                improver_patch_ref: "claim-improver".into(),
+                development_control_id: "claim-control".into(),
+            },
+            ModelRequestContext {
+                request_id: "claim-model".into(),
+                namespace: NS.into(),
+                purpose: Purpose::Development,
+                stage: ModelStage::Merge,
+                episode_id: request.episode_id.clone(),
+                step: request.step,
+                attempt: request.attempt,
+                parent_skill_digest: hash(b"parent-skill"),
+                bundle_digest: request.parent_bundle_digest.clone(),
+                source_closure: vec![],
+                model_digest: hash(b"model"),
+                tools_digest: request.tools_digest.clone(),
+                rules_digest: request.rules_digest.clone(),
+                sampling_digest: hash(b"sampling"),
+                revoke_watermark: 1,
+                max_suggestions: 1,
+            },
+            SCOPE,
+            "claim-root",
+        )
+        .await;
+        // The two facts an optimization step writes before it calls the runner.
+        let inputs = crate::model::CurrentCompilerInputUse::new(
+            record.input.clone(),
+            record.binding.clone(),
+        );
+        let journal =
+            StoreOptimizationJournal::new(store.clone(), executor.clone(), "executor").unwrap();
+        for (kind, input_digest) in [
+            (
+                StageFactKind::DevelopmentRequestPrepared,
+                request.manifest.digest.clone(),
+            ),
+            (
+                StageFactKind::DispatchPrepared,
+                fingerprint(&request).unwrap(),
+            ),
+        ] {
+            // Only the request fact names the frozen inputs.
+            let mut named = vec![("run", "claim-source"), ("revoke_watermark", "1")];
+            if kind == StageFactKind::DevelopmentRequestPrepared {
+                named.extend([
+                    ("bundle", request.parent_bundle_digest.as_str()),
+                    ("bundle", request.candidate_bundle_digest.as_str()),
+                    ("environment", request.environment_digest.as_str()),
+                    ("grader", request.grader_digest.as_str()),
+                ]);
+            }
+            let dependencies = named
+                .into_iter()
+                .map(|(kind, id)| StageDependency {
+                    kind: kind.into(),
+                    id: id.into(),
+                })
+                .collect();
+            let fact = StageFact {
+                schema_version: OPTIMIZATION_STAGE_FACT_SCHEMA.into(),
+                artifact_id: String::new(),
+                namespace: NS.into(),
+                episode_id: request.episode_id.clone(),
+                step: request.step,
+                attempt: request.attempt,
+                stage: OptimizationJournalStage::Development,
+                kind,
+                request_id: request.request_id.clone(),
+                input_digest,
+                output_digest: None,
+                dependencies,
+                payload: serde_json::to_value(&request).unwrap(),
+            }
+            .seal()
+            .unwrap();
+            let id = fact.artifact_id.clone();
+            journal.commit_source_bound(fact, &inputs).await.unwrap();
+            job.own_stage(&store, &id).await;
+        }
+        Self {
+            _directory: directory,
+            store,
+            admin,
+            executor,
+            grader,
+            evaluator,
+            request,
+            job,
+        }
+    }
+
+    fn runner(&self, claimed: bool) -> Box<dyn DevRunner> {
+        let claim = self.job.claim.clone();
+        match self.evaluator {
+            Evaluator::ConfigProjection => {
+                let runner = ConfigProjectionDevelopmentRunner::with_clock(
+                    self.store.clone(),
+                    self.executor.clone(),
+                    self.grader.clone(),
+                    "claim-control",
+                    600,
+                    Arc::new(|| 100),
+                )
+                .unwrap();
+                if claimed {
+                    Box::new(runner.for_management(claim))
+                } else {
+                    Box::new(runner)
+                }
+            }
+            Evaluator::Registered => {
+                let runner = RegisteredDevelopmentRunner::with_clock(
+                    self.store.clone(),
+                    self.executor.clone(),
+                    self.grader.clone(),
+                    "claim-control",
+                    600,
+                    Arc::new(|| 100),
+                )
+                .unwrap();
+                if claimed {
+                    Box::new(runner.for_management(claim))
+                } else {
+                    Box::new(runner)
+                }
+            }
+        }
+    }
+
+    async fn rows(&self) -> Vec<BudgetCallRecord> {
+        let mut session = self.store.session().await.unwrap();
+        let rows = session
+            .budget_calls_for_group(&self.executor, SCOPE, &self.request.episode_id)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        rows
+    }
+
+    /// Runs the claimed evaluator, stops it after its first reservation commits,
+    /// lets `meanwhile` act, and returns how the run ended.
+    async fn interrupted<F: std::future::Future<Output = ()>>(
+        &self,
+        meanwhile: F,
+    ) -> Result<DevelopmentRunReport> {
+        let pause = self.job.pause();
+        let run = self.runner(true);
+        let run = run.run(self.request.clone());
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => return result,
+            () = pause.reached.notified() => {}
+        }
+        meanwhile.await;
+        pause.resume.notify_one();
+        run.await
+    }
+
+    async fn release_reserved(&self) {
+        let row = self.rows().await.pop().unwrap();
+        let mut session = self.store.session().await.unwrap();
+        session
+            .release_undispatched_budget_call(
+                &self.executor,
+                &BudgetCallFence {
+                    billing_scope: row.billing_scope,
+                    call_id: row.call_id,
+                    actual_input_digest: row.actual_input_digest,
+                    lease_token: row.lease_token,
+                    lease_epoch: row.lease_epoch,
+                    now: 100,
+                },
+                "test.closed_elsewhere",
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    /// Reserves, outside the job, the very row the claimed run would reserve first.
+    async fn reserve_outside_the_job(&self) {
+        let parent = DevelopmentSide::Parent;
+        let mut session = self.store.session().await.unwrap();
+        let (task_id, digest_of_request, artifact, sources) = match self.evaluator {
+            Evaluator::ConfigProjection => {
+                let c = need_config_control(&mut session, &self.executor, "claim-control")
+                    .await
+                    .unwrap();
+                let bundles = load_bundles(&mut session, &self.executor, &c, &self.request)
+                    .await
+                    .unwrap();
+                let task = &c.record.tasks[0];
+                let frozen =
+                    freeze_request(&c, &self.request, &bundles, task, &c.cases[0], parent).unwrap();
+                (
+                    task.task_id.clone(),
+                    fingerprint(&frozen).unwrap(),
+                    BudgetArtifact::from_serializable(CONFIG_PROJECTION_REQUEST_SCHEMA, &frozen)
+                        .unwrap(),
+                    c.record.source_ids.clone(),
+                )
+            }
+            Evaluator::Registered => {
+                let control =
+                    super::super::need_control(&mut session, &self.executor, "claim-control")
+                        .await
+                        .unwrap();
+                let task = &control.tasks[0];
+                let digest =
+                    super::super::execution_request_digest(&control, &self.request, task, parent)
+                        .unwrap();
+                let stored = super::super::RegisteredExecutionRequestV1 {
+                    schema_version: super::super::REGISTERED_EXECUTION_REQUEST_SCHEMA.into(),
+                    control_id: control.id.clone(),
+                    request_id: self.request.request_id.clone(),
+                    episode_id: self.request.episode_id.clone(),
+                    task_id: task.task_id.clone(),
+                    side: parent,
+                    input: task.input,
+                    input_digest: task.input_digest.clone(),
+                    bundle_digest: self.request.parent_bundle_digest.clone(),
+                    environment_digest: self.request.environment_digest.clone(),
+                    request_digest: digest.clone(),
+                    target_id: task.target_id.clone(),
+                    target_digest: control.target_digest.clone(),
+                    runner_digest: control.runner_digest.clone(),
+                    source_ids: control.source_ids.clone(),
+                };
+                (
+                    task.task_id.clone(),
+                    digest,
+                    BudgetArtifact::from_serializable(
+                        super::super::REGISTERED_EXECUTION_REQUEST_SCHEMA,
+                        &stored,
+                    )
+                    .unwrap(),
+                    control.source_ids.clone(),
+                )
+            }
+        };
+        let call_id = execution_budget_call_id(&self.request.request_id, &task_id, parent).unwrap();
+        session
+            .reserve_budget_call_with_stage_plan_typed(
+                &self.executor,
+                &BudgetCallReservation {
+                    billing_scope: SCOPE.into(),
+                    call_id,
+                    dispatch_group_id: self.request.episode_id.clone(),
+                    stage: BudgetStage::DevelopmentExecution,
+                    actual_input_digest: digest_of_request,
+                    request_artifact: Some(artifact),
+                    max_cost_micros: 1,
+                    lease_token: "lease-outside-the-job".into(),
+                    lease_until: 700,
+                    now: 100,
+                },
+                &sources,
+                &StagePlanAttribution::Control(StagePlanControlSelector {
+                    control_kind: CONTROL_KIND.into(),
+                    namespace: NS.into(),
+                    control_id: "claim-control".into(),
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+}
+
+fn conflict(result: Result<DevelopmentRunReport>, expected: &str) {
+    match result {
+        Err(Error::Conflict(code)) => assert_eq!(code, expected),
+        other => panic!("expected {expected}, got {other:?}"),
+    }
+}
+
+async fn account_equals_the_ledger(evaluator: Evaluator) {
+    let world = World::new(evaluator).await;
+    world.runner(true).run(world.request.clone()).await.unwrap();
+    let rows = world.rows().await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        world.job.account(&world.store).await,
+        rows.iter()
+            .map(|row| (row.billing_scope.clone(), row.call_id.clone()))
+            .collect()
+    );
+    let mut session = world.store.session().await.unwrap();
+    for row in &rows {
+        verify_management_budget_call(&mut session, &world.admin, row, &world.request)
+            .await
+            .unwrap();
+        let mut other = world.request.clone();
+        other.request_id = "another-request".into();
+        assert!(matches!(
+            verify_management_budget_call(&mut session, &world.admin, row, &other).await,
+            Err(Error::Conflict(_))
+        ));
+    }
+    session.commit().await.unwrap();
+    // A second pass adopts its own receipts and adds no row.
+    world.runner(true).run(world.request.clone()).await.unwrap();
+    assert_eq!(world.rows().await.len(), 2);
+}
+
+#[tokio::test]
+async fn every_development_call_enters_the_job_account() {
+    let _workspace = WORKSPACE_GATE.lock().await;
+    for evaluator in EVALUATORS {
+        account_equals_the_ledger(evaluator).await;
+    }
+}
+
+#[tokio::test]
+async fn an_expired_lease_releases_the_reserved_row_and_dispatches_nothing() {
+    let _workspace = WORKSPACE_GATE.lock().await;
+    for evaluator in EVALUATORS {
+        let world = World::new(evaluator).await;
+        let result = world
+            .interrupted(world.job.expire_lease(&world.store))
+            .await;
+        conflict(result, "management job lease fence changed");
+        let rows = world.rows().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, BudgetCallState::Released);
+        assert!(rows[0].dispatch_id.is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_row_closed_before_dispatch_is_a_typed_refusal() {
+    let _workspace = WORKSPACE_GATE.lock().await;
+    for evaluator in EVALUATORS {
+        let world = World::new(evaluator).await;
+        let result = world.interrupted(world.release_reserved()).await;
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        let rows = world.rows().await;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].dispatch_id.is_none());
+    }
+}
+
+#[tokio::test]
+async fn an_identical_reserved_row_written_outside_the_job_is_not_adopted() {
+    let _workspace = WORKSPACE_GATE.lock().await;
+    for evaluator in EVALUATORS {
+        let world = World::new(evaluator).await;
+        world.reserve_outside_the_job().await;
+        let result = world.runner(true).run(world.request.clone()).await;
+        conflict(result, "management_optimization_origin_unknown");
+        let rows = world.rows().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, BudgetCallState::Reserved);
+        assert!(world.job.account(&world.store).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn receipts_issued_outside_the_job_are_not_adopted() {
+    let _workspace = WORKSPACE_GATE.lock().await;
+    for evaluator in EVALUATORS {
+        let world = World::new(evaluator).await;
+        world
+            .runner(false)
+            .run(world.request.clone())
+            .await
+            .unwrap();
+        let result = world.runner(true).run(world.request.clone()).await;
+        conflict(result, "management_optimization_origin_unknown");
+        assert_eq!(world.rows().await.len(), 2);
+        assert!(world.job.account(&world.store).await.is_empty());
+    }
+}
+
+/// The claimed path is the deepest one; a worker thread has 2 MiB.
+#[test]
+fn a_claimed_evaluation_fits_a_two_mebibyte_stack() {
+    let _workspace = WORKSPACE_GATE.blocking_lock();
+    for evaluator in EVALUATORS {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let world = World::new(evaluator).await;
+                        world.runner(true).run(world.request.clone()).await.unwrap();
+                    });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
