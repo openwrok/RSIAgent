@@ -1,7 +1,7 @@
 //! Phase-one release fixture (plan2:A1-16, plan2:MT-22, plan2:D-124): candidates with
-//! issued reports, two releases, one revocation and one rollback in one data
-//! directory. Run by `generate.py` as root. Reads GEN_DIR (new path), RSIA_BIN and
-//! GEN_CANDIDATES (default 20).
+//! issued reports, three releases, one revocation, one rollback and one budget call
+//! left unreconciled, in one data directory. Run by `generate.py` as root. Reads
+//! GEN_DIR (new path), RSIA_BIN and GEN_CANDIDATES (default 20, at least 3).
 //!
 //! Simulated, and written by this program: provider execution and capture, resource
 //! metering, single-episode cost, and the host content witnesses of those records.
@@ -498,6 +498,33 @@ fn foreign_record_types_are_refused() {
     ] {
         assert!(simulated_type("artifact", schema).is_err());
     }
+}
+
+/// Every row of every table, read only.
+const ALL_ROWS: &str = "r={}\nfor (t,) in c.execute(\"select name from sqlite_master where type='table'\"):\n    r[t]=sorted(repr(x) for x in c.execute('select * from \"%s\"'%t))\nprint(json.dumps(r))";
+
+#[tokio::test]
+async fn a_refused_type_is_not_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("rsia.sqlite3");
+    let store = Store::open(&db).await.unwrap();
+    let host = ctx(Role::Host, HOST);
+    let before = python(&db, ALL_ROWS);
+    let mut manifest = Manifest::default();
+    let mut s = store.session().await.unwrap();
+    for (kind, schema) in [
+        ("run", SIMULATED[0].1),
+        ("artifact", "rsia.release_candidate.v2"),
+    ] {
+        let body = json!({"id":"x","schema_version":schema});
+        let written =
+            write_simulated(&mut s, &host, kind, "x", &body, &[], None, &mut manifest).await;
+        assert!(written.is_err(), "{kind} {schema} was written");
+    }
+    s.commit().await.unwrap();
+    store.close().await;
+    assert_eq!(before, python(&db, ALL_ROWS), "a refusal wrote");
+    assert!(manifest.written.is_empty() && manifest.simulated.is_empty());
 }
 
 fn python(db: &Path, script: &str) -> Value {
@@ -1230,6 +1257,82 @@ async fn simulate_meter_and_cost(
     s.commit().await.unwrap();
 }
 
+/// One call of a budget of its own, left for reconciliation: dispatched, its usage
+/// unknown, its execution closed (public library).
+async fn leave_one_call_uncertain(store: &Store, manifest: &mut Manifest) {
+    let admin = ctx(Role::Admin, ADMIN);
+    let host = ctx(Role::Host, HOST);
+    let billing = "billing-unreconciled";
+    let call_id = "unreconciled-call";
+    manifest.call("Store::authorize_root_budget");
+    store
+        .authorize_root_budget(
+            &admin,
+            &RootBudgetAuthorization {
+                root_budget_id: "root-unreconciled".into(),
+                billing_scope: billing.into(),
+                allowed_namespaces: vec![NS.into()],
+                currency: "USD".into(),
+                pricing_version: "pricing-v1".into(),
+                payment_subject: "fixture-only".into(),
+                authorization_receipt_digest: d("admin-budget-receipt"),
+                per_call_cap_micros: 100,
+                total_limit_micros: 1_000,
+                created_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    let at = now().unwrap();
+    manifest.call("Store::reserve_budget_call");
+    let call = store
+        .reserve_budget_call(
+            &host,
+            &BudgetCallReservation {
+                billing_scope: billing.into(),
+                call_id: call_id.into(),
+                dispatch_group_id: "unreconciled-group".into(),
+                stage: BudgetStage::TaskExecution,
+                actual_input_digest: d("unreconciled-input"),
+                request_artifact: None,
+                max_cost_micros: 10,
+                lease_token: d(&format!("{call_id}:{at}")),
+                lease_until: at + 600,
+                now: at,
+            },
+        )
+        .await
+        .unwrap();
+    let fence = BudgetCallFence {
+        billing_scope: billing.into(),
+        call_id: call_id.into(),
+        actual_input_digest: call.actual_input_digest.clone(),
+        lease_token: call.lease_token.clone(),
+        lease_epoch: call.lease_epoch,
+        now: at,
+    };
+    manifest.call("Store::begin_budget_dispatch");
+    let dispatched = store.begin_budget_dispatch(&host, &fence).await.unwrap();
+    assert!(dispatched.new_dispatch);
+    manifest.call("Store::mark_budget_call_uncertain");
+    store
+        .mark_budget_call_uncertain(&host, &fence, "fixture-usage-unknown")
+        .await
+        .unwrap();
+    manifest.call("Store::close_budget_call_execution");
+    store
+        .close_budget_call_execution(
+            &host,
+            billing,
+            call_id,
+            &dispatched.call.dispatch_id.unwrap(),
+            "fixture-execution-ended",
+            at,
+        )
+        .await
+        .unwrap();
+}
+
 /// One candidate from compile to its issued report and, with `promote`, on to
 /// activation. Err is the first product refusal. `baseline` is compiled once: the
 /// product refuses to save the same bundle again after the pointer has moved.
@@ -1557,7 +1660,7 @@ async fn generate_release_fixture() {
     let base = PathBuf::from(std::env::var("GEN_DIR").unwrap());
     let candidates: u32 =
         std::env::var("GEN_CANDIDATES").map_or(20, |v| v.parse().expect("GEN_CANDIDATES"));
-    assert!(candidates >= 2, "two candidates become releases");
+    assert!(candidates >= 3, "three candidates become releases");
     std::fs::create_dir(&base).unwrap();
     mode(&base, 0o755);
     for (name, bits, owner) in [
@@ -1737,8 +1840,7 @@ async fn generate_release_fixture() {
     )
     .await;
     store.close().await;
-    let count = "r={}\nfor (t,) in c.execute(\"select name from sqlite_master where type='table'\"):\n    r[t]=sorted(repr(x) for x in c.execute('select * from \"%s\"'%t))\nprint(json.dumps(r))";
-    let before = python(&world.db, count);
+    let before = python(&world.db, ALL_ROWS);
     let early = stage_request(&fixed, "candidate-early", early, 0);
     let refused = world.one(
         &fixed,
@@ -1758,7 +1860,7 @@ async fn generate_release_fixture() {
     store.close().await;
     println!("  refusal: socket={refused:?} library={text:?}");
     assert!(format!("{text:?}").contains("missing source revoke watermark"));
-    assert_eq!(before, python(&world.db, count), "refusal wrote");
+    assert_eq!(before, python(&world.db, ALL_ROWS), "refusal wrote");
 
     println!("== retired trace, one revocation, cleanup");
     let (server, url) = world.serve();
@@ -1822,8 +1924,21 @@ async fn generate_release_fixture() {
         )
         .unwrap_or_else(|e| panic!("rollback: {e}"));
 
+    println!("== release 3, after the rollback");
+    candidate_cycle(
+        &mut world,
+        &fixed,
+        3,
+        true,
+        &mut baseline,
+        &client,
+        &mut manifest,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("release 3 stopped: {e}"));
+
     println!("== candidates that stop at their report");
-    for n in 3..=candidates {
+    for n in 4..=candidates {
         candidate_cycle(
             &mut world,
             &fixed,
@@ -1872,9 +1987,14 @@ async fn generate_release_fixture() {
         prepared.chars().take(600).collect::<String>()
     );
     assert!(
-        prepared.contains("fixture candidate skill 1"),
-        "release 1 not delivered"
+        prepared.contains("fixture candidate skill 3"),
+        "release 3 not delivered"
     );
+
+    println!("== one budget call left unreconciled");
+    let store = Store::open(&world.db).await.unwrap();
+    leave_one_call_uncertain(&store, &mut manifest).await;
+    store.close().await;
 
     world.check_actions();
     let actions = principal_actions(&world.db);
@@ -1894,7 +2014,11 @@ n={}
 for k,j in rows: n[schema(j)]=n.get(schema(j),0)+1
 print(json.dumps({'integrity':[x[0] for x in c.execute('pragma integrity_check')],
  'foreign_keys':c.execute('pragma foreign_key_check').fetchall(),'schemas':n,
- 'releases':sum(k=='release' for k,j in rows)}))"#,
+ 'releases':[[j['candidate_id'],j['id'],j['state']] for k,j in rows if k=='release'],
+ 'calls':c.execute('select state,execution_closed,count(*) from root_budget_calls group by 1,2').fetchall(),
+ 'uncertain':c.execute("select billing_scope,call_id,state,execution_closed from root_budget_calls where state!='finalized'").fetchall(),
+ 'open_jobs':sum(schema(j).startswith('rsia.management_job.') and j['state'] not in ('succeeded','failed','cancelled','blocked') for k,j in rows),
+ 'jobs':sum(schema(j).startswith('rsia.management_job.') for k,j in rows)}))"#,
     );
     assert_eq!(summary["integrity"], json!(["ok"]));
     assert_eq!(summary["foreign_keys"], json!([]));
@@ -1902,10 +2026,48 @@ print(json.dumps({'integrity':[x[0] for x in c.execute('pragma integrity_check')
     for ((_, schema), count) in &manifest.simulated {
         assert_eq!(stored(schema), *count as u64, "stored {schema}");
     }
+    // Release n is the one whose candidate the n-th cycle made.
+    let stored_releases = summary["releases"].as_array().unwrap();
+    let release_states: Vec<Value> = (1..=candidates)
+        .flat_map(|n| {
+            let candidate = d(&format!("fixture-candidate-{n}"));
+            stored_releases
+                .iter()
+                .filter(move |r| r[0] == candidate.as_str())
+                .map(move |r| json!({"release": n, "id": r[1], "state": r[2]}))
+        })
+        .collect();
+    assert_eq!(release_states.len(), stored_releases.len());
+    assert_eq!(
+        release_states
+            .iter()
+            .map(|r| (r["release"].as_u64().unwrap(), r["state"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        [(1, "superseded"), (2, "rolled_back"), (3, "active")]
+    );
+    // Every call is finalized and closed but the one left uncertain, closed too.
+    let calls = summary["calls"].as_array().unwrap();
+    let finalized: u64 = calls
+        .iter()
+        .filter(|row| row[0] == "finalized")
+        .map(|row| row[2].as_u64().unwrap())
+        .sum();
+    assert_eq!(
+        summary["calls"],
+        json!([["finalized", 1, finalized], ["uncertain", 1, 1]])
+    );
+    assert!(finalized > 0);
+    let left = &summary["uncertain"][0];
+    assert!(summary["jobs"].as_u64().unwrap() > 0);
+    assert_eq!(summary["open_jobs"], 0, "a management job is not terminal");
     let facts = json!({
         "candidates": stored("rsia.release_candidate.v2"),
         "reports": stored("rsia.issued_formal_authority.v3"),
-        "releases": summary["releases"],
+        "releases": release_states.len(),
+        "release_states": release_states,
+        "budget_calls": {"finalized": finalized, "uncertain": 1},
+        "unreconciled_reservation": {"billing_scope": left[0], "call_id": left[1],
+            "state": left[2], "execution_closed": left[3] == 1},
         "simulated_records": manifest.simulated.iter().map(|((kind, schema), count)|
             json!({"kind": kind, "schema": schema, "count": count})).collect::<Vec<_>>(),
         "host_content_witnesses": manifest.written.len(),
@@ -1914,7 +2076,7 @@ print(json.dumps({'integrity':[x[0] for x in c.execute('pragma integrity_check')
     });
     assert_eq!(facts["candidates"], candidates);
     assert_eq!(facts["reports"], candidates);
-    assert_eq!(facts["releases"], 2);
+    assert_eq!(facts["releases"], 3);
     std::fs::write(
         base.join("facts.json"),
         serde_json::to_vec_pretty(&facts).unwrap(),
