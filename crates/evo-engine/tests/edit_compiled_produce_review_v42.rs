@@ -1003,7 +1003,7 @@ async fn legacy_step_prepared_cleanup_preserves_only_redacted_history() {
     )
     .await;
     assert!(
-        matches!(direct, Err(Error::Invalid(reason)) if reason == "only a strict E16 import_source artifact is a revocable source")
+        matches!(direct, Err(Error::Invalid(reason)) if reason == "only a strict E16 import_source artifact or a service run is a revocable source")
     );
 
     // Exercise cleanup through one of its original trusted-run dependencies.

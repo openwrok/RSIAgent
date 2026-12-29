@@ -45,3 +45,11 @@ pub mod startup_gate;
 pub mod streaming_evaluator;
 pub mod trace_export;
 pub mod zip_reader;
+
+/// Builds a future straight into its box. An unoptimized poll frame keeps room
+/// for every future the function constructs itself, even one it boxes at once;
+/// one built here costs that frame a pointer.
+#[inline(never)]
+pub(crate) fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}

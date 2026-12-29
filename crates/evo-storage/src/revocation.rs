@@ -8,6 +8,7 @@ use crate::lifecycle::{
 use crate::{REDACTED_SCHEMA, Session, internal, upstream_rows_in_tx};
 use evo_core::evidence::RevocableSourceKind;
 use evo_core::{Context, Error, Result, identifier, text};
+use serde::Deserialize;
 use sqlx::{Row, Sqlite, Transaction};
 
 pub const MAX_UPSTREAM_CLOSURE_NODES: usize = 10_000;
@@ -72,8 +73,79 @@ fn judge(
     cause.map(|cause| RevocationFinding { kind, id, cause })
 }
 
+const SERVICE_RUN_SOURCE: &str = "trusted_host_snapshot";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceRunIngress {
+    Http,
+    McpBridge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostRegistration {
+    Registered,
+    Unregistered,
+}
+
+/// The stored service run, read strictly: the fields of `evo_core::Run`, which
+/// itself stays lenient, plus the six optional host fields.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceRunStrict {
+    pub id: String,
+    pub owner: String,
+    pub goal: String,
+    pub snapshot_id: String,
+    pub improver_version: String,
+    pub capabilities: Vec<String>,
+    pub status: String,
+    pub source: String,
+    pub created_at: i64,
+    pub host_class: Option<String>,
+    pub ingress: Option<ServiceRunIngress>,
+    pub host_registration: Option<HostRegistration>,
+    pub session_id: Option<String>,
+    pub host_model: Option<String>,
+    pub eval_arm_sha256: Option<String>,
+}
+
+/// The shape half of `valid_service_run_source`, which the cleanup also reads.
+/// Only the present form is read here; the archived form is not accepted until
+/// its record format is registered in every required place (plan2:D-81).
+pub(crate) fn service_run_body(value: &serde_json::Value) -> Option<ServiceRunStrict> {
+    ServiceRunStrict::deserialize(value)
+        .ok()
+        .filter(|run| value.is_object() && run.source == SERVICE_RUN_SOURCE)
+}
+
+/// Whether the artifact `id` with body `value` is a service run: the strict
+/// shape, its own id, and the edge to the snapshot it names (plan2:D-104).
+async fn valid_service_run_source(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    id: &str,
+    value: &serde_json::Value,
+) -> Result<bool> {
+    let Some(run) = service_run_body(value).filter(|run| run.id == id) else {
+        return Ok(false);
+    };
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM dependencies WHERE namespace=?
+           AND src_kind='artifact' AND src_id=? AND dst_kind='artifact' AND dst_id=?)",
+    )
+    .bind(namespace)
+    .bind(id)
+    .bind(run.snapshot_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal)
+}
+
 /// One registered-source definition for both physical kinds: a run carrying the
-/// complete trusted-host trace authority, or a strict E16 import_source envelope.
+/// complete trusted-host trace authority, or an artifact that is a strict E16
+/// import_source envelope or a service run (plan2:D-63).
 pub(crate) async fn registered_source_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     namespace: &str,
@@ -97,14 +169,17 @@ pub(crate) async fn registered_source_in_tx(
     };
     Ok(match kind {
         RevocableSourceKind::TrustedRun => valid_native_trace_authority(&node, &value),
-        RevocableSourceKind::ImportSource => registered_import_source(namespace, &node, &value),
+        RevocableSourceKind::ImportSource => {
+            registered_import_source(namespace, &node, &value)
+                || valid_service_run_source(tx, namespace, id, &value).await?
+        }
     })
 }
 
-/// The id of a stored pair of registered sources (a trusted run and a strict
-/// import_source) that share one tombstone key. Only such a pair isolates the
-/// namespace; an ordinary artifact or an unqualified run never does. The import
-/// side is read first, so a run body is read only for a real import_source id.
+/// The id of a stored pair of registered sources (a trusted run and a source
+/// artifact) that share one tombstone key. Only such a pair isolates the
+/// namespace; an ordinary artifact or an unqualified run never does. The
+/// artifact side is read first, so a run body is read only for a source artifact.
 pub(crate) async fn namespace_collision_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     namespace: &str,
@@ -301,6 +376,81 @@ mod tests {
     fn tombstone(id: &str, kind: &str) -> Value {
         json!({"id":id,"schema_version":REVOKE_TOMBSTONE_SCHEMA,"source_kind":kind,
             "reason":"fixture","watermark_seq":1,"watermark_digest":hash(b"watermark"),"created_at":1})
+    }
+
+    #[test]
+    fn service_run_body_accepts_every_combination_of_the_optional_fields() {
+        let base = json!({"id":"r","owner":"agent","goal":"g","snapshot_id":"s",
+            "improver_version":"unavailable","capabilities":[],"status":"prepared",
+            "source":SERVICE_RUN_SOURCE,"created_at":1});
+        let optional = [
+            ("host_class", "claude-code"),
+            ("ingress", "http"),
+            ("host_registration", "registered"),
+            ("session_id", "session"),
+            ("host_model", "model"),
+            ("eval_arm_sha256", "digest"),
+        ];
+        for mask in 0..1 << optional.len() {
+            let mut body = base.clone();
+            for (bit, (key, value)) in optional.iter().enumerate() {
+                if mask & (1 << bit) != 0 {
+                    body[*key] = json!(value);
+                }
+            }
+            assert!(service_run_body(&body).is_some(), "{body}");
+            body["extra"] = json!(1);
+            assert!(service_run_body(&body).is_none(), "{body}");
+        }
+    }
+
+    // serde would also read the derived struct from an array.
+    #[test]
+    fn service_run_body_refuses_an_array_of_the_field_values() {
+        let array = json!([
+            "r",
+            "agent",
+            "g",
+            "s",
+            "unavailable",
+            [],
+            "prepared",
+            SERVICE_RUN_SOURCE,
+            1,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+        ]);
+        assert!(service_run_body(&array).is_none());
+    }
+
+    #[tokio::test]
+    async fn service_run_predicate_refuses_another_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("q03.sqlite3")).await.unwrap();
+        let ctx = Context::new("n", "admin", Role::Admin).unwrap();
+        let mut session = store.session().await.unwrap();
+        for id in ["r", "other"] {
+            session
+                .put_edge(&ctx, "artifact", id, "artifact", "s")
+                .await
+                .unwrap();
+        }
+        let body = json!({"id":"r","owner":"agent","goal":"g","snapshot_id":"s",
+            "improver_version":"unavailable","capabilities":[],"status":"prepared",
+            "source":SERVICE_RUN_SOURCE,"created_at":1});
+        for (id, expected) in [("r", true), ("other", false)] {
+            assert_eq!(
+                valid_service_run_source(&mut session.tx, "n", id, &body)
+                    .await
+                    .unwrap(),
+                expected,
+                "{id}"
+            );
+        }
     }
 
     #[test]

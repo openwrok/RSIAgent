@@ -2543,12 +2543,12 @@ async fn admit_reservation(
         .budget_call(ctx, &reservation.billing_scope, &reservation.call_id)
         .await?;
     if let Some(call) = &existing {
-        claim.require_call(&mut session, call, artifact).await?;
+        crate::boxed(|| claim.require_call(&mut session, call, artifact)).await?;
         if call.state != BudgetCallState::Reserved {
             return Ok(session);
         }
     }
-    let Err(error) = claim.admit_new(&mut session).await else {
+    let Err(error) = crate::boxed(|| claim.admit_new(&mut session)).await else {
         return Ok(session);
     };
     if let Some(call) = existing
@@ -2581,9 +2581,9 @@ async fn admit_dispatch(
         .request_artifact
         .as_ref()
         .ok_or_else(|| Error::Conflict("management_optimization_origin_unknown".into()))?;
-    claim.require_call(session, call, artifact).await?;
+    crate::boxed(|| claim.require_call(session, call, artifact)).await?;
     if call.state == BudgetCallState::Reserved {
-        claim.admit_new(session).await?;
+        crate::boxed(|| claim.admit_new(session)).await?;
     }
     Ok(())
 }
@@ -2825,7 +2825,7 @@ impl RegisteredDevelopmentRunner {
                 })?;
                 claim.require_call(&mut session, &call, artifact).await?;
                 // Adopting is use of the result: the job must still admit it.
-                Box::pin(claim.admit_new(&mut session)).await?;
+                crate::boxed(|| claim.admit_new(&mut session)).await?;
             }
         }
         session.commit().await?;
@@ -2897,13 +2897,9 @@ impl RegisteredDevelopmentRunner {
         let reserved_inputs =
             verify_development_bundle_inputs(&mut session, &self.executor, request).await?;
         if let Some(claim) = &self.management {
-            session = Box::pin(admit_reservation(
-                claim,
-                session,
-                &self.executor,
-                &reservation,
-            ))
-            .await?;
+            session =
+                crate::boxed(|| admit_reservation(claim, session, &self.executor, &reservation))
+                    .await?;
         }
         let attribution = StagePlanAttribution::Control(StagePlanControlSelector {
             control_kind: CONTROL_KIND.into(),
@@ -3001,13 +2997,15 @@ impl RegisteredDevelopmentRunner {
                     now: dispatch_now,
                     ..reserve_fence
                 };
-                let (decision, fence) = Box::pin(self.begin_bound_execution(
-                    &call,
-                    &fence,
-                    request,
-                    &control.source_ids,
-                    &reserved_inputs,
-                ))
+                let (decision, fence) = crate::boxed(|| {
+                    self.begin_bound_execution(
+                        &call,
+                        &fence,
+                        request,
+                        &control.source_ids,
+                        &reserved_inputs,
+                    )
+                })
                 .await?;
                 let dispatch_id = decision.call.dispatch_id.clone().ok_or(Error::Internal)?;
                 let settlement = RegisteredExecutionSettlement {
@@ -3144,7 +3142,7 @@ impl RegisteredDevelopmentRunner {
         }
         if closed {
             if let Some(claim) = &self.management {
-                admit_dispatch(claim, &mut session, original_call).await?;
+                crate::boxed(|| admit_dispatch(claim, &mut session, original_call)).await?;
             }
             return Err(Error::Cancelled);
         }
@@ -3193,7 +3191,8 @@ impl RegisteredDevelopmentRunner {
             return Err(error);
         }
         if let Some(claim) = &self.management
-            && let Err(error) = admit_dispatch(claim, &mut session, original_call).await
+            && let Err(error) =
+                crate::boxed(|| admit_dispatch(claim, &mut session, original_call)).await
         {
             if original_call.state == BudgetCallState::Reserved && claim_refused(&error) {
                 session

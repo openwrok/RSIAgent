@@ -8027,9 +8027,8 @@ impl ManagementDispatcher {
             // This entry owns a real exit/startup witness. Budget work happens
             // outside the subsequent management writer transaction.
             self.optimization_budget_actions(ctx, &claimed.id).await?;
-            if let Some(state) = self
-                .close_unbalanced_optimization(ctx, claimed, observed)
-                .await?
+            if let Some(state) =
+                crate::boxed(|| self.close_unbalanced_optimization(ctx, claimed, observed)).await?
             {
                 return Ok(state);
             }

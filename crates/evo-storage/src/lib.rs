@@ -10,6 +10,7 @@ pub mod replay;
 pub mod revocation;
 pub mod routing;
 pub mod typed_budget;
+pub mod views;
 pub use sqlx;
 
 use evo_core::capacity::CapacityLimits;
