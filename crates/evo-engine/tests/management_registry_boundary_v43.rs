@@ -494,6 +494,7 @@ async fn unwired_views_refuse_agent_and_host_before_not_wired() {
                     "view.skills.list" => json!({"profile_id": "default"}),
                     "view.skills.search" => json!({"profile_id": "default", "query": "skill"}),
                     "view.candidate.diff" => json!({"candidate_id": "nonexistent"}),
+                    "view.releases.chain" => json!({"profile_id": "default"}),
                     _ => json!({}),
                 };
                 let raw = serde_json::to_vec(&payload).unwrap();

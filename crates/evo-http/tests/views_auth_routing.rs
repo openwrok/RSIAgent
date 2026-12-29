@@ -589,7 +589,7 @@ async fn observer_is_refused_403_on_every_non_view_route_and_operation_even_with
         })
         .map(|entry| entry.name)
         .collect();
-    assert_eq!(unwired_views.len(), 5);
+    assert_eq!(unwired_views.len(), 4);
     for op in unwired_views {
         let uri = format!("/v1/manage/{op}");
         for token in [OBSERVER_A_TOKEN, ADMIN_TOKEN, EVALUATOR_TOKEN] {
@@ -603,8 +603,8 @@ async fn observer_is_refused_403_on_every_non_view_route_and_operation_even_with
         }
     }
 
-    // 4. Wired candidate and findings views succeed (or 404 on missing diff id)
-    // for Observer, Admin, and Evaluator over HTTP.
+    // 4. Wired candidate, findings, and releases views succeed (or 404 on
+    // missing diff id) for Observer, Admin, and Evaluator over HTTP.
     for token in [OBSERVER_A_TOKEN, ADMIN_TOKEN, EVALUATOR_TOKEN] {
         for op in [
             "view.findings.list",
@@ -639,6 +639,23 @@ async fn observer_is_refused_403_on_every_non_view_route_and_operation_even_with
             "view.candidate.diff: {answer}"
         );
         assert_eq!(answer, json!({"error": {"code": "not_found"}}));
+        let (status, answer) = send_raw(
+            &app,
+            "POST",
+            "/v1/manage/view.releases.chain",
+            Some(token),
+            &[],
+            r#"{"profile_id":"default"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "view.releases.chain: {answer}");
+        assert_eq!(answer["items"], json!([]));
+        assert_eq!(
+            answer["pointer"],
+            json!({"active_release_id": null, "epoch": 0})
+        );
+        assert!(answer["uncertified"].is_null());
+        assert!(answer["as_of_ms"].is_i64());
     }
 
     assert_eq!(data_version(&mut watcher).await, version, "zero writes");

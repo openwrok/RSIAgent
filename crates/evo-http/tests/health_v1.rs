@@ -839,6 +839,7 @@ async fn phase_two_names_are_refused_over_http_without_writing() {
             "view.skills.list" => r#"{"profile_id":"default"}"#,
             "view.skills.search" => r#"{"profile_id":"default","query":"skill"}"#,
             "view.candidate.diff" => r#"{"candidate_id":"nonexistent"}"#,
+            "view.releases.chain" => r#"{"profile_id":"default"}"#,
             _ => "{}",
         };
         let (status, answer) = send(&app, "POST", &uri, ADMIN_TOKEN, req_body).await;
