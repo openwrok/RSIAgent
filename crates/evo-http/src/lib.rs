@@ -319,34 +319,50 @@ pub struct HttpState {
     pub management: evo_engine::dispatch::ManagementDispatcher,
 }
 
+type PrepareConfigMap =
+    BTreeMap<(String, String), (CompleteHostPrepareConfig, evo_core::HostRegistration)>;
+
 /// Cached per-`(host_class, ingress)` prepare configurations computed once at
 /// startup and refreshed only when a new host surface is registered, so the
 /// `prepare` hot path never scans the `audit` table (plan2:D-59, plan2:MT-20,
 /// plan2:MT-21).
 #[derive(Clone, Default)]
 pub struct PrepareConfigTable {
-    entries: Arc<std::sync::RwLock<BTreeMap<(String, String), CompleteHostPrepareConfig>>>,
+    entries: Arc<std::sync::RwLock<PrepareConfigMap>>,
 }
 
 impl PrepareConfigTable {
+    fn infer_registration(config: &CompleteHostPrepareConfig) -> evo_core::HostRegistration {
+        if config.host_surface_id == evo_engine::hosts::HTTP_GATEWAY_SURFACE_ID
+            || config.host_surface_id == evo_engine::hosts::MCP_GATEWAY_SURFACE_ID
+        {
+            evo_core::HostRegistration::Unregistered
+        } else {
+            evo_core::HostRegistration::Registered
+        }
+    }
+
     /// Builds a validated table from pre-constructed `(host_class, ingress)`
     /// prepare configurations. Every entry must satisfy D-59/MT-20 invariants
     /// (`ToolOnly`, `{fs_read}`, `model_id = "disabled"`, no `uncertified-` prefix).
     pub fn from_map(
         entries: BTreeMap<(String, String), CompleteHostPrepareConfig>,
     ) -> evo_core::Result<Self> {
-        for ((host_class, ingress), config) in &entries {
-            if !is_valid_host_class(host_class)
+        let mut with_reg = BTreeMap::new();
+        for ((host_class, ingress), config) in entries {
+            if !is_valid_host_class(&host_class)
                 || !matches!(ingress.as_str(), "http" | "mcp_bridge")
             {
                 return Err(Error::Invalid(
                     "invalid (host_class, ingress) key in prepare config table".into(),
                 ));
             }
-            evo_engine::hosts::validate_v2_prepare_config(config)?;
+            evo_engine::hosts::validate_v2_prepare_config(&config)?;
+            let reg = Self::infer_registration(&config);
+            with_reg.insert((host_class, ingress), (config, reg));
         }
         Ok(Self {
-            entries: Arc::new(std::sync::RwLock::new(entries)),
+            entries: Arc::new(std::sync::RwLock::new(with_reg)),
         })
     }
 
@@ -360,7 +376,19 @@ impl PrepareConfigTable {
         pairs: &BTreeSet<(String, String)>,
     ) -> evo_core::Result<Self> {
         let map = Self::compute_entries(admin, store, base_profile_id, pairs).await?;
-        Self::from_map(map)
+        for ((host_class, ingress), (config, _)) in &map {
+            if !is_valid_host_class(host_class)
+                || !matches!(ingress.as_str(), "http" | "mcp_bridge")
+            {
+                return Err(Error::Invalid(
+                    "invalid (host_class, ingress) key in prepare config table".into(),
+                ));
+            }
+            evo_engine::hosts::validate_v2_prepare_config(config)?;
+        }
+        Ok(Self {
+            entries: Arc::new(std::sync::RwLock::new(map)),
+        })
     }
 
     /// Recomputes and atomically swaps the cached table after a
@@ -373,7 +401,7 @@ impl PrepareConfigTable {
         pairs: &BTreeSet<(String, String)>,
     ) -> evo_core::Result<()> {
         let map = Self::compute_entries(admin, store, base_profile_id, pairs).await?;
-        for config in map.values() {
+        for (config, _) in map.values() {
             evo_engine::hosts::validate_v2_prepare_config(config)?;
         }
         let mut guard = self.entries.write().expect("prepare config lock poisoned");
@@ -386,7 +414,9 @@ impl PrepareConfigTable {
         store: &evo_storage::Store,
         base_profile_id: &str,
         pairs: &BTreeSet<(String, String)>,
-    ) -> evo_core::Result<BTreeMap<(String, String), CompleteHostPrepareConfig>> {
+    ) -> evo_core::Result<
+        BTreeMap<(String, String), (CompleteHostPrepareConfig, evo_core::HostRegistration)>,
+    > {
         let host_classes: BTreeSet<String> = pairs.iter().map(|(hc, _)| hc.clone()).collect();
         let now = store.now()?;
         let resolved = evo_engine::hosts::resolve_host_surfaces_for_classes(
@@ -404,6 +434,14 @@ impl PrepareConfigTable {
             let selected = resolved
                 .get(host_class)
                 .ok_or_else(|| Error::Conflict("unresolved host class surface".into()))?;
+            let host_registration = match selected {
+                evo_engine::hosts::SelectedHostSurface::Registered(_) => {
+                    evo_core::HostRegistration::Registered
+                }
+                evo_engine::hosts::SelectedHostSurface::UnregisteredGateway => {
+                    evo_core::HostRegistration::Unregistered
+                }
+            };
             let tool_source = match ingress.as_str() {
                 "http" => http_source.clone(),
                 "mcp_bridge" => mcp_source.clone(),
@@ -420,7 +458,10 @@ impl PrepareConfigTable {
                 selected,
                 tool_source,
             )?;
-            map.insert((host_class.clone(), ingress.clone()), config);
+            map.insert(
+                (host_class.clone(), ingress.clone()),
+                (config, host_registration),
+            );
         }
         Ok(map)
     }
@@ -428,6 +469,17 @@ impl PrepareConfigTable {
     /// Pure in-memory lookup used on the `prepare` hot path (zero DB/audit I/O).
     #[must_use]
     pub fn get(&self, host_class: &str, ingress: &str) -> Option<CompleteHostPrepareConfig> {
+        self.get_entry(host_class, ingress).map(|(cfg, _)| cfg)
+    }
+
+    /// Pure in-memory lookup returning both the cached config and whether the
+    /// selected surface is registered or an unregistered gateway (plan2:ER-12).
+    #[must_use]
+    pub fn get_entry(
+        &self,
+        host_class: &str,
+        ingress: &str,
+    ) -> Option<(CompleteHostPrepareConfig, evo_core::HostRegistration)> {
         let guard = self.entries.read().expect("prepare config lock poisoned");
         guard
             .get(&(host_class.to_string(), ingress.to_string()))
@@ -455,7 +507,9 @@ impl PrepareConfigTable {
         self.entries
             .read()
             .expect("prepare config lock poisoned")
-            .clone()
+            .iter()
+            .map(|(k, (cfg, _))| (k.clone(), cfg.clone()))
+            .collect()
     }
 }
 
@@ -889,14 +943,26 @@ async fn prepare(
             )
             .into());
         };
-        let config = table.get(host_class, ingress).ok_or_else(|| {
-            Error::Conflict("missing prepare config for caller host_class and ingress".into())
-        })?;
+        let (config, host_registration) =
+            table.get_entry(host_class, ingress).ok_or_else(|| {
+                Error::Conflict("missing prepare config for caller host_class and ingress".into())
+            })?;
         evo_engine::hosts::validate_v2_prepare_config(&config)?;
-        let expected_source = match ingress {
-            "http" => tool_ctx.http_tool_source.as_ref(),
-            "mcp_bridge" => tool_ctx.mcp_tool_source.as_ref(),
-            _ => None,
+        let (expected_source, run_ingress) = match ingress {
+            "http" => (
+                tool_ctx.http_tool_source.as_ref(),
+                evo_core::ServiceRunIngress::Http,
+            ),
+            "mcp_bridge" => (
+                tool_ctx.mcp_tool_source.as_ref(),
+                evo_core::ServiceRunIngress::McpBridge,
+            ),
+            _ => {
+                return Err(Error::Conflict(
+                    "complete source differs from actual ingress routes".into(),
+                )
+                .into());
+            }
         };
         if expected_source != Some(&config.system_snapshot.tool_source) {
             return Err(Error::Conflict(
@@ -906,7 +972,19 @@ async fn prepare(
         }
         let result = state
             .service
-            .prepare_complete(&caller, request, &config)
+            .prepare_complete_with_meta(
+                &caller,
+                request,
+                &config,
+                evo_engine::service::ServiceRunMeta {
+                    host_class: Some(host_class.to_string()),
+                    ingress: Some(run_ingress),
+                    host_registration: Some(host_registration),
+                    session_id: None,
+                    host_model: None,
+                    eval_arm_sha256: None,
+                },
+            )
             .await?;
         return to_json(result);
     }
