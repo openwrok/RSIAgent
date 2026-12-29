@@ -11,6 +11,7 @@ pub mod replay;
 pub mod revocation;
 pub mod routing;
 pub mod typed_budget;
+pub mod upgrade_scan;
 pub mod views;
 pub use sqlx;
 
