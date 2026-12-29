@@ -37,6 +37,9 @@ pub struct Structured {
     /// Of the whole output, as is `last`.
     pub first_diagnostic: Option<Line>,
     pub last: Option<Line>,
+    /// The first diagnostic, else the last line, cleaned and not cut: what a
+    /// fix is qualified by.
+    pub fix_text: Option<String>,
 }
 
 struct Patterns {
@@ -115,6 +118,7 @@ pub fn structured(content: &str) -> Result<Structured> {
     let patterns = patterns()?;
     let mut out = Structured::default();
     let mut last = None;
+    let mut diagnostic = None;
     for raw in content.lines() {
         let full = clean(raw);
         let input = Input::new(&full).anchored(Anchored::Yes);
@@ -127,9 +131,13 @@ pub fn structured(content: &str) -> Result<Structured> {
         }
         if class == LineClass::Diagnostic && out.first_diagnostic.is_none() {
             out.first_diagnostic = Some(line(class, &full)?);
+            diagnostic = Some(full.clone());
         }
         last = Some((class, full));
     }
-    out.last = last.map(|(class, full)| line(class, &full)).transpose()?;
+    if let Some((class, full)) = last {
+        out.last = Some(line(class, &full)?);
+        out.fix_text = diagnostic.or(Some(full));
+    }
     Ok(out)
 }

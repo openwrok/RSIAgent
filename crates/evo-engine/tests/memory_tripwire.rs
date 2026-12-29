@@ -83,6 +83,19 @@ fn secrets() -> Vec<(&'static str, String, String)> {
     with("assignment_double_quoted", "env[\"API_KEY\"] = \"", "\"");
     with("assignment_double_quoted", "let token: &str = \"", "\";");
     with("assignment_single_quoted", "password: '", "'");
+    with("authorization_value", "Authorization: ", "");
+    with("url_password_delimited", "postgres://u:", "/x1@db/x");
+    with("assignment_backtick_quoted", "const password = `", "`;");
+    with(
+        "assignment_wrapped_quoted",
+        "password: Some(\"",
+        "\".into()),",
+    );
+    with(
+        "assignment_env_default",
+        "os.environ.get(\"API_TOKEN\", \"",
+        "\")",
+    );
     keys_and_options(&mut out);
     out
 }
@@ -347,6 +360,27 @@ fn every_rule_has_a_hit_and_a_near_miss_that_passes() {
         ),
         ("secret_option_single_quoted", "x --password '$PASS'".into()),
         ("secret_option_unquoted", "x --password $PASS".into()),
+        ("authorization_value", "Authorization: required".into()),
+        (
+            "authorization_value",
+            "authorization = AuthorizationLayer::new()".into(),
+        ),
+        (
+            "url_password_delimited",
+            "http://localhost:8080/a1b2c3d4@x".into(),
+        ),
+        (
+            "assignment_backtick_quoted",
+            "const password = `${prefix}-a1b2c3d4`".into(),
+        ),
+        (
+            "assignment_wrapped_quoted",
+            "Self::PublicKey => b\"PUBLIC KEY\",".into(),
+        ),
+        (
+            "assignment_env_default",
+            "os.environ.get(\"API_TOKEN\", \"not-configured\")".into(),
+        ),
         ("rubric_f2p", "fail to pass".into()),
         ("rubric_p2p", "pass to pass".into()),
         ("rubric_grader_field", "grader_uid".into()),
@@ -555,10 +589,28 @@ fn hostile_input_is_handled_in_near_linear_time() {
         "\\nTOKEN=".into(),
         "--secret a/".into(),
         "é\\'\"<[REDACTED:".into(),
+        format!("{dashes}BEGIN PRIVATE KEY{dashes}\r> aB3d"),
+        "authorization:".into(),
+        "authorization=a1b2c3d4e5f6g7h8:".into(),
+        "Authorization\",\"".into(),
+        "key: a.a[a|a::".into(),
+        "token?: a, ".into(),
+        "password=`a1b2c3d4".into(),
+        "password = Some(b\"".into(),
+        "getenv(\"KEY\",".into(),
+        "glpat-a1b2c3d4e5f6g7h8i9j0.01.".into(),
+        "://a@".into(),
+        "://a:b/".into(),
+        "://a:b1/c2d3e4f5#".into(),
+        "key\\\\\\".into(),
     ];
+    // One key header and then a long run of the lines a key may hold.
+    let header = format!("{dashes}BEGIN PRIVATE KEY{dashes}");
+    let bodies = ["\r> aaaaaaaaaaaaaaaa", "\n> a1", "\r\n ", "\n a: "]
+        .map(|unit| format!("{header}{}", unit.repeat(200_000 / unit.len())));
     let start = Instant::now();
-    for unit in units {
-        let text = unit.repeat(200_000 / unit.len());
+    let texts = units.map(|unit| unit.repeat(200_000 / unit.len()));
+    for text in texts.into_iter().chain(bodies) {
         assert_clean(&redacted(&text));
     }
     assert!(
@@ -786,4 +838,217 @@ fn a_key_is_found_after_an_escaped_line_break() {
         redacted(&format!("\"a\\n{key}\"")),
         "\"a\\n[REDACTED:model_api_key]\""
     );
+}
+
+#[test]
+fn a_value_is_found_in_typed_wrapped_and_call_forms() {
+    let v = random(16);
+    let cases: [(&str, &str, &str); 14] = [
+        (
+            "assignment_double_quoted",
+            "password: Optional[str] = \"",
+            "\"",
+        ),
+        (
+            "assignment_double_quoted",
+            "password: str | None = \"",
+            "\"",
+        ),
+        (
+            "assignment_double_quoted",
+            "let password: std::string::String = \"",
+            "\";",
+        ),
+        ("assignment_double_quoted", "password[] = \"", "\""),
+        ("assignment_double_quoted", "token?: string = \"", "\""),
+        ("assignment_double_quoted", "token?: \"", "\""),
+        (
+            "assignment_single_quoted",
+            "password: Dict[str, str] = '",
+            "'",
+        ),
+        ("assignment_backtick_quoted", "const password = `", "`"),
+        ("assignment_wrapped_quoted", "password = b\"", "\""),
+        ("assignment_wrapped_quoted", "password: Some(\"", "\")"),
+        (
+            "assignment_wrapped_quoted",
+            "password = String::from(\"",
+            "\")",
+        ),
+        (
+            "assignment_wrapped_quoted",
+            "password = Some(String::from(\"",
+            "\"))",
+        ),
+        (
+            "assignment_env_default",
+            "os.environ.get(\"API_TOKEN\", \"",
+            "\")",
+        ),
+        ("assignment_env_default", "os.getenv('DB_PASSWORD', '", "')"),
+    ];
+    for (rule, before, after) in cases {
+        assert_value(rule, before, &v, after);
+    }
+    for text in [
+        "if key == a.b != \"abcdefgh1\" {}".into(),
+        "key: a.b == \"abcdefgh1\"".into(),
+        format!("name: Optional[str] = \"{v}\""),
+        format!("password = f(\"{v}\")"),
+        "password = Some(\"some-placeholder\")".into(),
+        "password = String::from(\"x1\")".into(),
+        "const password = `run the a1b2c3 command`".into(),
+        "const password = `${a1b2c3d4}`".into(),
+        "the `token`: `abcdefghij`".into(),
+        "os.environ.get(\"HOME_DIR\", \"/var/lib/a1b2\")".into(),
+        "os.environ.get(\"API_TOKEN\", \"\")".into(),
+        "os.environ.get(\"API_TOKEN\", default_value_1)".into(),
+    ] {
+        assert_eq!(detect(&text).unwrap(), [], "{text:?}");
+    }
+}
+
+#[test]
+fn a_value_is_found_in_authorization_calls_and_without_a_scheme() {
+    let v = random(24);
+    for (before, after) in [
+        ("Header.Set(\"Authorization\", \"Bearer ", "\")"),
+        ("headers.set('Authorization', 'Bearer ", "')"),
+        ("\"Authorization\" => \"Bearer ", "\""),
+        ("Authorization: ApiKey ", ""),
+        ("Authorization: api-key ", ""),
+        ("Authorization: Bearer \"", "\""),
+    ] {
+        assert_value("authorization_header", before, &v, after);
+    }
+    for (before, after) in [
+        ("Authorization: ", ""),
+        ("authorization=", "\n"),
+        ("\"authorization\": \"", "\"}"),
+        ("headers.set('Authorization', '", "')"),
+    ] {
+        assert_value("authorization_value", before, &v, after);
+    }
+    assert_value(
+        "authorization_value",
+        "Authorization: ",
+        "AB12CD34EF56GH78",
+        "",
+    );
+    for text in [
+        "Authorization: required".into(),
+        "authorization = AuthorizationLayer::new()".into(),
+        "authorization = oauth2.AuthorizationServer()".into(),
+        "authorization: sha256Verifier::new(),".into(),
+        "Authorization: AuthorizationRequired".into(),
+        "pub Authorization: WINBIO_PRESENCE_0,".into(),
+        "Authorization: AWS4-HMAC-SHA256 Credential=x".into(),
+        "Authorization: Bearer <token>".into(),
+        "headers.set('Authorization', `Bearer ${token}`)".into(),
+        format!("authorization, then {v}"),
+        "Authorization: a1b2c3d4e5f6g7".into(),
+    ] {
+        assert_eq!(detect(&text).unwrap(), [], "{text:?}");
+    }
+}
+
+#[test]
+fn a_private_key_without_its_end_is_replaced_whole() {
+    let dashes = "-".repeat(5);
+    let head = format!("{dashes}BEGIN PRIVATE KEY{dashes}");
+    let line = random(64);
+    for short in ["aB3d", "abcdEfgh", "ab+defgh/jkl", "abc1"] {
+        for brk in ["\n", "\r", "\r\n", "\n> ", "\r> ", "\n>> "] {
+            let text = format!("> {head}{brk}{line}{brk}{short}");
+            assert_eq!(redacted(&text), "> [REDACTED:private_key]", "{text:?}");
+            let followed = format!("{text}{brk}and then");
+            assert_eq!(
+                redacted(&followed),
+                format!("> [REDACTED:private_key]{brk}and then"),
+                "{followed:?}"
+            );
+        }
+    }
+    // A short line of words only, or one that is not the whole line, stays.
+    for rest in ["context", "Context", "a1b2 c3d4"] {
+        let text = format!("{head}\n{line}\n{rest}");
+        assert_eq!(redacted(&text), format!("[REDACTED:private_key]\n{rest}"));
+    }
+}
+
+#[test]
+fn a_dotted_gitlab_token_and_awkward_url_parts_are_replaced() {
+    let token = format!("glpat-{}.01.{}", random(27), "0a1b2c3d4");
+    assert_value("gitlab_token", "a ", &token, " b");
+    let short = format!("glpat-{}", random(27));
+    assert_value("gitlab_token", "a ", &short, ".01.short");
+
+    let v = random(16);
+    assert_value("url_password", "https://me@corp.com:", &v, "@host/x");
+    for mark in ["/", "#"] {
+        let password = format!("{}{mark}{}", random(8), random(8));
+        assert_value(
+            "url_password_delimited",
+            "postgres://u:",
+            &password,
+            "@db/x",
+        );
+    }
+    for text in [
+        "http://me@corp.com:8080/x",
+        "http://host:8080/a1b2c3d4@x",
+        "http://host:port/@scope/pkg",
+        "http://host:${PORT}/a1b2c3d4@x",
+        "https://unpkg.com:443/react@18.2.0/index.js",
+    ] {
+        assert_eq!(detect(text).unwrap(), [], "{text}");
+    }
+}
+
+#[test]
+fn a_value_between_doubly_escaped_quotes_is_replaced() {
+    let v = random(16);
+    let quote = r#"\\\""#;
+    let text = format!("{{{quote}password{quote}: {quote}{v}{quote}}}");
+    assert!(!redacted(&text).contains(&v), "{text}");
+}
+
+#[test]
+fn a_text_still_matching_after_the_last_pass_is_replaced_whole() {
+    // Each marker gives the next `gold patch` the word boundary it lacked, so
+    // that one more is found on every pass.
+    let marker = "[REDACTED:rubric_gold_marker]";
+    let five = format!("{} keep", "gold patch".repeat(5));
+    assert_eq!(detect(&five).unwrap().len(), 1);
+    assert_eq!(redacted(&five), marker);
+    let four = format!("{} keep", "gold patch".repeat(4));
+    assert_eq!(redacted(&four), format!("{} keep", marker.repeat(4)));
+}
+
+#[test]
+fn a_merged_range_reaches_the_furthest_end_of_its_hits() {
+    let dashes = "-".repeat(5);
+    let body = random(64);
+    // The second hit starts inside the first and ends beyond it.
+    let key = format!(
+        "{dashes}BEGIN PRIVATE {k}{dashes}\n{body}\n{dashes}END PRIVATE {k}{dashes}",
+        k = "KEY"
+    );
+    let text = format!("TOKEN={}{key} tail", random(12));
+    let hits = detect(&text).unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].range, 6..text.len() - " tail".len());
+    assert_eq!(redacted(&text), "TOKEN=[REDACTED:assignment_env] tail");
+    let input = DiffInput {
+        diff: &text,
+        exact_replayable: true,
+    };
+    let got = prepare(&[], Some(input)).unwrap().diff.unwrap().text;
+    assert_eq!(got, "TOKEN=[REDACTED:assignment_env] tail");
+    // The second hit ends inside the first: the range stays as long.
+    let token = format!("ghp_{}", random(36));
+    let text = format!("TOKEN=x.{token}.{}", random(12));
+    let hits = detect(&text).unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].range, 6..text.len());
 }
