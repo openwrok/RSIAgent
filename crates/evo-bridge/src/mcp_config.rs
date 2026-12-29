@@ -237,10 +237,13 @@ impl Error {
         }
     }
 
-    /// Exit code specified for `rsia mcp-config`, or `None` when not fixed in
-    /// the library layer.
+    /// CLI exit code for `rsia mcp-config` (plan2:MT-18, plan2:D-106).
+    ///
+    /// Returns `2` for invalid flags, disallowed endpoints, or rejected
+    /// argument combinations, and `1` for valid arguments whose requested
+    /// output is unavailable in this version (empty stdout).
     #[must_use]
-    pub const fn cli_exit_code(&self) -> Option<i32> {
+    pub const fn cli_exit_code(&self) -> i32 {
         match self {
             Error::UnknownTool
             | Error::InvalidPart
@@ -249,9 +252,10 @@ impl Error {
             | Error::InvalidEndpoint
             | Error::MissingStateDir
             | Error::EmptyArgument(_)
-            | Error::MultipleScopesWithWriteHooks { .. } => Some(2),
-            Error::HooksNotAvailableBeforeV2 => Some(1),
-            Error::McpFormatNotAvailable(_) | Error::HooksFormatNotAvailable(_) => None,
+            | Error::MultipleScopesWithWriteHooks { .. } => 2,
+            Error::HooksNotAvailableBeforeV2
+            | Error::McpFormatNotAvailable(_)
+            | Error::HooksFormatNotAvailable(_) => 1,
         }
     }
 }
@@ -1014,7 +1018,7 @@ mod tests {
             assert_eq!(err, Error::HooksNotAvailableBeforeV2);
             assert_eq!(err.code(), "hooks_not_available_before_v2");
             assert_eq!(err.to_string(), "hooks_not_available_before_v2");
-            assert_eq!(err.cli_exit_code(), Some(1));
+            assert_eq!(err.cli_exit_code(), 1);
         }
     }
 
@@ -1034,15 +1038,16 @@ mod tests {
             assert_eq!(err, Error::McpFormatNotAvailable(tool));
             assert_eq!(err.code(), "mcp_format_not_available");
             assert_ne!(err, Error::UnknownTool);
-            assert_eq!(err.cli_exit_code(), None);
+            assert_eq!(err.cli_exit_code(), 1);
 
             let mut hooks_req = base_request(tool, Part::Hooks);
             hooks_req.state_dir = Some("/tmp/fake dir/state".to_owned());
             let hooks_err = render_hooks(&hooks_req).expect_err("hooks format not available yet");
             assert_eq!(hooks_err, Error::HooksFormatNotAvailable(tool));
             assert_eq!(hooks_err.code(), "hooks_format_not_available");
+            assert_eq!(hooks_err.cli_exit_code(), 1);
         }
-        assert_eq!(Error::UnknownTool.cli_exit_code(), Some(2));
+        assert_eq!(Error::UnknownTool.cli_exit_code(), 2);
     }
 
     #[test]
@@ -1060,7 +1065,7 @@ mod tests {
             let err_hooks =
                 render_hooks(&req).expect_err("multiple scopes with write hooks must be rejected");
             assert_eq!(err_hooks, Error::MultipleScopesWithWriteHooks { count: 2 });
-            assert_eq!(err_hooks.cli_exit_code(), Some(2));
+            assert_eq!(err_hooks.cli_exit_code(), 2);
             assert!(
                 err_hooks.to_string().contains("at most one --scope"),
                 "unexpected error text: {err_hooks}"
@@ -1077,7 +1082,7 @@ mod tests {
         let req = base_request(Tool::ClaudeCode, Part::Hooks);
         let err_public = render(&req).expect_err("missing --state-dir must be rejected");
         assert_eq!(err_public, Error::MissingStateDir);
-        assert_eq!(err_public.cli_exit_code(), Some(2));
+        assert_eq!(err_public.cli_exit_code(), 2);
 
         let err_hooks = render_hooks(&req).expect_err("missing --state-dir must be rejected");
         assert_eq!(err_hooks, Error::MissingStateDir);
@@ -1096,7 +1101,7 @@ mod tests {
             err,
             Error::OpencodeGenerationNotApplicable(Tool::ClaudeCode)
         );
-        assert_eq!(err.cli_exit_code(), Some(2));
+        assert_eq!(err.cli_exit_code(), 2);
 
         let mut opencode_req = base_request(Tool::OpenCode, Part::Mcp);
         opencode_req.opencode_generation = Some(OpenCodeGeneration::V2);
@@ -1147,7 +1152,7 @@ mod tests {
         ] {
             let err = validate_loopback_endpoint(bad).expect_err(&format!("must reject {bad:?}"));
             assert_eq!(err, Error::InvalidEndpoint, "input {bad:?}");
-            assert_eq!(err.cli_exit_code(), Some(2));
+            assert_eq!(err.cli_exit_code(), 2);
 
             let mut req = base_request(Tool::ClaudeCode, Part::Mcp);
             req.endpoint = bad.to_owned();
