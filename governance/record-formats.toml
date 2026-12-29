@@ -1027,3 +1027,8 @@ anchor = "plan2:D-97"
 name = "rsia.memory_ingest.v1"
 reason = "HTTP request wire schema version for POST /v1/host/memory/ingest_trace payloads; never stored as a persistent record format"
 anchor = "plan2:AM-11"
+
+[[not_a_format_added]]
+name = "rsia.hook_recall_state.v1"
+reason = "client-local recall gate state file stored under --state-dir/<tool>/<session_id>.<part>.json; never stored in RSIA server storage"
+anchor = "plan2:RV-81"
