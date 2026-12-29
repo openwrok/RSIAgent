@@ -18,6 +18,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod findings_cli;
+mod mcp_config_cli;
+
 const GATEWAY_HOST_ACTOR: &str = "reference-host-gateway";
 #[derive(Debug, Clone, Copy)]
 enum StructuralProtocol {
@@ -203,6 +206,10 @@ enum Command {
         #[arg(long)]
         job_id: Option<String>,
     },
+    /// Poll out-of-session findings over loopback HTTP without opening a data directory.
+    Findings(findings_cli::FindingsArgs),
+    /// Render host MCP or hook configuration snippets to stdout without opening a data directory.
+    McpConfig(mcp_config_cli::McpConfigArgs),
 }
 
 // These names are fixed by the trusted entry point, never selected by argv.
@@ -227,11 +234,6 @@ fn required_management_token() -> Result<String> {
 
 fn main() -> Result<()> {
     evo_storage::initialize_private_process_umask()?;
-    async_main()
-}
-
-#[tokio::main]
-async fn async_main() -> Result<()> {
     // Parse diagnostics can contain arbitrary argv values, including a rejected
     // credential. Help/version contain only the fixed argument model.
     let cli = match Cli::try_parse() {
@@ -243,6 +245,30 @@ async fn async_main() -> Result<()> {
         }
     };
     match cli.command {
+        Command::Findings(args) => {
+            let code = findings_cli::run(args);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Command::McpConfig(args) => {
+            let code = mcp_config_cli::run(args);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        command => async_main(command),
+    }
+}
+
+#[tokio::main]
+async fn async_main(command: Command) -> Result<()> {
+    match command {
+        Command::Findings(_) | Command::McpConfig(_) => {
+            unreachable!("pure client subcommands are handled before entering the async runtime")
+        }
         Command::Review {
             kind,
             id,
@@ -719,9 +745,11 @@ mod tests {
                     trusted_revocations_db,
                     ..
                 } => trusted_revocations_db,
-                Command::Manage { .. } | Command::Review { .. } | Command::McpBridge { .. } => {
-                    panic!("unexpected subcommand")
-                }
+                Command::Manage { .. }
+                | Command::Review { .. }
+                | Command::Findings(_)
+                | Command::McpConfig(_)
+                | Command::McpBridge { .. } => panic!("unexpected subcommand"),
             };
             assert_eq!(anchor, Some(PathBuf::from("/anchor/rsia.sqlite3")));
             // absent by default
@@ -734,9 +762,11 @@ mod tests {
                     trusted_revocations_db,
                     ..
                 } => assert_eq!(trusted_revocations_db, None),
-                Command::Manage { .. } | Command::Review { .. } | Command::McpBridge { .. } => {
-                    panic!("unexpected subcommand")
-                }
+                Command::Manage { .. }
+                | Command::Review { .. }
+                | Command::Findings(_)
+                | Command::McpConfig(_)
+                | Command::McpBridge { .. } => panic!("unexpected subcommand"),
             }
         }
         let manage = ["rsia", "manage", "job.status"];
@@ -796,9 +826,11 @@ mod tests {
         for command in ["serve", "mcp"] {
             let data = match Cli::try_parse_from(["rsia", command]).unwrap().command {
                 Command::Serve { data, .. } | Command::Mcp { data, .. } => data,
-                Command::Manage { .. } | Command::Review { .. } | Command::McpBridge { .. } => {
-                    panic!("unexpected subcommand")
-                }
+                Command::Manage { .. }
+                | Command::Review { .. }
+                | Command::Findings(_)
+                | Command::McpConfig(_)
+                | Command::McpBridge { .. } => panic!("unexpected subcommand"),
             };
             assert_eq!(data, Path::new("rsia.sqlite3"), "{command}");
             assert_eq!(lock_directory(&data), Path::new("."), "{command}");
