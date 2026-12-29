@@ -5,10 +5,12 @@
 //! refuse a send without a request leaving the process is judged when it is
 //! built, so a refused service never reaches a budget reservation. It never
 //! retries, never falls back to another service and holds no formal capability.
-use crate::bounded_chat::{BoundedChatCall, send_bounded_chat};
+use crate::bounded_chat::{BoundedChatCall, bounded_chat_request, send_bounded_chat};
 use crate::broker::{ModelTransport, TransportCompletion};
 use crate::model::ModelExecutionProvenance;
-use crate::service_registration::{loopback_endpoint, verify_stored_registration};
+use crate::service_registration::{
+    check_endpoint_credential, loopback_endpoint, verify_stored_registration,
+};
 use async_trait::async_trait;
 use evo_core::model_protocol::{
     ModelProtocolId, RoutedChatProjectionInput, project_routed_chat_v1, routed_model_name,
@@ -17,6 +19,7 @@ use evo_core::optimization::ModelRequest;
 use evo_core::routing::SamplingProfile;
 use evo_core::{Error, Result, fingerprint, identifier};
 use evo_storage::routing::ServiceRegistration;
+use reqwest::header::HeaderValue;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -25,7 +28,15 @@ const CURRENCY: &str = "USD";
 /// The stored fields that only sending needs.
 #[derive(Deserialize)]
 struct SendingFields {
-    credential_environment_key: Option<String>,
+    credential_kind: String,
+    credential_environment_key: Value,
+}
+
+/// What the named variable held, if it can be sent as a credential.
+fn usable_credential(value: Option<String>) -> Result<String> {
+    value
+        .filter(|value| !value.is_empty() && HeaderValue::from_str(value).is_ok())
+        .ok_or(Error::Forbidden)
 }
 
 pub struct RoutedServiceTransport {
@@ -83,18 +94,27 @@ impl RoutedServiceTransport {
             return Err(Error::Invalid("sampling_profile_unsupported".into()));
         }
         // Registration refuses these, but a stored row may still carry them.
-        routed_model_name(&stored.model)
-            .map_err(|_| Error::Invalid("routing_service_invalid".into()))?;
+        let invalid = || Error::Invalid("routing_service_invalid".into());
+        routed_model_name(&stored.model).map_err(|_| invalid())?;
         let price: Price = serde_json::from_value(stored.price).map_err(|_| Error::Internal)?;
         let fields: SendingFields =
             serde_json::from_str(&registration.registration_json).map_err(|_| Error::Internal)?;
-        let credential = match fields.credential_environment_key {
+        loopback_endpoint(&stored.endpoint)
+            .and_then(|loopback| {
+                check_endpoint_credential(
+                    loopback,
+                    &fields.credential_kind,
+                    &fields.credential_environment_key,
+                )
+            })
+            .map_err(|_| invalid())?;
+        let credential = match fields.credential_environment_key.as_str() {
             None => String::new(),
-            Some(key) => std::env::var(key)
-                .ok()
-                .filter(|value| !value.is_empty())
-                .ok_or(Error::Forbidden)?,
+            Some(key) => usable_credential(std::env::var(key).ok())?,
         };
+        // Built as a send builds it, so that no send fails for what is known now.
+        bounded_chat_request(&stored.endpoint, &credential, &[], stored.timeout_ms)
+            .map_err(|_| invalid())?;
         Ok(Self {
             service_id: stored.service_id,
             endpoint: stored.endpoint,
@@ -174,5 +194,24 @@ impl ModelTransport for RoutedServiceTransport {
             currency: CURRENCY.into(),
             pricing_version: self.pricing_version.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_credential_is_non_empty_and_fits_a_header() {
+        assert_eq!(usable_credential(Some("ok".into())).unwrap(), "ok");
+        for refused in [None, Some(""), Some("a\nb"), Some("a\rb"), Some("a\0b")] {
+            assert!(
+                matches!(
+                    usable_credential(refused.map(str::to_owned)),
+                    Err(Error::Forbidden)
+                ),
+                "{refused:?}"
+            );
+        }
     }
 }

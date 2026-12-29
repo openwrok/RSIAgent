@@ -40,7 +40,7 @@ use evo_storage::budget::{
     BudgetArtifact, BudgetCallRecord, BudgetCallReservation, BudgetCallState, BudgetStage,
     RootBudgetAuthorization,
 };
-use evo_storage::routing::{ServiceRegistration, ServiceState};
+use evo_storage::routing::{ServiceRegistration, ServiceState, model_identity_digest};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -1672,4 +1672,75 @@ async fn the_unbound_entry_point_leaves_a_reservation_of_a_remote_service_alone(
         assert_eq!(format!("{:?}", calls(&mixed.store).await), row);
         assert_eq!(untouched(&mixed.store).await, before);
     }
+}
+
+/// The row of `slot` naming another endpoint and credential variable, with both
+/// digests recomputed, as a row stored by other rules would be.
+fn stored_as(slot: &str, endpoint: &str, key: Option<&str>) -> ServiceRegistration {
+    let id = service_id(slot);
+    let mut row = registration(
+        &id,
+        &format!("model-{slot}"),
+        REMOTE_ENDPOINT,
+        Some(PRESENT_KEY),
+        &transport_code_digest(),
+    );
+    let mut body: Value = serde_json::from_str(&row.registration_json).unwrap();
+    body["endpoint"] = json!(endpoint);
+    body["credential_environment_key"] = json!(key);
+    row.model_digest = model_identity_digest(NAMESPACE, &body).unwrap();
+    body["model_digest"] = json!(row.model_digest);
+    row.registration_json = body.to_string();
+    row.registration_digest = hash(row.registration_json.as_bytes());
+    row
+}
+
+/// Building the router with such a row in one slot sends and reserves nothing.
+async fn assert_stored_row_refused(endpoint: &str, key: Option<&str>) {
+    for slot in ["consolidation", "development_execution"] {
+        let mut services = Services::new(None);
+        services
+            .registrations
+            .insert(service_id(slot), stored_as(slot, endpoint, key));
+        let (_dir, _path, store) = seeded_store().await;
+        authorize_root(&store, "price-set").await;
+        let error = StageBrokerRouter::new(
+            store.clone(),
+            NAMESPACE,
+            &routes(&SLOTS),
+            &services.registrations,
+            account(),
+        )
+        .err();
+        assert!(
+            matches!(&error, Some(Error::Invalid(code)) if code == "routing_service_invalid"),
+            "{endpoint} {key:?}: {error:?}"
+        );
+        assert!(calls(&store).await.is_empty());
+        assert_eq!(services.counts(), services.expected(&[]));
+    }
+}
+
+#[tokio::test]
+async fn a_stored_endpoint_that_no_request_can_name_refuses_the_router() {
+    assert_stored_row_refused("https://999.999.999.999/v1", Some(PRESENT_KEY)).await;
+}
+
+#[tokio::test]
+async fn a_stored_endpoint_that_breaks_the_credential_rule_refuses_the_router() {
+    assert_stored_row_refused("http://203.0.113.7:8080/v1", Some(PRESENT_KEY)).await;
+    assert_stored_row_refused(REMOTE_ENDPOINT, None).await;
+    assert_stored_row_refused("http://127.0.0.1:9/v1", Some(PRESENT_KEY)).await;
+}
+
+#[tokio::test]
+async fn a_stored_remote_row_within_both_rules_builds_the_router() {
+    let mut services = Services::new(None);
+    let slot = "consolidation";
+    services.registrations.insert(
+        service_id(slot),
+        stored_as(slot, REMOTE_ENDPOINT, Some(PRESENT_KEY)),
+    );
+    let (_dir, _path, store) = seeded_store().await;
+    router(&store, &services, &SLOTS).await;
 }
