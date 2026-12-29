@@ -367,12 +367,6 @@ fn output_that_all_goes_to_an_ordinary_file_is_not_read() {
         "cat a >> b; make",
         "cat a 1> b; make",
         "cat a 1>b; make",
-        "cat a &> b; make",
-        "cat a&>b; make",
-        "cat a &>/dev/null; make",
-        "cat a &> b 2>&1; make",
-        "cat a 2>&1 &>b; make",
-        "cat a &> b 2>e; make",
         "cat a >b 2>&1",
         "cat a >b 2>| e; make",
         "git diff >> p; make",
@@ -409,7 +403,16 @@ fn output_that_can_reach_the_caller_is_still_read() {
         "cat x >&2",
         "cat x 1>&2",
         "cat x >& f",
+        "cat x &> f",
+        "cat x > f &> g",
+        "cat x &> f > g",
         "cat x &>> f",
+        "cat a &> b; make",
+        "cat a&>b; make",
+        "cat a &>/dev/null; make",
+        "cat a &> b 2>&1; make",
+        "cat a 2>&1 &>b; make",
+        "cat a &> b 2>e; make",
         "cat x >&f",
         "cat x 1>> f",
         "cat x >| f",
@@ -523,24 +526,26 @@ fn curl_and_wget_are_read_even_when_their_output_goes_to_a_file() {
 }
 
 #[test]
-fn a_posix_shell_takes_both_streams_for_a_background_command() {
+fn both_streams_into_a_file_are_read_as_either_shell_reads_them() {
     for command in [
         "sh -c 'cat x &> f'",
-        "sh -c 'cat x&>f'",
-        "sh -ec 'cat x &> f; make'",
-        "/bin/sh -c 'cat x &> f'",
-        "dash -c 'cat x &> f'",
-        "sudo env sh -c 'cat x &> f'",
+        "bash -c 'cat x &> f'",
+        "zsh -ec 'cat x&>f; make'",
         "bash -c \"sh -c 'cat x &> f'\"",
+        // One command to bash, two to a POSIX shell, and the other way round.
+        "git &> f log",
+        "make &> f cat x",
+        "make &>f; sh -c 'make &> f cat x'",
     ] {
         assert!(!passes(command), "{command:?}");
     }
     for command in [
-        "bash -c 'cat x &> f'",
-        "zsh -c 'cat x &> f'",
-        "sh -c 'cat x > f 2>&1'",
+        "make &> f",
+        "make &>> f",
+        "make >& f",
         "sh -c 'make &> f'",
-        "sh -c 'make > f 2>&1'",
+        "sh -c 'cat x > f 2>&1'",
+        "echo '&>' && make",
     ] {
         assert!(passes(command), "{command:?}");
     }
@@ -552,9 +557,13 @@ fn every_other_listed_program_passes_into_a_file() {
     for program in rules["gate"]["readonly_programs"].as_array().unwrap() {
         let program = program.as_str().unwrap();
         let fetches = matches!(program, "curl" | "wget");
-        for operator in [">", ">>", "1>", "&>"] {
+        for operator in [">", ">>", "1>"] {
             let command = format!("{program} x {operator} f");
             assert_eq!(passes(&command), !fetches, "{command:?}");
+        }
+        for operator in ["&>", "&>>", ">&"] {
+            let command = format!("{program} x {operator} f");
+            assert!(!passes(&command), "{command:?}");
         }
     }
 }

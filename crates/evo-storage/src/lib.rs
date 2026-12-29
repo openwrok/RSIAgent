@@ -506,6 +506,32 @@ pub struct ManagementDiagnostic {
     pub code: String,
     pub observed_generation: u64,
     pub recorded_at: i64,
+    /// Only on the diagnostic of a ledger result too large for the job record.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "management_diagnostic_ledger_present"
+    )]
+    pub ledger: Option<ManagementDiagnosticLedger>,
+}
+
+/// The size and digest of the two call lists that did not fit, over the
+/// canonical JSON of `{foreign_calls, missing_calls}`. It carries no row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagementDiagnosticLedger {
+    pub foreign_calls: u64,
+    pub missing_calls: u64,
+    pub list_bytes: u64,
+    pub list_sha256: String,
+    pub limit_bytes: u64,
+    pub terminal_list: bool,
+}
+
+fn management_diagnostic_ledger_present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<ManagementDiagnosticLedger>, D::Error> {
+    ManagementDiagnosticLedger::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -769,6 +795,74 @@ pub enum ManagementOptimizationResultV2 {
         stage_fact_id: String,
         input_digest: String,
     },
+    /// The ledger rows of the job's dispatch group are not the calls the job
+    /// registered. Both lists are in `(billing_scope, call_id)` order.
+    OptimizationLedgerUnbalanced {
+        foreign_calls: Vec<ManagementForeignLedgerCall>,
+        missing_calls: Vec<ManagementMissingLedgerCall>,
+    },
+}
+
+/// A ledger row of the group that no registration accounts for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagementForeignLedgerCall {
+    pub billing_scope: String,
+    pub call_id: String,
+    pub state: budget::BudgetCallState,
+    pub reserved_micros: i64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub actual_cost_micros: Option<i64>,
+    /// Field names, only for a registered call whose row holds other content.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "management_ledger_mismatch_present"
+    )]
+    pub mismatch: Option<Vec<String>>,
+}
+
+/// A registered call the ledger does not hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagementMissingLedgerCall {
+    pub billing_scope: String,
+    pub call_id: String,
+    pub root_budget_id: String,
+    pub request_digest: String,
+    pub producer: ManagementOptimizationCallProducer,
+    pub amount: ManagementLedgerAmount,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub last_event: Option<ManagementLedgerCallEvent>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "management_ledger_mismatch_present"
+    )]
+    pub mismatch: Option<Vec<String>>,
+}
+
+/// What a missing call cost cannot be read off the ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagementLedgerAmount {
+    Unknown,
+}
+
+/// The last ledger event of a call; the amount is null for an event that
+/// records none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagementLedgerCallEvent {
+    pub kind: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub amount_micros: Option<i64>,
+}
+
+fn management_ledger_mismatch_present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(deserializer).map(Some)
 }
 
 /// Closed `trace.export` job results: the real export record, its frozen
@@ -6294,6 +6388,89 @@ fn json_value_at_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_diagnostic_ledger_is_optional_and_closed() {
+        let old = r#"{"code":"conflict","observed_generation":1,"recorded_at":2}"#;
+        let read: ManagementDiagnostic = serde_json::from_str(old).unwrap();
+        assert_eq!(read.ledger, None);
+        assert_eq!(serde_json::to_string(&read).unwrap(), old);
+
+        let wire = concat!(
+            r#"{"code":"management_record_too_large","observed_generation":1,"recorded_at":2,"#,
+            r#""ledger":{"foreign_calls":1,"missing_calls":0,"list_bytes":3,"#,
+            r#""list_sha256":"d","limit_bytes":4,"terminal_list":false}}"#
+        );
+        let read: ManagementDiagnostic = serde_json::from_str(wire).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), wire);
+        for (from, to) in [
+            (r#""ledger":{"#, r#""ledger":null,"was":{"#),
+            (
+                r#""terminal_list":false"#,
+                r#""terminal_list":false,"rows":[]"#,
+            ),
+            (r#","limit_bytes":4"#, ""),
+        ] {
+            let damaged = wire.replacen(from, to, 1);
+            assert_ne!(damaged, wire);
+            assert!(
+                serde_json::from_str::<ManagementDiagnostic>(&damaged).is_err(),
+                "{damaged}"
+            );
+        }
+        let null = old.replacen('}', r#","ledger":null}"#, 1);
+        assert!(serde_json::from_str::<ManagementDiagnostic>(&null).is_err());
+    }
+
+    #[test]
+    fn an_unbalanced_optimization_result_has_a_closed_wire() {
+        let completed =
+            r#"{"result":"optimization_step_completed","stage_fact_id":"f","input_digest":"d"}"#;
+        let read: ManagementResultV2 = serde_json::from_str(completed).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), completed);
+
+        let wire = concat!(
+            r#"{"result":"optimization_ledger_unbalanced","foreign_calls":[{"billing_scope":"s","#,
+            r#""call_id":"a","state":"released","reserved_micros":2,"actual_cost_micros":null}],"#,
+            r#""missing_calls":[{"billing_scope":"s","call_id":"b","root_budget_id":"r","#,
+            r#""request_digest":"d","producer":"model","amount":"unknown","#,
+            r#""last_event":{"kind":"execution_closed","amount_micros":null},"#,
+            r#""mismatch":["request_digest"]}]}"#
+        );
+        let read: ManagementResultV2 = serde_json::from_str(wire).unwrap();
+        assert!(matches!(
+            read,
+            ManagementResultV2::Optimization(
+                ManagementOptimizationResultV2::OptimizationLedgerUnbalanced { .. }
+            )
+        ));
+        assert_eq!(serde_json::to_string(&read).unwrap(), wire);
+        for (from, to) in [
+            (
+                r#""reserved_micros":2"#,
+                r#""reserved_micros":2,"mismatch":null"#,
+            ),
+            (r#""mismatch":["request_digest"]"#, r#""mismatch":null"#),
+            (r#""reserved_micros":2"#, r#""reserved_micros":2,"other":1"#),
+            (r#","actual_cost_micros":null"#, ""),
+            (r#""amount":"unknown""#, r#""amount":0"#),
+            (
+                r#""kind":"execution_closed","#,
+                r#""kind":"execution_closed","at":1,"#,
+            ),
+            (
+                r#""last_event":{"kind":"execution_closed","amount_micros":null},"#,
+                "",
+            ),
+        ] {
+            let damaged = wire.replacen(from, to, 1);
+            assert_ne!(damaged, wire);
+            assert!(
+                serde_json::from_str::<ManagementResultV2>(&damaged).is_err(),
+                "{damaged}"
+            );
+        }
+    }
+
     use super::*;
     use evo_core::Role;
     async fn db() -> (tempfile::TempDir, Store) {
