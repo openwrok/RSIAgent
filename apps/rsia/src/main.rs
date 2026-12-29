@@ -197,6 +197,14 @@ enum Command {
     Findings(findings_cli::FindingsArgs),
     /// Render host MCP or hook configuration snippets to stdout without opening a data directory.
     McpConfig(mcp_config_cli::McpConfigArgs),
+    /// Offline physical scrub of revoked memory and derived postings/projections on a restored data directory.
+    RestoreScrub {
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Current control-plane database that vouches for a restored data directory.
+        #[arg(long)]
+        trusted_revocations_db: Option<PathBuf>,
+    },
 }
 
 // These names are fixed by the trusted entry point, never selected by argv.
@@ -304,11 +312,18 @@ async fn async_main(command: Command) -> Result<()> {
                     environment_token("RSIA_EVALUATOR_TOKEN")?,
                 )
             };
+            evo_engine::startup_gate::require_restore_scrub_receipt(&data)?;
             let (_data_lock, gate) = mount_gate(&data, trusted_revocations_db.as_deref()).await?;
             let (service, prepare_config) =
                 bootstrap(&data, &namespace, StructuralProtocol::Http).await?;
             let mounted_store = service.store().clone();
             let serving: Result<()> = async {
+                if gate.posture() == evo_engine::startup_gate::RecoveryPosture::RestoredVerified {
+                    evo_engine::startup_gate::require_restore_scrub_receipt(&data)?;
+                    evo_storage::memory::scrub::verify_restored_scrubbed(service.store())
+                        .await
+                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                }
                 gate.admit()?;
                 // Backfill projection tables before recovering or binding the HTTP port
                 // (`plan2:A1-16`, `plan2:D-82`, `plan2:D-104`, `plan2:D-114`).
@@ -419,11 +434,18 @@ async fn async_main(command: Command) -> Result<()> {
             actor,
             trusted_revocations_db,
         } => {
+            evo_engine::startup_gate::require_restore_scrub_receipt(&data)?;
             let (_data_lock, gate) = mount_gate(&data, trusted_revocations_db.as_deref()).await?;
             let (service, prepare_config) =
                 bootstrap(&data, &namespace, StructuralProtocol::Mcp).await?;
             let mounted_store = service.store().clone();
             let serving: Result<()> = async {
+                if gate.posture() == evo_engine::startup_gate::RecoveryPosture::RestoredVerified {
+                    evo_engine::startup_gate::require_restore_scrub_receipt(&data)?;
+                    evo_storage::memory::scrub::verify_restored_scrubbed(service.store())
+                        .await
+                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                }
                 gate.admit()?;
                 let caller = Context::new(&namespace, &actor, Role::Agent)?;
                 let server = evo_mcp::McpHost::new(service, caller, prepare_config)?;
@@ -501,8 +523,45 @@ async fn async_main(command: Command) -> Result<()> {
                 bail!("management request failed with HTTP {status}");
             }
         }
+        Command::RestoreScrub {
+            data_dir,
+            trusted_revocations_db,
+        } => {
+            let report = restore_scrub(&data_dir, trusted_revocations_db.as_deref()).await?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
     }
     Ok(())
+}
+
+/// Offline physical scrub of a restored data directory under the shared mount
+/// gate and lock (`plan2:A1-03`, `plan2:AM-47`, `plan2:D-77`, `plan2:LC-05`).
+async fn restore_scrub(
+    data_dir: &Path,
+    trusted_revocations_db: Option<&Path>,
+) -> Result<evo_storage::memory::scrub::ScrubReport> {
+    let data = data_dir.join("rsia.sqlite3");
+    evo_storage::check_local_permissions(evo_storage::LocalPermissionTarget::Database(&data))
+        .map_err(|error| anyhow::anyhow!("startup_rejected: {error}"))?;
+    let meta = std::fs::symlink_metadata(&data)
+        .with_context(|| format!("restored database is missing: {}", data.display()))?;
+    if !meta.is_file() {
+        bail!(
+            "restored database is not a regular file: {}",
+            data.display()
+        );
+    }
+    let (_data_lock, gate) = mount_gate(&data, trusted_revocations_db).await?;
+    let store = Store::open(&data).await?;
+    let result = evo_storage::memory::scrub::restore_scrub(&store)
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()));
+    store.close().await;
+    let report = result?;
+    if gate.posture() == evo_engine::startup_gate::RecoveryPosture::RestoredVerified {
+        evo_engine::startup_gate::write_restore_scrub_receipt(&data)?;
+    }
+    Ok(report)
 }
 
 async fn shutdown_signal(health: evo_http::HealthControl) {
@@ -779,7 +838,8 @@ mod tests {
                 Command::Manage { .. }
                 | Command::Review { .. }
                 | Command::Findings(_)
-                | Command::McpConfig(_) => panic!("unexpected subcommand"),
+                | Command::McpConfig(_)
+                | Command::RestoreScrub { .. } => panic!("unexpected subcommand"),
             };
             assert_eq!(anchor, Some(PathBuf::from("/anchor/rsia.sqlite3")));
             // absent by default
@@ -795,7 +855,8 @@ mod tests {
                 Command::Manage { .. }
                 | Command::Review { .. }
                 | Command::Findings(_)
-                | Command::McpConfig(_) => panic!("unexpected subcommand"),
+                | Command::McpConfig(_)
+                | Command::RestoreScrub { .. } => panic!("unexpected subcommand"),
             }
         }
         let manage = ["rsia", "manage", "job.status"];
@@ -858,7 +919,8 @@ mod tests {
                 Command::Manage { .. }
                 | Command::Review { .. }
                 | Command::Findings(_)
-                | Command::McpConfig(_) => panic!("unexpected subcommand"),
+                | Command::McpConfig(_)
+                | Command::RestoreScrub { .. } => panic!("unexpected subcommand"),
             };
             assert_eq!(data, Path::new("rsia.sqlite3"), "{command}");
             assert_eq!(lock_directory(&data), Path::new("."), "{command}");

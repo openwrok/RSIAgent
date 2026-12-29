@@ -5,8 +5,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_production_store_open import check_tree, lexical_code
+import check_production_store_open
+from check_production_store_open import SITES, check_tree, lexical_code
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -149,6 +151,45 @@ const C: char = '{';
         for text in ('"unclosed', 'r##"unclosed'):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 lexical_code(text)
+
+    def test_restore_scrub_site_is_registered_and_omitting_any_site_fails(self):
+        self.assertIn(("apps/rsia/src/main.rs", "restore_scrub"), SITES)
+        for dropped in list(SITES):
+            reduced = {site: count for site, count in SITES.items() if site != dropped}
+            with self.subTest(dropped=dropped), mock.patch.object(check_production_store_open, "SITES", reduced):
+                errors = check_tree(ROOT)
+                self.assertTrue(errors, f"dropping {dropped} from SITES must fail")
+
+    def test_restore_scrub_guard_and_close_order_mutations_are_rejected(self):
+        path = self.root / "apps/rsia/src/main.rs"
+        original = path.read_text()
+        start = original.index("async fn restore_scrub")
+        variants = [
+            ("mount_gate(&data, trusted_revocations_db)", "other_gate(&data, trusted_revocations_db)"),
+            ("mount_gate(&data, trusted_revocations_db)", "mount_gate(&other_data, trusted_revocations_db)"),
+            ("let store = Store::open(&data).await?;", "drop(_data_lock); let store = Store::open(&data).await?;"),
+            ("store.close().await;", "store.skip().await;"),
+            (
+                "let result = evo_storage::memory::scrub::restore_scrub(&store)",
+                "let result = evo_storage::memory::scrub::restore_scrub(&store).await?; let _ignored = Ok::<_, anyhow::Error>(())",
+            ),
+        ]
+        for old, new in variants:
+            with self.subTest(old=old):
+                self.assertEqual(check_tree(self.root), [])
+                self.assertIn(old, original[start:])
+                path.write_text(original[:start] + original[start:].replace(old, new, 1))
+                self.assertTrue(check_tree(self.root))
+                path.write_text(original)
+        # Guard hidden in an inner scope must fail.
+        changed = original[start:].replace("let (_data_lock, gate)", "{ let (_data_lock, gate)", 1)
+        path.write_text(original[:start] + changed.replace("let store = Store::open", "} let store = Store::open", 1))
+        self.assertTrue(check_tree(self.root))
+        path.write_text(original)
+        # Extra caller of restore_scrub must fail.
+        path.write_text(original + "\nasync fn rogue() { let _ = restore_scrub(data_dir, None).await; }\n")
+        self.assertTrue(check_tree(self.root))
+        path.write_text(original)
 
 
 if __name__ == "__main__": unittest.main()

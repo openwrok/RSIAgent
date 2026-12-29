@@ -117,6 +117,21 @@ pub async fn restore_scrub(store: &Store) -> Result<ScrubReport> {
     Ok(report)
 }
 
+/// Read-only check that a restored database has no unfinished cleanup jobs
+/// and satisfies every post-scrub invariant (`plan2:A1-03`, `plan2:AM-47`, `plan2:D-77`).
+pub async fn verify_restored_scrubbed(store: &Store) -> Result<()> {
+    let open: Option<(String, String)> = sqlx::query_as(OPEN_JOBS)
+        .fetch_optional(&store.pool)
+        .await
+        .map_err(internal)?;
+    if let Some((namespace, job_id)) = open {
+        return Err(incomplete(format!(
+            "unfinished cleanup job {job_id} in namespace {namespace}"
+        )));
+    }
+    verify(store).await
+}
+
 async fn drop_postings(store: &Store) -> Result<u64> {
     let mut removed = 0;
     loop {

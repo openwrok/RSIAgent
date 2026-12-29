@@ -14,6 +14,7 @@ CHAR_START = re.compile("'(?:\\\\(?:u\\{[0-9a-fA-F]+\\}|x[0-9a-fA-F]{2}|.)|[^'\\
 
 SITES = {
     ("apps/rsia/src/main.rs", "bootstrap"): 1,
+    ("apps/rsia/src/main.rs", "restore_scrub"): 1,
     ("crates/evo-engine/src/bin/formal_local_host.rs", "run"): 1,
     ("crates/evo-engine/src/formal_authority.rs", "serve_owned"): 1,
 }
@@ -144,6 +145,26 @@ def check_tree(root: Path) -> list[str]:
             counts[key] += 1
             body = code[owner[1]:owner[2]]
             offset = match.start() - owner[1]
+            if relative == "apps/rsia/src/main.rs" and owner[0] == "restore_scrub":
+                gate = re.search(r"\bmount_gate\s*\(", body)
+                if gate is None or gate.start() >= offset:
+                    errors.append(f"{relative}:{owner[0]}: open precedes shared gate/lock")
+                normalized = re.sub(r"\s+", "", body)
+                guarded = "let(_data_lock,gate)=mount_gate(&data,trusted_revocations_db).await?;"
+                opening = "letstore=Store::open(&data).await?;"
+                close = "store.close().await;"
+                if guarded not in normalized or opening not in normalized:
+                    errors.append(f"{relative}:{owner[0]}: gate and open must use the same database")
+                if len(re.findall(r"\b_data_lock\b", body)) != 1:
+                    errors.append(f"{relative}:{owner[0]}: guard must remain held to function return")
+                if gate is not None and body[:gate.start()].count("{") - body[:gate.start()].count("}") != 1:
+                    errors.append(f"{relative}:{owner[0]}: guard must be owned by the function scope")
+                open_idx = normalized.find(opening)
+                close_idx = normalized.find(close, open_idx + len(opening)) if open_idx >= 0 else -1
+                if close_idx < 0:
+                    errors.append(f"{relative}:{owner[0]}: missing close before guard release")
+                elif "return" in normalized[open_idx + len(opening):close_idx] or "?" in normalized[open_idx + len(opening):close_idx]:
+                    errors.append(f"{relative}:{owner[0]}: restore_scrub open can escape close before guard release")
             if relative.endswith("formal_local_host.rs"):
                 gate = re.search(r"\bmount_gate\s*\(", body)
                 if gate is None or gate.start() >= offset:
@@ -209,6 +230,8 @@ def check_tree(root: Path) -> list[str]:
     if len(mounts) != 2: errors.append("CLI serve/stdio must both mount before bootstrap")
     if len(re.findall(r"\bbootstrap\s*\(", cli)) != 3:
         errors.append("CLI bootstrap must have only the two registered callers and its definition")
+    if len(re.findall(r"(?<!::)\brestore_scrub\s*\(", cli)) != 2:
+        errors.append("CLI restore_scrub must have only its single registered caller and its definition")
     if "evo_engine::data_directory_lock::mount_gate" not in cli:
         errors.append("CLI must use the shared mount gate")
     shared = contents.get("crates/evo-engine/src/data_directory_lock.rs", "")
@@ -236,7 +259,7 @@ def main() -> int:
     errors = check_tree(args.repo_root)
     for error in errors: print(error)
     if errors: return 1
-    print("PRODUCTION_STORE_OPEN_OK sites=3 shared_lock=true")
+    print(f"PRODUCTION_STORE_OPEN_OK sites={len(SITES)} shared_lock=true")
     return 0
 
 if __name__ == "__main__": raise SystemExit(main())

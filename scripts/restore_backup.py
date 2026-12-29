@@ -14,6 +14,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 import uuid
@@ -839,6 +840,43 @@ def publish_exclusive(source,dest):
     if result:
         raise OSError(ctypes.get_errno(),"exclusive directory publication failed")
 
+def resolve_rsia_bin(explicit):
+    candidate = explicit if explicit is not None else os.environ.get("RSIA_BIN")
+    if not candidate:
+        return None
+    path = Path(candidate)
+    if not path.is_file():
+        raise IsolationError("rsia binary does not exist or is not a regular file")
+    if not os.access(path, os.X_OK):
+        raise IsolationError("rsia binary is not executable")
+    return path
+
+def run_restore_scrub(rsia_bin, temp_dir, anchor):
+    result = subprocess.run(
+        [
+            str(rsia_bin),
+            "restore-scrub",
+            "--data-dir",
+            str(temp_dir),
+            "--trusted-revocations-db",
+            str(Path(anchor).resolve()),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if result.returncode != 0:
+        lines = (result.stderr or result.stdout).strip().splitlines()
+        detail = lines[-1][:200] if lines else f"exit={result.returncode}"
+        raise IsolationError(f"restore-scrub failed: {detail}")
+    scrub_receipt = temp_dir / "restore.scrub.json"
+    if not scrub_receipt.exists() or stat.S_ISLNK(scrub_receipt.lstat().st_mode) or not stat.S_ISREG(scrub_receipt.lstat().st_mode):
+        raise IsolationError("restore-scrub did not write restore.scrub.json")
+    private_metadata(scrub_receipt.lstat())
+    lock_file = temp_dir / ".rsia.lock"
+    if lock_file.exists():
+        lock_file.unlink()
+
 def main():
     if sys.platform not in ("darwin","linux"):
         print("ISOLATE unsupported; not mounting",file=sys.stderr);return 1
@@ -846,11 +884,13 @@ def main():
     for name in ("backup","dest","revoke-delta"):
         parser.add_argument("--"+name,required=True)
     parser.add_argument("--trusted-revocations-db")
+    parser.add_argument("--rsia-bin")
     args=parser.parse_args();backup=Path(args.backup);dest=Path(args.dest)
     if os.path.lexists(dest):
         print("dest exists; refusing overwrite",file=sys.stderr);return 2
     temp=dest.parent/f".{dest.name}.restore-{uuid.uuid4().hex}"
     try:
+        rsia_bin = resolve_rsia_bin(args.rsia_bin)
         restore_ancestors(dest.parent)
         parent_info=dest.parent.lstat()
         if not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_uid not in (0,os.geteuid()) or parent_info.st_mode & 0o022:
@@ -903,12 +943,14 @@ def main():
             with os.fdopen(os.open(temp/"restore.migrations.json",os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"w") as record:
                 record.write(json.dumps({"schema":MIGRATIONS_RECORD_SCHEMA,"source_versions":source_versions,"applied":applied,"current_versions":KNOWN_MIGRATIONS})+"\n")
                 record.flush();os.fsync(record.fileno())
+        if rsia_bin is not None:
+            run_restore_scrub(rsia_bin, temp, args.trusted_revocations_db)
         for directory,_,_ in os.walk(temp,topdown=False):
             directory_fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY)
             try: os.fsync(directory_fd)
             finally: os.close(directory_fd)
         publish_exclusive(temp,dest)
-    except (IsolationError,OSError,sqlite3.Error,ValueError,KeyError,TypeError) as error:
+    except (IsolationError,OSError,sqlite3.Error,subprocess.SubprocessError,ValueError,KeyError,TypeError) as error:
         shutil.rmtree(temp,ignore_errors=True)
         print(f"ISOLATE {error}; not mounting",file=sys.stderr);return 1
     print(f"RESTORE_OK events={len(events)} migrations_applied={','.join(str(m['version']) for m in applied) or 'none'}");return 0

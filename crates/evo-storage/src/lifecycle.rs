@@ -1207,16 +1207,8 @@ impl LifecycleStore {
         edge_page_limit: usize,
         now: i64,
     ) -> Result<CleanupStatus> {
-        Self::cleanup_step_in_session_inner(
-            ctx,
-            store,
-            session,
-            job_id,
-            edge_page_limit,
-            now,
-            true,
-        )
-        .await
+        Self::cleanup_step_in_session_inner(ctx, store, session, job_id, edge_page_limit, now, true)
+            .await
     }
 
     async fn cleanup_step_in_session_inner(
@@ -2263,17 +2255,7 @@ async fn expand_frontier(
             .execute(&mut **tx)
             .await
             .map_err(internal)?;
-        cleanup_node_content(
-            tx,
-            store,
-            ctx,
-            job_id,
-            source,
-            &node,
-            now,
-            sync_projections,
-        )
-        .await?;
+        cleanup_node_content(tx, store, ctx, job_id, source, &node, now, sync_projections).await?;
         sqlx::query(
             "UPDATE revoke_cleanup_jobs SET processed_nodes=processed_nodes+1,updated_at=?
              WHERE namespace=? AND job_id=?",
