@@ -3,7 +3,7 @@
 use super::*;
 use crate::Store;
 use crate::lifecycle::{CleanupState, LifecycleStore, TypedObjectRef};
-use crate::memory::run_archive::{ARCHIVE_PREDICATE, ARCHIVED_COUNT};
+use crate::memory::run_archive::{archive_predicate, archived_count_query};
 use evo_core::capacity::CapacityItem as I;
 use evo_core::{Context, Role, hash};
 use serde_json::json;
@@ -1232,11 +1232,12 @@ async fn the_archived_run_count_is_answered_by_its_index() {
         .await
         .unwrap();
     drop(session);
+    let predicate = archive_predicate();
     assert_eq!(
         words(&ddl),
         words(&format!(
             "CREATE INDEX objects_capacity_archive ON objects(namespace, id, kind, \
-             ({ARCHIVE_PREDICATE})) WHERE {ARCHIVE_PREDICATE}"
+             ({predicate})) WHERE {predicate}"
         ))
     );
     // None, then several in two namespaces, one of them malformed, beside rows
@@ -1257,13 +1258,14 @@ async fn the_archived_run_count_is_answered_by_its_index() {
             put(&store, &ctx, "run", "old", &archive("old")).await;
         }
         let mut session = store.session().await.unwrap();
-        let used: i64 = sqlx::query_scalar(ARCHIVED_COUNT)
+        let used: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(archived_count_query()))
             .fetch_one(&mut *session.tx)
             .await
             .unwrap();
         assert_eq!(used, expected);
         let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {ARCHIVED_COUNT}"
+            "EXPLAIN QUERY PLAN {}",
+            archived_count_query()
         )))
         .fetch_all(&mut *session.tx)
         .await
