@@ -1045,6 +1045,7 @@ pub fn run_findings_with_timeouts(
         Some(path) => match read_state_file(path) {
             Ok(keys) => Some(keys),
             Err(err) => {
+                drop(state_lock);
                 let _ = writeln!(stderr, "{err}");
                 return EXIT_ERROR;
             }
@@ -1057,10 +1058,12 @@ pub fn run_findings_with_timeouts(
     {
         Ok(result) => result,
         Err(FetchError::Unreachable) => {
+            drop(state_lock);
             let _ = writeln!(stderr, "serve_unreachable: failed to reach rsia serve");
             return EXIT_UNREACHABLE;
         }
         Err(FetchError::Failed(err)) => {
+            drop(state_lock);
             let _ = writeln!(stderr, "{err}");
             return EXIT_ERROR;
         }
@@ -1071,6 +1074,10 @@ pub fn run_findings_with_timeouts(
         &JsonValue::Array(fetched.items.clone()),
         &mut rendered_items,
     );
+
+    // Defer `--on-new` and state-file write errors until after releasing the
+    // state lock and printing `items` JSON + any `truncated_kinds` warning.
+    let mut deferred_error: Option<FindingsError> = None;
 
     if let Some(cmd) = &options.on_new {
         let new_indices = select_new_finding_indices(
@@ -1086,22 +1093,24 @@ pub fn run_findings_with_timeouts(
             let mut stdin_json = String::new();
             write_json(&JsonValue::Array(new_items), &mut stdin_json);
             stdin_json.push('\n');
-            if let Err(err) =
-                run_on_new_command(cmd, stdin_json.as_bytes(), timeouts.on_new_timeout)
-            {
-                let _ = writeln!(stderr, "{err}");
-                return EXIT_ERROR;
-            }
-            if let Some(state_path) = &options.state_file {
-                let newly_reported: Vec<String> = new_indices
-                    .iter()
-                    .map(|&idx| fetched.summaries[idx].finding_key.clone())
-                    .collect();
-                let merged =
-                    merge_reported_keys(reported_before.as_deref().unwrap_or(&[]), &newly_reported);
-                if let Err(err) = write_state_file(state_path, &merged) {
-                    let _ = writeln!(stderr, "{err}");
-                    return EXIT_ERROR;
+            match run_on_new_command(cmd, stdin_json.as_bytes(), timeouts.on_new_timeout) {
+                Err(err) => {
+                    deferred_error = Some(err);
+                }
+                Ok(()) => {
+                    if let Some(state_path) = &options.state_file {
+                        let newly_reported: Vec<String> = new_indices
+                            .iter()
+                            .map(|&idx| fetched.summaries[idx].finding_key.clone())
+                            .collect();
+                        let merged = merge_reported_keys(
+                            reported_before.as_deref().unwrap_or(&[]),
+                            &newly_reported,
+                        );
+                        if let Err(err) = write_state_file(state_path, &merged) {
+                            deferred_error = Some(err);
+                        }
+                    }
                 }
             }
         }
@@ -1127,6 +1136,11 @@ pub fn run_findings_with_timeouts(
             "warning: findings truncated for kinds [{}]; additional findings may not be listed",
             kinds.join(", ")
         );
+    }
+
+    if let Some(err) = deferred_error {
+        let _ = writeln!(stderr, "{err}");
+        return EXIT_ERROR;
     }
 
     evaluate_exit_code(&fetched.summaries, options.severity, true)
@@ -1776,10 +1790,13 @@ fn read_chunked_body(
         pos = line_end + 2;
         if size == 0 {
             // Consume bounded trailers until the terminating empty CRLF line.
+            let mut trailer_bytes = 0usize;
             loop {
                 let trailer_end = loop {
                     if let Some(rel) = find_subslice(&wire[pos..], b"\r\n") {
-                        if rel > MAX_HEADER_BYTES {
+                        if rel > MAX_HEADER_BYTES
+                            || trailer_bytes.saturating_add(rel + 2) > MAX_HEADER_BYTES + 2
+                        {
                             return Err(FetchError::Failed(FindingsError::new(
                                 "upstream_response_invalid",
                                 "chunked trailer exceeds limit",
@@ -1787,7 +1804,9 @@ fn read_chunked_body(
                         }
                         break pos + rel;
                     }
-                    if wire.len() - pos > MAX_HEADER_BYTES + 2 {
+                    if wire.len() - pos > MAX_HEADER_BYTES + 2
+                        || trailer_bytes.saturating_add(wire.len() - pos) > MAX_HEADER_BYTES + 2
+                    {
                         return Err(FetchError::Failed(FindingsError::new(
                             "upstream_response_invalid",
                             "chunked trailer exceeds limit",
@@ -1799,6 +1818,7 @@ fn read_chunked_body(
                 if trailer_end == pos {
                     return Ok(out);
                 }
+                trailer_bytes = trailer_bytes.saturating_add(trailer_end - pos + 2);
                 pos = trailer_end + 2;
             }
         }
@@ -3743,7 +3763,7 @@ mod tests {
 
         // 6. Close-delimited (no Content-Length, no Transfer-Encoding) > MAX_RESPONSE_BYTES
         // with valid JSON -> EXIT_ERROR (2).
-        let eof_body = valid_oversized_body;
+        let eof_body = valid_oversized_body.clone();
         let (ep_eof_big, _, _) = start_mock_http(move |_, _, _| {
             format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{eof_body}")
         });
@@ -3753,7 +3773,7 @@ mod tests {
             run_findings(
                 &FindingsOptions {
                     endpoint: ep_eof_big,
-                    ..base_opts
+                    ..base_opts.clone()
                 },
                 &mut out,
                 &mut err
@@ -3761,6 +3781,120 @@ mod tests {
             EXIT_ERROR
         );
         assert!(out.is_empty());
+
+        // 7. Content-Length > MAX_RESPONSE_BYTES accompanied by a COMPLETE 100% valid JSON body
+        // of that exact length -> EXIT_ERROR (2). Deleting `parsed > MAX_RESPONSE_BYTES` would
+        // read the full valid JSON cleanly and exit 0.
+        let cl_body = valid_oversized_body;
+        let (ep_cl_big, _, _) = start_mock_http(move |_, _, _| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                cl_body.len(),
+                cl_body
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_cl_big,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+        assert!(
+            String::from_utf8_lossy(&err).contains("upstream_too_large"),
+            "stderr={}",
+            String::from_utf8_lossy(&err)
+        );
+
+        // 8. Chunked trailer exceeding MAX_HEADER_BYTES (single long line AND cumulative
+        // multiple short lines) with a valid JSON body and total wire << MAX_CHUNKED_WIRE_BYTES
+        // -> EXIT_ERROR (2). Deleting the trailer limit would return 0.
+        let (ep_trailer_long, _, _) = start_mock_http(|_, _, _| {
+            let valid = r#"{"items":[],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}"#;
+            let pad = "t".repeat(MAX_HEADER_BYTES + 64);
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{valid}\r\n0\r\nX-Trailer: {pad}\r\n\r\n",
+                valid.len()
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_trailer_long,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+        assert!(
+            String::from_utf8_lossy(&err).contains("chunked trailer exceeds limit"),
+            "stderr={}",
+            String::from_utf8_lossy(&err)
+        );
+
+        let (ep_trailer_many, _, _) = start_mock_http(|_, _, _| {
+            let valid = r#"{"items":[],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}"#;
+            let line = format!("X-T: {}\r\n", "t".repeat(100));
+            let trailers = line.repeat(200); // ~21.4 KiB > MAX_HEADER_BYTES (16 KiB)
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{valid}\r\n0\r\n{trailers}\r\n",
+                valid.len()
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_trailer_many,
+                    ..base_opts.clone()
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_ERROR
+        );
+        assert!(out.is_empty());
+        assert!(
+            String::from_utf8_lossy(&err).contains("chunked trailer exceeds limit"),
+            "stderr={}",
+            String::from_utf8_lossy(&err)
+        );
+
+        // Positive twin: a small valid chunked trailer is accepted cleanly -> EXIT_OK (0).
+        let (ep_trailer_ok, _, _) = start_mock_http(|_, _, _| {
+            let valid = r#"{"items":[],"next_cursor":null,"as_of_ms":1,"truncated_kinds":[]}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{valid}\r\n0\r\nX-Trace: ok\r\n\r\n",
+                valid.len()
+            )
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_findings(
+                &FindingsOptions {
+                    endpoint: ep_trailer_ok,
+                    ..base_opts
+                },
+                &mut out,
+                &mut err
+            ),
+            EXIT_OK
+        );
+        assert_eq!(String::from_utf8(out).unwrap().trim(), "[]");
     }
 
     #[cfg(unix)]
@@ -4080,14 +4214,11 @@ mod tests {
         let bg_pid = fs::read_to_string(&bg_pid_path)
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok());
-        // Normal exit must NOT kill user's background process.
-        let bg_still_alive = bg_pid.is_some_and(|pid| {
-            Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        });
+        // Brief pause so any accidental SIGKILL on normal exit transitions the
+        // child to Z/gone before checking liveness.
+        thread::sleep(Duration::from_millis(30));
+        // Normal exit must NOT kill user's background process (zombie-aware check).
+        let bg_still_alive = bg_pid.is_some_and(pid_is_alive);
         if let Some(pid) = bg_pid {
             let _ = Command::new("kill")
                 .args(["-KILL", &pid.to_string()])
@@ -4104,6 +4235,88 @@ mod tests {
             "normal exit should not have killed the user's background process"
         );
         assert_eq!(read_state_file(&state_path).unwrap().len(), 70);
+    }
+
+    #[cfg(unix)]
+    fn parse_proc_stat_is_alive(stat: &str) -> bool {
+        // Linux `/proc/<pid>/stat` format: `<pid> (<comm>) <state> ...`.
+        // `<comm>` may contain spaces or `)`, so locate the LAST `)` first.
+        let Some(close) = stat.rfind(')') else {
+            return false;
+        };
+        let state = stat[close + 1..].trim_start().as_bytes().first().copied();
+        matches!(state, Some(b) if !matches!(b, b'Z' | b'X' | b'x'))
+    }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => parse_proc_stat_is_alive(&stat),
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match Command::new("ps")
+                .args(["-o", "state=", "-p", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    let state = String::from_utf8_lossy(&out.stdout);
+                    let trimmed = state.trim();
+                    !trimmed.is_empty() && !trimmed.starts_with('Z')
+                }
+                Ok(_) => false,
+                Err(_) => Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success()),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pid_is_alive_treats_proc_stat_zombies_and_live_zombie_as_dead() {
+        assert!(parse_proc_stat_is_alive("1234 (sleep) S 1 1234 1234 0 -1"));
+        assert!(parse_proc_stat_is_alive("1234 (sleep) R 1 1234 1234 0 -1"));
+        assert!(parse_proc_stat_is_alive(
+            "1234 (weird ) name (Z)) S 1 1234 1234"
+        ));
+        assert!(!parse_proc_stat_is_alive("1234 (sleep) Z 1 1234 1234 0 -1"));
+        assert!(!parse_proc_stat_is_alive("1234 (sleep) X 1 1234 1234 0 -1"));
+        assert!(!parse_proc_stat_is_alive("1234 (sleep) x 1 1234 1234 0 -1"));
+        assert!(!parse_proc_stat_is_alive(
+            "1234 (weird ) name (S)) Z 1 1234 1234"
+        ));
+        assert!(!parse_proc_stat_is_alive(""));
+        assert!(!parse_proc_stat_is_alive("malformed"));
+
+        // A real unreaped exited child becomes a live OS zombie (`Z`): `pid_is_alive`
+        // must treat it as dead on both Linux (`/proc/<pid>/stat`) and non-Linux Unix (`ps`).
+        let mut zombie = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let zpid = zombie.id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pid_is_alive(zpid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let still_alive = pid_is_alive(zpid);
+        let _ = zombie.wait();
+        assert!(
+            !still_alive,
+            "unreaped zombie child (pid {zpid}) must be reported as not alive"
+        );
     }
 
     #[cfg(unix)]
@@ -4166,12 +4379,14 @@ mod tests {
         let sleep_pid = fs::read_to_string(&child_pid_path)
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok());
+        // Poll briefly for the kernel exit_files -> exit_notify transition to Z/gone,
+        // using zombie-aware `pid_is_alive` (crucial in containers where PID 1 does not reap).
         let child_alive = sleep_pid.is_some_and(|pid| {
-            Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+            let wait_deadline = Instant::now() + Duration::from_millis(250);
+            while pid_is_alive(pid) && Instant::now() < wait_deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            pid_is_alive(pid)
         });
         if child_alive && let Some(pid) = sleep_pid {
             let _ = Command::new("kill")
@@ -4188,6 +4403,14 @@ mod tests {
             elapsed < Duration::from_millis(1800),
             "caller stderr pipe was held open after --on-new timeout: {elapsed:?}"
         );
+        // Even on --on-new timeout, stdout still carries the fetched items JSON.
+        let raw_stdout = String::from_utf8(output.stdout).unwrap();
+        let stdout_text = raw_stdout
+            .strip_prefix("\nrunning 1 test\n")
+            .or_else(|| raw_stdout.strip_prefix("running 1 test\n"))
+            .unwrap_or(&raw_stdout);
+        let parsed_out = parse_json(stdout_text.trim()).expect("stdout must be pure items JSON");
+        assert_eq!(parsed_out.as_array().unwrap().len(), 1);
     }
 
     #[cfg(unix)]
@@ -4341,5 +4564,295 @@ mod tests {
             .mode()
             & 0o7777;
         assert_eq!(state_mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_new_failure_and_timeout_still_print_items_and_truncated_warning_after_unlock() {
+        struct LockProbingWriter {
+            lock_path: PathBuf,
+            all_writes_unlocked: bool,
+            writes_seen: usize,
+            buf: Vec<u8>,
+        }
+        impl LockProbingWriter {
+            fn new(lock_path: PathBuf) -> Self {
+                Self {
+                    lock_path,
+                    all_writes_unlocked: true,
+                    writes_seen: 0,
+                    buf: Vec::new(),
+                }
+            }
+        }
+        impl Write for LockProbingWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.writes_seen += 1;
+                let probe = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&self.lock_path)?;
+                match probe.try_lock() {
+                    Ok(()) => {
+                        let _ = probe.unlock();
+                    }
+                    Err(_) => {
+                        self.all_writes_unlocked = false;
+                    }
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = TempDir::new("onnew-fail-stdout");
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let k1 = "a".repeat(32);
+
+        // 1. --on-new non-zero exit with non-empty truncated_kinds:
+        //    lock released -> stdout gets items JSON -> stderr gets truncated warning -> stderr gets error -> exit 2.
+        let k1_c = k1.clone();
+        let (ep_fail, _, _) = start_mock_http(move |_, _, _| {
+            let body = format!(
+                r#"{{"items":[{}],"next_cursor":null,"as_of_ms":10,"truncated_kinds":["budget_low"]}}"#,
+                item_json(&k1_c, "critical", false)
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        });
+        let state_fail = dir.join("fail-state.json");
+        let lock_fail = dir.join(".fail-state.json.lock");
+        let mut out_w = LockProbingWriter::new(lock_fail.clone());
+        let mut err_w = LockProbingWriter::new(lock_fail);
+        let code = run_findings(
+            &FindingsOptions {
+                endpoint: ep_fail,
+                observer_token_file: tok_path.clone(),
+                severity: None,
+                state_file: Some(state_fail.clone()),
+                on_new: Some("exit 7".to_owned()),
+            },
+            &mut out_w,
+            &mut err_w,
+        );
+        assert_eq!(code, EXIT_ERROR);
+        assert!(out_w.writes_seen > 0 && out_w.all_writes_unlocked);
+        assert!(err_w.writes_seen > 0 && err_w.all_writes_unlocked);
+        let out_json = parse_json(String::from_utf8(out_w.buf).unwrap().trim()).unwrap();
+        let out_items = out_json.as_array().unwrap();
+        assert_eq!(out_items.len(), 1);
+        assert_eq!(
+            get_field(out_items[0].as_object().unwrap(), "finding_key")
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            k1
+        );
+        let err_text = String::from_utf8(err_w.buf).unwrap();
+        let warn_pos = err_text
+            .find("warning: findings truncated for kinds [budget_low]")
+            .expect("missing truncated_kinds warning on --on-new failure");
+        let err_pos = err_text
+            .find("on_new_failed")
+            .expect("missing on_new_failed error on stderr");
+        assert!(
+            warn_pos < err_pos,
+            "truncated warning must precede error line:\n{err_text}"
+        );
+        assert_eq!(read_state_file(&state_fail).unwrap(), Vec::<String>::new());
+
+        // 2. --on-new timeout with non-empty truncated_kinds:
+        //    same contract: unlock -> items JSON on stdout -> truncated warning -> timeout error -> exit 2.
+        let k1_t = k1.clone();
+        let (ep_to, _, _) = start_mock_http(move |_, _, _| {
+            let body = format!(
+                r#"{{"items":[{}],"next_cursor":null,"as_of_ms":11,"truncated_kinds":["job_blocked"]}}"#,
+                item_json(&k1_t, "warn", false)
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        });
+        let state_to = dir.join("to-state.json");
+        let lock_to = dir.join(".to-state.json.lock");
+        let mut out_w = LockProbingWriter::new(lock_to.clone());
+        let mut err_w = LockProbingWriter::new(lock_to);
+        let code = run_findings_with_timeouts(
+            &FindingsOptions {
+                endpoint: ep_to,
+                observer_token_file: tok_path.clone(),
+                severity: None,
+                state_file: Some(state_to.clone()),
+                on_new: Some("exec sleep 10".to_owned()),
+            },
+            RunTimeouts {
+                io_timeout: Duration::from_secs(2),
+                total_timeout: Duration::from_secs(5),
+                on_new_timeout: Duration::from_millis(150),
+            },
+            &mut out_w,
+            &mut err_w,
+        );
+        assert_eq!(code, EXIT_ERROR);
+        assert!(out_w.writes_seen > 0 && out_w.all_writes_unlocked);
+        assert!(err_w.writes_seen > 0 && err_w.all_writes_unlocked);
+        let out_json = parse_json(String::from_utf8(out_w.buf).unwrap().trim()).unwrap();
+        let out_items = out_json.as_array().unwrap();
+        assert_eq!(out_items.len(), 1);
+        assert_eq!(
+            get_field(out_items[0].as_object().unwrap(), "finding_key")
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            k1
+        );
+        let err_text = String::from_utf8(err_w.buf).unwrap();
+        let warn_pos = err_text
+            .find("warning: findings truncated for kinds [job_blocked]")
+            .expect("missing truncated_kinds warning on --on-new timeout");
+        let err_pos = err_text
+            .find("on_new_timeout")
+            .expect("missing on_new_timeout error on stderr");
+        assert!(
+            warn_pos < err_pos,
+            "truncated warning must precede timeout error:\n{err_text}"
+        );
+        assert_eq!(read_state_file(&state_to).unwrap(), Vec::<String>::new());
+
+        // 3. Upstream HTTP error after lock acquisition also writes error line after releasing lock.
+        let (ep_500, _, _) = start_mock_http(|_, _, _| {
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_owned()
+        });
+        let state_500 = dir.join("http500-state.json");
+        let lock_500 = dir.join(".http500-state.json.lock");
+        let mut out_w = LockProbingWriter::new(lock_500.clone());
+        let mut err_w = LockProbingWriter::new(lock_500);
+        let code = run_findings(
+            &FindingsOptions {
+                endpoint: ep_500,
+                observer_token_file: tok_path,
+                severity: None,
+                state_file: Some(state_500),
+                on_new: None,
+            },
+            &mut out_w,
+            &mut err_w,
+        );
+        assert_eq!(code, EXIT_ERROR);
+        assert_eq!(out_w.writes_seen, 0);
+        assert!(
+            err_w.writes_seen > 0 && err_w.all_writes_unlocked,
+            "stderr error line on fetch failure must be written after releasing state lock"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_file_write_failure_still_prints_items_and_truncated_warning_after_unlock() {
+        struct LockProbingWriter {
+            lock_path: PathBuf,
+            all_writes_unlocked: bool,
+            writes_seen: usize,
+            buf: Vec<u8>,
+        }
+        impl LockProbingWriter {
+            fn new(lock_path: PathBuf) -> Self {
+                Self {
+                    lock_path,
+                    all_writes_unlocked: true,
+                    writes_seen: 0,
+                    buf: Vec::new(),
+                }
+            }
+        }
+        impl Write for LockProbingWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.writes_seen += 1;
+                let probe = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&self.lock_path)?;
+                match probe.try_lock() {
+                    Ok(()) => {
+                        let _ = probe.unlock();
+                    }
+                    Err(_) => {
+                        self.all_writes_unlocked = false;
+                    }
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = TempDir::new("state-write-fail");
+        let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+        let state_path = dir.join("state.json");
+        let lock_path = dir.join(".state.json.lock");
+        let k1 = "b".repeat(32);
+        let k1_c = k1.clone();
+        let (ep, _, _) = start_mock_http(move |_, _, _| {
+            let body = format!(
+                r#"{{"items":[{}],"next_cursor":null,"as_of_ms":20,"truncated_kinds":["budget_low","job_blocked"]}}"#,
+                item_json(&k1_c, "warn", false)
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        });
+        // --on-new succeeds (exit 0) while creating a directory at `state_path`, so
+        // `write_state_file` fails deterministically (even when running as root).
+        let cmd = format!("mkdir '{}' && exit 0", state_path.display());
+        let mut out_w = LockProbingWriter::new(lock_path.clone());
+        let mut err_w = LockProbingWriter::new(lock_path);
+        let code = run_findings(
+            &FindingsOptions {
+                endpoint: ep,
+                observer_token_file: tok_path,
+                severity: None,
+                state_file: Some(state_path),
+                on_new: Some(cmd),
+            },
+            &mut out_w,
+            &mut err_w,
+        );
+        assert_eq!(code, EXIT_ERROR);
+        assert!(out_w.writes_seen > 0 && out_w.all_writes_unlocked);
+        assert!(err_w.writes_seen > 0 && err_w.all_writes_unlocked);
+        let out_json = parse_json(String::from_utf8(out_w.buf).unwrap().trim()).unwrap();
+        let out_items = out_json.as_array().unwrap();
+        assert_eq!(out_items.len(), 1);
+        assert_eq!(
+            get_field(out_items[0].as_object().unwrap(), "finding_key")
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            k1
+        );
+        let err_text = String::from_utf8(err_w.buf).unwrap();
+        let warn_pos = err_text
+            .find("warning: findings truncated for kinds [budget_low, job_blocked]")
+            .expect("missing truncated_kinds warning on state write failure");
+        let err_pos = err_text
+            .find("state_file_")
+            .expect("missing state_file error on stderr");
+        assert!(
+            warn_pos < err_pos,
+            "truncated warning must precede state-write error line:\n{err_text}"
+        );
     }
 }
