@@ -30,7 +30,7 @@ COMPARE_FINAL_LINE_EXACT = "final_line_exact.v1"
 ANSWER_TASK_SCHEMA = "rsia.answer_task.v1"
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 ANSWER_PREFIX = "ANSWER:"
-# Exact 5 ASCII whitespace characters (U+0009, U+000A, U+000C, U+000D, U+0020); excludes U+000B.
+# Exact 5 ASCII whitespace bytes (HT 0x09, LF 0x0A, FF 0x0C, CR 0x0D, SP 0x20); excludes VT 0x0B.
 ASCII_WS = "\t\n\x0c\r "
 MAX_ANSWER_LINES = 8
 MAX_ANSWER_LINE_BYTES = 256
