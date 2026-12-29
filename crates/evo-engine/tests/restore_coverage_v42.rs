@@ -79,8 +79,8 @@ use evo_engine::startup_gate::{
 };
 use evo_storage::lifecycle::{
     BackupManifest, BackupWatermarkEntry, CleanupState, LifecycleStore,
-    PROTECTED_ACTION_SCHEMA_VERSIONS, PROTECTED_OBJECT_KINDS, PROTECTED_SCHEMA_VERSIONS,
-    RevokeTombstone, TypedObjectRef, read_control_plane_facts,
+    PROTECTED_ACTION_SCHEMA_VERSIONS, PROTECTED_ARCHIVE_SCHEMA_VERSIONS, PROTECTED_OBJECT_KINDS,
+    PROTECTED_SCHEMA_VERSIONS, RevokeTombstone, TypedObjectRef, read_control_plane_facts,
 };
 use evo_storage::{CAPACITY_MANAGEMENT_JOB_SCHEMA, MANAGEMENT_JOB_V2_SCHEMA, Store};
 use serde::Serialize;
@@ -1391,6 +1391,7 @@ fn the_action_schemas_are_listed_once_in_rust_and_in_the_restore_script() {
     assert!(!in_script.contains(CONSOLIDATION_SCOPE_SCHEMA));
     let mut both: BTreeSet<String> = listed.clone();
     both.extend(PROTECTED_SCHEMA_VERSIONS.iter().map(|s| (*s).to_owned()));
+    both.extend(PROTECTED_ARCHIVE_SCHEMA_VERSIONS.map(str::to_owned));
     assert_eq!(in_script, both, "the script and Rust lists drifted");
 
     // every fixture carries a listed schema and sits under the kind the engine uses
