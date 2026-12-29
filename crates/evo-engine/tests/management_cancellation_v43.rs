@@ -4409,4 +4409,6 @@ async fn an_unreadable_request_still_ends_a_step_that_lost_its_outcome() {
     assert_eq!(missing.len() as u64, emptied);
     let listed = Some(vec!["request_digest".to_owned()]);
     assert!(missing.iter().all(|call| call.mismatch == listed));
+    // Listed by the recovery's first closing: nothing had to drain first.
+    assert_eq!(audits(&fx, "management.job.draining").await, 0);
 }
