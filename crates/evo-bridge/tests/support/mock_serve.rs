@@ -7,7 +7,7 @@ use crate::support::schema_check::{
     ErrorCodeRegistry, SchemaStore, jcs_canonical, migration_schema_digests, repo_root, sha256_hex,
 };
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -19,7 +19,7 @@ use evo_core::evidence::{
 use evo_core::optimization::OptimizationTrace;
 use evo_core::{
     Candidate, CandidateState, Feedback, FeedbackRecord, Inspect, Prepare, Prepared, Proposal, Run,
-    Validate, fingerprint, hash, identifier, text,
+    Validate, fingerprint, hash, identifier, now, text,
 };
 use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -82,8 +82,13 @@ pub struct MockConfig {
     pub version: String,
     pub git_sha: String,
     pub schema_digests: BTreeMap<String, String>,
+    pub allowed_capabilities: BTreeSet<String>,
     pub banks: Option<Vec<MockBank>>,
     pub faults: MockFaults,
+}
+
+fn default_allowed_capabilities() -> BTreeSet<String> {
+    ["fs_read".to_string()].into_iter().collect()
 }
 
 impl MockConfig {
@@ -136,6 +141,7 @@ impl MockConfig {
             version: env!("CARGO_PKG_VERSION").into(),
             git_sha: MOCK_GIT_SHA.into(),
             schema_digests: migration_schema_digests(),
+            allowed_capabilities: default_allowed_capabilities(),
             banks: None,
             faults: MockFaults::default(),
         }
@@ -148,6 +154,7 @@ impl MockConfig {
             version: env!("CARGO_PKG_VERSION").into(),
             git_sha: MOCK_GIT_SHA.into(),
             schema_digests: migration_schema_digests(),
+            allowed_capabilities: default_allowed_capabilities(),
             banks: None,
             faults: MockFaults::default(),
         }
@@ -191,6 +198,7 @@ impl MockConfig {
             version: env!("CARGO_PKG_VERSION").into(),
             git_sha: MOCK_GIT_SHA.into(),
             schema_digests: migration_schema_digests(),
+            allowed_capabilities: default_allowed_capabilities(),
             banks: Some(vec![MockBank {
                 bank_id: "bank_11111111111111111111111111111111".into(),
                 repo_id: "repo-demo".into(),
@@ -214,7 +222,7 @@ struct MockStore {
     runs: BTreeMap<String, (String, Value)>,
     feedbacks: BTreeMap<String, (String, FeedbackRecord)>,
     candidates: BTreeMap<String, (String, Candidate)>,
-    host_traces: BTreeMap<String, String>,
+    host_traces: BTreeMap<String, (String, StoredTraceAuthorityWire)>,
     ingests: BTreeMap<(String, String, String), (String, Value)>,
     snapshots: BTreeMap<(String, String, String), (String, Value)>,
     snapshots_by_id: BTreeMap<String, (String, String, u64)>,
@@ -450,13 +458,22 @@ impl MockRouterBuilder {
     }
 
     fn finish(self, state: MockAppState) -> (Router, Vec<(String, String)>) {
-        (self.router.with_state(state), self.mounted)
+        // Raise Axum's default 2 MiB extractor cap so the per-route
+        // `check_body_size` guard enforces the normative 64 KiB and 2 MiB
+        // JSON `413 payload_too_large` contracts directly.
+        (
+            self.router
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+                .with_state(state),
+            self.mounted,
+        )
     }
 }
 
 pub struct RunningMock {
     pub base_url: String,
     mounted: Vec<(String, String)>,
+    store: Arc<Mutex<MockStore>>,
     task: JoinHandle<()>,
 }
 
@@ -471,17 +488,30 @@ impl RunningMock {
         self.mounted.clone()
     }
 
+    /// Transitions a stored candidate's state for testing parent-candidate
+    /// status rejections (`Rejected` / `Retired` / `Revoked`) that have no
+    /// baseline HTTP state-transition route.
+    pub fn set_candidate_state(&self, candidate_id: &str, new_state: CandidateState) {
+        let mut store = self.store.lock().expect("mock store lock");
+        let (_, cand) = store
+            .candidates
+            .get_mut(candidate_id)
+            .unwrap_or_else(|| panic!("unknown candidate id in mock store: {candidate_id}"));
+        cand.state = new_state;
+    }
+
     pub async fn spawn(config: MockConfig) -> Self {
         let mut tokens = BTreeMap::new();
         for id in &config.identities {
             tokens.insert(hash(id.token.as_bytes()), id.clone());
         }
+        let store = Arc::new(Mutex::new(MockStore::default()));
         let state = MockAppState {
             config: Arc::new(config),
             tokens: Arc::new(tokens),
             schemas: Arc::new(SchemaStore::load_default()),
             errors: Arc::new(ErrorCodeRegistry::load_default()),
-            store: Arc::new(Mutex::new(MockStore::default())),
+            store: Arc::clone(&store),
         };
 
         let (app, mounted) = MockRouterBuilder::new()
@@ -511,6 +541,7 @@ impl RunningMock {
         Self {
             base_url: format!("http://{addr}"),
             mounted,
+            store,
             task,
         }
     }
@@ -640,6 +671,15 @@ async fn v2_health(State(state): State<MockAppState>, headers: HeaderMap, body: 
     state.ok_schema_response(route, "v2-health.response.schema.json", obj)
 }
 
+fn has_duplicates(values: &[String]) -> bool {
+    let unique: BTreeSet<&String> = values.iter().collect();
+    unique.len() != values.len()
+}
+
+fn unix_now_secs() -> i64 {
+    now().expect("system clock in seconds")
+}
+
 async fn prepare(State(state): State<MockAppState>, headers: HeaderMap, body: Bytes) -> Response {
     let route = "POST /v1/tools/prepare";
     if let Err(resp) = state.check_body_size(route, &body, MAX_HTTP_BODY_BYTES) {
@@ -683,6 +723,16 @@ async fn prepare(State(state): State<MockAppState>, headers: HeaderMap, body: By
     if request.validate().is_err() {
         return state.err_response(route, StatusCode::BAD_REQUEST, "invalid_input", None);
     }
+    if has_duplicates(&request.capabilities) {
+        return state.err_response(route, StatusCode::CONFLICT, "conflict", None);
+    }
+    if !request
+        .capabilities
+        .iter()
+        .all(|cap| state.config.allowed_capabilities.contains(cap))
+    {
+        return state.err_response(route, StatusCode::FORBIDDEN, "forbidden", None);
+    }
 
     let payload_digest =
         sha256_hex(jcs_canonical(&serde_json::to_value(&request).unwrap()).as_bytes());
@@ -711,7 +761,7 @@ async fn prepare(State(state): State<MockAppState>, headers: HeaderMap, body: By
         capabilities: request.capabilities,
         status: "prepared".into(),
         source: BASELINE_SOURCE.into(),
-        created_at: 1_760_000_000 + seq as i64,
+        created_at: unix_now_secs(),
     };
     let prepared = Prepared {
         run: run.clone(),
@@ -861,7 +911,7 @@ fn prepare_v2(
         "capabilities": capabilities,
         "status": "prepared",
         "source": "baseline_zero_skill",
-        "created_at": 1_760_000_000 + seq as i64,
+        "created_at": unix_now_secs(),
     });
     if let Some(hc) = &caller.host_class {
         run_obj["host_class"] = json!(hc);
@@ -970,6 +1020,9 @@ async fn feedback(State(state): State<MockAppState>, headers: HeaderMap, body: B
     let payload_digest =
         sha256_hex(jcs_canonical(&serde_json::to_value(&request).unwrap()).as_bytes());
     let mut store = state.store.lock().expect("mock store lock");
+    if !store.runs.contains_key(&request.run_id) {
+        return state.err_response(route, StatusCode::NOT_FOUND, "not_found", None);
+    }
     let key = (caller.actor.clone(), request.request_key.clone());
     if let Some((existing_digest, existing)) = store.feedback_by_key.get(&key) {
         if existing_digest != &payload_digest {
@@ -1026,10 +1079,22 @@ async fn propose(State(state): State<MockAppState>, headers: HeaderMap, body: By
     let payload_digest =
         sha256_hex(jcs_canonical(&serde_json::to_value(&request).unwrap()).as_bytes());
     let mut store = state.store.lock().expect("mock store lock");
+    if !store.runs.contains_key(&request.run_id) {
+        return state.err_response(route, StatusCode::NOT_FOUND, "not_found", None);
+    }
     let key = (caller.actor.clone(), request.request_key.clone());
     if let Some((existing_digest, existing)) = store.proposal_by_key.get(&key) {
         if existing_digest != &payload_digest {
             return state.err_response(route, StatusCode::CONFLICT, "conflict", None);
+        }
+        let Some((_, current)) = store.candidates.get(&existing.id) else {
+            return state.err_response(route, StatusCode::NOT_FOUND, "not_found", None);
+        };
+        if matches!(
+            current.state,
+            CandidateState::Rejected | CandidateState::Retired | CandidateState::Revoked
+        ) {
+            return state.err_response(route, StatusCode::FORBIDDEN, "forbidden", None);
         }
         return (
             StatusCode::OK,
@@ -1037,14 +1102,54 @@ async fn propose(State(state): State<MockAppState>, headers: HeaderMap, body: By
         )
             .into_response();
     }
-    match store.runs.get(&request.run_id) {
-        Some((owner, run_val))
-            if owner == &caller.actor
-                && run_val["snapshot_id"].as_str() == Some(request.parent_snapshot.as_str()) => {}
-        Some((owner, _)) if owner == &caller.actor => {
+    let run_val = match store.runs.get(&request.run_id) {
+        Some((owner, run_val)) if owner == &caller.actor => run_val.clone(),
+        _ => return state.err_response(route, StatusCode::NOT_FOUND, "not_found", None),
+    };
+    if run_val["snapshot_id"].as_str() != Some(request.parent_snapshot.as_str()) {
+        return state.err_response(route, StatusCode::CONFLICT, "conflict", None);
+    }
+    let run_caps: Vec<&str> = run_val["capabilities"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !request
+        .required_capabilities
+        .iter()
+        .all(|cap| run_caps.contains(&cap.as_str()))
+    {
+        return state.err_response(route, StatusCode::FORBIDDEN, "forbidden", None);
+    }
+    if has_duplicates(&request.required_capabilities)
+        || has_duplicates(&request.evidence_refs)
+        || has_duplicates(&request.dependencies)
+    {
+        return state.err_response(route, StatusCode::CONFLICT, "conflict", None);
+    }
+    for evidence_id in &request.evidence_refs {
+        let Some((fb_owner, fb)) = store.feedbacks.get(evidence_id) else {
+            return state.err_response(route, StatusCode::NOT_FOUND, "not_found", None);
+        };
+        if fb_owner != &caller.actor {
+            return state.err_response(route, StatusCode::NOT_FOUND, "not_found", None);
+        }
+        if fb.request.run_id != request.run_id {
             return state.err_response(route, StatusCode::CONFLICT, "conflict", None);
         }
-        _ => return state.err_response(route, StatusCode::NOT_FOUND, "not_found", None),
+    }
+    for dependency_id in &request.dependencies {
+        let Some((dep_owner, dep)) = store.candidates.get(dependency_id) else {
+            return state.err_response(route, StatusCode::NOT_FOUND, "not_found", None);
+        };
+        if dep_owner != &caller.actor {
+            return state.err_response(route, StatusCode::NOT_FOUND, "not_found", None);
+        }
+        if matches!(
+            dep.state,
+            CandidateState::Rejected | CandidateState::Retired | CandidateState::Revoked
+        ) {
+            return state.err_response(route, StatusCode::FORBIDDEN, "forbidden", None);
+        }
     }
 
     let seq = store.next_id();
@@ -1059,7 +1164,7 @@ async fn propose(State(state): State<MockAppState>, headers: HeaderMap, body: By
         improver_version: IMPROVER_VERSION.into(),
         evaluation_id: None,
         approved_by: None,
-        created_at: 1_760_000_000 + seq as i64,
+        created_at: unix_now_secs(),
     };
     store
         .candidates
@@ -1110,6 +1215,25 @@ async fn inspect(State(state): State<MockAppState>, headers: HeaderMap, body: By
                     "status": v["status"],
                     "source": v["source"],
                     "created_at": v["created_at"],
+                })
+            })
+            .or_else(|| {
+                if caller.role == "agent" {
+                    return None;
+                }
+                store.host_traces.get(&request.id).map(|(_, authority)| {
+                    json!({
+                        "kind": "run",
+                        "id": authority.record.id,
+                        "authority": "trusted_host",
+                        "usable_as_trusted_source": true,
+                        "parent_family": authority.record.parent_family,
+                        "task_origin": authority.record.task_origin,
+                        "execution_attestation": authority.record.execution_attestation,
+                        "purpose": authority.record.purpose,
+                        "source_digest": authority.trace.source_digest,
+                        "outcome": authority.trace.outcome,
+                    })
                 })
             }),
         evo_core::EntityKind::Feedback => store
@@ -1243,12 +1367,14 @@ async fn host_trace(
 
     let fp = fingerprint(&authority).expect("trace authority fingerprint");
     let mut store = state.store.lock().expect("mock store lock");
-    if let Some(existing_fp) = store.host_traces.get(&authority.record.id) {
+    if let Some((existing_fp, _)) = store.host_traces.get(&authority.record.id) {
         if existing_fp != &fp {
             return state.err_response(route, StatusCode::CONFLICT, "conflict", None);
         }
     } else {
-        store.host_traces.insert(authority.record.id.clone(), fp);
+        store
+            .host_traces
+            .insert(authority.record.id.clone(), (fp, authority.clone()));
     }
     (
         StatusCode::OK,
@@ -1825,13 +1951,15 @@ async fn memory_promotion(
     }
 }
 
-/// Workspace manifests, build scripts, migrations, and source directories that
-/// feed into `cargo build -p rsia`. Editing any of these makes a previously
-/// built `target/<profile>/rsia` stale.
+/// Workspace manifests, build scripts, migrations, embedded assets, and source
+/// directories that feed into `cargo build -p rsia`. Editing any of these
+/// makes a previously built `target/<profile>/rsia` stale.
 pub fn rsia_dependency_source_paths(workspace_root: &Path) -> Vec<PathBuf> {
     let mut paths = vec![
         workspace_root.join("Cargo.toml"),
         workspace_root.join("Cargo.lock"),
+        workspace_root.join("LICENSE"),
+        workspace_root.join("examples/reference-host/src/curriculum_target.rs"),
     ];
     for pkg in [
         "apps/rsia",
@@ -1853,6 +1981,10 @@ pub fn rsia_dependency_source_paths(workspace_root: &Path) -> Vec<PathBuf> {
         let migrations = pkg_dir.join("migrations");
         if migrations.exists() {
             paths.push(migrations);
+        }
+        let builtin = pkg_dir.join("builtin");
+        if builtin.exists() {
+            paths.push(builtin);
         }
     }
     paths
