@@ -26,28 +26,137 @@ pub(super) const OPERATIONS: [&str; 13] = [
 ];
 
 /// Read-only view execution context carrying only the validated namespace
-/// (`plan2:H1-09`). Never carries actor, role, or credentials.
+/// (`plan2:H1-09`). Never carries actor, role, credentials, or write handles.
+///
+/// Compile-time boundary checks (`plan2:H1-09`):
+///
+/// Positive twin (constructs a validated [`ViewContext`] and reads its namespace):
+/// ```no_run
+/// # fn check() -> evo_core::Result<()> {
+/// let ctx = evo_engine::dispatch::ViewContext::new("ns_a")?;
+/// let _ns: &str = ctx.namespace();
+/// # Ok(()) }
+/// ```
+///
+/// Forbidden: reading `actor()` on [`ViewContext`]:
+/// ```compile_fail
+/// # fn check(ctx: &evo_engine::dispatch::ViewContext) {
+/// let _ = ctx.actor();
+/// # }
+/// ```
+///
+/// Forbidden: reading `role()` on [`ViewContext`]:
+/// ```compile_fail
+/// # fn check(ctx: &evo_engine::dispatch::ViewContext) {
+/// let _ = ctx.role();
+/// # }
+/// ```
+///
+/// Forbidden: dereferencing [`ViewContext`] into [`evo_core::Context`]:
+/// ```compile_fail
+/// # fn check(ctx: &evo_engine::dispatch::ViewContext) {
+/// let _: &evo_core::Context = &*ctx;
+/// # }
+/// ```
+///
+/// Forbidden: converting [`ViewContext`] into [`evo_core::Context`]:
+/// ```compile_fail
+/// # fn check(ctx: evo_engine::dispatch::ViewContext) {
+/// let _: evo_core::Context = ctx.into();
+/// # }
+/// ```
+///
+/// Forbidden: constructing [`ViewContext`] with struct literal bypassing validation:
+/// ```compile_fail
+/// # fn check() {
+/// let _ = evo_engine::dispatch::ViewContext { namespace: "ns_a".into() };
+/// # }
+/// ```
+///
+/// Positive twin (opens a read-only transaction through [`ViewContext::begin_read`]):
+/// ```no_run
+/// # async fn check(ctx: &evo_engine::dispatch::ViewContext, ro: &evo_storage::views::ReadOnlyStore) -> evo_core::Result<()> {
+/// let tx = ctx.begin_read(ro).await?;
+/// tx.close().await?;
+/// # Ok(()) }
+/// ```
+///
+/// Forbidden: calling `put()` on the transaction returned by [`ViewContext::begin_read`]:
+/// ```compile_fail
+/// # async fn check(ctx: &evo_engine::dispatch::ViewContext, ro: &evo_storage::views::ReadOnlyStore, c: &evo_core::Context) -> evo_core::Result<()> {
+/// let mut tx = ctx.begin_read(ro).await?;
+/// tx.put(c, "artifact", "id", "admin", &serde_json::json!({"id": "id"})).await?;
+/// # Ok(()) }
+/// ```
+///
+/// Forbidden: calling `commit()` on the transaction returned by [`ViewContext::begin_read`]:
+/// ```compile_fail
+/// # async fn check(ctx: &evo_engine::dispatch::ViewContext, ro: &evo_storage::views::ReadOnlyStore) -> evo_core::Result<()> {
+/// let tx = ctx.begin_read(ro).await?;
+/// tx.commit().await?;
+/// # Ok(()) }
+/// ```
+///
+/// Forbidden: referencing `evo_core::Role::Observer` (Observer exists only at HTTP layer):
+/// ```compile_fail
+/// # fn check() {
+/// let _ = evo_core::Role::Observer;
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ViewContext {
+pub struct ViewContext {
     namespace: String,
 }
 
 impl ViewContext {
-    pub(super) fn new(namespace: impl Into<String>) -> Result<Self> {
+    pub fn new(namespace: impl Into<String>) -> Result<Self> {
         let namespace = namespace.into();
         evo_core::identifier(&namespace)?;
         Ok(Self { namespace })
     }
 
-    pub(super) fn namespace(&self) -> &str {
+    pub fn namespace(&self) -> &str {
         &self.namespace
     }
 
-    pub(super) async fn begin_read(
+    pub async fn begin_read(
         &self,
         store: &evo_storage::views::ReadOnlyStore,
     ) -> Result<evo_storage::views::ReadOnlyTx> {
         store.begin_read(self.namespace()).await
+    }
+}
+
+/// Maximum accepted raw request size for synchronous read-only views (16 KiB, `plan2:H1-04`).
+pub const VIEW_REQUEST_MAX_BYTES: usize = REQUEST_MAX_BYTES;
+
+/// Reports whether a registered `view.*` operation has a live handler wired.
+#[must_use]
+pub fn is_view_wired(operation: &str) -> bool {
+    matches!(operation, "view.jobs.list" | "view.budget.summary")
+}
+
+/// Executes a wired synchronous read-only view strictly against a
+/// [`evo_storage::views::ReadOnlyStore`] under [`ViewContext`] (`plan2:H1-02`, `plan2:H1-09`).
+pub(super) async fn execute_view(
+    ctx: &ViewContext,
+    store: &evo_storage::views::ReadOnlyStore,
+    operation: &str,
+    request: &Value,
+    request_bytes: usize,
+    as_of_ms: i64,
+) -> Result<Value> {
+    match operation {
+        "view.jobs.list" => {
+            jobs_budget::jobs_list(ctx, store, request, request_bytes, as_of_ms).await
+        }
+        "view.budget.summary" => {
+            jobs_budget::budget_summary(ctx, store, request, request_bytes, as_of_ms).await
+        }
+        op if OPERATIONS.contains(&op) => {
+            Err(Error::Invalid("management_operation_not_wired".into()))
+        }
+        _ => Err(Error::Invalid("unknown_management_operation".into())),
     }
 }
 
