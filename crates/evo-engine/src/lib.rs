@@ -38,6 +38,7 @@ pub mod review;
 mod revocation_gate;
 pub mod seeds;
 pub mod service;
+pub mod service_registration;
 pub mod startup_gate;
 pub mod streaming_evaluator;
 pub mod trace_export;
