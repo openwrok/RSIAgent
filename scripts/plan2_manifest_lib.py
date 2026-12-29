@@ -38,18 +38,19 @@ SELF = "self"
 WAIVED = "waived"
 WAIVED_ONLY_FOR = "v3.3.7"
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_UTC_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
-_ACCEPTANCE = r"(?:" + "|".join(ACCEPTANCE_PREFIXES) + r")-\d{2}[a-z]?"
-ID_PATTERN = r"(?:AM-\d{2,}|D-\d{2,}|N-\d{2}|R\d{2}|" + _ACCEPTANCE + r")"
+_ACCEPTANCE = r"(?:" + "|".join(ACCEPTANCE_PREFIXES) + r")-[0-9]{2}[a-z]?"
+ID_PATTERN = r"(?:AM-[0-9]{2,}|D-[0-9]{2,}|N-[0-9]{2}|R[0-9]{2}|" + _ACCEPTANCE + r")"
 _ROW_RE = re.compile(rf"\|\s*(?:\*\*)?({ID_PATTERN})(?:\*\*)?\s*\|")
-_HEADING_RE = re.compile(r"\*\*(D-\d{2,})(?![0-9])")
+_HEADING_RE = re.compile(r"\*\*(D-[0-9]{2,})(?![0-9])")
 _BLOCK_END_RE = re.compile(r"\*\*[DN]-\d|#{1,6}\s|---\s*$")
 # The id table of the first document states the upper bound of each numbered family.
 _BOUND_RES = {
-    "AM": re.compile(r"(?m)^\| AM-01～AM-(\d+) \|"),
-    "D": re.compile(r"(?m)^\| D-01～D-(\d+) \|"),
-    "R": re.compile(r"(?m)^\| R01[–～-]R(\d+) \|"),
-    "N": re.compile(r"(?m)^\| N-01～N-(\d+) \|"),
+    "AM": re.compile(r"(?m)^\| AM-01～AM-([0-9]+) \|"),
+    "D": re.compile(r"(?m)^\| D-01～D-([0-9]+) \|"),
+    "R": re.compile(r"(?m)^\| R01[–～-]R([0-9]+) \|"),
+    "N": re.compile(r"(?m)^\| N-01～N-([0-9]+) \|"),
 }
 
 
@@ -66,13 +67,22 @@ def text_of(raw: bytes) -> str:
 
 
 def _family(item: str) -> tuple[str, int]:
-    match = re.fullmatch(r"(.+?)-?(\d{2,})[a-z]?", item)
+    match = re.fullmatch(r"(.+?)-?([0-9]{2,})[a-z]?", item)
     assert match, item
     return match.group(1), int(match.group(2))
 
 
+def _require_ascii_digits(first: str, second: str) -> None:
+    """The patterns here read ASCII digits only and would pass over any other."""
+    for label, text in (("first", first), ("second", second)):
+        for number, line in enumerate(text.split("\n"), 1):
+            if any(char.isdecimal() and not char.isascii() for char in line):
+                raise ManifestError(f"the {label} document, line {number}, has a non-ASCII digit")
+
+
 def definitions(first: str, second: str) -> dict[str, tuple[int, str]]:
     """id -> (index of its document, definition text)."""
+    _require_ascii_digits(first, second)
     first_lines, second_lines = first.split("\n"), second.split("\n")
     found: dict[str, tuple[int, str]] = {}
     for number, line in enumerate(first_lines):
@@ -167,7 +177,8 @@ def _digest(value: object, label: str) -> None:
 
 def _utc(value: object, label: str) -> dt.datetime:
     try:
-        if not isinstance(value, str):
+        # strptime alone also takes unpadded fields.
+        if not isinstance(value, str) or not _UTC_RE.fullmatch(value):
             raise ValueError
         return dt.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
     except ValueError:
@@ -216,7 +227,7 @@ def check_format(manifest: object) -> None:
     top = _keys(required, TOP_KEYS, "the manifest")
     if top["schema"] != SCHEMA:
         raise ManifestError("unknown schema")
-    if not isinstance(top["plan2_version"], str) or not re.fullmatch(r"v\d+(\.\d+)+", top["plan2_version"]):
+    if not isinstance(top["plan2_version"], str) or not re.fullmatch(r"v[0-9]+(\.[0-9]+)+", top["plan2_version"]):
         raise ManifestError("plan2_version must look like v1.2.3")
     if top["v47_sha256"] != V47_SHA256:
         raise ManifestError("v47_sha256 differs from PLAN_SHA")
@@ -258,6 +269,9 @@ def check_format(manifest: object) -> None:
     if succession["v47_sha256"] != V47_SHA256:
         raise ManifestError("succession.v47_sha256 differs from PLAN_SHA")
     check_review(top["review"], top["plan2_version"])
+    reviewed = top["review"]["reviewed_at_utc"]  # null for a waived review only
+    if reviewed is not None and date < reviewed[:10]:
+        raise ManifestError("succession.effective_date_utc is before the review date")
 
 
 def check_bodies(manifest: dict, bodies: tuple[bytes, bytes]) -> None:

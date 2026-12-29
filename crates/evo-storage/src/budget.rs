@@ -8,7 +8,9 @@ use super::{MVP_MAX_ACTIVE_LEASES, Session, Store, count_active_leases, internal
 use crate::typed_budget::{self, E16CallMode};
 use evo_core::capacity::CapacityItem;
 use evo_core::evaluation::{OptimizationStage, RootStageBudgetPlanV1, money_micros};
-use evo_core::{Context, Error, Result, Role, fingerprint, hash, identifier, text};
+use evo_core::{
+    Context, Error, Result, Role, canonical_fingerprint, fingerprint, hash, identifier, text,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{Acquire, Row, Sqlite, Transaction};
@@ -1096,6 +1098,93 @@ pub struct SettledOpenRecovery {
     /// `rsia serve` none is left, as `recover_interrupted_dispatches` closes them
     /// first under the lock.
     pub open_without_artifact: Vec<BudgetCallKey>,
+}
+
+const AMEND_ORIGIN: &str = "budget.root.amend";
+const MAX_LIMIT_AMENDS: u32 = 100;
+
+/// A `budget.root.amend` request whose shape has been checked (plan2:AM-28).
+/// Only [`parse_root_budget_amend`] builds one, so the digest always matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootBudgetAmendRequest {
+    request_key: String,
+    billing_scope: String,
+    reason: String,
+    new_total_limit_micros: Option<i64>,
+    new_per_call_cap_micros: Option<i64>,
+    stop: Option<bool>,
+    request_sha256: String,
+}
+
+impl RootBudgetAmendRequest {
+    pub fn billing_scope(&self) -> &str {
+        &self.billing_scope
+    }
+
+    pub fn request_sha256(&self) -> &str {
+        &self.request_sha256
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootBudgetAmendResponse {
+    pub billing_scope: String,
+    pub total_limit_micros: i64,
+    pub per_call_cap_micros: i64,
+    pub stopped: bool,
+    pub limit_amend_count: u32,
+    pub replayed: bool,
+}
+
+/// Checks keys, nulls and types, then the mixed stop/tighten shape. Value
+/// checks run in the transaction, after idempotent replay (plan2:D-121).
+pub fn parse_root_budget_amend(payload: &serde_json::Value) -> Result<RootBudgetAmendRequest> {
+    fn field<T>(
+        object: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+        read: impl FnOnce(&serde_json::Value) -> Option<T>,
+    ) -> Result<Option<T>> {
+        object
+            .get(key)
+            .map(|value| read(value).ok_or_else(amend_invalid_input))
+            .transpose()
+    }
+    let object = payload.as_object().ok_or_else(amend_invalid_input)?;
+    if object.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "request_key"
+                | "billing_scope"
+                | "reason"
+                | "new_total_limit_micros"
+                | "new_per_call_cap_micros"
+                | "stop"
+        )
+    }) {
+        return Err(amend_invalid_input());
+    }
+    let string = |value: &serde_json::Value| value.as_str().map(str::to_owned);
+    let required = |key| field(object, key, string)?.ok_or_else(amend_invalid_input);
+    let request = RootBudgetAmendRequest {
+        request_key: required("request_key")?,
+        billing_scope: required("billing_scope")?,
+        reason: required("reason")?,
+        new_total_limit_micros: field(object, "new_total_limit_micros", |v| v.as_i64())?,
+        new_per_call_cap_micros: field(object, "new_per_call_cap_micros", |v| v.as_i64())?,
+        stop: field(object, "stop", |v| v.as_bool())?,
+        request_sha256: canonical_fingerprint(payload)?,
+    };
+    if request.stop == Some(true)
+        && (request.new_total_limit_micros.is_some() || request.new_per_call_cap_micros.is_some())
+    {
+        return Err(Error::Invalid("invalid_budget_amend_payload".into()));
+    }
+    Ok(request)
+}
+
+fn amend_invalid_input() -> Error {
+    Error::Invalid("invalid_input".into())
 }
 
 impl Store {
@@ -2952,6 +3041,23 @@ impl Session {
         root_budget_monetary_snapshot_in_tx(&mut self.tx, billing_scope).await
     }
 
+    /// `budget.root.amend`: tightens or stops one root authorization. Events,
+    /// columns and audit commit with the caller's transaction (plan2:AM-28,
+    /// plan2:AM-37, plan2:RV-132).
+    pub async fn amend_root_budget(
+        &mut self,
+        ctx: &Context,
+        request: &RootBudgetAmendRequest,
+        now: i64,
+    ) -> Result<RootBudgetAmendResponse> {
+        let response = amend_root_budget_in_tx(&mut self.tx, ctx, request, now).await?;
+        if !response.replayed {
+            self.audit(ctx, AMEND_ORIGIN, &response.billing_scope)
+                .await?;
+        }
+        Ok(response)
+    }
+
     /// Stops new reservations and dispatches on the same transaction fence.
     /// Late settlement, reconciliation and execution closure remain possible.
     pub async fn stop_root_budget(
@@ -3376,6 +3482,19 @@ async fn root_budget_monetary_snapshot_in_tx(
         }
     }
 
+    // Limits only tighten, and a call keeps the cap it was reserved under, so
+    // overruns are judged against the cap the first amendment replaced.
+    let authorized_per_call_cap = match ledger_events
+        .iter()
+        .find(|event| event.event_kind == "limit_amend")
+    {
+        Some(event) => serde_json::from_str::<serde_json::Value>(&event.details)
+            .map_err(internal)?["old_per_call_cap"]
+            .as_i64()
+            .ok_or(Error::Internal)?,
+        None => root.per_call_cap_micros,
+    };
+
     let groups: BTreeMap<_, _> = dispatch_groups
         .iter()
         .map(|group| (group.dispatch_group_id.as_str(), group))
@@ -3486,7 +3605,7 @@ async fn root_budget_monetary_snapshot_in_tx(
             if call.state == BudgetCallState::Finalized {
                 add_exact_micros(&mut total.2, actual)?;
             }
-            if actual > call.reserved_micros || actual > root.per_call_cap_micros {
+            if actual > call.reserved_micros || actual > authorized_per_call_cap {
                 unresolved.push(root_unresolved(
                     Some(call),
                     RootBudgetUnresolvedReason::CallCostOverrun,
@@ -5549,6 +5668,197 @@ async fn preserve_charge_identity_mismatch(
         }),
     )
     .await
+}
+
+async fn amend_root_budget_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    ctx: &Context,
+    request: &RootBudgetAmendRequest,
+    now: i64,
+) -> Result<RootBudgetAmendResponse> {
+    ctx.require(&[Role::Admin])?;
+    let billing_scope = request.billing_scope.as_str();
+    if !namespace_allowed(tx, billing_scope, ctx.namespace()).await? {
+        return Err(Error::NotFound);
+    }
+    if let Some(first) = replayed_amend(tx, ctx, request).await? {
+        return Ok(first);
+    }
+    if identifier(&request.request_key).is_err()
+        || identifier(billing_scope).is_err()
+        || validate_reason(&request.reason).is_err()
+        || request.stop == Some(false)
+        || (request.stop.is_none()
+            && request.new_total_limit_micros.is_none()
+            && request.new_per_call_cap_micros.is_none())
+    {
+        return Err(amend_invalid_input());
+    }
+    valid_time(now)?;
+    let root = root_budget_in_tx(tx, ctx, billing_scope)
+        .await?
+        .ok_or(Error::NotFound)?;
+    if root.stopped {
+        return Err(Error::Conflict("root_budget_stopped".into()));
+    }
+    let count = count_limit_amends_in_tx(tx, billing_scope).await?;
+    let (old_total, old_cap) = (root.total_limit_micros, root.per_call_cap_micros);
+    let details = |new_total: i64, new_cap: i64, limit_amend_count: u32| {
+        json!({
+            "origin": AMEND_ORIGIN,
+            "namespace": ctx.namespace(),
+            "actor": ctx.actor(),
+            "request_key": request.request_key,
+            "request_sha256": request.request_sha256,
+            "reason": request.reason,
+            "old_total": old_total,
+            "new_total": new_total,
+            "old_per_call_cap": old_cap,
+            "new_per_call_cap": new_cap,
+            "limit_amend_count": limit_amend_count,
+        })
+    };
+    let mut response = RootBudgetAmendResponse {
+        billing_scope: billing_scope.into(),
+        total_limit_micros: old_total,
+        per_call_cap_micros: old_cap,
+        stopped: false,
+        limit_amend_count: count,
+        replayed: false,
+    };
+    // Stopping is never subject to the amendment count.
+    if request.stop == Some(true) {
+        insert_event(
+            tx,
+            billing_scope,
+            None,
+            "stop_amend",
+            now,
+            details(old_total, old_cap, count),
+        )
+        .await?;
+        stop_root_budget_in_tx(tx, ctx, billing_scope, &request.reason, now).await?;
+        response.stopped = true;
+        return Ok(response);
+    }
+    if count >= MAX_LIMIT_AMENDS {
+        return Err(Error::Conflict("budget_amend_limit_exceeded".into()));
+    }
+    let new_total = request.new_total_limit_micros.unwrap_or(old_total);
+    let new_cap = request.new_per_call_cap_micros.unwrap_or(old_cap);
+    let committed = root
+        .spent_micros
+        .checked_add(root.reserved_micros)
+        .ok_or(Error::Internal)?;
+    if request
+        .new_total_limit_micros
+        .is_some_and(|value| value >= old_total)
+        || request
+            .new_per_call_cap_micros
+            .is_some_and(|value| value >= old_cap)
+        || new_total < committed
+        || new_cap > new_total
+        || new_cap <= 0
+    {
+        return Err(amend_invalid_input());
+    }
+    response.total_limit_micros = new_total;
+    response.per_call_cap_micros = new_cap;
+    response.limit_amend_count = count + 1;
+    write_limit_amend_in_tx(
+        tx,
+        billing_scope,
+        now,
+        (new_total, new_cap),
+        details(new_total, new_cap, count + 1),
+    )
+    .await?;
+    Ok(response)
+}
+
+/// The first result of an earlier request with this key, read from its event.
+/// Amendments with another origin carry no request key and never match.
+async fn replayed_amend(
+    tx: &mut Transaction<'_, Sqlite>,
+    ctx: &Context,
+    request: &RootBudgetAmendRequest,
+) -> Result<Option<RootBudgetAmendResponse>> {
+    let Some(row) = sqlx::query(
+        "SELECT billing_scope,event_kind,details FROM root_budget_events
+         WHERE event_kind IN ('limit_amend','stop_amend')
+           AND json_extract(details,'$.origin')=?
+           AND json_extract(details,'$.namespace')=?
+           AND json_extract(details,'$.actor')=?
+           AND json_extract(details,'$.request_key')=?
+         ORDER BY seq LIMIT 1",
+    )
+    .bind(AMEND_ORIGIN)
+    .bind(ctx.namespace())
+    .bind(ctx.actor())
+    .bind(&request.request_key)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?
+    else {
+        return Ok(None);
+    };
+    let details: String = row.try_get("details").map_err(internal)?;
+    let details: serde_json::Value = serde_json::from_str(&details).map_err(internal)?;
+    if details["request_sha256"].as_str() != Some(request.request_sha256.as_str()) {
+        return Err(Error::Conflict("request_key_payload_mismatch".into()));
+    }
+    let event_kind: String = row.try_get("event_kind").map_err(internal)?;
+    Ok(Some(RootBudgetAmendResponse {
+        billing_scope: row.try_get("billing_scope").map_err(internal)?,
+        total_limit_micros: details["new_total"].as_i64().ok_or(Error::Internal)?,
+        per_call_cap_micros: details["new_per_call_cap"]
+            .as_i64()
+            .ok_or(Error::Internal)?,
+        stopped: event_kind == "stop_amend",
+        limit_amend_count: details["limit_amend_count"]
+            .as_u64()
+            .and_then(|count| u32::try_from(count).ok())
+            .ok_or(Error::Internal)?,
+        replayed: true,
+    }))
+}
+
+/// Every `limit_amend` of the scope, whatever its origin (plan2:RV-132).
+async fn count_limit_amends_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    billing_scope: &str,
+) -> Result<u32> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM root_budget_events
+         WHERE billing_scope=? AND event_kind='limit_amend'",
+    )
+    .bind(billing_scope)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal)?;
+    u32::try_from(count).map_err(internal)
+}
+
+/// Writes one `limit_amend` event with the columns it describes. The caller has
+/// checked the new limits and the amendment count.
+async fn write_limit_amend_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    billing_scope: &str,
+    now: i64,
+    (total, per_call_cap): (i64, i64),
+    details: serde_json::Value,
+) -> Result<()> {
+    insert_event(tx, billing_scope, None, "limit_amend", now, details).await?;
+    sqlx::query(
+        "UPDATE root_budgets SET total_limit_micros=?,per_call_cap_micros=? WHERE billing_scope=?",
+    )
+    .bind(total)
+    .bind(per_call_cap)
+    .bind(billing_scope)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal)?;
+    Ok(())
 }
 
 fn validate_authorization(ctx: &Context, value: &RootBudgetAuthorization) -> Result<Vec<String>> {
