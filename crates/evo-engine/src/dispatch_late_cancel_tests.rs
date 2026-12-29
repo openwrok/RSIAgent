@@ -1449,6 +1449,9 @@ fn running_job(id: &str) -> ManagementJobV2 {
         pending_terminal_state: None,
         optimization: None,
         backup: None,
+        routing_policy_digest: None,
+        routing_model_digest: None,
+        development_control_id: None,
     }
 }
 

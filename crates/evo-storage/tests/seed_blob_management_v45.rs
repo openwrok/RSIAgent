@@ -80,6 +80,9 @@ fn seed_results_are_tied_to_their_own_management_operation() {
             pending_terminal_state: None,
             optimization: None,
             backup: None,
+            routing_policy_digest: None,
+            routing_model_digest: None,
+            development_control_id: None,
         };
         let raw = serde_json::to_string(&job).unwrap();
         assert_eq!(
