@@ -1111,6 +1111,149 @@ impl ReadOnlyTx {
         Ok(plans)
     }
 
+    /// Page report projection rows from `view_report_index` in descending
+    /// `(created_at_ms, seq)` order using row-value keyset pagination
+    /// (`plan2:AM-27`, `plan2:D-69`, `plan2:D-75`, `plan2:H1-03`, `plan2:H1-04`,
+    /// `plan2:H1-06`).
+    pub async fn list_reports(
+        &mut self,
+        kind: Option<&str>,
+        after: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<Vec<ViewReportRow>> {
+        if let Some(kind_val) = kind {
+            validate_report_kind_filter(kind_val)?;
+        }
+        if limit > 101 {
+            return Err(Error::Invalid("view_bound_exceeded".into()));
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = match (kind, after) {
+            (None, None) => sqlx::query(REPORTS_FIRST_SQL)
+                .bind(&self.namespace)
+                .bind(limit as i64)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+            (None, Some((after_ms, after_seq))) => sqlx::query(REPORTS_AFTER_SQL)
+                .bind(&self.namespace)
+                .bind(after_ms)
+                .bind(after_seq)
+                .bind(limit as i64)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+            (Some(kind_val), None) => sqlx::query(REPORTS_KIND_FIRST_SQL)
+                .bind(&self.namespace)
+                .bind(kind_val)
+                .bind(limit as i64)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+            (Some(kind_val), Some((after_ms, after_seq))) => sqlx::query(REPORTS_KIND_AFTER_SQL)
+                .bind(&self.namespace)
+                .bind(kind_val)
+                .bind(after_ms)
+                .bind(after_seq)
+                .bind(limit as i64)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let model_unverified_int: i64 = row.try_get("model_unverified").map_err(internal)?;
+            let model_unverified = match model_unverified_int {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::Internal),
+            };
+            out.push(ViewReportRow {
+                seq: row.try_get("seq").map_err(internal)?,
+                report_id: row.try_get("report_id").map_err(internal)?,
+                report_digest: row.try_get("report_digest").map_err(internal)?,
+                record_kind: row.try_get("record_kind").map_err(internal)?,
+                report_kind: row.try_get("report_kind").map_err(internal)?,
+                verdict: row.try_get("verdict").map_err(internal)?,
+                grader_isolation: row.try_get("grader_isolation").map_err(internal)?,
+                applicable_config_json: row.try_get("applicable_config_json").map_err(internal)?,
+                model_unverified,
+                state: row.try_get("state").map_err(internal)?,
+                created_at_ms: row.try_get("created_at_ms").map_err(internal)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Inspect `EXPLAIN QUERY PLAN` for every SQL statement used by
+    /// `view.reports.list` (`plan2:H1-06`).
+    pub async fn explain_reports_plans(&mut self) -> Result<Vec<(&'static str, String)>> {
+        let mut plans = Vec::with_capacity(5);
+        plans.push((
+            "reports_first",
+            explain_sql(
+                &mut self.tx,
+                REPORTS_FIRST_SQL,
+                &[BindVal::Text(&self.namespace), BindVal::Int(26)],
+            )
+            .await?,
+        ));
+        plans.push((
+            "reports_after",
+            explain_sql(
+                &mut self.tx,
+                REPORTS_AFTER_SQL,
+                &[
+                    BindVal::Text(&self.namespace),
+                    BindVal::Int(1_700_000_000_000),
+                    BindVal::Int(500),
+                    BindVal::Int(26),
+                ],
+            )
+            .await?,
+        ));
+        plans.push((
+            "reports_kind_first",
+            explain_sql(
+                &mut self.tx,
+                REPORTS_KIND_FIRST_SQL,
+                &[
+                    BindVal::Text(&self.namespace),
+                    BindVal::Text("formal"),
+                    BindVal::Int(26),
+                ],
+            )
+            .await?,
+        ));
+        plans.push((
+            "reports_kind_after",
+            explain_sql(
+                &mut self.tx,
+                REPORTS_KIND_AFTER_SQL,
+                &[
+                    BindVal::Text(&self.namespace),
+                    BindVal::Text("formal"),
+                    BindVal::Int(1_700_000_000_000),
+                    BindVal::Int(500),
+                    BindVal::Int(26),
+                ],
+            )
+            .await?,
+        ));
+        plans.push((
+            "reports_has_tombstone",
+            explain_sql(
+                &mut self.tx,
+                CANDIDATES_HAS_TOMBSTONE_SQL,
+                &[BindVal::Text(&self.namespace)],
+            )
+            .await?,
+        ));
+        Ok(plans)
+    }
+
     /// Explicitly roll back and close the read-only transaction without ever committing.
     pub async fn close(self) -> Result<()> {
         self.tx.rollback().await.map_err(internal)
@@ -1173,6 +1316,63 @@ const RELEASES_CHAIN_SCAN_SQL: &str = "SELECT id, body FROM objects WHERE namesp
 fn validate_candidate_state_filter(state: &str) -> Result<()> {
     match state {
         "pending" | "approved" | "rejected" | "superseded" | "revoked" => Ok(()),
+        _ => Err(Error::Invalid("invalid_input".into())),
+    }
+}
+
+/// One report projection row from `view_report_index` (`plan2:AM-27`,
+/// `plan2:D-69`, `plan2:H1-03`, `plan2:H1-04`, `plan2:H1-06`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewReportRow {
+    pub seq: i64,
+    pub report_id: String,
+    pub report_digest: String,
+    pub record_kind: String,
+    pub report_kind: String,
+    pub verdict: String,
+    pub grader_isolation: Option<String>,
+    pub applicable_config_json: String,
+    pub model_unverified: bool,
+    pub state: String,
+    pub created_at_ms: i64,
+}
+
+const REPORTS_FIRST_SQL: &str = concat!(
+    "SELECT seq, report_id, report_digest, record_kind, report_kind, verdict, ",
+    "grader_isolation, applicable_config_json, model_unverified, state, created_at_ms ",
+    "FROM view_report_index ",
+    "WHERE namespace = ?1 ",
+    "ORDER BY created_at_ms DESC, seq DESC ",
+    "LIMIT ?2"
+);
+const REPORTS_AFTER_SQL: &str = concat!(
+    "SELECT seq, report_id, report_digest, record_kind, report_kind, verdict, ",
+    "grader_isolation, applicable_config_json, model_unverified, state, created_at_ms ",
+    "FROM view_report_index ",
+    "WHERE namespace = ?1 AND (created_at_ms, seq) < (?2, ?3) ",
+    "ORDER BY created_at_ms DESC, seq DESC ",
+    "LIMIT ?4"
+);
+const REPORTS_KIND_FIRST_SQL: &str = concat!(
+    "SELECT seq, report_id, report_digest, record_kind, report_kind, verdict, ",
+    "grader_isolation, applicable_config_json, model_unverified, state, created_at_ms ",
+    "FROM view_report_index ",
+    "WHERE namespace = ?1 AND report_kind = ?2 ",
+    "ORDER BY created_at_ms DESC, seq DESC ",
+    "LIMIT ?3"
+);
+const REPORTS_KIND_AFTER_SQL: &str = concat!(
+    "SELECT seq, report_id, report_digest, record_kind, report_kind, verdict, ",
+    "grader_isolation, applicable_config_json, model_unverified, state, created_at_ms ",
+    "FROM view_report_index ",
+    "WHERE namespace = ?1 AND report_kind = ?2 AND (created_at_ms, seq) < (?3, ?4) ",
+    "ORDER BY created_at_ms DESC, seq DESC ",
+    "LIMIT ?5"
+);
+
+fn validate_report_kind_filter(kind: &str) -> Result<()> {
+    match kind {
+        "formal" | "descriptive" => Ok(()),
         _ => Err(Error::Invalid("invalid_input".into())),
     }
 }
