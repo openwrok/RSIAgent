@@ -4,7 +4,7 @@ use evo_core::capacity::{
     CapacityLimits, MAX_CODE_ROUND_PATCH_BYTES, MAX_CODE_ROUNDS, MAX_CODE_THREADS,
 };
 use evo_core::clock::Clock;
-use evo_core::{Context, Error, Role};
+use evo_core::{Context, Error, Role, hash};
 use evo_storage::Store;
 use evo_storage::memory::banks::{
     ArchiveBankRequest, ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind,
@@ -1039,4 +1039,108 @@ async fn a_response_over_the_byte_limit_refuses_the_whole_write() {
     ));
     long.gap_reasons.truncate(500);
     assert_eq!(ingest(&f, &long).await.round_seq, Some(1));
+}
+
+async fn put(f: &Fixture, namespace: &str, kind: &str, id: &str, body: &Value) {
+    let mut session = f.store.session().await.unwrap();
+    session
+        .put(&admin(namespace), kind, id, "admin", body)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+}
+
+/// The id the ingest `ingest_id` gives its candidate `n`.
+fn id_of(f: &Fixture, ingest_id: &str, n: u32) -> String {
+    extracted_record_id(&f.bank, &f.epoch, ingest_id, &signal(n)).unwrap()
+}
+
+fn trusted_run(id: &str) -> Value {
+    let body = b"trusted body".to_vec();
+    let digest = hash(&body);
+    json!({
+        "schema_version": "rsia.optimization.source.v1",
+        "record": {
+            "id": id, "body": body, "parent_family": "family", "task_origin": "trusted_run",
+            "execution_attestation": "trusted_host", "purpose": "development",
+        },
+        "trace": {"run_id": id, "parent_family": "family", "source_digest": digest,
+            "purpose": "development", "outcome": "success", "diagnosis": null,
+            "excerpt": "trusted", "seed": 1},
+        "excerpt_start": 0, "excerpt_end": 7,
+    })
+}
+
+fn import_source(id: &str) -> Value {
+    json!({
+        "schema_version": "rsia.e16.import_source.v1", "id": id, "namespace": "n",
+        "owner_actor": "admin", "request_key": "request", "input_digest": hash(b"input"),
+        "created_at": 1, "updated_at": 1, "source_refs": [], "revoke_watermark": 0,
+        "payload": {"raw_blob_digest": null, "status": "prepared"},
+    })
+}
+
+async fn conflict(f: &Fixture, input: &IngestInput, what: &str) {
+    let error = store_error(f, &host("n"), input).await;
+    let Error::Conflict(message) = &error else {
+        panic!("{what}: {error}");
+    };
+    assert!(!message.contains("secretive"), "{what}: {message}");
+}
+
+#[tokio::test]
+async fn a_record_id_taken_by_another_source_refuses_the_whole_write() {
+    type Body = fn(&str) -> Value;
+    for (kind, body) in [
+        ("run", trusted_run as Body),
+        ("artifact", import_source as Body),
+    ] {
+        let f = fixture().await;
+        // The second candidate is taken: the first must not be written either.
+        let id = id_of(&f, "i1", 2);
+        put(&f, "n", kind, &id, &body(&id)).await;
+        let facts = vec![candidate(1, "secretive one"), candidate(2, "secretive two")];
+        conflict(&f, &input(&f, "i1", facts), kind).await;
+    }
+}
+
+#[tokio::test]
+async fn a_tombstone_of_any_shape_refuses_the_record_under_its_id() {
+    for body in [
+        json!({"source_kind": "run"}),
+        json!({"source_kind": "artifact"}),
+        json!({"source_kind": "memory_record"}),
+        json!({}),
+        json!("unreadable"),
+    ] {
+        let f = fixture().await;
+        put(&f, "n", "tombstone", &id_of(&f, "i1", 1), &body).await;
+        let facts = vec![candidate(1, "secretive")];
+        conflict(&f, &input(&f, "i1", facts), &body.to_string()).await;
+    }
+}
+
+#[tokio::test]
+async fn an_unregistered_row_or_another_namespace_takes_no_record_id() {
+    let f = fixture().await;
+    let id = id_of(&f, "i1", 1);
+    put(&f, "n", "run", &id, &json!({})).await;
+    put(&f, "n", "artifact", &id, &json!({})).await;
+    put(&f, "other", "tombstone", &id, &json!({})).await;
+    let response = ingest(&f, &input(&f, "i1", vec![candidate(1, "fact")])).await;
+    assert_eq!(response.records[0].record_id, id);
+}
+
+#[tokio::test]
+async fn a_replay_answers_the_first_response_after_a_tombstone_of_its_record() {
+    let f = fixture().await;
+    let done = input(&f, "i1", vec![candidate(1, "fact")]);
+    let first = ingest(&f, &done).await;
+    let id = &first.records[0].record_id;
+    put(&f, "n", "tombstone", id, &json!({})).await;
+    let before = state(&f).await;
+    let replay = ingest(&f, &done).await;
+    assert!(replay.replayed);
+    assert_eq!(replay.records, first.records);
+    assert_eq!(state(&f).await, before);
 }

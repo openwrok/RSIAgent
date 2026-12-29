@@ -8,9 +8,10 @@ use super::banks::{CountDelta, DiffOp, MemoryBank, admit};
 use super::error::MemoryError;
 use super::ids::{content_sha256, extracted_record_id, lineage_id, thread_id};
 use super::tokens::memory_tokens_v1;
-use crate::revocation::MAX_UPSTREAM_CLOSURE_NODES;
+use crate::revocation::{MAX_UPSTREAM_CLOSURE_NODES, registered_source_in_tx};
 use crate::{CLOSURE_FROM_ROOTS, Session, internal};
 use evo_core::capacity::{MAX_CODE_ROUND_PATCH_BYTES, MAX_CODE_ROUNDS, MemoryLimit};
+use evo_core::evidence::RevocableSourceKind;
 use evo_core::{Context, Error, Result, Role, identifier};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -416,6 +417,37 @@ impl Session {
         }
     }
 
+    /// A revocation tombstone is keyed by id alone: no record is written under
+    /// the id of a tombstone, readable or not, or of another registered source
+    /// (plan2:D-104).
+    async fn require_untaken_record_id(&mut self, ctx: &Context, id: &str) -> Result<()> {
+        let taken = |by: &str| {
+            Error::Conflict(format!(
+                "memory record {id} cannot be written: {by} already has this id"
+            ))
+        };
+        let tombstone: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM objects WHERE namespace=? AND kind='tombstone' AND id=?)",
+        )
+        .bind(ctx.namespace())
+        .bind(id)
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        if tombstone {
+            return Err(taken("a revocation tombstone"));
+        }
+        for kind in [
+            RevocableSourceKind::TrustedRun,
+            RevocableSourceKind::ImportSource,
+        ] {
+            if registered_source_in_tx(&mut self.tx, ctx.namespace(), kind, id).await? {
+                return Err(taken("a registered source"));
+            }
+        }
+        Ok(())
+    }
+
     async fn active_version(
         &mut self,
         bank_id: &str,
@@ -510,13 +542,11 @@ impl Session {
             {
                 return Err(MemoryError::refused("memory_closure_limit"));
             }
+            let record_id =
+                extracted_record_id(&bank.bank_id, &bank.bank_epoch_id, &input.ingest_id, signal)?;
+            self.require_untaken_record_id(ctx, &record_id).await?;
             planned.push(Planned {
-                record_id: extracted_record_id(
-                    &bank.bank_id,
-                    &bank.bank_epoch_id,
-                    &input.ingest_id,
-                    signal,
-                )?,
+                record_id,
                 lineage_id: lineage,
                 candidate,
                 own_details,
