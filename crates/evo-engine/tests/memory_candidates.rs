@@ -5,7 +5,7 @@ use evo_engine::memory_extract::lines::{LineClass, structured};
 use evo_engine::memory_extract::prepare::{DiffInput, TraceEvent};
 use evo_storage::memory::signal::SignalFamily;
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn class(line: &str) -> Option<LineClass> {
     structured(line).unwrap().lines.first().map(|l| l.class)
@@ -836,4 +836,185 @@ fn a_secret_in_a_path_left_out_of_a_summary_still_drops_the_candidate() {
     let got = trace.extract();
     assert!(got.candidates.is_empty(), "{got:?}");
     assert_eq!(got.gap_reasons, ["output_tripwire:github_token"]);
+}
+
+fn call(at: u64, id: &str, command: Value) -> TraceEvent {
+    event(
+        json!({"event_index": at, "kind": "tool_call", "tool_class": "exec",
+        "call_id": id, "command": command}),
+    )
+}
+
+fn result(at: u64, id: &str, command: Value, outcome: &str, output: &str) -> TraceEvent {
+    event(
+        json!({"event_index": at, "kind": "tool_result", "tool_class": "exec",
+        "call_id": id, "command": command, "outcome": outcome, "exit_code": 1,
+        "content": output}),
+    )
+}
+
+/// The least of three runs.
+fn timed(events: &[TraceEvent]) -> (Duration, Extraction) {
+    (0..3)
+        .map(|_| {
+            let start = Instant::now();
+            let got = extract(events, None).unwrap();
+            (start.elapsed(), got)
+        })
+        .min_by_key(|(took, _)| *took)
+        .unwrap()
+}
+
+#[test]
+fn many_results_of_one_call_cost_its_command_once() {
+    let command = format!("make{}", " ab cd".repeat(80_000));
+    // Failing and succeeding in turn with a change between, so that each pair
+    // is a fix.
+    let events = |results: u64| {
+        let mut events = vec![call(0, "a", json!(command))];
+        for i in 0..results {
+            events.push(event(
+                json!({"event_index": i * 2 + 1, "kind": "file_change",
+                "tool_class": "edit", "path": "a.c"}),
+            ));
+            let outcome = if i % 2 == 0 { "error" } else { "ok" };
+            events.push(result(i * 2 + 2, "a", Value::Null, outcome, "error: x"));
+        }
+        events
+    };
+    let (one, _) = timed(&events(1));
+    let (many, got) = timed(&events(1_000));
+    assert!(many < one * 5, "{one:?} {many:?}");
+    assert_eq!(got.candidates.len(), 2, "{:?}", got.gap_reasons);
+}
+
+#[test]
+fn a_result_of_a_shared_call_is_still_judged_by_its_own_command() {
+    let subjects = |events: &[TraceEvent]| -> Vec<String> {
+        let got = extract(events, None).unwrap();
+        got.candidates
+            .iter()
+            .map(|c| c.signal.subject().to_owned())
+            .collect()
+    };
+    // The call passes, the first result's own command reads a file.
+    let events = [
+        call(0, "a", json!("make")),
+        result(1, "a", json!("cat x"), "error", "error: first"),
+        result(2, "a", Value::Null, "ok", "error: second"),
+    ];
+    let got = extract(&events, None).unwrap();
+    assert_eq!(summaries(&got), ["command: make -> exit 1"]);
+    assert_eq!(got.candidates[0].basis_event_index, 2);
+    // A call without a command: each result names its own.
+    let events = [
+        call(0, "a", Value::Null),
+        result(1, "a", json!("make one"), "ok", ""),
+        result(2, "a", json!("cat x"), "ok", ""),
+        result(3, "a", json!("make two"), "ok", ""),
+    ];
+    let mut got = subjects(&events);
+    got.sort();
+    assert_eq!(got, ["make one", "make two"]);
+    // A later call of the same id replaces what was known of the earlier one.
+    let events = [
+        call(0, "a", json!("cat x")),
+        result(1, "a", Value::Null, "ok", ""),
+        call(2, "a", json!("make")),
+        result(3, "a", Value::Null, "ok", ""),
+        call(4, "a", json!("cat y")),
+        result(5, "a", Value::Null, "ok", ""),
+    ];
+    assert_eq!(subjects(&events), ["make"]);
+}
+
+#[test]
+fn many_fixes_over_many_changes_stay_near_linear() {
+    // `fixes` commands fail, `changes` files change, then each succeeds.
+    let events = |fixes: u64, changes: u64| {
+        let mut events = Vec::new();
+        let mut at = 0;
+        let mut run = |events: &mut Vec<TraceEvent>, i: u64, outcome: &str| {
+            let id = format!("{outcome}{i}");
+            events.push(call(at, &id, json!(format!("make {i}"))));
+            events.push(result(at + 1, &id, Value::Null, outcome, "error: x"));
+            at += 2;
+        };
+        for i in 0..fixes {
+            run(&mut events, i, "error");
+        }
+        for i in 0..changes {
+            // Between the failures above and the successes below.
+            events.push(event(
+                json!({"event_index": fixes * 2, "kind": "file_change",
+                "tool_class": "edit", "path": format!("p{i}.c")}),
+            ));
+        }
+        at = fixes * 2 + 1;
+        let mut run = |events: &mut Vec<TraceEvent>, i: u64| {
+            let id = format!("ok{i}");
+            events.push(call(at, &id, json!(format!("make {i}"))));
+            events.push(result(at + 1, &id, Value::Null, "ok", ""));
+            at += 2;
+        };
+        for i in 0..fixes {
+            run(&mut events, i);
+        }
+        events
+    };
+    let (small, _) = timed(&events(200, 4_000));
+    let (large, got) = timed(&events(800, 16_000));
+    assert!(large < small * 8, "{small:?} {large:?}");
+    assert_eq!(
+        summaries(&got)[0],
+        "fix: make 0 | was: error: x | changed: p0.c, p1.c, p2.c"
+    );
+}
+
+#[test]
+fn overlapping_windows_name_the_changes_of_their_own_fix() {
+    let mut trace = Trace::default();
+    trace.run_at(1, "a", "error", json!(1), "error: x");
+    trace.change(2, "one.c");
+    trace.change(3, "two.c");
+    trace.run_at(4, "b", "error", json!(1), "error: x");
+    trace.change(5, "one.c");
+    trace.run_at(6, "a", "ok", Value::Null, "");
+    trace.change(7, "three.c");
+    trace.change(8, "two.c");
+    trace.change(9, "four.c");
+    trace.change(10, "five.c");
+    trace.run_at(11, "b", "ok", Value::Null, "");
+    for path in ["five.c", "four.c", "one.c", "three.c", "two.c"] {
+        trace.section(path);
+    }
+    let got = trace.extract();
+    let fixes: Vec<&Candidate> = got
+        .candidates
+        .iter()
+        .filter(|c| c.family == SignalFamily::Fix)
+        .collect();
+    assert_eq!(
+        fixes
+            .iter()
+            .map(|c| c.narrative_summary.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "fix: a | was: error: x | changed: two.c, one.c",
+            "fix: b | was: error: x | changed: one.c, three.c, two.c",
+        ]
+    );
+    let patched = |c: &Candidate| -> Vec<String> {
+        c.own_details
+            .as_deref()
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("+++ b/").map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(patched(fixes[0]), ["two.c", "one.c"]);
+    assert_eq!(
+        patched(fixes[1]),
+        ["one.c", "three.c", "two.c", "four.c", "five.c"]
+    );
 }

@@ -1,6 +1,7 @@
 //! Which prepared events may be a source of memory (plan2:AM-11, plan2:D-64):
 //! results of commands and edits, never what a model or a person said.
 use super::prepare::{EventKind, ToolClass, TraceEvent};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 /// Their output is the text of a file or a page (an initial list).
@@ -21,8 +22,9 @@ pub struct Gated {
 pub fn gate(events: &[TraceEvent]) -> Gated {
     let mut ordered: Vec<&TraceEvent> = events.iter().collect();
     ordered.sort_by_key(|event| event.event_index);
-    // The latest call of each id seen so far.
-    let mut calls: BTreeMap<&str, &TraceEvent> = BTreeMap::new();
+    // The latest call of each id seen so far, and whether its command reads
+    // verbatim: judged once, however many results it has.
+    let mut calls: BTreeMap<&str, (&TraceEvent, OnceCell<bool>)> = BTreeMap::new();
     let mut out = Gated {
         passed_event_indexes: Vec::new(),
         gap_reasons: Vec::new(),
@@ -33,7 +35,7 @@ pub fn gate(events: &[TraceEvent]) -> Gated {
             EventKind::Message => false,
             EventKind::ToolCall => {
                 if let Some(id) = event.call_id.as_deref() {
-                    calls.insert(id, event);
+                    calls.insert(id, (event, OnceCell::new()));
                 }
                 false
             }
@@ -43,14 +45,14 @@ pub fn gate(events: &[TraceEvent]) -> Gated {
                     .call_id
                     .as_deref()
                     .and_then(|id| calls.get(id))
-                    .filter(|call| call.event_index < event.event_index);
+                    .filter(|(call, _)| call.event_index < event.event_index);
                 match call {
                     None => {
                         out.gap_reasons
                             .push(format!("orphan_tool_result:{}", event.event_index));
                         false
                     }
-                    Some(call) => edit_or_exec && result_passes(event, call),
+                    Some((call, verbatim)) => edit_or_exec && result_passes(event, call, verbatim),
                 }
             }
         };
@@ -61,18 +63,16 @@ pub fn gate(events: &[TraceEvent]) -> Gated {
     out
 }
 
-fn result_passes(result: &TraceEvent, call: &TraceEvent) -> bool {
+fn result_passes(result: &TraceEvent, call: &TraceEvent, verbatim: &OnceCell<bool>) -> bool {
     let exec = |event: &TraceEvent| event.tool_class == Some(ToolClass::Exec);
     if !exec(result) && !exec(call) {
         return true;
     }
     // An exec whose program is unknown cannot be shown to be outside the list.
-    let mut commands = [&call.command, &result.command]
-        .into_iter()
-        .filter_map(|command| command.as_deref())
-        .peekable();
-    commands.peek().is_some()
-        && commands.all(|command| !reads_verbatim(command, 0))
+    let of_call = |command| *verbatim.get_or_init(|| reads_verbatim(command, 0));
+    (call.command.is_some() || result.command.is_some())
+        && !call.command.as_deref().is_some_and(of_call)
+        && !(result.command.as_deref()).is_some_and(|command| reads_verbatim(command, 0))
         && result.outcome.is_some()
         && !only_questions(result.content.as_deref().unwrap_or(""))
 }
