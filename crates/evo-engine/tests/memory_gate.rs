@@ -869,3 +869,17 @@ fn the_reading_of_a_flat_command_is_counted() {
     bounded(&format!("env -S {}", "-S ".repeat(1 << 19)));
     bounded(&format!("{} make", "sh -c ".repeat(1 << 18)));
 }
+
+#[test]
+fn a_device_argument_writes_past_the_file() {
+    for command in [
+        "find . -fprint /dev/stderr > f",
+        "git diff --output=/dev/stderr > f",
+        "cat x -o /proc/self/fd/2 > f",
+        "ls /dev/shm > f",
+    ] {
+        assert!(!passes(command), "{command:?}");
+    }
+    assert!(passes("find . -fprint /dev/null > f"));
+    assert!(passes("git diff --output=patch > f"));
+}

@@ -1,12 +1,11 @@
 //! Structured lines and the three candidate families of memory extraction
 //! (plan2:AM-11, plan2:D-64, plan2:RV-69, plan2:D-121, plan2:A1-05).
-use evo_engine::memory_extract::candidates::{Candidate, Extraction, extract};
+use evo_engine::memory_extract::candidates::{Candidate, Extraction, extract, work_done};
 use evo_engine::memory_extract::gate::gate;
 use evo_engine::memory_extract::lines::{LineClass, structured};
 use evo_engine::memory_extract::prepare::{DiffInput, TraceEvent};
 use evo_storage::memory::signal::SignalFamily;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
 
 fn class(line: &str) -> Option<LineClass> {
     structured(line).unwrap().lines.first().map(|l| l.class)
@@ -613,9 +612,17 @@ fn a_large_input_stays_near_linear() {
         trace.run_at(i, &format!("run {i}"), "ok", json!(0), "");
     }
     assert!(output.len() * 30 > 2 << 20);
-    let start = Instant::now();
+    fn texts(e: &TraceEvent) -> [&Option<String>; 3] {
+        [&e.command, &e.content, &e.path]
+    }
+    let input: usize = (trace.events.iter().flat_map(texts).flatten())
+        .map(String::len)
+        .sum::<usize>()
+        + trace.diff.len();
+    let before = work_done();
     let got = trace.extract();
-    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    let work = work_done() - before;
+    assert!(work < 2 * input as u64, "{work} of {input}");
     assert_eq!(got.candidates.len(), 16);
 }
 
@@ -867,16 +874,11 @@ fn result(at: u64, id: &str, command: Value, outcome: &str, output: &str) -> Tra
     )
 }
 
-/// The least of three runs.
-fn timed(events: &[TraceEvent]) -> (Duration, Extraction) {
-    (0..3)
-        .map(|_| {
-            let start = Instant::now();
-            let got = extract(events, None).unwrap();
-            (start.elapsed(), got)
-        })
-        .min_by_key(|(took, _)| *took)
-        .unwrap()
+/// With the work it took.
+fn worked(events: &[TraceEvent]) -> (u64, Extraction) {
+    let before = work_done();
+    let got = extract(events, None).unwrap();
+    (work_done() - before, got)
 }
 
 #[test]
@@ -896,9 +898,9 @@ fn many_results_of_one_call_cost_its_command_once() {
         }
         events
     };
-    let (one, _) = timed(&events(1));
-    let (many, got) = timed(&events(1_000));
-    assert!(many < one * 5, "{one:?} {many:?}");
+    let (one, _) = worked(&events(1));
+    let (many, got) = worked(&events(1_000));
+    assert!(many < one * 2, "{one} {many}");
     assert_eq!(got.candidates.len(), 2, "{:?}", got.gap_reasons);
 }
 
@@ -977,9 +979,9 @@ fn many_fixes_over_many_changes_stay_near_linear() {
         events
     };
     for path in ["p", "hidden_tests/p"] {
-        let (small, _) = timed(&events(200, 4_000, path));
-        let (large, got) = timed(&events(800, 16_000, path));
-        assert!(large < small * 8, "{small:?} {large:?}");
+        let (small, _) = worked(&events(200, 4_000, path));
+        let (large, got) = worked(&events(800, 16_000, path));
+        assert!(large < small * 8, "{small} {large}");
         if path == "p" {
             assert_eq!(
                 summaries(&got)[0],
@@ -1716,4 +1718,25 @@ fn every_other_way_to_change_a_file_is_read_strictly() {
         let details = got.candidates[0].own_details.clone().unwrap();
         assert!(!details.contains('\r'), "{details:?}");
     }
+}
+
+#[test]
+fn a_hit_on_the_whole_command_drops_the_candidate() {
+    // Cleaning joins the token, in an assignment the subject leaves out.
+    let command = format!("T=gh\u{1}p_{} make", "a1B2".repeat(10));
+    let mut trace = Trace::default();
+    trace.run_at(1, &command, "ok", json!(0), "");
+    let got = trace.extract();
+    assert!(got.candidates.is_empty(), "{got:?}");
+    assert_eq!(got.gap_reasons, ["output_tripwire:github_token"]);
+}
+
+/// A changed byte of the rule file is a change of the schema.
+#[test]
+fn the_rule_file_is_the_reviewed_one() {
+    let bytes = include_bytes!("../../../governance/memory-extractor.toml");
+    assert_eq!(
+        evo_core::hash(bytes),
+        "93b55214674a0fedf0c4736e9d1822909604c44a183b2b99100679459a0e54dc"
+    );
 }

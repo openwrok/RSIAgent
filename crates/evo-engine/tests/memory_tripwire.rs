@@ -1052,3 +1052,76 @@ fn a_merged_range_reaches_the_furthest_end_of_its_hits() {
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0].range, 6..text.len());
 }
+
+#[test]
+fn the_rule_file_is_the_reviewed_one() {
+    let bytes = include_bytes!("../../../governance/memory-tripwire.toml");
+    assert_eq!(
+        evo_core::hash(bytes),
+        "d421af619a505d599934eada43a68dd5fb3199212d77c2c88eea523792ad2229"
+    );
+}
+
+/// The earlier of two rules names a hit both make, and is the reason given for
+/// a path holding both.
+#[test]
+fn the_order_of_the_rules_holds() {
+    let ids: Vec<&str> = rules()
+        .unwrap()
+        .iter()
+        .map(|r| r.rule_id.as_str())
+        .collect();
+    let at = |id: &str| ids.iter().position(|other| *other == id).unwrap();
+    for (first, second) in [
+        ("rubric_f2p", "rubric_p2p"),
+        ("secret_option_double_quoted", "secret_option_single_quoted"),
+        ("secret_option_single_quoted", "secret_option_unquoted"),
+        ("jwt", "authorization_header"),
+    ] {
+        assert!(at(first) < at(second), "{first} {second}");
+    }
+    let part = |n| format!("ey{}{}", "J", random(n));
+    let text = format!("Authorization: Bearer {}.{}.x", part(10), part(20));
+    let hits = detect(&text).unwrap();
+    assert_eq!((hits.len(), hits[0].rule_id), (1, "jwt"), "{text}");
+}
+
+/// A value of 2.5 bits a byte is at the threshold of these rules, and one just
+/// under it is no hit.
+#[test]
+fn the_entropy_threshold_is_two_and_a_half_bits() {
+    let forms = [
+        ("assignment_double_quoted", "token = \"", "\""),
+        ("assignment_single_quoted", "token = '", "'"),
+        ("assignment_wrapped_quoted", "token = Some(\"", "\")"),
+        ("assignment_backtick_quoted", "token = `", "`"),
+        ("assignment_env_default", "getenv(\"A_TOKEN\", \"", "\")"),
+        ("assignment_env", "API_KEY=", ""),
+        ("assignment_unquoted", "token: ", ""),
+    ];
+    // Two bytes twice and four once: 2.5. One three times and five once: 2.41.
+    for (rule, before, after) in forms {
+        let hits = detect(&format!("{before}aa11bcde{after}")).unwrap();
+        assert_eq!(hits.first().map(|h| h.rule_id), Some(rule), "{rule}");
+        let under = format!("{before}aaa1bcde{after}");
+        assert_eq!(detect(&under).unwrap(), [], "{rule}");
+    }
+    let url = |value: &str| detect(&format!("postgres://u:{value}@db")).unwrap();
+    assert_eq!(url("aa//1bcd")[0].rule_id, "url_password_delimited");
+    assert_eq!(url("aaa/1bcd"), []);
+    // The same shares of 64 bytes; under: one byte moved between the two most.
+    let hook = |a: usize| {
+        let value = format!(
+            "T{}/{}{}{}{}{}",
+            "A".repeat(a),
+            "B".repeat(32 - a),
+            "C".repeat(8),
+            "D".repeat(8),
+            "T".repeat(7),
+            "/".repeat(7)
+        );
+        detect(&format!("hooks.slack.com/services/{value}")).unwrap()
+    };
+    assert_eq!(hook(16)[0].rule_id, "slack_webhook");
+    assert_eq!(hook(17), []);
+}

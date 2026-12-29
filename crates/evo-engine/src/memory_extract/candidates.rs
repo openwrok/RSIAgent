@@ -9,7 +9,7 @@ use super::prepare::{DiffInput, EventKind, Outcome, Prepared, ToolClass, TraceEv
 use super::tripwire::{Class, Rule, detect, rules};
 use evo_core::Result;
 use evo_storage::memory::signal::{MemorySignal, SignalFamily, clean, normalize_path};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -22,6 +22,19 @@ const PATCH_PREFIX_MAX_BYTES: usize = 2000;
 const CHANGED_PATHS_MAX: usize = 3;
 const HUNKS_MAX: usize = 3;
 const SECTION_START: &str = "diff --git ";
+
+thread_local!(static WORK: Cell<u64> = const { Cell::new(0) });
+
+/// Bytes read and changes walked by extraction on this thread. For tests, which
+/// bound the work of an input rather than the time it takes.
+#[doc(hidden)]
+pub fn work_done() -> u64 {
+    WORK.get()
+}
+
+fn work(steps: usize) {
+    WORK.set(WORK.get() + steps as u64);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
@@ -47,6 +60,7 @@ pub struct Extraction {
 pub fn extract(events: &[TraceEvent], diff: Option<DiffInput<'_>>) -> Result<Extraction> {
     let prepared = prepare(events, diff)?;
     let gated = gate(&prepared.events);
+    work(gated.bytes_read as usize);
     let mut gap_reasons = prepared.gap_reasons.clone();
     gap_reasons.extend(gated.gap_reasons);
     let mut hidden = Hidden::new()?;
@@ -79,6 +93,7 @@ struct Command {
 
 impl Command {
     fn new(raw: &str) -> Option<Rc<Self>> {
+        work(raw.len());
         let subject = MemorySignal::command(raw)?.subject().to_owned();
         let text = clean(raw);
         Some(Rc::new(Self {
@@ -94,6 +109,7 @@ impl Command {
         if let Some(hit) = self.hit.get() {
             return Ok(*hit);
         }
+        work(self.text.len());
         let hit = detect(&self.text)?.first().map(|hit| hit.rule_id);
         Ok(*self.hit.get_or_init(|| hit))
     }
@@ -233,7 +249,11 @@ fn observed(
                 command,
                 failed: outcome == Outcome::Error,
                 exit_code: event.exit_code,
-                output: structured(event.content.as_deref().unwrap_or(""))?,
+                output: {
+                    let content = event.content.as_deref().unwrap_or("");
+                    work(content.len());
+                    structured(content)?
+                },
             });
         } else if event.outcome != Some(Outcome::Error) {
             // A failed edit changed nothing.
@@ -302,6 +322,7 @@ struct LastChanges<'a> {
 impl<'a> LastChanges<'a> {
     fn advance(&mut self, changes: &'a [Change], to: usize, sections: &Sections<'_>) {
         for (at, change) in changes.iter().enumerate().take(to).skip(self.next) {
+            work(1);
             if let Some(rule) = change.file.taken {
                 self.taken.insert(rule, at);
                 continue;
@@ -380,7 +401,10 @@ fn command_and_fix(
             if from < to {
                 latest.advance(changes, to, sections);
                 // Of the paths changed between, in the order of their last change.
-                let path = |&at: &usize| changes[at].file.path.as_deref();
+                let path = |&at: &usize| {
+                    work(1);
+                    changes[at].file.path.as_deref()
+                };
                 let paths = latest.all.range(from..).filter_map(path);
                 let patched = latest.patched.range(from..).filter_map(path);
                 let taken = latest.first_taken(from).map(rule_id).transpose()?.flatten();
@@ -493,6 +517,7 @@ fn path_drafts(changes: &[Change], sections: &Sections<'_>, drafts: &mut Vec<Dra
         let (Some(parts), Some(signal)) = (sections.get(path), MemorySignal::path(path)) else {
             continue;
         };
+        parts.iter().for_each(|part| work(part.len()));
         let hunks: Vec<&str> = parts
             .iter()
             .flat_map(|part| part.lines())
@@ -544,6 +569,7 @@ fn priority(candidate: &Candidate) -> u8 {
 fn select(drafts: Vec<Draft>, gap_reasons: &mut Vec<String>) -> Result<Vec<Candidate>> {
     let mut latest: BTreeMap<String, Draft> = BTreeMap::new();
     for mut draft in drafts {
+        work(draft.whole.len());
         // The cut of a summary could shorten a match below what a rule needs.
         draft.hit = draft
             .hit
@@ -590,6 +616,7 @@ fn select(drafts: Vec<Draft>, gap_reasons: &mut Vec<String>) -> Result<Vec<Candi
         .into_iter()
         .flatten()
         {
+            work(text.len());
             rule = rule.or(detect(text)?.first().map(|hit| hit.rule_id));
         }
         if let Some(rule) = withheld.or(rule).or(hit) {
@@ -626,6 +653,7 @@ fn sections<'a>(diff: &'a str, hidden: &mut Hidden) -> (Sections<'a>, Option<usi
         let rules = marked.filter_map(|line| hidden.replaced(line));
         graded = rules.chain(graded).min();
     };
+    work(diff.len());
     note(hidden, &diff[..starts[0]]);
     for pair in starts.windows(2) {
         let section = &diff[pair[0]..pair[1]];
