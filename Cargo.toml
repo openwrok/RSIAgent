@@ -34,6 +34,12 @@ tempfile = "3"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+# About 240 test programs are linked, and nine tenths of each was full debug information:
+# some 50 GB in one CI run. Line tables keep file and line in every backtrace; the code
+# itself does not change.
+[profile.dev]
+debug = "line-tables-only"
+
 # Tests hash, parse and store the same records many times. Only third-party code is
 # optimized: this workspace's own crates keep the plain dev profile, and debug
 # assertions and overflow checks stay on everywhere.
