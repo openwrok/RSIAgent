@@ -35,12 +35,18 @@ async fn receipt() -> (tempfile::TempDir, SqliteConnection) {
     (dir, conn)
 }
 
-async fn item(conn: &mut SqliteConnection, bank: &str, record: &str) -> Result<(), String> {
+async fn item(
+    conn: &mut SqliteConnection,
+    bank: &str,
+    rank: i64,
+    record: &str,
+) -> Result<(), String> {
     sqlx::query(
         "INSERT INTO memory_recall_receipt_items(receipt_id,bank_id,role,rank,record_id)
-         VALUES('receipt',?,'offered',1,?)",
+         VALUES('receipt',?,'offered',?,?)",
     )
     .bind(bank)
+    .bind(rank)
     .bind(record)
     .execute(conn)
     .await
@@ -53,11 +59,48 @@ async fn item(conn: &mut SqliteConnection, bank: &str, record: &str) -> Result<(
 #[tokio::test]
 async fn a_receipt_rank_cannot_be_used_again_under_another_bank() {
     let (_dir, mut conn) = receipt().await;
-    item(&mut conn, "one", "record-one").await.unwrap();
-    let error = item(&mut conn, "two", "record-two").await.unwrap_err();
+    item(&mut conn, "one", 1, "record-one").await.unwrap();
+    let error = item(&mut conn, "two", 1, "record-two").await.unwrap_err();
     assert!(error.contains("FOREIGN KEY constraint failed"), "{error}");
-    let error = item(&mut conn, "one", "record-one").await.unwrap_err();
-    assert!(error.contains("UNIQUE constraint failed"), "{error}");
+}
+
+#[tokio::test]
+async fn a_receipt_has_one_item_for_a_rank_and_one_for_a_record() {
+    let (_dir, mut conn) = receipt().await;
+    sqlx::query(
+        "INSERT INTO memory_records(record_id,bank_id,lineage_id,signal_sha256,scope_id,kind,state,
+             narrative_summary,content_sha256,run_id,commit_seq,created_at_ms)
+         SELECT 'other',bank_id,'other line',printf('%064d',1),scope_id,kind,state,
+             narrative_summary,content_sha256,run_id,2,created_at_ms
+         FROM memory_records WHERE record_id='record-one'",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    item(&mut conn, "one", 1, "record-one").await.unwrap();
+    for (rank, record, columns) in [
+        (
+            1,
+            "other",
+            ["receipt_id", "bank_id", "role", "rank"].as_slice(),
+        ),
+        (
+            2,
+            "record-one",
+            ["receipt_id", "role", "record_id"].as_slice(),
+        ),
+    ] {
+        let error = item(&mut conn, "one", rank, record).await.unwrap_err();
+        let named: Vec<String> = columns
+            .iter()
+            .map(|column| format!("memory_recall_receipt_items.{column}"))
+            .collect();
+        assert!(
+            error.contains(&format!("UNIQUE constraint failed: {}", named.join(", "))),
+            "{error}"
+        );
+    }
+    item(&mut conn, "one", 2, "other").await.unwrap();
 }
 
 /// Deleting a receipt looks its items up by receipt and bank. The bank alone
@@ -80,11 +123,18 @@ async fn items_of_a_receipt_are_found_by_the_receipt() {
     );
 }
 
-/// Words a draft uses for work that is still open.
-fn open_notes(sql: &str) -> Vec<&str> {
-    sql.lines()
-        .filter(|line| line.contains("--"))
-        .filter(|line| line.contains("not frozen") || line.contains("before the migration is"))
+/// The words a draft uses for work that is still open. A note may run over
+/// several lines, so the comments are read as one text.
+fn open_notes(sql: &str) -> Vec<&'static str> {
+    let comments: Vec<&str> = sql
+        .lines()
+        .filter_map(|line| line.split_once("--"))
+        .flat_map(|(_, note)| note.split_whitespace())
+        .collect();
+    let text = comments.join(" ").to_lowercase();
+    ["not frozen", "before the migration is"]
+        .into_iter()
+        .filter(|words| text.contains(words))
         .collect()
 }
 
@@ -95,7 +145,7 @@ fn a_frozen_schema_has_no_open_notes() {
         1
     );
     assert_eq!(
-        open_notes("-- x must be added before the migration is frozen.").len(),
+        open_notes("-- x must be added before\n--  the migration is frozen.").len(),
         1
     );
     for sql in DRAFTS {
