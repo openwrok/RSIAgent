@@ -150,6 +150,15 @@ impl HostService {
         let operation = config.operation(&request);
         // Held until this function returns on any path.
         let _inflight = self.begin_inflight_prepare()?;
+        let run_id = stable_id(
+            "run",
+            &[
+                caller.namespace(),
+                caller.actor(),
+                config.run_component(),
+                &request.request_key,
+            ],
+        );
         {
             let mut session = self.store.session().await?;
             if let Some(existing) = session
@@ -183,18 +192,10 @@ impl HostService {
             // refuse here, before the run snapshot is frozen, so a refused
             // prepare writes nothing at all.
             self.admit_new_run(&mut session).await?;
+            refuse_trusted_run_id(&mut session, caller, &run_id).await?;
             session.commit().await?;
         }
 
-        let run_id = stable_id(
-            "run",
-            &[
-                caller.namespace(),
-                caller.actor(),
-                config.run_component(),
-                &request.request_key,
-            ],
-        );
         let snapshot = match config.original {
             PrepareConfigOriginal::Complete(c) => {
                 ReleaseStore::prepare_complete_run(
@@ -305,6 +306,8 @@ impl HostService {
             // bound does not see them: re-admit in the session that inserts
             // the run, which is the authoritative count-then-insert.
             self.admit_new_run(&mut session).await?;
+            // Likewise: a trace may have been stored since the first check.
+            refuse_trusted_run_id(&mut session, caller, &run_id).await?;
             session
                 .put(
                     caller,
@@ -1021,6 +1024,25 @@ impl OwnedRecord for Improvement {
     fn owner(&self) -> &str {
         &self.owner
     }
+}
+
+/// A service run and a trusted run are both revocation sources, whose tombstone
+/// is keyed by id alone: never create the second one under an id (plan2:D-104).
+async fn refuse_trusted_run_id(session: &mut Session, caller: &Context, id: &str) -> Result<()> {
+    if session
+        .registered_revocable_source(
+            caller,
+            evo_core::evidence::RevocableSourceKind::TrustedRun,
+            id,
+        )
+        .await?
+    {
+        return Err(Error::Conflict(format!(
+            "service run {id} cannot be created: a run already has this id \
+             (a revocation tombstone is keyed by id)"
+        )));
+    }
+    Ok(())
 }
 
 fn stable_id(prefix: &str, parts: &[&str]) -> String {
