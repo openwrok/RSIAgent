@@ -79,9 +79,13 @@ fn recall_cli_dispatches_before_clap_and_never_exits_with_code_2() {
         );
     }
 
-    // Valid CLI flags with absent default governance/memory-tripwire.toml fail closed with exit 0
+    // Valid generic input with absent default governance/memory-tripwire.toml fails closed with exit 0
     // and empty stdout (never transmit unredacted goal).
-    let out_closed = Command::new(rsia_bin())
+    let valid_hook_input = format!(
+        r#"{{"schema":"rsia.hook_input.v1","session_id":"cli-test-s1","prompt":"check tripwire","event":"user_prompt","cwd":{:?},"host_model":null,"host_version":null}}"#,
+        std::env::temp_dir().to_string_lossy()
+    );
+    let mut child_closed = Command::new(rsia_bin())
         .current_dir(std::env::temp_dir())
         .args([
             "recall",
@@ -96,9 +100,21 @@ fn recall_cli_dispatches_before_clap_and_never_exits_with_code_2() {
             "--state-dir",
             "/tmp/nonexistent-recall-state",
         ])
-        .stdin(Stdio::null())
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("spawn rsia recall fail-closed");
+    {
+        use std::io::Write;
+        child_closed
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(valid_hook_input.as_bytes())
+            .unwrap();
+    }
+    let out_closed = child_closed.wait_with_output().unwrap();
     assert_eq!(out_closed.status.code(), Some(0));
     assert!(out_closed.stdout.is_empty());
     let stderr_closed = String::from_utf8_lossy(&out_closed.stderr);
