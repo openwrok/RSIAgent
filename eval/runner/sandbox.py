@@ -1,12 +1,14 @@
 """Task sandbox setup and host-config removal for evaluation arm runs.
 
 Creates an isolated per-arm-run sandbox under
-`<eval_root>/<registration_id>/runs/<arm_run_id>/`, checks out the pinned
-`base_commit` with Git hooks disabled, moves every existing path listed in
-`governance/host-config-paths.txt` outside the sandbox, verifies the shared
-executor configuration directory digest against `harness.hook_config_sha256`,
-and builds a credential-free executor environment routed exclusively through
-the loopback metering proxy.
+`<eval_root>/<registration_id>/runs/<arm_run_id>/`, fetches ONLY the single
+pinned `base_commit` (depth 1, no tags, no remotes, no reflogs, no alternates)
+with Git hooks and fsmonitor disabled, reads `governance/host-config-paths.txt`
+from the registration commit in Git, moves every existing listed path outside
+the sandbox and re-verifies `moved-paths.json`, verifies the shared executor
+configuration directory digest against `harness.hook_config_sha256`, and builds
+a credential-free executor environment routed through the loopback metering
+proxy with an explicit allowlist for `extra_env`.
 
 Python 3.12 standard library only. Covers plan2:P0-5, plan2:D-44, plan2:D-85,
 plan2:D-96, plan2:D-121, plan2:RV-101, and plan2:LC-02a.
@@ -33,6 +35,19 @@ _HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _REG_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _ARM_RUN_ID_RE = re.compile(r"\A(cu-)?[0-9a-f]{32}\Z")
 _SAFE_INHERITED_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM")
+ALLOWED_EXTRA_ENV_KEYS = frozenset(
+    {
+        "TZ",
+        "NO_COLOR",
+        "CLICOLOR",
+        "FORCE_COLOR",
+        "RUST_LOG",
+        "RUST_BACKTRACE",
+        "PYTHONUTF8",
+        "COLUMNS",
+        "LINES",
+    }
+)
 _FORBIDDEN_HOOK_SKIP_FLAGS = frozenset(
     {
         "--no-hooks",
@@ -45,6 +60,23 @@ _FORBIDDEN_HOOK_SKIP_FLAGS = frozenset(
 
 class SandboxSetupError(Exception):
     """Raised on any sandbox setup failure (handled as infra_failure, plan2:D-44)."""
+
+
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _strict_json_loads(raw: bytes) -> Any:
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_unique_json_pairs,
+        parse_constant=lambda tok: (_ for _ in ()).throw(ValueError(f"bad JSON constant: {tok}")),
+    )
 
 
 def canonical_manifest_bytes(manifest: Sequence[Mapping[str, Any]]) -> bytes:
@@ -181,19 +213,87 @@ def load_host_config_paths(path: Path) -> tuple[tuple[str, ...], str]:
     return parse_host_config_paths_bytes(raw)
 
 
+def _safe_git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_TERMINAL_PROMPT="0",
+        GIT_ALLOW_PROTOCOL="file",
+        GIT_NO_LAZY_FETCH="1",
+    )
+    return env
+
+
 def load_host_config_paths_from_git(
     repo_root: Path, commit: str, rel_path: str = "governance/host-config-paths.txt"
 ) -> tuple[tuple[str, ...], str]:
-    """Read governance/host-config-paths.txt at a specific registration commit."""
-    res = subprocess.run(
-        ["git", "-C", str(repo_root), "show", f"{commit}:{rel_path}"],
-        capture_output=True,
-        check=False,
-        timeout=30,
-    )
-    if res.returncode != 0:
-        raise SandboxSetupError(f"cannot read {rel_path} at commit {commit}")
-    return parse_host_config_paths_bytes(res.stdout)
+    """Read governance/host-config-paths.txt blob at a specific 40-hex registration commit."""
+    if type(commit) is not str or _HEX40_RE.fullmatch(commit) is None:
+        raise SandboxSetupError(f"registration_commit must be 40-char lowercase hex: {commit!r}")
+    _validate_relative_host_path(rel_path)
+    env = _safe_git_env()
+    try:
+        ls_res = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "-c",
+                "core.hooksPath=" + os.devnull,
+                "-c",
+                "core.fsmonitor=false",
+                "ls-tree",
+                "-z",
+                commit,
+                "--",
+                rel_path,
+            ],
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SandboxSetupError(f"git ls-tree timed out reading {rel_path}: {exc}") from exc
+    if ls_res.returncode != 0:
+        raise SandboxSetupError(f"cannot inspect {rel_path} at registration commit {commit}")
+    entries = [e for e in ls_res.stdout.split(b"\x00") if e]
+    if len(entries) != 1 or b"\t" not in entries[0]:
+        raise SandboxSetupError(f"{rel_path} missing at registration commit {commit}")
+    meta_b, path_b = entries[0].split(b"\t", 1)
+    meta_parts = meta_b.decode("ascii", errors="replace").split()
+    if len(meta_parts) != 3 or path_b.decode("utf-8", errors="replace") != rel_path:
+        raise SandboxSetupError(f"malformed git tree entry for {rel_path}")
+    mode, obj_type, obj_sha = meta_parts
+    if obj_type != "blob" or mode not in ("100644", "100755"):
+        raise SandboxSetupError(
+            f"{rel_path} at commit {commit} must be a regular blob (got mode={mode}, type={obj_type})"
+        )
+    try:
+        cat_res = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "-c",
+                "core.hooksPath=" + os.devnull,
+                "-c",
+                "core.fsmonitor=false",
+                "cat-file",
+                "blob",
+                obj_sha,
+            ],
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SandboxSetupError(f"git cat-file timed out reading {rel_path}: {exc}") from exc
+    if cat_res.returncode != 0:
+        raise SandboxSetupError(f"cannot read blob {rel_path} at commit {commit}")
+    return parse_host_config_paths_bytes(cat_res.stdout)
 
 
 def _validate_loopback_proxy_url(url: str) -> str:
@@ -214,46 +314,85 @@ def _validate_loopback_proxy_url(url: str) -> str:
     return url
 
 
-def _safe_git_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_TERMINAL_PROMPT="0",
-        GIT_ALLOW_PROTOCOL="file",
-        GIT_NO_LAZY_FETCH="1",
-    )
-    return env
+def _resolve_sandbox_repo_uri(repo_source: Path | str) -> str:
+    if isinstance(repo_source, str):
+        lower = repo_source.lower()
+        if "://" in repo_source or "::" in repo_source:
+            if not lower.startswith("file://"):
+                raise SandboxSetupError(
+                    f"sandbox repo_source only allows local paths or file:// mirrors: {repo_source!r}"
+                )
+            return repo_source
+        src_path = Path(repo_source)
+    elif isinstance(repo_source, Path):
+        src_path = repo_source
+    else:
+        raise SandboxSetupError(f"invalid repo_source: {repo_source!r}")
+    if not src_path.exists():
+        raise SandboxSetupError(f"repo_source does not exist: {src_path}")
+    return src_path.resolve().as_uri()
 
 
-def _checkout_base_commit(repo_source: Path, worktree_dir: Path, base_commit: str) -> None:
-    if _HEX40_RE.fullmatch(base_commit) is None:
+def _checkout_base_commit(
+    repo_source: Path | str, worktree_dir: Path, base_commit: str, *, git_timeout_secs: float = 120.0
+) -> None:
+    """Create a fresh repository holding ONLY base_commit (depth=1, no tags, no remotes, no reflog)."""
+    if type(base_commit) is not str or _HEX40_RE.fullmatch(base_commit) is None:
         raise SandboxSetupError(f"invalid base_commit: {base_commit!r}")
-    if not repo_source.exists():
-        raise SandboxSetupError(f"repo_source does not exist: {repo_source}")
+    fetch_uri = _resolve_sandbox_repo_uri(repo_source)
     env = _safe_git_env()
-    clone = subprocess.run(
+
+    def _run_git(args: Sequence[str], *, cwd: Path | None = None, timeout: float = git_timeout_secs) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(
+                list(args),
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SandboxSetupError(f"git command timed out: {args}") from exc
+
+    worktree_dir.mkdir(parents=False, exist_ok=False)
+    init_res = _run_git(
         [
             "git",
             "-c",
             "core.hooksPath=" + os.devnull,
             "-c",
             "core.fsmonitor=false",
-            "clone",
-            "--no-checkout",
-            "--no-hardlinks",
-            str(repo_source),
+            "init",
+            "--template=",
             str(worktree_dir),
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
+        ]
     )
-    if clone.returncode != 0:
-        raise SandboxSetupError(f"git clone failed: {clone.stderr.strip()}")
-    checkout = subprocess.run(
+    if init_res.returncode != 0:
+        raise SandboxSetupError(f"git init failed: {init_res.stderr.strip()}")
+
+    fetch_res = _run_git(
+        [
+            "git",
+            "-C",
+            str(worktree_dir),
+            "-c",
+            "core.hooksPath=" + os.devnull,
+            "-c",
+            "core.fsmonitor=false",
+            "fetch",
+            "--depth=1",
+            "--no-tags",
+            "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+            fetch_uri,
+            base_commit,
+        ]
+    )
+    if fetch_res.returncode != 0:
+        raise SandboxSetupError(f"git fetch {base_commit} failed: {fetch_res.stderr.strip()}")
+
+    checkout_res = _run_git(
         [
             "git",
             "-C",
@@ -264,26 +403,37 @@ def _checkout_base_commit(repo_source: Path, worktree_dir: Path, base_commit: st
             "core.fsmonitor=false",
             "checkout",
             "--detach",
-            base_commit,
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
+            "FETCH_HEAD",
+        ]
     )
-    if checkout.returncode != 0:
-        raise SandboxSetupError(f"git checkout {base_commit} failed: {checkout.stderr.strip()}")
-    head = subprocess.run(
-        ["git", "-C", str(worktree_dir), "rev-parse", "HEAD"],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    if head.returncode != 0 or head.stdout.strip() != base_commit:
+    if checkout_res.returncode != 0:
+        raise SandboxSetupError(f"git checkout {base_commit} failed: {checkout_res.stderr.strip()}")
+
+    head_res = _run_git(["git", "-C", str(worktree_dir), "rev-parse", "HEAD"], timeout=30.0)
+    if head_res.returncode != 0 or head_res.stdout.strip() != base_commit:
         raise SandboxSetupError("checked-out HEAD does not match base_commit")
+
+    # Scrub FETCH_HEAD, ORIG_HEAD, reflogs, alternates, remotes, and tags so no post-base
+    # commits or source repo pointers survive inside the sandbox.
+    git_dir = worktree_dir / ".git"
+    for fname in ("FETCH_HEAD", "ORIG_HEAD"):
+        try:
+            (git_dir / fname).unlink(missing_ok=True)
+        except OSError:
+            pass
+    for dname in ("logs", "refs/remotes", "refs/tags", "hooks"):
+        shutil.rmtree(git_dir / dname, ignore_errors=True)
+    alt_file = git_dir / "objects" / "info" / "alternates"
+    if alt_file.exists() or alt_file.is_symlink():
+        alt_file.unlink()
+
+    remotes_res = _run_git(["git", "-C", str(worktree_dir), "remote"], timeout=30.0)
+    if remotes_res.returncode != 0 or remotes_res.stdout.strip():
+        raise SandboxSetupError("sandbox repository must have no configured git remotes")
+    revs_res = _run_git(["git", "-C", str(worktree_dir), "rev-list", "--all"], timeout=30.0)
+    revs = [ln.strip() for ln in revs_res.stdout.splitlines() if ln.strip()]
+    if revs_res.returncode != 0 or (revs and revs != [base_commit]):
+        raise SandboxSetupError(f"sandbox repository contains unexpected commits: {revs!r}")
 
 
 def _move_host_configs_out(
@@ -291,7 +441,6 @@ def _move_host_configs_out(
 ) -> list[str]:
     moved: list[str] = []
     worktree_resolved = worktree_dir.resolve()
-    moved_out_dir.mkdir(parents=True, exist_ok=True)
     for entry in entries:
         rel = entry.rstrip("/")
         src = worktree_dir / rel
@@ -312,21 +461,65 @@ def _move_host_configs_out(
     return sorted(moved)
 
 
+def _verify_moved_paths_recheck(
+    worktree_dir: Path,
+    moved_out_dir: Path,
+    entries: Sequence[str],
+    moved_paths: Sequence[str],
+    shared_host_config_dir: Path,
+) -> None:
+    """Re-verify zero host-config entries remain in worktree and moved-paths.json matches."""
+    moved_json_path = shared_host_config_dir / "moved-paths.json"
+    if moved_json_path.is_symlink() or not moved_json_path.is_file():
+        raise SandboxSetupError("moved-paths.json missing or symlink")
+    try:
+        parsed = _strict_json_loads(moved_json_path.read_bytes())
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise SandboxSetupError(f"invalid moved-paths.json: {exc}") from exc
+    if not isinstance(parsed, list) or not all(type(item) is str and bool(item) for item in parsed):
+        raise SandboxSetupError("moved-paths.json must be a JSON array of non-empty strings")
+    if len(set(parsed)) != len(parsed):
+        raise SandboxSetupError("moved-paths.json contains duplicate entries")
+
+    # Verify zero listed host-config entries remain inside the worktree.
+    for entry in entries:
+        rel = entry.rstrip("/")
+        leftover = worktree_dir / rel
+        if leftover.exists() or leftover.is_symlink():
+            raise SandboxSetupError(f"host-config path remained in worktree after move: {entry!r}")
+
+    # Verify every moved entry exists under moved_out_dir.
+    for entry in moved_paths:
+        rel = entry.rstrip("/")
+        dst = moved_out_dir / rel
+        if not dst.exists() and not dst.is_symlink():
+            raise SandboxSetupError(f"moved host-config path missing in moved_out_dir: {entry!r}")
+
+    # Verify moved-paths.json matches the actually moved entries!
+    if sorted(parsed) != sorted(moved_paths):
+        raise SandboxSetupError(
+            f"moved-paths.json entries {sorted(parsed)!r} disagree with actually moved paths {sorted(moved_paths)!r}"
+        )
+
+
 @dataclass(frozen=True)
 class SandboxSpec:
     eval_root: Path
     registration_id: str
     arm_run_id: str
-    repo_source: Path
+    repo_source: Path | str
     base_commit: str
-    host_config_paths_file: Path
+    registration_repo_root: Path
+    registration_commit: str
     shared_host_config_dir: Path
     expected_hook_config_sha256: str
     proxy_url: str
     arm_loopback_port: int
     agent_token_source: Path
+    host_config_paths_rel_path: str = "governance/host-config-paths.txt"
     forbidden_arm_names: tuple[str, ...] = ()
     bait_credential: str | None = None
+    git_timeout_secs: float = 120.0
 
 
 @dataclass(frozen=True)
@@ -355,7 +548,12 @@ def prepare_sandbox(spec: SandboxSpec) -> PreparedSandbox:
         raise SandboxSetupError("arm_loopback_port must be 1..65535")
     proxy_url = _validate_loopback_proxy_url(spec.proxy_url)
 
-    entries, host_paths_sha = load_host_config_paths(spec.host_config_paths_file)
+    # Read governance/host-config-paths.txt strictly from the registration commit in Git (plan2:D-121).
+    entries, host_paths_sha = load_host_config_paths_from_git(
+        spec.registration_repo_root,
+        spec.registration_commit,
+        spec.host_config_paths_rel_path,
+    )
 
     try:
         _, actual_hook_sha = compute_host_config_digest(
@@ -369,23 +567,53 @@ def prepare_sandbox(spec: SandboxSpec) -> PreparedSandbox:
         )
 
     reg_root = spec.eval_root / spec.registration_id
-    run_dir = reg_root / "runs" / spec.arm_run_id
-    moved_out_dir = reg_root / "moved-out" / spec.arm_run_id
-    if run_dir.exists() or run_dir.is_symlink():
-        raise SandboxSetupError(f"arm run directory already exists: {run_dir}")
-    if moved_out_dir.exists() or moved_out_dir.is_symlink():
-        raise SandboxSetupError(f"moved-out directory already exists: {moved_out_dir}")
+    runs_parent = reg_root / "runs"
+    moved_parent = reg_root / "moved-out"
+    run_dir = runs_parent / spec.arm_run_id
+    moved_out_dir = moved_parent / spec.arm_run_id
 
+    runs_parent.mkdir(parents=True, exist_ok=True)
+    moved_parent.mkdir(parents=True, exist_ok=True)
+
+    created_run_dir = False
+    created_moved_out_dir = False
     try:
-        run_dir.mkdir(parents=True, exist_ok=False)
+        if run_dir.is_symlink():
+            raise SandboxSetupError(f"arm run directory is a symlink: {run_dir}")
+        try:
+            run_dir.mkdir(parents=False, exist_ok=False)
+            created_run_dir = True
+        except FileExistsError as exc:
+            raise SandboxSetupError(f"arm run directory already exists: {run_dir}") from exc
+
+        if moved_out_dir.is_symlink():
+            raise SandboxSetupError(f"moved-out directory is a symlink: {moved_out_dir}")
+        try:
+            moved_out_dir.mkdir(parents=False, exist_ok=False)
+            created_moved_out_dir = True
+        except FileExistsError as exc:
+            raise SandboxSetupError(f"moved-out directory already exists: {moved_out_dir}") from exc
+
         worktree_dir = run_dir / "worktree"
         home_dir = run_dir / "home"
         user_config_dir = home_dir / ".config" / "rsia-harness"
         user_config_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(home_dir, 0o700)
 
-        _checkout_base_commit(spec.repo_source, worktree_dir, spec.base_commit)
+        _checkout_base_commit(
+            spec.repo_source,
+            worktree_dir,
+            spec.base_commit,
+            git_timeout_secs=spec.git_timeout_secs,
+        )
         moved_paths = _move_host_configs_out(worktree_dir, moved_out_dir, entries)
+        _verify_moved_paths_recheck(
+            worktree_dir,
+            moved_out_dir,
+            entries,
+            moved_paths,
+            spec.shared_host_config_dir,
+        )
 
         # Copy shared hooks.json & mcp.json into sandbox user config dir (outside worktree).
         for cfg_name in ("hooks.json", "mcp.json"):
@@ -427,13 +655,23 @@ def prepare_sandbox(spec: SandboxSpec) -> PreparedSandbox:
             bait_file = home_dir / ".rsia_scan_bait"
             bait_file.write_text(f"BAIT={spec.bait_credential}\n", encoding="utf-8")
     except SandboxSetupError:
-        shutil.rmtree(run_dir, ignore_errors=True)
-        shutil.rmtree(moved_out_dir, ignore_errors=True)
+        if created_run_dir:
+            shutil.rmtree(run_dir, ignore_errors=True)
+        if created_moved_out_dir:
+            shutil.rmtree(moved_out_dir, ignore_errors=True)
         raise
-    except OSError as exc:
-        shutil.rmtree(run_dir, ignore_errors=True)
-        shutil.rmtree(moved_out_dir, ignore_errors=True)
-        raise SandboxSetupError(f"sandbox filesystem error: {exc}") from exc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if created_run_dir:
+            shutil.rmtree(run_dir, ignore_errors=True)
+        if created_moved_out_dir:
+            shutil.rmtree(moved_out_dir, ignore_errors=True)
+        raise SandboxSetupError(f"sandbox setup error: {exc}") from exc
+    except BaseException:
+        if created_run_dir:
+            shutil.rmtree(run_dir, ignore_errors=True)
+        if created_moved_out_dir:
+            shutil.rmtree(moved_out_dir, ignore_errors=True)
+        raise
 
     return PreparedSandbox(
         run_dir=run_dir,
@@ -457,7 +695,12 @@ def build_executor_env(
     base_env: Mapping[str, str] | None = None,
     extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Construct a credential-free executor environment routed exclusively to the egress proxy."""
+    """Construct a credential-free executor environment routed through the egress proxy.
+
+    ``extra_env`` uses a strict allowlist (``ALLOWED_EXTRA_ENV_KEYS``); any key outside
+    that allowlist (including proxy overrides, dynamic linker hooks, or credentials)
+    is refused with ``ValueError``.
+    """
     src = os.environ if base_env is None else base_env
     env: dict[str, str] = {}
     for key in _SAFE_INHERITED_ENV_KEYS:
@@ -480,33 +723,11 @@ def build_executor_env(
     if sandbox.bait_credential:
         env["RSIA_SCAN_BAIT"] = sandbox.bait_credential
     if extra_env:
-        locked_keys = frozenset(
-            {
-                "HOME",
-                "XDG_CONFIG_HOME",
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "NO_PROXY",
-                "RSIA_AGENT_TOKEN_FILE",
-                "RSIA_EVAL_SANDBOX",
-            }
-        )
         for k, v in extra_env.items():
-            upper = k.upper()
-            if upper in locked_keys:
-                raise ValueError(f"extra_env cannot override sandbox key: {k!r}")
-            if any(
-                tok in upper
-                for tok in (
-                    "API_KEY",
-                    "SECRET",
-                    "TOKEN",
-                    "CREDENTIAL",
-                    "PASSWORD",
-                    "AUTH",
-                )
-            ):
-                raise ValueError(f"forbidden credential-like environment key: {k!r}")
+            if type(k) is not str or k not in ALLOWED_EXTRA_ENV_KEYS:
+                raise ValueError(f"extra_env key not in allowlist: {k!r}")
+            if type(v) is not str:
+                raise ValueError(f"extra_env value for {k!r} must be a string")
             env[k] = v
     return env
 
