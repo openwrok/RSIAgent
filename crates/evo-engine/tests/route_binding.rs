@@ -705,6 +705,20 @@ async fn registered_by_another_build(path: &Path, admin: &Context, table: &Routi
     register(&store, admin, table, Some(&hash(b"another build"))).await;
 }
 
+/// The state and dispatch id of every budget call stored at `path`.
+async fn rows(path: &Path) -> Vec<(String, Option<String>)> {
+    let pool = pool(path).await;
+    let rows = sqlx::query_as("SELECT state,dispatch_id FROM root_budget_calls")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    rows
+}
+
+const RESERVED: &str = "reserved";
+const CANCELLED: &str = "cancelled";
+
 /// Starts over on `path`.
 async fn restarted(world: &PaidWorld, path: &Path, id: &str) -> (ManagementJobV2, Store) {
     let store = Store::open(path).await.unwrap();
@@ -734,6 +748,7 @@ async fn a_recovered_step_of_another_build_fails_and_gives_its_reservation_back(
     install(&world.store, &world.admin, &a).await;
     let (id, copy) = ended_before_the_first_send(&world, &a).await;
     registered_by_another_build(&copy, &world.admin, &a).await;
+    assert_eq!(rows(&copy).await, [(RESERVED.into(), None)]);
 
     let sent = requests(&a);
     let (job, store) = restarted(&world, &copy, &id).await;
@@ -745,6 +760,33 @@ async fn a_recovered_step_of_another_build_fails_and_gives_its_reservation_back(
             Some("routing_service_code_changed")
         )
     );
+    assert_eq!(rows(&copy).await, [(CANCELLED.into(), None)]);
+    assert_nothing_held(&store, &world.admin).await;
+    assert_eq!(requests(&a), sent);
+}
+
+/// Only a changed build renames the outcome of a restart: a service retired
+/// while the process was down does not.
+#[tokio::test]
+async fn a_recovered_step_of_a_retired_service_ends_as_a_lost_worker() {
+    let a = table("a", &ROUTED_SLOTS);
+    let world = world(&a).await;
+    install(&world.store, &world.admin, &a).await;
+    let (id, copy) = ended_before_the_first_send(&world, &a).await;
+    let down = Store::open(&copy).await.unwrap();
+    let mut session = down.session().await.unwrap();
+    session
+        .retire_service_registration(&world.admin, "a-reflection", "retire", &hash(b"retire"), 2)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    drop(down);
+    assert_eq!(rows(&copy).await, [(RESERVED.into(), None)]);
+
+    let sent = requests(&a);
+    let (job, store) = restarted(&world, &copy, &id).await;
+    assert_eq!(job.error_code.as_deref(), Some("management_worker_exited"));
+    assert_eq!(rows(&copy).await, [(CANCELLED.into(), None)]);
     assert_nothing_held(&store, &world.admin).await;
     assert_eq!(requests(&a), sent);
 }
