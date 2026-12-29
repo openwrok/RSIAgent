@@ -444,9 +444,18 @@ fn production(source: &str) -> Vec<&str> {
 #[test]
 fn every_terminal_write_is_listed() {
     let mut files = vec!["dispatch.rs".to_owned()];
-    for entry in std::fs::read_dir("src/dispatch").unwrap() {
-        let name = entry.unwrap().file_name().into_string().unwrap();
-        files.push(format!("dispatch/{name}"));
+    let mut directories = vec!["dispatch".to_owned()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(format!("src/{directory}")).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            let path = format!("{directory}/{name}");
+            if entry.file_type().unwrap().is_dir() {
+                directories.push(path);
+            } else {
+                files.push(path);
+            }
+        }
     }
     let mut found = BTreeMap::new();
     for file in files {
