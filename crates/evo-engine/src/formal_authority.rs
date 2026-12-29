@@ -11029,6 +11029,9 @@ impl PrincipalAuthorityService {
 impl OwnedPrincipalAuthority {
     async fn serve(&self, path: &std::path::Path, connections: u16) -> Result<Value> {
         use std::os::unix::fs::PermissionsExt;
+        if !evo_storage::projection::projections_complete(&self.store).await? {
+            return Err(Error::Conflict("projection_backfill_required".into()));
+        }
         let listener = tokio::net::UnixListener::bind(path).map_err(|_| Error::Forbidden)?;
         let serving = async {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
