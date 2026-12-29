@@ -1,7 +1,7 @@
 //! Phase-one forward-compatibility tests for releases, management jobs, v1
 //! service runs, content authority witnesses, and authority-window / activation
 //! / rollback refusals across build upgrades (plan2:MT-22, plan2:D-81,
-//! plan2:D-124, plan2:FC-02).
+//! plan2:D-124).
 //!
 //! Covers the v1 subset of plan2:MT-22 without requiring root:
 //! - (1) Byte-exact re-serialization of phase-1 `PersistentRelease`,
@@ -600,7 +600,7 @@ async fn mt22_v1_wire_reserialization_releases_jobs_and_v1_runs_byte_exact() {
     assert_eq!(
         serde_json::to_vec(&parsed_run).unwrap(),
         raw_run,
-        "v1 Run must re-serialize byte-for-byte identically (plan2:FC-02)"
+        "v1 Run must re-serialize byte-for-byte identically (plan2:MT-22)"
     );
 
     // 2. Every stored release, job, and v1 run in SQLite `objects` re-serializes
@@ -629,7 +629,7 @@ async fn mt22_v1_wire_reserialization_releases_jobs_and_v1_runs_byte_exact() {
 
     // 3. Produce a live single-identity v1 service run via HostService::prepare_complete
     //    and confirm its persisted SQLite body has the exact 9 v1 keys and
-    //    byte-exact re-serialization (plan2:FC-02).
+    //    byte-exact re-serialization (plan2:MT-22).
     let store = Store::open(&fx.db_path).await.unwrap();
     let svc = HostService::new(store.clone(), ctx(Role::Host, HOST)).unwrap();
     let mut baseline_cfg = fx.prepare_config.clone();

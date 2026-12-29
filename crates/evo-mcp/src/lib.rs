@@ -113,7 +113,7 @@ impl McpHost {
         Box::pin(async move {
             match self
                 .service
-                .prepare_complete(&self.caller, request, &self.prepare_config)
+                .prepare_complete_standalone_mcp(&self.caller, request, &self.prepare_config)
                 .await
             {
                 Ok(value) => structured(value),

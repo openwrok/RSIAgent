@@ -356,6 +356,7 @@ pub(crate) fn compiler_dependency_schema(kind: &str, schema: &str) -> bool {
                 | "rsia.trusted_resource_meter.v1"
                 | "rsia.host_surface_record.v1"
                 | "rsia.host_surface_record.v2"
+                | "rsia.delivery_surface.v1"
                 | "rsia.run_application.v1"
                 | "rsia.run_application.v2"
                 | "rsia.run_application.v3"
@@ -431,6 +432,8 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
                 | "rsia.release_candidate.v2"
                 | "rsia.host_surface_record.v1"
                 | "rsia.host_surface_record.v2"
+                | "rsia.delivery_surface.v1"
+                | "rsia.delivery_surface_selection.v1"
                 | "rsia.run_application.v1"
                 | "rsia.run_application.v2"
                 | "rsia.run_application.v3"
@@ -588,6 +591,12 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
         "rsia.host_surface_record.v2" => {
             let record: crate::release_store::HostSurfaceRecordV2 = decode(body.clone())?;
             crate::release_store::validate_host_record_v2_source(&record)?;
+        }
+        "rsia.delivery_surface.v1" => {
+            crate::delivery_surface::validate_delivery_surface_body(id, body)?;
+        }
+        "rsia.delivery_surface_selection.v1" => {
+            crate::delivery_surface::validate_delivery_surface_selection_body(id, body)?;
         }
         "rsia.run_application.v1" => {
             let _: crate::release_store::RunApplicationSnapshot = decode(body.clone())?;
@@ -760,7 +769,9 @@ pub async fn read_typed_closure(
             | "rsia.persistent_release.v1"
             | "rsia.profile_pointer.v1"
             | "rsia.host_surface_record.v1"
-            | "rsia.host_surface_record.v2" => Some(Role::Admin),
+            | "rsia.host_surface_record.v2"
+            | "rsia.delivery_surface.v1"
+            | "rsia.delivery_surface_selection.v1" => Some(Role::Admin),
             FORMAL_SCHEMA | CURRENT_FORMAL_SCHEMA | "rsia.independent_grade_capture.v1" => {
                 Some(Role::Evaluator)
             }
@@ -785,6 +796,13 @@ pub async fn read_typed_closure(
                 crate::release_store::validate_host_surface_v2_live_in_session(s, ctx, &id)
             })
             .await?;
+        }
+        if schema == "rsia.delivery_surface.v1"
+            && body.get("namespace").and_then(Value::as_str) != Some(ctx.namespace())
+        {
+            return Err(Error::Conflict(
+                "delivery surface namespace mismatch".into(),
+            ));
         }
         if matches!(
             schema.as_str(),
@@ -12164,5 +12182,101 @@ mod serving_principal_tests {
         let (host, mut set) = paired();
         set.host_registration_id = "formal-host-v3-other".into();
         assert!(set.validate_serving_host(&host).is_err());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_socket_authority {
+    use super::*;
+    use crate::executor::ObservedPeerIdentity;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Drives an authenticated [`FormalOperatorCommand`] over a real framed
+    /// Unix socket pair against [`OwnedPrincipalAuthority`] with a test peer
+    /// identity (plan2:MT-10). Compiled only in `#[cfg(test)]`.
+    pub(crate) async fn send_owned_socket_command(
+        database: &std::path::Path,
+        host: LoadedRegisteredFormalHost,
+        principals: RegisteredPrincipalSet,
+        peer: ObservedPeerIdentity,
+        credential: &str,
+        command: FormalOperatorCommand,
+    ) -> Result<Value> {
+        let (data_lock, gate) = crate::data_directory_lock::mount_gate(database, None)
+            .await
+            .map_err(|e| Error::Conflict(e.to_string()))?;
+        let store = Store::open(database).await?;
+        let service = PrincipalAuthorityService::new(host, principals)?;
+        let owner = OwnedPrincipalAuthority {
+            service,
+            store,
+            _data_lock: data_lock,
+        };
+        gate.admit().map_err(|e| Error::Conflict(e.to_string()))?;
+
+        let (mut server, mut client) =
+            tokio::net::UnixStream::pair().map_err(|_| Error::Internal)?;
+        let request = serde_json::to_vec(&serde_json::json!({
+            "credential": credential,
+            "command": command,
+        }))
+        .map_err(|_| Error::Internal)?;
+
+        let serve_fut = async {
+            let size = server.read_u32().await.map_err(|_| Error::Forbidden)? as usize;
+            if size == 0 || size > 1024 * 1024 {
+                return Err(Error::Forbidden);
+            }
+            let mut bytes = vec![0; size];
+            server
+                .read_exact(&mut bytes)
+                .await
+                .map_err(|_| Error::Forbidden)?;
+            let mut envelope: OperatorEnvelope = strict_raw_object(&bytes, 1024 * 1024)?;
+            let role = envelope.command.role();
+            let p = authenticate_operator_peer(
+                &owner.service.principals,
+                &peer,
+                &envelope.credential,
+                &envelope.command,
+            )?;
+            envelope.credential.clear();
+            bytes.fill(0);
+            let ctx = Context::new(&owner.service.host.namespace, &p.actor, role)?;
+            let cap = OperatorCredential {
+                namespace: ctx.namespace().into(),
+                actor: ctx.actor().into(),
+                role,
+                host_digest: fingerprint(&owner.service.host)?,
+                principals: owner.service.principals.clone(),
+                peer,
+                authority: owner.service.observed.clone(),
+                operation: envelope.command.operation().into(),
+                request_digest: envelope.command.authentication_digest()?,
+            };
+            let result = OPERATOR_CREDENTIAL
+                .scope(cap, owner.execute(&ctx, envelope.command))
+                .await;
+            let response = write_operator_response(&mut server, &result).await;
+            operator_result_after_response(result, response)
+        };
+        let client_fut = async {
+            client
+                .write_u32(u32::try_from(request.len()).unwrap())
+                .await
+                .unwrap();
+            client.write_all(&request).await.unwrap();
+            let size = client.read_u32().await.unwrap() as usize;
+            let mut resp = vec![0; size];
+            client.read_exact(&mut resp).await.unwrap();
+            serde_json::from_slice::<Value>(&resp).unwrap()
+        };
+        let (served, wire_resp) = tokio::join!(serve_fut, client_fut);
+        owner.store.close().await;
+        drop(owner);
+        if served.is_ok() {
+            assert_eq!(wire_resp["status"], "complete");
+        }
+        served
     }
 }

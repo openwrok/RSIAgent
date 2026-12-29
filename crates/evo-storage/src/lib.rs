@@ -5185,6 +5185,22 @@ impl Session {
         Ok(seqs)
     }
 
+    /// Counts persisted `rsia.delivery_surface.v1` artifacts across all
+    /// namespaces in this instance (plan2:AM-07, plan2:MT-10).
+    pub async fn count_delivery_surface_records_instance(&mut self, ctx: &Context) -> Result<u64> {
+        ctx.require(&[Role::Admin])?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM objects
+             WHERE kind = 'artifact'
+               AND json_valid(body)
+               AND json_extract(body, '$.schema_version') = 'rsia.delivery_surface.v1'",
+        )
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        Ok(count.max(0) as u64)
+    }
+
     /// Read a bounded page without truncating the collection. Keep this Session
     /// open and use the last rowid as the next cursor until an empty page.
     /// Namespace and kind are always SQL predicates, including the first page.

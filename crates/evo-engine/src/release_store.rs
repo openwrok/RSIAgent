@@ -93,6 +93,8 @@ pub struct PersistentRelease {
     pub expected_parent_release_id: Option<String>,
     pub expected_pointer_epoch: u64,
     pub state: PersistentReleaseState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_environment_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,6 +382,7 @@ enum RunApplicationWire {
 pub struct LoadedRunApplicationSnapshot {
     wire: RunApplicationWire,
     view: RunApplicationView,
+    delivery_environment_differs: bool,
 }
 
 impl LoadedRunApplicationSnapshot {
@@ -423,7 +426,18 @@ impl LoadedRunApplicationSnapshot {
             RunApplicationWire::Current(value) => field_view!(value),
             RunApplicationWire::Complete(value) => field_view!(value),
         };
-        Ok(Self { wire, view })
+        Ok(Self {
+            wire,
+            view,
+            delivery_environment_differs: false,
+        })
+    }
+    /// Whether this snapshot was delivered against a release whose
+    /// `delivery_environment_digest` separates the serving surface from the
+    /// formal evaluation environment (plan2:MT-10).
+    #[must_use]
+    pub fn delivery_environment_differs(&self) -> bool {
+        self.delivery_environment_differs
     }
     pub fn current_v2(&self) -> Option<&RunApplicationSnapshotV2> {
         match &self.wire {
@@ -541,6 +555,7 @@ struct PreparedRunMaterial {
     task_input_digest: String,
     evolution_enabled: bool,
     capability_level: CapabilityLevel,
+    delivery_mode: crate::delivery_surface::DeliveryMode,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -739,7 +754,23 @@ impl ReleaseStore {
                 "source_legacy: formal report is not Current input".into(),
             ));
         }
-        candidate.current()?;
+        let current_candidate = candidate.current()?;
+        let original_bundle = crate::compiler::read_current_parent_bundle_in_session(
+            &mut session,
+            ctx,
+            &current_candidate.bundle.digest,
+            &current_candidate.environment_digest,
+            current_candidate.revoke_watermark,
+            &mut BTreeSet::new(),
+        )
+        .await?;
+        let delivery_environment_digest =
+            crate::delivery_surface::extract_profile_delivery_surface_digest_in_session(
+                &mut session,
+                ctx,
+                &original_bundle.original_baseline,
+            )
+            .await?;
         let view = read.current_view()?.clone();
         validate_derived_report_storage_binding(&mut session, ctx, &view).await?;
         let pointer = load_pointer(&mut session, ctx, &candidate.profile_id).await?;
@@ -764,6 +795,7 @@ impl ReleaseStore {
             expected_parent_release_id: pointer.active_release_id,
             expected_pointer_epoch: pointer.epoch,
             state: PersistentReleaseState::Approved,
+            delivery_environment_digest,
         };
         let release = put_release_approval_idempotent(&mut session, ctx, release).await?;
         crate::formal_authority::record_parent_approval(&mut session, ctx, &release).await?;
@@ -1132,6 +1164,7 @@ impl ReleaseStore {
                 task_input_digest: request.task_input_digest,
                 evolution_enabled: request.evolution_enabled,
                 capability_level: request.capability_level,
+                delivery_mode: crate::delivery_surface::DeliveryMode::Serve,
             },
         )
         .await
@@ -1140,6 +1173,23 @@ impl ReleaseStore {
         ctx: &Context,
         store: &Store,
         request: CompletePrepareRunRequest,
+    ) -> Result<LoadedRunApplicationSnapshot> {
+        Self::prepare_complete_run_with_mode(
+            ctx,
+            store,
+            request,
+            crate::delivery_surface::DeliveryMode::Serve,
+        )
+        .await
+    }
+    /// Prepares a run using a complete host configuration under an explicit
+    /// [`crate::delivery_surface::DeliveryMode`] (`Serve` vs. `StandaloneMcp`,
+    /// plan2:MT-10).
+    pub async fn prepare_complete_run_with_mode(
+        ctx: &Context,
+        store: &Store,
+        request: CompletePrepareRunRequest,
+        delivery_mode: crate::delivery_surface::DeliveryMode,
     ) -> Result<LoadedRunApplicationSnapshot> {
         ctx.require(&[Role::Host])?;
         identifier(&request.run_id)?;
@@ -1165,6 +1215,7 @@ impl ReleaseStore {
                 task_input_digest: request.task_input_digest,
                 evolution_enabled: request.evolution_enabled,
                 capability_level: request.capability_level,
+                delivery_mode,
             },
         )
         .await
@@ -1230,20 +1281,61 @@ impl ReleaseStore {
         let environment_digest = requested_environment_digest;
         let caps_digest = requested_caps_digest;
         let pointer = load_pointer(&mut session, ctx, &request.profile_id).await?;
-        let (release_id, bundle_digest, projection) = if request.evolution_enabled {
+        let (release_id, bundle_digest, projection, delivery_environment_differs) = if request
+            .evolution_enabled
+        {
             if let Some(release_id) = &pointer.active_release_id {
                 let release: PersistentRelease = session.need(ctx, "release", release_id).await?;
-                if release.state != PersistentReleaseState::Active
-                    || release.bundle_digest.as_str()
-                        != pointer.active_bundle_digest.as_deref().unwrap_or("")
-                    || release.environment_digest != environment_digest
+                let uses_delivery_digest = if let Some(expected_delivery_digest) =
+                    &release.delivery_environment_digest
                 {
-                    return Err(Error::Conflict("active release is incompatible".into()));
-                }
+                    if request.delivery_mode == crate::delivery_surface::DeliveryMode::StandaloneMcp
+                    {
+                        return Err(Error::Conflict(
+                            crate::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE.into(),
+                        ));
+                    }
+                    if release.state != PersistentReleaseState::Active
+                        || release.bundle_digest.as_str()
+                            != pointer.active_bundle_digest.as_deref().unwrap_or("")
+                    {
+                        return Err(Error::Conflict("active release is incompatible".into()));
+                    }
+                    let complete = request.system_snapshot.complete().ok_or_else(|| {
+                        Error::Conflict(
+                            crate::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE.into(),
+                        )
+                    })?;
+                    let current_delivery_digest =
+                        crate::delivery_surface::compute_delivery_environment_digest(
+                            ctx.namespace(),
+                            &request.profile_id,
+                            &surface,
+                            complete,
+                            &request.host_capabilities,
+                            request.capability_level,
+                        )?;
+                    if expected_delivery_digest != &current_delivery_digest {
+                        return Err(Error::Conflict(
+                            crate::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE.into(),
+                        ));
+                    }
+                    true
+                } else {
+                    if release.state != PersistentReleaseState::Active
+                        || release.bundle_digest.as_str()
+                            != pointer.active_bundle_digest.as_deref().unwrap_or("")
+                        || release.environment_digest != environment_digest
+                    {
+                        return Err(Error::Conflict("active release is incompatible".into()));
+                    }
+                    false
+                };
                 revalidate_current_release(&mut session, ctx, &release).await?;
                 let candidate: ReadCandidate =
                     session.need(ctx, "artifact", &release.candidate_id).await?;
-                if let Some(complete) = request.system_snapshot.complete() {
+                if !uses_delivery_digest && let Some(complete) = request.system_snapshot.complete()
+                {
                     validate_versioned_release_snapshot_source(
                         &mut session,
                         ctx,
@@ -1260,12 +1352,18 @@ impl ReleaseStore {
                     &request.system_snapshot,
                     request.capability_level,
                 )?;
-                (Some(release.id), Some(release.bundle_digest), projection)
+                (
+                    Some(release.id),
+                    Some(release.bundle_digest),
+                    projection,
+                    uses_delivery_digest,
+                )
             } else {
                 (
                     None,
                     None,
                     baseline_loaded_projection(&request.system_snapshot),
+                    false,
                 )
             }
         } else {
@@ -1273,6 +1371,7 @@ impl ReleaseStore {
                 None,
                 None,
                 baseline_loaded_projection(&request.system_snapshot),
+                false,
             )
         };
         let material = AppliedRequestMaterial {
@@ -1337,7 +1436,8 @@ impl ReleaseStore {
                 evolution_enabled: request.evolution_enabled,
             })
         };
-        let record = LoadedRunApplicationSnapshot::from_wire(wire)?;
+        let mut record = LoadedRunApplicationSnapshot::from_wire(wire)?;
+        record.delivery_environment_differs = delivery_environment_differs;
         session
             .put(ctx, "artifact", &snapshot_id, ctx.actor(), &record)
             .await?;
@@ -1499,17 +1599,54 @@ impl ReleaseStore {
                 Some(surface)
             }
         };
+        let mut snapshot = snapshot;
         if let Some(release_id) = &snapshot.release_id {
             let release: PersistentRelease = session.need(ctx, "release", release_id).await?;
-            if !matches!(
-                release.state,
-                PersistentReleaseState::Active | PersistentReleaseState::Superseded
-            ) || release.profile_id != snapshot.profile_id
-                || release.bundle_digest.as_str() != snapshot.bundle_digest.as_deref().unwrap_or("")
-                || release.environment_digest != snapshot.environment_digest
-            {
-                return Err(Error::Forbidden);
-            }
+            let uses_delivery_digest =
+                if let Some(expected_delivery_digest) = &release.delivery_environment_digest {
+                    if !matches!(
+                        release.state,
+                        PersistentReleaseState::Active | PersistentReleaseState::Superseded
+                    ) || release.profile_id != snapshot.profile_id
+                        || release.bundle_digest.as_str()
+                            != snapshot.bundle_digest.as_deref().unwrap_or("")
+                    {
+                        return Err(Error::Forbidden);
+                    }
+                    let (Some(surface), Some(complete)) = (&current_surface, snapshot.current_v3())
+                    else {
+                        return Err(Error::Conflict(
+                            crate::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE.into(),
+                        ));
+                    };
+                    let current_delivery_digest =
+                        crate::delivery_surface::compute_delivery_environment_digest(
+                            ctx.namespace(),
+                            &snapshot.profile_id,
+                            surface,
+                            &complete.system_snapshot,
+                            &complete.host_capabilities,
+                            complete.capability_level,
+                        )?;
+                    if expected_delivery_digest != &current_delivery_digest {
+                        return Err(Error::Conflict(
+                            crate::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE.into(),
+                        ));
+                    }
+                    true
+                } else {
+                    if !matches!(
+                        release.state,
+                        PersistentReleaseState::Active | PersistentReleaseState::Superseded
+                    ) || release.profile_id != snapshot.profile_id
+                        || release.bundle_digest.as_str()
+                            != snapshot.bundle_digest.as_deref().unwrap_or("")
+                        || release.environment_digest != snapshot.environment_digest
+                    {
+                        return Err(Error::Forbidden);
+                    }
+                    false
+                };
             let candidate: ReadCandidate =
                 session.need(ctx, "artifact", &release.candidate_id).await?;
             if candidate.bundle_digest != release.bundle_digest
@@ -1524,7 +1661,7 @@ impl ReleaseStore {
             } else {
                 revalidate_release(session, ctx, &release).await?;
             }
-            if let Some(complete) = snapshot.current_v3() {
+            if !uses_delivery_digest && let Some(complete) = snapshot.current_v3() {
                 validate_versioned_release_snapshot_source(
                     session,
                     ctx,
@@ -1534,6 +1671,7 @@ impl ReleaseStore {
                 )
                 .await?;
             }
+            snapshot.delivery_environment_differs = uses_delivery_digest;
             if let (Some(surface), Some(capabilities)) =
                 (&current_surface, snapshot.raw_capabilities())
             {
@@ -2641,6 +2779,7 @@ mod tests {
             expected_parent_release_id: None,
             expected_pointer_epoch: 0,
             state: PersistentReleaseState::Active,
+            delivery_environment_digest: None,
         };
         assert!(validate_persisted_approval_binding(&release, &candidate).is_ok());
         assert!(validate_stored_release_identity(&release, &candidate, &view).is_ok());
@@ -2808,6 +2947,7 @@ mod tests {
                 expected_parent_release_id: pointer.active_release_id.clone(),
                 expected_pointer_epoch: pointer.epoch,
                 state: PersistentReleaseState::Active,
+                delivery_environment_digest: None,
             };
             write_release_content(&mut session, &self.admin, &release)
                 .await
@@ -3377,6 +3517,7 @@ mod tests {
             expected_parent_release_id: None,
             expected_pointer_epoch: 0,
             state: PersistentReleaseState::Active,
+            delivery_environment_digest: None,
         };
         let mut session = store.session().await.unwrap();
         // This fixture exercises the actual private content/idempotence primitives,
@@ -3436,6 +3577,7 @@ mod tests {
             expected_parent_release_id: None,
             expected_pointer_epoch: 0,
             state: PersistentReleaseState::Approved,
+            delivery_environment_digest: None,
         };
         let mut prior = None;
         for state in [
@@ -3553,6 +3695,7 @@ mod tests {
             expected_parent_release_id: None,
             expected_pointer_epoch: 0,
             state: PersistentReleaseState::Approved,
+            delivery_environment_digest: None,
         };
         let mut session = store.session().await.unwrap();
         write_release_content(&mut session, &admin, &component)
