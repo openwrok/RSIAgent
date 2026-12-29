@@ -1,6 +1,7 @@
 //! Role-gated model and persistent management dispatch.
 mod backup;
 mod budget_amend;
+mod command;
 mod dev_channel;
 mod findings_ack;
 mod memory_bank;
@@ -18,6 +19,10 @@ use crate::streaming_evaluator::{
     IndependentEvaluationControl, IssueTicketRequest, ProtectedHoldoutRecord,
     ProtectedHoldoutRecordV2, RegisteredEvaluationControl, RegisteredEvaluationControlV3,
     StreamingEvaluationStatus,
+};
+pub use command::{
+    CommandConfig, CommandError, CommandRefusal, ManagementOutcome, authorize_command,
+    command_refusal,
 };
 use evo_core::contract::{MODEL_TOOLS, admin_ops, reject_admin_as_model_tool};
 #[cfg(test)]
@@ -112,24 +117,13 @@ fn required_management_role(ctx: &Context, operation: &str) -> Result<()> {
         // C_probe_compose enable/disable facts are Admin-only (§6.7.5 Q-46).
         | "development.probe_compose.enable"
         | "development.probe_compose.disable" => ctx.require(&[Role::Admin]),
-        op if memory_bank::OPERATIONS.contains(&op) => memory_bank::dispatch(ctx, op),
         op if memory_records_archive::OPERATIONS.contains(&op) => {
             memory_records_archive::dispatch(ctx, op)
         }
         op if memory_cleanup::OPERATIONS.contains(&op) => memory_cleanup::dispatch(ctx, op),
         op if views::OPERATIONS.contains(&op) => views::dispatch(ctx, op),
-        op if memory_records_correct::OPERATIONS.contains(&op) => {
-            memory_records_correct::dispatch(ctx, op)
-        }
         op if memory_taint::OPERATIONS.contains(&op) => memory_taint::dispatch(ctx, op),
-        op if budget_amend::OPERATIONS.contains(&op) => budget_amend::dispatch(ctx, op),
-        op if service_routing::OPERATIONS.contains(&op) => service_routing::dispatch(ctx, op),
-        op if optimization_sources::OPERATIONS.contains(&op) => {
-            optimization_sources::dispatch(ctx, op)
-        }
-        op if memory_policy::OPERATIONS.contains(&op) => memory_policy::dispatch(ctx, op),
-        op if dev_channel::OPERATIONS.contains(&op) => dev_channel::dispatch(ctx, op),
-        op if findings_ack::OPERATIONS.contains(&op) => findings_ack::dispatch(ctx, op),
+        // Synchronous commands are not listed: `command.rs` runs them.
         _ => Err(Error::Invalid("management_operation_not_wired".into())),
     }
 }
@@ -760,6 +754,7 @@ pub struct ManagementDispatcher {
     recovery_started: Arc<AtomicBool>,
     active_workers: Arc<Mutex<BTreeSet<String>>>,
     optimization_runtime: Option<Arc<crate::optimization::ManagementOptimizationRuntime>>,
+    command_config: CommandConfig,
 }
 
 impl ManagementDispatcher {
@@ -795,6 +790,7 @@ impl ManagementDispatcher {
             recovery_started: Arc::new(AtomicBool::new(false)),
             active_workers: Arc::new(Mutex::new(BTreeSet::new())),
             optimization_runtime: runtime.map(Arc::new),
+            command_config: CommandConfig::default(),
         })
     }
 
