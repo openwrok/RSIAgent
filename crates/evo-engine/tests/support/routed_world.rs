@@ -435,6 +435,14 @@ fn loopback_answer(request: &Value) -> String {
         "reflection-success" => ("preserve-rule", "applicability", json!([source])),
         other => panic!("unexpected batch {other}"),
     };
+    // A `nulled-…` model writes each field name as a map holding a null.
+    let written = |field: &str| {
+        if model.starts_with("nulled-") {
+            json!({ field: null })
+        } else {
+            json!(field)
+        }
+    };
     let edits: Vec<_> = (0..count)
         .map(|n| {
             json!({
@@ -444,7 +452,7 @@ fn loopback_answer(request: &Value) -> String {
                 "support": [source],
                 "counterexamples": counterexamples,
                 "dependencies": [source],
-                "edit": {"field": field,
+                "edit": {"field": written(field),
                          "operation": {"op": "insert", "at": "end", "text": " [fixture]"}},
             })
         })

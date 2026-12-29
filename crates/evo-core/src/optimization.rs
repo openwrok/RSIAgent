@@ -499,7 +499,8 @@ pub enum ModelInsertAt {
 }
 
 /// Parses a candidate-generation answer. Every object must be written as an
-/// object: the derived readers alone would also take an array of its values.
+/// object: the derived readers alone would also take an array of its values, and
+/// `{"name": null}` where the contract has a string.
 pub fn parse_model_suggestions(output: &str) -> Result<Vec<ModelEditSuggestion>> {
     let refused = || Error::Invalid("not a model suggestion list".into());
     // The typed reading comes first: it is the one that refuses duplicate keys.
@@ -509,7 +510,11 @@ pub fn parse_model_suggestions(output: &str) -> Result<Vec<ModelEditSuggestion>>
         items.iter().all(|item| {
             item.is_object()
                 && item["edit"].is_object()
+                && item["edit"]["field"].is_string()
                 && item["edit"]["operation"].is_object()
+                && item["edit"]["operation"]
+                    .get("at")
+                    .is_none_or(serde_json::Value::is_string)
                 && ["support", "counterexamples", "dependencies"]
                     .iter()
                     .all(|key| {

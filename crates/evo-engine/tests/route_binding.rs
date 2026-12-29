@@ -553,6 +553,54 @@ async fn a_policy_without_a_ranking_service_never_reports_a_retirement() {
     assert_eq!(a.services["ranking"].count(), 0);
 }
 
+/// The answer is refused after its call was paid for: the call stays settled.
+#[tokio::test]
+async fn a_field_name_carrying_a_null_is_refused_with_its_calls_settled() {
+    let a = pooled("nulled", &ROUTED_SLOTS);
+    let world = world(&a).await;
+    install(&world.store, &world.admin, &a).await;
+    let job = run(&per_job(&world), &world.admin, &world.request).await;
+    assert_eq!(
+        outcome(&job),
+        (
+            ManagementJobState::Blocked,
+            "optimization_completed",
+            Some("suggestion_shape_invalid")
+        )
+    );
+    let progress = job.optimization.as_ref().unwrap();
+    assert!(
+        progress
+            .stages
+            .iter()
+            .all(|stage| stage.kind != "edit_compiled")
+    );
+    assert!(a.services["reflection"].count() > 0);
+    assert_eq!(requests(&a), a.services["reflection"].count());
+    let pool = pool(&world.path).await;
+    let rows: Vec<(String, String, i64)> =
+        sqlx::query_as("SELECT stage,state,COALESCE(actual_cost_micros,0) FROM root_budget_calls")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    assert_eq!(rows.len(), requests(&a), "{rows:?}");
+    assert!(
+        rows.iter().all(|(stage, state, cost)| {
+            stage == "reflection" && state == "finalized" && *cost > 0
+        }),
+        "{rows:?}"
+    );
+    let root = world
+        .store
+        .root_budget(&world.admin, "management-scope")
+        .await
+        .unwrap()
+        .unwrap();
+    let charged: i64 = rows.iter().map(|(_, _, cost)| cost).sum();
+    assert_eq!((root.reserved_micros, root.spent_micros), (0, charged));
+}
+
 #[tokio::test]
 async fn a_registration_of_another_build_fails_the_job_under_its_own_code() {
     let a = table("a", &ROUTED_SLOTS);
