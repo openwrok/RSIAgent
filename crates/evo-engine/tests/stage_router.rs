@@ -928,6 +928,47 @@ async fn reserve(store: &Store, request: &ModelRequest) {
     session.commit().await.unwrap();
 }
 
+/// The same for a request bound to its compiler inputs.
+async fn reserve_bound<T: serde::Serialize>(store: &Store, bound: &T) {
+    let read = read_bound(bound);
+    let request = read.request.clone();
+    let reservation = BudgetCallReservation {
+        billing_scope: SCOPE.into(),
+        call_id: request.request_id.clone(),
+        dispatch_group_id: request.episode_id.clone(),
+        stage: BudgetStage::Merge,
+        actual_input_digest: request.cache_key_digest.clone(),
+        request_artifact: Some(
+            BudgetArtifact::from_serializable(read.schema_version.clone(), &read).unwrap(),
+        ),
+        max_cost_micros: CAP,
+        lease_token: hash(b"interrupted-owner"),
+        lease_until: 2,
+        now: 1,
+    };
+    let sources: Vec<_> = RUNS.iter().map(|run| (*run).to_string()).collect();
+    let mut session = store.session().await.unwrap();
+    session
+        .reserve_budget_call_with_sources_typed(&worker(), &reservation, &sources)
+        .await
+        .unwrap()
+        .unwrap();
+    session.commit().await.unwrap();
+}
+
+/// The unsent reservation gave its amount back; the root still holds `held`.
+async fn assert_released(store: &Store, call_id: &str, code: &str, held: i64) {
+    let calls = calls(store).await;
+    let call = calls.iter().find(|call| call.call_id == call_id).unwrap();
+    assert_eq!(call.state, BudgetCallState::Released);
+    assert_eq!(
+        call.terminal_reason.as_deref(),
+        Some(format!("broker_pre_dispatch_v1.{code}").as_str())
+    );
+    assert_eq!(call.dispatch_id, None);
+    assert_eq!(untouched(store).await.0, held);
+}
+
 #[tokio::test]
 async fn a_reserved_call_is_recovered_by_the_present_rules() {
     let services = Services::new(None);
@@ -943,20 +984,18 @@ async fn a_reserved_call_is_recovered_by_the_present_rules() {
     let response = router.dispatch(matching.clone()).await.unwrap();
     assert_completed(&response, &matching.request_id);
 
-    // A reservation already on the ledger is not judged again for its model.
+    // An unsent reservation for another model is released, not sent.
     let other = model_request(
         "resumed-other",
         ModelStage::Merge,
         &services.model_digest("ranking"),
     );
     reserve(&store, &other).await;
-    let response = router.dispatch(other).await.unwrap();
-    assert!(
-        matches!(response, ModelResponse::Uncertain { .. }),
-        "{response:?}"
-    );
+    let response = router.dispatch(other.clone()).await.unwrap();
+    assert_wrong_model(&response, &other.request_id);
     assert_eq!(services.counts(), services.expected(&[("merge", 1)]));
     assert_eq!(calls(&store).await.len(), 2);
+    assert_released(&store, &other.request_id, "configuration_mismatch", 0).await;
 }
 
 #[tokio::test]
@@ -1433,7 +1472,7 @@ async fn a_settled_bound_call_is_replayed_after_its_service_retired() {
 }
 
 #[tokio::test]
-async fn a_reserved_call_of_a_retired_service_is_recovered_by_the_present_rules() {
+async fn a_reserved_call_of_a_retired_service_is_released_unsent() {
     let services = Services::new(None);
     let (_dir, _path, store) = seeded_store().await;
     let router = router(&store, &services, &SLOTS).await;
@@ -1445,9 +1484,93 @@ async fn a_reserved_call_of_a_retired_service_is_recovered_by_the_present_rules(
     );
     reserve(&store, &request).await;
     retire(&store, "merge").await;
-    let response = router.dispatch(request.clone()).await.unwrap();
-    assert_completed(&response, &request.request_id);
-    assert_eq!(services.counts(), services.expected(&[("merge", 1)]));
+    // The same answer again, now read from the released row.
+    for _ in 0..2 {
+        let response = router.dispatch(request.clone()).await.unwrap();
+        assert_retired(&response, &request.request_id);
+    }
+    assert_eq!(services.counts(), services.expected(&[]));
+    assert_released(&store, &request.request_id, "routing_service_retired", 0).await;
+}
+
+/// A router built after the retirement has no broker for the slot.
+#[tokio::test]
+async fn a_router_built_after_the_retirement_releases_the_reservation() {
+    let services = Services::new(None);
+    let (_dir, _path, store) = seeded_store().await;
+    let before = router(&store, &services, &SLOTS).await;
+    authorize_root(&store, before.pricing_version()).await;
+    let request = model_request(
+        "resumed",
+        ModelStage::Merge,
+        &services.model_digest("merge"),
+    );
+    reserve(&store, &request).await;
+    retire(&store, "merge").await;
+    let mut registrations = services.registrations.clone();
+    registrations.get_mut(&service_id("merge")).unwrap().retired = true;
+    let after = StageBrokerRouter::new(
+        store.clone(),
+        NAMESPACE,
+        &routes(&SLOTS),
+        &registrations,
+        account(),
+    )
+    .unwrap();
+    let response = after.dispatch(request.clone()).await.unwrap();
+    assert_retired(&response, &request.request_id);
+    assert_eq!(services.counts(), services.expected(&[]));
+    assert_released(&store, &request.request_id, "routing_service_retired", 0).await;
+}
+
+#[tokio::test]
+async fn a_reserved_bound_call_is_released_when_it_must_not_be_sent() {
+    let services = Services::new(None);
+    let (_dir, _path, store) = seeded_store().await;
+    let router = router(&store, &services, &SLOTS).await;
+    authorize_root(&store, router.pricing_version()).await;
+    let compiler = current_compiler_use(&store, 1).await;
+    let bound = |name: &str, model: &str| {
+        CurrentBoundModelRequest::new(
+            model_request(name, ModelStage::Merge, &services.model_digest(model)),
+            compiler.clone(),
+        )
+        .unwrap()
+    };
+    let (other, late) = (
+        bound("other-model", "ranking"),
+        bound("retired-late", "merge"),
+    );
+    reserve_bound(&store, &other).await;
+    reserve_bound(&store, &late).await;
+
+    let response = router
+        .dispatch_compiler_bound(read_bound(&other))
+        .await
+        .unwrap();
+    assert_wrong_model(&response, "optimizer-other-model");
+    assert_released(
+        &store,
+        "optimizer-other-model",
+        "configuration_mismatch",
+        CAP,
+    )
+    .await;
+
+    retire(&store, "merge").await;
+    let response = router
+        .dispatch_compiler_bound(read_bound(&late))
+        .await
+        .unwrap();
+    assert_retired(&response, "optimizer-retired-late");
+    assert_released(
+        &store,
+        "optimizer-retired-late",
+        "routing_service_retired",
+        0,
+    )
+    .await;
+    assert_eq!(services.counts(), services.expected(&[]));
 }
 
 #[tokio::test]

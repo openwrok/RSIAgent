@@ -25,6 +25,7 @@ use routed_world::{
     PaidWorld, ROUTED_CAP, ROUTED_SLOTS, RoutingTable, authorize, paid_runner, paid_world,
 };
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -139,15 +140,19 @@ fn account(scope: &str) -> StageBrokerAccount {
 }
 
 fn per_job(world: &PaidWorld) -> ManagementDispatcher {
+    per_job_on(world, &world.store)
+}
+
+fn per_job_on(world: &PaidWorld, store: &Store) -> ManagementDispatcher {
     let factory = RoutedRuntimeFactory::new(
-        paid_runner(&world.store),
+        paid_runner(store),
         world.journal.clone(),
         settings(),
         account("management-scope"),
     )
     .unwrap();
     ManagementDispatcher::with_optimization_runtime_factory(
-        world.store.clone(),
+        store.clone(),
         vec![world.admin.clone()],
         factory,
     )
@@ -347,6 +352,21 @@ async fn a_replay_returns_the_bound_job_and_later_jobs_take_the_new_route() {
     assert_eq!(requests(&a), sent);
 }
 
+async fn retire(world: &PaidWorld, service_id: &str) {
+    let mut session = world.store.session().await.unwrap();
+    session
+        .retire_service_registration(&world.admin, service_id, "retire", &hash(b"retire"), 2)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+}
+
+async fn pool(path: &Path) -> sqlx::SqlitePool {
+    sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap()
+}
+
 /// The job ended before anything was reserved or sent.
 async fn assert_unspent(world: &PaidWorld, tables: &[&RoutingTable]) {
     assert_eq!(calls(world).await, 0);
@@ -534,4 +554,193 @@ async fn a_new_price_needs_a_new_root() {
     assert_completed(&job);
     assert_route(&job, &world, &dearer);
     assert!(requests(&dearer) > 0);
+}
+
+/// Only the stages the step is about to use are judged.
+#[tokio::test]
+async fn a_retirement_in_a_slot_the_step_does_not_use_changes_nothing() {
+    let a = table("a", &ROUTED_SLOTS);
+    let world = world(&a).await;
+    install(&world.store, &world.admin, &a).await;
+    retire(&world, "a-consolidation").await;
+    let job = run(&per_job(&world), &world.admin, &world.request).await;
+    assert_completed(&job);
+    assert!(requests(&a) > 0);
+}
+
+#[tokio::test]
+async fn a_retired_reflection_service_fails_the_job_before_any_reservation() {
+    let a = table("a", &ROUTED_SLOTS);
+    let world = world(&a).await;
+    install(&world.store, &world.admin, &a).await;
+    retire(&world, "a-reflection").await;
+    let job = run(&per_job(&world), &world.admin, &world.request).await;
+    assert_eq!(
+        outcome(&job),
+        (
+            ManagementJobState::Failed,
+            "failed",
+            Some("routing_service_retired")
+        )
+    );
+    assert_unspent(&world, &[&a]).await;
+}
+
+/// The digests written at acceptance stand: a runtime that names others is
+/// refused before anything is reserved.
+#[tokio::test]
+async fn a_fixed_runtime_of_other_models_never_rewrites_the_job() {
+    let a = table("a", &ROUTED_SLOTS);
+    // The same service ids at the same prices, so the same policy and price set.
+    let twin = RoutingTable::named("n", "a", "twin", &ROUTED_SLOTS, 200, 1_500_000);
+    assert_eq!(twin.price_version(), a.price_version());
+    let world = world(&a).await;
+    install(&world.store, &world.admin, &a).await;
+    let runtime = ManagementOptimizationRuntime::routed(
+        twin.router(&world.store),
+        paid_runner(&world.store),
+        world.journal.clone(),
+        settings(),
+    )
+    .unwrap();
+    let dispatcher = ManagementDispatcher::with_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        Some(runtime),
+    )
+    .unwrap();
+    let job = run(&dispatcher, &world.admin, &world.request).await;
+    assert_eq!(outcome(&job), UNCONFIGURED);
+    assert_route(&job, &world, &a);
+    assert_unspent(&world, &[&a, &twin]).await;
+}
+
+#[tokio::test]
+async fn a_job_whose_model_digest_differs_from_its_route_is_not_run() {
+    let a = table("a", &ROUTED_SLOTS);
+    let world = world(&a).await;
+    install(&world.store, &world.admin, &a).await;
+    let id = accepted_only(&world).await;
+    let stored = hash(b"another model set");
+    let pool = pool(&world.path).await;
+    sqlx::query("UPDATE objects SET body=json_set(body,'$.routing_model_digest',?) WHERE id=?")
+        .bind(&stored)
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let dispatcher = per_job(&world);
+    assert_eq!(dispatcher.recover_pending().await.unwrap(), 1);
+    let job = finished(&dispatcher, &world.admin, &id).await;
+    assert_eq!(
+        outcome(&job),
+        (ManagementJobState::Failed, "failed", Some("conflict"))
+    );
+    assert_eq!(job.routing_model_digest, Some(stored));
+    assert_eq!(
+        job.routing_policy_digest.as_deref(),
+        Some(a.router(&world.store).routing_policy_digest())
+    );
+    assert_unspent(&world, &[&a]).await;
+}
+
+/// The database of a process that ended after it reserved its first call and
+/// before it sent it. It is copied while the call is held at the service, and
+/// the copy's row is put back to the state before the dispatch.
+async fn ended_before_the_first_send(world: &PaidWorld, table: &RoutingTable) -> (String, PathBuf) {
+    let (arrived, release) = table.services["reflection"].hold_next();
+    let dispatcher = per_job(world);
+    let id = submit(&dispatcher, &world.admin, &world.request).await.id;
+    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
+        .await
+        .unwrap();
+    let copy = world.path.with_file_name("ended.sqlite3");
+    let original = pool(&world.path).await;
+    sqlx::query("VACUUM INTO ?")
+        .bind(copy.to_str().unwrap())
+        .execute(&original)
+        .await
+        .unwrap();
+    original.close().await;
+    release.send(()).unwrap();
+    finished(&dispatcher, &world.admin, &id).await;
+
+    let copied = pool(&copy).await;
+    let rows = sqlx::query(
+        "UPDATE root_budget_calls
+            SET state='reserved',dispatch_id=NULL,dispatched_at=NULL,execution_closed=1",
+    )
+    .execute(&copied)
+    .await
+    .unwrap();
+    assert_eq!(rows.rows_affected(), 1);
+    copied.close().await;
+    (id, copy)
+}
+
+/// Starts over on `path`.
+async fn restarted(world: &PaidWorld, path: &Path, id: &str) -> (ManagementJobV2, Store) {
+    let store = Store::open(path).await.unwrap();
+    store
+        .recover_interrupted_dispatches(now().unwrap())
+        .await
+        .unwrap();
+    let dispatcher = per_job_on(world, &store);
+    assert_eq!(dispatcher.recover_pending().await.unwrap(), 1);
+    let job = finished(&dispatcher, &world.admin, id).await;
+    (job, store)
+}
+
+async fn assert_nothing_held(store: &Store, admin: &Context) {
+    let root = store
+        .root_budget(admin, "management-scope")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((root.reserved_micros, root.spent_micros), (0, 0));
+}
+
+#[tokio::test]
+async fn a_recovered_step_of_another_build_fails_and_gives_its_reservation_back() {
+    let a = table("a", &ROUTED_SLOTS);
+    let world = world(&a).await;
+    install(&world.store, &world.admin, &a).await;
+    let (id, copy) = ended_before_the_first_send(&world, &a).await;
+    // The same services, as another build registered them.
+    let store = Store::open(&copy).await.unwrap();
+    let raw = pool(&copy).await;
+    sqlx::query("DELETE FROM model_service_registrations")
+        .execute(&raw)
+        .await
+        .unwrap();
+    raw.close().await;
+    register(&store, &world.admin, &a, Some(&hash(b"another build"))).await;
+    drop(store);
+
+    let sent = requests(&a);
+    let (job, store) = restarted(&world, &copy, &id).await;
+    assert_eq!(
+        outcome(&job),
+        (
+            ManagementJobState::Failed,
+            "failed",
+            Some("routing_service_code_changed")
+        )
+    );
+    assert_nothing_held(&store, &world.admin).await;
+    assert_eq!(requests(&a), sent);
+}
+
+#[tokio::test]
+async fn a_recovered_step_of_this_build_ends_as_a_lost_worker() {
+    let a = table("a", &ROUTED_SLOTS);
+    let world = world(&a).await;
+    install(&world.store, &world.admin, &a).await;
+    let (id, copy) = ended_before_the_first_send(&world, &a).await;
+    let sent = requests(&a);
+    let (job, store) = restarted(&world, &copy, &id).await;
+    assert_eq!(job.error_code.as_deref(), Some("management_worker_exited"));
+    assert_nothing_held(&store, &world.admin).await;
+    assert_eq!(requests(&a), sent);
 }

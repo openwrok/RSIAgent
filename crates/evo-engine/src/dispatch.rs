@@ -3143,7 +3143,8 @@ async fn run_optimization_management(
         // A fixed runtime cannot stand in for the route a job is bound to.
         Some(OptimizationSource::Fixed(runtime))
             if job.routing_policy_digest.is_none()
-                || job.routing_policy_digest.as_deref() == runtime.routing_policy_digest() =>
+                || (job.routing_policy_digest.as_deref() == runtime.routing_policy_digest()
+                    && job.routing_model_digest.as_deref() == runtime.routing_model_digest()) =>
         {
             Some(runtime.as_ref())
         }
@@ -8194,6 +8195,42 @@ impl ManagementDispatcher {
 }
 
 impl ManagementDispatcher {
+    /// The outcome of a step that was running when the process ended and whose
+    /// route this build must not send on (plan2:H2-09). `None` leaves the
+    /// restart as it was observed. What was already sent settles as stored.
+    async fn route_of_another_build(
+        &self,
+        ctx: &Context,
+        claimed: &ManagementJobV2,
+        observed: &ObservedWorkerExit,
+    ) -> Result<Option<ObservedWorkerExit>> {
+        if !matches!(observed, ObservedWorkerExit::Restarted)
+            || claimed.operation != "optimization.step"
+            || claimed.state != ManagementJobState::Running
+            || claimed.cancel_requested
+            || claimed.error_code.is_some()
+        {
+            return Ok(None);
+        }
+        let (Some(OptimizationSource::PerJob(factory)), Some(digest)) = (
+            self.optimization_runtime.as_deref(),
+            &claimed.routing_policy_digest,
+        ) else {
+            return Ok(None);
+        };
+        match factory.runtime(ctx, &self.store, digest).await {
+            Err(Error::Conflict(code)) if code == "routing_service_code_changed" => {
+                Ok(Some(ObservedWorkerExit::Completed(JobOutcome {
+                    state: ManagementJobState::Failed,
+                    step: "failed".into(),
+                    result: None,
+                    error_code: Some(code),
+                })))
+            }
+            _ => Ok(None),
+        }
+    }
+
     async fn finish_observed_worker(
         &self,
         ctx: &Context,
@@ -8203,6 +8240,8 @@ impl ManagementDispatcher {
         if claimed.operation == "backup.create" {
             return backup::finish_observed(ctx, &self.store, claimed, observed).await;
         }
+        let lost = crate::boxed(|| self.route_of_another_build(ctx, claimed, observed)).await?;
+        let observed = lost.as_ref().unwrap_or(observed);
         if claimed.operation == "optimization.step" {
             let current = load_job_record(ctx, &self.store, &claimed.id).await?;
             if is_terminal(current.identity().state) {

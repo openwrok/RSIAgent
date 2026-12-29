@@ -320,6 +320,14 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     ),
     (
         "dispatch.rs",
+        "route_of_another_build",
+        1,
+        AfterClosing(
+            "the outcome of a restarted step, handed to finish_observed_worker ahead of the closing",
+        ),
+    ),
+    (
+        "dispatch.rs",
         "finish_observed_worker",
         13,
         AfterClosing("an optimization step goes through the ledger closing first"),
