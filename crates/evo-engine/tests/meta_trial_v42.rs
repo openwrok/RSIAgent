@@ -23,8 +23,11 @@
 //! `an_uncertain_call_of_one_stream_holds_the_roots_concurrency_slot_against_the_other`
 //! pin), an isolated workspace, an Improver approval registry, the next-job
 //! binding and `meta.start`.
+#[path = "support/model_answer.rs"]
+mod model_answer;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
+
 use async_trait::async_trait;
 use evo_core::contract::{HostCapabilities, ImproverPatch, Profile, SkillSnapshot};
 use evo_core::evaluation::DataUse;
@@ -369,7 +372,7 @@ fn fixture_output(request: &ModelRequest) -> Result<String> {
             },
         },
     };
-    serde_json::to_string(&vec![suggestion]).map_err(|_| Error::Internal)
+    Ok(crate::model_answer::model_answer(request, &[suggestion]))
 }
 
 /// The fixture transport behind the real broker: it answers like the fixture
