@@ -692,19 +692,19 @@ occurrence_time = ""
 
 [[format]]
 schema = "rsia.delivery_surface.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
-capacity = ""
+capacity = "delivery_surface_records"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.delivery_surface_selection.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
-capacity = ""
+capacity = "delivery_surface_selections"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.formal_registration_version.v1"
