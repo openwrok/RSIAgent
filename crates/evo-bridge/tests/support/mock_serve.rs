@@ -4,7 +4,7 @@
 //! Lives strictly under `tests/` so it is never linked into production binaries.
 
 use crate::support::schema_check::{
-    ErrorCodeRegistry, SchemaStore, jcs_canonical, migration_schema_digests, sha256_hex,
+    ErrorCodeRegistry, SchemaStore, jcs_canonical, migration_schema_digests, repo_root, sha256_hex,
 };
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -13,17 +13,23 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use evo_core::contract::CapabilityLevel;
+use evo_core::evidence::{
+    EvidenceMember, ExecutionAttestation, Purpose, TaskOrigin, verify_evidence_member_content_v3,
+};
+use evo_core::optimization::OptimizationTrace;
 use evo_core::{
     Candidate, CandidateState, Feedback, FeedbackRecord, Inspect, Prepare, Prepared, Proposal, Run,
-    Validate, hash, identifier, text,
+    Validate, fingerprint, hash, identifier, text,
 };
 use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -58,10 +64,15 @@ pub struct MockBank {
 
 #[derive(Debug, Clone, Default)]
 pub struct MockFaults {
-    pub delivery_mismatch_v1: bool,
     pub delivery_mismatch_v2: bool,
     pub promotion_disabled: bool,
     pub shutting_down: bool,
+    /// Deliberately emits an invalid schema-backed 200 body on `GET /v1/health`
+    /// to verify the mock server's pre-emit schema guard intercepts it.
+    pub emit_invalid_ok_response: bool,
+    /// Deliberately emits an unregistered error code on `GET /healthz` to
+    /// verify the mock server's pre-emit error-registry guard intercepts it.
+    pub emit_invalid_error_response: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -72,7 +83,6 @@ pub struct MockConfig {
     pub git_sha: String,
     pub schema_digests: BTreeMap<String, String>,
     pub banks: Option<Vec<MockBank>>,
-    pub notices: Option<Vec<Value>>,
     pub faults: MockFaults,
 }
 
@@ -127,7 +137,6 @@ impl MockConfig {
             git_sha: MOCK_GIT_SHA.into(),
             schema_digests: migration_schema_digests(),
             banks: None,
-            notices: None,
             faults: MockFaults::default(),
         }
     }
@@ -140,7 +149,6 @@ impl MockConfig {
             git_sha: MOCK_GIT_SHA.into(),
             schema_digests: migration_schema_digests(),
             banks: None,
-            notices: None,
             faults: MockFaults::default(),
         }
     }
@@ -191,7 +199,6 @@ impl MockConfig {
                 state: "active".into(),
                 allow_host_scope_promotion: true,
             }]),
-            notices: None,
             faults: MockFaults::default(),
         }
     }
@@ -207,6 +214,7 @@ struct MockStore {
     runs: BTreeMap<String, (String, Value)>,
     feedbacks: BTreeMap<String, (String, FeedbackRecord)>,
     candidates: BTreeMap<String, (String, Candidate)>,
+    host_traces: BTreeMap<String, String>,
     ingests: BTreeMap<(String, String, String), (String, Value)>,
     snapshots: BTreeMap<(String, String, String), (String, Value)>,
     snapshots_by_id: BTreeMap<String, (String, String, u64)>,
@@ -405,6 +413,47 @@ impl MockAppState {
     }
 }
 
+/// Single-source router builder that records every mounted `(METHOD, path)`
+/// tuple at the exact call site where the route is added to the `Router`, so
+/// `RunningMock::mounted_routes()` and the mounted handlers can never drift.
+struct MockRouterBuilder {
+    router: Router<MockAppState>,
+    mounted: Vec<(String, String)>,
+}
+
+impl MockRouterBuilder {
+    fn new() -> Self {
+        Self {
+            router: Router::new(),
+            mounted: Vec::new(),
+        }
+    }
+
+    fn get<H, T>(mut self, path: &'static str, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, MockAppState>,
+        T: 'static,
+    {
+        self.mounted.push(("GET".into(), path.into()));
+        self.router = self.router.route(path, get(handler));
+        self
+    }
+
+    fn post<H, T>(mut self, path: &'static str, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, MockAppState>,
+        T: 'static,
+    {
+        self.mounted.push(("POST".into(), path.into()));
+        self.router = self.router.route(path, post(handler));
+        self
+    }
+
+    fn finish(self, state: MockAppState) -> (Router, Vec<(String, String)>) {
+        (self.router.with_state(state), self.mounted)
+    }
+}
+
 pub struct RunningMock {
     pub base_url: String,
     mounted: Vec<(String, String)>,
@@ -435,40 +484,21 @@ impl RunningMock {
             store: Arc::new(Mutex::new(MockStore::default())),
         };
 
-        let mounted = vec![
-            ("GET".into(), "/healthz".into()),
-            ("GET".into(), "/v1/health".into()),
-            ("GET".into(), "/v2/health".into()),
-            ("POST".into(), "/v1/tools/prepare".into()),
-            ("POST".into(), "/v1/tools/feedback".into()),
-            ("POST".into(), "/v1/tools/propose".into()),
-            ("POST".into(), "/v1/tools/inspect".into()),
-            ("POST".into(), "/v1/host/trace".into()),
-            ("POST".into(), "/v1/host/memory/ingest_trace".into()),
-            ("POST".into(), "/v1/host/memory/snapshot".into()),
-            ("POST".into(), "/v1/host/memory/snapshot/renew".into()),
-            ("POST".into(), "/v1/host/memory/promote_scope".into()),
-            ("GET".into(), "/v1/host/memory/promotion".into()),
-        ];
-
-        let app = Router::new()
-            .route("/healthz", get(healthz))
-            .route("/v1/health", get(v1_health))
-            .route("/v2/health", get(v2_health))
-            .route("/v1/tools/prepare", post(prepare))
-            .route("/v1/tools/feedback", post(feedback))
-            .route("/v1/tools/propose", post(propose))
-            .route("/v1/tools/inspect", post(inspect))
-            .route("/v1/host/trace", post(host_trace))
-            .route("/v1/host/memory/ingest_trace", post(memory_ingest_trace))
-            .route("/v1/host/memory/snapshot", post(memory_snapshot))
-            .route(
-                "/v1/host/memory/snapshot/renew",
-                post(memory_snapshot_renew),
-            )
-            .route("/v1/host/memory/promote_scope", post(memory_promote_scope))
-            .route("/v1/host/memory/promotion", get(memory_promotion))
-            .with_state(state);
+        let (app, mounted) = MockRouterBuilder::new()
+            .get("/healthz", healthz)
+            .get("/v1/health", v1_health)
+            .get("/v2/health", v2_health)
+            .post("/v1/tools/prepare", prepare)
+            .post("/v1/tools/feedback", feedback)
+            .post("/v1/tools/propose", propose)
+            .post("/v1/tools/inspect", inspect)
+            .post("/v1/host/trace", host_trace)
+            .post("/v1/host/memory/ingest_trace", memory_ingest_trace)
+            .post("/v1/host/memory/snapshot", memory_snapshot)
+            .post("/v1/host/memory/snapshot/renew", memory_snapshot_renew)
+            .post("/v1/host/memory/promote_scope", memory_promote_scope)
+            .get("/v1/host/memory/promotion", memory_promotion)
+            .finish(state);
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -493,6 +523,14 @@ async fn healthz(State(state): State<MockAppState>, headers: HeaderMap, body: By
     }
     if let Err(resp) = state.require_empty_body(route, &headers, &body) {
         return *resp;
+    }
+    if state.config.faults.emit_invalid_error_response {
+        return state.err_response(
+            route,
+            StatusCode::BAD_REQUEST,
+            "unregistered_mock_self_test_code",
+            None,
+        );
     }
     if state.config.faults.shutting_down {
         return state.err_response(
@@ -538,11 +576,12 @@ async fn v1_health(State(state): State<MockAppState>, headers: HeaderMap, body: 
     if let Err(resp) = state.require_empty_body(route, &headers, &body) {
         return *resp;
     }
-    state.ok_schema_response(
-        route,
-        "v1-health.response.schema.json",
-        health_v1_json(&state),
-    )
+    let body = if state.config.faults.emit_invalid_ok_response {
+        json!({"bogus_unregistered_field": true})
+    } else {
+        health_v1_json(&state)
+    };
+    state.ok_schema_response(route, "v1-health.response.schema.json", body)
 }
 
 async fn v2_health(State(state): State<MockAppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -643,9 +682,6 @@ async fn prepare(State(state): State<MockAppState>, headers: HeaderMap, body: By
     }
     if request.validate().is_err() {
         return state.err_response(route, StatusCode::BAD_REQUEST, "invalid_input", None);
-    }
-    if state.config.faults.delivery_mismatch_v1 {
-        return state.err_response(route, StatusCode::CONFLICT, "conflict", None);
     }
 
     let payload_digest =
@@ -891,7 +927,7 @@ fn prepare_v2(
     });
     let request_digest = sha256_hex(jcs_canonical(&req_digest_pre).as_bytes());
 
-    let mut resp = json!({
+    let resp = json!({
         "protocol_version": 2,
         "run": run_obj,
         "skills": [],
@@ -901,11 +937,6 @@ fn prepare_v2(
         "request_digest": request_digest,
         "replayed": false,
     });
-    if let Some(notices) = &state.config.notices
-        && !notices.is_empty()
-    {
-        resp["notices"] = Value::Array(notices.clone());
-    }
 
     store
         .runs
@@ -961,7 +992,7 @@ async fn feedback(State(state): State<MockAppState>, headers: HeaderMap, body: B
         id: fb_id.clone(),
         owner: caller.actor.clone(),
         request,
-        verification: "self_reported_not_independent".into(),
+        verification: "self_reported_unverified".into(),
     };
     store
         .feedbacks
@@ -1018,11 +1049,12 @@ async fn propose(State(state): State<MockAppState>, headers: HeaderMap, body: By
 
     let seq = store.next_id();
     let cand_id = format!("cand-mock-{seq}");
+    let candidate_digest = fingerprint(&request).expect("proposal fingerprint");
     let candidate = Candidate {
         id: cand_id.clone(),
         owner: caller.actor.clone(),
         proposal: request,
-        digest: payload_digest.clone(),
+        digest: candidate_digest,
         state: CandidateState::Proposed,
         improver_version: IMPROVER_VERSION.into(),
         evaluation_id: None,
@@ -1098,6 +1130,64 @@ async fn inspect(State(state): State<MockAppState>, headers: HeaderMap, body: By
     }
 }
 
+/// Wire mirror of `evo_engine::evidence::StoredRunRecord` kept local to
+/// `tests/` so `evo-bridge` never depends on `evo-engine` (plan2:MT-16).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRunRecordWire {
+    id: String,
+    body: Vec<u8>,
+    parent_family: String,
+    task_origin: TaskOrigin,
+    execution_attestation: ExecutionAttestation,
+    purpose: Purpose,
+}
+
+/// Wire mirror of `evo_engine::evidence::StoredTraceAuthority` (plan2:MT-16).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredTraceAuthorityWire {
+    schema_version: String,
+    record: StoredRunRecordWire,
+    trace: OptimizationTrace,
+    excerpt_start: usize,
+    excerpt_end: usize,
+}
+
+impl StoredTraceAuthorityWire {
+    fn validate(&self) -> Result<(), StatusCode> {
+        let r = &self.record;
+        let t = &self.trace;
+        if self.schema_version != "rsia.optimization.source.v1"
+            || r.task_origin != TaskOrigin::TrustedRun
+            || r.execution_attestation != ExecutionAttestation::TrustedHost
+            || r.purpose != Purpose::Development
+            || t.purpose != r.purpose
+            || t.run_id != r.id
+            || t.parent_family != r.parent_family
+            || t.source_digest != hash(&r.body)
+            || r.body.get(self.excerpt_start..self.excerpt_end) != Some(t.excerpt.as_bytes())
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if identifier(&r.id).is_err() || identifier(&r.parent_family).is_err() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        verify_evidence_member_content_v3(
+            &EvidenceMember {
+                source_id: r.id.clone(),
+                content_digest: t.source_digest.clone(),
+                task_origin: r.task_origin,
+                execution_attestation: r.execution_attestation,
+                purpose: r.purpose,
+            },
+            &r.body,
+        )
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+        Ok(())
+    }
+}
+
 async fn host_trace(
     State(state): State<MockAppState>,
     headers: HeaderMap,
@@ -1111,23 +1201,15 @@ async fn host_trace(
         Ok(c) => c,
         Err(resp) => return *resp,
     };
-    let val = match state.parse_closed_body(route, &body, "invalid_trace_payload") {
+    // Parse and type-check the closed payload BEFORE checking the caller role,
+    // matching `evo-http` and the normative `routes.json` check order.
+    let raw_val = match state.parse_closed_body(route, &body, "invalid_trace_payload") {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
-    if caller.role != "host" {
-        return state.err_response(route, StatusCode::FORBIDDEN, "forbidden", None);
-    }
-    let Some(obj) = val.as_object() else {
-        return state.err_response(
-            route,
-            StatusCode::BAD_REQUEST,
-            "invalid_trace_payload",
-            None,
-        );
-    };
-    for k in obj.keys() {
-        if !matches!(k.as_str(), "record" | "trace") {
+    let authority: StoredTraceAuthorityWire = match serde_json::from_slice(&body) {
+        Ok(a) => a,
+        Err(_) => {
             return state.err_response(
                 route,
                 StatusCode::BAD_REQUEST,
@@ -1135,40 +1217,44 @@ async fn host_trace(
                 None,
             );
         }
-    }
-    let (Some(rec), Some(trace)) = (obj.get("record"), obj.get("trace")) else {
-        return state.err_response(
-            route,
-            StatusCode::BAD_REQUEST,
-            "invalid_trace_payload",
-            None,
-        );
     };
-    // Host submissions must never carry diagnosis (plan2:AM-57).
-    if trace.get("diagnosis").is_some_and(|d| !d.is_null()) {
+    if caller.role != "host" {
+        return state.err_response(route, StatusCode::FORBIDDEN, "forbidden", None);
+    }
+    // Normative phase-2 request constraints (plan2:AM-57): reject diagnosis,
+    // blank/NUL/>16 KiB excerpt, and capture-family echo tags before authority checks.
+    if authority.trace.diagnosis.is_some()
+        || text(&authority.trace.excerpt, "trace excerpt", 16 * 1024).is_err()
+        || state
+            .schemas
+            .validate("host-trace.request-constraints.schema.json", &raw_val)
+            .is_err()
+    {
         return state.err_response(route, StatusCode::BAD_REQUEST, "invalid_input", None);
     }
-    if let Some(excerpt) = trace.get("excerpt").and_then(Value::as_str) {
-        if text(excerpt, "trace excerpt", 16 * 1024).is_err() {
-            return state.err_response(route, StatusCode::BAD_REQUEST, "invalid_input", None);
+    if let Err(status) = authority.validate() {
+        let code = if status == StatusCode::BAD_REQUEST {
+            "invalid_input"
+        } else {
+            "forbidden"
+        };
+        return state.err_response(route, status, code, None);
+    }
+
+    let fp = fingerprint(&authority).expect("trace authority fingerprint");
+    let mut store = state.store.lock().expect("mock store lock");
+    if let Some(existing_fp) = store.host_traces.get(&authority.record.id) {
+        if existing_fp != &fp {
+            return state.err_response(route, StatusCode::CONFLICT, "conflict", None);
         }
     } else {
-        return state.err_response(
-            route,
-            StatusCode::BAD_REQUEST,
-            "invalid_trace_payload",
-            None,
-        );
+        store.host_traces.insert(authority.record.id.clone(), fp);
     }
-    let Some(id) = rec.get("id").and_then(Value::as_str) else {
-        return state.err_response(
-            route,
-            StatusCode::BAD_REQUEST,
-            "invalid_trace_payload",
-            None,
-        );
-    };
-    (StatusCode::OK, Json(json!({"id": id, "stored": true}))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({"id": authority.record.id, "stored": true})),
+    )
+        .into_response()
 }
 
 async fn memory_ingest_trace(
@@ -1739,12 +1825,124 @@ async fn memory_promotion(
     }
 }
 
+/// Workspace manifests, build scripts, migrations, and source directories that
+/// feed into `cargo build -p rsia`. Editing any of these makes a previously
+/// built `target/<profile>/rsia` stale.
+pub fn rsia_dependency_source_paths(workspace_root: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![
+        workspace_root.join("Cargo.toml"),
+        workspace_root.join("Cargo.lock"),
+    ];
+    for pkg in [
+        "apps/rsia",
+        "crates/evo-core",
+        "crates/evo-storage",
+        "crates/evo-engine",
+        "crates/evo-http",
+        "crates/evo-mcp",
+        "crates/evo-mcp-schema",
+        "crates/evo-bridge",
+    ] {
+        let pkg_dir = workspace_root.join(pkg);
+        paths.push(pkg_dir.join("Cargo.toml"));
+        let build_rs = pkg_dir.join("build.rs");
+        if build_rs.exists() {
+            paths.push(build_rs);
+        }
+        paths.push(pkg_dir.join("src"));
+        let migrations = pkg_dir.join("migrations");
+        if migrations.exists() {
+            paths.push(migrations);
+        }
+    }
+    paths
+}
+
+fn newest_mtime_in_path(path: &Path) -> Result<Option<(SystemTime, PathBuf)>, String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("failed to stat source path {}: {e}", path.display()))?;
+    if meta.is_file() {
+        let mtime = meta
+            .modified()
+            .map_err(|e| format!("failed to read mtime of {}: {e}", path.display()))?;
+        return Ok(Some((mtime, path.to_path_buf())));
+    }
+    if !meta.is_dir() {
+        return Ok(None);
+    }
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    for entry in
+        fs::read_dir(path).map_err(|e| format!("failed to read dir {}: {e}", path.display()))?
+    {
+        let entry =
+            entry.map_err(|e| format!("failed to read dir entry in {}: {e}", path.display()))?;
+        let child = entry.path();
+        if let Some(candidate) = newest_mtime_in_path(&child)? {
+            let replace = newest
+                .as_ref()
+                .is_none_or(|(best_time, _)| candidate.0 > *best_time);
+            if replace {
+                newest = Some(candidate);
+            }
+        }
+    }
+    Ok(newest)
+}
+
+/// Fails loudly if `bin_path` is older than any file in `source_paths`, so a
+/// stale local `target/<profile>/rsia` can never produce false-green parity.
+pub fn check_binary_freshness(bin_path: &Path, source_paths: &[PathBuf]) -> Result<(), String> {
+    let bin_mtime = fs::metadata(bin_path)
+        .and_then(|m| m.modified())
+        .map_err(|e| format!("failed to read mtime of {}: {e}", bin_path.display()))?;
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    for root in source_paths {
+        if !root.exists() {
+            continue;
+        }
+        if let Some(candidate) = newest_mtime_in_path(root)? {
+            let replace = newest
+                .as_ref()
+                .is_none_or(|(best_time, _)| candidate.0 > *best_time);
+            if replace {
+                newest = Some(candidate);
+            }
+        }
+    }
+    if let Some((newest_mtime, newest_path)) = newest
+        && newest_mtime > bin_mtime
+    {
+        return Err(format!(
+            "rsia binary {} is stale (older than {}); rebuild it first with `cargo build -p rsia` (or set RSIA_BIN explicitly)",
+            bin_path.display(),
+            newest_path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Formats the diagnostic line printed when `RSIA_BIN` explicitly overrides
+/// the auto-discovered `rsia` binary.
+pub fn format_explicit_rsia_bin_notice(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path)
+        .map_err(|e| format!("failed to read explicit RSIA_BIN {}: {e}", path.display()))?;
+    let digest = sha256_hex(&bytes);
+    Ok(format!(
+        "contract tests using explicit RSIA_BIN: path={} sha256={digest}",
+        path.display()
+    ))
+}
+
 /// Resolves the `rsia` executable without relying on `CARGO_BIN_EXE_rsia`
 /// (which is unavailable outside the `rsia` package). Always fails loudly if
-/// the binary does not exist rather than skipping tests.
+/// the binary is missing or older than its dependency crate sources.
+/// When `RSIA_BIN` is explicitly supplied, mtime checking is skipped and the
+/// resolved path plus SHA-256 digest are printed to stderr.
 pub fn resolve_rsia_binary_from(override_path: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(path) = override_path {
         if path.is_file() {
+            let notice = format_explicit_rsia_bin_notice(&path)?;
+            eprintln!("{notice}");
             return Ok(path);
         }
         return Err(format!(
@@ -1770,14 +1968,15 @@ pub fn resolve_rsia_binary_from(override_path: Option<PathBuf>) -> Result<PathBu
             )
         })?;
     let candidate = target_profile_dir.join(format!("rsia{}", std::env::consts::EXE_SUFFIX));
-    if candidate.is_file() {
-        Ok(candidate)
-    } else {
-        Err(format!(
-            "rsia binary not found at {}; build it with `cargo build --locked -p rsia` or set RSIA_BIN",
+    if !candidate.is_file() {
+        return Err(format!(
+            "rsia binary not found at {}; build it with `cargo build -p rsia` or set RSIA_BIN",
             candidate.display()
-        ))
+        ));
     }
+    let sources = rsia_dependency_source_paths(&repo_root());
+    check_binary_freshness(&candidate, &sources)?;
+    Ok(candidate)
 }
 
 pub fn resolve_rsia_binary() -> PathBuf {

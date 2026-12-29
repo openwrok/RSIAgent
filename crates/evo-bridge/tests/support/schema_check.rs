@@ -116,6 +116,115 @@ pub fn migration_schema_digests() -> BTreeMap<String, String> {
     digests
 }
 
+/// Standard JSON Schema Draft 2020-12 keywords recognized by [`SchemaStore`].
+/// Any keyword outside this list and the `x-*` registries below causes a hard
+/// schema error rather than being silently ignored.
+const RECOGNIZED_STANDARD_KEYWORDS: &[&str] = &[
+    // Enforced validation keywords:
+    "$ref",
+    "type",
+    "const",
+    "enum",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "minimum",
+    "maximum",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "prefixItems",
+    "items",
+    "contains",
+    "minProperties",
+    "maxProperties",
+    "required",
+    "propertyNames",
+    "properties",
+    "patternProperties",
+    "additionalProperties",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "if",
+    "then",
+    // Non-constraining metadata and definition containers:
+    "$schema",
+    "$defs",
+    "title",
+    "default",
+];
+
+/// Extension (`x-*`) keywords actively enforced by [`SchemaStore`].
+const ENFORCED_X_KEYWORDS: &[&str] = &["x-maxBytes"];
+
+/// Known extension (`x-*`) keywords present in the normative route schemas that
+/// carry documentation or cross-cutting metadata not enforced by the generic
+/// JSON Schema node walker. Each entry documents why it is not enforced here.
+pub const KNOWN_UNENFORCED_X_KEYWORDS: &[(&str, &str)] = &[
+    (
+        "x-anchors",
+        "normative specification clause anchor metadata",
+    ),
+    ("x-cases", "example accept/reject documentation cases"),
+    (
+        "x-consecutive",
+        "cross-element sequential event_index rule; not enforced by generic schema walker",
+    ),
+    (
+        "x-idempotency-preimage",
+        "idempotency hash preimage documentation",
+    ),
+    ("x-known-values", "non-exhaustive advisory value list"),
+    ("x-location", "transport parameter location metadata"),
+    (
+        "x-normalizedForbidden",
+        "NFKC/casefold echo-tag documentation; ASCII and fullwidth forms are enforced via `pattern`",
+    ),
+    ("x-note", "human-readable explanatory note"),
+    (
+        "x-request-digest-preimage",
+        "request digest preimage documentation",
+    ),
+];
+
+/// Distinguishes ordinary instance validation mismatches from malformed or
+/// unsupported schemas so combinators (`not`, `oneOf`, `anyOf`, `if`,
+/// `contains`) never swallow schema errors as non-matches.
+#[derive(Debug, Clone)]
+enum ValidateErr {
+    Mismatch(String),
+    SchemaError(String),
+}
+
+impl ValidateErr {
+    fn into_message(self) -> String {
+        match self {
+            Self::Mismatch(msg) | Self::SchemaError(msg) => msg,
+        }
+    }
+}
+
+fn check_recognized_keywords(
+    obj: &serde_json::Map<String, Value>,
+    path: &str,
+) -> Result<(), ValidateErr> {
+    for key in obj.keys() {
+        let recognized = RECOGNIZED_STANDARD_KEYWORDS.contains(&key.as_str())
+            || ENFORCED_X_KEYWORDS.contains(&key.as_str())
+            || KNOWN_UNENFORCED_X_KEYWORDS
+                .iter()
+                .any(|(known, _)| *known == key.as_str());
+        if !recognized {
+            return Err(ValidateErr::SchemaError(format!(
+                "{path}: unrecognized schema keyword {key:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Loaded JSON Schema store for `docs/phase2/norms/n4-http-routes/schemas/`.
 #[derive(Debug, Clone)]
 pub struct SchemaStore {
@@ -150,28 +259,120 @@ impl SchemaStore {
             .get(schema_file)
             .ok_or_else(|| format!("unknown schema file: {schema_file}"))?;
         self.validate_node(schema_file, schema, value, "$")
+            .map_err(ValidateErr::into_message)
+    }
+
+    /// Validates a value against an inline JSON Schema document (used by unit
+    /// tests verifying keyword recognition and combinator error propagation).
+    pub fn validate_inline(&self, schema: &Value, value: &Value) -> Result<(), String> {
+        self.validate_node("<inline>", schema, value, "$")
+            .map_err(ValidateErr::into_message)
+    }
+
+    /// Walks every loaded normative schema file and verifies that every schema
+    /// node uses only recognized keywords, valid `$ref` targets, valid `type`
+    /// names, and supported `pattern` / `patternProperties` regexes.
+    pub fn audit_all_schemas(&self) -> Result<(), String> {
+        for (file, doc) in &self.files {
+            self.audit_schema_node(file, doc, file)
+                .map_err(ValidateErr::into_message)?;
+        }
+        Ok(())
+    }
+
+    fn audit_schema_node(
+        &self,
+        current_file: &str,
+        schema: &Value,
+        path: &str,
+    ) -> Result<(), ValidateErr> {
+        if schema.is_boolean() {
+            return Ok(());
+        }
+        let Some(obj) = schema.as_object() else {
+            return Err(ValidateErr::SchemaError(format!(
+                "{path}: schema node is not an object or boolean"
+            )));
+        };
+        check_recognized_keywords(obj, path)?;
+
+        if let Some(reference) = obj.get("$ref") {
+            let ref_str = reference.as_str().ok_or_else(|| {
+                ValidateErr::SchemaError(format!("{path}: $ref must be a string"))
+            })?;
+            let _ = self.resolve_ref(current_file, ref_str)?;
+        }
+        if let Some(expected_type) = obj.get("type") {
+            validate_type_keyword(expected_type, path)?;
+        }
+        if let Some(pattern) = obj.get("pattern") {
+            let pat_str = pattern.as_str().ok_or_else(|| {
+                ValidateErr::SchemaError(format!("{path}: pattern must be a string"))
+            })?;
+            let _ = match_schema_pattern(pat_str, "")?;
+        }
+        if let Some(defs) = obj.get("$defs").and_then(Value::as_object) {
+            for (name, sub) in defs {
+                self.audit_schema_node(current_file, sub, &format!("{path}.$defs.{name}"))?;
+            }
+        }
+        if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+            for (name, sub) in props {
+                self.audit_schema_node(current_file, sub, &format!("{path}.properties.{name}"))?;
+            }
+        }
+        if let Some(pat_props) = obj.get("patternProperties").and_then(Value::as_object) {
+            for (pat, sub) in pat_props {
+                let _ = match_schema_pattern(pat, "")?;
+                self.audit_schema_node(
+                    current_file,
+                    sub,
+                    &format!("{path}.patternProperties[{pat:?}]"),
+                )?;
+            }
+        }
+        for key in [
+            "items",
+            "additionalProperties",
+            "contains",
+            "not",
+            "if",
+            "then",
+            "propertyNames",
+        ] {
+            if let Some(sub) = obj.get(key) {
+                self.audit_schema_node(current_file, sub, &format!("{path}.{key}"))?;
+            }
+        }
+        for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                for (idx, sub) in arr.iter().enumerate() {
+                    self.audit_schema_node(current_file, sub, &format!("{path}.{key}[{idx}]"))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn resolve_ref<'a>(
         &'a self,
         current_file: &str,
         reference: &str,
-    ) -> Result<(&'a str, &'a Value), String> {
+    ) -> Result<(&'a str, &'a Value), ValidateErr> {
         let (target_file, pointer) = match reference.split_once('#') {
             Some(("", ptr)) => (current_file, ptr),
             Some((file, ptr)) => (file, ptr),
             None => (reference, ""),
         };
-        let (stored_name, doc) = self
-            .files
-            .get_key_value(target_file)
-            .ok_or_else(|| format!("unresolved $ref file: {reference}"))?;
+        let (stored_name, doc) = self.files.get_key_value(target_file).ok_or_else(|| {
+            ValidateErr::SchemaError(format!("unresolved $ref file: {reference}"))
+        })?;
         if pointer.is_empty() {
             return Ok((stored_name.as_str(), doc));
         }
-        let resolved = doc
-            .pointer(pointer)
-            .ok_or_else(|| format!("unresolved $ref pointer: {reference}"))?;
+        let resolved = doc.pointer(pointer).ok_or_else(|| {
+            ValidateErr::SchemaError(format!("unresolved $ref pointer: {reference}"))
+        })?;
         Ok((stored_name.as_str(), resolved))
     }
 
@@ -181,20 +382,28 @@ impl SchemaStore {
         schema: &Value,
         value: &Value,
         path: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), ValidateErr> {
         if let Some(b) = schema.as_bool() {
             return if b {
                 Ok(())
             } else {
-                Err(format!("{path}: disallowed by false schema"))
+                Err(ValidateErr::Mismatch(format!(
+                    "{path}: disallowed by false schema"
+                )))
             };
         }
         let Some(obj) = schema.as_object() else {
-            return Err(format!("{path}: schema node is not an object"));
+            return Err(ValidateErr::SchemaError(format!(
+                "{path}: schema node is not an object"
+            )));
         };
+        check_recognized_keywords(obj, path)?;
 
-        if let Some(reference) = obj.get("$ref").and_then(Value::as_str) {
-            let (target_file, target_schema) = self.resolve_ref(current_file, reference)?;
+        if let Some(reference) = obj.get("$ref") {
+            let ref_str = reference.as_str().ok_or_else(|| {
+                ValidateErr::SchemaError(format!("{path}: $ref must be a string"))
+            })?;
+            let (target_file, target_schema) = self.resolve_ref(current_file, ref_str)?;
             self.validate_node(target_file, target_schema, value, path)?;
         }
 
@@ -205,13 +414,17 @@ impl SchemaStore {
         if let Some(const_val) = obj.get("const")
             && !json_equals_strict(value, const_val)
         {
-            return Err(format!("{path}: expected const {const_val}, got {value}"));
+            return Err(ValidateErr::Mismatch(format!(
+                "{path}: expected const {const_val}, got {value}"
+            )));
         }
 
         if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array)
             && !enum_vals.iter().any(|e| json_equals_strict(value, e))
         {
-            return Err(format!("{path}: value {value} not in enum {enum_vals:?}"));
+            return Err(ValidateErr::Mismatch(format!(
+                "{path}: value {value} not in enum {enum_vals:?}"
+            )));
         }
 
         if let Some(s) = value.as_str() {
@@ -219,45 +432,54 @@ impl SchemaStore {
             if let Some(min_len) = obj.get("minLength").and_then(Value::as_u64)
                 && (char_len as u64) < min_len
             {
-                return Err(format!(
+                return Err(ValidateErr::Mismatch(format!(
                     "{path}: string length {char_len} < minLength {min_len}"
-                ));
+                )));
             }
             if let Some(max_len) = obj.get("maxLength").and_then(Value::as_u64)
                 && (char_len as u64) > max_len
             {
-                return Err(format!(
+                return Err(ValidateErr::Mismatch(format!(
                     "{path}: string length {char_len} > maxLength {max_len}"
-                ));
+                )));
             }
             if let Some(max_bytes) = obj.get("x-maxBytes").and_then(Value::as_u64)
                 && (s.len() as u64) > max_bytes
             {
-                return Err(format!(
+                return Err(ValidateErr::Mismatch(format!(
                     "{path}: byte length {} > x-maxBytes {max_bytes}",
                     s.len()
-                ));
+                )));
             }
-            if let Some(pattern) = obj.get("pattern").and_then(Value::as_str)
-                && !match_schema_pattern(pattern, s)?
-            {
-                return Err(format!("{path}: string {s:?} failed pattern {pattern:?}"));
+            if let Some(pattern) = obj.get("pattern") {
+                let pat_str = pattern.as_str().ok_or_else(|| {
+                    ValidateErr::SchemaError(format!("{path}: pattern must be a string"))
+                })?;
+                if !match_schema_pattern(pat_str, s)? {
+                    return Err(ValidateErr::Mismatch(format!(
+                        "{path}: string {s:?} failed pattern {pat_str:?}"
+                    )));
+                }
             }
         }
 
         if let Some(n) = value.as_number() {
-            let as_f = n
-                .as_f64()
-                .ok_or_else(|| format!("{path}: non-representable number {n}"))?;
+            let as_f = n.as_f64().ok_or_else(|| {
+                ValidateErr::Mismatch(format!("{path}: non-representable number {n}"))
+            })?;
             if let Some(min) = obj.get("minimum").and_then(Value::as_f64)
                 && as_f < min
             {
-                return Err(format!("{path}: number {n} < minimum {min}"));
+                return Err(ValidateErr::Mismatch(format!(
+                    "{path}: number {n} < minimum {min}"
+                )));
             }
             if let Some(max) = obj.get("maximum").and_then(Value::as_f64)
                 && as_f > max
             {
-                return Err(format!("{path}: number {n} > maximum {max}"));
+                return Err(ValidateErr::Mismatch(format!(
+                    "{path}: number {n} > maximum {max}"
+                )));
             }
         }
 
@@ -265,26 +487,26 @@ impl SchemaStore {
             if let Some(min_items) = obj.get("minItems").and_then(Value::as_u64)
                 && (arr.len() as u64) < min_items
             {
-                return Err(format!(
+                return Err(ValidateErr::Mismatch(format!(
                     "{path}: array len {} < minItems {min_items}",
                     arr.len()
-                ));
+                )));
             }
             if let Some(max_items) = obj.get("maxItems").and_then(Value::as_u64)
                 && (arr.len() as u64) > max_items
             {
-                return Err(format!(
+                return Err(ValidateErr::Mismatch(format!(
                     "{path}: array len {} > maxItems {max_items}",
                     arr.len()
-                ));
+                )));
             }
             if obj.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
                 for i in 0..arr.len() {
                     for j in (i + 1)..arr.len() {
                         if json_equals_strict(&arr[i], &arr[j]) {
-                            return Err(format!(
+                            return Err(ValidateErr::Mismatch(format!(
                                 "{path}: duplicate array item at indices {i} and {j}"
-                            ));
+                            )));
                         }
                     }
                 }
@@ -310,25 +532,33 @@ impl SchemaStore {
                 }
             }
             if let Some(contains_schema) = obj.get("contains") {
-                let any_ok = arr.iter().enumerate().any(|(idx, item)| {
-                    self.validate_node(
+                let mut any_ok = false;
+                for (idx, item) in arr.iter().enumerate() {
+                    match self.validate_node(
                         current_file,
                         contains_schema,
                         item,
                         &format!("{path}[{idx}]"),
-                    )
-                    .is_ok()
-                });
+                    ) {
+                        Ok(()) => {
+                            any_ok = true;
+                        }
+                        Err(ValidateErr::Mismatch(_)) => {}
+                        Err(err @ ValidateErr::SchemaError(_)) => return Err(err),
+                    }
+                }
                 if !any_ok {
-                    return Err(format!("{path}: array did not satisfy contains constraint"));
+                    return Err(ValidateErr::Mismatch(format!(
+                        "{path}: array did not satisfy contains constraint"
+                    )));
                 }
             }
             if let Some(max_bytes) = obj.get("x-maxBytes").and_then(Value::as_u64) {
                 let bytes = jcs_canonical(value).len() as u64;
                 if bytes > max_bytes {
-                    return Err(format!(
+                    return Err(ValidateErr::Mismatch(format!(
                         "{path}: JCS byte len {bytes} > x-maxBytes {max_bytes}"
-                    ));
+                    )));
                 }
             }
         }
@@ -337,24 +567,28 @@ impl SchemaStore {
             if let Some(min_props) = obj.get("minProperties").and_then(Value::as_u64)
                 && (map.len() as u64) < min_props
             {
-                return Err(format!(
+                return Err(ValidateErr::Mismatch(format!(
                     "{path}: object properties {} < minProperties {min_props}",
                     map.len()
-                ));
+                )));
             }
             if let Some(max_props) = obj.get("maxProperties").and_then(Value::as_u64)
                 && (map.len() as u64) > max_props
             {
-                return Err(format!(
+                return Err(ValidateErr::Mismatch(format!(
                     "{path}: object properties {} > maxProperties {max_props}",
                     map.len()
-                ));
+                )));
             }
             if let Some(required) = obj.get("required").and_then(Value::as_array) {
                 for key in required {
-                    let key_str = key.as_str().expect("required key string");
+                    let key_str = key.as_str().ok_or_else(|| {
+                        ValidateErr::SchemaError(format!("{path}: required entry must be a string"))
+                    })?;
                     if !map.contains_key(key_str) {
-                        return Err(format!("{path}: missing required key {key_str:?}"));
+                        return Err(ValidateErr::Mismatch(format!(
+                            "{path}: missing required key {key_str:?}"
+                        )));
                     }
                 }
             }
@@ -391,6 +625,14 @@ impl SchemaStore {
                     self.validate_node(current_file, add_schema, v, &format!("{path}.{k}"))?;
                 }
             }
+            if let Some(max_bytes) = obj.get("x-maxBytes").and_then(Value::as_u64) {
+                let bytes = jcs_canonical(value).len() as u64;
+                if bytes > max_bytes {
+                    return Err(ValidateErr::Mismatch(format!(
+                        "{path}: object JCS byte len {bytes} > x-maxBytes {max_bytes}"
+                    )));
+                }
+            }
         }
 
         if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
@@ -406,52 +648,99 @@ impl SchemaStore {
                 match self.validate_node(current_file, sub, value, path) {
                     Ok(()) => {
                         ok = true;
-                        break;
                     }
-                    Err(e) => errs.push(e),
+                    Err(ValidateErr::Mismatch(e)) => errs.push(e),
+                    Err(err @ ValidateErr::SchemaError(_)) => return Err(err),
                 }
             }
             if !ok {
-                return Err(format!("{path}: failed all anyOf branches: {errs:?}"));
+                return Err(ValidateErr::Mismatch(format!(
+                    "{path}: failed all anyOf branches: {errs:?}"
+                )));
             }
         }
 
         if let Some(one_of) = obj.get("oneOf").and_then(Value::as_array) {
             let mut matched = 0usize;
             for sub in one_of {
-                if self.validate_node(current_file, sub, value, path).is_ok() {
-                    matched += 1;
+                match self.validate_node(current_file, sub, value, path) {
+                    Ok(()) => matched += 1,
+                    Err(ValidateErr::Mismatch(_)) => {}
+                    Err(err @ ValidateErr::SchemaError(_)) => return Err(err),
                 }
             }
             if matched != 1 {
-                return Err(format!(
+                return Err(ValidateErr::Mismatch(format!(
                     "{path}: expected exactly 1 oneOf branch, matched {matched}"
-                ));
+                )));
             }
         }
 
-        if let Some(not_schema) = obj.get("not")
-            && self
-                .validate_node(current_file, not_schema, value, path)
-                .is_ok()
-        {
-            return Err(format!("{path}: matched forbidden `not` schema"));
+        if let Some(not_schema) = obj.get("not") {
+            match self.validate_node(current_file, not_schema, value, path) {
+                Ok(()) => {
+                    return Err(ValidateErr::Mismatch(format!(
+                        "{path}: matched forbidden `not` schema"
+                    )));
+                }
+                Err(ValidateErr::Mismatch(_)) => {}
+                Err(err @ ValidateErr::SchemaError(_)) => return Err(err),
+            }
         }
 
-        if let Some(if_schema) = obj.get("if")
-            && self
-                .validate_node(current_file, if_schema, value, path)
-                .is_ok()
-            && let Some(then_schema) = obj.get("then")
-        {
-            self.validate_node(current_file, then_schema, value, path)?;
+        if let Some(if_schema) = obj.get("if") {
+            match self.validate_node(current_file, if_schema, value, path) {
+                Ok(()) => {
+                    if let Some(then_schema) = obj.get("then") {
+                        self.validate_node(current_file, then_schema, value, path)?;
+                    }
+                }
+                Err(ValidateErr::Mismatch(_)) => {}
+                Err(err @ ValidateErr::SchemaError(_)) => return Err(err),
+            }
         }
 
         Ok(())
     }
 }
 
-fn check_type(expected: &Value, value: &Value, path: &str) -> Result<(), String> {
+fn validate_type_keyword(expected: &Value, path: &str) -> Result<(), ValidateErr> {
+    let is_valid = |ty: &str| {
+        matches!(
+            ty,
+            "null" | "boolean" | "string" | "array" | "object" | "integer" | "number"
+        )
+    };
+    if let Some(ty) = expected.as_str() {
+        if !is_valid(ty) {
+            return Err(ValidateErr::SchemaError(format!(
+                "{path}: unknown JSON Schema type {ty:?}"
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(types) = expected.as_array() {
+        for item in types {
+            let Some(ty) = item.as_str() else {
+                return Err(ValidateErr::SchemaError(format!(
+                    "{path}: type array entry must be a string"
+                )));
+            };
+            if !is_valid(ty) {
+                return Err(ValidateErr::SchemaError(format!(
+                    "{path}: unknown JSON Schema type {ty:?}"
+                )));
+            }
+        }
+        return Ok(());
+    }
+    Err(ValidateErr::SchemaError(format!(
+        "{path}: type keyword must be a string or array of strings"
+    )))
+}
+
+fn check_type(expected: &Value, value: &Value, path: &str) -> Result<(), ValidateErr> {
+    validate_type_keyword(expected, path)?;
     let matches_one = |ty: &str| match ty {
         "null" => value.is_null(),
         "boolean" => value.is_boolean(),
@@ -467,14 +756,16 @@ fn check_type(expected: &Value, value: &Value, path: &str) -> Result<(), String>
     };
     if let Some(ty) = expected.as_str() {
         if !matches_one(ty) {
-            return Err(format!("{path}: expected type {ty}, got {value}"));
+            return Err(ValidateErr::Mismatch(format!(
+                "{path}: expected type {ty}, got {value}"
+            )));
         }
     } else if let Some(types) = expected.as_array()
         && !types.iter().filter_map(Value::as_str).any(matches_one)
     {
-        return Err(format!(
+        return Err(ValidateErr::Mismatch(format!(
             "{path}: expected one of types {types:?}, got {value}"
-        ));
+        )));
     }
     Ok(())
 }
@@ -518,7 +809,34 @@ fn is_non_whitespace_char(ch: char) -> bool {
     )
 }
 
-fn match_schema_pattern(pattern: &str, s: &str) -> Result<bool, String> {
+fn fold_echo_tag_char(ch: char) -> char {
+    match ch {
+        '＜' => '<',
+        '＞' => '>',
+        '／' => '/',
+        '＿' => '_',
+        'Ａ'..='Ｚ' => ((ch as u32 - 'Ａ' as u32) as u8 + b'a') as char,
+        'ａ'..='ｚ' => ((ch as u32 - 'ａ' as u32) as u8 + b'a') as char,
+        'A'..='Z' => ch.to_ascii_lowercase(),
+        other => other,
+    }
+}
+
+fn matches_echo_tag_pattern(s: &str) -> bool {
+    let folded: String = s.chars().map(fold_echo_tag_char).collect();
+    [
+        "<rsia_memory_context",
+        "<rsia_skill_context",
+        "<rsia_notice",
+        "</rsia_memory_context>",
+        "</rsia_skill_context>",
+        "</rsia_notice>",
+    ]
+    .iter()
+    .any(|tag| folded.contains(tag))
+}
+
+fn match_schema_pattern(pattern: &str, s: &str) -> Result<bool, ValidateErr> {
     let matched = match pattern {
         r"^([0-9a-f]{40}|unknown)(?![\s\S])" => s == "unknown" || is_lower_hex(s, 40),
         r"^([0-9a-f]{64}|none)(?![\s\S])" => s == "none" || is_lower_hex(s, 64),
@@ -642,7 +960,14 @@ fn match_schema_pattern(pattern: &str, s: &str) -> Result<bool, String> {
                 .any(|prefix| s.strip_prefix(prefix).is_some_and(|d| !d.is_empty()))
             }
         }
-        other => return Err(format!("unsupported schema regex pattern: {other:?}")),
+        r"[<＜][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][mMｍＭ][eEｅＥ][mMｍＭ][oOｏＯ][rRｒＲ][yYｙＹ][_＿][cCｃＣ][oOｏＯ][nNｎＮ][tTｔＴ][eEｅＥ][xXｘＸ][tTｔＴ]|[<＜][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][sSｓＳ][kKｋＫ][iIｉＩ][lLｌＬ][lLｌＬ][_＿][cCｃＣ][oOｏＯ][nNｎＮ][tTｔＴ][eEｅＥ][xXｘＸ][tTｔＴ]|[<＜][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][nNｎＮ][oOｏＯ][tTｔＴ][iIｉＩ][cCｃＣ][eEｅＥ]|[<＜][/／][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][mMｍＭ][eEｅＥ][mMｍＭ][oOｏＯ][rRｒＲ][yYｙＹ][_＿][cCｃＣ][oOｏＯ][nNｎＮ][tTｔＴ][eEｅＥ][xXｘＸ][tTｔＴ][>＞]|[<＜][/／][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][sSｓＳ][kKｋＫ][iIｉＩ][lLｌＬ][lLｌＬ][_＿][cCｃＣ][oOｏＯ][nNｎＮ][tTｔＴ][eEｅＥ][xXｘＸ][tTｔＴ][>＞]|[<＜][/／][rRｒＲ][sSｓＳ][iIｉＩ][aAａＡ][_＿][nNｎＮ][oOｏＯ][tTｔＴ][iIｉＩ][cCｃＣ][eEｅＥ][>＞]" => {
+            matches_echo_tag_pattern(s)
+        }
+        other => {
+            return Err(ValidateErr::SchemaError(format!(
+                "unsupported schema regex pattern: {other:?}"
+            )));
+        }
     };
     Ok(matched)
 }
