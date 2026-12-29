@@ -132,10 +132,11 @@ class NonRustDeliveryTests(unittest.TestCase):
         self.assertIn("        run: /usr/bin/python3 -B -m unittest -v eval.tests.test_sandbox_bwrap\n", job)
         # The runner keeps its own restriction: only the profile of bwrap allows user namespaces.
         self.assertIn('          test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1\n', job)
-        self.assertIn("          if /usr/bin/unshare --user --map-root-user /usr/bin/true; then exit 1; fi\n", job)
+        self.assertIn("          /usr/bin/unshare --user --map-root-user /usr/bin/true 2>&1 | grep -F 'write failed /proc/self/uid_map: Operation not permitted'\n", job)
         self.assertIn("'profile bwrap /usr/bin/bwrap flags=(unconfined) {'", job)
         tests = (Path(delivery.__file__).parents[1] / "eval/tests/test_sandbox_bwrap.py").read_text()
-        self.assertNotRegex(tests, r"unittest\.skip|skipTest|SkipTest|expectedFailure")
+        for word in ("skip", "expectedfailure"):
+            self.assertNotIn(word, tests.replace("# fmt: skip", "").lower())
         for banned in ("sysctl", "chmod", "setcap", "curl", "wget", "pip ", "docker", "if:", "continue-on-error", "|| "):
             self.assertNotIn(banned, job)
         self.assertEqual(delivery.WORKFLOW.count("paths: ['frontend/**', 'eval/**', 'scripts/**',"), 2)

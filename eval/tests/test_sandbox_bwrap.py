@@ -1,14 +1,16 @@
 """The kernel isolation a paid evaluation needs, tried from inside the sandbox (plan2:P0-5, plan2:D-80).
 
 Linux only. A machine without bwrap, or one that forbids user namespaces, fails
-here; nothing is skipped. The `sandbox-bwrap` job prepares such a machine.
+here; no test may pass without having run. The `sandbox-bwrap` job prepares such a machine.
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import socket
 import stat
+import struct
 import subprocess
 import tempfile
 import time
@@ -21,11 +23,17 @@ BWRAP = "/usr/bin/bwrap"
 SANDBOX = (
     BWRAP,
     "--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts",
+    "--unshare-cgroup", "--hostname", "sandbox",
     "--disable-userns", "--new-session", "--die-with-parent", "--cap-drop", "ALL", "--clearenv",
     "--ro-bind", "/usr", "/usr",
     "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+    "--proc", "/proc", "--ro-bind", "/dev/null", "/proc/keys", "--ro-bind", "/dev/null", "/proc/key-users",
+    "--dev", "/dev", "--tmpfs", "/tmp",
 )  # fmt: skip
+# add_key, request_key, keyctl. The keys of a user are in no namespace: without this filter the
+# command reads what is in the session keyring of whoever started bwrap.
+MACHINES = {"x86_64": (0xC000003E, 248, 249, 250), "aarch64": (0xC00000B7, 217, 218, 219)}
+ARCH, *KEY_CALLS = MACHINES[os.uname().machine]
 PYTHON = os.path.realpath("/usr/bin/python3")  # The link may pass through /etc, which is not inside.
 HINT = (
     "bwrap cannot create its namespaces. On Ubuntu 24.04 an AppArmor profile must allow `userns` for "
@@ -33,13 +41,29 @@ HINT = (
 )
 
 
+def key_filter() -> bytes:
+    """A seccomp program: the key calls fail with EPERM, another architecture is killed."""
+    load, equal, at_least, answer = 0x20, 0x15, 0x35, 0x06
+    allow, refuse, kill = 0x7FFF0000, 0x00050001, 0x80000000
+    # The numbers of the x32 calls of x86_64 start at 0x40000000.
+    tests = [(at_least, 0x40000000), *((equal, number) for number in KEY_CALLS)]
+    program = [(load, 0, 0, 4), (equal, 1, 0, ARCH), (answer, 0, 0, kill), (load, 0, 0, 0)]
+    program += [(kind, len(tests) - n, 0, value) for n, (kind, value) in enumerate(tests)]
+    program += [(answer, 0, 0, allow), (answer, 0, 0, refuse)]
+    return b"".join(struct.pack("=HBBI", *line) for line in program)
+
+
 def start(*command: str) -> subprocess.CompletedProcess[str]:
     # `--clearenv` clears what the command gets. bwrap itself is process 1 inside, and its own
     # environment can be read there in /proc/1/environ, so bwrap must be started without one.
-    return subprocess.run(
-        [*SANDBOX, "--", *command],
-        capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, env={},
-    )  # fmt: skip
+    with tempfile.TemporaryFile() as rules:
+        rules.write(key_filter())
+        rules.seek(0)
+        return subprocess.run(
+            [*SANDBOX, "--seccomp", str(rules.fileno()), "--", *command],
+            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, env={},
+            pass_fds=[rules.fileno()],
+        )  # fmt: skip
 
 
 def inside(code: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -122,13 +146,14 @@ print(json.dumps({pid: open(f"/proc/{pid}/environ").read() for pid in os.listdir
         self.assertEqual(seen["1"], "")
         self.assertNotIn("RSIA_HOST_MARK", seen["2"])
 
-    def test_every_namespace_and_mount_is_its_own(self) -> None:
+    def test_every_namespace_is_its_own(self) -> None:
+        # The time namespace is shared; it holds only clock offsets.
         code = """
 import json, os
-kinds = ("user", "pid", "net", "ipc", "uts", "mnt")
+kinds = ("user", "pid", "net", "ipc", "uts", "mnt", "cgroup")
 print(json.dumps({"namespaces": {k: os.readlink(f"/proc/self/ns/{k}") for k in kinds},
   "pids": sorted(int(p) for p in os.listdir("/proc") if p.isdigit()), "self": os.getpid(), "session": os.getsid(0),
-  "mounts": [l.split()[4:6] for l in open("/proc/self/mountinfo")]}))
+  "name": os.uname().nodename}))
 """
         seen = self.report(code)
         for kind, name in seen["namespaces"].items():
@@ -136,11 +161,88 @@ print(json.dumps({"namespaces": {k: os.readlink(f"/proc/self/ns/{k}") for k in k
         # Process 1 is bwrap. The session would read 0 if its leader were outside.
         self.assertEqual((seen["pids"], seen["self"]), ([1, 2], 2))
         self.assertGreater(seen["session"], 0)
-        mounts = dict(seen["mounts"])
-        for point in [p for p in mounts if p == "/usr" or p.startswith("/usr/")]:
-            self.assertIn("ro", mounts.pop(point).split(","), point)
-        devices = {f"/dev/{name}" for name in ("null", "zero", "full", "random", "urandom", "tty", "pts")}
-        self.assertEqual(set(mounts) - devices, {"/", "/proc", "/dev", "/tmp"})
+        self.assertEqual(seen["name"], "sandbox")
+
+    def test_only_the_named_mounts_are_there(self) -> None:
+        """/usr of the host, read-only; device nodes; and file systems made for this sandbox."""
+        code = "print(open('/proc/self/mountinfo').read())"
+        done = inside(code)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+        def mounts(text: str) -> dict[str, dict[str, str]]:
+            found = {}
+            for line in text.splitlines():
+                if line:
+                    left, right = line.split(" - ")
+                    _, _, device, root, point, options, *_ = left.split()
+                    found[point] = {"device": device, "root": root, "ro": "ro" in options.split(","),
+                                    "type": right.split()[0]}  # fmt: skip
+            return found
+
+        here = mounts(Path("/proc/self/mountinfo").read_text())
+        there = mounts(done.stdout)
+        # Mounts below /usr come along with it, from the same place of the host.
+        for point in [p for p in there if p == "/usr" or p.startswith("/usr/")]:
+            mount = there.pop(point)
+            self.assertTrue(mount["ro"], point)
+            info = os.stat(point)
+            self.assertEqual(mount["device"], f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}", point)
+            if point in here:
+                self.assertEqual(mount["root"], here[point]["root"])
+            else:
+                self.assertEqual((point, mount["root"][-4:]), ("/usr", "/usr"))
+        for name in ("null", "zero", "full", "random", "urandom", "tty"):
+            if mount := there.pop(f"/dev/{name}", None):
+                self.assertTrue(mount["root"].endswith(f"/{name}"), mount)
+        for point in ("/proc/keys", "/proc/key-users"):
+            self.assertTrue(there.pop(point)["root"].endswith("/null"), point)
+        self.assertEqual({point: mount["type"] for point, mount in there.items()},
+                         {"/": "tmpfs", "/tmp": "tmpfs", "/dev": "tmpfs", "/dev/pts": "devpts", "/proc": "proc"})  # fmt: skip
+        devices = {mount["device"] for mount in here.values()}
+        for point, mount in there.items():
+            self.assertNotIn(mount["device"], devices, f"{point} is a file system of the host")
+
+    def test_no_open_file_of_the_host_comes_along(self) -> None:
+        code = """
+import json, os
+print(json.dumps({"stdin": os.readlink("/proc/self/fd/0"), "open": {
+  pid: sorted(os.readlink(f"/proc/{pid}/fd/{n}").split(":")[0] for n in os.listdir(f"/proc/{pid}/fd")
+              if os.path.lexists(f"/proc/{pid}/fd/{n}")) for pid in ("self", "1")}}))
+"""
+        with tempfile.NamedTemporaryFile() as secret:
+            os.set_inheritable(secret.fileno(), True)
+            seen = self.report(code)
+        self.assertEqual(seen["stdin"], "/dev/null")
+        self.assertEqual(seen["open"]["self"], ["/dev/null", "pipe", "pipe"])
+        self.assertLessEqual(set(seen["open"]["1"]), {"/dev/null", "pipe", "anon_inode"})
+
+    def test_the_keys_of_the_host_user_cannot_be_used(self) -> None:
+        code = """
+import ctypes, json, sys
+add, request, control = map(int, sys.argv[1:])
+libc = ctypes.CDLL(None, use_errno=True)
+def call(*args):
+    ctypes.set_errno(0)
+    answer = libc.syscall(*args)
+    return ["refused", ctypes.get_errno()] if answer < 0 else ["done", 0]
+mark = (b"user", b"rsia-host-mark")
+try:
+    listed = "rsia-host-mark" in open("/proc/keys").read()
+except PermissionError:
+    listed = "unreadable"  # A device node on a mount without devices.
+print(json.dumps({"search": call(control, 10, -3, *mark, 0), "request": call(request, *mark, None, 0),
+  "add": call(add, *mark, b"x", 1, -3), "listed": listed}))
+"""
+        add, _, control = KEY_CALLS
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.assertGreater(libc.syscall(control, 1, None), 0)  # A session keyring for this process.
+        self.assertGreater(libc.syscall(add, b"user", b"rsia-host-mark", b"value", 5, -3), 0)
+        numbers = [str(number) for number in KEY_CALLS]
+        outside = subprocess.run([PYTHON, "-I", "-c", code, *numbers], capture_output=True, text=True, timeout=60)
+        self.assertEqual(json.loads(outside.stdout), {"search": ["done", 0], "request": ["done", 0],
+                                                      "add": ["done", 0], "listed": True})  # fmt: skip
+        self.assertEqual(self.report(code, *numbers), {"search": ["refused", 1], "request": ["refused", 1],
+                                                       "add": ["refused", 1], "listed": "unreadable"})  # fmt: skip
 
     def test_no_capability_no_new_privileges_and_no_further_namespace(self) -> None:
         code = """

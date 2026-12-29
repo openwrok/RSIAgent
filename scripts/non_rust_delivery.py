@@ -143,7 +143,7 @@ WORKFLOW = (
     "          printf '%s\\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/bwrap\n"
     "          sudo apparmor_parser -r /etc/apparmor.d/bwrap\n"
     "          test \"$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)\" = 1\n"
-    "          if /usr/bin/unshare --user --map-root-user /usr/bin/true; then exit 1; fi\n"
+    "          /usr/bin/unshare --user --map-root-user /usr/bin/true 2>&1 | grep -F 'write failed /proc/self/uid_map: Operation not permitted'\n"
     "      - name: Isolation tried from inside the sandbox\n"
     "        run: /usr/bin/python3 -B -m unittest -v eval.tests.test_sandbox_bwrap\n"
     # Every pull request runs zsh on Linux; the macOS job only runs when started by hand.
