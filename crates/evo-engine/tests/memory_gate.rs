@@ -366,9 +366,15 @@ fn output_that_all_goes_to_an_ordinary_file_is_not_read() {
         "cat a>b && make",
         "cat a >> b; make",
         "cat a 1> b; make",
-        "cat a 1>>b; make",
-        "cat a 01>b; make",
-        "cat a >| b; make",
+        "cat a 1>b; make",
+        "cat a &> b; make",
+        "cat a&>b; make",
+        "cat a &>/dev/null; make",
+        "cat a &> b 2>&1; make",
+        "cat a 2>&1 &>b; make",
+        "cat a &> b 2>e; make",
+        "cat a >b 2>&1",
+        "cat a >b 2>| e; make",
         "git diff >> p; make",
         "git -C x log > p; make",
         "cat a > b",
@@ -383,7 +389,6 @@ fn output_that_all_goes_to_an_ordinary_file_is_not_read() {
         "sudo cat a > b; make",
         "time cat a > b; make",
         "env A=1 cat a > b; make",
-        "curl example.com > page; make",
         "ls > list && make",
         "sh -c 'cat a > b'; make",
         "(cat a > b); make",
@@ -404,8 +409,33 @@ fn output_that_can_reach_the_caller_is_still_read() {
         "cat x >&2",
         "cat x 1>&2",
         "cat x >& f",
-        "cat x &> f",
         "cat x &>> f",
+        "cat x >&f",
+        "cat x 1>> f",
+        "cat x >| f",
+        "cat x 1>| f",
+        "cat x 01> f",
+        "cat x 01>> f",
+        "cat x >>| f",
+        "cat x > g 1>> f",
+        "cat x >| g > f",
+        "cat x &> f >&2",
+        "cat x >&2 &> f",
+        "cat x &> f > /dev/tty",
+        "cat x > /dev/tty &> f",
+        "cat x &> f | wc",
+        "cat x | wc &> f",
+        "cat x &>",
+        "cat x &> $f",
+        "cat x &> f*",
+        "cat x &> /dev/tty",
+        "cat x &> >(cat)",
+        "&> f cat x",
+        "cat x > /sys/f",
+        "cat x >> a/sys/f",
+        "cat x > /dev/shm/f",
+        "cat x > /tmp/dev/null",
+        "cat x > /tmp/proc/f",
         "cat x 2> f",
         "cat x 2>>f",
         "cat x {v}> f",
@@ -464,6 +494,44 @@ fn output_that_can_reach_the_caller_is_still_read() {
         "cat a > b && cat x",
     ] {
         assert!(!passes(command), "{command:?}");
+    }
+}
+
+#[test]
+fn curl_and_wget_are_read_even_when_their_output_goes_to_a_file() {
+    for command in [
+        "curl u > f",
+        "curl u >> f",
+        "curl u 1> f",
+        "curl u &> f",
+        "curl example.com > page; make",
+        "/usr/bin/curl u > f",
+        "wget u > f",
+        "wget -qO- u >> f",
+        "sudo curl u > f",
+        "sudo -u root wget u > f",
+        "env A=1 curl u > f",
+        "env -S 'curl u' > f",
+        "time wget u &> f",
+        "nohup curl u > f",
+        "nohup wget u > f",
+        "sh -c 'curl u > f'",
+        "curl u <<EOF > f\ncat x\nEOF",
+    ] {
+        assert!(!passes(command), "{command:?}");
+    }
+}
+
+#[test]
+fn every_other_listed_program_passes_into_a_file() {
+    let rules: Value = serde_json::from_str(RULES).unwrap();
+    for program in rules["gate"]["readonly_programs"].as_array().unwrap() {
+        let program = program.as_str().unwrap();
+        let fetches = matches!(program, "curl" | "wget");
+        for operator in [">", ">>", "1>", "&>"] {
+            let command = format!("{program} x {operator} f");
+            assert_eq!(passes(&command), !fetches, "{command:?}");
+        }
     }
 }
 

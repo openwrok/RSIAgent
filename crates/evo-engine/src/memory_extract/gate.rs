@@ -88,9 +88,11 @@ fn only_questions(content: &str) -> bool {
 /// Whether a command line runs a read-only program, so that its output is refused
 /// whole. Each command between `;`, `&`, `&&`, `||`, newlines, backticks and
 /// parentheses is judged by the first stage of its pipeline; `sudo`, `env`,
-/// `time`, `nohup` and `sh -c` are looked through. A read-only program whose whole
-/// stdout goes to an ordinary file does not count. An unclosed quote, no command
-/// at all or a here-document whose end is in doubt counts as read-only.
+/// `time`, `nohup` and `sh -c` are looked through. A read-only program other than
+/// `curl` and `wget` does not count when its command has no pipe and sends stdout
+/// to an ordinary file by `>`, `>>`, `1>` or `&>`, and nowhere else. An unclosed
+/// quote, no command at all or a here-document whose end is in doubt counts as
+/// read-only.
 fn reads_verbatim(command: &str, depth: usize) -> bool {
     let Some(commands) = parse(command, depth) else {
         return true;
@@ -113,9 +115,10 @@ struct Command {
 enum Stdout {
     #[default]
     Kept,
-    /// All of it goes to an ordinary file.
+    /// All of it goes to an ordinary file, spelled in a way that is accepted.
     File,
-    /// To a pipe, a descriptor or a special file, or it cannot be told.
+    /// To a pipe, a descriptor or a special file, by another spelling, or it
+    /// cannot be told.
     Elsewhere,
 }
 
@@ -135,17 +138,15 @@ fn is_device(path: &str) -> bool {
 fn is_ordinary_file(target: &str) -> bool {
     !target.is_empty()
         && !target.contains(['$', '`', '*', '?', '[', '{', '~'])
-        && !is_device(target)
+        && (target == "/dev/null"
+            || !(target.split('/')).any(|part| matches!(part, "dev" | "proc" | "sys")))
 }
 
 /// The verdict on one command.
 fn judge(command: &Command, mut depth: usize) -> Verdict {
     let listed = || {
         // An argument such as `-o /dev/stderr` writes past the redirection.
-        let past = command
-            .words
-            .iter()
-            .any(|w| w.contains('/') && is_device(w));
+        let past = (command.words.iter()).any(|w| w.contains('/') && is_device(w));
         if command.stdout == Stdout::File && !past {
             Verdict::ToFile
         } else {
@@ -225,6 +226,8 @@ fn judge(command: &Command, mut depth: usize) -> Verdict {
                 }
                 return Verdict::Other;
             }
+            // What these fetch is refused wherever it goes.
+            "curl" | "wget" => return Verdict::ReadOnly,
             _ if READ_ONLY.contains(&program) => return listed(),
             _ => return Verdict::Other,
         }
@@ -310,10 +313,12 @@ fn is_assignment(word: &str) -> bool {
 
 #[derive(Clone, Copy)]
 enum Operator {
-    /// `>`, `>>`, `>|`.
+    /// `>`, `>>`.
     Write,
-    /// `>&`, `&>`, `&>>`: a descriptor, or two streams at once.
-    Duplicate,
+    /// `&>`: both streams.
+    Both,
+    /// `>|`, `>&`, `&>>`.
+    OtherWrite,
     /// `<`, `<>`, `<&`, `<<<`.
     Read,
     HereDocument {
@@ -326,6 +331,8 @@ struct Redirect {
     operator: Operator,
     /// Whether a descriptor was named, and whether it is 1.
     names_stdout: Option<bool>,
+    /// Named with zeros or in braces rather than as `1`.
+    padded: bool,
 }
 
 struct HereDocument {
@@ -373,11 +380,14 @@ impl Parser {
 
     fn apply(&mut self, redirect: Redirect, target: Option<String>, quoted: bool) {
         let writes_stdout = match redirect.operator {
-            Operator::Write | Operator::Duplicate => redirect.names_stdout != Some(false),
+            Operator::Write | Operator::Both | Operator::OtherWrite => {
+                redirect.names_stdout != Some(false)
+            }
             Operator::Read | Operator::HereDocument { .. } => redirect.names_stdout == Some(true),
         };
         if writes_stdout && !self.piped {
-            let to_file = matches!(redirect.operator, Operator::Write)
+            let to_file = matches!(redirect.operator, Operator::Write | Operator::Both)
+                && !redirect.padded
                 && target.as_deref().is_some_and(is_ordinary_file);
             if !to_file {
                 self.command.stdout = Stdout::Elsewhere;
@@ -567,6 +577,9 @@ fn parse(command: &str, depth: usize) -> Option<Vec<Command>> {
                         || w.starts_with('{') && w.ends_with('}'))
             });
             let names_stdout = descriptor.map(|w| w.trim_start_matches('0') == "1");
+            let padded = names_stdout == Some(true) && descriptor != Some("1");
+            // `1>>` is not one of the accepted spellings.
+            let numbered = names_stdout.is_some();
             if names_stdout.is_some() {
                 parser.word = None;
             }
@@ -575,14 +588,15 @@ fn parse(command: &str, depth: usize) -> Option<Vec<Command>> {
             let operator = match c {
                 '&' => {
                     next('>');
-                    next('>');
-                    Operator::Duplicate
+                    if next('>') {
+                        Operator::OtherWrite
+                    } else {
+                        Operator::Both
+                    }
                 }
-                '>' if next('&') => Operator::Duplicate,
-                '>' => {
-                    let _ = next('>') || next('|');
-                    Operator::Write
-                }
+                '>' if next('&') || next('|') => Operator::OtherWrite,
+                '>' if next('>') && numbered => Operator::OtherWrite,
+                '>' => Operator::Write,
                 '<' if next('<') => {
                     if next('<') {
                         Operator::Read
@@ -600,6 +614,7 @@ fn parse(command: &str, depth: usize) -> Option<Vec<Command>> {
             parser.redirect = Some(Redirect {
                 operator,
                 names_stdout,
+                padded,
             });
             parser.command.redirected = true;
             continue;
