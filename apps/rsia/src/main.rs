@@ -232,11 +232,16 @@ fn main() -> Result<()> {
 
 #[tokio::main]
 async fn async_main() -> Result<()> {
-    // Dispatch `rsia recall` BEFORE `Cli::try_parse()` so invalid arguments
-    // exit with code 1 and NEVER exit with code 2 (plan2:D-106, plan2:RV-88).
+    // Dispatch `rsia recall` and `rsia capture` BEFORE `Cli::try_parse()` so
+    // invalid arguments exit with code 1 and NEVER exit with code 2
+    // (plan2:AM-24, plan2:D-106, plan2:D-121, plan2:RV-88).
     let raw_args: Vec<String> = std::env::args().collect();
     if raw_args.get(1).map(String::as_str) == Some("recall") {
         let code = evo_bridge::recall::run_recall_cli(&raw_args[2..]).await;
+        std::process::exit(code);
+    }
+    if raw_args.get(1).map(String::as_str) == Some("capture") {
+        let code = evo_bridge::capture::run_capture_cli(&raw_args[2..]).await;
         std::process::exit(code);
     }
 
