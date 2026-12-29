@@ -1535,6 +1535,7 @@ impl ManagementDispatcher {
                 code: code.into(),
                 observed_generation: job.generation,
                 recorded_at: at,
+                ledger: None,
             });
             if job.state == ManagementJobState::Queued {
                 if job.generation == 0 && job.lease_token.is_none() && job.result.is_none() {
@@ -7823,6 +7824,7 @@ impl ManagementDispatcher {
                             code: code.clone(),
                             observed_generation: current.generation,
                             recorded_at: _at,
+                            ledger: None,
                         });
                     }
                 }
@@ -9120,6 +9122,10 @@ fn committed_effects(result: Option<&ManagementResultV2>) -> Vec<ManagementCommi
             stage_fact_id: stage_fact_id.clone(),
             input_digest: input_digest.clone(),
         }],
+        // The ledger is not accounted for, so no step is reported as committed.
+        Some(ManagementResultV2::Optimization(
+            ManagementOptimizationResultV2::OptimizationLedgerUnbalanced { .. },
+        )) => Vec::new(),
         Some(ManagementResultV2::Trace(ManagementTraceExportResultV2::TraceExportPrepared {
             export_id,
             record_id,

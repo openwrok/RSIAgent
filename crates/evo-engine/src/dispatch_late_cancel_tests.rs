@@ -1442,6 +1442,7 @@ fn running_job(id: &str) -> ManagementJobV2 {
             code: "original-diagnostic".into(),
             observed_generation: 6,
             recorded_at: 2,
+            ledger: None,
         }],
         created_at: 1,
         cancel_arrival: None,
