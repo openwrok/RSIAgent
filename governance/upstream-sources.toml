@@ -1,0 +1,56 @@
+# Outside systems whose design this repository draws on (plan2:AM-18).
+# A mechanism is registered here before it is absorbed. Library dependencies are
+# in docs/dependency-register.json, not here.
+
+[[source]]
+name = "Hy-Memory"
+repository = "https://github.com/Tencent-Hunyuan/Hy-Memory"
+commit = "adee09a832e0791b1d1e1631cf8393af2186721a"
+commit_date = "2026-12-24"
+# The mechanisms and constants below are already in the first public commit, with
+# the same license file.
+first_public_commit = "fba347ad8d04eefbc51a466fa4cbd7d4e1936109"
+license = "Apache-2.0"
+license_file = "LICENSE"
+license_blob = "fbcfb3ce24c5eed11aebe84a37f4480bb9834c4e"
+license_sha256 = "cb0bf7a8bfb3d8ad32ef3f4223820ca977fa78b78828459ec30af335fb2b60dd"
+notice_file = ""
+code_copied = false
+used_in = ["crates/evo-storage/migrations/", "crates/evo-storage/src/memory/"]
+anchor = "plan2:AM-18"
+
+[[source.mechanism]]
+name = "fact records"
+paths = [
+  { path = "hy_memory/coding/repository_schema.py", blob = "76321ae7308dac9bb50c6b53e6e2d31134d270ab" },
+  { path = "hy_memory/coding/fact_reconciler.py", blob = "7bf9ef905336e0503a9925916f89c4f316ad7335" },
+  { path = "hy_memory/coding/extractor.py", blob = "db168e00880c171a7745f56aa36507f56157ed40" },
+]
+taken = "The record kind name working_fact, a newer fact replacing an older one while keeping it, a short text beside longer details, a block of details inherited from replaced facts, and the numbers 4000 (details) and 1200 (inherited details)."
+differs = "Upstream drafts facts with a model call and lets it judge replacement. Here a record comes from fixed rules over a trusted trace, and replacement follows an exact signal digest. The numbers bound UTF-8 bytes here and characters upstream; 1200 bounds the whole inherited block here and each inherited fact upstream."
+
+[[source.mechanism]]
+name = "code version chain"
+paths = [
+  { path = "hy_memory/coding/chain_repository.py", blob = "89ba5ac009e27020888b92c2258ac0e4708adcd2" },
+  { path = "hy_memory/coding/chain_store.py", blob = "5a57d9c3ec26faeba9b0b7924fb5673d96b66574" },
+]
+taken = "A thread of numbered rounds, each with its patch."
+differs = "Upstream keys a thread by branch, file and symbol. Here it belongs to one run and step, and each round names the tree before and after it, the digest of its patch and whether it can be replayed exactly."
+
+[[source.mechanism]]
+name = "extraction input"
+paths = [
+  { path = "hy_memory/coding/preproc.py", blob = "260bd714099bd6dc8205c457f5fcc0d3c1977ecd" },
+]
+taken = "Facts are taken from the tool calls and tool results of a coding trace."
+differs = "Upstream shortens tool results and passes them to a model. Here no model is called."
+
+[[source.mechanism]]
+name = "word matching"
+paths = [
+  { path = "hy_memory/coding/lexical.py", blob = "9a77d84e7a0e318702e42b3335cfe0ea9120a12e" },
+  { path = "hy_memory/pipelines/_retrieval/bm25.py", blob = "9d08ba9bede00848c398acafe4340551cab15acc" },
+]
+taken = "Term frequency and document length ranking of facts, so that exact names and numbers count."
+differs = "Upstream builds its statistics over a small candidate pool found by embeddings and has no inverted index. Here the postings are stored for the whole bank and there are no embeddings. The word splitting is evo_core::search_tokens, not the upstream one."
