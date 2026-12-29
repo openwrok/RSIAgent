@@ -73,9 +73,9 @@ Offline tests of the script (no root, no build): `python3 scripts/test_kernel_fi
 
 ## Time and disk
 
-One full run on 4 cores took 37 minutes: about 9 of building (dependencies already built) and 28 of
+One full run on 4 cores took 38 minutes: about 9 of building (dependencies already built) and 29 of
 generating. The time per candidate grows from about 45 s to 130 s as the data grows. The data
-directory was 31 MB and the run directories peaked at 200 MB, not counting the release build
+directory was 30 MB and the run directories peaked at 200 MB, not counting the release build
 directory of 1.7 GB. A build from nothing was not timed; allow extra time for it. A run with
 `--candidates 3` took 14 minutes, about 3 of them generating.
 
