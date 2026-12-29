@@ -756,13 +756,37 @@ fn open_private_regular_file(
     too_large_class: IdentityErrorClass,
     entry_index: Option<usize>,
 ) -> Result<Vec<u8>, IdentityError> {
+    open_private_regular_file_with_hook(
+        path,
+        expected_euid,
+        max_bytes,
+        too_large_class,
+        entry_index,
+        |_| {},
+    )
+}
+
+#[cfg(unix)]
+fn open_private_regular_file_with_hook<F>(
+    path: &Path,
+    expected_euid: u32,
+    max_bytes: usize,
+    too_large_class: IdentityErrorClass,
+    entry_index: Option<usize>,
+    between_lstat_and_open: F,
+) -> Result<Vec<u8>, IdentityError>
+where
+    F: FnOnce(&Path),
+{
     use std::fs::OpenOptions;
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    // Architecture-specific POSIX open(2) flags and ELOOP errno so we check
-    // type, owner, mode, and bounded content on one open descriptor with zero
-    // unsafe code and zero path re-opens (plan2:AM-22).
+    // Architecture-specific POSIX open(2) flags and ELOOP errno so we verify
+    // symlink/type/owner/mode before opening (ensuring another user's 0600 file
+    // reports owner mismatch instead of EACCES) and re-verify the same open
+    // descriptor (dev/ino, type, owner, mode, bounded length) with zero unsafe
+    // code (plan2:AM-22).
     #[cfg(target_os = "macos")]
     const OPEN_FLAGS: i32 = 0x0000_0100 | 0x0000_0004 | 0x0100_0000; // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
     #[cfg(target_os = "macos")]
@@ -800,6 +824,43 @@ fn open_private_regular_file(
         ));
     }
 
+    let lstat_meta = std::fs::symlink_metadata(path).map_err(|err| {
+        if err.raw_os_error() == Some(ELOOP) {
+            IdentityError::new(IdentityErrorClass::IdentityFileSymlink, entry_index)
+        } else {
+            IdentityError::new(
+                IdentityErrorClass::IdentityFileInvalidPermissions,
+                entry_index,
+            )
+        }
+    })?;
+    if lstat_meta.file_type().is_symlink() {
+        return Err(IdentityError::new(
+            IdentityErrorClass::IdentityFileSymlink,
+            entry_index,
+        ));
+    }
+    if !lstat_meta.file_type().is_file() {
+        return Err(IdentityError::new(
+            IdentityErrorClass::IdentityFileInvalidPermissions,
+            entry_index,
+        ));
+    }
+    if lstat_meta.uid() != expected_euid {
+        return Err(IdentityError::new(
+            IdentityErrorClass::IdentityFileOwnerMismatch,
+            entry_index,
+        ));
+    }
+    if (lstat_meta.mode() & 0o7777) != 0o0600 {
+        return Err(IdentityError::new(
+            IdentityErrorClass::IdentityFileInvalidPermissions,
+            entry_index,
+        ));
+    }
+
+    between_lstat_and_open(path);
+
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(OPEN_FLAGS)
@@ -821,6 +882,12 @@ fn open_private_regular_file(
             entry_index,
         )
     })?;
+    if meta.dev() != lstat_meta.dev() || meta.ino() != lstat_meta.ino() {
+        return Err(IdentityError::new(
+            IdentityErrorClass::IdentityFileInvalidPermissions,
+            entry_index,
+        ));
+    }
     if !meta.file_type().is_file() {
         return Err(IdentityError::new(
             IdentityErrorClass::IdentityFileInvalidPermissions,
@@ -1247,5 +1314,147 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.class(), IdentityErrorClass::IdentitySchemaInvalid);
+    }
+
+    #[test]
+    fn open_private_regular_file_verifies_same_inode_and_fstat_after_lstat() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let dir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let euid = current_effective_uid().unwrap();
+
+        let make_0600 = |name: &str, body: &[u8]| {
+            let p = dir.path().join(name);
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&p)
+                .unwrap();
+            f.write_all(body).unwrap();
+            std::fs::set_permissions(&p, Permissions::from_mode(0o600)).unwrap();
+            p
+        };
+
+        // 1. Replacing the file with another valid 0600 file (different inode) between lstat and open is rejected.
+        let p_swap = make_0600("swap.dat", b"original");
+        let p_other = make_0600("other.dat", b"swapped");
+        let err = open_private_regular_file_with_hook(
+            &p_swap,
+            euid,
+            64,
+            IdentityErrorClass::IdentitySchemaInvalid,
+            Some(0),
+            |p| {
+                std::fs::rename(&p_other, p).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.class(),
+            IdentityErrorClass::IdentityFileInvalidPermissions
+        );
+        assert_eq!(err.entry_index(), Some(0));
+
+        // 2. Replacing with a symlink between lstat and open triggers O_NOFOLLOW -> IdentityFileSymlink.
+        let p_sym_target = make_0600("sym-target.dat", b"target");
+        let p_sym = make_0600("sym.dat", b"before");
+        let err = open_private_regular_file_with_hook(
+            &p_sym,
+            euid,
+            64,
+            IdentityErrorClass::IdentitySchemaInvalid,
+            None,
+            |p| {
+                std::fs::remove_file(p).unwrap();
+                symlink(&p_sym_target, p).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.class(), IdentityErrorClass::IdentityFileSymlink);
+
+        // 3. Unlinking between lstat and open triggers ENOENT -> IdentityFileInvalidPermissions (not symlink).
+        let p_vanish = make_0600("vanish.dat", b"gone");
+        let err = open_private_regular_file_with_hook(
+            &p_vanish,
+            euid,
+            64,
+            IdentityErrorClass::IdentitySchemaInvalid,
+            None,
+            |p| {
+                std::fs::remove_file(p).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.class(),
+            IdentityErrorClass::IdentityFileInvalidPermissions
+        );
+
+        // 4. Widening permissions in place (same inode!) between lstat and open is caught by post-open fstat.
+        let p_chmod = make_0600("chmod.dat", b"same-inode");
+        let err = open_private_regular_file_with_hook(
+            &p_chmod,
+            euid,
+            64,
+            IdentityErrorClass::IdentitySchemaInvalid,
+            None,
+            |p| {
+                std::fs::set_permissions(p, Permissions::from_mode(0o644)).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.class(),
+            IdentityErrorClass::IdentityFileInvalidPermissions
+        );
+
+        // 5. Replacing with a FIFO between lstat and open does not block (O_NONBLOCK) and is rejected.
+        let p_fifo = make_0600("fifo-race.dat", b"before-fifo");
+        let err = open_private_regular_file_with_hook(
+            &p_fifo,
+            euid,
+            64,
+            IdentityErrorClass::IdentitySchemaInvalid,
+            None,
+            |p| {
+                std::fs::remove_file(p).unwrap();
+                let st = Command::new("mkfifo")
+                    .args(["-m", "0600"])
+                    .arg(p)
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.class(),
+            IdentityErrorClass::IdentityFileInvalidPermissions
+        );
+
+        // 6. When running as root, chown in place (same inode!) between lstat and open is caught by fstat uid check.
+        if euid == 0 {
+            let p_chown = make_0600("chown.dat", b"same-inode-chown");
+            let err = open_private_regular_file_with_hook(
+                &p_chown,
+                0,
+                64,
+                IdentityErrorClass::IdentitySchemaInvalid,
+                None,
+                |p| {
+                    if std::os::unix::fs::chown(p, Some(65534), None).is_err() {
+                        std::os::unix::fs::chown(p, Some(1), None).unwrap();
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.class(), IdentityErrorClass::IdentityFileOwnerMismatch);
+        }
     }
 }

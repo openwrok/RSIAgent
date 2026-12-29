@@ -1149,28 +1149,12 @@ fn boundary_counts_nested_duplicate_keys_sticky_bit_and_secret_redaction() {
     assert_eq!(err.class(), IdentityErrorClass::IdentityHostClassInvalid);
     assert_eq!(err.entry_index(), Some(0));
 
-    // 5. Single-identity mode with RSIA_ADMIN_TOKEN_SHA256 supports digest auth and detects conflict/dup.
-    let secret = "SINGLE-MODE-ADMIN-SECRET-0001";
-    let digest = hash(secret.as_bytes());
-    let single_sha_env = ServeAuthEnv {
-        http_token: Some(OsString::from("SINGLE-MODE-AGENT-SECRET-0001")),
-        admin_token_sha256: Some(OsString::from(&digest)),
-        ..ServeAuthEnv::default()
-    };
-    assert!(single_sha_env.uses_phase2_auth());
-    assert!(
-        load_serve_auth_registry_with_euid(
-            &single_sha_env,
-            NS,
-            "http-agent",
-            EVALUATOR_ACTOR,
-            euid,
-        )
-        .is_ok()
-    );
+    // 5. Single-identity mode with RSIA_ADMIN_TOKEN_SHA256 detects duplicate tokens.
+    let admin_secret = "SINGLE-MODE-ADMIN-SECRET-0003";
+    let admin_digest = hash(admin_secret.as_bytes());
     let single_dup_env = ServeAuthEnv {
-        http_token: Some(OsString::from(secret)),
-        admin_token_sha256: Some(OsString::from(&digest)),
+        http_token: Some(OsString::from(admin_secret)),
+        admin_token_sha256: Some(OsString::from(&admin_digest)),
         ..ServeAuthEnv::default()
     };
     let err = load_serve_auth_registry_with_euid(
@@ -1183,16 +1167,644 @@ fn boundary_counts_nested_duplicate_keys_sticky_bit_and_secret_redaction() {
     .unwrap_err();
     assert_eq!(err.class(), IdentityErrorClass::IdentityTokenDuplicate);
 
-    // 6. Debug formatting of AuthCredential and ServeAuthEnv never leaks secrets.
-    let sentinel = "SENTINEL-NEVER-LEAK-TOKEN-987654321";
-    let cred_dbg = format!("{:?}", AuthCredential::Plaintext(sentinel.into()));
-    assert!(!cred_dbg.contains(sentinel));
+    // 6. Debug formatting of AuthCredential and ALL 6 ServeAuthEnv fields never leaks secrets.
+    let s_id = "SENTINEL-ID-FILE-PATH-987654321";
+    let s_http = "SENTINEL-HTTP-TOKEN---987654321";
+    let s_host = "SENTINEL-HOST-TOKEN---987654321";
+    let s_admin = "SENTINEL-ADMIN-TOKEN--987654321";
+    let s_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let s_eval = "SENTINEL-EVAL-TOKEN---987654321";
+    let cred_dbg = format!("{:?}", AuthCredential::Plaintext(s_admin.into()));
+    assert!(!cred_dbg.contains(s_admin));
+    let sha_dbg = format!("{:?}", AuthCredential::Sha256Hex(s_sha.into()));
+    assert!(!sha_dbg.contains(s_sha));
     let env_dbg = format!(
         "{:?}",
         ServeAuthEnv {
-            admin_token: Some(OsString::from(sentinel)),
-            ..ServeAuthEnv::default()
+            identities_file: Some(OsString::from(s_id)),
+            http_token: Some(OsString::from(s_http)),
+            host_token: Some(OsString::from(s_host)),
+            admin_token: Some(OsString::from(s_admin)),
+            admin_token_sha256: Some(OsString::from(s_sha)),
+            evaluator_token: Some(OsString::from(s_eval)),
         }
     );
-    assert!(!env_dbg.contains(sentinel));
+    for secret in [s_id, s_http, s_host, s_admin, s_sha, s_eval] {
+        assert!(
+            !env_dbg.contains(secret),
+            "ServeAuthEnv Debug leaked `{secret}` in `{env_dbg}`"
+        );
+    }
+
+    // 7. Public AuthRegistry::from_plaintext rejects all control characters (e.g. tab, LF, CR, NUL).
+    for bad_ctrl in [
+        "0123456789abcdef\t",
+        "0123456789abcdef\n",
+        "0123456789abcdef\r",
+        "0123456789abcdef\0",
+    ] {
+        let ident = AuthIdentity::new(NS, "ctrl-agent", Role::Agent).unwrap();
+        assert!(
+            AuthRegistry::from_plaintext(vec![(bad_ctrl.to_owned(), ident)]).is_err(),
+            "from_plaintext must reject control char in {bad_ctrl:?}"
+        );
+    }
+}
+
+#[test]
+fn owner_mismatch_before_open_missing_files_entry_indices_host_class_and_bad_env_tokens() {
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = private_tempdir();
+    let euid = current_effective_uid().expect("current euid");
+    let wrong_euid = euid.wrapping_add(1);
+
+    let good_tok = dir.path().join("good.tok");
+    write_mode_file(&good_tok, b"VALID-EDGE-CASE-TOKEN-0001\n", 0o600);
+    let good_id = dir.path().join("good.json");
+    write_mode_file(&good_id, valid_identities_json(&good_tok).as_bytes(), 0o600);
+
+    // 1. Unreadable regular file (mode 0000 -> open() fails with EACCES for non-root) owned by a
+    //    different UID must report identity_file_owner_mismatch, NOT identity_file_invalid_permissions.
+    let unreadable_other = dir.path().join("unreadable-other.json");
+    write_mode_file(
+        &unreadable_other,
+        valid_identities_json(&good_tok).as_bytes(),
+        0o000,
+    );
+    let err = load_serve_auth_registry_with_euid(
+        &env_with_identities_file(&unreadable_other),
+        NS,
+        "http-agent",
+        EVALUATOR_ACTOR,
+        wrong_euid,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.class(),
+        IdentityErrorClass::IdentityFileOwnerMismatch,
+        "other-owner unreadable file must report owner mismatch before open()"
+    );
+    assert_eq!(err.entry_index(), None);
+
+    // Real other-owner 0600/unreadable file check without depending on runner UID:
+    if euid == 0 {
+        let foreign = dir.path().join("foreign-0600.json");
+        write_mode_file(&foreign, valid_identities_json(&good_tok).as_bytes(), 0o600);
+        if std::os::unix::fs::chown(&foreign, Some(65534), None).is_err() {
+            std::os::unix::fs::chown(&foreign, Some(1), None)
+                .expect("root must chown foreign fixture");
+        }
+        assert_ne!(fs::symlink_metadata(&foreign).unwrap().uid(), 0);
+        let err = load_serve_auth_registry_with_euid(
+            &env_with_identities_file(&foreign),
+            NS,
+            "http-agent",
+            EVALUATOR_ACTOR,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.class(), IdentityErrorClass::IdentityFileOwnerMismatch);
+    } else if let Some(real_other) = ["/etc/master.passwd", "/etc/shadow"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| {
+            fs::symlink_metadata(p)
+                .map(|m| m.file_type().is_file() && m.uid() != euid)
+                .unwrap_or(false)
+        })
+    {
+        let err = load_serve_auth_registry_with_euid(
+            &env_with_identities_file(real_other),
+            NS,
+            "http-agent",
+            EVALUATOR_ACTOR,
+            euid,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.class(),
+            IdentityErrorClass::IdentityFileOwnerMismatch,
+            "real other-owner restricted file {} must report owner mismatch",
+            real_other.display()
+        );
+    }
+
+    // 2. Missing or unreadable self-owned file must report identity_file_invalid_permissions, NOT symlink.
+    let missing_id = dir.path().join("does-not-exist.json");
+    let err = load_serve_auth_registry_with_euid(
+        &env_with_identities_file(&missing_id),
+        NS,
+        "http-agent",
+        EVALUATOR_ACTOR,
+        euid,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.class(),
+        IdentityErrorClass::IdentityFileInvalidPermissions
+    );
+    assert_eq!(err.entry_index(), None);
+
+    let missing_tok = dir.path().join("does-not-exist.tok");
+    let id_missing_tok = dir.path().join("id-missing-tok.json");
+    write_mode_file(
+        &id_missing_tok,
+        valid_identities_json(&missing_tok).as_bytes(),
+        0o600,
+    );
+    let err = load_serve_auth_registry_with_euid(
+        &env_with_identities_file(&id_missing_tok),
+        NS,
+        "http-agent",
+        EVALUATOR_ACTOR,
+        euid,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.class(),
+        IdentityErrorClass::IdentityFileInvalidPermissions
+    );
+    assert_eq!(err.entry_index(), Some(0));
+
+    let err = load_serve_auth_registry_with_euid(
+        &env_with_identities_file(&unreadable_other),
+        NS,
+        "http-agent",
+        EVALUATOR_ACTOR,
+        euid,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.class(),
+        IdentityErrorClass::IdentityFileInvalidPermissions
+    );
+    assert_eq!(err.entry_index(), None);
+
+    // 3. Invalid host_class on a `host` entry -> identity_host_class_invalid at exact entry index 1.
+    let bad_host_hc = json!({
+        "schema": IDENTITIES_SCHEMA_V1,
+        "namespace": NS,
+        "identities": [
+            {
+                "role": "agent",
+                "actor": "a1",
+                "token_file": good_tok.to_str().unwrap(),
+                "host_class": "claude-code",
+                "ingress": "mcp_bridge"
+            },
+            {
+                "role": "host",
+                "actor": "h1",
+                "token_file": good_tok.to_str().unwrap(),
+                "host_class": "Bad_Host_Class"
+            }
+        ]
+    })
+    .to_string();
+    let err = parse_identities_document(bad_host_hc.as_bytes(), NS, EVALUATOR_ACTOR).unwrap_err();
+    assert_eq!(err.class(), IdentityErrorClass::IdentityHostClassInvalid);
+    assert_eq!(err.entry_index(), Some(1));
+    assert_eq!(err.to_string(), "identity_host_class_invalid entry=1");
+
+    // 4. Exact entry indices on 9th Agent (entry=8), duplicate Host host_class (entry=2),
+    //    2nd Observer (entry=2), and 9th Host (entry=16).
+    let nine_agents: Vec<Value> = (0..9)
+        .map(|i| {
+            json!({
+                "role": "agent",
+                "actor": format!("agent-{i}"),
+                "token_file": "/abs/tok",
+                "host_class": "claude-code",
+                "ingress": "http"
+            })
+        })
+        .collect();
+    let err = parse_identities_document(
+        json!({"schema": IDENTITIES_SCHEMA_V1, "namespace": NS, "identities": nine_agents})
+            .to_string()
+            .as_bytes(),
+        NS,
+        EVALUATOR_ACTOR,
+    )
+    .unwrap_err();
+    assert_eq!(err.class(), IdentityErrorClass::IdentityCountOutOfRange);
+    assert_eq!(err.entry_index(), Some(8));
+    assert_eq!(err.to_string(), "identity_count_out_of_range entry=8");
+
+    let dup_host_hc = json!({
+        "schema": IDENTITIES_SCHEMA_V1,
+        "namespace": NS,
+        "identities": [
+            {"role": "agent", "actor": "a1", "token_file": "/abs/t0", "host_class": "claude-code", "ingress": "http"},
+            {"role": "host", "actor": "h1", "token_file": "/abs/t1", "host_class": "claude-code"},
+            {"role": "host", "actor": "h2", "token_file": "/abs/t2", "host_class": "claude-code"}
+        ]
+    })
+    .to_string();
+    let err = parse_identities_document(dup_host_hc.as_bytes(), NS, EVALUATOR_ACTOR).unwrap_err();
+    assert_eq!(err.class(), IdentityErrorClass::IdentityCountOutOfRange);
+    assert_eq!(err.entry_index(), Some(2));
+    assert_eq!(err.to_string(), "identity_count_out_of_range entry=2");
+
+    let two_observers = json!({
+        "schema": IDENTITIES_SCHEMA_V1,
+        "namespace": NS,
+        "identities": [
+            {"role": "agent", "actor": "a1", "token_file": "/abs/t0", "host_class": "claude-code", "ingress": "http"},
+            {"role": "observer", "actor": "o1", "token_file": "/abs/t1"},
+            {"role": "observer", "actor": "o2", "token_file": "/abs/t2"}
+        ]
+    })
+    .to_string();
+    let err = parse_identities_document(two_observers.as_bytes(), NS, EVALUATOR_ACTOR).unwrap_err();
+    assert_eq!(err.class(), IdentityErrorClass::IdentityCountOutOfRange);
+    assert_eq!(err.entry_index(), Some(2));
+
+    let mut nine_hosts = Vec::new();
+    for i in 0..8 {
+        nine_hosts.push(json!({
+            "role": "agent",
+            "actor": format!("a-{i}"),
+            "token_file": "/abs/t",
+            "host_class": format!("hc-{i}"),
+            "ingress": "http"
+        }));
+        nine_hosts.push(json!({
+            "role": "host",
+            "actor": format!("h-{i}"),
+            "token_file": "/abs/t",
+            "host_class": format!("hc-{i}")
+        }));
+    }
+    nine_hosts.push(json!({
+        "role": "host",
+        "actor": "h-extra",
+        "token_file": "/abs/t",
+        "host_class": "hc-8"
+    }));
+    let err = parse_identities_document(
+        json!({"schema": IDENTITIES_SCHEMA_V1, "namespace": NS, "identities": nine_hosts})
+            .to_string()
+            .as_bytes(),
+        NS,
+        EVALUATOR_ACTOR,
+    )
+    .unwrap_err();
+    assert_eq!(err.class(), IdentityErrorClass::IdentityCountOutOfRange);
+    assert_eq!(err.entry_index(), Some(16));
+
+    // 5. Empty token_file string -> identity_schema_invalid at entry=0.
+    let empty_tok_file = json!({
+        "schema": IDENTITIES_SCHEMA_V1,
+        "namespace": NS,
+        "identities": [{
+            "role": "agent",
+            "actor": "a1",
+            "token_file": "",
+            "host_class": "claude-code",
+            "ingress": "http"
+        }]
+    })
+    .to_string();
+    let err =
+        parse_identities_document(empty_tok_file.as_bytes(), NS, EVALUATOR_ACTOR).unwrap_err();
+    assert_eq!(err.class(), IdentityErrorClass::IdentitySchemaInvalid);
+    assert_eq!(err.entry_index(), Some(0));
+    assert_eq!(err.to_string(), "identity_schema_invalid entry=0");
+
+    // 6. Invalid RSIA_ADMIN_TOKEN, RSIA_EVALUATOR_TOKEN, RSIA_HTTP_TOKEN, RSIA_HOST_TOKEN,
+    //    empty env vars, and non-UTF-8 env values fail closed with exact error classes.
+    let valid_sha = hash(b"VALID-ADMIN-DIGEST-TOKEN-0001");
+    let non_utf8 = OsString::from_vec(vec![b'A'; 16].into_iter().chain([0xFF]).collect());
+    for bad_tok in [
+        OsString::from("short"),
+        OsString::from("BAD-ENV-TOKEN-TAB\t0123456789"),
+        non_utf8.clone(),
+    ] {
+        let mut env_bad_admin = env_with_identities_file(&good_id);
+        env_bad_admin.admin_token = Some(bad_tok.clone());
+        let err = load_serve_auth_registry_with_euid(
+            &env_bad_admin,
+            NS,
+            "http-agent",
+            EVALUATOR_ACTOR,
+            euid,
+        )
+        .unwrap_err();
+        assert_eq!(err.class(), IdentityErrorClass::IdentityTokenInvalid);
+        assert_eq!(err.entry_index(), None);
+
+        let mut env_bad_eval = env_with_identities_file(&good_id);
+        env_bad_eval.evaluator_token = Some(bad_tok.clone());
+        let err = load_serve_auth_registry_with_euid(
+            &env_bad_eval,
+            NS,
+            "http-agent",
+            EVALUATOR_ACTOR,
+            euid,
+        )
+        .unwrap_err();
+        assert_eq!(err.class(), IdentityErrorClass::IdentityTokenInvalid);
+        assert_eq!(err.entry_index(), None);
+
+        let env_sha_bad_eval = ServeAuthEnv {
+            admin_token_sha256: Some(OsString::from(&valid_sha)),
+            evaluator_token: Some(bad_tok.clone()),
+            ..ServeAuthEnv::default()
+        };
+        let err = load_serve_auth_registry_with_euid(
+            &env_sha_bad_eval,
+            NS,
+            "http-agent",
+            EVALUATOR_ACTOR,
+            euid,
+        )
+        .unwrap_err();
+        assert_eq!(err.class(), IdentityErrorClass::IdentityTokenInvalid);
+        assert_eq!(err.entry_index(), None);
+
+        let env_sha_bad_http = ServeAuthEnv {
+            admin_token_sha256: Some(OsString::from(&valid_sha)),
+            http_token: Some(bad_tok.clone()),
+            ..ServeAuthEnv::default()
+        };
+        let err = load_serve_auth_registry_with_euid(
+            &env_sha_bad_http,
+            NS,
+            "http-agent",
+            EVALUATOR_ACTOR,
+            euid,
+        )
+        .unwrap_err();
+        assert_eq!(err.class(), IdentityErrorClass::IdentityTokenInvalid);
+
+        let env_sha_bad_host = ServeAuthEnv {
+            admin_token_sha256: Some(OsString::from(&valid_sha)),
+            host_token: Some(bad_tok),
+            ..ServeAuthEnv::default()
+        };
+        let err = load_serve_auth_registry_with_euid(
+            &env_sha_bad_host,
+            NS,
+            "http-agent",
+            EVALUATOR_ACTOR,
+            euid,
+        )
+        .unwrap_err();
+        assert_eq!(err.class(), IdentityErrorClass::IdentityTokenInvalid);
+    }
+
+    // Empty new env vars and non-UTF8 SHA256 digest.
+    let empty_id_alone = ServeAuthEnv {
+        identities_file: Some(OsString::from("")),
+        ..ServeAuthEnv::default()
+    };
+    assert!(empty_id_alone.uses_phase2_auth());
+    assert_eq!(
+        load_serve_auth_registry_with_euid(
+            &empty_id_alone,
+            NS,
+            "http-agent",
+            EVALUATOR_ACTOR,
+            euid
+        )
+        .unwrap_err()
+        .class(),
+        IdentityErrorClass::IdentityFileInvalidPermissions
+    );
+
+    let empty_id_with_http = ServeAuthEnv {
+        identities_file: Some(OsString::from("")),
+        http_token: Some(OsString::from("VALID-HTTP-TOKEN-0123456789")),
+        ..ServeAuthEnv::default()
+    };
+    assert_eq!(
+        load_serve_auth_registry_with_euid(
+            &empty_id_with_http,
+            NS,
+            "http-agent",
+            EVALUATOR_ACTOR,
+            euid,
+        )
+        .unwrap_err()
+        .class(),
+        IdentityErrorClass::IdentitySourceConflict
+    );
+
+    for bad_digest in [OsString::from(""), non_utf8] {
+        let env_bad_sha = ServeAuthEnv {
+            admin_token_sha256: Some(bad_digest),
+            ..ServeAuthEnv::default()
+        };
+        assert!(env_bad_sha.uses_phase2_auth());
+        assert_eq!(
+            load_serve_auth_registry_with_euid(
+                &env_bad_sha,
+                NS,
+                "http-agent",
+                EVALUATOR_ACTOR,
+                euid,
+            )
+            .unwrap_err()
+            .class(),
+            IdentityErrorClass::AdminTokenDigestInvalid
+        );
+    }
+}
+
+#[tokio::test]
+async fn single_identity_with_admin_sha256_maps_every_role_and_rejects_raw_digest_over_http() {
+    let euid = current_effective_uid().expect("current euid");
+    let http_secret = "SINGLE-HTTP-ACTOR-SECRET-0001";
+    let host_secret = "SINGLE-HOST-GATE--SECRET-0002";
+    let admin_secret = "SINGLE-ADMIN-SHA--SECRET-0003";
+    let eval_secret = "SINGLE-EVAL-ROLE--SECRET-0004";
+    let admin_digest = hash(admin_secret.as_bytes());
+
+    let env = ServeAuthEnv {
+        http_token: Some(OsString::from(http_secret)),
+        host_token: Some(OsString::from(host_secret)),
+        admin_token_sha256: Some(OsString::from(&admin_digest)),
+        evaluator_token: Some(OsString::from(eval_secret)),
+        ..ServeAuthEnv::default()
+    };
+    assert!(env.uses_phase2_auth());
+    let auth = load_serve_auth_registry_with_euid(
+        &env,
+        NS,
+        "custom-single-agent",
+        "custom-single-eval",
+        euid,
+    )
+    .expect("load single-identity sha256 registry");
+    let (_db_dir, _store, state) = build_gateway_state(NS, auth).await;
+    let app = router(state);
+
+    for (token, expected_caller) in [
+        (
+            http_secret,
+            json!({
+                "actor": "custom-single-agent",
+                "role": "agent",
+                "host_class": null,
+                "ingress": null
+            }),
+        ),
+        (
+            host_secret,
+            json!({
+                "actor": GATEWAY_HOST_ACTOR,
+                "role": "host",
+                "host_class": null,
+                "ingress": null
+            }),
+        ),
+        (
+            admin_secret,
+            json!({
+                "actor": "service-admin",
+                "role": "admin",
+                "host_class": null,
+                "ingress": null
+            }),
+        ),
+        (
+            eval_secret,
+            json!({
+                "actor": "custom-single-eval",
+                "role": "evaluator",
+                "host_class": null,
+                "ingress": null
+            }),
+        ),
+    ] {
+        let (status, body) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v2/health")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "v2/health for {expected_caller}");
+        assert_eq!(body["caller"], expected_caller);
+    }
+
+    // Presenting the raw SHA-256 hex digest as a bearer token must fail with 401.
+    let (status, body) = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/health")
+                    .header("authorization", format!("Bearer {admin_digest}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, json!({"error": {"code": "invalid_bearer_token"}}));
+
+    // Confirm role enforcement: http_secret -> agent (prepare ok, manage 403), host_secret -> host (snapshot ok),
+    // admin_secret -> admin (manage ok), eval_secret -> evaluator (manage job get ok, admin-only backup 403).
+    let (status, prep) = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tools/prepare")
+                    .header("authorization", format!("Bearer {http_secret}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"request_key": "single-sha-prep", "goal": "check actor", "capabilities": []})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "prepare: {prep}");
+    assert_eq!(prep["run"]["owner"], "custom-single-agent");
+    let run_id = prep["run"]["id"].as_str().unwrap();
+
+    let (status, _) = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/host/snapshot")
+                    .header("authorization", format!("Bearer {host_secret}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"run_id": run_id}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/manage/jobs/nonexistent")
+                    .header("authorization", format!("Bearer {http_secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/manage/jobs/nonexistent")
+                    .header("authorization", format!("Bearer {admin_secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = read_json(
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/manage/backup.create")
+                .header("authorization", format!("Bearer {eval_secret}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "schema_version": "rsia.management.backup_create.v1",
+                        "request_key": "eval-denied-backup",
+                        "relative_name": "should-fail"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
