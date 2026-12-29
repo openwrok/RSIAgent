@@ -393,7 +393,6 @@ impl LoopbackService {
         }
     }
 
-    #[allow(dead_code)] // not every test crate that shares this module holds an answer
     pub fn hold_next(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (received, arrived) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel();
