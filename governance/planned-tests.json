@@ -637,7 +637,7 @@
       "asserts": [
         "with the count one below 10000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -648,7 +648,7 @@
         "with 10000 records stored, 9990 of them outside the present candidate set, the 10001st acknowledgement succeeds",
         "the same write transaction first deletes those 9990 and keeps the rest"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -659,7 +659,7 @@
         "with the bound set to 8 by the test constructor and 8 records all in the present candidate set, one more answers 409 finding_ack_capacity_exceeded",
         "zero writes"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",

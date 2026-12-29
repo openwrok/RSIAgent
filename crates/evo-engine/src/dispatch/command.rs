@@ -106,6 +106,9 @@ const ERROR_CODES: &[(&str, &str, u16)] = &[
     ("service.routing.bind", "routing_service_code_changed", 409),
     ("service.routing.bind", "routing_binding_conflict", 409),
     ("service.routing.bind", "routing_capacity_exceeded", 409),
+    ("findings.ack", "invalid_input", 400),
+    ("findings.ack", "finding_not_ackable", 409),
+    ("findings.ack", "finding_ack_capacity_exceeded", 409),
 ];
 
 /// The refusal an error of `operation` answers with: a registered refusal, or
@@ -312,7 +315,7 @@ mod tests {
 
     /// The families whose `run` still refuses. Wiring one takes it out of this
     /// list, and the register check then asks for all of its codes.
-    const UNWIRED: [&[&str]; 8] = [
+    const UNWIRED: [&[&str]; 7] = [
         &memory_bank::OPERATIONS,
         &memory_records_correct::OPERATIONS,
         &budget_amend::OPERATIONS,
@@ -320,7 +323,6 @@ mod tests {
         &optimization_sources::OPERATIONS,
         &memory_policy::OPERATIONS,
         &dev_channel::OPERATIONS,
-        &findings_ack::OPERATIONS,
     ];
 
     /// A missing family arm answers `Internal`, so it fails both branches.

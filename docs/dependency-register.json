@@ -1462,7 +1462,7 @@
       "apps/rsia/Cargo.toml": "709d1d9fdd4355b78f61428ee05aa9c154e2ee1549e297fe186dc96a9d9a5912",
       "crates/evo-bridge/Cargo.toml": "86fa8a96f293d7f5a265a6567e600fff8db87203b0150915f3267b2ba4fad775",
       "crates/evo-core/Cargo.toml": "8590eff19bfdfb84533c5ba625f6878cbea53658ebcac06f78a6370ca6890dbd",
-      "crates/evo-engine/Cargo.toml": "f113680f8179d1b8089df666e6d6aa8b4034cab65575e340ee153b8c9afd7d73",
+      "crates/evo-engine/Cargo.toml": "0206c8395e946bc70bc79962215546ebeca058433ef536de55e90f171524a55e",
       "crates/evo-http/Cargo.toml": "d75104c7dc6eb959f820df2c40e5d470166fe003fc2d4cdd3086bf90f463dc68",
       "crates/evo-mcp-schema/Cargo.toml": "3d410d4f3b0a2c01fa65f3cb5172de9f83612ff3d4a0e78e90588b2fdcc08821",
       "crates/evo-mcp/Cargo.toml": "733aa65f247ea23431aa5da8accf0f7cd02144d4dd3be7d5282b0caf9614d0bf",
@@ -1710,6 +1710,23 @@
         {
           "alias": "evo-storage",
           "declaration": {
+            "features": [
+              "test-seams"
+            ],
+            "path": "../evo-storage"
+          },
+          "default_features": true,
+          "features": [
+            "test-seams"
+          ],
+          "kind": "dev",
+          "manifest": "crates/evo-engine/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
+        },
+        {
+          "alias": "evo-storage",
+          "declaration": {
             "path": "../evo-storage"
           },
           "default_features": true,
@@ -1766,7 +1783,7 @@
       "version": "0.2.0"
     }
   ],
-  "inventory_sha256": "523458758efac0e2281c1de0787e6eee358938cb9e8a7b58cd097b4cf32fd946",
+  "inventory_sha256": "0e3f4e89e54ab929a74a641df5c1951a194a80452b669721bd9cf99ebdba5156",
   "legacy_license_exceptions": {
     "Apache-2.0/MIT": [
       {

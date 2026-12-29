@@ -16,6 +16,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 flate2 = { version = "=1.1.10", default-features = false, features = ["zlib-rs"] }
 [dev-dependencies]
+evo-storage = { path = "../evo-storage", features = ["test-seams"] }
 tempfile.workspace = true
 axum.workspace = true
 [lints]
