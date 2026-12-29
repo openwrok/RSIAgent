@@ -11,12 +11,13 @@ use super::{
     DevelopmentExecutionOutputV1, DevelopmentExecutionReceiptV1,
     DevelopmentExecutionReceiptVersion, DevelopmentGraderReceiptV1, DevelopmentRunReceiptV1,
     DevelopmentSide, EXECUTION_OUTPUT_KIND, EXECUTION_RECEIPT_KIND, GRADER_RECEIPT_KIND,
-    GraderReceiptIssueRequest, RUN_RECEIPT_KIND, VerifiedDevelopmentTaskOutcome,
-    budget_call_ref_id, cost_state_from_call, digest, execution_budget_call_id,
-    execution_output_id, execution_usage_record_id, get_record, grader_receipt_id,
-    legacy_execution_receipt_id, need_record, pair_source_changed, put_record,
-    require_live_sources, run_receipt_id, side_bundle_digest, source_legacy, storage_id,
-    typed_receipt_closure, valid_time, validate_output_artifact,
+    GraderReceiptIssueRequest, JOB_STOPPED_RELEASE, RUN_RECEIPT_KIND,
+    VerifiedDevelopmentTaskOutcome, admit_dispatch, admit_reservation, budget_call_ref_id,
+    claim_refused, cost_state_from_call, digest, execution_budget_call_id, execution_output_id,
+    execution_usage_record_id, get_record, grader_receipt_id, legacy_execution_receipt_id,
+    need_record, pair_source_changed, put_record, require_live_sources, run_receipt_id,
+    side_bundle_digest, source_legacy, storage_id, typed_receipt_closure, valid_time,
+    validate_output_artifact,
 };
 use crate::compiler::{LoadedAuthenticatedBundleRecord, ReadBundle};
 use crate::evidence::load_stored_source;
@@ -40,7 +41,7 @@ use evo_core::evidence::Purpose;
 use evo_core::{Context, Error, Result, Role, fingerprint, hash, identifier};
 use evo_storage::budget::{
     BudgetArtifact, BudgetCallFence, BudgetCallRecord, BudgetCallRef, BudgetCallReservation,
-    BudgetCallState, BudgetExecutionProvenance, BudgetStage,
+    BudgetCallState, BudgetDispatchDecision, BudgetExecutionProvenance, BudgetStage,
     REGISTERED_EXECUTION_SETTLEMENT_SCHEMA, ReadRegisteredExecutionSettlement,
     RegisteredExecutionProvenance, RegisteredExecutionSettlement, RegisteredExecutionSettlementV2,
     RootBudgetRecord, RootStagePlanBindRequest, RootStagePlanBinding, StagePlanAttribution,
@@ -759,7 +760,40 @@ struct ConfigBundles {
     practice_closure: bool,
 }
 
-async fn load_bundles(
+/// Whether `parent` is the zero-skill baseline of `candidate`: all five skill
+/// fields empty under the authorized empty root, with the candidate's profile,
+/// parent and safe baseline. Both records have been replayed against current
+/// authority. No registered zero-skill credential record exists yet, so that
+/// one part of the baseline is not checked here.
+fn is_zero_skill_baseline(
+    parent: &LoadedAuthenticatedBundleRecord,
+    candidate: &LoadedAuthenticatedBundleRecord,
+) -> bool {
+    let skill = &parent.bundle.skill;
+    matches!(
+        parent.original_parent,
+        crate::formal_authority::CurrentParentMaterial::EmptyRoot { .. }
+    ) && skill.content.is_empty()
+        && skill.applicability.is_empty()
+        && skill.counterexample.is_empty()
+        && skill.required_capabilities.is_empty()
+        && skill.dependencies.is_empty()
+        && parent.bundle.profile_id == candidate.bundle.profile_id
+        && parent.bundle.parent_digest == candidate.bundle.parent_digest
+        && parent.bundle.baseline_digest == candidate.bundle.baseline_digest
+}
+
+/// Boxed here so that no caller carries the replay future inline.
+fn load_bundles<'a>(
+    s: &'a mut Session,
+    ctx: &'a Context,
+    c: &'a ConfigControl,
+    request: &'a DevelopmentRunRequest,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Box<ConfigBundles>>> + Send + 'a>> {
+    Box::pin(replay_bundles(s, ctx, c, request))
+}
+
+async fn replay_bundles(
     s: &mut Session,
     ctx: &Context,
     c: &ConfigControl,
@@ -789,9 +823,6 @@ async fn load_bundles(
             Error::NotFound | Error::Invalid(_) | Error::Conflict(_) => projection_mismatch(),
             other => other,
         })?;
-        if record.bundle.skill.content.is_empty() {
-            return Err(projection_mismatch());
-        }
         for source in record
             .binding
             .closure
@@ -807,6 +838,11 @@ async fn load_bundles(
     }
     let candidate = records.pop().ok_or(Error::Internal)?;
     let parent = records.pop().ok_or(Error::Internal)?;
+    if candidate.bundle.skill.content.is_empty()
+        || (parent.bundle.skill.content.is_empty() && !is_zero_skill_baseline(&parent, &candidate))
+    {
+        return Err(projection_mismatch());
+    }
     Ok(Box::new(ConfigBundles {
         parent,
         candidate,
@@ -867,12 +903,60 @@ fn execute_frozen(
     case: &GeneratedConfigCase,
     frozen: &ConfigProjectionExecutionRequestV1,
 ) -> Result<String> {
+    // The zero-skill baseline projects no instruction, so nothing is run: it
+    // answers nothing and scores 0.
+    if frozen.side == DevelopmentSide::Parent
+        && is_zero_skill_baseline(&frozen.parent, &frozen.candidate)
+    {
+        return Ok("null".into());
+    }
     let actual = crate::hosts::run_owned_config_projection(case.selector(), &frozen.projection)
         .map_err(|error| Error::Invalid(format!("config projection execution: {error}")))?;
     if actual.snapshot_material != frozen.fd_snapshot {
         return Err(projection_mismatch());
     }
     serde_json::to_string(&actual.answer).map_err(|_| Error::Internal)
+}
+
+/// Read-only identity check of one job-recorded call of this evaluator.
+pub(super) async fn verify_management_budget_call(
+    s: &mut Session,
+    ctx: &Context,
+    call: &BudgetCallRecord,
+    request: &DevelopmentRunRequest,
+) -> Result<()> {
+    let unknown = || Error::Conflict("management_optimization_origin_unknown".into());
+    let artifact = call.request_artifact.as_ref().ok_or(Error::NotFound)?;
+    if artifact.schema_version != CONFIG_PROJECTION_REQUEST_SCHEMA
+        || hash(artifact.body.as_bytes()) != artifact.digest
+    {
+        return Err(unknown());
+    }
+    let value = evo_storage::lifecycle::parse_strict_json(&artifact.body)?;
+    let original: ConfigProjectionExecutionRequestV1 =
+        serde_json::from_value(value).map_err(|_| unknown())?;
+    let c = need_config_control(s, ctx, &original.control_id).await?;
+    c.bind(request)?;
+    let (task, _) = c.task(&original.task_id)?;
+    if original.schema_version != CONFIG_PROJECTION_REQUEST_SCHEMA
+        || original.control_digest != c.digest
+        || original.root_budget_id != c.record.root_budget_id
+        || original.executor_actor != c.record.executor_actor
+        || original.source_ids != c.record.source_ids
+        || fingerprint(&original.request)? != fingerprint(request)?
+        || original.parent.bundle.digest != request.parent_bundle_digest
+        || original.candidate.bundle.digest != request.candidate_bundle_digest
+        || call.namespace != request.namespace
+        || call.dispatch_group_id != request.episode_id
+        || call.billing_scope != c.record.billing_scope
+        || call.actual_input_digest != fingerprint(&original)?
+        || call.call_id
+            != execution_budget_call_id(&request.request_id, &task.task_id, original.side)?
+        || call.stage != BudgetStage::DevelopmentExecution
+    {
+        return Err(unknown());
+    }
+    Ok(())
 }
 
 async fn require_call_sources(
@@ -1371,6 +1455,7 @@ pub async fn issue_config_projection_execution_receipt(
     issue: ConfigProjectionExecutionIssueRequest,
 ) -> Result<ConfigProjectionExecutionReceiptV1> {
     ctx.require(&[Role::Worker, Role::Host])?;
+    crate::optimization::refuse_job_group(&issue.request.episode_id)?;
     validate_development_request(&issue.request)?;
     identifier(&issue.task_id)?;
     valid_time(issue.issued_at_unix_seconds)?;
@@ -1405,10 +1490,23 @@ pub async fn issue_config_projection_execution_receipt(
         issue.side,
         issue.lease_seconds,
         issue.issued_at_unix_seconds,
+        DispatchAuthority::default(),
     )
     .await
 }
 
+type Clock = dyn Fn() -> Result<i64> + Send + Sync;
+
+/// What only a runner adds to one side: its job claim and its clock. An
+/// explicit issue has neither and dispatches at the time the caller gave.
+#[derive(Clone, Copy, Default)]
+struct DispatchAuthority<'a> {
+    claim: Option<&'a crate::dispatch::ManagementOptimizationClaim>,
+    clock: Option<&'a Clock>,
+}
+
+/// Each phase is its own boxed future: unoptimized builds otherwise hold them
+/// all in one frame of every polling caller's stack.
 #[allow(clippy::too_many_arguments)]
 async fn execute_side(
     store: &Store,
@@ -1422,8 +1520,111 @@ async fn execute_side(
     side: DevelopmentSide,
     lease_seconds: i64,
     now: i64,
+    authority: DispatchAuthority<'_>,
 ) -> Result<ConfigProjectionExecutionReceiptV1> {
-    let frozen = freeze_request(c, request, bundles, task, case, side)?;
+    let side_case = (task, case, side);
+    let frozen = Box::new(freeze_request(c, request, bundles, task, case, side)?);
+    if let Some(receipt) =
+        crate::boxed(|| adopt_side(store, ctx, c, request, side_case, authority)).await?
+    {
+        return Ok(receipt);
+    }
+    let call = crate::boxed(|| {
+        reserve_side(
+            store,
+            ctx,
+            c,
+            root,
+            request,
+            side_case,
+            &frozen,
+            lease_seconds,
+            now,
+            authority,
+        )
+    })
+    .await?;
+    let fence = BudgetCallFence {
+        billing_scope: call.billing_scope.clone(),
+        call_id: call.call_id.clone(),
+        actual_input_digest: call.actual_input_digest.clone(),
+        lease_token: call.lease_token.clone(),
+        lease_epoch: call.lease_epoch,
+        now,
+    };
+    if matches!(
+        call.state,
+        BudgetCallState::Released | BudgetCallState::Cancelled
+    ) {
+        return Err(Error::Cancelled);
+    }
+    let output_utf8 = match execute_frozen(case, &frozen) {
+        Ok(output) => output,
+        Err(error) => {
+            if call.state == BudgetCallState::Reserved {
+                crate::boxed(|| {
+                    store.release_undispatched_budget_call(
+                        ctx,
+                        &fence,
+                        "development_pre_dispatch_v1.target_execution_failed",
+                    )
+                })
+                .await?;
+            }
+            return Err(error);
+        }
+    };
+    let output_digest = hash(output_utf8.as_bytes());
+    if matches!(
+        call.state,
+        BudgetCallState::Reserved | BudgetCallState::Dispatched
+    ) {
+        crate::boxed(|| {
+            dispatch_side(
+                store,
+                ctx,
+                c,
+                root,
+                request,
+                side_case,
+                (&call, &fence),
+                &output_digest,
+                authority,
+            )
+        })
+        .await?;
+    }
+    crate::boxed(|| {
+        record_side(
+            store,
+            ctx,
+            c,
+            request,
+            bundles,
+            side_case,
+            &frozen,
+            output_utf8,
+            now,
+        )
+    })
+    .await
+}
+
+/// An already issued receipt, adopted only after it verifies and, under a job,
+/// only if its call is the job's own.
+async fn adopt_side(
+    store: &Store,
+    ctx: &Context,
+    c: &ConfigControl,
+    request: &DevelopmentRunRequest,
+    side_case: (
+        &ConfigProjectionTaskV1,
+        &GeneratedConfigCase,
+        DevelopmentSide,
+    ),
+    authority: DispatchAuthority<'_>,
+) -> Result<Option<ConfigProjectionExecutionReceiptV1>> {
+    let (task, case, side) = side_case;
     let receipt_id =
         config_projection_execution_receipt_id(&request.request_id, &task.task_id, side)?;
     let mut s = crate::boxed(|| store.session()).await?;
@@ -1437,9 +1638,41 @@ async fn execute_side(
         let verified =
             crate::boxed(|| verify_side(&mut s, ctx, c, request, &current, (task, case), side))
                 .await?;
+        if let Some(claim) = authority.claim {
+            let id = &verified.receipt.execution.budget_call_id;
+            let call = crate::boxed(|| s.budget_call(ctx, &c.record.billing_scope, id))
+                .await?
+                .ok_or(Error::NotFound)?;
+            let artifact = call.request_artifact.as_ref().ok_or(Error::NotFound)?;
+            crate::boxed(|| claim.require_call(&mut s, &call, artifact)).await?;
+            // Adopting is use of the result: the job must still admit it.
+            crate::boxed(|| claim.admit_new(&mut s)).await?;
+        }
         s.commit().await?;
-        return Ok(verified.receipt);
+        return Ok(Some(verified.receipt));
     }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reserve_side(
+    store: &Store,
+    ctx: &Context,
+    c: &ConfigControl,
+    root: &RootBudgetRecord,
+    request: &DevelopmentRunRequest,
+    side_case: (
+        &ConfigProjectionTaskV1,
+        &GeneratedConfigCase,
+        DevelopmentSide,
+    ),
+    frozen: &ConfigProjectionExecutionRequestV1,
+    lease_seconds: i64,
+    now: i64,
+    authority: DispatchAuthority<'_>,
+) -> Result<BudgetCallRecord> {
+    let (task, case, side) = side_case;
+    let mut s = crate::boxed(|| store.session()).await?;
     let request_digest = fingerprint(&frozen)?;
     let call_id = execution_budget_call_id(&request.request_id, &task.task_id, side)?;
     let reservation = BudgetCallReservation {
@@ -1450,7 +1683,7 @@ async fn execute_side(
         actual_input_digest: request_digest.clone(),
         request_artifact: Some(BudgetArtifact::from_serializable(
             CONFIG_PROJECTION_REQUEST_SCHEMA,
-            &frozen,
+            frozen,
         )?),
         max_cost_micros: 1,
         lease_token: format!(
@@ -1463,6 +1696,9 @@ async fn execute_side(
     let current = crate::boxed(|| load_bundles(&mut s, ctx, c, request)).await?;
     if fingerprint(&freeze_request(c, request, &current, task, case, side)?)? != request_digest {
         return Err(projection_mismatch());
+    }
+    if let Some(claim) = authority.claim {
+        s = crate::boxed(|| admit_reservation(claim, s, ctx, &reservation)).await?;
     }
     let new_call = crate::boxed(|| s.budget_call(ctx, &c.record.billing_scope, &call_id))
         .await?
@@ -1505,140 +1741,106 @@ async fn execute_side(
     };
     // Official reserve has checked root, actor, fixed id and this exact artifact.
     crate::boxed(|| require_call_sources(&mut s, ctx, c, &call, new_call)).await?;
-    s.commit().await?;
-    let fence = BudgetCallFence {
-        billing_scope: call.billing_scope.clone(),
-        call_id: call.call_id.clone(),
-        actual_input_digest: call.actual_input_digest.clone(),
-        lease_token: call.lease_token.clone(),
-        lease_epoch: call.lease_epoch,
-        now,
-    };
-    if matches!(
-        call.state,
-        BudgetCallState::Released | BudgetCallState::Cancelled
-    ) {
-        return Err(Error::Cancelled);
-    }
-    let output_utf8 = match execute_frozen(case, &frozen) {
-        Ok(output) => output,
-        Err(error) => {
-            if call.state == BudgetCallState::Reserved {
-                crate::boxed(|| {
-                    store.release_undispatched_budget_call(
-                        ctx,
-                        &fence,
-                        "development_pre_dispatch_v1.target_execution_failed",
-                    )
-                })
-                .await?;
-            }
-            return Err(error);
-        }
-    };
-    let output_digest = hash(output_utf8.as_bytes());
-    if matches!(
-        call.state,
-        BudgetCallState::Reserved | BudgetCallState::Dispatched
-    ) {
-        let mut s = crate::boxed(|| store.session()).await?;
-        let gate = crate::boxed(|| async {
-            let current = crate::boxed(|| load_bundles(&mut s, ctx, c, request)).await?;
-            if fingerprint(&freeze_request(c, request, &current, task, case, side)?)?
-                != request_digest
-            {
-                return Err(projection_mismatch());
-            }
-            crate::boxed(|| require_call_sources(&mut s, ctx, c, &call, false)).await?;
-            Ok(())
-        })
-        .await;
-        if let Err(error) = gate {
-            if call.state == BudgetCallState::Reserved
-                && matches!(
-                    error,
-                    Error::Forbidden | Error::Conflict(_) | Error::NotFound
+    // Under a job, the call enters the job's account with its reservation.
+    if let Some(claim) = authority.claim {
+        let artifact = reservation
+            .request_artifact
+            .as_ref()
+            .ok_or(Error::Internal)?;
+        if call.state == BudgetCallState::Reserved {
+            crate::boxed(|| {
+                claim.record_call(
+                    &mut s,
+                    ctx.actor(),
+                    crate::dispatch::ManagementOptimizationCallSource::Development(request),
+                    &call,
+                    root,
+                    artifact,
                 )
-            {
-                crate::boxed(|| {
-                    s.release_undispatched_budget_call(
-                        ctx,
-                        &fence,
-                        "development_pre_dispatch_v1.compiler_inputs_changed",
-                    )
-                })
-                .await?;
-                s.commit().await?;
-            }
-            return Err(error);
-        }
-        let decision = match crate::boxed(|| s.begin_budget_dispatch_typed(ctx, &fence)).await? {
-            Ok(decision) => decision,
-            Err(refusal) => {
-                if call.state == BudgetCallState::Reserved
-                    && refusal != evo_storage::budget::BudgetPreDispatchRefusal::SourceRevoked
-                {
-                    if refusal.is_stage_plan() {
-                        // Release this undispatched reservation and record the
-                        // single stage refusal in the same Session and commit.
-                        s.release_undispatched_budget_call(
-                            ctx,
-                            &fence,
-                            &format!("development_pre_dispatch_v1.{}", refusal.code()),
-                        )
-                        .await?;
-                        let evo_storage::budget::BudgetPreDispatchRefusal::StagePlan {
-                            kind, ..
-                        } = &refusal
-                        else {
-                            unreachable!("is_stage_plan checked above");
-                        };
-                        s.append_stage_plan_refusal(
-                            ctx,
-                            &StagePlanRefusal {
-                                billing_scope: call.billing_scope.clone(),
-                                stage: call.stage,
-                                kind: *kind,
-                            },
-                        )
-                        .await?;
-                    } else {
-                        s.release_undispatched_budget_call(
-                            ctx,
-                            &fence,
-                            &format!("development_pre_dispatch_v1.{}", refusal.code()),
-                        )
-                        .await?;
-                    }
-                }
-                s.commit().await?;
-                return Err(refusal.into_dispatch_error());
-            }
-        };
-        s.commit().await?;
-        let dispatch_id = decision.call.dispatch_id.clone().ok_or(Error::Internal)?;
-        let settlement = RegisteredExecutionSettlement {
-            schema_version: REGISTERED_EXECUTION_SETTLEMENT_SCHEMA.into(),
-            provenance: RegisteredExecutionProvenance::RegisteredPureFunction,
-            call_id: call_id.clone(),
-            dispatch_id: dispatch_id.clone(),
-            request_digest: request_digest.clone(),
-            output_digest: output_digest.clone(),
-            target_id: CONFIG_PROJECTION_TARGET.into(),
-            target_digest: c.record.target_digest.clone(),
-            runner_digest: c.record.runner_digest.clone(),
-        };
-        let charge = UsageCharge {
-            amount_micros: 0,
-            currency: root.currency.clone(),
-            pricing_version: root.pricing_version.clone(),
-            provider_request_id: format!("registered-config-projection:{dispatch_id}"),
-            usage_record_id: execution_usage_record_id(&request.request_id, &task.task_id, side)?,
-            output_digest: Some(output_digest.clone()),
-        };
-        crate::boxed(|| store.settle_registered_execution_call(ctx, &fence, &charge, &settlement))
+            })
             .await?;
+        } else {
+            crate::boxed(|| claim.require_call(&mut s, &call, artifact)).await?;
+        }
     }
+    s.commit().await?;
+    Ok(call)
+}
+
+/// Writes the dispatch and settles the already computed local output.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_side(
+    store: &Store,
+    ctx: &Context,
+    c: &ConfigControl,
+    root: &RootBudgetRecord,
+    request: &DevelopmentRunRequest,
+    side_case: (
+        &ConfigProjectionTaskV1,
+        &GeneratedConfigCase,
+        DevelopmentSide,
+    ),
+    reserved: (&BudgetCallRecord, &BudgetCallFence),
+    output_digest: &str,
+    authority: DispatchAuthority<'_>,
+) -> Result<()> {
+    let (task, _, side) = side_case;
+    let (call, fence) = reserved;
+    #[cfg(test)]
+    if let Some(claim) = authority.claim {
+        claim.pause_before_dispatch().await;
+    }
+    let (decision, fence) = crate::boxed(|| {
+        begin_config_dispatch(store, ctx, c, request, side_case, call, fence, authority)
+    })
+    .await?;
+    let dispatch_id = decision.call.dispatch_id.clone().ok_or(Error::Internal)?;
+    let settlement = RegisteredExecutionSettlement {
+        schema_version: REGISTERED_EXECUTION_SETTLEMENT_SCHEMA.into(),
+        provenance: RegisteredExecutionProvenance::RegisteredPureFunction,
+        call_id: call.call_id.clone(),
+        dispatch_id: dispatch_id.clone(),
+        request_digest: call.actual_input_digest.clone(),
+        output_digest: output_digest.into(),
+        target_id: CONFIG_PROJECTION_TARGET.into(),
+        target_digest: c.record.target_digest.clone(),
+        runner_digest: c.record.runner_digest.clone(),
+    };
+    let charge = UsageCharge {
+        amount_micros: 0,
+        currency: root.currency.clone(),
+        pricing_version: root.pricing_version.clone(),
+        provider_request_id: format!("registered-config-projection:{dispatch_id}"),
+        usage_record_id: execution_usage_record_id(&request.request_id, &task.task_id, side)?,
+        output_digest: Some(output_digest.into()),
+    };
+    crate::boxed(|| store.settle_registered_execution_call(ctx, &fence, &charge, &settlement))
+        .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_side(
+    store: &Store,
+    ctx: &Context,
+    c: &ConfigControl,
+    request: &DevelopmentRunRequest,
+    bundles: &ConfigBundles,
+    side_case: (
+        &ConfigProjectionTaskV1,
+        &GeneratedConfigCase,
+        DevelopmentSide,
+    ),
+    frozen: &ConfigProjectionExecutionRequestV1,
+    output_utf8: String,
+    now: i64,
+) -> Result<ConfigProjectionExecutionReceiptV1> {
+    let (task, _, side) = side_case;
+    let output_digest = hash(output_utf8.as_bytes());
+    let request_digest = fingerprint(frozen)?;
+    let call_id = execution_budget_call_id(&request.request_id, &task.task_id, side)?;
+    let receipt_id =
+        config_projection_execution_receipt_id(&request.request_id, &task.task_id, side)?;
     let mut s = crate::boxed(|| store.session()).await?;
     crate::boxed(|| {
         require_live_sources(&mut s, ctx, &c.record.source_ids, request.revoke_watermark)
@@ -1647,7 +1849,7 @@ async fn execute_side(
     let call = crate::boxed(|| s.budget_call(ctx, &c.record.billing_scope, &call_id))
         .await?
         .ok_or(Error::NotFound)?;
-    let fact = validate_call(ctx, c, &call, &frozen, &output_digest)?;
+    let fact = validate_call(ctx, c, &call, frozen, &output_digest)?;
     crate::boxed(|| require_call_sources(&mut s, ctx, c, &call, false)).await?;
     let output = DevelopmentExecutionOutputV1 {
         schema_version: DEVELOPMENT_EXECUTION_OUTPUT_SCHEMA.into(),
@@ -1739,6 +1941,139 @@ async fn execute_side(
     .await?;
     s.commit().await?;
     Ok(receipt)
+}
+
+/// The one transaction that writes a dispatch: current inputs, then the job
+/// claim, then the ledger's own admission.
+#[allow(clippy::too_many_arguments)]
+async fn begin_config_dispatch(
+    store: &Store,
+    ctx: &Context,
+    c: &ConfigControl,
+    request: &DevelopmentRunRequest,
+    side_case: (
+        &ConfigProjectionTaskV1,
+        &GeneratedConfigCase,
+        DevelopmentSide,
+    ),
+    reserved: &BudgetCallRecord,
+    fence: &BudgetCallFence,
+    authority: DispatchAuthority<'_>,
+) -> Result<(BudgetDispatchDecision, BudgetCallFence)> {
+    let (task, case, side) = side_case;
+    let mut s = crate::boxed(|| store.session()).await?;
+    // The row may have been closed since it was reserved.
+    let call = crate::boxed(|| s.budget_call(ctx, &reserved.billing_scope, &reserved.call_id))
+        .await?
+        .ok_or(Error::NotFound)?;
+    if matches!(
+        call.state,
+        BudgetCallState::Released | BudgetCallState::Cancelled
+    ) {
+        if let Some(claim) = authority.claim {
+            crate::boxed(|| admit_dispatch(claim, &mut s, &call)).await?;
+        }
+        return Err(Error::Cancelled);
+    }
+    let gate = async {
+        let current = crate::boxed(|| load_bundles(&mut s, ctx, c, request)).await?;
+        if fingerprint(&freeze_request(c, request, &current, task, case, side)?)?
+            != reserved.actual_input_digest
+        {
+            return Err(projection_mismatch());
+        }
+        crate::boxed(|| require_call_sources(&mut s, ctx, c, &call, false)).await?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = gate {
+        if call.state == BudgetCallState::Reserved
+            && matches!(
+                error,
+                Error::Forbidden | Error::Conflict(_) | Error::NotFound
+            )
+        {
+            crate::boxed(|| {
+                s.release_undispatched_budget_call(
+                    ctx,
+                    fence,
+                    "development_pre_dispatch_v1.compiler_inputs_changed",
+                )
+            })
+            .await?;
+            s.commit().await?;
+        }
+        return Err(error);
+    }
+    if let Some(claim) = authority.claim
+        && let Err(error) = crate::boxed(|| admit_dispatch(claim, &mut s, &call)).await
+    {
+        if call.state == BudgetCallState::Reserved && claim_refused(&error) {
+            crate::boxed(|| s.release_undispatched_budget_call(ctx, fence, JOB_STOPPED_RELEASE))
+                .await?;
+            s.commit().await?;
+        }
+        return Err(error);
+    }
+    // Under a job the time is sampled again here: the dispatch is judged at
+    // the moment it is written.
+    let fence = BudgetCallFence {
+        now: match authority.clock.filter(|_| authority.claim.is_some()) {
+            Some(clock) => match clock() {
+                Ok(now) => now,
+                Err(error) => {
+                    if call.state == BudgetCallState::Reserved && claim_refused(&error) {
+                        crate::boxed(|| {
+                            s.release_undispatched_budget_call(
+                                ctx,
+                                fence,
+                                "development_pre_dispatch_v1.clock_failed",
+                            )
+                        })
+                        .await?;
+                        s.commit().await?;
+                    }
+                    return Err(error);
+                }
+            },
+            None => fence.now,
+        },
+        ..fence.clone()
+    };
+    let decision = match crate::boxed(|| s.begin_budget_dispatch_typed(ctx, &fence)).await? {
+        Ok(decision) => decision,
+        Err(refusal) => {
+            if call.state == BudgetCallState::Reserved
+                && refusal != evo_storage::budget::BudgetPreDispatchRefusal::SourceRevoked
+            {
+                let reason = format!("development_pre_dispatch_v1.{}", refusal.code());
+                if refusal.is_stage_plan() {
+                    // Release this undispatched reservation and record the
+                    // single stage refusal in the same Session and commit.
+                    crate::boxed(|| s.release_undispatched_budget_call(ctx, &fence, &reason))
+                        .await?;
+                    let evo_storage::budget::BudgetPreDispatchRefusal::StagePlan { kind, .. } =
+                        &refusal
+                    else {
+                        unreachable!("is_stage_plan checked above");
+                    };
+                    let refused = StagePlanRefusal {
+                        billing_scope: call.billing_scope.clone(),
+                        stage: call.stage,
+                        kind: *kind,
+                    };
+                    crate::boxed(|| s.append_stage_plan_refusal(ctx, &refused)).await?;
+                } else {
+                    crate::boxed(|| s.release_undispatched_budget_call(ctx, &fence, &reason))
+                        .await?;
+                }
+            }
+            s.commit().await?;
+            return Err(refusal.into_dispatch_error());
+        }
+    };
+    s.commit().await?;
+    Ok((decision, fence))
 }
 
 async fn issue_grader(
@@ -1876,6 +2211,7 @@ pub struct ConfigProjectionDevelopmentRunner {
     control_id: String,
     lease_seconds: i64,
     clock: Arc<dyn Fn() -> Result<i64> + Send + Sync>,
+    management: Option<Arc<crate::dispatch::ManagementOptimizationClaim>>,
 }
 
 impl ConfigProjectionDevelopmentRunner {
@@ -1939,7 +2275,26 @@ impl ConfigProjectionDevelopmentRunner {
             control_id,
             lease_seconds,
             clock,
+            management: None,
         })
+    }
+
+    // Only the management runtime that selects an evaluator by control type
+    // will call this outside tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn for_management(
+        &self,
+        claim: Arc<crate::dispatch::ManagementOptimizationClaim>,
+    ) -> Self {
+        Self {
+            store: self.store.clone(),
+            executor: self.executor.clone(),
+            grader: self.grader.clone(),
+            control_id: self.control_id.clone(),
+            lease_seconds: self.lease_seconds,
+            clock: self.clock.clone(),
+            management: Some(claim),
+        }
     }
 
     fn now(&self) -> Result<i64> {
@@ -1982,6 +2337,9 @@ impl DevRunner for ConfigProjectionDevelopmentRunner {
 
     async fn run(&self, request: DevelopmentRunRequest) -> Result<DevelopmentRunReport> {
         validate_development_request(&request)?;
+        if self.management.is_none() {
+            crate::optimization::refuse_job_group(&request.episode_id)?;
+        }
         let (c, root) = crate::boxed(|| self.control()).await?;
         let mut s = crate::boxed(|| self.store.session()).await?;
         let bundles = crate::boxed(|| load_bundles(&mut s, &self.executor, &c, &request)).await?;
@@ -2013,6 +2371,10 @@ impl DevRunner for ConfigProjectionDevelopmentRunner {
                         side,
                         self.lease_seconds,
                         now,
+                        DispatchAuthority {
+                            claim: self.management.as_deref(),
+                            clock: Some(self.clock.as_ref()),
+                        },
                     )
                 })
                 .await?;
@@ -2470,3 +2832,7 @@ mod contract_source_pins {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "development_claim_tests.rs"]
+mod claim_tests;
