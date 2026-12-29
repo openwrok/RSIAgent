@@ -12,11 +12,13 @@
 # Only the TOML used here is read: single-quoted strings and plain numbers.
 
 # Through the END line when there is one, else to the end of the base64 block:
-# header lines, then lines of 16 or more characters, or a padded last line.
+# header lines, then lines of 16 or more characters or padded, and a shorter
+# last line that holds a digit, a mark or a capital after a letter. Lines may
+# end in CR alone and may be quoted with `>`.
 [[rule]]
 rule_id = 'private_key'
 class = 'secret'
-pattern = '-----BEGIN[ A-Z0-9]*PRIVATE KEY[ A-Z0-9]*-----(?:(?:[^-]|-{1,4}[^-])*-*-----END[ A-Z0-9]*PRIVATE KEY[ A-Z0-9]*-----|(?:(?:[ \t]*(?:\r?\n|\\r|\\n))+[-+ \t]*(?:[A-Za-z-]+: [^\r\n\\]*|[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]+={1,2}))*)'
+pattern = '-----BEGIN[ A-Z0-9]*PRIVATE KEY[ A-Z0-9]*-----(?:(?:[^-]|-{1,4}[^-])*-*-----END[ A-Z0-9]*PRIVATE KEY[ A-Z0-9]*-----|(?:(?:[ \t]*(?:\r?\n|\r|\\r|\\n))+[-+> \t]*(?:[A-Za-z-]+: [^\r\n\\]*|[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]+={1,2}))*(?:(?:[ \t]*(?:\r?\n|\r|\\r|\\n))+[-+> \t]*[A-Za-z0-9+/]*(?:[0-9+/]|[A-Za-z][A-Z])[A-Za-z0-9+/]*[ \t]*(?mR:$))?)'
 
 [[rule]]
 rule_id = 'aws_access_key'
@@ -41,7 +43,7 @@ pattern = 'gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,}'
 [[rule]]
 rule_id = 'gitlab_token'
 class = 'secret'
-pattern = 'gl(?:pat|dt|rt|cbt|ptt|ft|imt|agent|oas|soat)-[A-Za-z0-9_-]{20,}'
+pattern = 'gl(?:pat|dt|rt|cbt|ptt|ft|imt|agent|oas|soat)-[A-Za-z0-9_-]{20,}(?:\.[0-9a-z]{2}\.[0-9a-z]{9})?'
 
 # Keys that start `sk-`. The dashed forms need a run of 16 letters and digits,
 # which names made of words do not have.
@@ -99,28 +101,75 @@ rule_id = 'jwt'
 class = 'secret'
 pattern = 'eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*'
 
+# A comma separates only after a quoted name, as in a call that sets a header.
 [[rule]]
 rule_id = 'authorization_header'
 class = 'secret'
-pattern = '(?i:authorization)(?:\\?[\x22\x27]\]?)?[ \t]*[:=][ \t]*(?:\\?[\x22\x27])?(?i:bearer|basic|token)[ \t]+(?P<value>[A-Za-z0-9._~+/=-]{8,})'
+pattern = '(?i:authorization)(?:\\{0,3}[\x22\x27]\]?[ \t]*(?:=>|[:=,])|[ \t]*[:=])[ \t]*(?:\\{0,3}[\x22\x27])?(?i:bearer|basic|token|api-?key)[ \t]+(?:\\{0,3}[\x22\x27])?(?P<value>[A-Za-z0-9._~+/=-]{8,})'
+
+# A value without a scheme name: a whole token of 16 or more with a lower case
+# letter and a digit, or upper case and digits only, so that a constant name
+# passes. `AWS4-HMAC-...` names a scheme.
+[[rule]]
+rule_id = 'authorization_value'
+class = 'secret'
+pattern = '(?i:authorization)(?:\\{0,3}[\x22\x27]\]?[ \t]*(?:=>|[:=,])|[ \t]*[:=])[ \t]*(?:\\{0,3}[\x22\x27])?(?P<value>[A-Za-z0-9._~+/=-]{16,})(?:\z|\s|[\x22\x27\x60,;)}\]]|\\[nrt\x22\x27])'
+value_needs = '[a-z].*[0-9]|[0-9].*[a-z]|^(?:[A-Z]+[0-9]|[0-9]+[A-Z])[A-Z0-9]*$'
+unless = 'AWS4-HMAC-'
+min_entropy = 3.0
 
 [[rule]]
 rule_id = 'url_password'
 class = 'secret'
-pattern = '://[^\s/?#@:\x22\x27]*:(?P<value>(?:[^\s/?#\x22\x27\[]|\[[^R\s/?#\x22\x27])[^\s/?#\x22\x27]*)@'
+pattern = '://[^\s/?#:\x22\x27]*:(?P<value>(?:[^\s/?#\x22\x27\[]|\[[^R\s/?#\x22\x27])[^\s/?#\x22\x27]*)@'
+
+# A password holding `/` or `#`: letters and digits, and not only digits before
+# the first of them, which would be a port.
+[[rule]]
+rule_id = 'url_password_delimited'
+class = 'secret'
+pattern = '://[^\s/?#:@\x22\x27]*:(?P<value>[0-9]*[A-Za-z_.~!%^&*+=-][A-Za-z0-9_.~!%^&*+=-]*[/#][A-Za-z0-9_.~!%^&*+=/#-]*)@[A-Za-z0-9\[]'
+value_needs = '[A-Za-z].*[0-9]|[0-9].*[A-Za-z]'
+min_entropy = 2.5
 
 # The assignment rules never start a value with `[R`, so that a marker is not
 # taken for one. A quoted value may follow a type annotation.
 [[rule]]
 rule_id = 'assignment_double_quoted'
 class = 'secret'
-pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\\?[\x22\x27]\]?)?[ \t]*(?::[ \t]*&?[A-Za-z0-9_<>\x27 ]+=|=>|:=|=|:)[ \t]*\\?\x22(?P<value>(?:[^\x22\\\r\n\[]|\\[^\r\n]|\[[^R\x22\\\r\n])(?:[^\x22\\\r\n]|\\[^\r\n]){7,})'
+pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*\\{0,3}\x22(?P<value>(?:[^\x22\\\r\n\[]|\\[^\r\n]|\[[^R\x22\\\r\n])(?:[^\x22\\\r\n]|\\[^\r\n]){7,})'
 min_entropy = 2.5
 
 [[rule]]
 rule_id = 'assignment_single_quoted'
 class = 'secret'
-pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\\?[\x22\x27]\]?)?[ \t]*(?::[ \t]*&?[A-Za-z0-9_<>\x27 ]+=|=>|:=|=|:)[ \t]*\\?\x27(?P<value>(?:[^\x27\\\r\n\[]|\\[^\r\n]|\[[^R\x27\\\r\n])(?:[^\x27\\\r\n]|\\[^\r\n]){7,})'
+pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*\\{0,3}\x27(?P<value>(?:[^\x27\\\r\n\[]|\\[^\r\n]|\[[^R\x27\\\r\n])(?:[^\x27\\\r\n]|\\[^\r\n]){7,})'
+min_entropy = 2.5
+
+# `b"..."`, `Some("...")` and `String::from("...")`. Labels and fixtures are
+# often written so: the value needs a letter and a digit.
+[[rule]]
+rule_id = 'assignment_wrapped_quoted'
+class = 'secret'
+pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*(?:(?:(?:Some|String::from)\([ \t]*){1,2}b?|b)\\{0,3}\x22(?P<value>(?:[^\x22\\\r\n\[]|\\[^\r\n]|\[[^R\x22\\\r\n])(?:[^\x22\\\r\n]|\\[^\r\n]){7,})'
+value_needs = '[A-Za-z].*[0-9]|[0-9].*[A-Za-z]'
+min_entropy = 2.5
+
+# A backtick value holds no white space, a letter and a digit, and no `${`.
+[[rule]]
+rule_id = 'assignment_backtick_quoted'
+class = 'secret'
+pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*\x60(?P<value>[^\x60\s\\\[$<{][^\x60\s\\]{7,})\x60'
+value_needs = '[A-Za-z].*[0-9]|[0-9].*[A-Za-z]'
+unless = '\$\{'
+min_entropy = 2.5
+
+# The default given for a secret environment variable.
+[[rule]]
+rule_id = 'assignment_env_default'
+class = 'secret'
+pattern = '(?:\benviron\.(?:get|setdefault)|\bgetenv)\([ \t]*\\?[\x22\x27][A-Za-z0-9_]*(?i:key|token|secret|password)[A-Za-z0-9_]*\\?[\x22\x27][ \t]*,[ \t]*\\?[\x22\x27](?P<value>[^\x22\x27\\\r\n$<{\[][^\x22\x27\\\r\n]{7,})'
+value_needs = '[A-Za-z].*[0-9]|[0-9].*[A-Za-z]'
 min_entropy = 2.5
 
 # The environment form, `NAME=value`: an upper case name, no space around `=`.

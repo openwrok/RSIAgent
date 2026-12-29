@@ -1,11 +1,12 @@
 //! Structured lines and the three candidate families of memory extraction
 //! (plan2:AM-11, plan2:D-64, plan2:RV-69, plan2:D-121, plan2:A1-05).
 use evo_engine::memory_extract::candidates::{Candidate, Extraction, extract};
+use evo_engine::memory_extract::gate::gate;
 use evo_engine::memory_extract::lines::{LineClass, structured};
 use evo_engine::memory_extract::prepare::{DiffInput, TraceEvent};
 use evo_storage::memory::signal::SignalFamily;
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn class(line: &str) -> Option<LineClass> {
     structured(line).unwrap().lines.first().map(|l| l.class)
@@ -521,8 +522,13 @@ fn a_secret_in_any_of_the_four_places_reaches_no_candidate() {
         let text = format!("{:?}", got.candidates);
         assert!(!text.contains(&secret[..12]), "{place}: {text}");
         assert!(text.contains("[REDACTED:github_token]"), "{place}: {text}");
-        // A marker is not a hit.
-        assert!(got.gap_reasons.is_empty(), "{place}: {:?}", got.gap_reasons);
+        // A marker is not a hit; a fix with only a marked path is withheld.
+        let want: &[&str] = if place == 2 {
+            &["output_tripwire:github_token"]
+        } else {
+            &[]
+        };
+        assert_eq!(got.gap_reasons, want, "{place}");
     }
 }
 
@@ -836,4 +842,730 @@ fn a_secret_in_a_path_left_out_of_a_summary_still_drops_the_candidate() {
     let got = trace.extract();
     assert!(got.candidates.is_empty(), "{got:?}");
     assert_eq!(got.gap_reasons, ["output_tripwire:github_token"]);
+}
+
+fn call(at: u64, id: &str, command: Value) -> TraceEvent {
+    event(
+        json!({"event_index": at, "kind": "tool_call", "tool_class": "exec",
+        "call_id": id, "command": command}),
+    )
+}
+
+fn result(at: u64, id: &str, command: Value, outcome: &str, output: &str) -> TraceEvent {
+    event(
+        json!({"event_index": at, "kind": "tool_result", "tool_class": "exec",
+        "call_id": id, "command": command, "outcome": outcome, "exit_code": 1,
+        "content": output}),
+    )
+}
+
+/// The least of three runs.
+fn timed(events: &[TraceEvent]) -> (Duration, Extraction) {
+    (0..3)
+        .map(|_| {
+            let start = Instant::now();
+            let got = extract(events, None).unwrap();
+            (start.elapsed(), got)
+        })
+        .min_by_key(|(took, _)| *took)
+        .unwrap()
+}
+
+#[test]
+fn many_results_of_one_call_cost_its_command_once() {
+    let command = format!("make{}", " ab cd".repeat(80_000));
+    // Failing and succeeding in turn with a change between, so that each pair
+    // is a fix.
+    let events = |results: u64| {
+        let mut events = vec![call(0, "a", json!(command))];
+        for i in 0..results {
+            events.push(event(
+                json!({"event_index": i * 2 + 1, "kind": "file_change",
+                "tool_class": "edit", "path": "a.c"}),
+            ));
+            let outcome = if i % 2 == 0 { "error" } else { "ok" };
+            events.push(result(i * 2 + 2, "a", Value::Null, outcome, "error: x"));
+        }
+        events
+    };
+    let (one, _) = timed(&events(1));
+    let (many, got) = timed(&events(1_000));
+    assert!(many < one * 5, "{one:?} {many:?}");
+    assert_eq!(got.candidates.len(), 2, "{:?}", got.gap_reasons);
+}
+
+#[test]
+fn a_result_of_a_shared_call_is_still_judged_by_its_own_command() {
+    let subjects = |events: &[TraceEvent]| -> Vec<String> {
+        let got = extract(events, None).unwrap();
+        got.candidates
+            .iter()
+            .map(|c| c.signal.subject().to_owned())
+            .collect()
+    };
+    // The call passes, the first result's own command reads a file.
+    let events = [
+        call(0, "a", json!("make")),
+        result(1, "a", json!("cat x"), "error", "error: first"),
+        result(2, "a", Value::Null, "ok", "error: second"),
+    ];
+    let got = extract(&events, None).unwrap();
+    assert_eq!(summaries(&got), ["command: make -> exit 1"]);
+    assert_eq!(got.candidates[0].basis_event_index, 2);
+    // A call without a command: each result names its own.
+    let events = [
+        call(0, "a", Value::Null),
+        result(1, "a", json!("make one"), "ok", ""),
+        result(2, "a", json!("cat x"), "ok", ""),
+        result(3, "a", json!("make two"), "ok", ""),
+    ];
+    let mut got = subjects(&events);
+    got.sort();
+    assert_eq!(got, ["make one", "make two"]);
+    // A later call of the same id replaces what was known of the earlier one.
+    let events = [
+        call(0, "a", json!("cat x")),
+        result(1, "a", Value::Null, "ok", ""),
+        call(2, "a", json!("make")),
+        result(3, "a", Value::Null, "ok", ""),
+        call(4, "a", json!("cat y")),
+        result(5, "a", Value::Null, "ok", ""),
+    ];
+    assert_eq!(subjects(&events), ["make"]);
+}
+
+#[test]
+fn many_fixes_over_many_changes_stay_near_linear() {
+    // `fixes` commands fail, `changes` files change, then each succeeds.
+    let events = |fixes: u64, changes: u64, path: &str| {
+        let mut events = Vec::new();
+        let mut at = 0;
+        let mut run = |events: &mut Vec<TraceEvent>, i: u64, outcome: &str| {
+            let id = format!("{outcome}{i}");
+            events.push(call(at, &id, json!(format!("make {i}"))));
+            events.push(result(at + 1, &id, Value::Null, outcome, "error: x"));
+            at += 2;
+        };
+        for i in 0..fixes {
+            run(&mut events, i, "error");
+        }
+        for i in 0..changes {
+            // Between the failures above and the successes below.
+            events.push(event(
+                json!({"event_index": fixes * 2, "kind": "file_change",
+                "tool_class": "edit", "path": format!("{path}{i}.c")}),
+            ));
+        }
+        at = fixes * 2 + 1;
+        let mut run = |events: &mut Vec<TraceEvent>, i: u64| {
+            let id = format!("ok{i}");
+            events.push(call(at, &id, json!(format!("make {i}"))));
+            events.push(result(at + 1, &id, Value::Null, "ok", ""));
+            at += 2;
+        };
+        for i in 0..fixes {
+            run(&mut events, i);
+        }
+        events
+    };
+    for path in ["p", "hidden_tests/p"] {
+        let (small, _) = timed(&events(200, 4_000, path));
+        let (large, got) = timed(&events(800, 16_000, path));
+        assert!(large < small * 8, "{small:?} {large:?}");
+        if path == "p" {
+            assert_eq!(
+                summaries(&got)[0],
+                "fix: make 0 | was: error: x | changed: p0.c, p1.c, p2.c"
+            );
+        } else {
+            let reason = "output_tripwire:rubric_hidden_test_path";
+            let of_fixes = got.gap_reasons.iter().filter(|r| *r == reason);
+            assert_eq!(of_fixes.count(), 800);
+        }
+    }
+}
+
+#[test]
+fn overlapping_windows_name_the_changes_of_their_own_fix() {
+    let mut trace = Trace::default();
+    trace.run_at(1, "a", "error", json!(1), "error: x");
+    trace.change(2, "one.c");
+    trace.change(3, "two.c");
+    trace.run_at(4, "b", "error", json!(1), "error: x");
+    trace.change(5, "one.c");
+    trace.run_at(6, "a", "ok", Value::Null, "");
+    trace.change(7, "three.c");
+    trace.change(8, "two.c");
+    trace.change(9, "four.c");
+    trace.change(10, "five.c");
+    trace.run_at(11, "b", "ok", Value::Null, "");
+    for path in ["five.c", "four.c", "one.c", "three.c", "two.c"] {
+        trace.section(path);
+    }
+    let got = trace.extract();
+    let fixes: Vec<&Candidate> = got
+        .candidates
+        .iter()
+        .filter(|c| c.family == SignalFamily::Fix)
+        .collect();
+    assert_eq!(
+        fixes
+            .iter()
+            .map(|c| c.narrative_summary.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "fix: a | was: error: x | changed: two.c, one.c",
+            "fix: b | was: error: x | changed: one.c, three.c, two.c",
+        ]
+    );
+    let patched = |c: &Candidate| -> Vec<String> {
+        c.own_details
+            .as_deref()
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("+++ b/").map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(patched(fixes[0]), ["two.c", "one.c"]);
+    assert_eq!(
+        patched(fixes[1]),
+        ["one.c", "three.c", "two.c", "four.c", "five.c"]
+    );
+}
+
+#[test]
+fn a_failed_edit_is_no_change() {
+    for kind in ["file_change", "tool_result"] {
+        for (outcome, counts) in [
+            (json!("error"), false),
+            (json!("ok"), true),
+            (Value::Null, true),
+        ] {
+            let mut trace = Trace::default();
+            trace.run_at(1, "make", "error", json!(1), "error: x");
+            trace.events.push(event(
+                json!({"event_index": 20, "kind": "tool_call", "tool_class": "edit",
+                    "call_id": "e", "path": "a.c"}),
+            ));
+            trace.events.push(event(
+                json!({"event_index": 21, "kind": kind, "tool_class": "edit",
+                    "call_id": "e", "path": "a.c", "outcome": outcome}),
+            ));
+            trace.run_at(3, "make", "ok", json!(0), "");
+            trace.section("a.c");
+            let got = trace.extract();
+            let want: &[&str] = if counts {
+                &[
+                    "fix: make | was: error: x | changed: a.c",
+                    "command: make -> exit 0",
+                    "edit: a.c | hunks: +1,2",
+                ]
+            } else {
+                &["command: make -> exit 0"]
+            };
+            assert_eq!(summaries(&got), want, "{kind} {outcome}");
+        }
+    }
+}
+
+const HIDDEN: &str = "hidden_tests/test_a.py";
+
+/// `make` fails, the `changed` files change, `make` succeeds; `diff` is the
+/// attachment.
+fn fixed(changed: &[&str], diff: &str) -> Extraction {
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "error", json!(1), "error: x");
+    for (at, path) in (2..).zip(changed) {
+        trace.change(at, path);
+    }
+    trace.run_at(20, "make", "ok", json!(0), "");
+    trace.diff = diff.into();
+    trace.extract()
+}
+
+fn modified(path: &str) -> String {
+    format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n")
+}
+
+fn renamed(from: &str, to: &str) -> String {
+    format!(
+        "diff --git a/{from} b/{to}\nsimilarity index 90%\nrename from {from}\nrename to {to}\n\
+         --- a/{from}\n+++ b/{to}\n@@ -1 +1 @@\n-assert 41\n+assert 42\n"
+    )
+}
+
+/// No fix, only the reason; the command stays, with nothing of the file.
+fn assert_withheld(got: &Extraction, rule: &str) {
+    assert_eq!(summaries(got), ["command: make -> exit 0"]);
+    assert_eq!(got.candidates[0].own_details, None);
+    assert_eq!(got.gap_reasons, [format!("output_tripwire:{rule}")]);
+}
+
+#[test]
+fn a_fix_whose_only_change_is_a_hidden_test_is_not_made() {
+    assert_withheld(
+        &fixed(&[HIDDEN], &modified(HIDDEN)),
+        "rubric_hidden_test_path",
+    );
+    assert_withheld(&fixed(&[HIDDEN], ""), "rubric_hidden_test_path");
+}
+
+#[test]
+fn a_fix_whose_only_change_is_a_rename_out_of_a_hidden_path_is_not_made() {
+    assert_withheld(
+        &fixed(&["n.py"], &renamed(HIDDEN, "n.py")),
+        "rubric_hidden_test_path",
+    );
+    // The change of the hidden file and the rename, together.
+    assert_withheld(
+        &fixed(&[HIDDEN, "n.py"], &renamed(HIDDEN, "n.py")),
+        "rubric_hidden_test_path",
+    );
+}
+
+fn secret_path() -> String {
+    format!("ghp_{}", "a1B2".repeat(10))
+}
+
+#[test]
+fn a_path_left_over_keeps_the_fix_with_its_own_patch_only() {
+    let secret = secret_path();
+    for other in [HIDDEN, secret.as_str()] {
+        let diff = format!("{}{}", modified(other), modified("k.py"));
+        let got = fixed(&[other, "k.py"], &diff);
+        assert_eq!(
+            summaries(&got)[0],
+            "fix: make | was: error: x | changed: k.py",
+            "{other}"
+        );
+        assert_eq!(
+            got.candidates[0].own_details,
+            Some(format!("error: x\n{}", modified("k.py"))),
+            "{other}"
+        );
+        assert!(got.gap_reasons.is_empty(), "{other}");
+    }
+    // The three are counted after the others are taken away.
+    let got = fixed(&[HIDDEN, &secret, "a", "b", "c", "d"], "");
+    assert_eq!(
+        summaries(&got)[0],
+        "fix: make | was: error: x | changed: a, b, c"
+    );
+}
+
+#[test]
+fn of_several_rules_the_first_in_the_rule_file_is_the_reason() {
+    let secret = secret_path();
+    for changed in [[HIDDEN, secret.as_str()], [secret.as_str(), HIDDEN]] {
+        let got = fixed(&changed, "");
+        assert_eq!(
+            got.gap_reasons,
+            ["output_tripwire:github_token"],
+            "{changed:?}"
+        );
+    }
+}
+
+#[test]
+fn a_path_hidden_by_two_sections_takes_the_first_rule_of_both() {
+    let graded = renamed("FAIL_TO_PASS.json", "n.py");
+    let hidden = renamed(HIDDEN, "n.py");
+    for diff in [format!("{graded}{hidden}"), format!("{hidden}{graded}")] {
+        assert_withheld(&fixed(&["n.py"], &diff), "rubric_f2p");
+    }
+}
+
+#[test]
+fn a_failed_edit_leaves_nothing_over() {
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "error", json!(1), "error: x");
+    trace.change(2, HIDDEN);
+    trace.events.push(event(
+        json!({"event_index": 30, "kind": "file_change", "tool_class": "edit",
+            "path": "a.c", "outcome": "error"}),
+    ));
+    trace.run_at(20, "make", "ok", json!(0), "");
+    assert_withheld(&trace.extract(), "rubric_hidden_test_path");
+}
+
+#[test]
+fn a_fix_that_would_not_exist_anyway_gives_no_reason() {
+    // No line to qualify it by.
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "error", json!(1), "");
+    trace.change(2, HIDDEN);
+    trace.run_at(20, "make", "ok", json!(0), "");
+    assert!(trace.extract().gap_reasons.is_empty());
+    // No change between the two runs.
+    let mut trace = Trace::default();
+    trace.change(1, HIDDEN);
+    trace.run_at(2, "make", "error", json!(1), "error: x");
+    trace.run_at(3, "make", "ok", json!(0), "");
+    trace.change(4, HIDDEN);
+    assert!(trace.extract().gap_reasons.is_empty());
+}
+
+#[test]
+fn a_withheld_fix_is_judged_by_the_changes_of_its_own_runs() {
+    let secret = secret_path();
+    let mut trace = Trace::default();
+    trace.run_at(1, "a", "error", json!(1), "error: x");
+    trace.change(2, &secret);
+    trace.change(2, HIDDEN);
+    trace.run_at(3, "a", "ok", Value::Null, "");
+    trace.run_at(4, "b", "error", json!(1), "error: x");
+    trace.change(5, HIDDEN);
+    trace.run_at(6, "b", "ok", Value::Null, "");
+    trace.run_at(7, "c", "error", json!(1), "error: x");
+    trace.change(8, HIDDEN);
+    trace.run_at(9, "c", "ok", Value::Null, "");
+    trace.change(10, &secret);
+    // A hidden file of an earlier run does not reach into this one.
+    trace.run_at(11, "d", "error", json!(1), "error: x");
+    trace.change(12, &secret);
+    trace.run_at(13, "d", "ok", Value::Null, "");
+    // One reason for each, repeats too, in the order of the fixes.
+    assert_eq!(
+        trace.extract().gap_reasons,
+        [
+            "output_tripwire:github_token",
+            "output_tripwire:rubric_hidden_test_path",
+            "output_tripwire:rubric_hidden_test_path",
+            "output_tripwire:github_token",
+        ]
+    );
+}
+
+#[test]
+fn the_last_fix_of_a_signal_counts_also_when_it_is_withheld() {
+    let trace = |first: &str, second: &str| {
+        let mut trace = Trace::default();
+        for (at, path) in [(1, first), (4, second)] {
+            trace.run_at(at, "make", "error", json!(1), "error: x");
+            trace.change(at + 1, path);
+            trace.run_at(at + 2, "make", "ok", json!(0), "");
+        }
+        trace.extract()
+    };
+    let got = trace("k.py", HIDDEN);
+    assert_eq!(summaries(&got), ["command: make -> exit 0"]);
+    assert_eq!(got.gap_reasons, ["output_tripwire:rubric_hidden_test_path"]);
+    let got = trace(HIDDEN, "k.py");
+    assert_eq!(
+        summaries(&got)[0],
+        "fix: make | was: error: x | changed: k.py"
+    );
+    assert!(got.gap_reasons.is_empty());
+}
+
+#[test]
+fn a_section_naming_a_hidden_path_is_not_used() {
+    let deleted = format!(
+        "diff --git a/{HIDDEN} b/{HIDDEN}\ndeleted file mode 100644\n--- a/{HIDDEN}\n\
+         +++ /dev/null\n@@ -1 +0,0 @@\n-assert 41\n"
+    );
+    let quoted = "diff --git \"a/hidden_tests/\\303\\251.py\" \"b/hidden_tests/\\303\\251.py\"\n\
+                  --- \"a/hidden_tests/\\303\\251.py\"\n+++ \"b/hidden_tests/\\303\\251.py\"\n\
+                  @@ -1 +1 @@\n-a\n+assert 42\n";
+    let binary = format!("diff --git a/{HIDDEN} b/{HIDDEN}\nBinary files differ\n");
+    let copied = format!(
+        "diff --git a/o.py b/{HIDDEN}\nsimilarity index 100%\ncopy from o.py\ncopy to {HIDDEN}\n"
+    );
+    let cases: &[(&[&str], &str)] = &[
+        (&["o.py", HIDDEN], &renamed("o.py", HIDDEN)),
+        (&[HIDDEN, "n.py"], &renamed(HIDDEN, "n.py")),
+        (&[HIDDEN], &deleted),
+        (&["hidden_tests/é.py"], quoted),
+        (&[HIDDEN], &binary),
+        (&["o.py"], &copied),
+    ];
+    for (changed, section) in cases {
+        // Beside an ordinary file, which is used as ever.
+        let mut all = changed.to_vec();
+        all.push("k.py");
+        let got = fixed(&all, &format!("{section}{}", modified("k.py")));
+        assert_eq!(
+            summaries(&got),
+            [
+                "fix: make | was: error: x | changed: k.py",
+                "command: make -> exit 0",
+                "edit: k.py | hunks: +1",
+            ],
+            "{section}"
+        );
+        assert_eq!(
+            got.candidates[0].own_details,
+            Some(format!("error: x\n{}", modified("k.py"))),
+            "{section}"
+        );
+    }
+}
+
+#[test]
+fn a_hidden_path_in_the_text_of_a_file_or_a_secret_in_a_path_does_not_hide_it() {
+    let mentions = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n\
+                    -x\n+open('hidden_tests/test_a.py')\n";
+    let got = fixed(&["a.py"], mentions);
+    assert_eq!(
+        summaries(&got),
+        [
+            "fix: make | was: error: x | changed: a.py",
+            "command: make -> exit 0",
+            "edit: a.py | hunks: +1",
+        ]
+    );
+    let details = got.candidates[0].own_details.as_deref().unwrap();
+    assert!(
+        details.ends_with("+open('[REDACTED:rubric_hidden_test_path]')\n"),
+        "{details}"
+    );
+    let secret = secret_path();
+    let got = fixed(&[&secret], &modified(&secret));
+    // The path candidate is as it was.
+    assert_eq!(
+        summaries(&got),
+        [
+            "command: make -> exit 0",
+            "edit: [REDACTED:github_token] | hunks: +1",
+        ]
+    );
+    assert_eq!(got.gap_reasons, ["output_tripwire:github_token"]);
+}
+
+#[test]
+fn the_qualifier_is_normalized_from_the_whole_line() {
+    let fix = |line: &str| {
+        let mut trace = Trace::default();
+        trace.run_at(1, "make", "error", json!(1), line);
+        trace.change(2, "a.c");
+        trace.run_at(3, "make", "ok", Value::Null, "");
+        let mut got = trace.extract();
+        assert_eq!(got.candidates[0].family, SignalFamily::Fix);
+        got.candidates.remove(0)
+    };
+    // As a diagnostic and, without one, as the last structured line. The hex
+    // value starts before byte 240 and ends after it.
+    for head in ["error: ", "✕ adds "] {
+        let filler = "y".repeat(231 - head.len());
+        let line = |hex: &str| format!("{head}{filler} {hex}");
+        let first = fix(&line("0123456789abcdef"));
+        let second = fix(&line("fedcba9876543210"));
+        assert_eq!(first.signal_sha256, second.signal_sha256, "{head}");
+        let want = format!("{head}{filler} <hex>");
+        assert_eq!(first.signal.qualifier(), Some(want.as_str()));
+        // The stored line is still cut at 240 bytes.
+        let details = first.own_details.unwrap();
+        assert_eq!(details.lines().next().unwrap().len(), 240, "{head}");
+    }
+    // The first diagnostic is used even when other lines follow.
+    let got = fix("error: at 0xab:12\ntest a ... FAILED");
+    assert_eq!(got.signal.qualifier(), Some("error: at <hex>:<n>"));
+    let long = fix(&format!("error: {}", "z".repeat(400)));
+    assert_eq!(long.signal.qualifier().unwrap().len(), 256);
+}
+
+#[test]
+fn a_file_change_passes_only_as_an_edit_or_an_exec() {
+    for (class, passes) in [
+        (json!("edit"), true),
+        (json!("exec"), true),
+        (json!("read"), false),
+        (json!("search"), false),
+        (json!("other"), false),
+        (Value::Null, false),
+    ] {
+        let change = event(
+            json!({"event_index": 0, "kind": "file_change", "tool_class": class,
+            "path": "a.c"}),
+        );
+        let got = gate(&[change]).passed_event_indexes;
+        assert_eq!(got == [0], passes, "{class}");
+    }
+}
+
+#[test]
+fn a_result_needs_a_call_before_it() {
+    let got = gate(&[
+        call(5, "a", json!("make")),
+        result(5, "a", Value::Null, "ok", ""),
+    ]);
+    assert!(got.passed_event_indexes.is_empty());
+    assert_eq!(got.gap_reasons, ["orphan_tool_result:5"]);
+}
+
+#[test]
+fn a_fix_takes_only_changes_strictly_between_its_runs() {
+    // The failure is at 11, the success at 31.
+    for (at, between) in [(11, false), (12, true), (30, true), (31, false)] {
+        let mut trace = Trace::default();
+        trace.run_at(1, "make", "error", json!(1), "error: x");
+        trace.events.push(event(
+            json!({"event_index": at, "kind": "file_change", "tool_class": "edit",
+                "path": "a.c"}),
+        ));
+        trace.run_at(3, "make", "ok", Value::Null, "");
+        let fixed = trace
+            .extract()
+            .candidates
+            .iter()
+            .any(|c| c.family == SignalFamily::Fix);
+        assert_eq!(fixed, between, "{at}");
+    }
+}
+
+#[test]
+fn a_successful_command_has_no_diagnostic_in_its_summary() {
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "ok", json!(0), "error: ignored");
+    assert_eq!(summaries(&trace.extract()), ["command: make -> exit 0"]);
+}
+
+#[test]
+fn an_exec_is_known_by_the_class_of_its_result_or_of_its_call() {
+    for (of_call, of_result) in [
+        (json!("other"), "exec"),
+        (json!("edit"), "exec"),
+        (Value::Null, "exec"),
+        (json!("exec"), "edit"),
+    ] {
+        for (command, want) in [("make", &["command: make -> exit 0"][..]), ("cat x", &[])] {
+            let events = [
+                event(
+                    json!({"event_index": 0, "kind": "tool_call", "tool_class": of_call,
+                    "call_id": "a", "command": command, "path": "a.c"}),
+                ),
+                event(
+                    json!({"event_index": 1, "kind": "tool_result", "tool_class": of_result,
+                    "call_id": "a", "outcome": "ok", "exit_code": 0}),
+                ),
+            ];
+            let got = extract(&events, None).unwrap();
+            assert_eq!(summaries(&got), want, "{of_call} {of_result} {command}");
+        }
+    }
+}
+
+#[test]
+fn the_command_of_a_call_goes_before_that_of_its_result() {
+    let events = [
+        call(0, "a", json!("make a")),
+        result(1, "a", json!("make b"), "ok", ""),
+    ];
+    let got = extract(&events, None).unwrap();
+    assert_eq!(summaries(&got), ["command: make a -> exit 1"]);
+}
+
+/// An assignment whose value ends a text that stops at the backslash, and is
+/// code where the text goes on.
+const CUT_ASSIGNMENT: &str = " token=Ab3dE6gH9kL2\\x";
+
+#[test]
+fn the_recheck_reads_the_subject() {
+    let command = format!("make {}{CUT_ASSIGNMENT}", "x".repeat(487));
+    assert_eq!(command.find('\\'), Some(511));
+    let mut trace = Trace::default();
+    trace.run_at(1, &command, "ok", json!(0), "");
+    let got = trace.extract();
+    assert!(got.candidates.is_empty(), "{:?}", got.candidates);
+    assert_eq!(got.gap_reasons, ["output_tripwire:assignment_unquoted"]);
+}
+
+#[test]
+fn the_recheck_reads_the_qualifier() {
+    let line = format!("error: {}{CUT_ASSIGNMENT}", "y".repeat(229));
+    assert_eq!(line.find('\\'), Some(255));
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "error", json!(1), &line);
+    trace.change(2, "a.c");
+    trace.run_at(3, "make", "ok", json!(0), "");
+    let got = trace.extract();
+    assert_eq!(summaries(&got), ["command: make -> exit 0"]);
+    assert_eq!(got.gap_reasons, ["output_tripwire:assignment_unquoted"]);
+}
+
+#[test]
+fn the_recheck_reads_the_details() {
+    // The whole value has too little entropy to be a secret; what the line cut
+    // leaves of it has not.
+    let line = format!(
+        "error: {} --password=Xy7Qk9Lm2Pz{}",
+        "y".repeat(206),
+        "a".repeat(500)
+    );
+    let mut trace = Trace::default();
+    // A success: no diagnostic in the summary.
+    trace.run_at(1, "make", "ok", json!(0), &line);
+    let got = trace.extract();
+    assert!(got.candidates.is_empty(), "{:?}", got.candidates);
+    assert_eq!(got.gap_reasons, ["output_tripwire:secret_option_unquoted"]);
+}
+
+#[test]
+fn candidates_of_one_event_are_ordered_by_signal() {
+    let mut trace = Trace::default();
+    for path in ["a.c", "b.c", "c.c", "d.c", "e.c", "f.c"] {
+        trace.change(1, path);
+        trace.section(path);
+    }
+    let got = trace.extract();
+    let order: Vec<&str> = got
+        .candidates
+        .iter()
+        .map(|c| c.signal_sha256.as_str())
+        .collect();
+    assert_eq!(order.len(), 6);
+    assert!(order.is_sorted(), "{order:?}");
+}
+
+#[test]
+fn fix_details_end_at_2000_bytes() {
+    let output: String = (0..20)
+        .map(|i| format!("error: {i} {}\n", "x".repeat(300)))
+        .collect();
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "error", json!(1), &output);
+    trace.change(2, "a.c");
+    trace.run_at(3, "make", "ok", Value::Null, "");
+    let got = trace.extract();
+    assert_eq!(got.candidates[0].own_details.as_ref().unwrap().len(), 2000);
+}
+
+#[test]
+fn extraction_is_given_the_events_and_the_diff_and_cannot_read_the_trace_again() {
+    let _: fn(&[TraceEvent], Option<DiffInput<'_>>) -> evo_core::Result<Extraction> = extract;
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/memory_extract");
+    let mut files = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let source = std::fs::read_to_string(&path).unwrap();
+        for name in ["read_event_fragment", "Session", "Store", "EventFragment"] {
+            assert!(!source.contains(name), "{path:?}: {name}");
+        }
+        files += 1;
+    }
+    assert!(files >= 6);
+}
+
+#[test]
+fn no_trace_leaves_a_fragment_budget_reason() {
+    let mut large = Trace::default();
+    for at in 1..200 {
+        large.run_at(at, "make", "error", json!(1), &"error: x\n".repeat(2_000));
+    }
+    let odd = [
+        call(9, "a", Value::Null),
+        result(1, "a", Value::Null, "ok", ""),
+        result(u64::MAX, "none", Value::Null, "error", &"x".repeat(1 << 20)),
+        result(3, "a", json!("cat x"), "ok", "?"),
+        result(3, "a", json!("make"), "error", ""),
+    ];
+    for events in [&large.events[..], &odd, &[]] {
+        let got = extract(events, None).unwrap();
+        let skipped = |r: &String| r.starts_with("fragment_budget_skipped");
+        assert!(
+            !got.gap_reasons.iter().any(skipped),
+            "{:?}",
+            got.gap_reasons
+        );
+    }
 }

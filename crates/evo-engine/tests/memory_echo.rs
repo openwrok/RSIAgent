@@ -3,6 +3,7 @@ use evo_engine::memory_extract::echo::{
     EchoField, EchoSpan, StrippedEvent, correction_body_has_wrapper, echo_spans_json, strip_diff,
     strip_event,
 };
+use evo_engine::memory_extract::prepare::{DiffInput, Prepared, prepare};
 use evo_storage::memory::signal::nfkc_folded;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -361,4 +362,50 @@ fn generated_inputs_never_leave_a_tag() {
             assert_eq!(diff.text, input);
         }
     }
+}
+
+fn prepared_content(content: &str) -> Prepared {
+    let event = json!({"event_index": 0, "kind": "tool_result", "role": null,
+        "tool_class": "exec", "call_id": null, "command": null, "path": null,
+        "outcome": null, "exit_code": null, "content": content});
+    prepare(&[serde_json::from_value(event).unwrap()], None).unwrap()
+}
+
+const KEY_LINE: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+
+#[test]
+fn a_secret_seen_only_before_stripping_does_not_survive_it() {
+    // The line that opens the key goes with the echo; the rest alone matches
+    // no rule.
+    let opening = wrapper("rsia_notice", "-----BEGIN PRIVATE KEY-----");
+    let rest = format!("{KEY_LINE}\n-----END PRIVATE KEY-----");
+    assert!(prepared_content(&rest).tripwire_hits.is_empty());
+    let got = prepared_content(&format!("{opening}\n{rest}"));
+    let content = got.events[0].content.as_deref().unwrap();
+    assert!(!content.contains(KEY_LINE), "{content}");
+
+    let diff = format!(
+        "diff --git a/k b/k\n--- a/k\n+++ b/k\n@@ -0,0 +1,3 @@\n+{opening}\n+{KEY_LINE}\n\
+         +-----END PRIVATE KEY-----\n"
+    );
+    let input = DiffInput {
+        diff: &diff,
+        exact_replayable: true,
+    };
+    let got = prepare(&[], Some(input)).unwrap().diff.unwrap().text;
+    assert!(!got.contains(KEY_LINE), "{got}");
+}
+
+#[test]
+fn touching_secrets_stay_two_hits() {
+    let got = prepared_content(&format!(
+        "-----BEGIN PRIVATE KEY-----\n{KEY_LINE}\n-----END PRIVATE KEY-----AKIA{}",
+        "A1".repeat(8)
+    ));
+    assert_eq!(
+        got.events[0].content.as_deref(),
+        Some("[REDACTED:private_key][REDACTED:aws_access_key]")
+    );
+    let hits: Vec<(&str, u32)> = got.tripwire_hits.into_iter().collect();
+    assert_eq!(hits, [("aws_access_key", 1), ("private_key", 1)]);
 }
