@@ -178,22 +178,12 @@ def make_guarded_dispatch_gate(
     ledger: Any,
     *,
     repo_root: Path,
-    local_mirror_root: Path | None = None,
-    main_ref: str = "refs/remotes/origin/main",
-    expected_main_commit: str | None = None,
+    expected_main_commit: str,
 ) -> Any:
-    """Wrap a HardStopDispatchLedger in the pre-first-dispatch Git main verification gate."""
-    targets = main_dispatch_verify_mod.targets_from_ledger_config(
-        ledger.config,
-        repo_root=Path(repo_root),
-        local_mirror_root=Path(local_mirror_root) if local_mirror_root is not None else None,
-    )
+    """Wrap a HardStopDispatchLedger in the pre-first-dispatch Git origin/main verification gate."""
     return main_dispatch_verify_mod.GuardedDispatchGate(
         ledger,
         repo_root=Path(repo_root),
-        authorization_seq=int(ledger.config.authorization_seq),
-        targets=targets,
-        main_ref=main_ref,
         expected_main_commit=expected_main_commit,
     )
 
