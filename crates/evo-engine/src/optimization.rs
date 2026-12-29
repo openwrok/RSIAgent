@@ -2835,11 +2835,10 @@ impl ManagementOptimizationRuntime {
         let routing_policy_digest = router.routing_policy_digest().to_owned();
         let routing_model_digest = router.routing_model_digest().to_owned();
         let allow_rank_call = settings.allow_rank_call && router.has_ranking();
-        // Only the stages this step is sure to call; a retirement after this
-        // is refused at the reservation.
-        if router.is_retired(ModelStage::ReflectFailure)
-            || (allow_rank_call && router.is_retired(ModelStage::Rank))
-        {
+        // Only the stage this step is sure to call. Ranking may never be
+        // needed: its retirement is refused when the step comes to reserve it,
+        // as is any retirement after this.
+        if router.is_retired(ModelStage::ReflectFailure) {
             return Err(Error::Conflict("routing_service_retired".into()));
         }
         let mut runtime = Self::from_backend(

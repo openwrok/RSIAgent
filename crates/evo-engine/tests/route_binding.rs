@@ -421,25 +421,135 @@ async fn a_policy_without_a_reflection_service_is_unconfigured() {
 
 #[tokio::test]
 async fn a_retired_service_fails_the_job_under_its_own_code() {
-    let a = table("a", &ROUTED_SLOTS);
+    let a = pooled("wide", &ROUTED_SLOTS);
     let world = world(&a).await;
     install(&world.store, &world.admin, &a).await;
-    let mut session = world.store.session().await.unwrap();
-    session
-        .retire_service_registration(&world.admin, "a-ranking", "retire", &hash(b"retire"), 2)
+    retire(&world, "a-ranking").await;
+    let job = run(&per_job(&world), &world.admin, &world.request).await;
+    assert_failed_at_ranking(&job);
+    assert_only_reflection_paid(&world, &a).await;
+}
+
+/// A table whose reflection answers leave the pool that `model` names.
+fn pooled(model: &str, slots: &[&'static str]) -> RoutingTable {
+    RoutingTable::named("n", "a", model, slots, 200, 1_500_000)
+}
+
+/// The step ran up to its ranking: the reservation of that call was refused.
+#[track_caller]
+fn assert_failed_at_ranking(job: &ManagementJobV2) {
+    assert_eq!(
+        outcome(job),
+        (
+            ManagementJobState::Failed,
+            "optimization_completed",
+            Some("routing_service_retired")
+        )
+    );
+}
+
+/// Both reflection calls are settled and charged; ranking holds no row and was
+/// asked nothing.
+async fn assert_only_reflection_paid(world: &PaidWorld, table: &RoutingTable) {
+    assert_eq!(table.services["reflection"].count(), 2);
+    assert_eq!(table.services["ranking"].count(), 0);
+    let pool = pool(&world.path).await;
+    let rows: Vec<(String, String, i64)> =
+        sqlx::query_as("SELECT stage,state,COALESCE(actual_cost_micros,0) FROM root_budget_calls")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter().all(|(stage, state, cost)| {
+            stage == "reflection" && state == "finalized" && *cost > 0
+        }),
+        "{rows:?}"
+    );
+    let root = world
+        .store
+        .root_budget(&world.admin, "management-scope")
+        .await
+        .unwrap()
+        .unwrap();
+    let charged: i64 = rows.iter().map(|(_, _, cost)| cost).sum();
+    assert_eq!((root.reserved_micros, root.spent_micros), (0, charged));
+}
+
+#[tokio::test]
+async fn a_pool_within_the_final_selection_never_needs_its_retired_ranking_service() {
+    // Four edits reach the compiler, which refuses them: the fixture's parent is
+    // empty, so each of its three fields takes one insert.
+    for (model, code) in [
+        ("two", "keep_incumbent_not_improved"),
+        ("four", "edit_compile_failed"),
+    ] {
+        let a = pooled(model, &ROUTED_SLOTS);
+        let world = world(&a).await;
+        install(&world.store, &world.admin, &a).await;
+        retire(&world, "a-ranking").await;
+        let job = run(&per_job(&world), &world.admin, &world.request).await;
+        assert_eq!(
+            outcome(&job),
+            (
+                ManagementJobState::Blocked,
+                "optimization_completed",
+                Some(code)
+            ),
+            "{model}"
+        );
+        assert_eq!(a.services["reflection"].count(), 2);
+        assert_eq!(a.services["ranking"].count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_pool_of_five_fails_at_the_ranking_of_a_retired_service() {
+    let a = pooled("five", &ROUTED_SLOTS);
+    let world = world(&a).await;
+    install(&world.store, &world.admin, &a).await;
+    retire(&world, "a-ranking").await;
+    let job = run(&per_job(&world), &world.admin, &world.request).await;
+    assert_failed_at_ranking(&job);
+    assert_only_reflection_paid(&world, &a).await;
+}
+
+#[tokio::test]
+async fn a_ranking_service_retired_during_the_step_fails_it_at_the_ranking() {
+    let a = pooled("five", &ROUTED_SLOTS);
+    let world = world(&a).await;
+    install(&world.store, &world.admin, &a).await;
+    let (arrived, release) = a.services["reflection"].hold_next();
+    let dispatcher = per_job(&world);
+    let id = submit(&dispatcher, &world.admin, &world.request).await.id;
+    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
         .await
         .unwrap();
-    session.commit().await.unwrap();
+    retire(&world, "a-ranking").await;
+    release.send(()).unwrap();
+    let job = finished(&dispatcher, &world.admin, &id).await;
+    assert_failed_at_ranking(&job);
+    assert_only_reflection_paid(&world, &a).await;
+}
+
+/// A policy that routes no ranking is not one whose ranking was retired: its
+/// batches may not leave more than the final selection.
+#[tokio::test]
+async fn a_policy_without_a_ranking_service_never_reports_a_retirement() {
+    let a = pooled("five", &["reflection", "merge", "consolidation"]);
+    let world = world(&a).await;
+    install(&world.store, &world.admin, &a).await;
     let job = run(&per_job(&world), &world.admin, &world.request).await;
     assert_eq!(
         outcome(&job),
         (
-            ManagementJobState::Failed,
-            "failed",
-            Some("routing_service_retired")
+            ManagementJobState::Blocked,
+            "optimization_completed",
+            Some("suggestion_shape_invalid")
         )
     );
-    assert_unspent(&world, &[&a]).await;
+    assert_eq!(a.services["ranking"].count(), 0);
 }
 
 #[tokio::test]
@@ -704,6 +814,20 @@ async fn registered_by_another_build(path: &Path, admin: &Context, table: &Routi
     register(&store, admin, table, Some(&hash(b"another build"))).await;
 }
 
+/// The state and dispatch id of every budget call stored at `path`.
+async fn rows(path: &Path) -> Vec<(String, Option<String>)> {
+    let pool = pool(path).await;
+    let rows = sqlx::query_as("SELECT state,dispatch_id FROM root_budget_calls")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    rows
+}
+
+const RESERVED: &str = "reserved";
+const CANCELLED: &str = "cancelled";
+
 /// Starts over on `path`.
 async fn restarted(world: &PaidWorld, path: &Path, id: &str) -> (ManagementJobV2, Store) {
     let store = Store::open(path).await.unwrap();
@@ -733,6 +857,7 @@ async fn a_recovered_step_of_another_build_fails_and_gives_its_reservation_back(
     install(&world.store, &world.admin, &a).await;
     let (id, copy) = ended_before_the_first_send(&world, &a).await;
     registered_by_another_build(&copy, &world.admin, &a).await;
+    assert_eq!(rows(&copy).await, [(RESERVED.into(), None)]);
 
     let sent = requests(&a);
     let (job, store) = restarted(&world, &copy, &id).await;
@@ -744,6 +869,33 @@ async fn a_recovered_step_of_another_build_fails_and_gives_its_reservation_back(
             Some("routing_service_code_changed")
         )
     );
+    assert_eq!(rows(&copy).await, [(CANCELLED.into(), None)]);
+    assert_nothing_held(&store, &world.admin).await;
+    assert_eq!(requests(&a), sent);
+}
+
+/// Only a changed build renames the outcome of a restart: a service retired
+/// while the process was down does not.
+#[tokio::test]
+async fn a_recovered_step_of_a_retired_service_ends_as_a_lost_worker() {
+    let a = table("a", &ROUTED_SLOTS);
+    let world = world(&a).await;
+    install(&world.store, &world.admin, &a).await;
+    let (id, copy) = ended_before_the_first_send(&world, &a).await;
+    let down = Store::open(&copy).await.unwrap();
+    let mut session = down.session().await.unwrap();
+    session
+        .retire_service_registration(&world.admin, "a-reflection", "retire", &hash(b"retire"), 2)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    drop(down);
+    assert_eq!(rows(&copy).await, [(RESERVED.into(), None)]);
+
+    let sent = requests(&a);
+    let (job, store) = restarted(&world, &copy, &id).await;
+    assert_eq!(job.error_code.as_deref(), Some("management_worker_exited"));
+    assert_eq!(rows(&copy).await, [(CANCELLED.into(), None)]);
     assert_nothing_held(&store, &world.admin).await;
     assert_eq!(requests(&a), sent);
 }
