@@ -3975,7 +3975,7 @@ async fn cleanup_node_content(
     node: &TypedObjectRef,
     now: i64,
 ) -> Result<()> {
-    if node.kind == "run" && node.kind == source.kind && node.id == source.id {
+    if deletes_source_run(source, node) {
         sqlx::query("DELETE FROM objects WHERE namespace=? AND kind='run' AND id=?")
             .bind(ctx.namespace())
             .bind(&node.id)
@@ -4094,27 +4094,8 @@ async fn cleanup_node_content(
     if node.kind == "memory_record" {
         return Ok(());
     }
-    let row: Option<(String, i64, String)> = sqlx::query_as(
-        "SELECT body, CASE WHEN objects.kind='artifact' AND json_valid(objects.body)
-         THEN EXISTS (
-             SELECT 1 FROM json_each(objects.body) AS member
-             WHERE member.key='schema_version' AND member.type='text'
-               AND member.value='rsia.host_surface_record.v2'
-         ) ELSE 0 END, owner
-         FROM objects WHERE namespace=? AND kind=? AND id=?",
-    )
-    .bind(ctx.namespace())
-    .bind(&node.kind)
-    .bind(&node.id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(internal)?;
-    let (body, value, owner) = match row {
-        Some((body, current_host_surface, owner)) => {
-            let value =
-                crate::decode_object_row_body::<serde_json::Value>(&body, current_host_surface)?;
-            (Some(body), Some(value), Some(owner))
-        }
+    let (body, value, owner) = match load_node_object(tx, ctx, node).await? {
+        Some((body, value, owner)) => (Some(body), Some(value), Some(owner)),
         None => (None, None, None),
     };
     let redacted_export = node.kind == "artifact"
@@ -4382,8 +4363,8 @@ async fn cleanup_node_content(
         ("job", "rsia.management_job.v1" | "rsia.management_job.v2", _) => true,
         _ => false,
     };
-    let redact = match (node.kind.as_str(), schema, record_kind) {
-        (_, "rsia.redacted.v1", _) => {
+    let redact = match schema {
+        "rsia.redacted.v1" => {
             // A candidate cleared by an earlier build can still have its bundle.
             if matches!(
                 value["original_schema"].as_str(),
@@ -4394,8 +4375,135 @@ async fn cleanup_node_content(
             }
             return Ok(());
         }
+        _ => redacts_content(node, &value),
+    };
+    if !redact && !preserve {
+        return mark_unknown_scope(
+            tx,
+            ctx,
+            job_id,
+            node,
+            &format!("blocked_unknown_scope:{}:{schema}:{record_kind}", node.kind),
+            now,
+        )
+        .await;
+    }
+    if preserve {
+        insert_cleanup_event(
+            tx,
+            ctx.namespace(),
+            job_id,
+            Some(node),
+            "historical_fact_preserved",
+            now,
+            json!({"kind":node.kind}),
+        )
+        .await?;
+        return Ok(());
+    }
+    let redacted = redacted_object_body(&node.kind, &node.id, &value, &body);
+    let mut details = json!({"original_digest":evo_core::hash(body.as_bytes())});
+    if schema == "rsia.optimization.stage_fact.v2" {
+        details["job_scope_digest"] = json!(fingerprint(&value["payload"]["job_scope"])?);
+    }
+    sqlx::query(
+        "UPDATE objects SET body=?,revision=revision+1 WHERE namespace=? AND kind=? AND id=?",
+    )
+    .bind(redacted.to_string())
+    .bind(ctx.namespace())
+    .bind(&node.kind)
+    .bind(&node.id)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal)?;
+    insert_cleanup_event(
+        tx,
+        ctx.namespace(),
+        job_id,
+        Some(node),
+        "content_redacted",
+        now,
+        details,
+    )
+    .await?;
+    if matches!(
+        schema,
+        "rsia.release_candidate.v1" | "rsia.release_candidate.v2"
+    ) {
+        let digest = value["bundle_digest"].as_str();
+        Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
+    }
+    Ok(())
+}
+
+/// The content of this node is a row that the cleanup deletes.
+fn deletes_source_run(source: &TypedObjectRef, node: &TypedObjectRef) -> bool {
+    node.kind == "run" && node == source
+}
+
+/// Body, parsed body and owner of the object row of `node`.
+async fn load_node_object(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &Context,
+    node: &TypedObjectRef,
+) -> Result<Option<(String, serde_json::Value, String)>> {
+    let row: Option<(String, i64, String)> = sqlx::query_as(
+        "SELECT body, CASE WHEN objects.kind='artifact' AND json_valid(objects.body)
+         THEN EXISTS (
+             SELECT 1 FROM json_each(objects.body) AS member
+             WHERE member.key='schema_version' AND member.type='text'
+               AND member.value='rsia.host_surface_record.v2'
+         ) ELSE 0 END, owner
+         FROM objects WHERE namespace=? AND kind=? AND id=?",
+    )
+    .bind(ctx.namespace())
+    .bind(&node.kind)
+    .bind(&node.id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?;
+    row.map(|(body, current_host_surface, owner)| {
+        let value =
+            crate::decode_object_row_body::<serde_json::Value>(&body, current_host_surface)?;
+        Ok((body, value, owner))
+    })
+    .transpose()
+}
+
+/// Whether the cleanup of `source` clears the content that the run `node` has
+/// of its own, or has cleared it already.
+pub(crate) async fn clears_run_content(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &Context,
+    source: &TypedObjectRef,
+    node: &TypedObjectRef,
+) -> Result<bool> {
+    if !matches!(node.kind.as_str(), "run" | "artifact") {
+        return Ok(false);
+    }
+    if deletes_source_run(source, node) {
+        return Ok(true);
+    }
+    Ok(load_node_object(tx, ctx, node)
+        .await?
+        .is_some_and(|(_, value, _)| {
+            value["schema_version"] == "rsia.redacted.v1" || redacts_content(node, &value)
+        }))
+}
+
+/// The objects whose body the cleanup replaces with `redacted_object_body`.
+fn redacts_content(node: &TypedObjectRef, value: &serde_json::Value) -> bool {
+    let schema = value
+        .get("schema_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let record_kind = value
+        .get("record_kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    match (node.kind.as_str(), schema, record_kind) {
         // Only complete native Host authorities qualify, bound to this closure node.
-        ("run", "rsia.optimization.source.v1", _) => valid_native_trace_authority(node, &value),
+        ("run", "rsia.optimization.source.v1", _) => valid_native_trace_authority(node, value),
         ("artifact", "rsia.optimization.stage_fact.v1" | "rsia.optimization.stage_fact.v2", _) => {
             matches!(
                 value["kind"].as_str(),
@@ -4502,7 +4610,7 @@ async fn cleanup_node_content(
         // E09 practice attempt sets carry source-derived scores and output digests.
         ("artifact", "rsia.practice_attempt_set.v1" | "rsia.practice_attempt_set.v2", _) => true,
         // Service Run is bare content; its strict shape bounds this case.
-        ("artifact", "", _) if crate::revocation::service_run_body(&value).is_some() => true,
+        ("artifact", "", _) if crate::revocation::service_run_body(value).is_some() => true,
         // E03's persisted SourceSelection predates a schema field; exact fields define its shape.
         ("artifact", "", _) => value.as_object().is_some_and(|m| {
             m.len() == 4
@@ -4521,64 +4629,7 @@ async fn cleanup_node_content(
         ) => true,
         ("artifact", "rsia.monitoring.environment.v2", "tool_only_diagnostic") => true,
         _ => false,
-    };
-    if !redact && !preserve {
-        return mark_unknown_scope(
-            tx,
-            ctx,
-            job_id,
-            node,
-            &format!("blocked_unknown_scope:{}:{schema}:{record_kind}", node.kind),
-            now,
-        )
-        .await;
     }
-    if preserve {
-        insert_cleanup_event(
-            tx,
-            ctx.namespace(),
-            job_id,
-            Some(node),
-            "historical_fact_preserved",
-            now,
-            json!({"kind":node.kind}),
-        )
-        .await?;
-        return Ok(());
-    }
-    let redacted = redacted_object_body(&node.kind, &node.id, &value, &body);
-    let mut details = json!({"original_digest":evo_core::hash(body.as_bytes())});
-    if schema == "rsia.optimization.stage_fact.v2" {
-        details["job_scope_digest"] = json!(fingerprint(&value["payload"]["job_scope"])?);
-    }
-    sqlx::query(
-        "UPDATE objects SET body=?,revision=revision+1 WHERE namespace=? AND kind=? AND id=?",
-    )
-    .bind(redacted.to_string())
-    .bind(ctx.namespace())
-    .bind(&node.kind)
-    .bind(&node.id)
-    .execute(&mut **tx)
-    .await
-    .map_err(internal)?;
-    insert_cleanup_event(
-        tx,
-        ctx.namespace(),
-        job_id,
-        Some(node),
-        "content_redacted",
-        now,
-        details,
-    )
-    .await?;
-    if matches!(
-        schema,
-        "rsia.release_candidate.v1" | "rsia.release_candidate.v2"
-    ) {
-        let digest = value["bundle_digest"].as_str();
-        Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
-    }
-    Ok(())
 }
 
 /// Clears the compiled bundle record of a cleared candidate: it holds the same

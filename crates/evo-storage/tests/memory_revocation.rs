@@ -518,7 +518,7 @@ async fn state_of(f: &Fixture, record: &str) -> String {
 
 const RECORDS: &str = "SELECT json_object('id',record_id,'state',state,'commit',commit_seq,'ended',ended_seq,'summary',narrative_summary,'details',own_details,'inherited',inherited_details_block,'digest',content_sha256,'signal',signal_sha256,'lineage',lineage_id,'run',run_id,'ingest',ingest_id) FROM memory_records ORDER BY commit_seq";
 const POSTINGS: &str = "SELECT json_object('id',record_id,'n',COUNT(*)) FROM memory_token_postings GROUP BY record_id ORDER BY record_id";
-const ROUNDS: &str = "SELECT json_object('run',t.run_id,'step',t.step_key,'seq',r.round_seq,'record',r.record_id,'patch',CAST(r.patch_blob AS TEXT),'original',r.original_patch_sha256) FROM code_rounds r JOIN code_threads t ON t.thread_id=r.thread_id ORDER BY t.run_id,t.step_key,r.round_seq";
+const ROUNDS: &str = "SELECT json_object('run',t.run_id,'step',t.step_key,'seq',r.round_seq,'record',r.record_id,'patch',CAST(r.patch_blob AS TEXT),'exact',r.exact_replayable,'original',r.original_patch_sha256) FROM code_rounds r JOIN code_threads t ON t.thread_id=r.thread_id ORDER BY t.run_id,t.step_key,r.round_seq";
 const EVENTS: &str = "SELECT json_object('seq',commit_seq,'op',op,'id',record_id,'actor',actor,'digest',payload_sha256) FROM memory_diff_events ORDER BY commit_seq";
 const BANK: &str = "SELECT json_object('seq',current_seq,'records',record_count,'active',active_count,'session',session_active_count) FROM memory_banks";
 const RECOUNT: &str = "SELECT json_object('seq',(SELECT MAX(commit_seq) FROM memory_diff_events),'records',COUNT(*),'active',COALESCE(SUM(state='active'),0),'session',COALESCE(SUM(state='active' AND scope_id GLOB 'sess:*'),0)) FROM memory_records";
@@ -603,6 +603,11 @@ async fn traces(f: &Fixture) -> Traced {
 }
 
 const IDEMPOTENCY: &str = "SELECT json_array(subject_id,response,redacted) FROM idempotency WHERE operation='op' ORDER BY subject_id";
+
+fn lose_patch(round: &mut Value) {
+    round["patch"] = Value::Null;
+    round["exact"] = json!(0);
+}
 
 /// The rows as the cleanup of `revoked` must leave them.
 fn cleaned(records: &[Value], revoked: &[(&str, u64)]) -> Vec<Value> {
@@ -690,7 +695,7 @@ async fn a_revoked_run_leaves_no_content_of_its_records_and_rounds() {
         .into_iter()
         .map(|mut row| {
             if row["run"] == "run1" {
-                row["patch"] = Value::Null;
+                lose_patch(&mut row);
             }
             row
         })
@@ -731,7 +736,7 @@ async fn a_revoked_record_takes_its_later_versions_and_no_other_content() {
         .into_iter()
         .map(|mut row| {
             if row["record"] == t.first.as_str() || row["record"] == t.second.as_str() {
-                row["patch"] = Value::Null;
+                lose_patch(&mut row);
             }
             row
         })
@@ -861,4 +866,222 @@ async fn a_page_is_bounded_and_the_cleanup_resumes_after_a_restart() {
     for (sql, rows_before) in memory.into_iter().zip(before) {
         assert_eq!(rows(&f, sql).await, rows_before);
     }
+}
+
+/// Every column of the rounds of one run in the banks of one namespace.
+async fn all_rounds(f: &Fixture, namespace: &str, run: &str) -> Vec<Value> {
+    rows(f, &format!("SELECT json_array(r.thread_id,r.bank_id,r.round_seq,r.record_id,r.pre_tree_sha,r.post_tree_sha,r.worktree_side,r.worktree_state_sha256,r.original_patch_sha256,r.redacted_patch_sha256,hex(r.patch_blob),r.exact_replayable,r.gap_reasons_json,r.recorded_at_ms) FROM code_rounds r JOIN code_threads t ON t.thread_id=r.thread_id JOIN memory_banks b ON b.bank_id=t.bank_id WHERE b.namespace='{namespace}' AND t.run_id='{run}' ORDER BY r.thread_id,r.round_seq")).await
+}
+
+/// The same rows once their patches are gone.
+fn without_patches(rounds: &[Value]) -> Vec<Value> {
+    let mut out = rounds.to_vec();
+    for row in &mut out {
+        row[10] = json!("");
+        row[11] = json!(0);
+    }
+    out
+}
+
+fn has_patches(rounds: &[Value]) -> bool {
+    !rounds.is_empty() && rounds.iter().all(|row| row[10] != "" && row[11] == 1)
+}
+
+/// A service run with a snapshot of its own, which can be made to read a record.
+async fn reader(f: &Fixture, id: &str, extra: Option<&str>) {
+    let snapshot = format!("snapshot_{id}");
+    let mut body = json!({"id": id, "owner": "agent", "goal": "g", "snapshot_id": snapshot,
+        "improver_version": "unavailable", "capabilities": [], "status": "prepared",
+        "source": "trusted_host_snapshot", "created_at": 1,
+        "host_class": "claude", "ingress": "http"});
+    if let Some(key) = extra {
+        body[key] = json!(1);
+    }
+    put(f, "artifact", id, &body).await;
+    edge(f, ("artifact", id), ("artifact", &snapshot)).await;
+}
+
+/// The edge a prepare that hands `record` to the run `id` will write.
+async fn reads(f: &Fixture, id: &str, record: &str) {
+    let snapshot = format!("snapshot_{id}");
+    edge(f, ("artifact", &snapshot), ("memory_record", record)).await;
+}
+
+/// `run1` wrote the record; `run3` read it and has a round with a record and one
+/// without; `run2` did not. The bank of namespace `m` holds a copy of every
+/// thread and round.
+async fn read_record(f: &Fixture) -> String {
+    second_run(f).await;
+    reader(f, "run3", None).await;
+    let record = traced(f, "run1", "i1", "project", "a", "one", "s1")
+        .await
+        .unwrap();
+    for (run, ingest_id, signal) in [("run3", "i2", "b"), ("run2", "i4", "c")] {
+        traced(f, run, ingest_id, "project", signal, "new", "s1")
+            .await
+            .unwrap();
+        let again = format!("{ingest_id}-again");
+        assert_eq!(
+            traced(f, run, &again, "project", signal, "new", "s2").await,
+            None
+        );
+    }
+    execute(
+        f,
+        "CREATE TABLE b AS SELECT * FROM memory_banks;
+        UPDATE b SET bank_id='other-bank', namespace='m';
+        INSERT INTO memory_banks SELECT * FROM b;
+        CREATE TABLE t AS SELECT * FROM code_threads;
+        UPDATE t SET bank_id='other-bank', thread_id='thr_x'||substr(thread_id,6);
+        INSERT INTO code_threads SELECT * FROM t;
+        CREATE TABLE r AS SELECT * FROM code_rounds;
+        UPDATE r SET bank_id='other-bank', thread_id='thr_x'||substr(thread_id,6), record_id=NULL;
+        INSERT INTO code_rounds SELECT * FROM r;
+        DROP TABLE b; DROP TABLE t; DROP TABLE r;",
+    )
+    .await;
+    reads(f, "run3", &record).await;
+    record
+}
+
+struct Rounds {
+    reader: Vec<Value>,
+    outside: Vec<Value>,
+    other: Vec<Vec<Value>>,
+}
+
+async fn read_rounds(f: &Fixture) -> Rounds {
+    let mut other = Vec::new();
+    for run in ["run1", "run2", "run3"] {
+        other.push(all_rounds(f, "m", run).await);
+    }
+    Rounds {
+        reader: all_rounds(f, "n", "run3").await,
+        outside: all_rounds(f, "n", "run2").await,
+        other,
+    }
+}
+
+/// The reader lost every patch; nothing else of `before` changed.
+async fn assert_only_the_reader_cleaned(f: &Fixture, before: &Rounds) {
+    let now = read_rounds(f).await;
+    assert_eq!(now.reader.len(), 2);
+    assert!(now.reader.iter().any(|row| row[3].is_null()));
+    assert_eq!(now.reader, without_patches(&before.reader));
+    assert_eq!(now.outside, before.outside);
+    assert_eq!(now.other, before.other);
+}
+
+#[tokio::test]
+async fn a_run_that_read_a_revoked_record_loses_every_patch_of_its_rounds() {
+    let f = fixture().await;
+    let record = read_record(&f).await;
+    let before = read_rounds(&f).await;
+    assert!(has_patches(&before.reader) && has_patches(&before.outside));
+    assert!(before.other.iter().all(|rounds| has_patches(rounds)));
+
+    let status = revoke(&f, "n", "memory_record", &record).await.unwrap();
+    let done = finish(&f, status).await;
+    assert_eq!(done.state, CleanupState::Complete, "{done:?}");
+    assert_only_the_reader_cleaned(&f, &before).await;
+}
+
+#[tokio::test]
+async fn a_restored_copy_with_the_tombstone_is_cleaned_the_same_way() {
+    let f = fixture().await;
+    let record = read_record(&f).await;
+    let before = read_rounds(&f).await;
+    let status = revoke(&f, "n", "memory_record", &record).await.unwrap();
+
+    // A copy taken before the cleanup, which holds the tombstone and the job.
+    let path = f.path.with_file_name("copy.sqlite3");
+    execute(&f, &format!("VACUUM INTO '{}'", path.display())).await;
+    let copy = Fixture {
+        _dir: tempfile::tempdir().unwrap(),
+        store: Store::open(&path).await.unwrap(),
+        path,
+        bank: f.bank.clone(),
+        epoch: f.epoch.clone(),
+    };
+    for f in [&f, &copy] {
+        let done = finish(f, status.clone()).await;
+        assert_eq!(done.state, CleanupState::Complete, "{done:?}");
+        assert_only_the_reader_cleaned(f, &before).await;
+    }
+
+    // Patches left beside content that is already redacted go on the next visit.
+    execute(&f, "UPDATE code_rounds SET patch_blob=X'40', exact_replayable=1 WHERE thread_id IN (SELECT thread_id FROM code_threads WHERE run_id='run3' AND bank_id!='other-bank');
+        UPDATE revoke_cleanup_frontier SET expanded=0,cursor_src_kind=NULL,cursor_src_id=NULL;
+        UPDATE revoke_cleanup_jobs SET state='running'").await;
+    let done = finish(&f, status).await;
+    assert_eq!(done.state, CleanupState::Complete, "{done:?}");
+    assert_only_the_reader_cleaned(&f, &before).await;
+}
+
+#[tokio::test]
+async fn the_rounds_of_a_reader_are_cleared_page_by_page() {
+    let mut f = fixture().await;
+    let record = read_record(&f).await;
+    execute(&f, "INSERT INTO code_rounds(thread_id,bank_id,round_seq,pre_tree_sha,post_tree_sha,patch_blob,original_patch_sha256,exact_replayable,gap_reasons_json,recorded_at_ms)
+        WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<1201)
+        SELECT r.thread_id,r.bank_id,i,pre_tree_sha,post_tree_sha,patch_blob,original_patch_sha256,exact_replayable,gap_reasons_json,recorded_at_ms FROM code_rounds r JOIN code_threads t ON t.thread_id=r.thread_id,n WHERE t.run_id='run3' AND t.step_key='s2' AND t.bank_id!='other-bank' AND r.round_seq=1").await;
+    let outside = all_rounds(&f, "n", "run2").await;
+    let left = "SELECT json_array(COUNT(*)) FROM code_rounds r JOIN code_threads t ON t.thread_id=r.thread_id WHERE t.run_id='run3' AND t.bank_id!='other-bank' AND r.patch_blob IS NOT NULL";
+    let mut remaining = rows(&f, left).await[0][0].as_u64().unwrap();
+    assert_eq!(remaining, 1202);
+
+    let mut status = revoke(&f, "n", "memory_record", &record).await.unwrap();
+    let mut pages = 0;
+    for now in 8..60 {
+        status = LifecycleStore::cleanup_step(&admin("n"), &f.store, &status.job_id, 16, now)
+            .await
+            .unwrap();
+        let next = rows(&f, left).await[0][0].as_u64().unwrap();
+        assert!(remaining - next <= 500, "{remaining} {next}");
+        if next < remaining {
+            pages += 1;
+        }
+        remaining = next;
+        if status.state == CleanupState::Complete {
+            break;
+        }
+        assert_eq!(status.state, CleanupState::Running, "{status:?}");
+        f.store.close().await;
+        f.store = Store::open(&f.path).await.unwrap();
+    }
+    assert_eq!(status.state, CleanupState::Complete, "{status:?}");
+    assert_eq!(remaining, 0);
+    assert!(pages >= 3, "{pages}");
+    assert_eq!(all_rounds(&f, "n", "run2").await, outside);
+    // One event for each node and each record, however many pages a node took.
+    let counted = "SELECT json_array((SELECT COUNT(*) FROM revoke_cleanup_events WHERE event_kind='node_expanded'),(SELECT COUNT(*) FROM revoke_cleanup_frontier WHERE node_kind NOT GLOB '__*'),(SELECT COUNT(*) FROM memory_diff_events WHERE op='revoke'),(SELECT COUNT(*) FROM memory_records WHERE state='revoked'))";
+    let counted = rows(&f, counted).await.remove(0);
+    assert_eq!(counted[0], counted[1]);
+    assert_eq!(counted[2], counted[3]);
+}
+
+#[tokio::test]
+async fn a_reader_of_unknown_content_keeps_its_patches_and_stops_the_job() {
+    let f = fixture().await;
+    let record = record(&f, "i1", "one").await;
+    // One field more than a service run has, so no cleanup knows the content.
+    reader(&f, "run4", Some("extra")).await;
+    // Nothing new to say, so only the run's own cleanup can reach the round.
+    assert_eq!(
+        traced(&f, "run4", "i2", "project", "signal", "one", "s1").await,
+        None
+    );
+    reads(&f, "run4", &record).await;
+    let before = all_rounds(&f, "n", "run4").await;
+    assert!(has_patches(&before));
+
+    let status = revoke(&f, "n", "memory_record", &record).await.unwrap();
+    let done = finish(&f, status).await;
+    assert_eq!(done.state, CleanupState::Failed, "{done:?}");
+    assert!(
+        done.last_error
+            .unwrap()
+            .starts_with("blocked_unknown_scope:artifact")
+    );
+    assert_eq!(all_rounds(&f, "n", "run4").await, before);
 }
