@@ -919,6 +919,7 @@ pattern = '''RevocableSourceKind::|ManagementRevocationSourceKind|\bvalidate_sou
 "crates/evo-storage/src/lifecycle.rs::clears_run_content" = 1
 "crates/evo-storage/src/lifecycle.rs::validate_source" = 2
 "crates/evo-storage/src/memory/ingest.rs::require_untaken_record_id" = 2
+"crates/evo-storage/src/memory/scrub.rs::const PATCHED_RUNS" = 1
 "crates/evo-storage/src/revocation.rs::const MEMORY_RECORD_ID_CANDIDATES" = 1
 "crates/evo-storage/src/revocation.rs::namespace_collision_in_tx" = 1
 "crates/evo-storage/src/revocation.rs::registered_source_in_tx" = 4
