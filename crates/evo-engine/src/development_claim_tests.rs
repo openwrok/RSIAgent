@@ -731,6 +731,66 @@ async fn a_candidate_is_withheld_from_a_ledger_that_is_not_the_jobs() {
     assert_eq!(withheld(&world).await, 1);
 }
 
+/// Every row of the database, to show that a refusal wrote nothing.
+async fn written(world: &World) -> Vec<String> {
+    let path = world._directory.path().join("claim.sqlite3");
+    let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for query in [
+        "SELECT payload FROM audit ORDER BY seq",
+        "SELECT namespace||kind||id||body FROM objects ORDER BY namespace,kind,id",
+        "SELECT call_id||state||execution_closed FROM root_budget_calls ORDER BY call_id",
+        "SELECT call_id||event_kind FROM root_budget_events ORDER BY seq",
+    ] {
+        rows.extend(
+            evo_storage::sqlx::query_scalar::<_, String>(query)
+                .fetch_all(&pool)
+                .await
+                .unwrap(),
+        );
+    }
+    rows
+}
+
+#[tokio::test]
+async fn receipts_are_not_adopted_under_an_expired_lease() {
+    if !in_own_process("receipts_are_not_adopted_under_an_expired_lease") {
+        return;
+    }
+    for evaluator in EVALUATORS {
+        let world = World::new(evaluator).await;
+        world.runner(true).run(world.request.clone()).await.unwrap();
+        world.job.expire_lease(&world.store).await;
+        let before = written(&world).await;
+        conflict(
+            world.runner(true).run(world.request.clone()).await,
+            "management job lease fence changed",
+        );
+        assert_eq!(written(&world).await, before);
+    }
+}
+
+#[tokio::test]
+async fn receipts_are_not_adopted_once_the_job_is_cancelled() {
+    if !in_own_process("receipts_are_not_adopted_once_the_job_is_cancelled") {
+        return;
+    }
+    for evaluator in EVALUATORS {
+        let world = World::new(evaluator).await;
+        world.runner(true).run(world.request.clone()).await.unwrap();
+        world.job.cancel(&world.store).await;
+        let before = written(&world).await;
+        // The cancel moves the job out of Running, which the claim check reads.
+        conflict(
+            world.runner(true).run(world.request.clone()).await,
+            "management job lease fence changed",
+        );
+        assert_eq!(written(&world).await, before);
+    }
+}
+
 /// The claimed path is the deepest one; a worker thread has 2 MiB.
 #[test]
 fn a_claimed_evaluation_fits_a_two_mebibyte_stack() {

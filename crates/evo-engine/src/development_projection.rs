@@ -1633,6 +1633,8 @@ async fn adopt_side(
                 .ok_or(Error::NotFound)?;
             let artifact = call.request_artifact.as_ref().ok_or(Error::NotFound)?;
             claim.require_call(&mut s, &call, artifact).await?;
+            // Adopting is use of the result: the job must still admit it.
+            Box::pin(claim.admit_new(&mut s)).await?;
         }
         s.commit().await?;
         return Ok(Some(verified.receipt));

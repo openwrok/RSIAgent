@@ -124,6 +124,15 @@ impl ClaimedJob {
         self.put(session, &job).await;
     }
 
+    /// An Admin cancels the job while its claim is still live.
+    pub(crate) async fn cancel(&self, store: &Store) {
+        ManagementDispatcher::new(store.clone(), vec![self.admin.clone()])
+            .unwrap()
+            .cancel(&self.admin, &self.job_id)
+            .await
+            .unwrap();
+    }
+
     /// Drops what the job has registered, leaving it as claimed.
     pub(crate) async fn forget_progress(&self, store: &Store) {
         let mut session = store.session().await.unwrap();

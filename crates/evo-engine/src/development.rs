@@ -2824,6 +2824,8 @@ impl RegisteredDevelopmentRunner {
                     Error::Conflict("management_optimization_origin_unknown".into())
                 })?;
                 claim.require_call(&mut session, &call, artifact).await?;
+                // Adopting is use of the result: the job must still admit it.
+                Box::pin(claim.admit_new(&mut session)).await?;
             }
         }
         session.commit().await?;
