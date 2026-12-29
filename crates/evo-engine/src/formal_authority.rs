@@ -709,7 +709,10 @@ pub async fn read_typed_closure(
             "typed content root count exceeds bound".into(),
         ));
     }
-    crate::revocation_gate::ensure_dependencies_live(ctx, s, roots, "formal content").await?;
+    crate::boxed(|| {
+        crate::revocation_gate::ensure_dependencies_live(ctx, s, roots, "formal content")
+    })
+    .await?;
     let mut pending = roots.to_vec();
     let mut nodes = BTreeMap::new();
     let mut edges = BTreeSet::new();
@@ -726,8 +729,7 @@ pub async fn read_typed_closure(
                 "typed content closure exceeds bound".into(),
             ));
         }
-        let body = s
-            .need::<evo_core::contract::StrictJsonValue>(ctx, &kind, &id)
+        let body = crate::boxed(|| s.need::<evo_core::contract::StrictJsonValue>(ctx, &kind, &id))
             .await?
             .0;
         let body_bytes = serde_json::to_vec(&body)
@@ -772,23 +774,29 @@ pub async fn read_typed_closure(
             _ => None,
         };
         if let Some(role) = authority_role {
-            require_content_witness(s, ctx, &kind, &id, &body, role).await?;
+            crate::boxed(|| require_content_witness(s, ctx, &kind, &id, &body, role)).await?;
         }
         if authority_role == Some(Role::Admin) {
-            require_registered_body_authority(s, ctx, &kind, &id, &body).await?;
+            crate::boxed(|| require_registered_body_authority(s, ctx, &kind, &id, &body)).await?;
         }
         if schema == "rsia.host_surface_record.v2" {
-            crate::release_store::validate_host_surface_v2_live_in_session(s, ctx, &id).await?;
+            crate::boxed(|| {
+                crate::release_store::validate_host_surface_v2_live_in_session(s, ctx, &id)
+            })
+            .await?;
         }
         if matches!(
             schema.as_str(),
             PRINCIPAL_ACTION_SCHEMA | CONTROL_PRINCIPAL_ACTION_SCHEMA
         ) {
-            require_content_witness(s, ctx, &kind, &id, &body, Role::Evaluator).await?;
+            crate::boxed(|| require_content_witness(s, ctx, &kind, &id, &body, Role::Evaluator))
+                .await?;
         }
         if schema == "rsia.formal_principal_set_observation.v1" {
-            require_content_witness(s, ctx, &kind, &id, &body, Role::Admin).await?;
-            require_content_witness(s, ctx, &kind, &id, &body, Role::Evaluator).await?;
+            crate::boxed(|| require_content_witness(s, ctx, &kind, &id, &body, Role::Admin))
+                .await?;
+            crate::boxed(|| require_content_witness(s, ctx, &kind, &id, &body, Role::Evaluator))
+                .await?;
         }
         if schema == "rsia.typed_artifact_envelope.v1"
             && matches!(
@@ -796,10 +804,11 @@ pub async fn read_typed_closure(
                 Some("registered_evaluation_control_v41" | "protected_holdout_v41")
             )
         {
-            require_content_witness(s, ctx, &kind, &id, &body, Role::Evaluator).await?;
+            crate::boxed(|| require_content_witness(s, ctx, &kind, &id, &body, Role::Evaluator))
+                .await?;
         }
 
-        let outgoing = s.dependency_edges(ctx, &kind, &id).await?;
+        let outgoing = crate::boxed(|| s.dependency_edges(ctx, &kind, &id)).await?;
         for (to_kind, to_id) in outgoing {
             edges.insert(TypedContentEdge {
                 from_kind: kind.clone(),
@@ -826,13 +835,15 @@ pub async fn read_typed_closure(
     }
     let cyclic_edges = ga18_cyclic_edges(&nodes, &edges, &bodies)?;
     if !cyclic_edges.is_empty() {
-        let qualified = Box::pin(crate::streaming_evaluator::ga18_qualified_cycle_edges(
-            s,
-            ctx,
-            &bodies,
-            &edges,
-            &cyclic_edges,
-        ))
+        let qualified = crate::boxed(|| {
+            crate::streaming_evaluator::ga18_qualified_cycle_edges(
+                s,
+                ctx,
+                &bodies,
+                &edges,
+                &cyclic_edges,
+            )
+        })
         .await?;
         if cyclic_edges.iter().any(|edge| !qualified.contains(edge)) {
             return Err(typed_cycle());
@@ -8927,7 +8938,7 @@ pub(crate) async fn resolve_current_compiler_inputs_inner(
     if !visiting.insert(key.clone()) {
         return Err(Error::Conflict("cyclic compiler parent lineage".into()));
     }
-    let result = Box::pin(async {
+    let result = crate::boxed(|| async {
         ctx.require(&[Role::Worker, Role::Host, Role::Admin, Role::Evaluator])?;
         // Current labels are content commitments, including all-Set patches.
         // Validate their format before a lookup or a full-original mismatch.
@@ -8945,11 +8956,13 @@ pub(crate) async fn resolve_current_compiler_inputs_inner(
             Role::Admin,
         )
         .await?;
-        let profile: LoadedFrozenCompilerProfile =
-            attested_read(s, ctx, "artifact", &selection.registration_id, Role::Admin).await?;
+        let profile: LoadedFrozenCompilerProfile = crate::boxed(|| {
+            attested_read(s, ctx, "artifact", &selection.registration_id, Role::Admin)
+        })
+        .await?;
         profile.validate(ctx)?;
-        require_complete_profile_adapter(s, ctx, &profile).await?;
-        let watermark = s.watermark(ctx).await?;
+        crate::boxed(|| require_complete_profile_adapter(s, ctx, &profile)).await?;
+        let watermark = crate::boxed(|| s.watermark(ctx)).await?;
         if watermark.is_none() && request.revoke_watermark != 0 {
             return Err(Error::Conflict("missing source revoke watermark".into()));
         }
@@ -8974,20 +8987,28 @@ pub(crate) async fn resolve_current_compiler_inputs_inner(
             ));
         }
         let pointer_id = format!("profile-pointer-{}", request.profile.id);
-        let live_profile_pointer_digest = match s.get::<Value>(ctx, "pointer", &pointer_id).await? {
-            Some(body) => {
-                require_content_witness(s, ctx, "pointer", &pointer_id, &body, Role::Admin).await?;
-                supported_node_schema("pointer", &pointer_id, &body)?;
-                require_registered_body_authority(s, ctx, "pointer", &pointer_id, &body).await?;
-                Some(content_digest(&body)?)
-            }
-            None => None,
-        };
-        let authority = parent_selection(s, ctx, &request.profile.parent_digest).await?;
+        let live_profile_pointer_digest =
+            match crate::boxed(|| s.get::<Value>(ctx, "pointer", &pointer_id)).await? {
+                Some(body) => {
+                    crate::boxed(|| {
+                        require_content_witness(s, ctx, "pointer", &pointer_id, &body, Role::Admin)
+                    })
+                    .await?;
+                    supported_node_schema("pointer", &pointer_id, &body)?;
+                    crate::boxed(|| {
+                        require_registered_body_authority(s, ctx, "pointer", &pointer_id, &body)
+                    })
+                    .await?;
+                    Some(content_digest(&body)?)
+                }
+                None => None,
+            };
+        let authority =
+            crate::boxed(|| parent_selection(s, ctx, &request.profile.parent_digest)).await?;
         let (parent_skill, parent_strategy, parent_root, parent_body) = match authority {
             ParentAuthority::EmptyRoot { id } => {
                 let root: EmptyRootAuthorization =
-                    attested_read(s, ctx, "artifact", &id, Role::Admin).await?;
+                    crate::boxed(|| attested_read(s, ctx, "artifact", &id, Role::Admin)).await?;
                 root.validate(ctx, &profile)?;
                 if root.digest()? != request.profile.parent_digest {
                     return Err(Error::Conflict("empty root digest mismatch".into()));
@@ -9001,7 +9022,8 @@ pub(crate) async fn resolve_current_compiler_inputs_inner(
             }
             ParentAuthority::ApprovedRelease { release_id } => {
                 let release: crate::release_store::PersistentRelease =
-                    attested_read(s, ctx, "release", &release_id, Role::Admin).await?;
+                    crate::boxed(|| attested_read(s, ctx, "release", &release_id, Role::Admin))
+                        .await?;
                 if !matches!(
                     release.state,
                     crate::release_store::PersistentReleaseState::Approved
@@ -9012,10 +9034,14 @@ pub(crate) async fn resolve_current_compiler_inputs_inner(
                     return Err(Error::Forbidden);
                 }
                 let wire: crate::release_store::ReadCandidate =
-                    s.need(ctx, "artifact", &release.candidate_id).await?;
+                    crate::boxed(|| s.need(ctx, "artifact", &release.candidate_id)).await?;
                 let candidate = wire.current()?;
-                verify_current_release_principal(s, ctx, &release, candidate).await?;
-                verify_current_issued_authority(s, ctx, &release.report_id, candidate).await?;
+                crate::boxed(|| verify_current_release_principal(s, ctx, &release, candidate))
+                    .await?;
+                crate::boxed(|| {
+                    verify_current_issued_authority(s, ctx, &release.report_id, candidate)
+                })
+                .await?;
                 if release.profile_id != profile.profile_id
                     || release.environment_digest != profile.environment_digest
                     || release.bundle_digest != candidate.bundle.digest
@@ -9024,14 +9050,16 @@ pub(crate) async fn resolve_current_compiler_inputs_inner(
                 {
                     return Err(Error::Conflict("approved P lineage mismatch".into()));
                 }
-                let original = Box::pin(crate::compiler::read_current_parent_bundle_in_session(
-                    s,
-                    ctx,
-                    &candidate.bundle.digest,
-                    &candidate.environment_digest,
-                    candidate.revoke_watermark,
-                    visiting,
-                ))
+                let original = crate::boxed(|| {
+                    crate::compiler::read_current_parent_bundle_in_session(
+                        s,
+                        ctx,
+                        &candidate.bundle.digest,
+                        &candidate.environment_digest,
+                        candidate.revoke_watermark,
+                        visiting,
+                    )
+                })
                 .await?;
                 if serde_json::to_vec(&original.bundle).map_err(|_| Error::Internal)?
                     != serde_json::to_vec(&candidate.bundle).map_err(|_| Error::Internal)?
@@ -9075,8 +9103,12 @@ pub(crate) async fn resolve_current_compiler_inputs_inner(
             .chain(&profile.baseline_skill.dependencies)
             .chain(&request.search_parent.dependencies)
         {
-            let run = s.get::<Value>(ctx, "run", dep).await?.is_some();
-            let artifact = s.get::<Value>(ctx, "artifact", dep).await?.is_some();
+            let run = crate::boxed(|| s.get::<Value>(ctx, "run", dep))
+                .await?
+                .is_some();
+            let artifact = crate::boxed(|| s.get::<Value>(ctx, "artifact", dep))
+                .await?
+                .is_some();
             if run == artifact {
                 return Err(Error::Conflict(
                     "missing or ambiguous untyped Skill dependency".into(),
@@ -9084,7 +9116,7 @@ pub(crate) async fn resolve_current_compiler_inputs_inner(
             }
             roots.push((if run { "run" } else { "artifact" }.into(), dep.clone()));
         }
-        let closure = read_typed_closure(s, ctx, &roots).await?;
+        let closure = crate::boxed(|| read_typed_closure(s, ctx, &roots)).await?;
         let mut binding = CurrentFormalCompilerInputBinding {
             schema_version: CURRENT_BINDING_SCHEMA.into(),
             namespace: ctx.namespace().into(),

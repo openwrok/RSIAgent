@@ -590,9 +590,8 @@ pub(crate) async fn verify_current_bundle_in_session_inner(
     watermark: u64,
     visiting: &mut std::collections::BTreeSet<String>,
 ) -> Result<LoadedAuthenticatedBundleRecord> {
-    let record =
-        need_current_authenticated_record(s, ctx, &format!("formal-bundle-{bundle_digest}"))
-            .await?;
+    let record_id = format!("formal-bundle-{bundle_digest}");
+    let record = crate::boxed(|| need_current_authenticated_record(s, ctx, &record_id)).await?;
     if record.bundle.schema_version != evo_core::contract::BUNDLE_SCHEMA_V3
         || record.bundle.compiler_version != evo_core::contract::BUNDLE_COMPILER_VERSION_V3
         || record.binding.schema_version != crate::formal_authority::CURRENT_BINDING_SCHEMA
@@ -605,14 +604,14 @@ pub(crate) async fn verify_current_bundle_in_session_inner(
             "compiled bundle record identity mismatch".into(),
         ));
     }
-    let verified = Box::pin(
+    let verified = crate::boxed(|| {
         crate::formal_authority::resolve_current_compiler_inputs_inner(
             s,
             ctx,
             &record.input,
             visiting,
-        ),
-    )
+        )
+    })
     .await?;
     verified.replay(&record.bundle)?;
     if serde_json::to_vec(verified.binding()).map_err(|_| Error::Internal)?
@@ -622,9 +621,9 @@ pub(crate) async fn verify_current_bundle_in_session_inner(
             "compiled bundle restored with stale inputs".into(),
         ));
     }
-    Box::pin(crate::formal_authority::replay_current_record_material(
-        s, ctx, &record, visiting,
-    ))
+    crate::boxed(|| {
+        crate::formal_authority::replay_current_record_material(s, ctx, &record, visiting)
+    })
     .await?;
     Ok(record)
 }
@@ -697,10 +696,7 @@ async fn need_current_authenticated_record(
     ctx: &Context,
     id: &str,
 ) -> Result<LoadedAuthenticatedBundleRecord> {
-    match s
-        .need::<AuthenticatedRecordRead>(ctx, "artifact", id)
-        .await?
-    {
+    match crate::boxed(|| s.need::<AuthenticatedRecordRead>(ctx, "artifact", id)).await? {
         AuthenticatedRecordRead::Current(record) => {
             if record.id != id {
                 return Err(Error::Invalid(
