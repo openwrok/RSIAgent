@@ -3,7 +3,9 @@
 //! optimization step (plan2:D-122) before this table is changed.
 //!
 //! The scan reads source text. It does not see a write made by another crate, one
-//! made through JSON, or one inside a macro.
+//! made through JSON, or one inside a macro. Nor does it see a terminal state
+//! returned by a closure, one copied in with `clone_from`, one assigned after
+//! destructuring the job, or a write made in another module of this crate.
 
 use std::collections::BTreeMap;
 
