@@ -1,6 +1,7 @@
 //! Structured lines and the three candidate families of memory extraction
 //! (plan2:AM-11, plan2:D-64, plan2:RV-69, plan2:D-121, plan2:A1-05).
 use evo_engine::memory_extract::candidates::{Candidate, Extraction, extract};
+use evo_engine::memory_extract::gate::gate;
 use evo_engine::memory_extract::lines::{LineClass, structured};
 use evo_engine::memory_extract::prepare::{DiffInput, TraceEvent};
 use evo_storage::memory::signal::SignalFamily;
@@ -1200,4 +1201,170 @@ fn the_qualifier_is_normalized_from_the_whole_line() {
     assert_eq!(got.signal.qualifier(), Some("error: at <hex>:<n>"));
     let long = fix(&format!("error: {}", "z".repeat(400)));
     assert_eq!(long.signal.qualifier().unwrap().len(), 256);
+}
+
+#[test]
+fn a_file_change_passes_only_as_an_edit_or_an_exec() {
+    for (class, passes) in [
+        (json!("edit"), true),
+        (json!("exec"), true),
+        (json!("read"), false),
+        (json!("search"), false),
+        (json!("other"), false),
+        (Value::Null, false),
+    ] {
+        let change = event(
+            json!({"event_index": 0, "kind": "file_change", "tool_class": class,
+            "path": "a.c"}),
+        );
+        let got = gate(&[change]).passed_event_indexes;
+        assert_eq!(got == [0], passes, "{class}");
+    }
+}
+
+#[test]
+fn a_result_needs_a_call_before_it() {
+    let got = gate(&[
+        call(5, "a", json!("make")),
+        result(5, "a", Value::Null, "ok", ""),
+    ]);
+    assert!(got.passed_event_indexes.is_empty());
+    assert_eq!(got.gap_reasons, ["orphan_tool_result:5"]);
+}
+
+#[test]
+fn a_fix_takes_only_changes_strictly_between_its_runs() {
+    // The failure is at 11, the success at 31.
+    for (at, between) in [(11, false), (12, true), (30, true), (31, false)] {
+        let mut trace = Trace::default();
+        trace.run_at(1, "make", "error", json!(1), "error: x");
+        trace.events.push(event(
+            json!({"event_index": at, "kind": "file_change", "tool_class": "edit",
+                "path": "a.c"}),
+        ));
+        trace.run_at(3, "make", "ok", Value::Null, "");
+        let fixed = trace
+            .extract()
+            .candidates
+            .iter()
+            .any(|c| c.family == SignalFamily::Fix);
+        assert_eq!(fixed, between, "{at}");
+    }
+}
+
+#[test]
+fn a_successful_command_has_no_diagnostic_in_its_summary() {
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "ok", json!(0), "error: ignored");
+    assert_eq!(summaries(&trace.extract()), ["command: make -> exit 0"]);
+}
+
+#[test]
+fn an_exec_is_known_by_the_class_of_its_result_or_of_its_call() {
+    for (of_call, of_result) in [
+        (json!("other"), "exec"),
+        (json!("edit"), "exec"),
+        (Value::Null, "exec"),
+        (json!("exec"), "edit"),
+    ] {
+        for (command, want) in [("make", &["command: make -> exit 0"][..]), ("cat x", &[])] {
+            let events = [
+                event(
+                    json!({"event_index": 0, "kind": "tool_call", "tool_class": of_call,
+                    "call_id": "a", "command": command, "path": "a.c"}),
+                ),
+                event(
+                    json!({"event_index": 1, "kind": "tool_result", "tool_class": of_result,
+                    "call_id": "a", "outcome": "ok", "exit_code": 0}),
+                ),
+            ];
+            let got = extract(&events, None).unwrap();
+            assert_eq!(summaries(&got), want, "{of_call} {of_result} {command}");
+        }
+    }
+}
+
+#[test]
+fn the_command_of_a_call_goes_before_that_of_its_result() {
+    let events = [
+        call(0, "a", json!("make a")),
+        result(1, "a", json!("make b"), "ok", ""),
+    ];
+    let got = extract(&events, None).unwrap();
+    assert_eq!(summaries(&got), ["command: make a -> exit 1"]);
+}
+
+/// An assignment whose value ends a text that stops at the backslash, and is
+/// code where the text goes on.
+const CUT_ASSIGNMENT: &str = " token=Ab3dE6gH9kL2\\x";
+
+#[test]
+fn the_recheck_reads_the_subject() {
+    let command = format!("make {}{CUT_ASSIGNMENT}", "x".repeat(487));
+    assert_eq!(command.find('\\'), Some(511));
+    let mut trace = Trace::default();
+    trace.run_at(1, &command, "ok", json!(0), "");
+    let got = trace.extract();
+    assert!(got.candidates.is_empty(), "{:?}", got.candidates);
+    assert_eq!(got.gap_reasons, ["output_tripwire:assignment_unquoted"]);
+}
+
+#[test]
+fn the_recheck_reads_the_qualifier() {
+    let line = format!("error: {}{CUT_ASSIGNMENT}", "y".repeat(229));
+    assert_eq!(line.find('\\'), Some(255));
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "error", json!(1), &line);
+    trace.change(2, "a.c");
+    trace.run_at(3, "make", "ok", json!(0), "");
+    let got = trace.extract();
+    assert_eq!(summaries(&got), ["command: make -> exit 0"]);
+    assert_eq!(got.gap_reasons, ["output_tripwire:assignment_unquoted"]);
+}
+
+#[test]
+fn the_recheck_reads_the_details() {
+    // The whole value has too little entropy to be a secret; what the line cut
+    // leaves of it has not.
+    let line = format!(
+        "error: {} --password=Xy7Qk9Lm2Pz{}",
+        "y".repeat(206),
+        "a".repeat(500)
+    );
+    let mut trace = Trace::default();
+    // A success: no diagnostic in the summary.
+    trace.run_at(1, "make", "ok", json!(0), &line);
+    let got = trace.extract();
+    assert!(got.candidates.is_empty(), "{:?}", got.candidates);
+    assert_eq!(got.gap_reasons, ["output_tripwire:secret_option_unquoted"]);
+}
+
+#[test]
+fn candidates_of_one_event_are_ordered_by_signal() {
+    let mut trace = Trace::default();
+    for path in ["a.c", "b.c", "c.c", "d.c", "e.c", "f.c"] {
+        trace.change(1, path);
+        trace.section(path);
+    }
+    let got = trace.extract();
+    let order: Vec<&str> = got
+        .candidates
+        .iter()
+        .map(|c| c.signal_sha256.as_str())
+        .collect();
+    assert_eq!(order.len(), 6);
+    assert!(order.is_sorted(), "{order:?}");
+}
+
+#[test]
+fn fix_details_end_at_2000_bytes() {
+    let output: String = (0..20)
+        .map(|i| format!("error: {i} {}\n", "x".repeat(300)))
+        .collect();
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "error", json!(1), &output);
+    trace.change(2, "a.c");
+    trace.run_at(3, "make", "ok", Value::Null, "");
+    let got = trace.extract();
+    assert_eq!(got.candidates[0].own_details.as_ref().unwrap().len(), 2000);
 }
