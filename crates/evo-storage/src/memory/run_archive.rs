@@ -11,7 +11,24 @@ use evo_core::{Context, Error, Result, Role, canonical_fingerprint, hash};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-pub const SERVICE_RUN_ARCHIVE_SCHEMA: &str = "rsia.service_run_archive.v1";
+macro_rules! archive_schema {
+    () => {
+        "rsia.service_run_archive.v1"
+    };
+}
+pub const SERVICE_RUN_ARCHIVE_SCHEMA: &str = archive_schema!();
+macro_rules! archive_predicate {
+    () => {
+        concat!(
+            "kind='artifact' AND json_extract(body,'$.schema_version') IS '",
+            archive_schema!(),
+            "'"
+        )
+    };
+}
+/// The condition of the index `objects_capacity_archive`, word for word.
+#[cfg(test)]
+pub(crate) const ARCHIVE_PREDICATE: &str = archive_predicate!();
 /// The name of the instance bound in governance/capacity-limits.json.
 pub const ARCHIVE_CAPACITY_NAME: &str = "archived_service_runs";
 /// The most runs one page archives.
@@ -90,9 +107,11 @@ fn candidates_query() -> String {
     )
 }
 
-// No index holds the archived form, so this reads every object of every namespace.
-const ARCHIVED_COUNT: &str = "SELECT COUNT(*) FROM objects WHERE kind='artifact' \
-     AND json_extract(body,'$.schema_version')=?";
+/// The archived rows of every namespace, well formed or not.
+pub(crate) const ARCHIVED_COUNT: &str = concat!(
+    "SELECT COUNT(*) FROM objects INDEXED BY objects_capacity_archive WHERE ",
+    archive_predicate!()
+);
 
 /// The archived body of the run stored as `body`.
 fn archived_body(body: &str, value: &Value, now_ms: i64) -> Result<Value> {
@@ -119,7 +138,6 @@ impl Session {
     pub async fn archived_service_run_places(&mut self, ctx: &Context) -> Result<u64> {
         ctx.require(&[Role::Admin])?;
         let used: i64 = sqlx::query_scalar(ARCHIVED_COUNT)
-            .bind(SERVICE_RUN_ARCHIVE_SCHEMA)
             .fetch_one(&mut *self.tx)
             .await
             .map_err(internal)?;

@@ -891,46 +891,23 @@ async fn an_archived_run_is_a_protected_fact_of_a_restore() {
     assert!(facts.protected_objects.contains_key(&key));
 }
 
-/// The cost of the instance count, which no index holds. Release build:
+/// The cost of the instance count at the bound. Release build:
 /// `cargo test --release -p evo-storage --test service_run_archive -- --ignored --nocapture`.
 #[tokio::test]
 #[ignore = "measurement"]
 async fn the_count_at_the_instance_bound_takes() {
     let f = fixture().await;
     preset_archived(&f, MAX_ARCHIVED_SERVICE_RUNS).await;
-    let timed = async |what: &str| {
-        let mut session = f.store.session().await.unwrap();
-        let mut times = Vec::new();
-        for _ in 0..11 {
-            let start = std::time::Instant::now();
-            assert_eq!(
-                session.archived_service_run_places(&admin()).await.unwrap(),
-                0
-            );
-            times.push(start.elapsed());
-        }
-        times.sort();
-        println!("{what}: median {:?}, max {:?}", times[5], times[10]);
-    };
-    timed("count, no index").await;
-    // Only to compare: the shipped schema has no such index.
-    f.sql(
-        "CREATE INDEX measured_archive ON objects(kind) WHERE kind='artifact'
-           AND json_extract(body,'$.schema_version')='rsia.service_run_archive.v1'"
-            .into(),
-    )
-    .await;
-    let mut connection = f.connect().await;
-    for _ in 0..3 {
+    let mut session = f.store.session().await.unwrap();
+    let mut times = Vec::new();
+    for _ in 0..101 {
         let start = std::time::Instant::now();
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM objects WHERE kind='artifact'
-               AND json_extract(body,'$.schema_version')='rsia.service_run_archive.v1'",
-        )
-        .fetch_one(&mut connection)
-        .await
-        .unwrap();
-        assert_eq!(count, MAX_ARCHIVED_SERVICE_RUNS as i64);
-        println!("count, partial index: {:?}", start.elapsed());
+        assert_eq!(
+            session.archived_service_run_places(&admin()).await.unwrap(),
+            0
+        );
+        times.push(start.elapsed());
     }
+    times.sort();
+    println!("median {:?}, max {:?}", times[50], times[100]);
 }

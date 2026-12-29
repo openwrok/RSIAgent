@@ -3,6 +3,7 @@
 use super::*;
 use crate::Store;
 use crate::lifecycle::{CleanupState, LifecycleStore, TypedObjectRef};
+use crate::memory::run_archive::{ARCHIVE_PREDICATE, ARCHIVED_COUNT};
 use evo_core::capacity::CapacityItem as I;
 use evo_core::{Context, Role, hash};
 use serde_json::json;
@@ -1220,16 +1221,24 @@ async fn the_proving_events_of_a_node_set_are_read_by_node() {
     assert!(plan.iter().any(|line| line == used), "{plan:?}");
 }
 
-/// The condition of `objects_capacity_archive`, as a count writes it.
-const ARCHIVE: &str = "kind='artifact' AND \
-    json_extract(body,'$.schema_version') IS 'rsia.service_run_archive.v1'";
-
 #[tokio::test]
 async fn the_archived_run_count_is_answered_by_its_index() {
     let (_dir, store) = database().await;
     let ctx = admin("a");
-    let query =
-        format!("SELECT COUNT(*) FROM objects INDEXED BY objects_capacity_archive WHERE {ARCHIVE}");
+    let mut session = store.session().await.unwrap();
+    let ddl: String = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name=?")
+        .bind("objects_capacity_archive")
+        .fetch_one(&mut *session.tx)
+        .await
+        .unwrap();
+    drop(session);
+    assert_eq!(
+        words(&ddl),
+        words(&format!(
+            "CREATE INDEX objects_capacity_archive ON objects(namespace, id, kind, \
+             ({ARCHIVE_PREDICATE})) WHERE {ARCHIVE_PREDICATE}"
+        ))
+    );
     // None, then several in two namespaces, one of them malformed, beside rows
     // that are not archived runs.
     for expected in [0, 4] {
@@ -1248,19 +1257,20 @@ async fn the_archived_run_count_is_answered_by_its_index() {
             put(&store, &ctx, "run", "old", &archive("old")).await;
         }
         let mut session = store.session().await.unwrap();
-        let used: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(query.clone()))
+        let used: i64 = sqlx::query_scalar(ARCHIVED_COUNT)
             .fetch_one(&mut *session.tx)
             .await
             .unwrap();
         assert_eq!(used, expected);
-        let plan: Vec<String> =
-            sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")))
-                .fetch_all(&mut *session.tx)
-                .await
-                .unwrap()
-                .iter()
-                .map(|row| row.get("detail"))
-                .collect();
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {ARCHIVED_COUNT}"
+        )))
+        .fetch_all(&mut *session.tx)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
         assert_eq!(
             plan,
             ["SCAN objects USING COVERING INDEX objects_capacity_archive"],
@@ -1467,5 +1477,25 @@ async fn admitting_one_run_beside_cleaned_ones() {
                 samples[100], samples[197]
             );
         }
+    }
+}
+
+#[test]
+fn a_tombstone_of_any_revocable_kind_can_prove_a_cleanup() {
+    for (kind, known) in [
+        ("run", true),
+        ("artifact", true),
+        ("memory_record", true),
+        ("candidate", false),
+    ] {
+        let body = serde_json::json!({"id": "s",
+            "schema_version": crate::lifecycle::REVOKE_TOMBSTONE_SCHEMA,
+            "source_kind": kind, "reason": "r", "watermark_seq": 1,
+            "watermark_digest": "d", "created_at": 1});
+        assert_eq!(
+            super::tombstone(&body.to_string()).is_some(),
+            known,
+            "{kind}"
+        );
     }
 }
