@@ -14885,3 +14885,194 @@ mod serving_witness_observation_tests {
         store.close().await;
     }
 }
+
+#[cfg(test)]
+mod authentication_digest_pin_tests {
+    use super::{FormalOperatorCommand, fingerprint};
+
+    const REGISTRATION_SHAPES: &str =
+        include_str!("../tests/fixtures/registration_command_shapes_v1.jsonl");
+
+    fn variant_label(command: &FormalOperatorCommand) -> &'static str {
+        match command {
+            FormalOperatorCommand::Bootstrap => "bootstrap",
+            FormalOperatorCommand::RegisterProvider { .. } => "provider_v1",
+            FormalOperatorCommand::RegisterProviderCurrent { .. } => "provider_v2",
+            FormalOperatorCommand::RegisterProviderSource { .. } => "provider_v3",
+            FormalOperatorCommand::RegisterMeter { .. } => "meter",
+            FormalOperatorCommand::FreezeProfile { .. } => "profile_v1",
+            FormalOperatorCommand::FreezeProfileComplete { .. } => "profile_v2",
+            FormalOperatorCommand::EmptyRoot { .. } => "empty_root",
+            FormalOperatorCommand::Stage { .. } => "stage_v1",
+            FormalOperatorCommand::StageCurrent { .. } => "stage_v2",
+            FormalOperatorCommand::RegisterControl { .. } => "control_v1",
+            FormalOperatorCommand::RegisterControlCurrent { .. } => "control_v2",
+            FormalOperatorCommand::Approve { .. } => "approve",
+            FormalOperatorCommand::Canary { .. } => "canary",
+            FormalOperatorCommand::Activate { .. } => "activate",
+            FormalOperatorCommand::Rollback { .. } => "rollback",
+        }
+    }
+
+    #[test]
+    fn authentication_digest_is_frozen_for_every_command_variant() {
+        let mut commands: Vec<FormalOperatorCommand> = REGISTRATION_SHAPES
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        commands.extend([
+            FormalOperatorCommand::Bootstrap,
+            FormalOperatorCommand::Approve {
+                candidate_id: "cand-pin-v1".into(),
+                report_id: "report-pin-v1".into(),
+            },
+            FormalOperatorCommand::Canary {
+                release_id: "release-pin-v1".into(),
+            },
+            FormalOperatorCommand::Activate {
+                release_id: "release-pin-v1".into(),
+                expected_pointer_epoch: 7,
+            },
+            FormalOperatorCommand::Rollback {
+                profile_id: "profile-pin-v1".into(),
+                target_release_id: "release-pin-v0".into(),
+                expected_pointer_epoch: 8,
+                environment_digest:
+                    "1111111111111111111111111111111111111111111111111111111111111111".into(),
+            },
+        ]);
+
+        let actual: Vec<(&'static str, String)> = commands
+            .iter()
+            .map(|cmd| (variant_label(cmd), cmd.authentication_digest().unwrap()))
+            .collect();
+        // plan2:D-124 item 10: authentication_digest() values are frozen across
+        // all FormalOperatorCommand variants; changing any serialization shape
+        // or candidate-record projection breaks authentication of existing records.
+        let expected: [(&str, &str); 16] = [
+            (
+                "provider_v1",
+                "58035ff5c464177a5c2df2df49d141959047b6c0429d9df8517ac2199b032652",
+            ),
+            (
+                "provider_v2",
+                "2431339df367b36d5ee211ab690778bc498f667bdb12b2db771fa87bf831dfce",
+            ),
+            (
+                "provider_v3",
+                "6f91441d4896f270f1f54486d97594b7894fdcacaffde1a34d219cd64d070102",
+            ),
+            (
+                "meter",
+                "5914a95b773d8d4e3e37ffb55b16f2771f2f359a92cb67036102f8f329a2aa9b",
+            ),
+            (
+                "profile_v1",
+                "82085fcf0c4e01b56eb3a3116be237d8de7905d48ca9ec6b7b8e32209c65282d",
+            ),
+            (
+                "profile_v2",
+                "3ed47a6e9fe79717913b856be3b6e9ff3d9d0ee6f556541a3186692d5c289d0f",
+            ),
+            (
+                "empty_root",
+                "1c813517f063c6ba037d69a36232964b6056b3d16eaa2544f4d45c29d5c485e6",
+            ),
+            (
+                "stage_v1",
+                "5142e727436fa04dfdecad5ee539997084570f2a7e7f642b73040f9a06daa6ac",
+            ),
+            (
+                "stage_v2",
+                "e532188c944f26d0de1a278867f4b5a47a6d0dce9fa62b49399a30bedf0cfd2c",
+            ),
+            (
+                "control_v1",
+                "4f55a26aa0aec563eb2d70e61947864710e8a1d7d08c846af7a28cd3cf49fa4c",
+            ),
+            (
+                "control_v2",
+                "5501ff8b7057326d63d17dc5ff14daf9e31ded3dc55d30011dc7b04f5a7ee1ed",
+            ),
+            (
+                "bootstrap",
+                "c527ba02530fa83467aeac9c795df3ec9d152b79af495bb28e37c0c1f63c115b",
+            ),
+            (
+                "approve",
+                "bc827b97f8a03d8ee315a05946d520e7643078ff22bf5f40d0f2c8a1072fea63",
+            ),
+            (
+                "canary",
+                "e44ccd2fb0ffade2bdf78bbc252ceca9cbac82222a3882c3c9225391336061e1",
+            ),
+            (
+                "activate",
+                "29050208ccd3d9b7be26d0f96fac147075df7804f1ae3fb787e0b1843ae47aba",
+            ),
+            (
+                "rollback",
+                "5a7ace150cf98bf594a0af7fb0392ea44a0072727f0baeae1a7db8e9d6c8447f",
+            ),
+        ];
+        assert_eq!(actual.len(), expected.len());
+        for ((label, digest), (expected_label, expected_digest)) in
+            actual.iter().zip(expected.iter())
+        {
+            assert_eq!(label, expected_label);
+            assert_eq!(digest, expected_digest, "variant={label}");
+        }
+
+        // Mutating a single field changes the authentication digest.
+        assert_ne!(
+            FormalOperatorCommand::Activate {
+                release_id: "release-pin-v1".into(),
+                expected_pointer_epoch: 8,
+            }
+            .authentication_digest()
+            .unwrap(),
+            expected[14].1
+        );
+
+        // Stage and StageCurrent authenticate the canonical ReleaseCandidateRecord,
+        // independent of wire source ordering and distinct from raw command bytes.
+        for command in &commands {
+            match command {
+                FormalOperatorCommand::Stage { request } => {
+                    let mut reversed = request.clone();
+                    assert!(reversed.sources.len() >= 2);
+                    reversed.sources.reverse();
+                    let reordered = FormalOperatorCommand::Stage { request: reversed };
+                    assert_eq!(
+                        reordered.authentication_digest().unwrap(),
+                        command.authentication_digest().unwrap()
+                    );
+                    assert_ne!(
+                        command.authentication_digest().unwrap(),
+                        fingerprint(command).unwrap()
+                    );
+                }
+                FormalOperatorCommand::StageCurrent { request } => {
+                    let mut reversed = request.clone();
+                    assert!(reversed.sources.len() >= 2);
+                    reversed.sources.reverse();
+                    let reordered = FormalOperatorCommand::StageCurrent { request: reversed };
+                    assert_eq!(
+                        reordered.authentication_digest().unwrap(),
+                        command.authentication_digest().unwrap()
+                    );
+                    assert_ne!(
+                        command.authentication_digest().unwrap(),
+                        fingerprint(command).unwrap()
+                    );
+                }
+                _ => {
+                    assert_eq!(
+                        command.authentication_digest().unwrap(),
+                        fingerprint(command).unwrap()
+                    );
+                }
+            }
+        }
+    }
+}

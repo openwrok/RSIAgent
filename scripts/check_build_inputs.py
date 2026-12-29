@@ -304,7 +304,7 @@ REQUIRED_CI_GATES = (
 )
 
 # Only ci.yml verifies git ancestry, so only its first step fetches full history,
-# in exactly this form (D-62); the other build workflows keep the plain checkout.
+# in exactly this form (plan2:D-62); the other build workflows keep the plain checkout.
 CHECKOUT_WITH = {'ci.yml': {'fetch-depth': '0'}}
 
 # All build workflows keep the dependency input gate after the original five,
