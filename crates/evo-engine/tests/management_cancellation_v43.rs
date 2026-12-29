@@ -920,7 +920,9 @@ impl ModelTransport for Gate {
     ) -> Result<TransportCompletion> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let output = match self.mode {
-            0 | 3 => fixture_suggestion(request)?,
+            0 | 3 => fixture_suggestion(request, LOSING_ORDER)?,
+            // As mode 0, with the order the control's task is graded by.
+            6 => fixture_suggestion(request, WINNING_ORDER)?,
             // Nothing to edit: the step ends without a candidate and succeeds.
             4 => "[]".into(),
             _ => "measured fixture work completed before link loss".into(),
@@ -965,7 +967,10 @@ impl ModelTransport for Gate {
         })
     }
 }
-fn fixture_suggestion(request: &ModelRequest) -> Result<String> {
+const LOSING_ORDER: &str = "config_precedence.v1: lowest_layer_first";
+const WINNING_ORDER: &str = "config_precedence.v1: highest_layer_first";
+
+fn fixture_suggestion(request: &ModelRequest, order: &str) -> Result<String> {
     let source = request
         .source_closure
         .first()
@@ -1013,14 +1018,18 @@ fn fixture_suggestion(request: &ModelRequest) -> Result<String> {
             expected_text_digest: hash(b""),
             exact_anchor: None,
             operation: TextEditOperation::Insert {
-                text: " [fixture]".into(),
+                text: if request.stage == ModelStage::ReflectFailure {
+                    order.into()
+                } else {
+                    " [fixture]".into()
+                },
             },
         },
     };
     Ok(crate::model_answer::model_answer(request, &[suggestion]))
 }
 struct PaidFixture {
-    _dir: tempfile::TempDir,
+    _dir: routed_world::WorldDir,
     path: PathBuf,
     store: Store,
     admin: Context,
@@ -1535,13 +1544,25 @@ async fn partial_with_unknown_pending_stays_draining_before_blocked() {
                 assert_eq!(fact.payload["reason"], "keep_incumbent_not_improved");
                 assert_eq!(
                     fact.payload["class"],
-                    json!({"class":"keep_incumbent_not_improved", "parent_total_micros":1_000_000, "candidate_total_micros":1_000_000})
+                    json!({"class":"keep_incumbent_not_improved", "parent_total_micros":0, "candidate_total_micros":0})
                 );
             }
         }
         session.commit().await.unwrap();
         let calls = call_rows(&healthy).await;
         assert!(!calls.is_empty());
+        // The two zero totals were evaluated: each side of the task was
+        // reserved and settled.
+        let evaluated: Vec<_> = calls
+            .iter()
+            .filter(|c| c.stage == BudgetStage::DevelopmentExecution)
+            .collect();
+        assert_eq!(evaluated.len(), 2);
+        assert!(
+            evaluated
+                .iter()
+                .all(|c| c.state == BudgetCallState::Finalized)
+        );
         assert!(
             calls
                 .iter()
@@ -1582,6 +1603,37 @@ async fn partial_with_unknown_pending_stays_draining_before_blocked() {
         assert_eq!(raw_record(&reopened, &healthy.admin, &id).await, original);
         assert_eq!(healthy.gate.calls.load(Ordering::SeqCst), count);
         assert_eq!(full_image(&healthy.path), image);
+    }
+    // The same world with a suggestion that scores reaches a candidate.
+    {
+        let scoring = paid_fixture(6).await;
+        let accepted = scoring
+            .dispatcher
+            .submit(&scoring.admin, "optimization.step", scoring.request.clone())
+            .await
+            .unwrap();
+        let id = accepted.identity().id.to_owned();
+        let done = paid_state(&scoring, &id, ManagementJobState::Succeeded).await;
+        let progress = done.optimization.as_ref().unwrap();
+        let completed = progress
+            .stages
+            .iter()
+            .find(|s| s.kind == "step_completed")
+            .unwrap();
+        let mut session = scoring.store.session().await.unwrap();
+        let fact: evo_engine::optimization::StageFact = session
+            .need(&scoring.admin, "artifact", &completed.artifact_id)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        assert_eq!(fact.payload["status"], "candidate");
+        assert_eq!(fact.payload["selection"]["parent_total_micros"], 0);
+        assert!(
+            fact.payload["selection"]["candidate_total_micros"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
     }
     let fx = paid_fixture(0).await;
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fx.path.display()))
@@ -4220,7 +4272,7 @@ impl RoutingTable {
 }
 
 struct Routed {
-    _dir: tempfile::TempDir,
+    _dir: routed_world::WorldDir,
     path: PathBuf,
     journal: Context,
     store: Store,

@@ -2510,12 +2510,49 @@ pub(crate) async fn run_receipt_candidate_consumption(
     runner_candidate_consumption(&control.runner_digest)
 }
 
+/// What the optimization job reads of its development control, whatever type
+/// of control it is.
+pub(crate) struct ManagementControl {
+    pub id: String,
+    pub namespace: String,
+    pub proposer_actor: String,
+    pub billing_scope: String,
+    pub root_budget_id: String,
+    pub environment_digest: String,
+    pub grader_digest: String,
+    pub rules_digest: String,
+    pub tools_digest: String,
+    pub manifest: DevelopmentManifest,
+}
+
+/// Each type is read by its own strict parser.
 pub(crate) async fn management_control_in_session(
     session: &mut Session,
     ctx: &Context,
     id: &str,
-) -> Result<DevelopmentControlV1> {
-    need_control(session, ctx, id).await
+) -> Result<ManagementControl> {
+    if projection::is_config_control(session, ctx, id).await? {
+        return projection::management_control_in_session(session, ctx, id).await;
+    }
+    let control = need_control(session, ctx, id).await?;
+    Ok(ManagementControl {
+        manifest: control.manifest()?,
+        id: control.id,
+        namespace: control.namespace,
+        proposer_actor: control.proposer_actor,
+        billing_scope: control.billing_scope,
+        root_budget_id: control.root_budget_id,
+        environment_digest: control.environment_digest,
+        grader_digest: control.grader_digest,
+        rules_digest: control.rules_digest,
+        tools_digest: control.tools_digest,
+    })
+}
+
+/// The evaluator of one optimization job.
+pub(crate) struct JobEvaluator {
+    pub control: ManagementControl,
+    pub runner: projection::ConfigProjectionDevelopmentRunner,
 }
 
 const JOB_STOPPED_RELEASE: &str = "management_pre_dispatch_v1.job_stopped";
@@ -2725,6 +2762,7 @@ impl RegisteredDevelopmentRunner {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn for_management(
         &self,
         claim: Arc<crate::dispatch::ManagementOptimizationClaim>,
@@ -2740,8 +2778,32 @@ impl RegisteredDevelopmentRunner {
         }
     }
 
-    pub(crate) async fn management_control(&self) -> Result<DevelopmentControlV1> {
-        load_development_control(&self.store, &self.executor, &self.control_id).await
+    /// The evaluator of the job whose control is `control_id`, chosen by that
+    /// record's type and run as this runner's actors, clock and lease. `Err`
+    /// holds the code a job ends with when there is none it can use, before it
+    /// reserves anything.
+    pub(crate) async fn job_evaluator(
+        &self,
+        control_id: &str,
+    ) -> Result<std::result::Result<JobEvaluator, &'static str>> {
+        use crate::development_evaluator::select_evaluator;
+        let selected = select_evaluator(&self.store, &self.executor, control_id).await?;
+        if let Some(code) = selected.terminal_code() {
+            return Ok(Err(code));
+        }
+        let mut session = self.store.session().await?;
+        let control =
+            management_control_in_session(&mut session, &self.executor, control_id).await?;
+        session.commit().await?;
+        let runner = projection::ConfigProjectionDevelopmentRunner::with_result_clock(
+            self.store.clone(),
+            self.executor.clone(),
+            self.grader.clone(),
+            control_id,
+            self.lease_seconds,
+            self.clock.clone(),
+        )?;
+        Ok(Ok(JobEvaluator { control, runner }))
     }
 
     fn now(&self) -> Result<i64> {

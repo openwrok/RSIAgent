@@ -609,6 +609,26 @@ pub async fn load_config_projection_control(
     Ok(control.record)
 }
 
+pub(super) async fn management_control_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    id: &str,
+) -> Result<super::ManagementControl> {
+    let record = need_config_control(s, ctx, id).await?.record;
+    Ok(super::ManagementControl {
+        manifest: record.manifest()?,
+        id: record.id,
+        namespace: record.namespace,
+        proposer_actor: record.proposer_actor,
+        billing_scope: record.billing_scope,
+        root_budget_id: record.root_budget_id,
+        environment_digest: record.environment_digest,
+        grader_digest: record.grader_digest,
+        rules_digest: record.rules_digest,
+        tools_digest: record.tools_digest,
+    })
+}
+
 /// New execution wire; the original v1 receipt and its wire remain unchanged.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -760,6 +780,19 @@ struct ConfigBundles {
     practice_closure: bool,
 }
 
+/// All five skill fields empty under an authorized empty root.
+fn is_zero_skill_bundle(record: &LoadedAuthenticatedBundleRecord) -> bool {
+    let skill = &record.bundle.skill;
+    matches!(
+        record.original_parent,
+        crate::formal_authority::CurrentParentMaterial::EmptyRoot { .. }
+    ) && skill.content.is_empty()
+        && skill.applicability.is_empty()
+        && skill.counterexample.is_empty()
+        && skill.required_capabilities.is_empty()
+        && skill.dependencies.is_empty()
+}
+
 /// Whether `parent` is the zero-skill baseline of `candidate`: all five skill
 /// fields empty under the authorized empty root, with the candidate's profile,
 /// parent and safe baseline. Both records have been replayed against current
@@ -769,18 +802,25 @@ fn is_zero_skill_baseline(
     parent: &LoadedAuthenticatedBundleRecord,
     candidate: &LoadedAuthenticatedBundleRecord,
 ) -> bool {
-    let skill = &parent.bundle.skill;
-    matches!(
-        parent.original_parent,
-        crate::formal_authority::CurrentParentMaterial::EmptyRoot { .. }
-    ) && skill.content.is_empty()
-        && skill.applicability.is_empty()
-        && skill.counterexample.is_empty()
-        && skill.required_capabilities.is_empty()
-        && skill.dependencies.is_empty()
+    is_zero_skill_bundle(parent)
         && parent.bundle.profile_id == candidate.bundle.profile_id
         && parent.bundle.parent_digest == candidate.bundle.parent_digest
         && parent.bundle.baseline_digest == candidate.bundle.baseline_digest
+}
+
+/// The watermark recorded in the bundle record of `digest`, if that record is
+/// a zero-skill bundle of an empty root.
+async fn zero_skill_watermark(s: &mut Session, ctx: &Context, digest: &str) -> Result<Option<u64>> {
+    let id = format!("formal-bundle-{digest}");
+    // A record this cannot decode is left to the current reader to refuse.
+    let record = s
+        .get::<LoadedAuthenticatedBundleRecord>(ctx, "artifact", &id)
+        .await
+        .ok()
+        .flatten();
+    Ok(record
+        .filter(is_zero_skill_bundle)
+        .map(|record| record.input.revoke_watermark))
 }
 
 /// Boxed here so that no caller carries the replay future inline.
@@ -805,20 +845,46 @@ async fn replay_bundles(
     let (request_fact_id, practice_closure) =
         crate::boxed(|| require_request_fact(s, ctx, c, request)).await?;
     let mut records = Vec::with_capacity(2);
-    for digest in [
-        &request.parent_bundle_digest,
-        &request.candidate_bundle_digest,
+    for (side, digest) in [
+        (DevelopmentSide::Parent, &request.parent_bundle_digest),
+        (DevelopmentSide::Candidate, &request.candidate_bundle_digest),
     ] {
-        let record = crate::boxed(|| {
-            crate::compiler::verify_current_bundle_in_session(
-                s,
-                ctx,
-                digest,
-                &request.environment_digest,
-                request.revoke_watermark,
-            )
-        })
-        .await
+        let own_watermark = match side {
+            DevelopmentSide::Parent => {
+                crate::boxed(|| zero_skill_watermark(s, ctx, digest)).await?
+            }
+            DevelopmentSide::Candidate => None,
+        };
+        let record = match own_watermark {
+            // The zero-skill credential is written once and read as of then,
+            // whatever was revoked since.
+            Some(watermark) => {
+                crate::boxed(|| async {
+                    crate::compiler::read_current_parent_bundle_in_session(
+                        s,
+                        ctx,
+                        digest,
+                        &request.environment_digest,
+                        watermark,
+                        &mut BTreeSet::new(),
+                    )
+                    .await
+                })
+                .await
+            }
+            None => {
+                crate::boxed(|| {
+                    crate::compiler::verify_current_bundle_in_session(
+                        s,
+                        ctx,
+                        digest,
+                        &request.environment_digest,
+                        request.revoke_watermark,
+                    )
+                })
+                .await
+            }
+        }
         .map_err(|error| match error {
             Error::NotFound | Error::Invalid(_) | Error::Conflict(_) => projection_mismatch(),
             other => other,
@@ -2250,7 +2316,7 @@ impl ConfigProjectionDevelopmentRunner {
         )
     }
 
-    fn with_result_clock(
+    pub(super) fn with_result_clock(
         store: Store,
         executor: Context,
         grader: Context,
@@ -2279,9 +2345,6 @@ impl ConfigProjectionDevelopmentRunner {
         })
     }
 
-    // Only the management runtime that selects an evaluator by control type
-    // will call this outside tests.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn for_management(
         &self,
         claim: Arc<crate::dispatch::ManagementOptimizationClaim>,

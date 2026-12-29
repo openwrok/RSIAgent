@@ -1,0 +1,305 @@
+//! `optimization.step` picks its development evaluator from the type of the
+//! control it names, and compares an empty root's candidate with the zero-skill
+//! bundle (plan2:D-97, plan2:H2-11, plan2:H2-14). Loopback services; no external
+//! provider or payment. The config target runs only for a non-root process.
+#[path = "support/routed_world.rs"]
+mod routed_world;
+#[path = "support/trusted_compiler_inputs.rs"]
+mod trusted_compiler_inputs;
+
+use evo_core::{hash, now};
+use evo_engine::development::{CONTROL_KIND, storage_id};
+use evo_engine::dispatch::{
+    ManagementDispatcher, ManagementJobState, ManagementJobV2, VersionedManagementJob,
+};
+use evo_engine::optimization::{
+    ManagementOptimizationRuntime, RoutedOptimizationSettings, StageFact,
+};
+use evo_storage::sqlx;
+use routed_world::{
+    PaidWorld, ROUTED_CAP, ROUTED_SLOTS, RoutingTable, paid_runner, paid_world,
+    register_identity_control,
+};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+/// A world whose routed services answer as `<model>-<slot>`; the model's name
+/// says what its suggestions do.
+async fn world(model: &str) -> (PaidWorld, RoutingTable) {
+    let table = RoutingTable::named("n", "svc", model, &ROUTED_SLOTS, 200, 1_500_000);
+    let world = paid_world(
+        &table.price_version(),
+        ROUTED_CAP,
+        &["run-failure", "run-success"],
+    )
+    .await;
+    let mut session = world.store.session().await.unwrap();
+    for (id, registration) in &table.registrations {
+        session
+            .insert_service_registration(
+                &world.admin,
+                id,
+                &registration.registration_json,
+                &registration.registration_digest,
+                id,
+                &hash(id.as_bytes()),
+                1,
+            )
+            .await
+            .unwrap();
+    }
+    session.commit().await.unwrap();
+    (world, table)
+}
+
+async fn run(world: &PaidWorld, table: &RoutingTable) -> ManagementJobV2 {
+    let runtime = ManagementOptimizationRuntime::routed(
+        table.router(&world.store),
+        paid_runner(&world.store),
+        world.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let dispatcher = ManagementDispatcher::with_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        Some(runtime),
+    )
+    .unwrap();
+    let accepted = dispatcher
+        .submit(&world.admin, "optimization.step", world.request.clone())
+        .await
+        .unwrap();
+    let id = accepted.identity().id.to_owned();
+    let start = Instant::now();
+    let job = loop {
+        let VersionedManagementJob::V2(job) = dispatcher.status(&world.admin, &id).await.unwrap()
+        else {
+            panic!("expected a current job")
+        };
+        if !matches!(
+            job.state,
+            ManagementJobState::Queued | ManagementJobState::Running | ManagementJobState::Draining
+        ) {
+            break job;
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "{job:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    // An evaluator refusing an empty parent never reaches the job's code.
+    assert_ne!(
+        job.error_code.as_deref(),
+        Some("development_projection_mismatch")
+    );
+    job
+}
+
+fn outcome(job: &ManagementJobV2) -> (ManagementJobState, &str, Option<&str>) {
+    (job.state, job.step.as_str(), job.error_code.as_deref())
+}
+
+async fn sql(world: &PaidWorld) -> sqlx::SqlitePool {
+    sqlx::SqlitePool::connect(&format!("sqlite://{}", world.path.display()))
+        .await
+        .unwrap()
+}
+
+async fn count(world: &PaidWorld, query: &str) -> i64 {
+    let pool = sql(world).await;
+    let count = sqlx::query_scalar(sqlx::AssertSqlSafe(query.to_owned()))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    count
+}
+
+const ROWS: &str = "SELECT COUNT(*) FROM root_budget_calls";
+const DEVELOPMENT_ROWS: &str =
+    "SELECT COUNT(*) FROM root_budget_calls WHERE stage='development_execution'";
+
+fn requests(table: &RoutingTable) -> usize {
+    table.services.values().map(|service| service.count()).sum()
+}
+
+async fn completed_payload(world: &PaidWorld, job: &ManagementJobV2) -> Value {
+    let reference = job
+        .optimization
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.kind == "step_completed")
+        .unwrap();
+    let mut session = world.store.session().await.unwrap();
+    let fact: StageFact = session
+        .need(&world.admin, "artifact", &reference.artifact_id)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    fact.payload
+}
+
+/// The step evaluated both sides, and every ledger row is one of the job's.
+async fn assert_evaluated(world: &PaidWorld, job: &ManagementJobV2) {
+    assert_eq!(count(world, DEVELOPMENT_ROWS).await, 2);
+    assert_eq!(
+        count(world, ROWS).await,
+        job.optimization.as_ref().unwrap().calls.len() as i64
+    );
+}
+
+/// The job ended before anything was reserved or sent, and holds no slot.
+async fn assert_unspent(world: &PaidWorld, table: &RoutingTable, job: &ManagementJobV2) {
+    assert_eq!(count(world, ROWS).await, 0);
+    assert_eq!(requests(table), 0);
+    assert!(job.optimization.is_none());
+    let mut session = world.store.session().await.unwrap();
+    let usage = session
+        .capacity_usage_v41(now().unwrap() as u64)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    assert_eq!(usage.concurrent_dispatches, 0);
+}
+
+fn blocked(code: &str) -> (ManagementJobState, &str, Option<&str>) {
+    (ManagementJobState::Blocked, code, Some(code))
+}
+
+#[tokio::test]
+async fn a_scoring_candidate_of_the_zero_skill_parent_reaches_terminal_candidate() {
+    let (world, table) = world("scoring").await;
+    let job = run(&world, &table).await;
+    assert_eq!(
+        outcome(&job),
+        (
+            ManagementJobState::Succeeded,
+            "optimization_completed",
+            None
+        )
+    );
+    let payload = completed_payload(&world, &job).await;
+    assert_eq!(payload["status"], "candidate");
+    assert_eq!(payload["selection"]["parent_total_micros"], 0);
+    assert_eq!(payload["selection"]["candidate_total_micros"], 1_000_000);
+    // The parent is the zero-skill bundle, not the empty root's own digest.
+    assert_ne!(
+        payload["selection"]["parent_bundle_digest"],
+        world.request["compiler"]["profile"]["parent_digest"]
+    );
+    assert_evaluated(&world, &job).await;
+}
+
+#[tokio::test]
+async fn a_candidate_that_does_not_score_keeps_the_incumbent() {
+    let (world, table) = world("losing").await;
+    let job = run(&world, &table).await;
+    assert_eq!(
+        outcome(&job),
+        (
+            ManagementJobState::Blocked,
+            "optimization_completed",
+            Some("keep_incumbent_not_improved")
+        )
+    );
+    assert_evaluated(&world, &job).await;
+}
+
+/// The zero-skill credential is read as of its own watermark.
+#[tokio::test]
+async fn a_later_revoke_watermark_leaves_the_zero_skill_parent_readable() {
+    let (mut world, table) = world("scoring").await;
+    let mut session = world.store.session().await.unwrap();
+    session
+        .bump_watermark(&world.admin, &hash(b"a later, unrelated revocation"))
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    world.request["compiler"]["revoke_watermark"] = json!(2);
+    let job = run(&world, &table).await;
+    assert_eq!(
+        outcome(&job),
+        (
+            ManagementJobState::Succeeded,
+            "optimization_completed",
+            None
+        )
+    );
+    assert_evaluated(&world, &job).await;
+}
+
+#[tokio::test]
+async fn an_identity_only_control_is_blocked_before_any_reservation() {
+    let (mut world, table) = world("scoring").await;
+    let environment = world.request["compiler"]["environment_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    register_identity_control(
+        &world.store,
+        &world.admin,
+        "management",
+        "identity-development",
+        &environment,
+    )
+    .await;
+    world.request["development_control_id"] = json!("identity-development");
+    let job = run(&world, &table).await;
+    assert_eq!(outcome(&job), blocked("development_runner_identity_only"));
+    assert_unspent(&world, &table, &job).await;
+}
+
+/// A control this build has no evaluator for, whatever else its body says.
+#[tokio::test]
+async fn a_control_of_another_type_is_blocked_before_any_reservation() {
+    let (mut world, table) = world("scoring").await;
+    let id = storage_id(CONTROL_KIND, "other-development").unwrap();
+    let mut session = world.store.session().await.unwrap();
+    session
+        .put(
+            &world.admin,
+            "artifact",
+            &id,
+            world.admin.actor(),
+            &json!({
+                "schema_version": "rsia.typed_artifact_envelope.v1",
+                "id": id,
+                "record_kind": CONTROL_KIND,
+                "payload": {"schema_version": "rsia.model_projection_control.v1"},
+            }),
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    world.request["development_control_id"] = json!("other-development");
+    let job = run(&world, &table).await;
+    assert_eq!(outcome(&job), blocked("development_runner_identity_only"));
+    assert_unspent(&world, &table, &job).await;
+}
+
+#[tokio::test]
+async fn an_empty_root_without_its_credential_is_blocked_and_nothing_is_written_for_it() {
+    let (world, table) = world("scoring").await;
+    let pool = sql(&world).await;
+    let removed =
+        sqlx::query("DELETE FROM objects WHERE kind='artifact' AND id LIKE 'formal-bundle-%'")
+            .execute(&pool)
+            .await
+            .unwrap();
+    assert_eq!(removed.rows_affected(), 1);
+    pool.close().await;
+    let job = run(&world, &table).await;
+    assert_eq!(outcome(&job), blocked("zero_skill_bundle_missing"));
+    assert_unspent(&world, &table, &job).await;
+    let credentials = count(
+        &world,
+        "SELECT COUNT(*) FROM objects WHERE id LIKE 'formal-bundle-%'",
+    )
+    .await;
+    assert_eq!(credentials, 0);
+}

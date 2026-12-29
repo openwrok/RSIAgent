@@ -783,6 +783,7 @@ mod ledger_mismatch {
 const RECORD_TOO_LARGE_CODE: &str = "management_record_too_large";
 const LEDGER_MISSING_CODE: &str = "ledger_call_missing";
 const FOREIGN_LEDGER_CODE: &str = "foreign_ledger_call";
+const ZERO_SKILL_MISSING_CODE: &str = "zero_skill_bundle_missing";
 
 impl ManagementDispatcher {
     pub fn new(store: Store, trusted_contexts: Vec<Context>) -> Result<Self> {
@@ -2097,6 +2098,8 @@ fn protected_diagnostic_code(code: &str) -> bool {
             | "blocked_partial_commit"
             | "management_worker_exited"
             | "optimization_backend_unconfigured"
+            | "development_runner_identity_only"
+            | ZERO_SKILL_MISSING_CODE
             | "routing_service_code_changed"
             | SOURCE_REVOKED_CODE
             | RECORD_TOO_LARGE_CODE
@@ -3173,13 +3176,30 @@ async fn run_optimization_management(
         _ => None,
     };
     let Some(runtime) = runtime else {
-        job.state = ManagementJobState::Blocked;
-        job.step = "optimization_backend_unconfigured".into();
-        job.error_code = Some("optimization_backend_unconfigured".into());
+        block_optimization(job, "optimization_backend_unconfigured");
         return Ok(());
     };
-    let (inputs, budget) =
-        crate::boxed(|| runtime.resolve_inputs(ctx, store, &job.id, &request)).await?;
+    // The route is judged first: it needs nothing beyond the job and its policy.
+    // Each refusal below precedes the first reservation.
+    let evaluator =
+        match crate::boxed(|| runtime.job_evaluator(&request.development_control_id)).await? {
+            Ok(evaluator) => evaluator,
+            Err(code) => {
+                block_optimization(job, code);
+                return Ok(());
+            }
+        };
+    let (inputs, budget) = match crate::boxed(|| {
+        runtime.resolve_inputs(ctx, store, &job.id, &request, &evaluator.control)
+    })
+    .await
+    {
+        Err(Error::Conflict(code)) if code == ZERO_SKILL_MISSING_CODE => {
+            block_optimization(job, ZERO_SKILL_MISSING_CODE);
+            return Ok(());
+        }
+        resolved => resolved?,
+    };
     let claim = Arc::new(ManagementOptimizationClaim {
         caller: ctx.clone(),
         job: job.clone(),
@@ -3190,7 +3210,8 @@ async fn run_optimization_management(
         routing_policy_digest: runtime.routing_policy_digest().map(str::to_owned),
         routing_model_digest: runtime.routing_model_digest().map(str::to_owned),
     });
-    let (completed, compiled) = crate::boxed(|| runtime.run_claimed(store, claim, &inputs)).await?;
+    let (completed, compiled) =
+        crate::boxed(|| runtime.run_claimed(store, claim, &inputs, &evaluator)).await?;
     let outcome = optimization_terminal_outcome(&completed, &compiled)?;
     job.state = outcome.state;
     job.step = outcome.step;
@@ -3198,6 +3219,25 @@ async fn run_optimization_management(
     job.error_code = outcome.error_code;
 
     Ok(())
+}
+
+/// A step that ends here has reserved and sent nothing.
+fn block_optimization(job: &mut ManagementJobV2, code: &str) {
+    job.state = ManagementJobState::Blocked;
+    job.step = code.into();
+    job.error_code = Some(code.into());
+}
+
+/// Whether `job` ended as [`block_optimization`] ends it.
+fn blocked_before_reservation(job: &ManagementJobV2) -> bool {
+    job.state == ManagementJobState::Blocked
+        && matches!(
+            job.step.as_str(),
+            "optimization_backend_unconfigured"
+                | "development_runner_identity_only"
+                | ZERO_SKILL_MISSING_CODE
+        )
+        && job.error_code.as_deref() == Some(job.step.as_str())
 }
 
 fn execution_outcome(mut job: ManagementJobV2, result: Result<()>) -> Result<JobOutcome> {
@@ -6040,9 +6080,7 @@ async fn optimization_live_accounting_in_session(
                 && job.generation == 0
                 && job.lease_token.is_none()
                 && job.step == "cancelled_before_claim")
-            || (job.state == ManagementJobState::Blocked
-                && job.step == "optimization_backend_unconfigured"
-                && job.error_code.as_deref() == Some("optimization_backend_unconfigured"));
+            || blocked_before_reservation(job);
         return Ok(before.then(|| OptimizationAccounting {
             known_none: true,
             ..unregistered_accounting(rows)
