@@ -17,7 +17,7 @@ use evo_core::prepare_contract::{CompletePrepareOperation, PrepareOperation};
 use evo_core::{
     ArtifactKind, Candidate, CandidateState, Context, EntityKind, Error, Feedback, FeedbackRecord,
     Improvement, Inspect, Job, Prepared, Proposal, Receipt, Release, Result, Role, Run, Skill,
-    Validate, fingerprint, hash, identifier, now,
+    Validate, fingerprint, hash, identifier,
 };
 use evo_storage::{Session, Store};
 use serde::Serialize;
@@ -241,7 +241,7 @@ impl HostService {
             capabilities: request.capabilities.clone(),
             status: "prepared".into(),
             source: "trusted_host_snapshot".into(),
-            created_at: now()?,
+            created_at: self.store.now()?,
         };
         let skills = self.projection_skills(&snapshot).await?;
         let mut limitations = vec!["model_transport_disabled".into()];
@@ -521,7 +521,7 @@ impl HostService {
             improver_version: "unavailable".into(),
             evaluation_id: None,
             approved_by: None,
-            created_at: now()?,
+            created_at: session.now()?,
         };
         session
             .put(caller, "candidate", &id, caller.actor(), &candidate)
@@ -1206,7 +1206,7 @@ mod tool_only_service_controls {
     use super::*;
     use crate::release_store::{AppliedRequestMaterial, RunApplicationSnapshotV2};
     use evo_core::contract::{HostCapabilities, RunProjection, SystemSnapshot};
-    use evo_core::{ArtifactKind, Outcome};
+    use evo_core::{ArtifactKind, Outcome, now};
 
     struct Component {
         _dir: tempfile::TempDir,

@@ -5,6 +5,7 @@ use crate::{Error, Result, canonical_fingerprint};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv6Addr;
 
 pub const POLICY_SCHEMA: &str = "rsia.model_routing_policy.v1";
 pub const MAX_POLICY_BYTES: usize = 16 * 1024;
@@ -299,10 +300,13 @@ fn bindable(facts: &ServiceFacts) -> bool {
 }
 
 /// Whether an allowed endpoint is plain loopback `http`: `http` to the literal
-/// `127.0.0.1` or `[::1]` with a port (`true`), or `https` (`false`). `None` for
-/// anything else, and for user information, a query or a fragment.
+/// `127.0.0.1` or `[::1]` with a port (`true`), or `https` (`false`). The host
+/// is a name of ASCII letters, digits, `-` and `.`, or a bracketed IPv6
+/// address; a port is 1 to 65535 and only `https` may omit it. `None` for
+/// anything else, including user information, a query, a fragment, and
+/// whitespace or a control character anywhere.
 fn plain_loopback(endpoint: &str) -> Option<bool> {
-    if endpoint.contains(['?', '#']) {
+    if endpoint.contains(|c: char| matches!(c, '?' | '#') || c.is_whitespace() || c.is_control()) {
         return None;
     }
     let (rest, plain) = match endpoint.split_once("://") {
@@ -311,16 +315,37 @@ fn plain_loopback(endpoint: &str) -> Option<bool> {
         _ => return None,
     };
     let authority = rest.split('/').next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(bracketed) => {
+            let (address, after) = bracketed.split_once(']')?;
+            address.parse::<Ipv6Addr>().ok()?;
+            let port = match after {
+                "" => None,
+                _ => Some(after.strip_prefix(':')?),
+            };
+            (&authority[..authority.len() - after.len()], port)
+        }
+        None => {
+            let (host, port) = match authority.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            };
+            let named = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.');
+            if host.is_empty() || !host.bytes().all(named) {
+                return None;
+            }
+            (host, port)
+        }
+    };
+    if port.is_some_and(|port| {
+        !port.bytes().all(|b| b.is_ascii_digit()) || !port.parse::<u16>().is_ok_and(|n| n > 0)
+    }) {
         return None;
     }
-    let allowed = !plain
-        || ["127.0.0.1:", "[::1]:"].iter().any(|host| {
-            authority.strip_prefix(host).is_some_and(|port| {
-                port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
-            })
-        });
-    allowed.then_some(plain)
+    if plain && (port.is_none() || !["127.0.0.1", "[::1]"].contains(&host)) {
+        return None;
+    }
+    Some(plain)
 }
 
 #[derive(Serialize)]
@@ -818,6 +843,68 @@ mod tests {
                 Err(PolicyRejection::ServiceInvalid),
                 "{endpoint} {kind}"
             );
+        }
+    }
+
+    #[test]
+    fn an_endpoint_needs_a_well_formed_host_and_port() {
+        let judged = |endpoint: &str, kind: &str| {
+            let mut f = facts();
+            f.endpoint = endpoint.into();
+            f.credential_kind = kind.into();
+            check(f, "vendor_default_v1")
+        };
+        for endpoint in [
+            "https://:443",
+            "https://[",
+            "https://[::1",
+            "https://[zz]:443",
+            "https://[127.0.0.1]",
+            "https://[::1]x",
+            "https://[::1]:",
+            "https://a b",
+            "https://exa\nmple.com",
+            "https://example.com/a b",
+            "https://example.com/a\nb",
+            "https://example.com/\u{7f}",
+            "https://example.com/\u{3000}",
+            "https://exa_mple.com",
+            "https://a\\b",
+            "https://example.com:abc",
+            "https://example.com:+443",
+            "https://:99999",
+            "https://example.com:99999",
+            "https://example.com:0",
+            "https://example.com:",
+        ] {
+            assert_eq!(
+                judged(endpoint, "console_api_key"),
+                Err(PolicyRejection::ServiceInvalid),
+                "{endpoint:?}"
+            );
+        }
+        for endpoint in ["http://127.0.0.1:0", "http://[::1]:0", "http://[::1]"] {
+            assert_eq!(
+                judged(endpoint, "local_loopback"),
+                Err(PolicyRejection::ServiceInvalid),
+                "{endpoint:?}"
+            );
+        }
+        for (endpoint, kind) in [
+            (
+                "https://api.example.com/v1/chat/completions",
+                "console_api_key",
+            ),
+            (
+                "http://127.0.0.1:8080/v1/chat/completions",
+                "local_loopback",
+            ),
+            ("https://example.com", "console_api_key"),
+            ("https://example.com:443/v1", "console_api_key"),
+            ("https://[::1]:8443/x", "console_api_key"),
+            ("http://[::1]:1/v1", "local_loopback"),
+        ] {
+            assert_eq!(judged(endpoint, kind), Ok(()), "{endpoint}");
         }
     }
 

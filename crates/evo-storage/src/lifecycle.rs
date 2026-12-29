@@ -244,7 +244,7 @@ impl BackupPreparation {
         if std::fs::symlink_metadata(&destination).is_ok() {
             return Err(Error::Conflict("backup destination already exists".into()));
         }
-        evo_core::now()?;
+        self.store.now()?;
         let temporary_name = format!(".{}.tmp-{}", self.name.as_str(), uuid::Uuid::new_v4());
         let temp = parent.join(&temporary_name);
         create_backup_dir(&temp)?;
@@ -507,7 +507,7 @@ impl PreparingBackup {
             blobs,
             migrations,
             watermarks,
-            created_at: evo_core::now()?,
+            created_at: self.store.now()?,
         };
         let raw = serde_json::to_string_pretty(&manifest).map_err(internal)?;
         write_backup_member(&self.temp.join("backup-manifest.json"), raw.as_bytes()).await?;
