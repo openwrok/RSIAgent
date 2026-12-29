@@ -16,7 +16,6 @@ These can lose data, or block an instance, a namespace or a rollback for good.
 - **Do not issue evaluation tickets you cannot run.** A ticket is the permission to run one evaluation on protected test tasks, and issuing it uses them up. See [What can be evaluated](#what-can-be-evaluated).
 - **Keep the old authority program while you may need to roll back.** A new build cannot roll back releases approved under the old one. See [Registrations and builds](#registrations-and-builds).
 - **Do not activate a release under the `profile_id` `default` in a namespace that `rsia serve` or `rsia mcp` uses.** If the release was registered in the current formats, these programs then refuse every new `evo_prepare` call in that namespace, and no command takes the activation back. See [Delivering a release](#delivering-a-release).
-- **Do not configure two `host` entries with different `host_class` values in one identities file until host scoping is implemented, because one host can read run snapshots belonging to agents of another `host_class`.**
 
 ## Who is affected
 
