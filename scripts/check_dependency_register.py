@@ -21,7 +21,7 @@ import tomllib
 import zlib
 
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
-MEMBERS = ("apps/rsia", "crates/evo-bridge", "crates/evo-core", "crates/evo-engine", "crates/evo-http", "crates/evo-mcp", "crates/evo-mcp-schema", "crates/evo-storage", "crates/rsia-checkpoint")
+MEMBERS = ("apps/rsia", "apps/rsia-bench", "crates/evo-bridge", "crates/evo-core", "crates/evo-engine", "crates/evo-http", "crates/evo-mcp", "crates/evo-mcp-schema", "crates/evo-storage", "crates/rsia-checkpoint")
 MANIFESTS = ("Cargo.toml",) + tuple(member + "/Cargo.toml" for member in MEMBERS)
 REGISTER_SCHEMA = "rsia.dependency_register.v1"
 INVENTORY_SCHEMA = "rsia.dependency_license_inventory.v1"
@@ -229,7 +229,7 @@ def graph(root: Path) -> tuple[dict, list[dict], list[dict], list[dict]]:
     manifests = {name: toml_file(root, name) for name in MANIFESTS}
     workspace = manifests["Cargo.toml"][0].get("workspace", {})
     if not isinstance(workspace, dict) or sorted(workspace.get("members", [])) != list(MEMBERS):
-        refuse("EDGE_COVERAGE", "requires the exact nine workspace members")
+        refuse("EDGE_COVERAGE", "requires the exact ten workspace members")
     shared = workspace.get("dependencies", {})
     if not isinstance(shared, dict):
         refuse("SCHEMA", "workspace dependencies must be a table")
@@ -267,7 +267,7 @@ def graph(root: Path) -> tuple[dict, list[dict], list[dict], list[dict]]:
         member_info[member] = row
     local_keys = {identity(row) for row in member_info.values()}
     if local_keys != {key for key in locked if not key[2]}:
-        refuse("IDENTITY", "local lock package coverage differs from nine workspace members")
+        refuse("IDENTITY", "local lock package coverage differs from ten workspace members")
     edges = []
     used_shared = set()
     for member in MEMBERS:
