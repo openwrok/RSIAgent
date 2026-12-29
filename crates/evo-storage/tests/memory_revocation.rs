@@ -391,6 +391,60 @@ async fn another_namespace_neither_revokes_nor_collides_with_the_record() {
         .unwrap();
 }
 
+/// A row under an id the product never writes.
+async fn foreign_form_record(f: &Fixture, of: &str, id: &str, state: &str) {
+    let mut connection = connect(f).await;
+    sqlx::query(
+        "INSERT INTO memory_records(record_id,bank_id,lineage_id,signal_sha256,scope_id,kind,state,narrative_summary,content_sha256,run_id,commit_seq,ended_seq,created_at_ms)
+         SELECT ?,bank_id,'lin_'||?,signal_sha256,scope_id,kind,?,narrative_summary,content_sha256,run_id,(SELECT MAX(commit_seq)+1 FROM memory_records),CASE WHEN ?='active' THEN NULL ELSE (SELECT MAX(commit_seq)+2 FROM memory_records) END,created_at_ms
+         FROM memory_records WHERE record_id=?",
+    )
+    .bind(id)
+    .bind(id)
+    .bind(state)
+    .bind(state)
+    .bind(of)
+    .execute(&mut connection)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_record_id_of_another_form_is_no_source_but_is_still_judged() {
+    let f = fixture().await;
+    let real = record(&f, "i1", "one").await;
+    let upper = format!("rec_{}", "A".repeat(32));
+    for (other, state) in [
+        ("record-1", "active"),
+        ("rec_short", "revoked"),
+        (upper.as_str(), "active"),
+    ] {
+        foreign_form_record(&f, &real, other, state).await;
+        let before = counts(&f).await;
+        let refused = revoke(&f, "n", "memory_record", other).await;
+        assert!(matches!(refused, Err(Error::NotFound)), "{refused:?}");
+        assert_eq!(counts(&f).await, before);
+        // No registered source, so no collision either.
+        put(&f, "run", other, &trusted_run(other)).await;
+        assert!(live(&f).await, "{other}");
+    }
+    let revoked = finding("rec_short", RevocationCause::Redacted);
+    assert_eq!(upstream(&f, "memory_record", "rec_short").await, revoked);
+    put(
+        &f,
+        "tombstone",
+        "record-1",
+        &json!({"id": "record-1", "schema_version": "rsia.revoke_tombstone.v1",
+            "source_kind": "memory_record", "reason": "fixture", "watermark_seq": 1,
+            "watermark_digest": hash(b"watermark"), "created_at": 1}),
+    )
+    .await;
+    assert_eq!(
+        upstream(&f, "memory_record", "record-1").await,
+        finding("record-1", RevocationCause::Revoked)
+    );
+}
+
 #[tokio::test]
 async fn a_tombstone_of_a_record_is_named_to_a_request_for_the_other_kind() {
     let f = fixture().await;

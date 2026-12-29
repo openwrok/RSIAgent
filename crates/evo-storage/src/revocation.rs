@@ -5,6 +5,7 @@ use crate::lifecycle::{
     REVOKE_TOMBSTONE_SCHEMA, RevokeTombstone, TypedObjectRef, parse_strict_json,
     registered_import_source, valid_native_trace_authority,
 };
+use crate::memory::ids::is_record_id;
 use crate::{REDACTED_SCHEMA, Session, internal, upstream_rows_in_tx};
 use evo_core::evidence::RevocableSourceKind;
 use evo_core::{Context, Error, Result, identifier, text};
@@ -143,12 +144,16 @@ async fn valid_service_run_source(
     .map_err(internal)
 }
 
-/// A memory record is registered when its bank belongs to the namespace.
+/// A memory record is registered when its id has the derived form and its bank
+/// belongs to the namespace.
 pub(crate) async fn registered_memory_record_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     namespace: &str,
     id: &str,
 ) -> Result<bool> {
+    if !is_record_id(id) {
+        return Ok(false);
+    }
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM memory_records m JOIN memory_banks b ON b.bank_id=m.bank_id
            WHERE m.record_id=? AND b.namespace=?)",
@@ -197,11 +202,14 @@ pub(crate) async fn registered_source_in_tx(
     })
 }
 
-// The cross joins fix the outer side: the runs and artifacts of one namespace.
-// `memory_records` can be large and is only looked up by its primary key.
+// The cross joins fix the outer side: the runs and artifacts of one namespace
+// whose id starts like a record id ('`' is the character after '_'), a range of
+// the primary key. `memory_records` can be large and is only looked up by its
+// primary key.
 const MEMORY_RECORD_ID_CANDIDATES: &str = "SELECT o.id FROM objects o
      CROSS JOIN memory_records m ON m.record_id=o.id
-     WHERE o.namespace=? AND o.kind IN ('run','artifact') ORDER BY o.id";
+     WHERE o.namespace=? AND o.kind IN ('run','artifact')
+       AND o.id>='rec_' AND o.id<'rec`' ORDER BY o.id";
 
 /// The id of a stored pair of registered sources of two kinds (a trusted run, a
 /// source artifact, a memory record) that share one tombstone key. Only such a
@@ -444,6 +452,7 @@ mod tests {
         .collect();
         println!("{plan:?}");
         assert!(plan[0].starts_with("SEARCH o "), "{plan:?}");
+        assert!(plan[0].contains("id>? AND id<?"), "{plan:?}");
         assert!(
             plan.iter()
                 .any(|step| step.starts_with("SEARCH m ") && step.contains("(record_id=?)")),
