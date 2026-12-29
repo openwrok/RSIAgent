@@ -246,6 +246,21 @@ fn wrapper_boundaries() {
 }
 
 #[test]
+fn residuals_in_two_fields_give_the_event_one_gap() {
+    let got = strip_event(
+        3,
+        &[
+            (EchoField::Content, "a<rsia_notice> b"),
+            (EchoField::Command, "c</rsia_notice> d"),
+        ],
+    );
+    // Every residual has its span; the gap names the event, not the field.
+    let spans: Vec<_> = got.spans.iter().map(|s| (s.field, s.offset)).collect();
+    assert_eq!(spans, [(EchoField::Command, 1), (EchoField::Content, 1)]);
+    assert_eq!(got.gap_reasons, ["echo_residual:3"]);
+}
+
+#[test]
 fn a_residual_right_after_a_wrapper_starts_behind_it() {
     let first = wrapper("rsia_notice", "\nx\n");
     let got = one(&format!("a{first}<rsia_notice> b"));
