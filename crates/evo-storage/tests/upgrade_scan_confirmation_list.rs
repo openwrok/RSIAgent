@@ -1,0 +1,1594 @@
+use evo_core::contract::{MODEL_TOOLS, TOOL_SOURCE_SCHEMA, ToolSourceV1};
+use evo_core::model_protocol::registered_chat_wire_v1_tool_source;
+use evo_core::{canonical_fingerprint, fingerprint, hash};
+use evo_storage::upgrade_scan::{
+    PHASE1_JSON_COLUMN_AUDIT, UpgradeConfirmationItem, UpgradeScanOptions,
+    confirmation_list_digest, scan_upgrade_directory_at, scan_upgrade_directory_with_options,
+};
+use serde_json::{Value, json};
+use sqlx::{ConnectOptions, Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+const FIXED_NOW_MS: i64 = 1_760_000_000_000;
+const FIXED_TS_S: i64 = 1_759_000_000;
+
+struct Phase1Fixture {
+    dir: TempDir,
+}
+
+impl Phase1Fixture {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod dir");
+        }
+        let db_path = dir.path().join("rsia.sqlite3");
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .expect("create phase1 db");
+        sqlx::query("PRAGMA journal_mode = WAL;")
+            .execute(&mut conn)
+            .await
+            .expect("wal");
+        sqlx::query("PRAGMA foreign_keys = ON;")
+            .execute(&mut conn)
+            .await
+            .expect("fk");
+
+        let migrator = sqlx::migrate!("./migrations");
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+                version BIGINT PRIMARY KEY,
+                description TEXT NOT NULL,
+                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                success BOOLEAN NOT NULL,
+                checksum BLOB NOT NULL,
+                execution_time BIGINT NOT NULL
+            );",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("create _sqlx_migrations");
+
+        for migration in migrator.iter().filter(|m| m.version <= 8) {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(migration.sql.as_ref().to_owned()))
+                .execute(&mut conn)
+                .await
+                .unwrap_or_else(|e| panic!("apply migration {}: {e}", migration.version));
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations(version, description, success, checksum, execution_time)
+                 VALUES(?, ?, 1, ?, 1)",
+            )
+            .bind(migration.version)
+            .bind(migration.description.as_ref())
+            .bind(migration.checksum.as_ref())
+            .execute(&mut conn)
+            .await
+            .expect("record migration");
+        }
+
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
+            .execute(&mut conn)
+            .await
+            .expect("checkpoint");
+        conn.close().await.expect("close");
+        let _ = fs::remove_file(dir.path().join("rsia.sqlite3-wal"));
+        let _ = fs::remove_file(dir.path().join("rsia.sqlite3-shm"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).expect("chmod db");
+        }
+        Self { dir }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn db_path(&self) -> PathBuf {
+        self.dir.path().join("rsia.sqlite3")
+    }
+
+    async fn open_rw(&self) -> SqliteConnection {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(self.db_path())
+            .create_if_missing(false)
+            .connect()
+            .await
+            .expect("open rw");
+        sqlx::query("PRAGMA foreign_keys = ON;")
+            .execute(&mut conn)
+            .await
+            .expect("fk");
+        conn
+    }
+
+    async fn close_clean(&self, mut conn: SqliteConnection) {
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
+            .execute(&mut conn)
+            .await
+            .expect("checkpoint");
+        conn.close().await.expect("close");
+        let _ = fs::remove_file(self.dir.path().join("rsia.sqlite3-wal"));
+        let _ = fs::remove_file(self.dir.path().join("rsia.sqlite3-shm"));
+    }
+
+    async fn insert_watermark(
+        &self,
+        conn: &mut SqliteConnection,
+        ns: &str,
+        seq: i64,
+        digest: &str,
+    ) {
+        sqlx::query("INSERT INTO revoke_watermark(namespace, seq, digest) VALUES(?, ?, ?)")
+            .bind(ns)
+            .bind(seq)
+            .bind(digest)
+            .execute(&mut *conn)
+            .await
+            .expect("insert watermark");
+    }
+
+    async fn insert_object(
+        &self,
+        conn: &mut SqliteConnection,
+        ns: &str,
+        kind: &str,
+        id: &str,
+        body: &Value,
+    ) {
+        let text = serde_json::to_string(body).expect("json");
+        sqlx::query(
+            "INSERT INTO objects(namespace, kind, id, owner, body) VALUES(?, ?, ?, 'admin', ?)",
+        )
+        .bind(ns)
+        .bind(kind)
+        .bind(id)
+        .bind(text)
+        .execute(&mut *conn)
+        .await
+        .expect("insert object");
+    }
+
+    async fn insert_idempotency(
+        &self,
+        conn: &mut SqliteConnection,
+        ns: &str,
+        actor: &str,
+        operation: &str,
+        request_key: &str,
+        response: &Value,
+    ) {
+        let text = serde_json::to_string(response).expect("json");
+        sqlx::query(
+            "INSERT INTO idempotency(namespace, actor, operation, request_key, payload_hash, subject_id, response, redacted)
+             VALUES(?, ?, ?, ?, ?, 'subj-1', ?, 0)",
+        )
+        .bind(ns)
+        .bind(actor)
+        .bind(operation)
+        .bind(request_key)
+        .bind("a".repeat(64))
+        .bind(text)
+        .execute(&mut *conn)
+        .await
+        .expect("insert idempotency");
+    }
+}
+
+fn directory_snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for entry in fs::read_dir(dir).expect("read_dir") {
+        let entry = entry.expect("entry");
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_file() {
+            out.insert(name, fs::read(&path).expect("read file"));
+        }
+    }
+    out
+}
+
+fn e05_id(record_kind: &str, logical_id: &str) -> String {
+    format!(
+        "e05-{}",
+        fingerprint(&(record_kind, logical_id)).expect("fingerprint")
+    )
+}
+
+fn envelope(record_kind: &str, logical_id: &str, payload: Value) -> (String, Value) {
+    let id = e05_id(record_kind, logical_id);
+    let body = json!({
+        "schema_version": "rsia.typed_artifact_envelope.v1",
+        "id": id,
+        "record_kind": record_kind,
+        "payload": payload,
+    });
+    (id, body)
+}
+
+fn sample_ticket(
+    schema_version: &str,
+    ticket_id: &str,
+    lifecycle: &str,
+    candidate_id: &str,
+    bundle_digest: &str,
+    nodes: Option<Value>,
+) -> (String, Value) {
+    let mut payload = json!({
+        "schema_version": schema_version,
+        "id": ticket_id,
+        "lifecycle": lifecycle,
+        "candidate_digest": candidate_id,
+        "candidate_bundle_digest": bundle_digest,
+        "issued_at_unix_seconds": FIXED_TS_S,
+    });
+    if let Some(nodes) = nodes {
+        payload["candidate_dependency_binding"] = json!({
+            "schema_version": "rsia.formal_candidate_dependency_binding.v1",
+            "candidate_id": candidate_id,
+            "nodes": nodes,
+        });
+    } else {
+        payload["candidate_dependency_binding"] = json!({
+            "schema_version": "rsia.formal_candidate_dependency_binding.v1",
+            "candidate_id": candidate_id,
+            "nodes": [],
+        });
+    }
+    envelope("evaluation_ticket_v2", ticket_id, payload)
+}
+
+fn sample_formal_report_v3(
+    ticket_id: &str,
+    variant: &str,
+    verdict: &str,
+    bundle_digest: &str,
+    stored_nodes: Option<Value>,
+) -> (String, Value) {
+    let mut result = match variant {
+        "complete_batch" => json!({
+            "variant": "complete_batch",
+            "evidence_scope": "registered_external_host",
+            "cost_evidence_scope": "fixture",
+            "ticket_id": ticket_id,
+            "ticket_digest": "b".repeat(64),
+            "manifest_digest": "c".repeat(64),
+            "candidate_bundle_digest": bundle_digest,
+            "baseline_bundle_digest": "d".repeat(64),
+            "environment_digest": "e".repeat(64),
+            "verdict": verdict,
+            "report": {},
+            "anchor_evidence_digest": "f".repeat(64),
+            "resource_evidence_digest": "1".repeat(64),
+        }),
+        "early_stopped" => json!({
+            "variant": "early_stopped",
+            "evidence_scope": "registered_external_host",
+            "ticket_id": ticket_id,
+            "ticket_digest": "b".repeat(64),
+            "certificate": {},
+        }),
+        _ => json!({
+            "variant": "invalid",
+            "evidence_scope": "registered_external_host",
+            "ticket_id": ticket_id,
+            "ticket_digest": "b".repeat(64),
+            "reasons": ["cancelled"],
+        }),
+    };
+    if let Some(nodes) = stored_nodes {
+        result["stored_dependency_binding"] = json!({
+            "schema_version": "rsia.formal_stored_dependency_binding.v1",
+            "ticket_id": ticket_id,
+            "nodes": nodes,
+        });
+    }
+    envelope(
+        "formal_evaluation_v2",
+        ticket_id,
+        json!({
+            "schema_version": "rsia.formal_evaluation.v3",
+            "decision_version": "rsia.fixed_sample_regression.v1",
+            "result": result,
+        }),
+    )
+}
+
+fn sample_formal_report_legacy(ticket_id: &str, bundle_digest: &str) -> (String, Value) {
+    envelope(
+        "formal_evaluation_v2",
+        ticket_id,
+        json!({
+            "variant": "complete_batch",
+            "evidence_scope": "registered_external_host",
+            "cost_evidence_scope": "fixture",
+            "ticket_id": ticket_id,
+            "ticket_digest": "b".repeat(64),
+            "manifest_digest": "c".repeat(64),
+            "candidate_bundle_digest": bundle_digest,
+            "baseline_bundle_digest": "d".repeat(64),
+            "environment_digest": "e".repeat(64),
+            "verdict": "noninferior",
+            "report": {},
+            "anchor_evidence_digest": "f".repeat(64),
+            "resource_evidence_digest": "1".repeat(64),
+        }),
+    )
+}
+
+fn http_tool_source(prepare_schema_tag: &str) -> ToolSourceV1 {
+    let paths = [
+        "/v1/tools/prepare",
+        "/v1/tools/feedback",
+        "/v1/tools/propose",
+        "/v1/tools/inspect",
+    ];
+    let definitions = MODEL_TOOLS
+        .into_iter()
+        .zip(paths)
+        .map(|(name, path)| {
+            let schema = if name == "evo_prepare" {
+                json!({"type": "object", "title": prepare_schema_tag})
+            } else {
+                json!({"type": "object", "title": name})
+            };
+            json!({"name": name, "path": path, "method": "POST", "input_schema": schema})
+        })
+        .collect();
+    ToolSourceV1 {
+        schema_version: TOOL_SOURCE_SCHEMA.into(),
+        domain: "http_protocol".into(),
+        producer_id: "evo-http.typed_routes".into(),
+        producer_version: "rsia.http_typed_routes.v1".into(),
+        definitions,
+    }
+}
+
+fn mcp_tool_source(prepare_description: &str) -> ToolSourceV1 {
+    let definitions = MODEL_TOOLS
+        .into_iter()
+        .map(|name| {
+            let desc = if name == "evo_prepare" {
+                prepare_description
+            } else {
+                name
+            };
+            json!({"name": name, "description": desc, "inputSchema": {"type": "object"}})
+        })
+        .collect();
+    ToolSourceV1 {
+        schema_version: TOOL_SOURCE_SCHEMA.into(),
+        domain: "mcp_protocol".into(),
+        producer_id: "rmcp.ToolRouter.list_all".into(),
+        producer_version: "rmcp-3.9.0".into(),
+        definitions,
+    }
+}
+
+#[tokio::test]
+async fn category6_null_watermark_scans_objects_and_idempotency_recursively_and_audits_all_columns()
+{
+    let fix = Phase1Fixture::new().await;
+    let mut conn = fix.open_rw().await;
+
+    // Missing-watermark namespace: positive triggers in objects.body
+    fix.insert_object(
+        &mut conn,
+        "ns_null",
+        "artifact",
+        "obj-top",
+        &json!({"watermark": null, "ok": true}),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_null",
+        "artifact",
+        "obj-deep",
+        &json!({"a": {"b": [{"revoke_watermark": null}]}}),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_null",
+        "artifact",
+        "obj-embedded-str",
+        &json!({"raw": "{\"inner\":{\"watermark\":null}}"}),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_null",
+        "artifact",
+        "obj-double-str",
+        &json!({"raw": "\"{\\\"revoke_watermark\\\":null}\""}),
+    )
+    .await;
+    // Missing-watermark namespace: negative controls in objects.body
+    fix.insert_object(
+        &mut conn,
+        "ns_null",
+        "artifact",
+        "obj-non-null",
+        &json!({
+            "watermark": 0,
+            "revoke_watermark": [0, "0".repeat(64)],
+            "as_string_null": {"watermark": "null"},
+            "other_watermark": null,
+            "plain_str": "not json {watermark: null}"
+        }),
+    )
+    .await;
+
+    // Missing-watermark namespace: positive & negative triggers in idempotency.response
+    fix.insert_idempotency(
+        &mut conn,
+        "ns_null",
+        "admin-a",
+        "op.one",
+        "rk-1",
+        &json!({"revoke_watermark": null}),
+    )
+    .await;
+    fix.insert_idempotency(
+        &mut conn,
+        "ns_null",
+        "admin-a",
+        "op.two",
+        "rk-2",
+        &json!({"envelope": "{\"nested\":{\"watermark\":null}}"}),
+    )
+    .await;
+    fix.insert_idempotency(
+        &mut conn,
+        "ns_null",
+        "admin-a",
+        "op.clean",
+        "rk-3",
+        &json!({"watermark": 0, "revoke_watermark": 1}),
+    )
+    .await;
+
+    // Existing-watermark namespace: null watermark must NOT trigger Category 6
+    fix.insert_watermark(&mut conn, "ns_has_wm", 0, &"0".repeat(64))
+        .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_has_wm",
+        "artifact",
+        "obj-ignored",
+        &json!({"watermark": null, "revoke_watermark": null}),
+    )
+    .await;
+    fix.insert_idempotency(
+        &mut conn,
+        "ns_has_wm",
+        "admin-b",
+        "op.ignored",
+        "rk-4",
+        &json!({"watermark": null}),
+    )
+    .await;
+    fix.close_clean(conn).await;
+
+    let before = directory_snapshot(fix.path());
+    let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+    let after = directory_snapshot(fix.path());
+    assert_eq!(before, after, "scan must be strictly read-only");
+    assert!(report.hard_blockers.is_empty(), "{report:?}");
+
+    let hits: Vec<(&str, &str, &str)> = report
+        .confirmation_list
+        .iter()
+        .filter_map(|item| match item {
+            UpgradeConfirmationItem::NullWatermarkRecord {
+                namespace,
+                source_table,
+                record_ref,
+                ..
+            } => Some((
+                namespace.as_str(),
+                source_table.as_str(),
+                record_ref.as_str(),
+            )),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        hits,
+        vec![
+            ("ns_null", "idempotency", "admin-a:op.one:rk-1"),
+            ("ns_null", "idempotency", "admin-a:op.two:rk-2"),
+            ("ns_null", "objects", "artifact:obj-deep"),
+            ("ns_null", "objects", "artifact:obj-double-str"),
+            ("ns_null", "objects", "artifact:obj-embedded-str"),
+            ("ns_null", "objects", "artifact:obj-top"),
+        ],
+        "{report:?}"
+    );
+    assert!(report.confirmation_list_sha256.is_some());
+
+    // Verify audited JSON column inventory covers EVERY `json_valid(...)` column
+    // across Phase-1 migrations (versions <= 8) plus `blobs` and `root_budget_calls` bodies.
+    let audited: BTreeMap<(&str, &str), bool> = PHASE1_JSON_COLUMN_AUDIT
+        .iter()
+        .map(|entry| {
+            assert!(!entry.rationale.trim().is_empty(), "{entry:?}");
+            ((entry.table, entry.column), entry.checked)
+        })
+        .collect();
+    assert_eq!(report.json_column_audit, PHASE1_JSON_COLUMN_AUDIT);
+    assert_eq!(audited.get(&("objects", "body")), Some(&true));
+    assert_eq!(audited.get(&("idempotency", "response")), Some(&true));
+    assert_eq!(audited.get(&("blobs", "<part>/<sha256>")), Some(&false));
+    for col in [
+        "request_artifact_body",
+        "transport_artifact_body",
+        "response_artifact_body",
+    ] {
+        assert_eq!(
+            audited.get(&("root_budget_calls", col)),
+            Some(&false),
+            "root_budget_calls.{col} must be explicitly audited"
+        );
+    }
+
+    // Cross-check directly against Phase-1 SQL migration DDL so no `json_valid` column is omitted.
+    let mut sql_json_cols = BTreeSet::new();
+    let migrator = sqlx::migrate!("./migrations");
+    for m in migrator.iter().filter(|m| m.version <= 8) {
+        let mut current_table = String::new();
+        for line in m.sql.as_ref().lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("CREATE TABLE ") {
+                let name = rest
+                    .trim_start_matches("IF NOT EXISTS ")
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("");
+                if !name.is_empty() {
+                    current_table = if name == "objects_formal_parent" {
+                        "objects".to_owned()
+                    } else {
+                        name.to_owned()
+                    };
+                }
+            } else if trimmed.contains("json_valid(") {
+                for part in trimmed.split("json_valid(").skip(1) {
+                    if let Some(col) = part.split(')').next() {
+                        sql_json_cols.insert((current_table.clone(), col.trim().to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        !sql_json_cols.is_empty(),
+        "expected json_valid columns in Phase-1 migrations"
+    );
+    for (tbl, col) in &sql_json_cols {
+        assert!(
+            audited.contains_key(&(tbl.as_str(), col.as_str())),
+            "Phase-1 JSON column {tbl}.{col} missing from PHASE1_JSON_COLUMN_AUDIT"
+        );
+    }
+}
+
+#[tokio::test]
+async fn categories_1_to_4_tickets_candidates_releases_and_active_releases() {
+    let fix = Phase1Fixture::new().await;
+    let mut conn = fix.open_rw().await;
+    fix.insert_watermark(&mut conn, "ns_a", 0, &"0".repeat(64))
+        .await;
+
+    // Category 1 positives: running v4 ticket, reserved v2 ticket, complete_batch v3 without report
+    let (id, body) = sample_ticket(
+        "rsia.evaluation_ticket.v4",
+        "t-running",
+        "running",
+        "cand-run",
+        &"1".repeat(64),
+        None,
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id, &body)
+        .await;
+
+    let (id, body) = sample_ticket(
+        "rsia.evaluation_ticket.v2",
+        "t-reserved",
+        "reserved",
+        "cand-res",
+        &"2".repeat(64),
+        None,
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id, &body)
+        .await;
+
+    let (id, body) = sample_ticket(
+        "rsia.evaluation_ticket.v3",
+        "t-cb-noreport",
+        "complete_batch",
+        "cand-cb-nr",
+        &"3".repeat(64),
+        None,
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id, &body)
+        .await;
+
+    // Category 1 negatives: early_stopped + report, invalid + report, redacted ticket
+    let (id, body) = sample_ticket(
+        "rsia.evaluation_ticket.v4",
+        "t-early",
+        "early_stopped",
+        "cand-early",
+        &"4".repeat(64),
+        None,
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id, &body)
+        .await;
+    let (id, body) = sample_formal_report_v3("t-early", "early_stopped", "", &"4".repeat(64), None);
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id, &body)
+        .await;
+
+    let (id, body) = sample_ticket(
+        "rsia.evaluation_ticket.v4",
+        "t-inv",
+        "invalid",
+        "cand-inv",
+        &"5".repeat(64),
+        None,
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id, &body)
+        .await;
+    let (id, body) = sample_formal_report_v3("t-inv", "invalid", "", &"5".repeat(64), None);
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id, &body)
+        .await;
+
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        &e05_id("evaluation_ticket_v2", "t-redacted"),
+        &json!({"schema_version": "rsia.redacted.v1"}),
+    )
+    .await;
+
+    // Category 2 positives: unapproved candidate with V3 CompleteBatch report & legacy V2 report
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "cand-unapproved-v3",
+        &json!({
+            "id": "cand-unapproved-v3",
+            "schema_version": "rsia.release_candidate.v2",
+            "bundle_digest": "6".repeat(64),
+        }),
+    )
+    .await;
+    let (id, body) = sample_ticket(
+        "rsia.evaluation_ticket.v4",
+        "t-unapproved-v3",
+        "complete_batch",
+        "cand-unapproved-v3",
+        &"6".repeat(64),
+        None,
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id, &body)
+        .await;
+    let (id, body) = sample_formal_report_v3(
+        "t-unapproved-v3",
+        "complete_batch",
+        "improved",
+        &"6".repeat(64),
+        None,
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id, &body)
+        .await;
+
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "cand-unapproved-legacy",
+        &json!({
+            "id": "cand-unapproved-legacy",
+            "schema_version": "rsia.release_candidate.v1",
+            "bundle_digest": "7".repeat(64),
+        }),
+    )
+    .await;
+    let (id, body) = sample_ticket(
+        "rsia.evaluation_ticket.v2",
+        "t-unapproved-legacy",
+        "complete_batch",
+        "cand-unapproved-legacy",
+        &"7".repeat(64),
+        None,
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id, &body)
+        .await;
+    let (id, body) = sample_formal_report_legacy("t-unapproved-legacy", &"7".repeat(64));
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id, &body)
+        .await;
+
+    // Category 2 negative (redacted candidate with report)
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "cand-redacted",
+        &json!({"schema_version": "rsia.redacted.v1"}),
+    )
+    .await;
+    let (id, body) = sample_ticket(
+        "rsia.evaluation_ticket.v4",
+        "t-cand-redacted",
+        "complete_batch",
+        "cand-redacted",
+        &"8".repeat(64),
+        None,
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id, &body)
+        .await;
+    let (id, body) = sample_formal_report_v3(
+        "t-cand-redacted",
+        "complete_batch",
+        "improved",
+        &"8".repeat(64),
+        None,
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id, &body)
+        .await;
+
+    // Category 2 negative + Category 3 positives: approved & canary releases
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "cand-approved",
+        &json!({
+            "id": "cand-approved",
+            "schema_version": "rsia.release_candidate.v2",
+            "bundle_digest": "9".repeat(64),
+        }),
+    )
+    .await;
+    let (id, body) = sample_ticket(
+        "rsia.evaluation_ticket.v4",
+        "t-approved",
+        "complete_batch",
+        "cand-approved",
+        &"9".repeat(64),
+        None,
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id, &body)
+        .await;
+    let (id, body) = sample_formal_report_v3(
+        "t-approved",
+        "complete_batch",
+        "improved",
+        &"9".repeat(64),
+        None,
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id, &body)
+        .await;
+
+    for (rel_id, cand_id, prof_id, state) in [
+        ("rel-approved", "cand-approved", "prof-1", "approved"),
+        ("rel-canary", "cand-canary", "prof-2", "canary"),
+        ("rel-active", "cand-active", "prof-3", "active"),
+        ("rel-active-nopointer", "cand-active-np", "prof-4", "active"),
+        ("rel-superseded", "cand-old", "prof-3", "superseded"),
+        ("rel-rolled", "cand-rb", "prof-3", "rolled_back"),
+        ("rel-revoked", "cand-rv", "prof-3", "revoked"),
+    ] {
+        fix.insert_object(
+            &mut conn,
+            "ns_a",
+            "release",
+            rel_id,
+            &json!({
+                "id": rel_id,
+                "schema_version": "rsia.persistent_release.v1",
+                "candidate_id": cand_id,
+                "profile_id": prof_id,
+                "bundle_digest": "a".repeat(64),
+                "environment_digest": "b".repeat(64),
+                "report_id": format!("rep-{rel_id}"),
+                "state": state,
+            }),
+        )
+        .await;
+    }
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "pointer",
+        "profile-pointer-prof-3",
+        &json!({
+            "id": "profile-pointer-prof-3",
+            "schema_version": "rsia.profile_pointer.v1",
+            "profile_id": "prof-3",
+            "active_release_id": "rel-active",
+            "active_bundle_digest": "a".repeat(64),
+            "epoch": 2,
+        }),
+    )
+    .await;
+    fix.close_clean(conn).await;
+
+    let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+    assert!(report.hard_blockers.is_empty(), "{report:?}");
+
+    let cat1: Vec<(&str, &str)> = report
+        .confirmation_list
+        .iter()
+        .filter_map(|item| match item {
+            UpgradeConfirmationItem::IssuedEvaluationTicketIncomplete {
+                ticket_id,
+                consequence,
+                ..
+            } => Some((ticket_id.as_str(), consequence.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cat1.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec!["t-cb-noreport", "t-reserved", "t-running"],
+        "{report:?}"
+    );
+    for (_, note) in &cat1 {
+        let low = note.to_lowercase();
+        assert!(low.contains("registration version append"), "{note}");
+        assert!(
+            low.contains("re-evaluated") && low.contains("re-approved"),
+            "{note}"
+        );
+    }
+
+    let cat2: Vec<(&str, &str)> = report
+        .confirmation_list
+        .iter()
+        .filter_map(|item| match item {
+            UpgradeConfirmationItem::ReportedCandidateUnapproved {
+                candidate_id,
+                consequence,
+                ..
+            } => Some((candidate_id.as_str(), consequence.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cat2.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec!["cand-unapproved-legacy", "cand-unapproved-v3"],
+        "{report:?}"
+    );
+    for (_, note) in &cat2 {
+        let low = note.to_lowercase();
+        assert!(low.contains("registration version append"), "{note}");
+        assert!(
+            low.contains("re-evaluated") && low.contains("re-approved"),
+            "{note}"
+        );
+    }
+
+    let cat3: Vec<(&str, &str, &str)> = report
+        .confirmation_list
+        .iter()
+        .filter_map(|item| match item {
+            UpgradeConfirmationItem::ReleaseUnactivated {
+                release_id,
+                state,
+                consequence,
+                ..
+            } => Some((release_id.as_str(), state.as_str(), consequence.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cat3.iter().map(|(id, s, _)| (*id, *s)).collect::<Vec<_>>(),
+        vec![("rel-approved", "approved"), ("rel-canary", "canary")],
+        "{report:?}"
+    );
+    for (_, _, note) in &cat3 {
+        let low = note.to_lowercase();
+        assert!(low.contains("registration version append"), "{note}");
+        assert!(
+            low.contains("re-evaluated") && low.contains("re-approved"),
+            "{note}"
+        );
+    }
+
+    let cat4: Vec<(&str, Option<&str>, &str)> = report
+        .confirmation_list
+        .iter()
+        .filter_map(|item| match item {
+            UpgradeConfirmationItem::ActiveFormalRelease {
+                release_id,
+                pointer_id,
+                consequence,
+                ..
+            } => Some((
+                release_id.as_str(),
+                pointer_id.as_deref(),
+                consequence.as_str(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cat4.len(), 2, "{report:?}");
+    assert_eq!(cat4[0].0, "rel-active");
+    assert_eq!(cat4[0].1, Some("profile-pointer-prof-3"));
+    assert!(cat4[0].2.to_lowercase().contains("roll back"));
+    assert_eq!(cat4[1].0, "rel-active-nopointer");
+    assert_eq!(cat4[1].1, None);
+    assert!(cat4[1].2.to_lowercase().contains("roll back"));
+}
+
+#[tokio::test]
+async fn category5_tool_definition_changed_detects_drift_and_passes_when_unchanged() {
+    let fix = Phase1Fixture::new().await;
+    let mut conn = fix.open_rw().await;
+    fix.insert_watermark(&mut conn, "ns_a", 0, &"0".repeat(64))
+        .await;
+
+    let current_http = http_tool_source("PrepareV2");
+    let old_http = http_tool_source("PrepareV1");
+    let current_mcp = mcp_tool_source("v2 prepare descriptor");
+    let old_mcp = mcp_tool_source("v1 prepare descriptor");
+    let current_chat = registered_chat_wire_v1_tool_source();
+
+    // Pointer 1: HTTP tool_source drifted (resolved via authenticated_bundle.v3)
+    let b1 = "1".repeat(64);
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "pointer",
+        "profile-pointer-p-http-old",
+        &json!({
+            "id": "profile-pointer-p-http-old",
+            "schema_version": "rsia.profile_pointer.v1",
+            "profile_id": "p-http-old",
+            "active_release_id": "rel-http-old",
+            "active_bundle_digest": b1,
+            "epoch": 1,
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "release",
+        "rel-http-old",
+        &json!({
+            "id": "rel-http-old",
+            "schema_version": "rsia.persistent_release.v1",
+            "candidate_id": "cand-1",
+            "profile_id": "p-http-old",
+            "bundle_digest": b1,
+            "environment_digest": "a".repeat(64),
+            "state": "active",
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "auth-bundle-1",
+        &json!({
+            "id": "auth-bundle-1",
+            "schema_version": "rsia.authenticated_bundle.v3",
+            "bundle": {"digest": b1},
+            "original_baseline": {
+                "profile_id": "p-http-old",
+                "environment_digest": "a".repeat(64),
+                "system_snapshot": {
+                    "schema_version": "rsia.system_snapshot.v3",
+                    "tool_source": old_http,
+                }
+            }
+        }),
+    )
+    .await;
+
+    // Pointer 2: MCP tool_source drifted (resolved via formal_profile_selection -> frozen_compiler_profile.v2)
+    let b2 = "2".repeat(64);
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "pointer",
+        "profile-pointer-p-mcp-old",
+        &json!({
+            "id": "profile-pointer-p-mcp-old",
+            "schema_version": "rsia.profile_pointer.v1",
+            "profile_id": "p-mcp-old",
+            "active_release_id": "rel-mcp-old",
+            "active_bundle_digest": b2,
+            "epoch": 1,
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "release",
+        "rel-mcp-old",
+        &json!({
+            "id": "rel-mcp-old",
+            "schema_version": "rsia.persistent_release.v1",
+            "candidate_id": "cand-2",
+            "profile_id": "p-mcp-old",
+            "bundle_digest": b2,
+            "environment_digest": "b".repeat(64),
+            "state": "active",
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "formal-profile-p-mcp-old",
+        &json!({
+            "id": "formal-profile-p-mcp-old",
+            "schema_version": "rsia.formal_profile_selection.v1",
+            "profile_id": "p-mcp-old",
+            "registration_id": "fprof-mcp-old",
+            "registration_digest": "c".repeat(64),
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "fprof-mcp-old",
+        &json!({
+            "id": "fprof-mcp-old",
+            "schema_version": "rsia.frozen_compiler_profile.v2",
+            "profile_id": "p-mcp-old",
+            "environment_digest": "b".repeat(64),
+            "system_snapshot": {
+                "schema_version": "rsia.system_snapshot.v3",
+                "tool_source": old_mcp,
+            }
+        }),
+    )
+    .await;
+
+    // Pointer 3: HTTP tool_source UNCHANGED (negative control)
+    let b3 = "3".repeat(64);
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "pointer",
+        "profile-pointer-p-http-same",
+        &json!({
+            "id": "profile-pointer-p-http-same",
+            "schema_version": "rsia.profile_pointer.v1",
+            "profile_id": "p-http-same",
+            "active_release_id": "rel-http-same",
+            "active_bundle_digest": b3,
+            "epoch": 1,
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "release",
+        "rel-http-same",
+        &json!({
+            "id": "rel-http-same",
+            "schema_version": "rsia.persistent_release.v1",
+            "candidate_id": "cand-3",
+            "profile_id": "p-http-same",
+            "bundle_digest": b3,
+            "environment_digest": "d".repeat(64),
+            "state": "active",
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "formal-profile-p-http-same",
+        &json!({
+            "id": "formal-profile-p-http-same",
+            "schema_version": "rsia.formal_profile_selection.v1",
+            "profile_id": "p-http-same",
+            "registration_id": "fprof-http-same",
+            "registration_digest": "e".repeat(64),
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "fprof-http-same",
+        &json!({
+            "id": "fprof-http-same",
+            "schema_version": "rsia.frozen_compiler_profile.v2",
+            "profile_id": "p-http-same",
+            "environment_digest": "d".repeat(64),
+            "system_snapshot": {
+                "schema_version": "rsia.system_snapshot.v3",
+                "tool_source": current_http,
+            }
+        }),
+    )
+    .await;
+
+    // Pointer 4: Chat wire tool_source UNCHANGED (negative control)
+    let b4 = "4".repeat(64);
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "pointer",
+        "profile-pointer-p-chat-same",
+        &json!({
+            "id": "profile-pointer-p-chat-same",
+            "schema_version": "rsia.profile_pointer.v1",
+            "profile_id": "p-chat-same",
+            "active_release_id": "rel-chat-same",
+            "active_bundle_digest": b4,
+            "epoch": 1,
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "release",
+        "rel-chat-same",
+        &json!({
+            "id": "rel-chat-same",
+            "schema_version": "rsia.persistent_release.v1",
+            "candidate_id": "cand-4",
+            "profile_id": "p-chat-same",
+            "bundle_digest": b4,
+            "environment_digest": "f".repeat(64),
+            "state": "active",
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "fprof-chat-same",
+        &json!({
+            "id": "fprof-chat-same",
+            "schema_version": "rsia.frozen_compiler_profile.v2",
+            "profile_id": "p-chat-same",
+            "environment_digest": "f".repeat(64),
+            "system_snapshot": {
+                "schema_version": "rsia.system_snapshot.v3",
+                "tool_source": current_chat,
+            }
+        }),
+    )
+    .await;
+
+    // Pointer 5: inactive pointer with old profile (negative control)
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "pointer",
+        "profile-pointer-p-inactive",
+        &json!({
+            "id": "profile-pointer-p-inactive",
+            "schema_version": "rsia.profile_pointer.v1",
+            "profile_id": "p-inactive",
+            "active_release_id": null,
+            "active_bundle_digest": null,
+            "epoch": 0,
+        }),
+    )
+    .await;
+    fix.close_clean(conn).await;
+
+    let options = UpgradeScanOptions {
+        now_ms: Some(FIXED_NOW_MS),
+        current_tool_sources: vec![current_http, current_mcp, current_chat],
+    };
+    let report = scan_upgrade_directory_with_options(fix.path(), &options).await;
+    assert!(report.hard_blockers.is_empty(), "{report:?}");
+
+    let changed: Vec<(&str, &str, &str)> = report
+        .confirmation_list
+        .iter()
+        .filter_map(|item| match item {
+            UpgradeConfirmationItem::ToolDefinitionChanged {
+                pointer_id,
+                domain,
+                consequence,
+                ..
+            } => Some((pointer_id.as_str(), domain.as_str(), consequence.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        changed.iter().map(|(p, d, _)| (*p, *d)).collect::<Vec<_>>(),
+        vec![
+            ("profile-pointer-p-http-old", "http_protocol"),
+            ("profile-pointer-p-mcp-old", "mcp_protocol"),
+        ],
+        "{report:?}"
+    );
+    for (_, _, note) in &changed {
+        let low = note.to_lowercase();
+        assert!(
+            low.contains("re-promoted") && low.contains("roll back"),
+            "{note}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pinned_source_run_out_edges_zero_and_nonzero_fixtures() {
+    // 1. Zero fixture: closure with non-run edges and node table with run outgoing_edge_count == 0
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_watermark(&mut conn, "ns_a", 0, &"0".repeat(64))
+            .await;
+        fix.insert_object(
+            &mut conn,
+            "ns_a",
+            "artifact",
+            "binding-clean",
+            &json!({
+                "schema_version": "rsia.persisted_compiler_binding.v2",
+                "closure": {
+                    "nodes": [
+                        {"kind": "artifact", "id": "a1", "schema_version": "s", "content_digest": "a".repeat(64)},
+                        {"kind": "run", "id": "r1", "schema_version": "s", "content_digest": "b".repeat(64)}
+                    ],
+                    "edges": [
+                        {"from_kind": "artifact", "from_id": "a1", "to_kind": "run", "to_id": "r1"}
+                    ],
+                    "digest": "c".repeat(64)
+                }
+            }),
+        )
+        .await;
+        let (tid, tbody) = sample_ticket(
+            "rsia.evaluation_ticket.v4",
+            "t-clean-nodes",
+            "early_stopped",
+            "cand-z",
+            &"1".repeat(64),
+            Some(json!([
+                {"kind": "run", "id": "r1", "schema_version": "s", "logical_id": "r1", "content_digest": "b".repeat(64), "outgoing_edge_digest": "d".repeat(64), "outgoing_edge_count": 0},
+                {"kind": "artifact", "id": "a1", "schema_version": "s", "logical_id": "a1", "content_digest": "a".repeat(64), "outgoing_edge_digest": "e".repeat(64), "outgoing_edge_count": 2}
+            ])),
+        );
+        fix.insert_object(&mut conn, "ns_a", "artifact", &tid, &tbody)
+            .await;
+        let (rid, rbody) =
+            sample_formal_report_v3("t-clean-nodes", "early_stopped", "", &"1".repeat(64), None);
+        fix.insert_object(&mut conn, "ns_a", "artifact", &rid, &rbody)
+            .await;
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(report.hard_blockers.is_empty(), "{report:?}");
+        assert!(report.confirmation_list.is_empty(), "{report:?}");
+        assert!(report.confirmation_list_sha256.is_none());
+        let notice = report.source_run_out_edge_downgrade_notice.to_lowercase();
+        assert!(
+            notice.contains("phase-1 kernel") && notice.contains("outgoing edge"),
+            "{}",
+            report.source_run_out_edge_downgrade_notice
+        );
+    }
+
+    // 2. Non-zero fixture: closure edge from_kind=run + ticket node table + report node table; redacted ignored
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_watermark(&mut conn, "ns_a", 0, &"0".repeat(64))
+            .await;
+
+        fix.insert_object(
+            &mut conn,
+            "ns_a",
+            "artifact",
+            "auth-bundle-pinned",
+            &json!({
+                "schema_version": "rsia.authenticated_bundle.v3",
+                "binding": {
+                    "closure": {
+                        "nodes": [],
+                        "edges": [
+                            {"from_kind": "run", "from_id": "run-pinned-1", "to_kind": "artifact", "to_id": "svc-run-1"},
+                            {"from_kind": "artifact", "from_id": "a1", "to_kind": "run", "to_id": "run-pinned-1"}
+                        ],
+                        "digest": "c".repeat(64)
+                    }
+                }
+            }),
+        )
+        .await;
+        // Redacted closure must NOT trigger
+        fix.insert_object(
+            &mut conn,
+            "ns_a",
+            "artifact",
+            "redacted-closure",
+            &json!({
+                "schema_version": "rsia.redacted.v1",
+                "closure": {
+                    "nodes": [],
+                    "edges": [{"from_kind": "run", "from_id": "run-gone", "to_kind": "artifact", "to_id": "svc-gone"}],
+                    "digest": "c".repeat(64)
+                }
+            }),
+        )
+        .await;
+
+        let (tid, tbody) = sample_ticket(
+            "rsia.evaluation_ticket.v4",
+            "t-pinned",
+            "early_stopped",
+            "cand-p",
+            &"1".repeat(64),
+            Some(json!([
+                {"kind": "run", "id": "run-pinned-2", "schema_version": "s", "logical_id": "run-pinned-2", "content_digest": "b".repeat(64), "outgoing_edge_digest": "d".repeat(64), "outgoing_edge_count": 2}
+            ])),
+        );
+        fix.insert_object(&mut conn, "ns_a", "artifact", &tid, &tbody)
+            .await;
+
+        let (rid, rbody) = sample_formal_report_v3(
+            "t-pinned",
+            "early_stopped",
+            "",
+            &"1".repeat(64),
+            Some(json!([
+                {"kind": "run", "id": "run-pinned-3", "schema_version": "s", "logical_id": "run-pinned-3", "content_digest": "b".repeat(64), "outgoing_edge_digest": "d".repeat(64), "outgoing_edge_count": 1}
+            ])),
+        );
+        fix.insert_object(&mut conn, "ns_a", "artifact", &rid, &rbody)
+            .await;
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(report.hard_blockers.is_empty(), "{report:?}");
+
+        let edges: Vec<(&str, &str, Option<&str>, Option<u64>)> = report
+            .confirmation_list
+            .iter()
+            .filter_map(|item| match item {
+                UpgradeConfirmationItem::PinnedSourceRunOutEdge {
+                    source,
+                    run_id,
+                    target,
+                    outgoing_edge_count,
+                    ..
+                } => Some((
+                    source.as_str(),
+                    run_id.as_str(),
+                    target.as_deref(),
+                    *outgoing_edge_count,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edges.len(), 3, "{report:?}");
+        assert!(edges.contains(&(
+            "typed_closure_edge",
+            "run-pinned-1",
+            Some("artifact:svc-run-1"),
+            None
+        )));
+        assert!(edges.contains(&("ticket_node_table", "run-pinned-2", None, Some(2))));
+        assert!(edges.contains(&("report_node_table", "run-pinned-3", None, Some(1))));
+        assert!(report.confirmation_list_sha256.is_some());
+    }
+}
+
+#[tokio::test]
+async fn confirmation_list_sha256_is_deterministic_and_enforces_exact_accept_listed() {
+    let build_all = |reverse: bool| async move {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        let current_http = http_tool_source("PrepareV2");
+        let old_http = http_tool_source("PrepareV1");
+
+        let mut ops: Vec<(&str, &str, &str, Value)> = vec![
+            ("ns_null", "artifact", "n-null", json!({"watermark": null})),
+            (
+                "ns_a",
+                "release",
+                "rel-approved",
+                json!({
+                    "id": "rel-approved",
+                    "schema_version": "rsia.persistent_release.v1",
+                    "candidate_id": "cand-ok",
+                    "profile_id": "p-app",
+                    "state": "approved",
+                }),
+            ),
+            (
+                "ns_a",
+                "release",
+                "rel-act",
+                json!({
+                    "id": "rel-act",
+                    "schema_version": "rsia.persistent_release.v1",
+                    "candidate_id": "cand-act",
+                    "profile_id": "p-act",
+                    "bundle_digest": "1".repeat(64),
+                    "environment_digest": "2".repeat(64),
+                    "state": "active",
+                }),
+            ),
+            (
+                "ns_a",
+                "pointer",
+                "profile-pointer-p-act",
+                json!({
+                    "id": "profile-pointer-p-act",
+                    "schema_version": "rsia.profile_pointer.v1",
+                    "profile_id": "p-act",
+                    "active_release_id": "rel-act",
+                    "active_bundle_digest": "1".repeat(64),
+                    "epoch": 1,
+                }),
+            ),
+            (
+                "ns_a",
+                "artifact",
+                "fprof-act",
+                json!({
+                    "id": "fprof-act",
+                    "schema_version": "rsia.frozen_compiler_profile.v2",
+                    "profile_id": "p-act",
+                    "environment_digest": "2".repeat(64),
+                    "system_snapshot": {
+                        "schema_version": "rsia.system_snapshot.v3",
+                        "tool_source": old_http,
+                    }
+                }),
+            ),
+            (
+                "ns_a",
+                "artifact",
+                "pinned-closure",
+                json!({
+                    "closure": {
+                        "nodes": [],
+                        "edges": [{"from_kind": "run", "from_id": "r-edge", "to_kind": "artifact", "to_id": "svc-1"}],
+                        "digest": "9".repeat(64)
+                    }
+                }),
+            ),
+        ];
+        let (tid1, tbody1) = sample_ticket(
+            "rsia.evaluation_ticket.v4",
+            "t-open",
+            "running",
+            "cand-open",
+            &"3".repeat(64),
+            None,
+        );
+        let (tid2, tbody2) = sample_ticket(
+            "rsia.evaluation_ticket.v4",
+            "t-rep",
+            "complete_batch",
+            "cand-rep",
+            &"4".repeat(64),
+            None,
+        );
+        let (rid2, rbody2) =
+            sample_formal_report_v3("t-rep", "complete_batch", "improved", &"4".repeat(64), None);
+
+        fix.insert_watermark(&mut conn, "ns_a", 0, &"0".repeat(64))
+            .await;
+        if reverse {
+            ops.reverse();
+        }
+        for (ns, kind, id, body) in &ops {
+            fix.insert_object(&mut conn, ns, kind, id, body).await;
+        }
+        fix.insert_object(&mut conn, "ns_a", "artifact", &tid1, &tbody1)
+            .await;
+        fix.insert_object(&mut conn, "ns_a", "artifact", &tid2, &tbody2)
+            .await;
+        fix.insert_object(&mut conn, "ns_a", "artifact", &rid2, &rbody2)
+            .await;
+        fix.close_clean(conn).await;
+
+        let options = UpgradeScanOptions {
+            now_ms: Some(FIXED_NOW_MS),
+            current_tool_sources: vec![current_http],
+        };
+        let report = scan_upgrade_directory_with_options(fix.path(), &options).await;
+        (fix, report)
+    };
+
+    let (fix_a, report_a) = build_all(false).await;
+    let (_fix_b, report_b) = build_all(true).await;
+
+    assert!(report_a.hard_blockers.is_empty(), "{report_a:?}");
+    assert_eq!(report_a.confirmation_list.len(), 7, "{report_a:?}");
+    assert_eq!(report_a.confirmation_list, report_b.confirmation_list);
+    assert_eq!(
+        report_a.confirmation_list_sha256,
+        report_b.confirmation_list_sha256
+    );
+
+    let sha = report_a
+        .confirmation_list_sha256
+        .as_deref()
+        .expect("list sha256");
+    assert_eq!(sha.len(), 64);
+    assert!(
+        sha.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
+    assert_eq!(
+        confirmation_list_digest(&report_a.confirmation_list).unwrap(),
+        Some(sha.to_owned())
+    );
+    assert_eq!(
+        canonical_fingerprint(&report_a.confirmation_list).unwrap(),
+        sha
+    );
+
+    // Exact acceptance matching
+    assert!(report_a.has_confirmation_items());
+    assert!(!report_a.confirmation_accepted(None));
+    assert!(!report_a.confirmation_accepted(Some("")));
+    assert!(!report_a.confirmation_accepted(Some(&"0".repeat(64))));
+    assert!(report_a.confirmation_accepted(Some(sha)));
+
+    // Mutating one item changes the confirmation_list_sha256
+    let mut conn = fix_a.open_rw().await;
+    fix_a
+        .insert_object(
+            &mut conn,
+            "ns_null",
+            "artifact",
+            "n-null-2",
+            &json!({"revoke_watermark": null}),
+        )
+        .await;
+    fix_a.close_clean(conn).await;
+
+    let options = UpgradeScanOptions {
+        now_ms: Some(FIXED_NOW_MS),
+        current_tool_sources: vec![http_tool_source("PrepareV2")],
+    };
+    let report_mutated = scan_upgrade_directory_with_options(fix_a.path(), &options).await;
+    assert_ne!(
+        report_mutated.confirmation_list_sha256.as_deref(),
+        Some(sha)
+    );
+    assert!(!report_mutated.confirmation_accepted(Some(sha)));
+
+    // Empty confirmation list accepts None
+    let clean = Phase1Fixture::new().await;
+    let clean_report = scan_upgrade_directory_at(clean.path(), FIXED_NOW_MS).await;
+    assert!(!clean_report.has_confirmation_items());
+    assert!(clean_report.confirmation_list_sha256.is_none());
+    assert!(clean_report.confirmation_accepted(None));
+    let _ = hash(b"ok");
+}
