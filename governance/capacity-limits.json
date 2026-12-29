@@ -1,0 +1,822 @@
+{
+  "schema": "rsia.capacity_limits.v1",
+  "anchor": "plan2:AM-07",
+  "limits": [
+    {
+      "name": "memory_banks",
+      "scope": "instance",
+      "limit": 100,
+      "constant": "MAX_MEMORY_BANKS",
+      "on_full": "409 memory_capacity_exceeded",
+      "limit_name": "bank_count",
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Only explicit bank creation adds one.",
+      "freed_by": "Nothing: archived banks still count.",
+      "tests": [
+        "memory_banks_is_accepted_just_below_the_limit",
+        "memory_banks_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "active_shared_records",
+      "scope": "bank",
+      "limit": 2000,
+      "constant": "MAX_ACTIVE_SHARED_RECORDS",
+      "on_full": "new signals are skipped one by one, superseding versions are written; 409 memory_capacity_exceeded if nothing can be written",
+      "limit_name": "active_records_shared",
+      "days_one_identity": 25,
+      "days_eight_identities": 3,
+      "freed_by": "memory.cleanup.run with idle_archive_after_days.",
+      "tests": [
+        "active_shared_records_is_accepted_just_below_the_limit",
+        "active_shared_records_is_refused_at_the_limit",
+        "active_shared_records_is_refused_when_other_skips_leave_nothing_to_write"
+      ]
+    },
+    {
+      "name": "active_session_records",
+      "scope": "bank",
+      "limit": 1000,
+      "constant": "MAX_ACTIVE_SESSION_RECORDS",
+      "on_full": "new signals are skipped one by one, superseding versions are written; 409 memory_capacity_exceeded if nothing can be written",
+      "limit_name": "active_records_session",
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Depends on how often a session is archived.",
+      "freed_by": "memory.cleanup.run with session_archive_after_days.",
+      "tests": [
+        "active_session_records_is_accepted_just_below_the_limit",
+        "active_session_records_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "memory_records_total",
+      "scope": "bank",
+      "limit": 500000,
+      "constant": "MAX_MEMORY_RECORDS",
+      "on_full": "409 memory_capacity_exceeded",
+      "limit_name": "records_total",
+      "days_one_identity": 1562,
+      "days_eight_identities": 195,
+      "freed_by": "Archive the bank and start a new one; no in-place deletion.",
+      "tests": [
+        "memory_records_total_is_accepted_just_below_the_limit",
+        "memory_records_total_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "memory_diff_events",
+      "scope": "bank",
+      "limit": 1000000,
+      "constant": "MAX_MEMORY_DIFF_EVENTS",
+      "on_full": "409 memory_capacity_exceeded; cleanup, archive and revocation events are still written at the bound",
+      "limit_name": "diff_events",
+      "days_one_identity": 2083,
+      "days_eight_identities": 260,
+      "freed_by": "Archive the bank and start a new one; no in-place deletion.",
+      "tests": [
+        "memory_diff_events_is_accepted_just_below_the_limit",
+        "memory_diff_events_is_refused_at_the_limit",
+        "memory_archive_and_cleanup_complete_at_the_event_bound"
+      ]
+    },
+    {
+      "name": "record_upstream_closure",
+      "scope": "record",
+      "limit": 9000,
+      "constant": "MAX_RECORD_UPSTREAM_NODES",
+      "on_full": "extraction and promotion stop inheriting the old version; human correction answers 409 memory_closure_limit",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Only a very long revision lineage gets there.",
+      "freed_by": "Archive the lineage, then write again.",
+      "tests": [
+        "record_upstream_closure_is_accepted_just_below_the_limit",
+        "record_upstream_closure_restarts_the_lineage_on_ingest",
+        "record_upstream_closure_restarts_the_lineage_on_promotion",
+        "record_upstream_closure_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "live_snapshots",
+      "scope": "bank",
+      "limit": 100,
+      "constant": "MAX_LIVE_SNAPSHOTS",
+      "on_full": "409 memory_capacity_exceeded",
+      "limit_name": "snapshots_live",
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Only evaluation and frozen reads take snapshots.",
+      "freed_by": "Wait for leases to expire.",
+      "tests": [
+        "live_snapshots_is_accepted_just_below_the_limit",
+        "live_snapshots_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "total_snapshots",
+      "scope": "bank",
+      "limit": 10000,
+      "constant": "MAX_SNAPSHOTS",
+      "on_full": "409 memory_capacity_exceeded",
+      "limit_name": "snapshots_total",
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Only evaluation and frozen reads take snapshots.",
+      "freed_by": "memory.cleanup.run deletes expired snapshots.",
+      "tests": [
+        "total_snapshots_is_accepted_just_below_the_limit",
+        "total_snapshots_is_refused_at_the_limit",
+        "expired_snapshots_cited_by_receipts_are_all_deleted",
+        "a_new_snapshot_succeeds_after_the_expired_ones_are_deleted"
+      ]
+    },
+    {
+      "name": "memory_promotions",
+      "scope": "bank",
+      "limit": 50000,
+      "constant": "MAX_MEMORY_PROMOTIONS",
+      "on_full": "409 memory_capacity_exceeded",
+      "limit_name": "promotions",
+      "days_one_identity": 2500,
+      "days_eight_identities": 312,
+      "freed_by": "Archive the bank and start a new one; no in-place deletion.",
+      "tests": [
+        "memory_promotions_is_accepted_just_below_the_limit",
+        "memory_promotions_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "memory_ingests",
+      "scope": "bank",
+      "limit": 50000,
+      "constant": "MAX_MEMORY_INGESTS",
+      "on_full": "409 memory_capacity_exceeded",
+      "limit_name": "ingests",
+      "days_one_identity": 2500,
+      "days_eight_identities": 312,
+      "freed_by": "Archive the bank and start a new one; no in-place deletion.",
+      "tests": [
+        "memory_ingests_is_accepted_just_below_the_limit",
+        "memory_ingests_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "ingest_echo_spans_bytes",
+      "scope": "record",
+      "limit": 16384,
+      "constant": "MAX_ECHO_SPANS_BYTES",
+      "on_full": "truncated deterministically and flagged echo_spans_truncated",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "One large trace with many echoed spans.",
+      "freed_by": "Nothing to free: each row is bounded on its own.",
+      "tests": [
+        "ingest_echo_spans_bytes_is_accepted_just_below_the_limit",
+        "ingest_echo_spans_bytes_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "code_threads",
+      "scope": "bank",
+      "limit": 20000,
+      "constant": "MAX_CODE_THREADS",
+      "on_full": "patch is not stored, candidates are still written, code_round_skipped",
+      "limit_name": null,
+      "days_one_identity": 1000,
+      "days_eight_identities": 125,
+      "freed_by": "Nothing: patches stop being stored.",
+      "tests": [
+        "code_threads_is_accepted_just_below_the_limit",
+        "code_threads_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "code_rounds",
+      "scope": "bank",
+      "limit": 20000,
+      "constant": "MAX_CODE_ROUNDS",
+      "on_full": "patch is not stored, candidates are still written, code_round_skipped",
+      "limit_name": null,
+      "days_one_identity": 1000,
+      "days_eight_identities": 125,
+      "freed_by": "Nothing: patches stop being stored.",
+      "tests": [
+        "code_rounds_is_accepted_just_below_the_limit",
+        "code_rounds_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "code_round_patch_bytes",
+      "scope": "record",
+      "limit": 1048576,
+      "constant": "MAX_CODE_ROUND_PATCH_BYTES",
+      "on_full": "patch over the bound is not stored",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "One oversized patch.",
+      "freed_by": "Nothing to free: each row is bounded on its own.",
+      "tests": [
+        "code_round_patch_bytes_is_accepted_just_below_the_limit",
+        "code_round_patch_bytes_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "recall_receipts",
+      "scope": "bank",
+      "limit": 100000,
+      "constant": "MAX_RECALL_RECEIPTS",
+      "on_full": "409 memory_capacity_exceeded",
+      "limit_name": "recall_receipts",
+      "days_one_identity": 5000,
+      "days_eight_identities": 625,
+      "freed_by": "memory.cleanup.run, retention at least 30 days.",
+      "tests": [
+        "recall_receipts_is_accepted_just_below_the_limit",
+        "recall_receipts_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "recall_receipt_items",
+      "scope": "record",
+      "limit": 55,
+      "constant": "MAX_RECALL_RECEIPT_ITEMS",
+      "on_full": "at most 55 rows per receipt",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Every receipt is bounded.",
+      "freed_by": "Nothing to free: each receipt is bounded on its own.",
+      "tests": [
+        "recall_receipt_items_is_accepted_just_below_the_limit",
+        "recall_receipt_items_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "memory_token_postings",
+      "scope": "record",
+      "limit": 5712,
+      "constant": null,
+      "derived_from": "record field byte bounds (512 + 4000 + 1200) and the record limits",
+      "on_full": "no refusal of its own",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Never refused.",
+      "freed_by": "Removed with the records they index.",
+      "tests": [
+        "postings_per_record_stay_within_the_field_bound"
+      ]
+    },
+    {
+      "name": "runs",
+      "scope": "instance",
+      "limit": 10000,
+      "constant": "MAX_RUNS",
+      "current": 1000,
+      "raised_by": "capacity index first",
+      "on_full": "409 conflict (capacity)",
+      "limit_name": null,
+      "days_one_identity": 454,
+      "days_eight_identities": 56,
+      "days_one_identity_archived": 4630,
+      "days_eight_identities_archived": 315,
+      "freed_by": "memory.cleanup.run with run_archive_after_days for service runs; revocation cleanup for trace runs.",
+      "tests": [
+        "prepare_refuses_the_run_past_mvp_capacity_and_writes_nothing",
+        "run_ten_thousand_is_admitted_from_one_below",
+        "run_past_ten_thousand_is_refused_with_zero_writes"
+      ]
+    },
+    {
+      "name": "events",
+      "scope": "instance",
+      "limit": 10000,
+      "constant": "MAX_EVENTS",
+      "on_full": "409 conflict (capacity)",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Only imports add events.",
+      "freed_by": "Revocation cleanup only.",
+      "tests": [
+        "result_versions_share_one_event_capacity"
+      ]
+    },
+    {
+      "name": "archived_service_runs",
+      "scope": "instance",
+      "limit": 200000,
+      "constant": "MAX_ARCHIVED_SERVICE_RUNS",
+      "on_full": "409 service_run_archive_capacity_exceeded at submit; a running job blocks under the same code",
+      "limit_name": null,
+      "days_one_identity": 10000,
+      "days_eight_identities": 1250,
+      "freed_by": "A new instance.",
+      "tests": [
+        "archived_service_runs_is_accepted_just_below_the_limit",
+        "archived_service_runs_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "memory_acceptances",
+      "scope": "bank",
+      "limit": 50000,
+      "constant": "MAX_MEMORY_ACCEPTANCES",
+      "on_full": "409 memory_capacity_exceeded",
+      "limit_name": "acceptances",
+      "days_one_identity": 2500,
+      "days_eight_identities": 312,
+      "freed_by": "Archive the bank and start a new one; no in-place deletion.",
+      "tests": [
+        "memory_acceptances_is_accepted_just_below_the_limit",
+        "memory_acceptances_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "policy_enablements",
+      "scope": "instance",
+      "limit": 1000,
+      "constant": "MAX_MEMORY_POLICY_ENABLEMENTS",
+      "on_full": "409 memory_capacity_exceeded",
+      "limit_name": "policy_enablements",
+      "days_one_identity": 1000,
+      "days_eight_identities": null,
+      "reached": "At one enable a day; eight identities do not change it.",
+      "freed_by": "A new instance.",
+      "tests": [
+        "policy_enablements_is_accepted_just_below_the_limit",
+        "policy_enablements_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "dev_channel_enablements",
+      "scope": "instance",
+      "limit": 1000,
+      "constant": "MAX_DEV_CHANNEL_ENABLEMENTS",
+      "on_full": "409 dev_channel_capacity_exceeded",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "One per enable.",
+      "freed_by": "Nothing; disable stays allowed.",
+      "tests": [
+        "dev_channel_enablements_is_accepted_just_below_the_limit",
+        "dev_channel_enablements_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "finding_acks",
+      "scope": "instance",
+      "limit": 10000,
+      "constant": "MAX_FINDING_ACKS",
+      "on_full": "the same write transaction first deletes acknowledgements whose finding is not in the present candidate set; 409 finding_ack_capacity_exceeded only if the bound is still reached",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "One per acknowledged finding.",
+      "freed_by": "Records outside the current candidate set are dropped first.",
+      "tests": [
+        "finding_acks_is_accepted_just_below_the_limit",
+        "finding_acks_at_the_limit_drops_stale_records_and_is_accepted",
+        "finding_acks_is_refused_when_every_record_is_still_a_candidate"
+      ]
+    },
+    {
+      "name": "dev_compiler_profiles",
+      "scope": "namespace",
+      "limit": 1,
+      "constant": "MAX_DEV_PROFILE_RECORDS_PER_NAMESPACE",
+      "on_full": "written once by development bootstrap, never grows",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "The one compiler profile record is written at bootstrap.",
+      "freed_by": "Not needed.",
+      "tests": [
+        "dev_compiler_profiles_is_accepted_just_below_the_limit",
+        "dev_compiler_profiles_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "dev_empty_roots",
+      "scope": "namespace",
+      "limit": 1,
+      "constant": "MAX_DEV_PROFILE_RECORDS_PER_NAMESPACE",
+      "on_full": "written once by development bootstrap, never grows",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "The one empty root record is written at bootstrap.",
+      "freed_by": "Not needed.",
+      "tests": [
+        "dev_empty_roots_is_accepted_just_below_the_limit",
+        "dev_empty_roots_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "dev_profile_selections",
+      "scope": "namespace",
+      "limit": 1,
+      "constant": "MAX_DEV_PROFILE_RECORDS_PER_NAMESPACE",
+      "on_full": "written once by development bootstrap, never grows",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "The one profile selection record is written at bootstrap.",
+      "freed_by": "Not needed.",
+      "tests": [
+        "dev_profile_selections_is_accepted_just_below_the_limit",
+        "dev_profile_selections_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "dev_parent_selections",
+      "scope": "instance",
+      "limit": 1200,
+      "constant": "MAX_DEV_PARENT_SELECTIONS",
+      "on_full": "409 dev_channel_capacity_exceeded",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Bounded by enables plus trial worlds and development roots.",
+      "freed_by": "Nothing.",
+      "tests": [
+        "dev_parent_selections_is_accepted_just_below_the_limit",
+        "dev_parent_selections_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "instance_kind_records",
+      "scope": "instance",
+      "limit": 1,
+      "constant": "MAX_INSTANCE_KIND_RECORDS",
+      "on_full": "written once, never grows",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Written when the instance is created.",
+      "freed_by": "Not needed.",
+      "tests": [
+        "instance_kind_records_is_accepted_just_below_the_limit",
+        "instance_kind_records_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "delivery_surface_records",
+      "scope": "instance",
+      "limit": 10000,
+      "constant": "MAX_DELIVERY_SURFACE_RECORDS",
+      "on_full": "new record is not written, the pointer selection is unchanged, one stderr line delivery_surface_capacity_exceeded",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "About 9.6 years at 20 pointers changing weekly (estimate).",
+      "freed_by": "A new instance.",
+      "tests": [
+        "delivery_surface_records_is_accepted_just_below_the_limit",
+        "delivery_surface_records_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "delivery_surface_selections",
+      "scope": "record",
+      "limit": 1,
+      "constant": "MAX_DELIVERY_SURFACE_SELECTIONS_PER_POINTER",
+      "on_full": "one current selection per pointer",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Every pointer has at most one.",
+      "freed_by": "Not needed.",
+      "tests": [
+        "delivery_surface_selections_is_accepted_just_below_the_limit",
+        "delivery_surface_selections_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "formal_registration_versions",
+      "scope": "instance",
+      "limit": 1000,
+      "constant": "MAX_FORMAL_REGISTRATION_VERSIONS",
+      "on_full": "capacity_conflict with details.item formal_registration_versions; the external service bound of 50 is met first",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Appends are bounded earlier by external service slots when the host registration changes.",
+      "freed_by": "A new instance.",
+      "tests": [
+        "formal_registration_versions_is_accepted_just_below_the_limit",
+        "formal_registration_versions_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "meta_holdouts",
+      "scope": "instance",
+      "limit": 10,
+      "constant": "MAX_META_HOLDOUTS",
+      "on_full": "409 conflict on a second record for the same group and round",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "One start plus three groups of three rounds.",
+      "freed_by": "Nothing.",
+      "tests": [
+        "meta_holdouts_is_accepted_just_below_the_limit",
+        "meta_holdouts_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "candidate_and_bundle_records",
+      "scope": "instance",
+      "limit": null,
+      "constant": null,
+      "derived_from": "skills and management_job_records",
+      "on_full": "no refusal of its own",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Follows the limit it derives from.",
+      "freed_by": "Follows the limit it derives from.",
+      "tests": [
+        "candidate_and_bundle_records_count_against_their_parent_items"
+      ]
+    },
+    {
+      "name": "formal_host_registrations",
+      "scope": "instance",
+      "limit": null,
+      "constant": null,
+      "derived_from": "external_services (50 per instance)",
+      "on_full": "no refusal of its own",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Follows the limit it derives from.",
+      "freed_by": "Follows the limit it derives from.",
+      "tests": [
+        "formal_host_records_follow_the_external_service_bound"
+      ]
+    },
+    {
+      "name": "meta_trial_records",
+      "scope": "instance",
+      "limit": 16,
+      "constant": null,
+      "derived_from": "constant set with the meta-trial stage (16 initial)",
+      "on_full": "set with the meta-trial stage",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "One per meta trial.",
+      "freed_by": "Set with the meta-trial stage.",
+      "tests": [
+        "meta_trial_record_limit_is_enforced_when_frozen"
+      ]
+    },
+    {
+      "name": "environment_signatures",
+      "scope": "instance",
+      "limit": null,
+      "constant": null,
+      "derived_from": "one per formal report",
+      "on_full": "no refusal of its own",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Follows the reports.",
+      "freed_by": "Nothing.",
+      "tests": [
+        "environment_signature_is_one_per_formal_report"
+      ]
+    },
+    {
+      "name": "host_certifications",
+      "scope": "instance",
+      "limit": 100,
+      "constant": "MAX_HOST_CERTIFICATIONS",
+      "on_full": "409 conflict (capacity)",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "One per certified host.",
+      "freed_by": "Nothing.",
+      "tests": [
+        "host_certifications_is_accepted_just_below_the_limit",
+        "host_certifications_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "view_index_rows",
+      "scope": "instance",
+      "limit": null,
+      "constant": null,
+      "derived_from": "skills (candidate rows) and the report count",
+      "on_full": "no refusal of its own",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Follows candidates and reports.",
+      "freed_by": "Nothing.",
+      "tests": [
+        "view_index_holds_one_row_per_candidate_and_report"
+      ]
+    },
+    {
+      "name": "routing_policies",
+      "scope": "namespace",
+      "limit": 1000,
+      "constant": "MAX_ROUTING_POLICIES",
+      "on_full": "409 routing_capacity_exceeded",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "One per policy write.",
+      "freed_by": "Nothing.",
+      "tests": [
+        "routing_policies_is_accepted_just_below_the_limit",
+        "routing_policies_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "routing_bindings",
+      "scope": "namespace",
+      "limit": 10000,
+      "constant": "MAX_ROUTING_BINDINGS",
+      "on_full": "409 routing_capacity_exceeded",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "One per binding.",
+      "freed_by": "Nothing.",
+      "tests": [
+        "routing_bindings_is_accepted_just_below_the_limit",
+        "routing_bindings_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "active_model_services",
+      "scope": "namespace",
+      "limit": 1000,
+      "constant": "MAX_ACTIVE_MODEL_SERVICES",
+      "on_full": "409 routing_capacity_exceeded",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "One per registered active service.",
+      "freed_by": "Retire a service (revision 2 is exempt from the row bound).",
+      "tests": [
+        "active_model_services_is_accepted_just_below_the_limit",
+        "active_model_services_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "budget_limit_amends",
+      "scope": "record",
+      "limit": 100,
+      "constant": "MAX_BUDGET_LIMIT_AMENDS",
+      "on_full": "409 budget_amend_limit_exceeded",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "One per tightening of a grant.",
+      "freed_by": "Nothing; stop amends are not counted.",
+      "tests": [
+        "budget_limit_amends_is_accepted_just_below_the_limit",
+        "budget_limit_amends_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "agent_identities",
+      "scope": "instance",
+      "limit": 8,
+      "constant": "MAX_AGENT_IDENTITIES",
+      "on_full": "serve refuses to start",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Set by the identity file.",
+      "freed_by": "Edit the identity file.",
+      "tests": [
+        "agent_identities_is_accepted_just_below_the_limit",
+        "agent_identities_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "host_identities",
+      "scope": "instance",
+      "limit": 8,
+      "constant": "MAX_HOST_IDENTITIES",
+      "on_full": "serve refuses to start",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Set by the identity file.",
+      "freed_by": "Edit the identity file.",
+      "tests": [
+        "host_identities_is_accepted_just_below_the_limit",
+        "host_identities_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "observer_identities",
+      "scope": "instance",
+      "limit": 1,
+      "constant": "MAX_OBSERVER_IDENTITIES",
+      "on_full": "serve refuses to start",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Set by the identity file.",
+      "freed_by": "Edit the identity file.",
+      "tests": [
+        "observer_identities_is_accepted_just_below_the_limit",
+        "observer_identities_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "taint_trace_items",
+      "scope": "record",
+      "limit": 10000,
+      "constant": "MAX_TAINT_TRACE_ITEMS",
+      "on_full": "result is truncated and marked truncated:true",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "One very large dependency graph.",
+      "freed_by": "Continue with the cursor.",
+      "tests": [
+        "taint_trace_items_is_accepted_just_below_the_limit",
+        "taint_trace_items_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "step_source_runs",
+      "scope": "record",
+      "limit": 16,
+      "constant": "MAX_STEP_SOURCE_RUNS",
+      "on_full": "400 invalid_input naming the limit, zero writes",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "One oversized source selection.",
+      "freed_by": "Select fewer runs.",
+      "tests": [
+        "step_source_runs_is_accepted_just_below_the_limit",
+        "step_source_runs_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "reflection_batch_traces",
+      "scope": "record",
+      "limit": 8,
+      "constant": "MAX_TRACES_PER_BATCH",
+      "on_full": "400 invalid_input naming the limit, zero writes",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "One oversized batch.",
+      "freed_by": "Select fewer runs.",
+      "tests": [
+        "reflection_batch_traces_is_accepted_just_below_the_limit",
+        "reflection_batch_traces_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "lineage_depth",
+      "scope": "record",
+      "limit": 16,
+      "constant": "MAX_LINEAGE_DEPTH",
+      "on_full": "409 lineage_limit_exceeded, zero writes",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "After 16 generations from the zero-skill root.",
+      "freed_by": "Start from a shallower parent.",
+      "tests": [
+        "lineage_depth_is_accepted_just_below_the_limit",
+        "lineage_depth_is_refused_at_the_limit"
+      ]
+    },
+    {
+      "name": "lineage_sources",
+      "scope": "record",
+      "limit": 256,
+      "constant": "MAX_LINEAGE_SOURCES",
+      "on_full": "409 lineage_limit_exceeded, zero writes",
+      "limit_name": null,
+      "days_one_identity": null,
+      "days_eight_identities": null,
+      "reached": "Sources accumulate along a lineage.",
+      "freed_by": "Nothing in place.",
+      "tests": [
+        "lineage_sources_is_accepted_just_below_the_limit",
+        "lineage_sources_is_refused_at_the_limit"
+      ]
+    }
+  ]
+}
