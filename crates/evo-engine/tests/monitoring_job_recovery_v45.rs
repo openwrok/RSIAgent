@@ -599,6 +599,9 @@ async fn accepted_job(store: &Store, ctx: &Context, key: &str) -> String {
         pending_terminal_state: None,
         optimization: None,
         backup: None,
+        routing_policy_digest: None,
+        routing_model_digest: None,
+        development_control_id: None,
     };
     let mut session = store.session().await.unwrap();
     session.put(ctx, "job", &id, owner, &job).await.unwrap();
@@ -896,6 +899,9 @@ async fn drift_stale_lease_or_revoked_watermark_blocks_completion() {
         pending_terminal_state: None,
         optimization: None,
         backup: None,
+        routing_policy_digest: None,
+        routing_model_digest: None,
+        development_control_id: None,
     };
     let mut session = store.session().await.unwrap();
     session

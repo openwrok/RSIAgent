@@ -55,6 +55,7 @@ INIT_SENTINEL_SCHEMA = "rsia.dispatch_init.v1"
 _STOP_MARKER_NAME_RE = re.compile(r"\A\.dispatch-stopped-s([1-9][0-9]*)\.json\Z")
 _SUCCESSOR_MARKER_NAME_RE = re.compile(r"\A\.dispatch-successor-s([1-9][0-9]*)\.json\Z")
 _DISPATCH_TMP_NAME_RE = re.compile(r"\A\.dispatch-.*\.[0-9a-f]{8}\.tmp\Z")
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 REGISTRATION_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 GATE0_BUDGET_LINES = frozenset({"B-01", "B-12"})
 BUDGET_LINES_REQUIRING_REGISTRATION_ID = frozenset(
@@ -720,6 +721,8 @@ def _validate_wal_entry(obj: Any) -> None:
             raise ValueError("invalid budget_line in WAL header")
         if not _is_pos_int(obj.get("authorization_seq")):
             raise ValueError("invalid authorization_seq in WAL header")
+        if type(obj.get("limit_sha256")) is not str or _HEX64_RE.fullmatch(obj["limit_sha256"]) is None:
+            raise ValueError("invalid or missing limit_sha256 in WAL header")
         return
     if op == "open_seq":
         if (
@@ -729,6 +732,8 @@ def _validate_wal_entry(obj: Any) -> None:
             raise ValueError("invalid budget_line in WAL open_seq")
         if not _is_pos_int(obj.get("authorization_seq")):
             raise ValueError("invalid authorization_seq in WAL open_seq")
+        if type(obj.get("limit_sha256")) is not str or _HEX64_RE.fullmatch(obj["limit_sha256"]) is None:
+            raise ValueError("invalid or missing limit_sha256 in WAL open_seq")
         return
     if op == "stopped":
         if (
@@ -1052,6 +1057,22 @@ class HardStopConfig:
     smoke_per_call_ceiling_usd_micros: int = SMOKE_PER_CALL_CEILING_MAX_MICROS
     golden_trace_unit_ceiling_usd_micros: int = GOLDEN_TRACE_UNIT_CEILING_MAX_MICROS
     prior_authorizations: tuple[PriorAuthorizationSpec, ...] = ()
+
+
+def _compute_limit_digest(config: HardStopConfig) -> str:
+    """Compute canonical JCS SHA-256 over the authorization's budget limits and ceilings."""
+    payload = {
+        "authorization_seq": config.authorization_seq,
+        "budget_line": config.budget_line,
+        "golden_trace_unit_ceiling_usd_micros": config.golden_trace_unit_ceiling_usd_micros,
+        "limit_total_usd_micros": config.limit_total_usd_micros,
+        "part_limits_usd_micros": {
+            k: config.part_limits_usd_micros[k]
+            for k in sorted(config.part_limits_usd_micros)
+        },
+        "smoke_per_call_ceiling_usd_micros": config.smoke_per_call_ceiling_usd_micros,
+    }
+    return hashlib.sha256(canonical_jcs_bytes(payload)).hexdigest()
 
 
 def _manual_remediation_hint(config: HardStopConfig) -> str:
@@ -1641,6 +1662,7 @@ class HardStopDispatchLedger:
                         hdr.get("op") != "header"
                         or hdr.get("budget_line") != config.budget_line
                         or hdr.get("authorization_seq") != config.authorization_seq
+                        or hdr.get("limit_sha256") != _compute_limit_digest(config)
                     ):
                         return False, "inflight.jsonl line 1 is not matching WAL header", None
                 else:
@@ -1675,6 +1697,8 @@ class HardStopDispatchLedger:
         prior_seq: int,
         self_identity: tuple[str, str | None, int],
         prior_identities: set[tuple[str, str | None, int]],
+        *,
+        allow_self_claim: bool,
     ) -> None:
         if marker.is_symlink() or not marker.is_file():
             raise LedgerDamagedError(
@@ -1698,13 +1722,22 @@ class HardStopDispatchLedger:
             existing["registration_id"],
             existing["authorization_seq"],
         )
-        if target != self_identity and target not in prior_identities:
-            raise LedgerStateError(
-                f"prior authorization_seq {prior_seq} is already claimed by another successor {target!r}"
-            )
+        if target == self_identity:
+            if not allow_self_claim:
+                raise LedgerDamagedError(
+                    f"prior authorization_seq {prior_seq} is already claimed by this successor "
+                    f"{self_identity!r} without intact ledger files or complete init sentinel; "
+                    f"manual remediation required: {_manual_remediation_hint(self.config)}"
+                )
+            return
+        if target in prior_identities:
+            return
+        raise LedgerStateError(
+            f"prior authorization_seq {prior_seq} is already claimed by another successor {target!r}"
+        )
 
-    def _verify_priors_claimable_locked(self) -> None:
-        """Read-only check before initialize_new publishes an init sentinel."""
+    def _verify_priors_claimable_locked(self, *, allow_self_claim: bool) -> None:
+        """Read-only check before initialize_new or resume publishes an init sentinel."""
         if not self.config.prior_authorizations:
             return
         self_identity, prior_identities = self._prior_identities()
@@ -1714,10 +1747,14 @@ class HardStopDispatchLedger:
             if not marker.exists() and not marker.is_symlink():
                 continue
             self._validate_existing_successor_marker_locked(
-                marker, spec.authorization_seq, self_identity, prior_identities
+                marker,
+                spec.authorization_seq,
+                self_identity,
+                prior_identities,
+                allow_self_claim=allow_self_claim,
             )
 
-    def _claim_prior_successors_locked(self) -> None:
+    def _claim_prior_successors_locked(self, *, allow_self_claim: bool) -> None:
         """Atomically and exclusively claim every prior authorization directory."""
         if not self.config.prior_authorizations:
             return
@@ -1727,7 +1764,11 @@ class HardStopDispatchLedger:
             marker = _successor_marker_path(prior_dir, spec.authorization_seq)
             if marker.exists() or marker.is_symlink():
                 self._validate_existing_successor_marker_locked(
-                    marker, spec.authorization_seq, self_identity, prior_identities
+                    marker,
+                    spec.authorization_seq,
+                    self_identity,
+                    prior_identities,
+                    allow_self_claim=allow_self_claim,
                 )
                 continue
 
@@ -1755,7 +1796,11 @@ class HardStopDispatchLedger:
             if not published:
                 # Marker appeared before os.link (concurrent successor): re-read without retrying!
                 self._validate_existing_successor_marker_locked(
-                    marker, spec.authorization_seq, self_identity, prior_identities
+                    marker,
+                    spec.authorization_seq,
+                    self_identity,
+                    prior_identities,
+                    allow_self_claim=allow_self_claim,
                 )
 
     @classmethod
@@ -1767,6 +1812,7 @@ class HardStopDispatchLedger:
                     "schema": WAL_HEADER_SCHEMA,
                     "budget_line": config.budget_line,
                     "authorization_seq": config.authorization_seq,
+                    "limit_sha256": _compute_limit_digest(config),
                 },
                 sort_keys=True,
                 separators=(",", ":"),
@@ -1825,10 +1871,10 @@ class HardStopDispatchLedger:
                     "initialize_new requires non-existent dispatches.jsonl and inflight.jsonl"
                 )
             # Verify external prior authorizations AND confirm every prior is claimable
-            # BEFORE publishing the init sentinel.
+            # BEFORE publishing the init sentinel (allow_self_claim=False blocks re-init after ledger deletion).
             with ledger._lock:
                 ledger._load_external_prior_files_locked()
-                ledger._verify_priors_claimable_locked()
+                ledger._verify_priors_claimable_locked(allow_self_claim=False)
             sentinel_bytes = cls._build_init_sentinel_bytes(config)
             published_sentinel = _publish_marker_exclusive_atomic(
                 sentinel_path,
@@ -1841,7 +1887,7 @@ class HardStopDispatchLedger:
 
             # Exclusively claim prior authorization directories before creating ledger files.
             with ledger._lock:
-                ledger._claim_prior_successors_locked()
+                ledger._claim_prior_successors_locked(allow_self_claim=False)
 
             _create_regular_with_bytes_fsync(d_path, b"")
             if _write_hook is not None:
@@ -1914,12 +1960,13 @@ class HardStopDispatchLedger:
                     f"resume_interrupted_init refused: cannot prove zero prior spend ({why}); "
                     f"manual remediation required: {_manual_remediation_hint(config)}"
                 )
+            had_complete_sentinel = parsed_sentinel is not None
             with ledger._lock:
                 ledger._load_external_prior_files_locked()
-                ledger._verify_priors_claimable_locked()
+                ledger._verify_priors_claimable_locked(allow_self_claim=had_complete_sentinel)
             # Ensure a complete init sentinel is published atomically before claiming priors / writing files.
             sentinel_path = ledger._init_sentinel_path
-            if parsed_sentinel is None:
+            if not had_complete_sentinel:
                 published_sentinel = _publish_marker_exclusive_atomic(
                     sentinel_path,
                     cls._build_init_sentinel_bytes(config),
@@ -1929,7 +1976,7 @@ class HardStopDispatchLedger:
                 if not published_sentinel:
                     cls._parse_and_validate_init_sentinel(sentinel_path, config)
             with ledger._lock:
-                ledger._claim_prior_successors_locked()
+                ledger._claim_prior_successors_locked(allow_self_claim=had_complete_sentinel)
             d_path = config.dispatches_path
             i_path = config.inflight_log_path
             if not d_path.exists():
@@ -2221,6 +2268,7 @@ class HardStopDispatchLedger:
         dict[int, str],
         set[int],
         dict[int, dict[str, int]],
+        dict[int, str],
     ]:
         if not wal_entries or wal_entries[0].get("op") != "header":
             self._fail_damaged_locked(f"{label}: missing mandatory WAL header line")
@@ -2238,6 +2286,9 @@ class HardStopDispatchLedger:
         stopped_by_seq: dict[int, str] = {}
         seen_seqs: set[int] = {int(hdr["authorization_seq"])}
         prior_sum_taken_map: dict[int, dict[str, int]] = {}
+        limit_digests_by_seq: dict[int, str] = {
+            int(hdr["authorization_seq"]): str(hdr["limit_sha256"])
+        }
 
         for idx, entry in enumerate(wal_entries, 1):
             op = entry["op"]
@@ -2248,7 +2299,15 @@ class HardStopDispatchLedger:
             elif op == "open_seq":
                 if entry["budget_line"] != self.config.budget_line:
                     self._fail_damaged_locked(f"{label}:{idx}: WAL open_seq budget_line mismatch")
-                seen_seqs.add(int(entry["authorization_seq"]))
+                seq_val = int(entry["authorization_seq"])
+                lsha = str(entry["limit_sha256"])
+                prev_sha = limit_digests_by_seq.get(seq_val)
+                if prev_sha is not None and prev_sha != lsha:
+                    self._fail_damaged_locked(
+                        f"{label}:{idx}: conflicting WAL limit_sha256 for authorization_seq {seq_val}"
+                    )
+                limit_digests_by_seq[seq_val] = lsha
+                seen_seqs.add(seq_val)
             elif op == "stopped":
                 if entry["budget_line"] != self.config.budget_line:
                     self._fail_damaged_locked(f"{label}:{idx}: WAL stopped budget_line mismatch")
@@ -2302,6 +2361,7 @@ class HardStopDispatchLedger:
             stopped_by_seq,
             seen_seqs,
             prior_sum_taken_map,
+            limit_digests_by_seq,
         )
 
     def _load_external_prior_files_locked(self) -> tuple[list[dict[str, Any]], set[int]]:
@@ -2361,6 +2421,7 @@ class HardStopDispatchLedger:
                 _stopped_map,
                 _seen_seqs,
                 _prior_sum_seqs,
+                _prior_limit_digests,
             ) = self._parse_wal_records_locked(wal_entries, label=str(i_file))
             existing_keys = {(r["arm_run_id"], r["request_seq"]) for r in rows}
             unsettled_prior = [
@@ -2500,7 +2561,27 @@ class HardStopDispatchLedger:
                 wal_stopped_map,
                 wal_seen_seqs,
                 prior_sum_taken_map,
+                wal_limit_digests,
             ) = self._parse_wal_records_locked(wal_entries, label="inflight.jsonl")
+
+            # Verify recorded WAL limit_sha256 matches current config (prevents silently raising limits on reopen).
+            expected_limit_sha = _compute_limit_digest(self.config)
+            recorded_limit_sha = wal_limit_digests.get(self.config.authorization_seq)
+            seq_has_traces = (
+                self.config.authorization_seq in wal_seen_seqs
+                or any(r["authorization_seq"] == self.config.authorization_seq for r in rows)
+            )
+            if recorded_limit_sha is None:
+                if seq_has_traces:
+                    self._fail_damaged_locked(
+                        f"authorization_seq {self.config.authorization_seq} has WAL/dispatch traces "
+                        "without a recorded WAL limit_sha256 header/open_seq"
+                    )
+            elif recorded_limit_sha != expected_limit_sha:
+                self._fail_damaged_locked(
+                    f"WAL limit_sha256 mismatch for authorization_seq {self.config.authorization_seq}; "
+                    "refusing reopen with altered budget limits"
+                )
 
             # Refuse recovering an older authorization_seq once any newer authorization_seq trace exists!
             self._check_no_newer_seq_traces_locked(rows, wal_seen_seqs)
@@ -2665,7 +2746,7 @@ class HardStopDispatchLedger:
             )
 
             # Enforce exclusive successor claims on prior authorization directories (including same-dir renewals).
-            self._claim_prior_successors_locked()
+            self._claim_prior_successors_locked(allow_self_claim=True)
 
             # PHASE 2: All checks passed -> apply eligible torn-tail repairs (backup + truncate + dir fsync).
             if i_insp.tail_state != "clean":
@@ -2707,6 +2788,7 @@ class HardStopDispatchLedger:
                         "op": "open_seq",
                         "budget_line": self.config.budget_line,
                         "authorization_seq": self.config.authorization_seq,
+                        "limit_sha256": expected_limit_sha,
                     },
                     label="inflight.jsonl",
                     hook_stage="wal_open_seq",

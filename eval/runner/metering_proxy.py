@@ -1654,6 +1654,7 @@ class MeteringProxyServer:
         self._lock = threading.Lock()
         # Serializes all model dispatches for this bound arm run / call unit.
         self._dispatch_serial_lock = threading.Lock()
+        self._close_lock = threading.Lock()
         self._arms: dict[str, ArmMeteringState] = {}
         self._egress_log: list[EgressEvent] = []
         self._disallowed_egress_attempts = 0
@@ -1869,24 +1870,27 @@ class MeteringProxyServer:
         # Mark closing FIRST so any handler acquiring _dispatch_serial_lock after this point
         # refuses immediately (503, zero outbound, zero gate calls).
         self._closing = True
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
-            self._server = None
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-            self._thread = None
-        # Drain any in-flight serialized model dispatch before signaling gate unregister.
-        with self._dispatch_serial_lock:
-            pass
-        if self._registered_with_gate:
-            unreg_fn = getattr(self.config.dispatch_gate, "unregister_proxy", None)
-            if callable(unreg_fn):
-                try:
-                    unreg_fn(self._proxy_id)
-                except Exception:
-                    pass
-            self._registered_with_gate = False
+        with self._close_lock:
+            srv = self._server
+            if srv is not None:
+                self._server = None
+                srv.shutdown()
+                srv.server_close()
+            thr = self._thread
+            if thr is not None:
+                self._thread = None
+                thr.join(timeout=5)
+            # Drain any in-flight serialized model dispatch before signaling gate unregister.
+            with self._dispatch_serial_lock:
+                pass
+            if self._registered_with_gate:
+                self._registered_with_gate = False
+                unreg_fn = getattr(self.config.dispatch_gate, "unregister_proxy", None)
+                if callable(unreg_fn):
+                    try:
+                        unreg_fn(self._proxy_id)
+                    except Exception:
+                        pass
 
     @staticmethod
     def _write_json(
