@@ -16,7 +16,8 @@ use evo_storage::budget::{
     BudgetArtifact, BudgetCallFence, BudgetCallRecord, BudgetCallRefence, BudgetCallReservation,
     BudgetCallState, BudgetDispatchDecision, BudgetExecutionProvenance, BudgetPreDispatchRefusal,
     BudgetStage, E05TicketWitness, ModelCallSettlementEvidence, RootBudgetRecord,
-    StagePlanAttribution, StagePlanControlSelector, StagePlanRefusal, UsageCharge,
+    StagePerCallLimit, StagePlanAttribution, StagePlanControlSelector, StagePlanRefusal,
+    UsageCharge,
 };
 use evo_storage::routing::ServiceState;
 use evo_storage::{Session, Store};
@@ -104,12 +105,58 @@ pub struct BudgetPortBinding {
     pub root_budget_id: String,
 }
 
-impl BrokerConfig {
-    fn validate(&self) -> Result<()> {
+/// What a broker of a routed stage is built from: it has no cap of its own,
+/// each new reservation reads the one in force (plan2:AM-49).
+pub(crate) struct LiveCapConfig {
+    pub billing_scope: String,
+    pub actor: String,
+    pub currency: String,
+    pub pricing_version: String,
+    pub lease_seconds: i64,
+}
+
+/// Where the amount of a new reservation comes from.
+#[derive(Debug, Clone, Copy)]
+enum PerCallCap {
+    Fixed(i64),
+    Live,
+}
+
+#[derive(Clone)]
+struct BrokerSettings {
+    billing_scope: String,
+    actor: String,
+    currency: String,
+    pricing_version: String,
+    cap: PerCallCap,
+    lease_seconds: i64,
+}
+
+impl BrokerSettings {
+    fn validate_identity(&self) -> Result<()> {
         identifier(&self.billing_scope)?;
         identifier(&self.actor)?;
         identifier(&self.currency)?;
-        identifier(&self.pricing_version)?;
+        identifier(&self.pricing_version)
+    }
+}
+
+impl From<BrokerConfig> for BrokerSettings {
+    fn from(config: BrokerConfig) -> Self {
+        Self {
+            billing_scope: config.billing_scope,
+            actor: config.actor,
+            currency: config.currency,
+            pricing_version: config.pricing_version,
+            cap: PerCallCap::Fixed(config.max_cost_micros),
+            lease_seconds: config.lease_seconds,
+        }
+    }
+}
+
+impl BrokerConfig {
+    fn validate(&self) -> Result<()> {
+        BrokerSettings::from(self.clone()).validate_identity()?;
         if self.max_cost_micros <= 0 || self.lease_seconds <= 0 {
             return Err(Error::Invalid(
                 "broker cost cap and lease duration must be positive".into(),
@@ -242,7 +289,7 @@ impl ModelTransport for DisabledModelTransport {
 pub struct PersistentModelBroker<T> {
     store: Store,
     transport: T,
-    config: BrokerConfig,
+    config: BrokerSettings,
     clock: Arc<dyn Fn() -> Result<i64> + Send + Sync>,
 }
 
@@ -255,6 +302,29 @@ impl PersistentModelBroker<DisabledModelTransport> {
 impl<T: ModelTransport> PersistentModelBroker<T> {
     pub fn new(store: Store, transport: T, config: BrokerConfig) -> Result<Self> {
         config.validate()?;
+        Ok(Self {
+            store,
+            transport,
+            config: config.into(),
+            clock: Arc::new(evo_core::now),
+        })
+    }
+
+    pub(crate) fn with_live_cap(store: Store, transport: T, config: LiveCapConfig) -> Result<Self> {
+        let config = BrokerSettings {
+            billing_scope: config.billing_scope,
+            actor: config.actor,
+            currency: config.currency,
+            pricing_version: config.pricing_version,
+            cap: PerCallCap::Live,
+            lease_seconds: config.lease_seconds,
+        };
+        config.validate_identity()?;
+        if config.lease_seconds <= 0 {
+            return Err(Error::Invalid(
+                "broker lease duration must be positive".into(),
+            ));
+        }
         Ok(Self {
             store,
             transport,
@@ -273,7 +343,7 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         Ok(Self {
             store,
             transport,
-            config,
+            config: config.into(),
             clock: Arc::new(move || Ok(clock())),
         })
     }
@@ -290,6 +360,9 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         crate::optimization::refuse_job_group(&request.task.ticket_id)?;
         let ctx = self.broker_context(namespace)?;
         let capability = self.transport.formal_capability().ok_or(Error::Forbidden)?;
+        let PerCallCap::Fixed(max_cost_micros) = self.config.cap else {
+            return Err(Error::Forbidden);
+        };
         let now = self.now()?;
         let call_id = format!(
             "formal-call-{}",
@@ -323,7 +396,7 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                 "rsia.formal_task_request.v1",
                 &request,
             )?),
-            max_cost_micros: self.config.max_cost_micros,
+            max_cost_micros,
             lease_token: token,
             lease_until: now
                 .checked_add(self.config.lease_seconds)
@@ -951,6 +1024,46 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         })
     }
 
+    /// The amount a reservation of this call asks for (plan2:AM-49). Under a live
+    /// cap a call on the ledger keeps what it holds, and a new one takes the
+    /// root's cap as it stands in this Session, within the stage's own limit
+    /// where a plan has one. A stage the plan leaves out is not judged here: the
+    /// reservation refuses it. `None` means a new call has no root to take the
+    /// cap from.
+    async fn reservation_micros(
+        &self,
+        session: &mut Session,
+        ctx: &Context,
+        stage: BudgetStage,
+        on_ledger: Option<&BudgetCallRecord>,
+    ) -> Result<Option<i64>> {
+        if let PerCallCap::Fixed(micros) = self.config.cap {
+            return Ok(Some(micros));
+        }
+        if let Some(call) = on_ledger {
+            return Ok(Some(call.reserved_micros));
+        }
+        let scope = &self.config.billing_scope;
+        let Some(root) = session.root_budget(ctx, scope).await? else {
+            return Ok(None);
+        };
+        let live = root.per_call_cap_micros;
+        Ok(Some(
+            match session.root_stage_per_call_limit(ctx, scope, stage).await? {
+                StagePerCallLimit::Allocated(limit) if limit > 0 => limit.min(live),
+                _ => live,
+            },
+        ))
+    }
+
+    /// Whether this still-undispatched call may no longer be sent under the cap
+    /// in force. A live cap never judges a call that has left `Reserved`.
+    fn exceeds_cap(&self, call: &BudgetCallRecord, micros: i64, root: &RootBudgetRecord) -> bool {
+        micros > root.per_call_cap_micros
+            && (matches!(self.config.cap, PerCallCap::Fixed(_))
+                || call.state == BudgetCallState::Reserved)
+    }
+
     async fn release_pre_dispatch(
         &self,
         mut session: Session,
@@ -1101,21 +1214,6 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
             )
             .as_bytes(),
         );
-        let reservation = BudgetCallReservation {
-            billing_scope: self.config.billing_scope.clone(),
-            call_id: request.request_id.clone(),
-            dispatch_group_id: request.episode_id.clone(),
-            stage: model_stage_budget(request.stage),
-            actual_input_digest: request.cache_key_digest.clone(),
-            request_artifact: Some(BudgetArtifact::from_serializable(
-                MODEL_REQUEST_ARTIFACT_SCHEMA,
-                &request,
-            )?),
-            max_cost_micros: self.config.max_cost_micros,
-            lease_token,
-            lease_until,
-            now,
-        };
         let source_ids = request
             .source_closure
             .iter()
@@ -1123,23 +1221,62 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
             .collect::<Vec<_>>();
         let mut session = self.store.session().await?;
         // Asked again here: the call may have been reserved since the read above.
+        let on_ledger = session
+            .budget_call(&ctx, &self.config.billing_scope, &request.request_id)
+            .await?;
         if !recorded
-            && session
-                .budget_call(&ctx, &self.config.billing_scope, &request.request_id)
-                .await?
-                .is_none()
+            && on_ledger.is_none()
             && let Some(refusal) = self
                 .registration_refusal(&mut session, &ctx, &request)
                 .await?
         {
             return Ok(refusal);
         }
+        let stage = model_stage_budget(request.stage);
+        let Some(max_cost_micros) = self
+            .reservation_micros(&mut session, &ctx, stage, on_ledger.as_ref())
+            .await?
+        else {
+            return Ok(pre_dispatch_refusal(
+                &request,
+                &BudgetPreDispatchRefusal::RootAuthorizationMissing,
+            ));
+        };
+        let reservation = BudgetCallReservation {
+            billing_scope: self.config.billing_scope.clone(),
+            call_id: request.request_id.clone(),
+            dispatch_group_id: request.episode_id.clone(),
+            stage,
+            actual_input_digest: request.cache_key_digest.clone(),
+            request_artifact: Some(BudgetArtifact::from_serializable(
+                MODEL_REQUEST_ARTIFACT_SCHEMA,
+                &request,
+            )?),
+            max_cost_micros,
+            lease_token,
+            lease_until,
+            now,
+        };
         let mut call = match session
             .reserve_budget_call_with_sources_typed(&ctx, &reservation, &source_ids)
             .await?
         {
             Ok(call) => call,
-            Err(refusal) => return Ok(pre_dispatch_refusal(&request, &refusal)),
+            Err(refusal) => {
+                // A routed stage is refused by its plan on the record, as
+                // through the bound entry. A fixed-cap broker writes no event.
+                if refusal.is_stage_plan() && matches!(self.config.cap, PerCallCap::Live) {
+                    drop(session);
+                    self.append_stage_plan_refusal(
+                        &ctx,
+                        &reservation.billing_scope,
+                        reservation.stage,
+                        &refusal,
+                    )
+                    .await?;
+                }
+                return Ok(pre_dispatch_refusal(&request, &refusal));
+            }
         };
         if call.state == BudgetCallState::Reserved && now > call.lease_until {
             let roots = source_ids
@@ -1186,8 +1323,8 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
         if let Some(code) = unsent.or_else(|| {
             (root.currency != self.config.currency
                 || root.pricing_version != self.config.pricing_version
-                || self.config.max_cost_micros > root.per_call_cap_micros)
-                .then_some("configuration_mismatch")
+                || self.exceeds_cap(&call, max_cost_micros, &root))
+            .then_some("configuration_mismatch")
         }) {
             return self
                 .release_pre_dispatch(session, &ctx, &request, &root, &fence, code)
@@ -1360,7 +1497,7 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         })
         .await?;
         let unrecorded = recorded.is_none();
-        if let Some(call) = recorded {
+        if let Some(call) = &recorded {
             if call.actual_input_digest != request.cache_key_digest
                 || call
                     .request_artifact
@@ -1375,10 +1512,10 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                 ));
             }
             if let Some(claim) = management {
-                crate::boxed(|| claim.require_call(&mut session, &call, &artifact)).await?;
+                crate::boxed(|| claim.require_call(&mut session, call, &artifact)).await?;
             }
             if call.state != BudgetCallState::Reserved {
-                let response = bound_existing_response(&request, &root, &call)?;
+                let response = bound_existing_response(&request, &root, call)?;
                 session.commit().await?;
                 // A late persisted response remains an accounting fact. Closing
                 // execution after this read cannot authorize another dispatch.
@@ -1410,14 +1547,19 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                 dispatch: RejectedDispatch::NotDispatched,
             });
         };
+        let stage = model_stage_budget(request.stage);
+        let max_cost_micros =
+            crate::boxed(|| self.reservation_micros(&mut session, &ctx, stage, recorded.as_ref()))
+                .await?
+                .ok_or(Error::Budget)?;
         let reservation = BudgetCallReservation {
             billing_scope: self.config.billing_scope.clone(),
             call_id: request.request_id.clone(),
             dispatch_group_id: request.episode_id.clone(),
-            stage: model_stage_budget(request.stage),
+            stage,
             actual_input_digest: request.cache_key_digest.clone(),
             request_artifact: Some(artifact.clone()),
-            max_cost_micros: self.config.max_cost_micros,
+            max_cost_micros,
             lease_token: fingerprint(&(
                 self.config.actor.as_str(),
                 self.config.billing_scope.as_str(),
@@ -1506,8 +1648,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         let refusal = unsent.or_else(|| {
             (root.currency != self.config.currency
                 || root.pricing_version != self.config.pricing_version
-                || self.config.max_cost_micros > root.per_call_cap_micros)
-                .then_some("configuration_mismatch")
+                || self.exceeds_cap(&call, max_cost_micros, &root))
+            .then_some("configuration_mismatch")
         });
         let decision = if let Some(reason) = refusal {
             let released = session
