@@ -24,6 +24,9 @@ pub struct Rule {
     pub class: Class,
     pub min_entropy: Option<f64>,
     regex: meta::Regex,
+    /// What these rules cannot say in one pattern without look-around.
+    value_needs: Option<meta::Regex>,
+    unless: Option<meta::Regex>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +51,8 @@ struct Draft<'a> {
     class: Option<&'a str>,
     pattern: Option<&'a str>,
     min_entropy: Option<f64>,
+    value_needs: Option<&'a str>,
+    unless: Option<&'a str>,
 }
 
 /// The `key = value` lines of one table, each with its line number.
@@ -93,8 +98,9 @@ pub(super) fn regex_builder() -> meta::Builder {
     builder
 }
 
-/// Read `[[rule]]` tables: single-quoted strings, and a number for the one
-/// optional key. Anything else is refused.
+/// Read `[[rule]]` tables: single-quoted strings, and a number for
+/// `min_entropy`. `value_needs` is a pattern the value must match; `unless` one
+/// that, matching the whole match, makes it no hit. Anything else is refused.
 pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
     let bad = |line: usize| Error::Invalid(format!("tripwire rules: line {line}"));
     let mut drafts: Vec<Draft<'_>> = Vec::new();
@@ -106,6 +112,8 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
                 "rule_id" => draft.rule_id.replace(string()?).is_some(),
                 "class" => draft.class.replace(string()?).is_some(),
                 "pattern" => draft.pattern.replace(string()?).is_some(),
+                "value_needs" => draft.value_needs.replace(string()?).is_some(),
+                "unless" => draft.unless.replace(string()?).is_some(),
                 "min_entropy" => {
                     let bits: f64 = value.parse().map_err(|_| bad(number))?;
                     if !(0.0..=8.0).contains(&bits) {
@@ -138,12 +146,14 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
             "rubric" => Class::Rubric,
             _ => return Err(invalid()),
         };
-        let regex = regex_builder().build(pattern).map_err(|_| invalid())?;
+        let build = |p| regex_builder().build(p).map_err(|_| invalid());
         rules.push(Rule {
             rule_id: id.to_owned(),
             class,
             min_entropy: draft.min_entropy,
-            regex,
+            regex: build(pattern)?,
+            value_needs: draft.value_needs.map(build).transpose()?,
+            unless: draft.unless.map(build).transpose()?,
         });
     }
     if rules.is_empty() {
@@ -181,12 +191,18 @@ pub fn detect(text: &str) -> Result<Vec<Hit>> {
             let Some(whole) = captures.get_match() else {
                 break;
             };
-            at = whole.end().max(whole.start() + 1);
             let span = captures.get_group_by_name("value");
             let (mut start, mut end) =
                 span.map_or((whole.start(), whole.end()), |s| (s.start, s.end));
+            // What a pattern reads behind the value may start the next match.
+            at = end.max(whole.start() + 1);
             let low = |min| entropy(&text.as_bytes()[start..end]) < min;
-            if rule.min_entropy.is_some_and(low) {
+            let found_in =
+                |r: &meta::Regex, range: Range<usize>| r.is_match(&text.as_bytes()[range]);
+            if rule.min_entropy.is_some_and(low)
+                || (rule.value_needs.as_ref()).is_some_and(|r| !found_in(r, start..end))
+                || (rule.unless.as_ref()).is_some_and(|r| found_in(r, whole.range()))
+            {
                 continue;
             }
             // Bytes are matched, so widen to whole characters.

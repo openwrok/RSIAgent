@@ -7,6 +7,8 @@
 # part replaced; without one, the whole match is. `min_entropy` (bits per byte of
 # `value`) is an initial value, as are the lengths in the patterns. Where hits
 # overlap, the earliest start wins, then the earliest rule in this file.
+# `value_needs` is a pattern the value must also match; a match that `unless`
+# matches is no hit.
 # Only the TOML used here is read: single-quoted strings and plain numbers.
 
 # Through the END line when there is one, else to the end of the base64 block:
@@ -41,6 +43,57 @@ rule_id = 'gitlab_token'
 class = 'secret'
 pattern = 'gl(?:pat|dt|rt|cbt|ptt|ft|imt|agent|oas|soat)-[A-Za-z0-9_-]{20,}'
 
+# Keys that start `sk-`. The dashed forms need a run of 16 letters and digits,
+# which names made of words do not have.
+[[rule]]
+rule_id = 'model_api_key'
+class = 'secret'
+pattern = '(?:\b|\\[nrt])(?P<value>sk-(?:ant-[A-Za-z0-9_-]{32,}|(?:proj|svcacct|admin)-[A-Za-z0-9_-]*?[A-Za-z0-9]{16}[A-Za-z0-9_-]*|[A-Za-z0-9]{32,}))'
+min_entropy = 3.0
+
+[[rule]]
+rule_id = 'slack_token'
+class = 'secret'
+pattern = '(?:xoxe\.)?(?:xox[abeprs]-(?:[0-9]+-)+[A-Za-z0-9][A-Za-z0-9-]{5,}|xapp-[0-9]-[A-Z0-9]+-[0-9]+-[A-Za-z0-9-]{8,})'
+min_entropy = 2.0
+
+[[rule]]
+rule_id = 'slack_webhook'
+class = 'secret'
+pattern = 'hooks\.slack\.com/(?:services|workflows|triggers)/(?P<value>T[A-Z0-9]{6,}/[A-Za-z0-9/]{30,})'
+min_entropy = 2.5
+
+[[rule]]
+rule_id = 'npm_token'
+class = 'secret'
+pattern = 'npm_[A-Za-z0-9]{36}'
+min_entropy = 3.0
+
+# The value of a command line option, after a space or `=`. Variables,
+# placeholders, paths and further options are not values. Unquoted, a value
+# needs a digit or a mark, so that a plain name passes. After `--secret` alone,
+# `projects/...` or two `/` make a resource name; other options may hold base64.
+[[rule]]
+rule_id = 'secret_option_double_quoted'
+class = 'secret'
+pattern = '--(?:password|passwd|token|secret(?:[_-]key)?|api[_-]?(?:key|secret|token)|client[_-]?secret|(?:access|auth|refresh)[_-]?token)(?:=|[ \t]+)\\?\x22(?P<value>[^\x22\\\r\n\t $<\[{%.,;)+/~-][^\x22\\\r\n]{5,})'
+min_entropy = 2.0
+unless = '^--secret(?:=|[ \t]+)\\?[\x22\x27]?(?:projects/|[^/]*/[^/]*/)'
+
+[[rule]]
+rule_id = 'secret_option_single_quoted'
+class = 'secret'
+pattern = '--(?:password|passwd|token|secret(?:[_-]key)?|api[_-]?(?:key|secret|token)|client[_-]?secret|(?:access|auth|refresh)[_-]?token)(?:=|[ \t]+)\\?\x27(?P<value>[^\x27\\\r\n\t $<\[{%.,;)+/~-][^\x27\\\r\n]{5,})'
+min_entropy = 2.0
+unless = '^--secret(?:=|[ \t]+)\\?[\x22\x27]?(?:projects/|[^/]*/[^/]*/)'
+
+[[rule]]
+rule_id = 'secret_option_unquoted'
+class = 'secret'
+pattern = '--(?:password|passwd|token|secret(?:[_-]key)?|api[_-]?(?:key|secret|token)|client[_-]?secret|(?:access|auth|refresh)[_-]?token)(?:=|[ \t]+)(?P<value>[0-9!#^*+?][^\s\x22\x27`\\;|&<>()]{3,}|[^\s\x22\x27`\\;|&<>()0-9!@#^*+?$\[\]{}%./~-][^\s\x22\x27`\\;|&<>()0-9!@#^*+~?]*[0-9!@#^*+~?][^\s\x22\x27`\\;|&<>()]*)'
+min_entropy = 2.0
+unless = '^--secret(?:=|[ \t]+)\\?[\x22\x27]?(?:projects/|[^/]*/[^/]*/)'
+
 [[rule]]
 rule_id = 'jwt'
 class = 'secret'
@@ -56,8 +109,8 @@ rule_id = 'url_password'
 class = 'secret'
 pattern = '://[^\s/?#@:\x22\x27]*:(?P<value>(?:[^\s/?#\x22\x27\[]|\[[^R\s/?#\x22\x27])[^\s/?#\x22\x27]*)@'
 
-# The three assignment rules never start a value with `[R`, so that a marker is
-# not taken for one. A quoted value may follow a type annotation.
+# The assignment rules never start a value with `[R`, so that a marker is not
+# taken for one. A quoted value may follow a type annotation.
 [[rule]]
 rule_id = 'assignment_double_quoted'
 class = 'secret'
@@ -70,11 +123,25 @@ class = 'secret'
 pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\\?[\x22\x27]\]?)?[ \t]*(?::[ \t]*&?[A-Za-z0-9_<>\x27 ]+=|=>|:=|=|:)[ \t]*\\?\x27(?P<value>(?:[^\x27\\\r\n\[]|\\[^\r\n]|\[[^R\x27\\\r\n])(?:[^\x27\\\r\n]|\\[^\r\n]){7,})'
 min_entropy = 2.5
 
-# A value starting with `:` or `=` is a path (`::`) or a comparison (`==`).
+# The environment form, `NAME=value`: an upper case name, no space around `=`.
+# A value starting `$`, `<` or `(` refers to one. Before the unquoted rule, so
+# that it names the hits both make.
+[[rule]]
+rule_id = 'assignment_env'
+class = 'secret'
+pattern = '(?:(?m:^)[+-]?|[ \t\r\n;\x22\x27\x60]|&&|\\n)[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*=(?P<value>(?:[^\s\x22\x27\x60=$<(\[]|\[[^R\s\x22\x27\x60])[^\s\x22\x27\x60]{7,})'
+min_entropy = 2.5
+
+# Any other unquoted form: a whole token with a letter and a digit. It ends the
+# text or stands before white space, a quote, closing punctuation, an escape or
+# the next `name=` of a list; before anything else it is code, or only the front
+# of something longer.
 [[rule]]
 rule_id = 'assignment_unquoted'
 class = 'secret'
-pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\\?[\x22\x27]\]?)?[ \t]*(?:=>|:=|=|:)[ \t]*(?P<value>(?:[^\s\x22\x27`=:\[]|\[[^R\s\x22\x27`])[^\s\x22\x27`]{7,})'
+pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\\?[\x22\x27]\]?)?[ \t]*(?:=>|:=|=|:)[ \t]*(?P<value>[A-Za-z0-9+/~!@#%^*][A-Za-z0-9+/=_.~!@#$%^*&-]{7,})(?:\z|\s|(?:[\x22\x27\x60]|[,;)}\]]+)\.?(?:[^A-Za-z0-9+/=_.~!@#$%^*&-]|\z)|\\(?:[nrt\x22\x27\r\n]|\z)|[;,][ \t]*[A-Za-z_][A-Za-z0-9_ .-]{0,40}=)'
+unless = '^(?i:secret)=projects/'
+value_needs = '[A-Za-z].*[0-9]|[0-9].*[A-Za-z]'
 min_entropy = 2.5
 
 [[rule]]
