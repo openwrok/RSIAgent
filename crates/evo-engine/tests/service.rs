@@ -937,3 +937,81 @@ async fn prepare_cannot_create_a_service_run_under_the_id_of_a_trusted_run() {
         .unwrap();
     assert_eq!(replay.run.id, first.run.id);
 }
+
+/// A memory record with a chosen id, in a bank of this namespace.
+async fn put_memory_record(store: &evo_storage::Store, database: &std::path::Path, id: &str) {
+    use evo_storage::memory::banks::{CreateBankRequest, DataUse, InstanceKind};
+    use evo_storage::sqlx::{self, Connection};
+    let mut session = store.session().await.unwrap();
+    let request = CreateBankRequest {
+        request_key: "memory-bank".into(),
+        repo_id: "repo".into(),
+        bank_label: "main".into(),
+        data_use: DataUse::Development,
+    };
+    let admin = evo_core::Context::new("tenant-a", "admin", evo_core::Role::Admin).unwrap();
+    let bank = session
+        .create_memory_bank(&admin, InstanceKind::PersistentDev, &request)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    let mut connection =
+        sqlx::SqliteConnection::connect(&format!("sqlite://{}", database.display()))
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO memory_records(record_id,bank_id,lineage_id,signal_sha256,scope_id,kind,state,narrative_summary,content_sha256,run_id,commit_seq,created_at_ms) VALUES(?,?,'lineage',?,'project','working_fact','active','summary',?,'run',1,0)",
+    )
+    .bind(id)
+    .bind(bank.bank_id)
+    .bind("a".repeat(64))
+    .bind("b".repeat(64))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_trace_cannot_be_stored_under_the_id_of_a_memory_record() {
+    let (dir, service, host, _config) = setup().await;
+    put_memory_record(
+        service.store(),
+        &dir.path().join("service.sqlite3"),
+        "rec-taken",
+    )
+    .await;
+    let before = tables(dir.path());
+    let refused = service
+        .record_trace(&host, &trace_authority("rec-taken"))
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::Conflict(m)) if m.contains("a memory record already has this id")),
+        "{refused:?}"
+    );
+    assert_eq!(tables(dir.path()), before);
+}
+
+#[tokio::test]
+async fn prepare_cannot_create_a_service_run_under_the_id_of_a_memory_record() {
+    let (dir, service, _host, config) = setup().await;
+    let agent = context("agent-a", Role::Agent);
+    let id = format!(
+        "run-{}",
+        &hash(
+            ["tenant-a", "agent-a", "prepare.v3", "record-first"]
+                .join("\0")
+                .as_bytes()
+        )[..24]
+    );
+    put_memory_record(service.store(), &dir.path().join("service.sqlite3"), &id).await;
+    let before = tables(dir.path());
+    let refused = service
+        .prepare_complete(&agent, keyed_prepare("record-first"), &config)
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::Conflict(m)) if m.contains("a memory record already has this id")),
+        "{refused:?}"
+    );
+    assert_eq!(tables(dir.path()), before);
+}

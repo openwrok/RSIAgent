@@ -6,6 +6,7 @@ use evo_storage::Store;
 use evo_storage::lifecycle::{CleanupState, CleanupStatus, LifecycleStore, TypedObjectRef};
 use evo_storage::memory::banks::{ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind};
 use evo_storage::memory::error::MemoryError;
+use evo_storage::memory::ids::extracted_record_id;
 use evo_storage::memory::ingest::{IngestCandidate, IngestInput, IngestResponse};
 use evo_storage::revocation::{RevocationCause, RevocationFinding};
 use evo_storage::sqlx::{self, Connection, SqliteConnection};
@@ -403,4 +404,24 @@ async fn a_tombstone_of_a_record_is_named_to_a_request_for_the_other_kind() {
         "{refused:?}"
     );
     assert_eq!(counts(&f).await, before);
+}
+
+#[tokio::test]
+async fn an_ingest_never_writes_a_record_under_the_id_of_another_source() {
+    type Body = fn(&str) -> Value;
+    for (kind, body) in [
+        ("run", trusted_run as Body),
+        ("artifact", import_source as Body),
+    ] {
+        let f = fixture().await;
+        let id = extracted_record_id(&f.bank, &f.epoch, "i1", &hash(b"signal")).unwrap();
+        put(&f, kind, &id, &body(&id)).await;
+        let before = counts(&f).await;
+        let refused = ingest(&f, &input(&f, "i1", "one")).await;
+        assert!(
+            matches!(&refused, Err(MemoryError::Store(Error::Conflict(_)))),
+            "{kind}: {refused:?}"
+        );
+        assert_eq!(counts(&f).await, before, "{kind}");
+    }
 }

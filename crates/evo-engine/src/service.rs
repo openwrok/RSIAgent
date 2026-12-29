@@ -1026,8 +1026,9 @@ impl OwnedRecord for Improvement {
     }
 }
 
-/// A service run and a trusted run are both revocation sources, whose tombstone
-/// is keyed by id alone: never create the second one under an id (plan2:D-104).
+/// A service run, a trusted run and a memory record are all revocation sources,
+/// whose tombstone is keyed by id alone: never create a service run under the id
+/// of one of the others (plan2:D-104).
 async fn refuse_trusted_run_id(session: &mut Session, caller: &Context, id: &str) -> Result<()> {
     if session
         .registered_revocable_source(
@@ -1039,6 +1040,19 @@ async fn refuse_trusted_run_id(session: &mut Session, caller: &Context, id: &str
     {
         return Err(Error::Conflict(format!(
             "service run {id} cannot be created: a run already has this id \
+             (a revocation tombstone is keyed by id)"
+        )));
+    }
+    if session
+        .registered_revocable_source(
+            caller,
+            evo_core::evidence::RevocableSourceKind::MemoryRecord,
+            id,
+        )
+        .await?
+    {
+        return Err(Error::Conflict(format!(
+            "service run {id} cannot be created: a memory record already has this id \
              (a revocation tombstone is keyed by id)"
         )));
     }
