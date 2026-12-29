@@ -553,6 +553,13 @@ struct RestoreReceipt {
     isolated: bool,
     trusted_anchor: ReceiptAnchor,
     receipt_scope: String,
+    /// Present only when `restore_backup.py` ran without `--rsia-bin`; service
+    /// startup remains blocked until `rsia restore-scrub` produces
+    /// `restore.scrub.json` bound to these exact `restore.json` bytes (`plan2:AM-47`).
+    #[serde(default)]
+    scrub_status: Option<String>,
+    #[serde(default)]
+    service_start_blocked: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -615,6 +622,18 @@ fn parse_receipt(bytes: &[u8]) -> Result<RestoreReceipt, String> {
             "restore receipt scope is {:?}, not {RECEIPT_SCOPE:?}",
             receipt.receipt_scope
         ));
+    }
+    match (
+        receipt.scrub_status.as_deref(),
+        receipt.service_start_blocked.as_deref(),
+    ) {
+        (None, None) => {}
+        (Some("pending"), Some(msg)) if msg.contains("rsia restore-scrub --data-dir") => {}
+        _ => {
+            return Err(
+                "restore receipt scrub_status/service_start_blocked fields are inconsistent".into(),
+            );
+        }
     }
     if !is_lower_hex64(&receipt.backup_manifest_sha256) {
         return Err("restore receipt backup_manifest_sha256 is not 64 lowercase hex digits".into());

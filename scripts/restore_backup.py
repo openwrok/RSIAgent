@@ -935,8 +935,22 @@ def main():
             raise IsolationError("trusted anchor changed during restore")
         anchor_receipt=latest_anchor
         replay_delta(temp/"rsia.sqlite3",events)
+        scrub_cmd = f"rsia restore-scrub --data-dir {dest}"
+        if args.trusted_revocations_db is not None:
+            scrub_cmd += f" --trusted-revocations-db {args.trusted_revocations_db}"
+        receipt_doc = {
+            "schema_version":"rsia.restore_receipt.v2",
+            "backup_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+            "replayed_revoke_events": len(events),
+            "isolated": False,
+            "trusted_anchor": anchor_receipt,
+            "receipt_scope":"local_only_not_for_export",
+        }
+        if rsia_bin is None:
+            receipt_doc["scrub_status"] = "pending"
+            receipt_doc["service_start_blocked"] = f"service cannot start yet; run: {scrub_cmd}"
         with os.fdopen(os.open(temp/"restore.json",os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"w") as receipt:
-            receipt.write(json.dumps({"schema_version":"rsia.restore_receipt.v2","backup_manifest_sha256":hashlib.sha256(raw).hexdigest(),"replayed_revoke_events":len(events),"isolated":False,"trusted_anchor":anchor_receipt,"receipt_scope":"local_only_not_for_export"})+"\n")
+            receipt.write(json.dumps(receipt_doc)+"\n")
             receipt.flush();os.fsync(receipt.fileno())
         if applied:
             # Operator-facing side record; restore.json and the startup gate are unchanged.
@@ -953,7 +967,10 @@ def main():
     except (IsolationError,OSError,sqlite3.Error,subprocess.SubprocessError,ValueError,KeyError,TypeError) as error:
         shutil.rmtree(temp,ignore_errors=True)
         print(f"ISOLATE {error}; not mounting",file=sys.stderr);return 1
-    print(f"RESTORE_OK events={len(events)} migrations_applied={','.join(str(m['version']) for m in applied) or 'none'}");return 0
+    print(f"RESTORE_OK events={len(events)} migrations_applied={','.join(str(m['version']) for m in applied) or 'none'}")
+    if rsia_bin is None:
+        print(f"SCRUB_REQUIRED service cannot start yet; run: {scrub_cmd}")
+    return 0
 
 if __name__=="__main__":
     os.umask(0o077)

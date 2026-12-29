@@ -106,7 +106,7 @@ Read this section before you rely on any backup. `restore_backup.py` accepts a b
 - **Restoring twice.** Work on a second copy of the backup. If a repeated restore says `unlisted backup file`, delete `rsia.sqlite3-wal` and `rsia.sqlite3-shm` from the **backup** directory (never from a data directory).
 - **The trusted database is taken on your word.** The script cannot detect an old copy that you name as current.
 - **Namespaces without a watermark are mostly not compared.** Their management jobs, evaluations and other records are checked neither at restore nor at the first start. Budget tables are compared for all namespaces.
-- **First start.** Start a restored directory with `--trusted-revocations-db` on `serve` or `mcp`. After it has been admitted, later starts must omit the option.
+- **First start.** Always pass `--rsia-bin /path/to/rsia` to `scripts/restore_backup.py` so `rsia restore-scrub` runs before the restored directory is published (omitting `--rsia-bin` leaves the directory blocked from starting until `rsia restore-scrub --data-dir <dir> --trusted-revocations-db <anchor>` succeeds). Then start the restored directory with `--trusted-revocations-db` on `serve` or `mcp`. After it has been admitted, later starts must omit the option.
 
 ### Going back from a later version
 

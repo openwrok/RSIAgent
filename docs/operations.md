@@ -106,6 +106,23 @@ that source. **It does not mean that the text is gone from the disk.**
   that session with the host's own means. A session started after the revocation does not get the
   record.
 
+## Restoring from a backup
+
+Restore a stopped backup into a new, empty directory with `scripts/restore_backup.py` and always pass `--rsia-bin` so physical revocation scrub runs before publication (`plan2:AM-47`, `plan2:A1-03`):
+
+```sh
+python3 scripts/restore_backup.py \
+  --backup /path/to/backup-dir \
+  --dest /path/to/new-data-dir \
+  --revoke-delta /path/to/revoke-delta.json \
+  --trusted-revocations-db /path/to/current/rsia.sqlite3 \
+  --rsia-bin /path/to/rsia
+```
+
+- When `--rsia-bin` (or `RSIA_BIN`) is supplied, `restore_backup.py` invokes `rsia restore-scrub --data-dir <dir> --trusted-revocations-db <anchor>` on the private staging copy and publishes the directory only after `restore.scrub.json` is written.
+- If `--rsia-bin` is omitted, `restore_backup.py` records `scrub_status: "pending"` in `restore.json` and ends with `SCRUB_REQUIRED`; `rsia serve` and `rsia mcp` refuse to start until you run `rsia restore-scrub --data-dir <dir> --trusted-revocations-db <anchor>`.
+- On the first start after restore, pass `--trusted-revocations-db /path/to/current/rsia.sqlite3` to `rsia serve` or `rsia mcp`; omit that flag on later starts once `restore.admission.json` has been written.
+
 ## Phase-2 plan pin
 
 `governance/plan2-manifest.json` pins the two private phase-2 plan documents by digest (plan2:D-91, plan2:A0A-14). It holds ids, digests, sizes, dates and a numeric account id, never text.
