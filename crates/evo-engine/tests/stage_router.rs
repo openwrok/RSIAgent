@@ -39,13 +39,15 @@ use evo_engine::service_registration::{
     transport_code_digest,
 };
 use evo_engine::stage_router::{StageBrokerAccount, StageBrokerRouter};
-use evo_storage::Store;
 use evo_storage::budget::{
     BudgetArtifact, BudgetCallRecord, BudgetCallReservation, BudgetCallState, BudgetStage,
     RootBudgetAuthorization, RootStagePlanBindRequest, parse_root_budget_amend,
 };
 use evo_storage::routing::{ServiceRegistration, ServiceState, model_identity_digest};
-use evo_storage::sqlx::{self, Connection};
+use evo_storage::{
+    Store,
+    sqlx::{self, Connection},
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -1533,6 +1535,58 @@ async fn a_reserved_call_of_a_retired_service_is_released_unsent() {
     }
     assert_eq!(services.counts(), services.expected(&[]));
     assert_released(&store, &request.request_id, "routing_service_retired", 0).await;
+}
+
+/// The registration can be gone from under a router that was built with it.
+#[tokio::test]
+async fn a_reserved_call_of_an_unregistered_service_is_released_unsent() {
+    let services = Services::new(None);
+    let (_dir, path, store) = seeded_store().await;
+    let router = router(&store, &services, &SLOTS).await;
+    authorize_root(&store, router.pricing_version()).await;
+    let plain = model_request(
+        "resumed",
+        ModelStage::Merge,
+        &services.model_digest("merge"),
+    );
+    let bound = CurrentBoundModelRequest::new(
+        model_request(
+            "resumed-bound",
+            ModelStage::Merge,
+            &services.model_digest("merge"),
+        ),
+        current_compiler_use(&store, 1).await,
+    )
+    .unwrap();
+    reserve(&store, &plain).await;
+    reserve_bound(&store, &bound).await;
+    let raw = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let gone = sqlx::query("DELETE FROM model_service_registrations WHERE service_id=?")
+        .bind(service_id("merge"))
+        .execute(&raw)
+        .await
+        .unwrap();
+    assert_eq!(gone.rows_affected(), 1);
+    raw.close().await;
+
+    let response = router.dispatch(plain.clone()).await.unwrap();
+    assert_wrong_model(&response, &plain.request_id);
+    assert_released(&store, &plain.request_id, "configuration_mismatch", CAP).await;
+    let response = router
+        .dispatch_compiler_bound(read_bound(&bound))
+        .await
+        .unwrap();
+    assert_wrong_model(&response, "optimizer-resumed-bound");
+    assert_released(
+        &store,
+        "optimizer-resumed-bound",
+        "configuration_mismatch",
+        0,
+    )
+    .await;
+    assert_eq!(services.counts(), services.expected(&[]));
 }
 
 /// A router built after the retirement has no broker for the slot.

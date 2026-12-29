@@ -4853,21 +4853,20 @@ async fn a_retired_service_of_a_stage_the_step_does_not_surely_call_lets_it_comp
 
 #[tokio::test]
 async fn a_retired_service_of_a_sure_stage_refuses_the_job_at_its_start() {
-    for (slot, allow_rank_call) in [
-        ("reflection", true),
-        ("reflection", false),
-        ("ranking", true),
-    ] {
+    for (slot, allow_rank_call) in [("reflection", true), ("reflection", false)] {
         let table = RoutingTable::new("model", &ROUTED_SLOTS, 200);
         let fx = Routed::of(table, &["run-failure"], 8, &[slot], allow_rank_call).await;
         assert_refused_at_start(&fx);
         assert_eq!(fx.counts(), [0; 4]);
         assert!(ledger(&fx).await.0.is_empty());
     }
-    let table = RoutingTable::new("model", &ROUTED_SLOTS, 200);
-    let fx = Routed::of(table, &["run-failure"], 8, &["ranking"], false).await;
-    fx.completed().await;
-    assert_eq!(fx.counts(), [1, 0, 0, 0]);
+    // Ranking is not sure to be called: one batch leaves nothing to rank.
+    for allow_rank_call in [false, true] {
+        let table = RoutingTable::new("model", &ROUTED_SLOTS, 200);
+        let fx = Routed::of(table, &["run-failure"], 8, &["ranking"], allow_rank_call).await;
+        fx.completed().await;
+        assert_eq!(fx.counts(), [1, 0, 0, 0]);
+    }
 }
 
 /// How often the job reached a terminal state and its step a terminal record.
