@@ -1052,6 +1052,65 @@ impl ReadOnlyTx {
         Ok(plans)
     }
 
+    /// Read up to `limit` (at most 1,001) `kind = 'release'` rows from
+    /// `objects` in primary-key `(namespace, kind, id)` ascending order,
+    /// parsing each body with strict JSON validation (`plan2:H1-04`,
+    /// `plan2:H1-06`, `plan2:H1-11`).
+    pub async fn list_release_objects(
+        &mut self,
+        limit: usize,
+    ) -> Result<Vec<(String, Option<Value>)>> {
+        if limit > 1_001 {
+            return Err(Error::Invalid("view_bound_exceeded".into()));
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(RELEASES_CHAIN_SCAN_SQL)
+            .bind(&self.namespace)
+            .bind(limit as i64)
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(internal)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.try_get("id").map_err(internal)?;
+            let body: String = row.try_get("body").map_err(internal)?;
+            let parsed = parse_strict_json(&body).ok();
+            out.push((id, parsed));
+        }
+        Ok(out)
+    }
+
+    /// Inspect `EXPLAIN QUERY PLAN` for every SQL statement used by
+    /// `view.releases.chain` (`plan2:H1-06`).
+    pub async fn explain_releases_chain_plans(&mut self) -> Result<Vec<(&'static str, String)>> {
+        let mut plans = Vec::with_capacity(2);
+        plans.push((
+            "releases_chain_scan",
+            explain_sql(
+                &mut self.tx,
+                RELEASES_CHAIN_SCAN_SQL,
+                &[BindVal::Text(&self.namespace), BindVal::Int(1_001)],
+            )
+            .await?,
+        ));
+        plans.push((
+            "releases_chain_pk",
+            explain_sql(
+                &mut self.tx,
+                "SELECT id, owner, body, revision FROM objects WHERE namespace = ?1 AND kind = ?2 AND id = ?3",
+                &[
+                    BindVal::Text(&self.namespace),
+                    BindVal::Text("release"),
+                    BindVal::Text("rel-0001"),
+                ],
+            )
+            .await?,
+        ));
+        Ok(plans)
+    }
+
     /// Explicitly roll back and close the read-only transaction without ever committing.
     pub async fn close(self) -> Result<()> {
         self.tx.rollback().await.map_err(internal)
@@ -1109,6 +1168,7 @@ const CANDIDATES_STATE_AFTER_SQL: &str = concat!(
 );
 const CANDIDATES_HAS_TOMBSTONE_SQL: &str =
     "SELECT 1 FROM objects WHERE namespace = ?1 AND kind = 'tombstone' LIMIT 1";
+const RELEASES_CHAIN_SCAN_SQL: &str = "SELECT id, body FROM objects WHERE namespace = ?1 AND kind = 'release' ORDER BY id ASC LIMIT ?2";
 
 fn validate_candidate_state_filter(state: &str) -> Result<()> {
     match state {

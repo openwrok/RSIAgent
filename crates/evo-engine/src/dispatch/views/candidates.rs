@@ -337,7 +337,7 @@ pub(super) fn decode_candidate_record(expected_id: &str, value: Value) -> Result
     })
 }
 
-async fn require_admin_content_witness<T: Serialize>(
+pub(super) async fn require_admin_content_witness<T: Serialize>(
     tx: &mut ReadOnlyTx,
     kind: &str,
     id: &str,
@@ -360,7 +360,7 @@ async fn require_admin_content_witness<T: Serialize>(
     Ok(())
 }
 
-async fn check_two_stage_revocation(
+pub(super) async fn check_two_stage_revocation(
     tx: &mut ReadOnlyTx,
     roots: &[(String, String)],
 ) -> Result<bool> {

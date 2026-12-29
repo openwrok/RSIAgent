@@ -10,6 +10,7 @@ mod candidate_diff;
 mod candidates;
 mod findings;
 mod jobs_budget;
+mod releases;
 mod skills;
 
 pub(super) const OPERATIONS: [&str; 13] = [
@@ -146,6 +147,7 @@ pub fn is_view_wired(operation: &str) -> bool {
             | "view.candidates.list"
             | "view.candidates.pending"
             | "view.candidate.diff"
+            | "view.releases.chain"
     )
 }
 
@@ -183,6 +185,9 @@ pub(super) async fn execute_view(
         }
         "view.candidate.diff" => {
             candidates::candidate_diff(ctx, store, request, request_bytes, as_of_ms).await
+        }
+        "view.releases.chain" => {
+            releases::releases_chain(ctx, store, request, request_bytes, as_of_ms).await
         }
         op if OPERATIONS.contains(&op) => {
             Err(Error::Invalid("management_operation_not_wired".into()))
