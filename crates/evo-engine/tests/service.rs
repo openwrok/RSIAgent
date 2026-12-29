@@ -1015,3 +1015,37 @@ async fn prepare_cannot_create_a_service_run_under_the_id_of_a_memory_record() {
     );
     assert_eq!(tables(dir.path()), before);
 }
+
+/// A tombstone alone, whatever it names, holds its id.
+#[tokio::test]
+async fn neither_a_trace_nor_a_service_run_is_stored_under_the_id_of_a_tombstone() {
+    let (dir, service, host, config) = setup().await;
+    let agent = context("agent-a", Role::Agent);
+    let id = format!(
+        "run-{}",
+        &hash(
+            ["tenant-a", "agent-a", "prepare.v3", "record-first"]
+                .join("\0")
+                .as_bytes()
+        )[..24]
+    );
+    for id in ["trace-gone", &id] {
+        let mut session = service.store().session().await.unwrap();
+        session
+            .put(&host, "tombstone", id, host.actor(), &json!({}))
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let before = tables(dir.path());
+    let trace = service
+        .record_trace(&host, &trace_authority("trace-gone"))
+        .await;
+    assert!(matches!(&trace, Err(Error::Forbidden)), "{trace:?}");
+    assert_eq!(tables(dir.path()), before);
+    let run = service
+        .prepare_complete(&agent, keyed_prepare("record-first"), &config)
+        .await;
+    assert!(matches!(&run, Err(Error::Forbidden)), "{run:?}");
+    assert_eq!(tables(dir.path()), before);
+}
