@@ -710,6 +710,10 @@ schema = "rsia.memory_record_content.v1"
 class = "digest_input"
 
 [[format]]
+schema = "rsia.memory_cleanup_page.v1"
+class = "digest_input"
+
+[[format]]
 schema = "rsia.routing_price_set.v1"
 class = "digest_input"
 
