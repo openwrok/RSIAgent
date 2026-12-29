@@ -625,6 +625,11 @@ def verify_manifest(backup):
 # The restore knows these formats. The revocation cleanup clears their content, so
 # protected_facts does not compare them for equality.
 NOT_PROTECTED_SCHEMAS = ("rsia.management_private_input.v2",)
+# These formats are restored with the database and are not compared item-by-item against the trusted store.
+UNCOMPARED_STORED_SCHEMAS = (
+    "rsia.registered_formal_host.v3",
+    "rsia.formal_principal_set_observation.v2",
+)
 
 def protected_facts(con,namespaces):
     # Conservative restore: later consumption requires a new backup; never reset a ledger.

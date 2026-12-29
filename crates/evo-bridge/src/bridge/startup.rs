@@ -139,6 +139,7 @@ pub struct VerifiedStartup {
     pub tool: Tool,
     pub endpoint: String,
     pub token: BearerToken,
+    pub expected_identity: ExpectedHealthIdentity,
     pub caller: HealthCaller,
     pub scopes: Vec<ScopeId>,
     pub selected_bank: Option<SelectedBank>,
@@ -152,6 +153,7 @@ impl fmt::Debug for VerifiedStartup {
             .field("tool", &self.tool)
             .field("endpoint", &self.endpoint)
             .field("token", &self.token)
+            .field("expected_identity", &self.expected_identity)
             .field("caller", &self.caller)
             .field("scopes", &self.scopes)
             .field("selected_bank", &self.selected_bank)
@@ -647,6 +649,7 @@ where
         tool,
         endpoint: config.endpoint.clone(),
         token,
+        expected_identity: expected.clone(),
         caller,
         scopes,
         selected_bank,
@@ -656,38 +659,72 @@ where
 }
 
 /// Refreshes a cached active bank's `bank_epoch_id` by re-reading
-/// `GET <endpoint>/v2/health` once after `409 epoch_mismatch` (plan2:D-106).
+/// `GET <endpoint>/v2/health` once after `409 epoch_mismatch`, re-verifying
+/// every startup health identity and caller field before allowing a retry
+/// (plan2:D-106, plan2:MT-06).
 pub(crate) async fn refresh_active_bank_epoch(
     client: &reqwest::Client,
-    endpoint: &str,
-    token: &BearerToken,
+    startup: &VerifiedStartup,
     bank_id: &str,
-) -> Option<SelectedBank> {
-    let url = format!("{endpoint}/v2/health");
+) -> Result<SelectedBank, BridgeError> {
+    let url = format!("{}/v2/health", startup.endpoint);
     let mut response = client
         .get(&url)
-        .bearer_auth(token.as_str())
+        .bearer_auth(startup.token.as_str())
         .timeout(HEALTH_CHECK_TIMEOUT)
         .send()
         .await
-        .ok()?;
-    if response.status() != reqwest::StatusCode::OK {
-        return None;
+        .map_err(|_| BridgeError::ServeUnreachable)?;
+
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(BridgeError::AuthOrCallerRejected);
     }
+    if status.is_server_error() {
+        return Err(BridgeError::ServeUnreachable);
+    }
+    if status != reqwest::StatusCode::OK {
+        return Err(BridgeError::VersionOrDigestMismatch);
+    }
+
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| BridgeError::ServeUnreachable)?
+    {
         if body.len().saturating_add(chunk.len()) > MAX_HEALTH_BODY_BYTES {
-            return None;
+            return Err(BridgeError::VersionOrDigestMismatch);
         }
         body.extend_from_slice(&chunk);
     }
-    reject_duplicate_json_keys(&body).ok()?;
-    let payload: HealthV2Payload = serde_json::from_slice(&body).ok()?;
-    let banks = payload.memory_banks?;
+    reject_duplicate_json_keys(&body).map_err(|_| BridgeError::VersionOrDigestMismatch)?;
+    let payload: HealthV2Payload =
+        serde_json::from_slice(&body).map_err(|_| BridgeError::VersionOrDigestMismatch)?;
+
+    if payload.version != startup.expected_identity.version
+        || payload.git_sha != startup.expected_identity.git_sha
+        || payload.schema_digests != startup.expected_identity.schema_digests
+    {
+        return Err(BridgeError::VersionOrDigestMismatch);
+    }
+
+    let Some(caller) = payload.caller else {
+        return Err(BridgeError::AuthOrCallerRejected);
+    };
+    if caller.role != "agent"
+        || caller.ingress.as_deref() != Some("mcp_bridge")
+        || caller != startup.caller
+    {
+        return Err(BridgeError::AuthOrCallerRejected);
+    }
+
+    let banks = payload.memory_banks.ok_or(BridgeError::BankUnavailable)?;
     let matched = banks
         .into_iter()
-        .find(|bank| bank.bank_id == bank_id && bank.state == "active")?;
-    Some(SelectedBank {
+        .find(|bank| bank.bank_id == bank_id && bank.state == "active")
+        .ok_or(BridgeError::BankUnavailable)?;
+    Ok(SelectedBank {
         bank_id: matched.bank_id,
         bank_epoch_id: matched.bank_epoch_id,
     })
