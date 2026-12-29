@@ -14,7 +14,9 @@ use axum::{
 use evo_core::{
     Context, Error, Feedback, Inspect, Prepare, Proposal, Role, Validate, hash, identifier,
 };
-use evo_engine::dispatch::{ManagementOutcome, authorize_command, command_error_code};
+use evo_engine::dispatch::{
+    CommandError, CommandRefusal, ManagementOutcome, authorize_command, command_refusal,
+};
 use evo_engine::evidence::StoredTraceAuthority;
 use evo_engine::release_store::{AppliedRequestMaterial, TrustedHostExecutionEvidence};
 use evo_engine::review::{ReviewRequest, ReviewResponse};
@@ -681,41 +683,34 @@ async fn management(
     authorize_command(&caller, &operation)?;
     let body = parse_unique_value(&body, "invalid_management_payload")?;
     reject_body_identity(&body)?;
-    let outcome = state
-        .management
-        .execute(&caller, &operation, body)
-        .await
-        .map_err(|error| {
-            if let Some((status, code)) = command_error_code(&operation, &error) {
-                return HttpError::new(command_status(status), code);
-            }
-            match error {
-                Error::Invalid(message) if message == "unknown_management_operation" => {
-                    HttpError::new(StatusCode::BAD_REQUEST, "unknown_management_operation")
-                }
-                Error::Invalid(message) if message == "management_operation_plane_mismatch" => {
-                    HttpError::new(
-                        StatusCode::BAD_REQUEST,
-                        "management_operation_plane_mismatch",
-                    )
-                }
-                Error::Invalid(message) if message == "management_operation_not_wired" => {
-                    HttpError::new(StatusCode::BAD_REQUEST, "management_operation_not_wired")
-                }
-                error => error.into(),
-            }
-        })?;
+    let outcome = state.management.execute(&caller, &operation, body).await;
+    management_response(&operation, outcome)
+}
+
+/// The answer to what `execute` returned for `operation`.
+fn management_response(
+    operation: &str,
+    outcome: std::result::Result<ManagementOutcome, CommandError>,
+) -> std::result::Result<Json<Value>, HttpError> {
+    let outcome = outcome.map_err(|error| match command_refusal(operation, error) {
+        Ok(refusal) => refusal.into(),
+        Err(Error::Invalid(message)) if message == "unknown_management_operation" => {
+            HttpError::new(StatusCode::BAD_REQUEST, "unknown_management_operation")
+        }
+        Err(Error::Invalid(message)) if message == "management_operation_plane_mismatch" => {
+            HttpError::new(
+                StatusCode::BAD_REQUEST,
+                "management_operation_plane_mismatch",
+            )
+        }
+        Err(Error::Invalid(message)) if message == "management_operation_not_wired" => {
+            HttpError::new(StatusCode::BAD_REQUEST, "management_operation_not_wired")
+        }
+        Err(error) => error.into(),
+    })?;
     match outcome {
         ManagementOutcome::Job(view) => to_json(view),
         ManagementOutcome::Command(result) => Ok(Json(result)),
-    }
-}
-
-/// The two statuses a registered command code has.
-fn command_status(status: u16) -> StatusCode {
-    match status {
-        400 => StatusCode::BAD_REQUEST,
-        _ => StatusCode::CONFLICT,
     }
 }
 
@@ -876,7 +871,7 @@ fn to_json<T: Serialize>(value: T) -> std::result::Result<Json<Value>, HttpError
 struct HttpError {
     status: StatusCode,
     code: &'static str,
-    details: Option<evo_core::capacity::CapacityConflict>,
+    details: Option<Value>,
 }
 
 impl HttpError {
@@ -899,7 +894,7 @@ impl From<Error> for HttpError {
             Error::Capacity(details) => Self {
                 status: StatusCode::CONFLICT,
                 code: "conflict",
-                details: Some(details),
+                details: Some(json!(details)),
             },
             Error::Budget => Self::new(StatusCode::TOO_MANY_REQUESTS, "budget_unavailable"),
             Error::Cancelled => Self::new(StatusCode::CONFLICT, "cancelled"),
@@ -912,11 +907,22 @@ impl From<Error> for HttpError {
     }
 }
 
+impl From<CommandRefusal> for HttpError {
+    fn from(refusal: CommandRefusal) -> Self {
+        Self {
+            status: StatusCode::from_u16(refusal.status)
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            code: refusal.code,
+            details: refusal.details.map(Value::Object),
+        }
+    }
+}
+
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
         let mut body = json!({"error":{"code":self.code}});
         if let Some(details) = self.details {
-            body["error"]["details"] = json!(details);
+            body["error"]["details"] = details;
         }
         (self.status, Json(body)).into_response()
     }
@@ -977,5 +983,91 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             json!({"error":{"code":"conflict"}})
         );
+    }
+
+    async fn answered(response: impl IntoResponse) -> (u16, Value) {
+        let response = response.into_response();
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn command(
+        outcome: std::result::Result<ManagementOutcome, CommandError>,
+    ) -> (u16, Value) {
+        match management_response("budget.root.amend", outcome) {
+            Ok(body) => answered(body).await,
+            Err(error) => answered(error).await,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_answers_with_its_result_or_its_code() {
+        let result = json!({"replayed": false, "stopped": true});
+        assert_eq!(
+            command(Ok(ManagementOutcome::Command(result.clone()))).await,
+            (200, result)
+        );
+        for (error, status, code) in [
+            (
+                CommandError::refusal("invalid_budget_amend_payload"),
+                400,
+                "invalid_budget_amend_payload",
+            ),
+            (
+                CommandError::refusal("root_budget_stopped"),
+                409,
+                "root_budget_stopped",
+            ),
+            (
+                Error::Conflict("request_key_payload_mismatch".into()).into(),
+                409,
+                "request_key_payload_mismatch",
+            ),
+            (
+                Error::Conflict("private text".into()).into(),
+                409,
+                "conflict",
+            ),
+            (
+                Error::Invalid("private text".into()).into(),
+                400,
+                "invalid_input",
+            ),
+            (Error::NotFound.into(), 404, "not_found"),
+            (Error::Forbidden.into(), 403, "forbidden"),
+            (CommandError::refusal("private_text"), 500, "internal_error"),
+        ] {
+            assert_eq!(
+                command(Err(error)).await,
+                (status, json!({"error": {"code": code}}))
+            );
+        }
+        let detailed = CommandError::detailed("invalid_input", [("field", json!("reason"))]);
+        assert_eq!(
+            command(Err(detailed)).await,
+            (
+                400,
+                json!({"error": {"code": "invalid_input", "details": {"field": "reason"}}})
+            )
+        );
+    }
+
+    /// The statuses no command in the table has yet.
+    #[tokio::test]
+    async fn a_refusal_keeps_its_status() {
+        for (status, code) in [(404, "not_found"), (503, "write_deadline_exceeded")] {
+            let refusal = CommandRefusal {
+                status,
+                code,
+                details: None,
+            };
+            assert_eq!(
+                answered(HttpError::from(refusal)).await,
+                (status, json!({"error": {"code": code}}))
+            );
+        }
     }
 }

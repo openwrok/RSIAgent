@@ -20,7 +20,10 @@ use crate::streaming_evaluator::{
     ProtectedHoldoutRecordV2, RegisteredEvaluationControl, RegisteredEvaluationControlV3,
     StreamingEvaluationStatus,
 };
-pub use command::{ManagementOutcome, authorize_command, command_error_code};
+pub use command::{
+    CommandConfig, CommandError, CommandRefusal, ManagementOutcome, authorize_command,
+    command_refusal,
+};
 use evo_core::contract::{MODEL_TOOLS, admin_ops, reject_admin_as_model_tool};
 #[cfg(test)]
 use evo_core::curriculum::ProbeTerminal;
@@ -751,6 +754,7 @@ pub struct ManagementDispatcher {
     recovery_started: Arc<AtomicBool>,
     active_workers: Arc<Mutex<BTreeSet<String>>>,
     optimization_runtime: Option<Arc<crate::optimization::ManagementOptimizationRuntime>>,
+    command_config: CommandConfig,
 }
 
 impl ManagementDispatcher {
@@ -786,6 +790,7 @@ impl ManagementDispatcher {
             recovery_started: Arc::new(AtomicBool::new(false)),
             active_workers: Arc::new(Mutex::new(BTreeSet::new())),
             optimization_runtime: runtime.map(Arc::new),
+            command_config: CommandConfig::default(),
         })
     }
 

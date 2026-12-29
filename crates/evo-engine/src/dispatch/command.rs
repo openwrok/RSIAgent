@@ -7,12 +7,16 @@
 //! family's function, which in one write transaction decides a replay of the
 //! same request key before anything that depends on stored state.
 //!
-//! `run` executes inside the request future. If that future is dropped, by a
-//! closed connection or a shutdown, a transaction whose commit has not started
-//! is rolled back and one whose commit has started is applied whole. The caller
-//! learns which by sending the same request key again.
+//! `run` executes inside the request future. A graceful stop waits for the
+//! command and it is answered. A disconnect or a kill drops it: a transaction
+//! whose commit has not started is rolled back and one whose commit has started
+//! is applied whole. The caller learns which by sending the same request key
+//! again, except for `development.edit_template.register`,
+//! `development.improver_patch.register` and
+//! `optimization.source_selection.grant`, which store no idempotency row.
 use super::*;
 use evo_core::management_registry::{ExecutionKind, Plane, RoleRequirement, lookup};
+use serde_json::Map;
 use std::future::Future;
 
 /// What one management operation answers with.
@@ -24,9 +28,67 @@ pub enum ManagementOutcome {
     Command(Value),
 }
 
+/// What a family's `run` answers with when it does not answer with a result.
+#[derive(Debug)]
+pub enum CommandError {
+    /// A refusal with its own registered code and, for some codes, details.
+    Refusal {
+        code: &'static str,
+        details: Option<Map<String, Value>>,
+    },
+    /// An engine error, answered as on every other route; its text stays here.
+    Engine(Error),
+}
+
+impl CommandError {
+    pub fn refusal(code: &'static str) -> Self {
+        Self::Refusal {
+            code,
+            details: None,
+        }
+    }
+
+    /// The keys are the ones the register lists for the code.
+    pub fn detailed<const N: usize>(code: &'static str, details: [(&str, Value); N]) -> Self {
+        let details = details.map(|(key, value)| (key.to_owned(), value));
+        Self::Refusal {
+            code,
+            details: Some(details.into_iter().collect()),
+        }
+    }
+}
+
+impl From<Error> for CommandError {
+    fn from(error: Error) -> Self {
+        Self::Engine(error)
+    }
+}
+
+/// A refusal as it is answered.
+#[derive(Debug, PartialEq)]
+pub struct CommandRefusal {
+    pub status: u16,
+    pub code: &'static str,
+    pub details: Option<Map<String, Value>>,
+}
+
+/// Read-only process configuration that commands are judged under.
+#[derive(Debug, Clone, Copy)]
+pub struct CommandConfig {
+    /// One identity per role and no host classes.
+    pub single_identity: bool,
+}
+
+impl Default for CommandConfig {
+    fn default() -> Self {
+        Self {
+            single_identity: true,
+        }
+    }
+}
+
 /// The refusals that answer with their own code (plan2:D-107): operation, code,
-/// HTTP status. A 400 code comes from `Error::Invalid` and a 409 code from
-/// `Error::Conflict`, in both cases with exactly the code as the text.
+/// HTTP status. The status of an answer comes from here only.
 const ERROR_CODES: &[(&str, &str, u16)] = &[
     ("budget.root.amend", "invalid_input", 400),
     ("budget.root.amend", "invalid_budget_amend_payload", 400),
@@ -46,18 +108,44 @@ const ERROR_CODES: &[(&str, &str, u16)] = &[
     ("service.routing.bind", "routing_capacity_exceeded", 409),
 ];
 
-/// The status and code a command's error answers with, when its text is a code
-/// registered for the operation. Any other text is internal and stays here.
-pub fn command_error_code(operation: &str, error: &Error) -> Option<(u16, &'static str)> {
-    let (text, status) = match error {
-        Error::Invalid(text) => (text, 400),
-        Error::Conflict(text) => (text, 409),
-        _ => return None,
+/// The refusal an error of `operation` answers with: a registered refusal, or
+/// an `Error::Invalid` (400) or `Error::Conflict` (409) whose text is exactly a
+/// registered code. Anything else comes back as the engine error to answer; an
+/// unregistered refusal is an internal error.
+pub fn command_refusal(
+    operation: &str,
+    error: CommandError,
+) -> std::result::Result<CommandRefusal, Error> {
+    let row = |code: &str| {
+        ERROR_CODES
+            .iter()
+            .find(|row| row.0 == operation && row.1 == code)
     };
-    ERROR_CODES
-        .iter()
-        .find(|row| row.0 == operation && row.1 == text && row.2 == status)
-        .map(|row| (row.2, row.1))
+    match error {
+        CommandError::Refusal { code, details } => {
+            let &(_, code, status) = row(code).ok_or(Error::Internal)?;
+            Ok(CommandRefusal {
+                status,
+                code,
+                details,
+            })
+        }
+        CommandError::Engine(error) => {
+            let found = match &error {
+                Error::Invalid(text) => row(text).filter(|row| row.2 == 400),
+                Error::Conflict(text) => row(text).filter(|row| row.2 == 409),
+                _ => None,
+            };
+            match found {
+                Some(&(_, code, status)) => Ok(CommandRefusal {
+                    status,
+                    code,
+                    details: None,
+                }),
+                None => Err(error),
+            }
+        }
+    }
 }
 
 /// For a synchronous command, the caller must have the role its registry entry
@@ -76,36 +164,38 @@ pub fn authorize_command(ctx: &Context, operation: &str) -> Result<()> {
 async fn run_family(
     ctx: Context,
     store: Store,
+    config: CommandConfig,
     operation: &'static str,
     payload: Value,
-) -> Result<Value> {
-    let (ctx, store) = (&ctx, &store);
+) -> std::result::Result<Value, CommandError> {
+    let (ctx, store, config) = (&ctx, &store, &config);
     match operation {
         op if memory_bank::OPERATIONS.contains(&op) => {
-            memory_bank::run(ctx, store, op, payload).await
+            memory_bank::run(ctx, store, config, op, payload).await
         }
         op if memory_records_correct::OPERATIONS.contains(&op) => {
-            memory_records_correct::run(ctx, store, op, payload).await
+            memory_records_correct::run(ctx, store, config, op, payload).await
         }
         op if budget_amend::OPERATIONS.contains(&op) => {
-            budget_amend::run(ctx, store, op, payload).await
+            budget_amend::run(ctx, store, config, op, payload).await
         }
         op if service_routing::OPERATIONS.contains(&op) => {
-            service_routing::run(ctx, store, op, payload).await
+            service_routing::run(ctx, store, config, op, payload).await
         }
         op if optimization_sources::OPERATIONS.contains(&op) => {
-            optimization_sources::run(ctx, store, op, payload).await
+            optimization_sources::run(ctx, store, config, op, payload).await
         }
         op if memory_policy::OPERATIONS.contains(&op) => {
-            memory_policy::run(ctx, store, op, payload).await
+            memory_policy::run(ctx, store, config, op, payload).await
         }
         op if dev_channel::OPERATIONS.contains(&op) => {
-            dev_channel::run(ctx, store, op, payload).await
+            dev_channel::run(ctx, store, config, op, payload).await
         }
         op if findings_ack::OPERATIONS.contains(&op) => {
-            findings_ack::run(ctx, store, op, payload).await
+            findings_ack::run(ctx, store, config, op, payload).await
         }
-        _ => Err(Error::Invalid("management_operation_not_wired".into())),
+        // Every `SyncCommand` entry has an arm above.
+        _ => Err(Error::Internal.into()),
     }
 }
 
@@ -117,7 +207,7 @@ impl ManagementDispatcher {
         ctx: &Context,
         operation: &str,
         payload: Value,
-    ) -> Result<ManagementOutcome> {
+    ) -> std::result::Result<ManagementOutcome, CommandError> {
         self.execute_with(ctx, operation, payload, run_family).await
     }
 
@@ -127,10 +217,10 @@ impl ManagementDispatcher {
         operation: &str,
         payload: Value,
         family: F,
-    ) -> Result<ManagementOutcome>
+    ) -> std::result::Result<ManagementOutcome, CommandError>
     where
-        F: FnOnce(Context, Store, &'static str, Value) -> Fut,
-        Fut: Future<Output = Result<Value>>,
+        F: FnOnce(Context, Store, CommandConfig, &'static str, Value) -> Fut,
+        Fut: Future<Output = std::result::Result<Value, CommandError>>,
     {
         let Some(entry) =
             lookup(operation).filter(|entry| entry.execution == ExecutionKind::SyncCommand)
@@ -139,11 +229,12 @@ impl ManagementDispatcher {
             return Ok(ManagementOutcome::Job(Box::new(view)));
         };
         if entry.plane != Plane::Dispatch {
-            return Err(Error::Invalid("management_operation_plane_mismatch".into()));
+            return Err(Error::Invalid("management_operation_plane_mismatch".into()).into());
         }
         authorize_command(ctx, entry.name)?;
         self.require_trusted(ctx)?;
-        family(ctx.clone(), self.store.clone(), entry.name, payload)
+        let store = self.store.clone();
+        family(ctx.clone(), store, self.command_config, entry.name, payload)
             .await
             .map(ManagementOutcome::Command)
     }
@@ -163,14 +254,15 @@ mod tests {
     async fn probe(
         ctx: Context,
         store: Store,
+        _config: CommandConfig,
         _operation: &'static str,
         payload: Value,
-    ) -> Result<Value> {
+    ) -> std::result::Result<Value, CommandError> {
         let key = payload["id"].as_str().unwrap_or_default().to_owned();
         let mut session = store.session().await?;
         if let Some(first) = session.get::<Value>(&ctx, PROBE_KIND, &key).await? {
             if first != payload {
-                return Err(Error::Conflict("request_key_payload_mismatch".into()));
+                return Err(Error::Conflict("request_key_payload_mismatch".into()).into());
             }
             return Ok(json!({"replayed": true}));
         }
@@ -218,6 +310,50 @@ mod tests {
             .collect()
     }
 
+    /// The families whose `run` still refuses. Wiring one takes it out of this
+    /// list, and the register check then asks for all of its codes.
+    const UNWIRED: [&[&str]; 8] = [
+        &memory_bank::OPERATIONS,
+        &memory_records_correct::OPERATIONS,
+        &budget_amend::OPERATIONS,
+        &service_routing::OPERATIONS,
+        &optimization_sources::OPERATIONS,
+        &memory_policy::OPERATIONS,
+        &dev_channel::OPERATIONS,
+        &findings_ack::OPERATIONS,
+    ];
+
+    /// A missing family arm answers `Internal`, so it fails both branches.
+    #[tokio::test]
+    async fn every_command_reaches_its_family() {
+        let (_dir, dispatcher, admin) = fixture().await;
+        for name in commands() {
+            let answer = dispatcher.execute(&admin, name, Value::Null).await;
+            assert!(
+                !matches!(answer, Err(CommandError::Engine(Error::Internal))),
+                "{name} has no family arm"
+            );
+            let unwired = matches!(
+                &answer,
+                Err(CommandError::Engine(Error::Invalid(code)))
+                    if code == "management_operation_not_wired"
+            );
+            assert_eq!(unwired, UNWIRED.concat().contains(&name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_family_is_told_the_process_configuration() {
+        let (_dir, dispatcher, admin) = fixture().await;
+        let outcome = dispatcher
+            .execute_with(&admin, PROBE, Value::Null, async |_, _, config, _, _| {
+                Ok(json!(config.single_identity))
+            })
+            .await
+            .unwrap();
+        assert_eq!(result_of(outcome), json!(true));
+    }
+
     #[test]
     fn every_command_has_one_family_and_an_admin_dispatch_entry() {
         let families: [&[&str]; 8] = [
@@ -244,13 +380,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unwired_commands_refuse_by_role_first_and_write_nothing() {
+    async fn commands_refuse_by_role_first_and_write_nothing() {
         let (_dir, dispatcher, admin) = fixture().await;
         for name in commands() {
-            assert!(matches!(
-                dispatcher.execute(&admin, name, Value::Null).await,
-                Err(Error::Invalid(code)) if code == "management_operation_not_wired"
-            ));
             // The job path keeps refusing them.
             assert!(matches!(
                 dispatcher.submit(&admin, name, Value::Null).await,
@@ -266,7 +398,7 @@ mod tests {
                 assert!(
                     matches!(
                         dispatcher.execute(&ctx, name, Value::Null).await,
-                        Err(Error::Forbidden)
+                        Err(CommandError::Engine(Error::Forbidden))
                     ),
                     "{name} {role:?}"
                 );
@@ -274,7 +406,7 @@ mod tests {
             let stranger = Context::new("other", "admin", Role::Admin).unwrap();
             assert!(matches!(
                 dispatcher.execute(&stranger, name, Value::Null).await,
-                Err(Error::Forbidden)
+                Err(CommandError::Engine(Error::Forbidden))
             ));
         }
         for kind in ["job", "management_private_input"] {
@@ -296,7 +428,8 @@ mod tests {
         assert_eq!(run(1).await.unwrap(), json!({"replayed": true}));
         assert!(matches!(
             run(2).await,
-            Err(Error::Conflict(code)) if code == "request_key_payload_mismatch"
+            Err(CommandError::Engine(Error::Conflict(code)))
+                if code == "request_key_payload_mismatch"
         ));
         assert_eq!(count(&dispatcher, &admin, PROBE_KIND).await, 1);
         for kind in ["job", "management_private_input"] {
@@ -307,7 +440,10 @@ mod tests {
         let refused = dispatcher
             .execute_with(&agent, PROBE, json!({"id": "two"}), probe)
             .await;
-        assert!(matches!(refused, Err(Error::Forbidden)));
+        assert!(matches!(
+            refused,
+            Err(CommandError::Engine(Error::Forbidden))
+        ));
         assert_eq!(count(&dispatcher, &admin, PROBE_KIND).await, 1);
     }
 
@@ -332,16 +468,25 @@ mod tests {
 
     #[test]
     fn only_an_exact_registered_code_passes_through() {
-        let invalid = |text: &str| Error::Invalid(text.into());
-        let conflict = |text: &str| Error::Conflict(text.into());
-        let budget = |error: Error| command_error_code("budget.root.amend", &error);
+        let invalid = |text: &str| CommandError::Engine(Error::Invalid(text.into()));
+        let conflict = |text: &str| CommandError::Engine(Error::Conflict(text.into()));
+        let budget = |error| command_refusal("budget.root.amend", error);
+        let answered = |status, code| CommandRefusal {
+            status,
+            code,
+            details: None,
+        };
         assert_eq!(
-            budget(invalid("invalid_budget_amend_payload")),
-            Some((400, "invalid_budget_amend_payload"))
+            budget(invalid("invalid_budget_amend_payload")).unwrap(),
+            answered(400, "invalid_budget_amend_payload")
         );
         assert_eq!(
-            budget(conflict("root_budget_stopped")),
-            Some((409, "root_budget_stopped"))
+            budget(conflict("root_budget_stopped")).unwrap(),
+            answered(409, "root_budget_stopped")
+        );
+        assert_eq!(
+            budget(CommandError::refusal("root_budget_stopped")).unwrap(),
+            answered(409, "root_budget_stopped")
         );
         for refused in [
             conflict("invalid_budget_amend_payload"),
@@ -352,44 +497,32 @@ mod tests {
             conflict("Root_budget_stopped"),
             conflict("management job physical binding differs"),
             invalid("routing_stage_missing"),
-            Error::NotFound,
-            Error::Internal,
         ] {
-            assert_eq!(budget(refused), None);
+            assert!(matches!(
+                budget(refused),
+                Err(Error::Invalid(_) | Error::Conflict(_))
+            ));
         }
-        assert_eq!(
-            command_error_code("findings.ack", &conflict("request_key_payload_mismatch")),
-            None
-        );
-    }
-
-    /// Rows of the register: code, HTTP status when it has one, interfaces.
-    fn registered_codes() -> Vec<(String, Option<u16>, Vec<String>)> {
-        let text = include_str!("../../../../governance/error-codes.toml");
-        let rows: Vec<_> = text
-            .split("\n[[codes]]\n")
-            .skip(1)
-            .map(|block| {
-                let field = |key: &str| {
-                    block
-                        .lines()
-                        .find_map(|line| line.strip_prefix(key)?.strip_prefix(" = "))
-                        .unwrap_or_else(|| panic!("{key} is missing in {block}"))
-                };
-                (
-                    serde_json::from_str(field("code")).unwrap(),
-                    field("http_status").parse().ok(),
-                    serde_json::from_str(field("interfaces")).unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(rows.len(), text.matches("[[codes]]").count());
-        rows
+        assert!(matches!(
+            budget(Error::NotFound.into()),
+            Err(Error::NotFound)
+        ));
+        // A refusal under a code the operation does not have is a fault here.
+        for code in ["routing_stage_missing", "no_such_code"] {
+            assert!(matches!(
+                budget(CommandError::refusal(code)),
+                Err(Error::Internal)
+            ));
+        }
+        assert!(matches!(
+            command_refusal("findings.ack", conflict("request_key_payload_mismatch")),
+            Err(Error::Conflict(_))
+        ));
     }
 
     #[test]
     fn the_code_table_agrees_with_the_register() {
-        let register = registered_codes();
+        let register = register::rows();
         for (operation, code, status) in ERROR_CODES {
             assert!(commands().contains(operation), "{operation}");
             assert!(
@@ -405,20 +538,203 @@ mod tests {
                 "{operation} {code} {status} is not registered"
             );
         }
-        // For an operation in the table, every 400 or 409 row that names it is in
-        // the table.
-        for (code, status, interfaces) in &register {
-            let Some(status @ (400 | 409)) = status else {
+        // An operation that is wired, or already in the table, has every row
+        // that names it, and `invalid_input`, which every operation may answer.
+        for operation in commands() {
+            if UNWIRED.concat().contains(&operation)
+                && !ERROR_CODES.iter().any(|row| row.0 == operation)
+            {
                 continue;
-            };
-            for operation in interfaces {
-                if ERROR_CODES.iter().any(|row| row.0 == operation) {
-                    assert!(
-                        ERROR_CODES.contains(&(operation, code, *status)),
-                        "{operation} {code} is registered but not in the table"
-                    );
+            }
+            for (code, status, interfaces) in &register {
+                if code != "invalid_input" && !interfaces.iter().any(|name| name == operation) {
+                    continue;
                 }
+                let status = status.unwrap_or_else(|| panic!("{code} has no HTTP status"));
+                assert!(
+                    ERROR_CODES.contains(&(operation, code, status)),
+                    "{operation} {code} {status} is registered but not in the table"
+                );
             }
         }
+    }
+
+    #[test]
+    fn details_are_checked_against_the_register() {
+        use register::details_problem as problem;
+        let check = |code: &'static str, details: Value| {
+            let Value::Object(details) = details else {
+                return problem(code, None);
+            };
+            problem(code, Some(&details))
+        };
+        let capacity = json!({"limit_name": "bank_count", "used": 8, "limit": 8, "delta": 1});
+        assert_eq!(check("memory_capacity_exceeded", capacity.clone()), None);
+        for (key, value) in [
+            ("limit_name", json!("banks")),
+            ("used", json!("8")),
+            ("delta", json!(1.5)),
+            ("extra", json!(1)),
+        ] {
+            let mut wrong = capacity.clone();
+            wrong[key] = value;
+            assert!(check("memory_capacity_exceeded", wrong).is_some(), "{key}");
+        }
+        let mut missing = capacity;
+        missing.as_object_mut().unwrap().remove("limit");
+        assert!(check("memory_capacity_exceeded", missing).is_some());
+        assert!(check("memory_capacity_exceeded", Value::Null).is_some());
+
+        // Optional details, in one of two shapes.
+        assert_eq!(check("invalid_input", Value::Null), None);
+        assert_eq!(check("invalid_input", json!({"field": "pointer"})), None);
+        let step = json!({"limit_name": "step_sources", "limit": 1, "actual": 2});
+        assert_eq!(check("invalid_input", step), None);
+        assert!(check("invalid_input", json!({"limit_name": "step_sources"})).is_some());
+
+        // Listed `field` values, one of them a prefix.
+        for (field, ok) in [
+            ("policy", true),
+            ("edit_template.name", true),
+            ("edit_template.", false),
+            ("other", false),
+        ] {
+            let details = json!({"field": field});
+            assert_eq!(
+                check("step_inputs_mismatch", details).is_none(),
+                ok,
+                "{field}"
+            );
+        }
+
+        // A code without details in the register takes none.
+        assert_eq!(check("bank_exists", Value::Null), None);
+        assert!(check("bank_exists", json!({"field": "x"})).is_some());
+
+        register::assert_details(&CommandError::detailed(
+            "dev_channel_subject_not_pending",
+            [("producer_job_state", json!("unknown"))],
+        ));
+    }
+}
+
+/// The register, `governance/error-codes.toml`, as the tests of this module and
+/// of the families read it.
+#[cfg(test)]
+pub(super) mod register {
+    use super::CommandError;
+    use serde_json::{Map, Value};
+
+    const TEXT: &str = include_str!("../../../../governance/error-codes.toml");
+
+    fn blocks() -> impl Iterator<Item = &'static str> {
+        TEXT.split("\n[[codes]]\n").skip(1)
+    }
+
+    fn field<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+        block
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix(" = "))
+    }
+
+    fn json<T: serde::de::DeserializeOwned>(block: &str, key: &str) -> T {
+        let value = field(block, key).unwrap_or_else(|| panic!("{key} is missing in {block}"));
+        serde_json::from_str(value).unwrap()
+    }
+
+    /// Code, HTTP status when it has one, interfaces.
+    pub fn rows() -> Vec<(String, Option<u16>, Vec<String>)> {
+        let rows: Vec<_> = blocks()
+            .map(|block| {
+                (
+                    json(block, "code"),
+                    field(block, "http_status").and_then(|status| status.parse().ok()),
+                    json(block, "interfaces"),
+                )
+            })
+            .collect();
+        assert_eq!(rows.len(), TEXT.matches("[[codes]]").count());
+        rows
+    }
+
+    /// The `key = value` lines of each table of `block` headed `header`.
+    fn tables(block: &str, header: &str) -> Vec<Vec<(String, Value)>> {
+        block
+            .split("\n[")
+            .filter_map(|table| {
+                let (first, body) = table.split_once('\n')?;
+                (format!("[{first}") == header).then(|| {
+                    body.lines()
+                        .filter_map(|line| line.split_once(" = "))
+                        .map(|(key, value)| (key.into(), serde_json::from_str(value).unwrap()))
+                        .collect()
+                })
+            })
+            .collect()
+    }
+
+    /// Whether `details` has every required key and no key the shape does not
+    /// name, with integers and listed values where the shape says so.
+    fn fits(shape: &[(String, Value)], details: &Map<String, Value>) -> bool {
+        let list = |name: &str| -> Vec<&str> {
+            shape
+                .iter()
+                .filter(|(key, _)| key == name)
+                .filter_map(|(_, value)| value.as_array())
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect()
+        };
+        let (required, integers) = (list("required"), list("integer_fields"));
+        required.iter().all(|key| details.contains_key(*key))
+            && details.iter().all(|(key, value)| {
+                if integers.contains(&key.as_str()) && !(value.is_i64() || value.is_u64()) {
+                    return false;
+                }
+                let allowed = list(key);
+                if allowed.is_empty() {
+                    return required.contains(&key.as_str());
+                }
+                value.as_str().is_some_and(|value| {
+                    // "a.<...>" stands for any non-empty name after "a.".
+                    allowed.iter().any(|name| match name.split_once('<') {
+                        Some((prefix, _)) => {
+                            value.len() > prefix.len() && value.starts_with(prefix)
+                        }
+                        None => value == *name,
+                    })
+                })
+            })
+    }
+
+    /// What is wrong with `details` for `code`, if anything.
+    pub fn details_problem(code: &str, details: Option<&Map<String, Value>>) -> Option<String> {
+        let block = blocks()
+            .find(|block| json::<String>(block, "code") == code)
+            .unwrap_or_else(|| panic!("{code} is not registered"));
+        let top = tables(block, "[codes.details]").pop();
+        let ok = match (top, details) {
+            (None, details) => details.is_none(),
+            (Some(top), None) => top
+                .iter()
+                .any(|(key, value)| key == "optional" && *value == true),
+            (Some(top), Some(details)) => {
+                let shapes = tables(block, "[[codes.details.shapes]]");
+                if shapes.is_empty() {
+                    fits(&top, details)
+                } else {
+                    shapes.iter().any(|shape| fits(shape, details))
+                }
+            }
+        };
+        (!ok).then(|| format!("{code}: details {details:?} differ from the register"))
+    }
+
+    /// For a family's own tests: the details of a refusal agree with the register.
+    pub fn assert_details(error: &CommandError) {
+        let CommandError::Refusal { code, details } = error else {
+            panic!("not a refusal: {error:?}");
+        };
+        assert_eq!(details_problem(code, details.as_ref()), None);
     }
 }
