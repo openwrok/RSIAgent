@@ -80,6 +80,7 @@ PYTHON_PATHS = (
     'scripts/smoke_workspace.py',
     'scripts/statistics_reference.py',
     'scripts/test_budget_report.py',
+    'scripts/test_bwrap_isolation.py',
     'scripts/test_check_build_inputs.py',
     'scripts/test_check_dependency_register.py',
     'scripts/test_check_harness2_v123.py',
