@@ -6,10 +6,11 @@ mod routed_world;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
-use evo_core::{Context, Role, hash, now};
+use evo_core::{Context, Role, fingerprint, hash, now};
 use evo_engine::development::RegisteredDevelopmentRunner;
 use evo_engine::dispatch::{
-    ManagementDispatcher, ManagementJobState, ManagementJobV2, VersionedManagementJob,
+    ManagementDispatcher, ManagementJobState, ManagementJobV2, ManagementOptimizationResultV2,
+    ManagementResultV2, VersionedManagementJob,
 };
 use evo_engine::optimization::{
     ManagementOptimizationRuntime, RoutedOptimizationSettings, RoutedRuntimeFactory,
@@ -19,6 +20,7 @@ use evo_engine::service_registration::{
     transport_code_digest,
 };
 use evo_engine::stage_router::StageBrokerAccount;
+use evo_storage::budget::{BudgetCallReservation, BudgetCallState, BudgetStage, UsageCharge};
 use evo_storage::routing::parse_routing_bind_request;
 use evo_storage::{Store, sqlx};
 use routed_world::{
@@ -645,17 +647,24 @@ async fn a_job_whose_model_digest_differs_from_its_route_is_not_run() {
     assert_unspent(&world, &[&a]).await;
 }
 
-/// The database of a process that ended after it reserved its first call and
-/// before it sent it. It is copied while the call is held at the service, and
-/// the copy's row is put back to the state before the dispatch.
-async fn ended_before_the_first_send(world: &PaidWorld, table: &RoutingTable) -> (String, PathBuf) {
+/// A copy of the database, taken while the first call of a step is held at the
+/// service: the call is dispatched and the job is running. The original then
+/// runs to its end.
+async fn copied_at_the_first_send(world: &PaidWorld, table: &RoutingTable) -> (String, PathBuf) {
     let (arrived, release) = table.services["reflection"].hold_next();
     let dispatcher = per_job(world);
     let id = submit(&dispatcher, &world.admin, &world.request).await.id;
     tokio::task::spawn_blocking(move || arrived.recv().unwrap())
         .await
         .unwrap();
-    let copy = world.path.with_file_name("ended.sqlite3");
+    let copy = copied(world, "ended.sqlite3").await;
+    release.send(()).unwrap();
+    finished(&dispatcher, &world.admin, &id).await;
+    (id, copy)
+}
+
+async fn copied(world: &PaidWorld, name: &str) -> PathBuf {
+    let copy = world.path.with_file_name(name);
     let original = pool(&world.path).await;
     sqlx::query("VACUUM INTO ?")
         .bind(copy.to_str().unwrap())
@@ -663,9 +672,14 @@ async fn ended_before_the_first_send(world: &PaidWorld, table: &RoutingTable) ->
         .await
         .unwrap();
     original.close().await;
-    release.send(()).unwrap();
-    finished(&dispatcher, &world.admin, &id).await;
+    copy
+}
 
+/// The database of a process that ended after it reserved its first call and
+/// before it sent it: the copy's row is put back to the state before the
+/// dispatch.
+async fn ended_before_the_first_send(world: &PaidWorld, table: &RoutingTable) -> (String, PathBuf) {
+    let (id, copy) = copied_at_the_first_send(world, table).await;
     let copied = pool(&copy).await;
     let rows = sqlx::query(
         "UPDATE root_budget_calls
@@ -677,6 +691,18 @@ async fn ended_before_the_first_send(world: &PaidWorld, table: &RoutingTable) ->
     assert_eq!(rows.rows_affected(), 1);
     copied.close().await;
     (id, copy)
+}
+
+/// Stores the same services at `path` as another build would have.
+async fn registered_by_another_build(path: &Path, admin: &Context, table: &RoutingTable) {
+    let store = Store::open(path).await.unwrap();
+    let raw = pool(path).await;
+    sqlx::query("DELETE FROM model_service_registrations")
+        .execute(&raw)
+        .await
+        .unwrap();
+    raw.close().await;
+    register(&store, admin, table, Some(&hash(b"another build"))).await;
 }
 
 /// Starts over on `path`.
@@ -707,16 +733,7 @@ async fn a_recovered_step_of_another_build_fails_and_gives_its_reservation_back(
     let world = world(&a).await;
     install(&world.store, &world.admin, &a).await;
     let (id, copy) = ended_before_the_first_send(&world, &a).await;
-    // The same services, as another build registered them.
-    let store = Store::open(&copy).await.unwrap();
-    let raw = pool(&copy).await;
-    sqlx::query("DELETE FROM model_service_registrations")
-        .execute(&raw)
-        .await
-        .unwrap();
-    raw.close().await;
-    register(&store, &world.admin, &a, Some(&hash(b"another build"))).await;
-    drop(store);
+    registered_by_another_build(&copy, &world.admin, &a).await;
 
     let sent = requests(&a);
     let (job, store) = restarted(&world, &copy, &id).await;
@@ -743,4 +760,230 @@ async fn a_recovered_step_of_this_build_ends_as_a_lost_worker() {
     assert_eq!(job.error_code.as_deref(), Some("management_worker_exited"));
     assert_nothing_held(&store, &world.admin).await;
     assert_eq!(requests(&a), sent);
+}
+
+/// What the step committed stands: only the job's own last write is missing. The
+/// step's terminal fact is written together with the job's move to `draining`.
+#[tokio::test]
+async fn a_recovered_step_that_committed_its_outcome_keeps_it_under_another_build() {
+    let a = table("a", &ROUTED_SLOTS);
+    let world = world(&a).await;
+    install(&world.store, &world.admin, &a).await;
+    // Every write that would end the job is refused.
+    let raw = pool(&world.path).await;
+    sqlx::query(
+        "CREATE TRIGGER stop_job_finish BEFORE INSERT ON objects
+          WHEN NEW.kind='job'
+           AND json_extract(NEW.body,'$.state') NOT IN ('queued','running','draining')
+          BEGIN SELECT RAISE(ABORT,'injected-job-stop'); END",
+    )
+    .execute(&raw)
+    .await
+    .unwrap();
+    let id = submit(&per_job(&world), &world.admin, &world.request)
+        .await
+        .id;
+    let start = Instant::now();
+    loop {
+        // In line behind the worker's writes, like every other reader.
+        let held = world.store.session().await.unwrap();
+        let terminal: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM objects WHERE kind='artifact'
+              AND json_extract(body,'$.kind')='step_completed'",
+        )
+        .fetch_one(&raw)
+        .await
+        .unwrap();
+        held.commit().await.unwrap();
+        if terminal > 0 {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "never terminal");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let copy = copied(&world, "committed.sqlite3").await;
+    raw.close().await;
+    let copied = pool(&copy).await;
+    sqlx::query("DROP TRIGGER stop_job_finish")
+        .execute(&copied)
+        .await
+        .unwrap();
+    let state: String =
+        sqlx::query_scalar("SELECT json_extract(body,'$.state') FROM objects WHERE kind='job'")
+            .fetch_one(&copied)
+            .await
+            .unwrap();
+    assert_eq!(state, "draining");
+    copied.close().await;
+    registered_by_another_build(&copy, &world.admin, &a).await;
+
+    let sent = requests(&a);
+    let (job, _store) = restarted(&world, &copy, &id).await;
+    assert_completed(&job);
+    assert_eq!(requests(&a), sent);
+}
+
+/// A call that was sent and never answered is neither given back nor sent
+/// again: the job drains until the call is reconciled, then ends under the code
+/// of the changed build.
+#[tokio::test]
+async fn a_recovered_step_of_another_build_drains_until_its_sent_call_is_reconciled() {
+    let a = table("a", &ROUTED_SLOTS);
+    let world = world(&a).await;
+    install(&world.store, &world.admin, &a).await;
+    let (id, copy) = copied_at_the_first_send(&world, &a).await;
+    registered_by_another_build(&copy, &world.admin, &a).await;
+    let sent = requests(&a);
+
+    let store = Store::open(&copy).await.unwrap();
+    let recovered = store
+        .recover_interrupted_dispatches(now().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(recovered.len(), 1);
+    let dispatcher = per_job_on(&world, &store);
+    assert_eq!(dispatcher.recover_pending().await.unwrap(), 1);
+    let start = Instant::now();
+    let draining = loop {
+        let job = current(dispatcher.status(&world.admin, &id).await.unwrap());
+        if job.state == ManagementJobState::Draining {
+            break job;
+        }
+        assert_eq!(job.state, ManagementJobState::Running, "{job:?}");
+        assert!(start.elapsed() < Duration::from_secs(60), "{job:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        draining.error_code.as_deref(),
+        Some("routing_service_code_changed")
+    );
+    let call = store
+        .budget_call(&world.admin, "management-scope", &recovered[0].call_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.state, BudgetCallState::Uncertain);
+    let root = store
+        .root_budget(&world.admin, "management-scope")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (root.reserved_micros, root.spent_micros),
+        (call.reserved_micros, 0)
+    );
+
+    store
+        .reconcile_budget_call_cost(
+            &world.admin,
+            "management-scope",
+            &recovered[0].call_id,
+            &UsageCharge {
+                amount_micros: 1,
+                currency: "USD".into(),
+                pricing_version: a.price_version(),
+                provider_request_id: "reconciled-provider".into(),
+                usage_record_id: "reconciled-usage".into(),
+                output_digest: Some(hash(b"reconciled")),
+            },
+            now().unwrap(),
+        )
+        .await
+        .unwrap();
+    // The supervisor reads the calls again on its own period.
+    let job = finished(&dispatcher, &world.admin, &id).await;
+    assert_eq!(
+        (job.state, job.error_code.as_deref()),
+        (
+            ManagementJobState::Failed,
+            Some("routing_service_code_changed")
+        )
+    );
+    assert_eq!(job.step, "worker_exited_before_commit");
+    assert_eq!(requests(&a), sent);
+}
+
+/// A job that ends after its claim without building a runtime still ends on its
+/// ledger when its group already holds a row (plan2:D-122).
+#[tokio::test]
+async fn an_ending_after_the_claim_takes_a_foreign_row_into_the_ledger_closing() {
+    for (retired, own_code) in [
+        (false, "optimization_backend_unconfigured"),
+        (true, "routing_service_retired"),
+    ] {
+        let a = table("a", &ROUTED_SLOTS);
+        let world = world(&a).await;
+        if retired {
+            install(&world.store, &world.admin, &a).await;
+        }
+        let id = accepted_only(&world).await;
+        if retired {
+            retire(&world, "a-reflection").await;
+        }
+        let identity = fingerprint(&("n", world.admin.actor(), &id)).unwrap();
+        world
+            .store
+            .reserve_budget_call(
+                &world.admin,
+                &BudgetCallReservation {
+                    billing_scope: "management-scope".into(),
+                    call_id: "foreign-call".into(),
+                    dispatch_group_id: format!("management-episode-{identity}"),
+                    stage: BudgetStage::Reflection,
+                    actual_input_digest: hash(b"foreign"),
+                    request_artifact: None,
+                    max_cost_micros: 2,
+                    lease_token: "foreign-lease".into(),
+                    lease_until: 1001,
+                    now: 1000,
+                },
+            )
+            .await
+            .unwrap();
+        let dispatcher = per_job(&world);
+        assert_eq!(dispatcher.recover_pending().await.unwrap(), 1);
+        let job = finished(&dispatcher, &world.admin, &id).await;
+        assert_eq!(
+            outcome(&job),
+            (
+                ManagementJobState::Blocked,
+                "optimization_ledger_unbalanced",
+                Some("foreign_ledger_call")
+            ),
+            "{own_code}"
+        );
+        assert_eq!(job.generation, 1, "the job was claimed");
+        let Some(ManagementResultV2::Optimization(
+            ManagementOptimizationResultV2::OptimizationLedgerUnbalanced {
+                foreign_calls,
+                missing_calls,
+            },
+        )) = &job.result
+        else {
+            panic!("expected the two call lists: {job:?}");
+        };
+        assert_eq!(
+            foreign_calls
+                .iter()
+                .map(|call| (call.call_id.as_str(), call.state))
+                .collect::<Vec<_>>(),
+            [("foreign-call", BudgetCallState::Released)]
+        );
+        assert!(missing_calls.is_empty());
+        let codes: Vec<&str> = job
+            .diagnostics
+            .iter()
+            .map(|one| one.code.as_str())
+            .collect();
+        assert_eq!(codes, [own_code]);
+        assert_eq!(requests(&a), 0);
+        assert_eq!(call_states(&world).await, ["released"]);
+        let mut session = world.store.session().await.unwrap();
+        let usage = session
+            .capacity_usage_v41(now().unwrap() as u64)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        assert_eq!(usage.concurrent_dispatches, 0);
+    }
 }
