@@ -1,0 +1,244 @@
+"""Unit tests for MT-17 regression scan and MT-19 route surface check (plan2:MT-17, plan2:MT-19)."""
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _make_term(*parts: str) -> str:
+    """Assemble synthetic denylist terms at runtime so this test file has zero literal hits."""
+    return "".join(parts)
+
+
+class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
+    def _import_checker(self):
+        import check_regression_and_routes as checker
+        return checker
+
+    def _minimal_mt17_repo(self, base: Path) -> Path:
+        gov = base / "governance"
+        gov.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "governance/host-config-paths.txt", gov / "host-config-paths.txt")
+        shutil.copy2(ROOT / "governance/vendor-path-denylist.txt", gov / "vendor-path-denylist.txt")
+        src = base / "crates" / "sample" / "src"
+        src.mkdir(parents=True, exist_ok=True)
+        (src / "lib.rs").write_text("pub fn clean() -> u32 { 1 }\n", encoding="utf-8")
+        return base
+
+    def _minimal_mt19_repo(self, base: Path) -> Path:
+        for rel in (
+            "docs/phase2/norms/n4-http-routes/routes.json",
+            "crates/evo-http/src/lib.rs",
+            "crates/evo-core/src/management_registry.rs",
+            "crates/evo-mcp-schema/src/lib.rs",
+            "crates/evo-bridge/src/bridge/server.rs",
+            "frontend/hub/bff.mjs",
+        ):
+            dst = base / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, dst)
+        return base
+
+    def test_live_repo_passes_mt17_and_mt19(self):
+        checker = self._import_checker()
+        mt17 = checker.check_mt17_regression_scan(ROOT)
+        self.assertEqual(mt17.errors, [], mt17.errors)
+        self.assertGreaterEqual(len(mt17.host_paths), 8)
+        self.assertGreaterEqual(len(mt17.vendor_terms), 3)
+        self.assertGreater(mt17.scanned_files, 50)
+        self.assertEqual(mt17.hits, [])
+
+        mt19 = checker.check_mt19_route_surface(ROOT, stage="A-0a-Bind")
+        self.assertEqual(mt19.errors, [], mt19.errors)
+        self.assertEqual(len(mt19.serve_routes), 14)
+        self.assertEqual(len(mt19.bridge_tools), 4)
+        self.assertEqual(mt19.bff_route_groups, 4)
+        self.assertEqual(mt19.model_proxy_hits, [])
+
+        rc = checker.main(["--repo-root", str(ROOT), "--stage", "A-0a-Bind"])
+        self.assertEqual(rc, 0)
+
+    def test_mt17_fails_when_test_entry_added_to_host_paths_and_hit_in_tree(self):
+        checker = self._import_checker()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt17_repo(Path(tmp))
+            added_entry = _make_term(".", "synthetic-host-cfg", "/")
+            hp = repo / "governance/host-config-paths.txt"
+            hp.write_text(hp.read_text(encoding="utf-8") + f"\n{added_entry}\n", encoding="utf-8")
+            (repo / "crates/sample/src/hit.rs").write_text(
+                f'pub const BAD: &str = "home/{added_entry}settings.json";\n',
+                encoding="utf-8",
+            )
+            res = checker.check_mt17_regression_scan(repo)
+            self.assertNotEqual(res.hits, [])
+            self.assertTrue(any(h.term == added_entry and h.path == "crates/sample/src/hit.rs" for h in res.hits))
+            self.assertNotEqual(checker.main(["--repo-root", str(repo), "--only-mt17"]), 0)
+
+    def test_mt17_rejects_all_training_substrings_across_all_six_extensions_case_insensitively(self):
+        checker = self._import_checker()
+        variants = (
+            (_make_term("fine", "_", "tun"), "a.rs"),
+            (_make_term("FINE", "_", "TUN", "ING"), "b.py"),
+            (_make_term("fine", "-", "tun", "e"), "c.mjs"),
+            (_make_term("Fine", "-", "Tun"), "d.js"),
+            (_make_term("fine", "tun", "e"), "e.sh"),
+            (_make_term("FINE", "TUN"), "f.toml"),
+        )
+        for sample, fname in variants:
+            with self.subTest(sample=sample, fname=fname):
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo = self._minimal_mt17_repo(Path(tmp))
+                    (repo / fname).write_text(f"value = {sample}\n", encoding="utf-8")
+                    res = checker.check_mt17_regression_scan(repo)
+                    self.assertEqual(len(res.hits), 1, res.hits)
+                    self.assertEqual(res.hits[0].path, fname)
+
+    def test_mt17_rejects_host_dotfile_paths_and_excludes_target_eval_and_non_code(self):
+        checker = self._import_checker()
+        dot_mcp = _make_term(".", "mcp", ".json")
+        dot_claude = _make_term(".", "cla", "ude/")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt17_repo(Path(tmp))
+            # Excluded directories and non-scanned extensions must not trigger.
+            (repo / "target").mkdir()
+            (repo / "target/gen.rs").write_text(f'"{dot_claude}"\n', encoding="utf-8")
+            (repo / "eval").mkdir()
+            (repo / "eval/runner.py").write_text(f'"{dot_mcp}"\n', encoding="utf-8")
+            (repo / "notes.txt").write_text(f"{dot_claude} {dot_mcp}\n", encoding="utf-8")
+            (repo / "sample.json").write_text(json.dumps({"p": dot_mcp}), encoding="utf-8")
+            clean = checker.check_mt17_regression_scan(repo)
+            self.assertEqual(clean.hits, [], clean.hits)
+            self.assertEqual(clean.errors, [], clean.errors)
+
+            # Real dotfile path inside scanned .rs MUST fail.
+            (repo / "crates/sample/src/cfg.rs").write_text(
+                f'pub const P: &str = "{dot_mcp}";\n',
+                encoding="utf-8",
+            )
+            bad = checker.check_mt17_regression_scan(repo)
+            self.assertEqual(len(bad.hits), 1)
+            self.assertEqual(bad.hits[0].term, dot_mcp)
+
+    def test_mt17_rejects_duplicate_entries_across_and_within_denylists(self):
+        checker = self._import_checker()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt17_repo(Path(tmp))
+            dup = _make_term(".", "cla", "ude/")
+            vp = repo / "governance/vendor-path-denylist.txt"
+            vp.write_text(vp.read_text(encoding="utf-8") + f"\n{dup}\n", encoding="utf-8")
+            res = checker.check_mt17_regression_scan(repo)
+            self.assertTrue(any("duplicate" in e.lower() for e in res.errors), res.errors)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt17_repo(Path(tmp))
+            vp = repo / "governance/vendor-path-denylist.txt"
+            vp.write_text(
+                vp.read_text(encoding="utf-8") + f"\n{_make_term('fine', 'tun')}\n",
+                encoding="utf-8",
+            )
+            res = checker.check_mt17_regression_scan(repo)
+            self.assertTrue(any("duplicate" in e.lower() for e in res.errors), res.errors)
+
+    def test_mt19_rejects_extra_model_forwarding_route_in_serve(self):
+        checker = self._import_checker()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt19_repo(Path(tmp))
+            http_lib = repo / "crates/evo-http/src/lib.rs"
+            src = http_lib.read_text(encoding="utf-8")
+            target = '.route("/v1/host/application", post(record_application))'
+            self.assertIn(target, src)
+            http_lib.write_text(
+                src.replace(
+                    target,
+                    target + '\n        .route("/v1/messages", post(proxy_model))',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            self.assertNotEqual(res.errors, [])
+            self.assertNotEqual(res.model_proxy_hits, [])
+            self.assertNotEqual(checker.main(["--repo-root", str(repo), "--only-mt19"]), 0)
+
+        # Extra non-proxy serve route must also be rejected strictly by route set equality.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt19_repo(Path(tmp))
+            http_lib = repo / "crates/evo-http/src/lib.rs"
+            src = http_lib.read_text(encoding="utf-8")
+            target = '.route("/v1/host/application", post(record_application))'
+            http_lib.write_text(
+                src.replace(
+                    target,
+                    target + '\n        .route("/v1/debug/extra", get(extra_handler))',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            self.assertEqual(res.model_proxy_hits, [])
+            self.assertTrue(any("unexpected serve routes" in e and "/v1/debug/extra" in e for e in res.errors), res.errors)
+
+    def test_mt19_rejects_missing_or_wrong_method_serve_route(self):
+        checker = self._import_checker()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt19_repo(Path(tmp))
+            http_lib = repo / "crates/evo-http/src/lib.rs"
+            src = http_lib.read_text(encoding="utf-8")
+            http_lib.write_text(
+                src.replace('router.route("/v2/health", get(v2_health))', "router", 1),
+                encoding="utf-8",
+            )
+            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            self.assertTrue(any("/v2/health" in e for e in res.errors), res.errors)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt19_repo(Path(tmp))
+            http_lib = repo / "crates/evo-http/src/lib.rs"
+            src = http_lib.read_text(encoding="utf-8")
+            http_lib.write_text(
+                src.replace('router.route("/v2/health", get(v2_health))', 'router.route("/v2/health", post(v2_health))', 1),
+                encoding="utf-8",
+            )
+            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            self.assertNotEqual(res.errors, [])
+
+    def test_mt19_rejects_extra_bridge_tool_and_model_proxy_in_bff(self):
+        checker = self._import_checker()
+        # Rename a tool while keeping TOOL_COUNT == 4 so the tool-name set assertion is tested alone.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt19_repo(Path(tmp))
+            schema_lib = repo / "crates/evo-mcp-schema/src/lib.rs"
+            src = schema_lib.read_text(encoding="utf-8")
+            schema_lib.write_text(
+                src.replace('"evo_inspect"', '"evo_proxy"', 1),
+                encoding="utf-8",
+            )
+            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            self.assertTrue(any("bridge MCP tool set mismatch" in e for e in res.errors), res.errors)
+
+        # Model-forwarding upstream path inside bff.mjs keeping exact 4 route kinds tests MODEL_PROXY_PATTERNS alone.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt19_repo(Path(tmp))
+            bff = repo / "frontend/hub/bff.mjs"
+            src = bff.read_text(encoding="utf-8")
+            bff.write_text(
+                src.replace(
+                    "forward(state, 'GET', '/v2/health'",
+                    "forward(state, 'POST', '/v1/chat/completions'",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            self.assertEqual(res.bff_route_groups, 4)
+            self.assertNotEqual(res.model_proxy_hits, [])
+            self.assertNotEqual(res.errors, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
