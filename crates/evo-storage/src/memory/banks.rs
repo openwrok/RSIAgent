@@ -1,5 +1,5 @@
 //! Memory banks and the event sequence each one hands out (plan2:D-36,
-//! plan2:D-84, plan2:AM-16, plan2:RV-62, plan2:BC-016).
+//! plan2:D-84, plan2:AM-16, plan2:RV-62).
 //!
 //! Every method runs in the caller's session. A refusal writes nothing.
 use super::error::{MemoryError, MemoryRefusal};

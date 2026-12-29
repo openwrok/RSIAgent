@@ -1,5 +1,5 @@
 //! Memory bank storage and its event sequence (plan2:D-36, plan2:D-84, plan2:AM-16,
-//! plan2:RV-62, plan2:BC-016, plan2:A1-10).
+//! plan2:RV-62, plan2:A1-10).
 use evo_core::capacity::{CapacityLimits, MAX_MEMORY_RECORDS};
 use evo_core::clock::Clock;
 use evo_core::{Context, Error, Role};
@@ -719,7 +719,7 @@ async fn the_event_limit_spares_maintenance() {
     }
 }
 
-/// The write lock must not be held while memory tables are counted (plan2:BC-016).
+/// The write lock must not be held while memory tables are counted.
 #[test]
 fn bank_storage_counts_no_memory_table_but_banks() {
     let source = include_str!("../src/memory/banks.rs").to_uppercase();
