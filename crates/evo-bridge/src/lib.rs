@@ -7,5 +7,6 @@ pub mod capture;
 pub mod findings;
 pub mod mcp_config;
 pub mod quote;
+pub mod recall;
 pub mod recall_gate;
 pub mod scope;
