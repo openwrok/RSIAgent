@@ -1,10 +1,12 @@
 //! The three candidate families, derived without a model (plan2:AM-11,
 //! plan2:D-64, plan2:RV-69, plan2:D-121, plan2:A1-05). Every text comes from
-//! prepared events that passed the gate and from the redacted diff.
+//! prepared events that passed the gate and from the redacted diff. A fix all
+//! of whose changed paths the tripwire replaced, a hidden file among them, is
+//! only a gap reason.
 use super::gate::gate;
 use super::lines::{Line, Structured, cut, structured};
 use super::prepare::{DiffInput, EventKind, Outcome, Prepared, ToolClass, TraceEvent, prepare};
-use super::tripwire::{Class, detect, rules};
+use super::tripwire::{Class, Rule, detect, rules};
 use evo_core::Result;
 use evo_storage::memory::signal::{MemorySignal, SignalFamily, clean, normalize_path};
 use std::cell::OnceCell;
@@ -100,7 +102,7 @@ impl Command {
 struct Call<'a> {
     event: &'a TraceEvent,
     command: OnceCell<Option<Rc<Command>>>,
-    path: OnceCell<Option<Option<Rc<str>>>>,
+    path: OnceCell<Option<Changed>>,
 }
 
 /// A command result that passed the gate.
@@ -115,40 +117,69 @@ struct Execution {
 /// A passed change of one file.
 struct Change {
     at: u64,
+    file: Changed,
+}
+
+#[derive(Clone)]
+struct Changed {
     /// Normalized; `None` for a hidden file, which only counts as a change.
     path: Option<Rc<str>>,
+    /// The first rule that replaced something in the path, or that hides it, by
+    /// its place in the rule file. A fix does not name such a path.
+    taken: Option<usize>,
 }
 
 /// Grader material that no candidate may name or show.
 struct Hidden {
-    /// What redaction leaves of a match of a rubric rule.
-    markers: Vec<String>,
-    /// Every path of a diff section that names a marked one.
-    paths: BTreeSet<String>,
+    /// What redaction leaves of a match of each rule, in the order of the rule
+    /// file, and whether the rule is a rubric one.
+    markers: Vec<(String, bool)>,
+    /// Every path of a diff section that names a marked one, with the first
+    /// rule that marks it there.
+    paths: BTreeMap<String, usize>,
 }
 
 impl Hidden {
     fn new() -> Result<Self> {
-        let rubric = rules()?.iter().filter(|rule| rule.class == Class::Rubric);
+        let marker = |rule: &Rule| {
+            let marker = format!("[REDACTED:{}]", rule.rule_id);
+            (marker, rule.class == Class::Rubric)
+        };
         Ok(Self {
-            markers: rubric
-                .map(|rule| format!("[REDACTED:{}]", rule.rule_id))
-                .collect(),
-            paths: BTreeSet::new(),
+            markers: rules()?.iter().map(marker).collect(),
+            paths: BTreeMap::new(),
         })
     }
 
+    /// The first rule of the file whose marker is in `text`.
+    fn replaced(&self, text: &str) -> Option<usize> {
+        let holds = |(marker, _): &(String, bool)| text.contains(marker);
+        self.markers.iter().position(holds)
+    }
+
+    /// Whether `text` holds the marker of a rubric rule.
     fn marked(&self, text: &str) -> bool {
-        self.markers.iter().any(|marker| text.contains(marker))
+        let holds = |(marker, rubric): &(String, bool)| *rubric && text.contains(marker);
+        self.markers.iter().any(holds)
     }
 
     /// What a change event of `path` changed; `None` when it names no file.
-    fn change(&self, path: &str) -> Option<Option<Rc<str>>> {
+    fn change(&self, path: &str) -> Option<Changed> {
+        let taken = self.replaced(path);
         if self.marked(path) {
-            return Some(None);
+            return Some(Changed { path: None, taken });
         }
         let path = normalize_path(path)?;
-        Some((!self.paths.contains(&path)).then(|| path.into()))
+        Some(match self.paths.get(&path) {
+            Some(&rule) => Changed {
+                path: None,
+                taken: Some(taken.map_or(rule, |own| own.min(rule))),
+            },
+            None => Changed {
+                path: Some(path.into()),
+                taken,
+            },
+        })
     }
 }
 
@@ -212,10 +243,10 @@ fn observed(
                     call.path.get_or_init(change).clone()
                 }),
             };
-            if let Some(path) = path {
+            if let Some(file) = path {
                 changes.push(Change {
                     at: event.event_index,
-                    path,
+                    file,
                 });
             }
         }
@@ -235,6 +266,8 @@ struct Draft {
     at: u64,
     /// The first rule that matched a whole line or command this is built from.
     hit: Option<&'static str>,
+    /// Set on a fix that has no path to name: the rule it is dropped for.
+    withheld: Option<&'static str>,
 }
 
 fn joined(lines: &[Line]) -> String {
@@ -251,33 +284,72 @@ fn first_hit<'a>(
         .or_else(|| lines.into_iter().find_map(|line| line.hit)))
 }
 
-/// The paths changed before a position, each at its last change. It only moves
-/// forward, so that many fixes do not each walk every change between.
+/// Paths, each at its last change.
 #[derive(Default)]
-struct LastChanges<'a> {
-    next: usize,
+struct Paths<'a> {
     last: BTreeMap<&'a str, usize>,
     /// The positions of `last`, and those of them whose path has a section.
     all: BTreeSet<usize>,
     patched: BTreeSet<usize>,
 }
 
+impl<'a> Paths<'a> {
+    fn insert(&mut self, path: &'a str, at: usize, sections: &Sections<'_>) {
+        if let Some(before) = self.last.insert(path, at) {
+            self.all.remove(&before);
+            self.patched.remove(&before);
+        }
+        self.all.insert(at);
+        if sections.contains_key(path) {
+            self.patched.insert(at);
+        }
+    }
+}
+
+/// The changes before a position. It only moves forward, so that many fixes do
+/// not each walk every change between.
+#[derive(Default)]
+struct LastChanges<'a> {
+    next: usize,
+    /// Paths the tripwire left as they were, and those it replaced a secret in.
+    left: Paths<'a>,
+    marked: Paths<'a>,
+    /// The last change of a hidden file.
+    hidden: Option<usize>,
+    /// Each rule that took a path away, at its last change.
+    taken: BTreeMap<usize, usize>,
+}
+
 impl<'a> LastChanges<'a> {
     fn advance(&mut self, changes: &'a [Change], to: usize, sections: &Sections<'_>) {
         for (at, change) in changes.iter().enumerate().take(to).skip(self.next) {
-            let Some(path) = change.path.as_deref() else {
-                continue;
-            };
-            if let Some(before) = self.last.insert(path, at) {
-                self.all.remove(&before);
-                self.patched.remove(&before);
+            if let Some(rule) = change.file.taken {
+                self.taken.insert(rule, at);
             }
-            self.all.insert(at);
-            if sections.contains_key(path) {
-                self.patched.insert(at);
+            match (change.file.path.as_deref(), change.file.taken) {
+                (None, _) => self.hidden = Some(at),
+                (Some(path), None) => self.left.insert(path, at, sections),
+                (Some(path), Some(_)) => self.marked.insert(path, at, sections),
             }
         }
         self.next = self.next.max(to);
+    }
+
+    /// The paths a fix names for the changes since `from`. Secret-marked ones
+    /// count only when no other file changed.
+    fn named(&self, from: usize) -> &Paths<'a> {
+        let left = self.left.all.range(from..).next().is_some();
+        if left || self.hidden.is_some_and(|at| at >= from) {
+            &self.left
+        } else {
+            &self.marked
+        }
+    }
+
+    /// The first rule of the file that took away a path changed since `from`.
+    fn first_taken(&self, from: usize) -> Option<usize> {
+        let mut since = self.taken.iter().filter(|&(_, &at)| at >= from);
+        since.next().map(|(&rule, _)| rule)
     }
 }
 
@@ -330,10 +402,15 @@ fn command_and_fix(
             if from < to {
                 latest.advance(changes, to, sections);
                 // Of the paths changed between, in the order of their last change.
-                let path = |&at: &usize| changes[at].path.as_deref();
-                let paths = latest.all.range(from..).filter_map(path);
-                let patched = latest.patched.range(from..).filter_map(path);
-                fix(failed, run.at, paths, patched, sections, drafts)?;
+                let path = |&at: &usize| changes[at].file.path.as_deref();
+                let named = latest.named(from);
+                let paths = named.all.range(from..).filter_map(path);
+                let patched = named.patched.range(from..).filter_map(path);
+                let taken = match latest.first_taken(from) {
+                    Some(rule) => rules()?.get(rule).map(|rule| rule.rule_id.as_str()),
+                    None => None,
+                };
+                fix(failed, run.at, paths, patched, taken, sections, drafts)?;
             }
         }
     }
@@ -362,6 +439,7 @@ fn command_and_fix(
             own_details: (!lines.is_empty()).then(|| joined(lines)),
             at: run.at,
             hit: first_hit(&run.command, lines.iter().chain(diagnostic))?,
+            withheld: None,
         });
     }
     Ok(())
@@ -372,6 +450,7 @@ fn fix<'a>(
     succeeded_at: u64,
     paths: impl Iterator<Item = &'a str>,
     patched: impl Iterator<Item = &'a str>,
+    taken: Option<&'static str>,
     sections: &Sections<'_>,
     drafts: &mut Vec<Draft>,
 ) -> Result<()> {
@@ -385,6 +464,19 @@ fn fix<'a>(
         return Ok(());
     };
     let shown: Vec<&str> = paths.take(CHANGED_PATHS_MAX).collect();
+    if let (true, Some(rule)) = (shown.is_empty(), taken) {
+        drafts.push(Draft {
+            signal,
+            failed: None,
+            whole: String::new(),
+            summary: String::new(),
+            own_details: None,
+            at: succeeded_at,
+            hit: None,
+            withheld: Some(rule),
+        });
+        return Ok(());
+    }
     let qualifier = signal.qualifier().unwrap_or("");
     let whole = format!(
         "fix: {} | was: {qualifier} | changed: {}",
@@ -411,6 +503,7 @@ fn fix<'a>(
         own_details: Some(details),
         at: succeeded_at,
         hit: first_hit(&failed.command, output.lines.iter().chain([line]))?,
+        withheld: None,
     });
     Ok(())
 }
@@ -418,7 +511,7 @@ fn fix<'a>(
 fn path_drafts(changes: &[Change], sections: &Sections<'_>, drafts: &mut Vec<Draft>) -> Result<()> {
     let last: BTreeMap<&str, u64> = changes
         .iter()
-        .filter_map(|change| Some((change.path.as_deref()?, change.at)))
+        .filter_map(|change| Some((change.file.path.as_deref()?, change.at)))
         .collect();
     for (path, at) in last {
         let (Some(parts), Some(signal)) = (sections.get(path), MemorySignal::path(path)) else {
@@ -455,6 +548,7 @@ fn path_drafts(changes: &[Change], sections: &Sections<'_>, drafts: &mut Vec<Dra
             own_details: Some(details),
             at,
             hit: None,
+            withheld: None,
         });
     }
     Ok(())
@@ -469,7 +563,8 @@ fn priority(candidate: &Candidate) -> u8 {
     }
 }
 
-/// The last of each signal, then the tripwire recheck, then the cap.
+/// The last of each signal, then the withheld and the tripwire recheck, then the
+/// cap.
 fn select(drafts: Vec<Draft>, gap_reasons: &mut Vec<String>) -> Result<Vec<Candidate>> {
     let mut latest: BTreeMap<String, Draft> = BTreeMap::new();
     for mut draft in drafts {
@@ -482,7 +577,7 @@ fn select(drafts: Vec<Draft>, gap_reasons: &mut Vec<String>) -> Result<Vec<Candi
             latest.insert(sha256, draft);
         }
     }
-    let mut ordered: Vec<(Candidate, Option<&'static str>)> = latest
+    let mut ordered: Vec<(Candidate, Option<&'static str>, Option<&'static str>)> = latest
         .into_iter()
         .map(|(signal_sha256, draft)| {
             let candidate = Candidate {
@@ -496,10 +591,10 @@ fn select(drafts: Vec<Draft>, gap_reasons: &mut Vec<String>) -> Result<Vec<Candi
                     .map(|text| cut(&text, OWN_DETAILS_MAX_BYTES).to_owned()),
                 basis_event_index: draft.at,
             };
-            (candidate, draft.hit)
+            (candidate, draft.hit, draft.withheld)
         })
         .collect();
-    ordered.sort_by(|(a, _), (b, _)| {
+    ordered.sort_by(|(a, ..), (b, ..)| {
         (priority(a), a.basis_event_index, &a.signal_sha256).cmp(&(
             priority(b),
             b.basis_event_index,
@@ -508,7 +603,7 @@ fn select(drafts: Vec<Draft>, gap_reasons: &mut Vec<String>) -> Result<Vec<Candi
     });
     let mut kept = Vec::new();
     let mut truncated = 0usize;
-    for (candidate, hit) in ordered {
+    for (candidate, hit, withheld) in ordered {
         let mut rule = None;
         for text in [
             Some(candidate.narrative_summary.as_str()),
@@ -521,7 +616,7 @@ fn select(drafts: Vec<Draft>, gap_reasons: &mut Vec<String>) -> Result<Vec<Candi
         {
             rule = rule.or(detect(text)?.first().map(|hit| hit.rule_id));
         }
-        if let Some(rule) = rule.or(hit) {
+        if let Some(rule) = withheld.or(rule).or(hit) {
             gap_reasons.push(format!("output_tripwire:{rule}"));
         } else if kept.len() < CANDIDATES_MAX {
             kept.push(candidate);
@@ -550,10 +645,13 @@ fn sections<'a>(diff: &'a str, hidden: &mut Hidden) -> Sections<'a> {
     for pair in starts.windows(2) {
         let section = &diff[pair[0]..pair[1]];
         if named_lines(section).any(|line| hidden.marked(line)) {
-            let paths = section_names(section);
-            hidden
-                .paths
-                .extend(paths.filter_map(|path| normalize_path(&path)));
+            let marks = named_lines(section).filter_map(|line| hidden.replaced(line));
+            if let Some(rule) = marks.min() {
+                for path in section_names(section).filter_map(|path| normalize_path(&path)) {
+                    let kept = hidden.paths.entry(path).or_insert(rule);
+                    *kept = rule.min(*kept);
+                }
+            }
         } else if let Some(path) = section_path(section).and_then(|path| normalize_path(&path)) {
             out.entry(path).or_default().push(section);
         }

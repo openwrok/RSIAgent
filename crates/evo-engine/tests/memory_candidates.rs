@@ -932,7 +932,7 @@ fn a_result_of_a_shared_call_is_still_judged_by_its_own_command() {
 #[test]
 fn many_fixes_over_many_changes_stay_near_linear() {
     // `fixes` commands fail, `changes` files change, then each succeeds.
-    let events = |fixes: u64, changes: u64| {
+    let events = |fixes: u64, changes: u64, path: &str| {
         let mut events = Vec::new();
         let mut at = 0;
         let mut run = |events: &mut Vec<TraceEvent>, i: u64, outcome: &str| {
@@ -948,7 +948,7 @@ fn many_fixes_over_many_changes_stay_near_linear() {
             // Between the failures above and the successes below.
             events.push(event(
                 json!({"event_index": fixes * 2, "kind": "file_change",
-                "tool_class": "edit", "path": format!("p{i}.c")}),
+                "tool_class": "edit", "path": format!("{path}{i}.c")}),
             ));
         }
         at = fixes * 2 + 1;
@@ -963,13 +963,21 @@ fn many_fixes_over_many_changes_stay_near_linear() {
         }
         events
     };
-    let (small, _) = timed(&events(200, 4_000));
-    let (large, got) = timed(&events(800, 16_000));
-    assert!(large < small * 8, "{small:?} {large:?}");
-    assert_eq!(
-        summaries(&got)[0],
-        "fix: make 0 | was: error: x | changed: p0.c, p1.c, p2.c"
-    );
+    for path in ["p", "hidden_tests/p"] {
+        let (small, _) = timed(&events(200, 4_000, path));
+        let (large, got) = timed(&events(800, 16_000, path));
+        assert!(large < small * 8, "{small:?} {large:?}");
+        if path == "p" {
+            assert_eq!(
+                summaries(&got)[0],
+                "fix: make 0 | was: error: x | changed: p0.c, p1.c, p2.c"
+            );
+        } else {
+            let reason = "output_tripwire:rubric_hidden_test_path";
+            let of_fixes = got.gap_reasons.iter().filter(|r| *r == reason);
+            assert_eq!(of_fixes.count(), 800);
+        }
+    }
 }
 
 #[test]
@@ -1081,24 +1089,154 @@ fn renamed(from: &str, to: &str) -> String {
     )
 }
 
-/// The fix is made, and nothing of the hidden file is in it or beside it.
-fn assert_bare_fix(got: &Extraction) {
-    assert_eq!(
-        summaries(got),
-        ["fix: make | was: error: x", "command: make -> exit 0"]
+/// No fix, only the reason; the command stays, with nothing of the file.
+fn assert_withheld(got: &Extraction, rule: &str) {
+    assert_eq!(summaries(got), ["command: make -> exit 0"]);
+    assert_eq!(got.candidates[0].own_details, None);
+    assert_eq!(got.gap_reasons, [format!("output_tripwire:{rule}")]);
+}
+
+#[test]
+fn a_fix_whose_only_change_is_a_hidden_test_is_not_made() {
+    assert_withheld(
+        &fixed(&[HIDDEN], &modified(HIDDEN)),
+        "rubric_hidden_test_path",
     );
-    assert_eq!(got.candidates[0].own_details.as_deref(), Some("error: x\n"));
-    assert_eq!(got.candidates[1].own_details, None);
+    assert_withheld(&fixed(&[HIDDEN], ""), "rubric_hidden_test_path");
 }
 
 #[test]
-fn a_fix_whose_only_change_is_a_hidden_test_has_no_path_and_no_patch() {
-    assert_bare_fix(&fixed(&[HIDDEN], &modified(HIDDEN)));
+fn a_fix_whose_only_change_is_a_rename_out_of_a_hidden_path_is_not_made() {
+    assert_withheld(
+        &fixed(&["n.py"], &renamed(HIDDEN, "n.py")),
+        "rubric_hidden_test_path",
+    );
+    // The change of the hidden file and the rename, together.
+    assert_withheld(
+        &fixed(&[HIDDEN, "n.py"], &renamed(HIDDEN, "n.py")),
+        "rubric_hidden_test_path",
+    );
+}
+
+fn secret_path() -> String {
+    format!("ghp_{}", "a1B2".repeat(10))
 }
 
 #[test]
-fn a_fix_whose_only_change_is_a_rename_out_of_a_hidden_path_has_no_path_and_no_patch() {
-    assert_bare_fix(&fixed(&["n.py"], &renamed(HIDDEN, "n.py")));
+fn a_path_left_over_keeps_the_fix_with_its_own_patch_only() {
+    let secret = secret_path();
+    for other in [HIDDEN, secret.as_str()] {
+        let diff = format!("{}{}", modified(other), modified("k.py"));
+        let got = fixed(&[other, "k.py"], &diff);
+        assert_eq!(
+            summaries(&got)[0],
+            "fix: make | was: error: x | changed: k.py",
+            "{other}"
+        );
+        assert_eq!(
+            got.candidates[0].own_details,
+            Some(format!("error: x\n{}", modified("k.py"))),
+            "{other}"
+        );
+        assert!(got.gap_reasons.is_empty(), "{other}");
+    }
+    // The three are counted after the others are taken away.
+    let got = fixed(&[HIDDEN, &secret, "a", "b", "c", "d"], "");
+    assert_eq!(
+        summaries(&got)[0],
+        "fix: make | was: error: x | changed: a, b, c"
+    );
+}
+
+#[test]
+fn of_several_rules_the_first_in_the_rule_file_is_the_reason() {
+    let secret = secret_path();
+    for changed in [[HIDDEN, secret.as_str()], [secret.as_str(), HIDDEN]] {
+        let got = fixed(&changed, "");
+        assert_eq!(
+            got.gap_reasons,
+            ["output_tripwire:github_token"],
+            "{changed:?}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_edit_leaves_nothing_over() {
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "error", json!(1), "error: x");
+    trace.change(2, HIDDEN);
+    trace.events.push(event(
+        json!({"event_index": 30, "kind": "file_change", "tool_class": "edit",
+            "path": "a.c", "outcome": "error"}),
+    ));
+    trace.run_at(20, "make", "ok", json!(0), "");
+    assert_withheld(&trace.extract(), "rubric_hidden_test_path");
+}
+
+#[test]
+fn a_fix_that_would_not_exist_anyway_gives_no_reason() {
+    // No line to qualify it by.
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "error", json!(1), "");
+    trace.change(2, HIDDEN);
+    trace.run_at(20, "make", "ok", json!(0), "");
+    assert!(trace.extract().gap_reasons.is_empty());
+    // No change between the two runs.
+    let mut trace = Trace::default();
+    trace.change(1, HIDDEN);
+    trace.run_at(2, "make", "error", json!(1), "error: x");
+    trace.run_at(3, "make", "ok", json!(0), "");
+    trace.change(4, HIDDEN);
+    assert!(trace.extract().gap_reasons.is_empty());
+}
+
+#[test]
+fn a_withheld_fix_is_judged_by_the_changes_of_its_own_runs() {
+    let secret = secret_path();
+    let mut trace = Trace::default();
+    trace.run_at(1, "a", "error", json!(1), "error: x");
+    trace.change(2, &secret);
+    trace.change(2, HIDDEN);
+    trace.run_at(3, "a", "ok", Value::Null, "");
+    trace.run_at(4, "b", "error", json!(1), "error: x");
+    trace.change(5, HIDDEN);
+    trace.run_at(6, "b", "ok", Value::Null, "");
+    trace.run_at(7, "c", "error", json!(1), "error: x");
+    trace.change(8, HIDDEN);
+    trace.run_at(9, "c", "ok", Value::Null, "");
+    trace.change(10, &secret);
+    // One reason for each, repeats too, in the order of the fixes.
+    assert_eq!(
+        trace.extract().gap_reasons,
+        [
+            "output_tripwire:github_token",
+            "output_tripwire:rubric_hidden_test_path",
+            "output_tripwire:rubric_hidden_test_path",
+        ]
+    );
+}
+
+#[test]
+fn the_last_fix_of_a_signal_counts_also_when_it_is_withheld() {
+    let trace = |first: &str, second: &str| {
+        let mut trace = Trace::default();
+        for (at, path) in [(1, first), (4, second)] {
+            trace.run_at(at, "make", "error", json!(1), "error: x");
+            trace.change(at + 1, path);
+            trace.run_at(at + 2, "make", "ok", json!(0), "");
+        }
+        trace.extract()
+    };
+    let got = trace("k.py", HIDDEN);
+    assert_eq!(summaries(&got), ["command: make -> exit 0"]);
+    assert_eq!(got.gap_reasons, ["output_tripwire:rubric_hidden_test_path"]);
+    let got = trace(HIDDEN, "k.py");
+    assert_eq!(
+        summaries(&got)[0],
+        "fix: make | was: error: x | changed: k.py"
+    );
+    assert!(got.gap_reasons.is_empty());
 }
 
 #[test]
@@ -1162,7 +1300,7 @@ fn a_hidden_path_in_the_text_of_a_file_or_a_secret_in_a_path_does_not_hide_it() 
         details.ends_with("+open('[REDACTED:rubric_hidden_test_path]')\n"),
         "{details}"
     );
-    let secret = format!("ghp_{}", "a1B2".repeat(10));
+    let secret = secret_path();
     let got = fixed(&[&secret], &modified(&secret));
     assert_eq!(
         summaries(&got)[0],
