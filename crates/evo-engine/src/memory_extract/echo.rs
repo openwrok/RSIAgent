@@ -140,6 +140,12 @@ pub fn correction_body_has_wrapper(body: &str) -> bool {
     angle_brackets(body).any(|at| after_prefix(&body[at..]).is_some())
 }
 
+/// Whether `text` contains any forbidden wrapper opening or closing tag after
+/// NFKC normalization and case folding (plan2:AM-32, plan2:D-97).
+pub fn contains_wrapper_tag(text: &str) -> bool {
+    first_tag(text).is_some()
+}
+
 /// Where `<` can come from after NFKC. It composes with nothing before it, so the
 /// text normalises the same on both sides of such a position.
 fn angle_brackets(text: &str) -> impl Iterator<Item = usize> + '_ {

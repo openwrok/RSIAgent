@@ -5,7 +5,7 @@
 //! host identity and one namespace at startup; request payloads cannot change
 //! either value.
 
-use crate::evidence::{StoredTraceAuthority, load_stored_source, store_trace_authority};
+use crate::evidence::{StoredTraceAuthority, load_stored_source, store_trace_authority_in_session};
 use crate::release_store::{
     CompletePrepareRunRequest, HostApplicationRecord,
     LoadedRunApplicationSnapshot as RunApplicationSnapshot, PersistentRelease, PrepareRunRequest,
@@ -29,6 +29,74 @@ use tokio::sync::Mutex;
 // therefore live in the existing generic artifact kind and are linked to the
 // separately frozen RunApplicationSnapshot.
 const SERVICE_RUN_KIND: &str = "artifact";
+const CAPTURE_PARENT_FAMILY: &str = "rsia-capture-sessions";
+const CAPTURE_SOURCE_HEADER_SCHEMA: &str = "rsia.capture_source_header.v1";
+const CAPTURE_HEADER_TOOLS: [&str; 8] = [
+    "claude-code",
+    "codex",
+    "gemini-cli",
+    "opencode",
+    "antigravity",
+    "cursor",
+    "pi",
+    "generic",
+];
+
+/// Persisted host scoping metadata read from a stored service [`Run`] object
+/// body (plan2:AM-24, plan2:AM-42, plan2:MT-14, plan2:RV-87).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunHostScope {
+    pub host_class: Option<String>,
+    pub ingress: Option<evo_core::ServiceRunIngress>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureSourceHeaderV1 {
+    batch: u64,
+    project_scope: String,
+    run_id: String,
+    schema: String,
+    session_id: String,
+    tool: String,
+}
+
+fn parse_capture_source_header(authority: &StoredTraceAuthority) -> Result<CaptureSourceHeaderV1> {
+    let bad = || Error::Invalid("record.body: invalid capture source header".into());
+    let header_bytes = authority
+        .record
+        .body
+        .get(..authority.excerpt_start)
+        .ok_or_else(bad)?;
+    let line_bytes = header_bytes.strip_suffix(b"\n").ok_or_else(bad)?;
+    if line_bytes.is_empty() || line_bytes.contains(&b'\n') {
+        return Err(bad());
+    }
+    let line = std::str::from_utf8(line_bytes).map_err(|_| bad())?;
+    let value = evo_storage::lifecycle::parse_strict_json(line).map_err(|_| bad())?;
+    let header: CaptureSourceHeaderV1 = serde_json::from_value(value).map_err(|_| bad())?;
+    if header.schema != CAPTURE_SOURCE_HEADER_SCHEMA
+        || header.batch < 1
+        || header.project_scope.is_empty()
+        || header.project_scope.len() > 128
+        || header.project_scope.starts_with("sess:")
+        || header.project_scope == "@session"
+        || header
+            .project_scope
+            .bytes()
+            .any(|b| b == 0 || b == b'\n' || b == b'\r')
+        || identifier(&header.run_id).is_err()
+        || header.session_id.len() != 32
+        || !header
+            .session_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !CAPTURE_HEADER_TOOLS.contains(&header.tool.as_str())
+    {
+        return Err(bad());
+    }
+    Ok(header)
+}
 
 #[derive(Clone)]
 pub struct HostService {
@@ -730,6 +798,28 @@ impl HostService {
         }))
     }
 
+    /// Returns the persisted `(host_class, ingress)` of a prepare service run
+    /// from its stored `Run` object body without consulting any identity file
+    /// (plan2:AM-24, plan2:AM-42, plan2:MT-14, plan2:RV-87).
+    pub async fn run_host_scope(&self, caller: &Context, run_id: &str) -> Result<RunHostScope> {
+        self.authorize_host_caller(caller)?;
+        identifier(run_id)?;
+        let mut session = self.store.session().await?;
+        let raw: Value = session
+            .get(&self.trusted_host, SERVICE_RUN_KIND, run_id)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let run: Run = serde_json::from_value(raw).map_err(|_| Error::NotFound)?;
+        if run.id != run_id || run.source != "trusted_host_snapshot" {
+            return Err(Error::NotFound);
+        }
+        session.commit().await?;
+        Ok(RunHostScope {
+            host_class: run.host_class,
+            ingress: run.ingress,
+        })
+    }
+
     pub async fn read_run_snapshot(
         &self,
         caller: &Context,
@@ -744,8 +834,94 @@ impl HostService {
         caller: &Context,
         authority: &StoredTraceAuthority,
     ) -> Result<()> {
+        self.record_trace_with_attribution(caller, authority, None)
+            .await
+    }
+
+    /// Validates and persists a trusted host trace with optional multi-identity
+    /// [`evo_core::HostAttribution`] metadata, enforcing request constraints,
+    /// session capture header and echo-tag rules, and check order
+    /// (plan2:AM-32, plan2:AM-42, plan2:AM-57, plan2:D-97, plan2:D-120,
+    /// plan2:D-121, plan2:MT-14).
+    pub async fn record_trace_with_attribution(
+        &self,
+        caller: &Context,
+        authority: &StoredTraceAuthority,
+        attribution: Option<&evo_core::HostAttribution>,
+    ) -> Result<()> {
         self.authorize_host_caller(caller)?;
-        store_trace_authority(&self.store, &self.trusted_host, authority).await
+        if let Some(attr) = attribution {
+            attr.validate()?;
+        }
+        if authority.trace.diagnosis.is_some() {
+            return Err(Error::Invalid("host trace cannot carry diagnosis".into()));
+        }
+        evo_core::text(&authority.trace.excerpt, "trace excerpt", 16 * 1024)?;
+        let capture_header = if authority.record.parent_family == CAPTURE_PARENT_FAMILY {
+            if crate::memory_extract::echo::contains_wrapper_tag(&authority.trace.excerpt) {
+                return Err(Error::Invalid(
+                    "session trace excerpt contains forbidden wrapper tag".into(),
+                ));
+            }
+            Some(parse_capture_source_header(authority)?)
+        } else {
+            None
+        };
+        authority.validate()?;
+
+        let mut session = self.store.session().await?;
+        if session
+            .get::<Value>(&self.trusted_host, "tombstone", &authority.record.id)
+            .await?
+            .is_some()
+        {
+            return Err(Error::Forbidden);
+        }
+        if session
+            .get::<Value>(&self.trusted_host, "run", &authority.record.id)
+            .await?
+            .is_some()
+        {
+            let old =
+                load_stored_source(&mut session, &self.trusted_host, &authority.record.id).await?;
+            if fingerprint(&old)? != fingerprint(authority)? {
+                return Err(Error::Conflict("immutable source authority differs".into()));
+            }
+            session.commit().await?;
+            return Ok(());
+        }
+
+        let mut effective_attribution = attribution.cloned();
+        if let Some(header) = capture_header {
+            let raw: Value = session
+                .get(&self.trusted_host, SERVICE_RUN_KIND, &header.run_id)
+                .await?
+                .ok_or(Error::NotFound)?;
+            let run: Run = serde_json::from_value(raw).map_err(|_| Error::NotFound)?;
+            if run.id != header.run_id
+                || run.source != "trusted_host_snapshot"
+                || run.session_id.as_deref() != Some(header.session_id.as_str())
+            {
+                return Err(Error::NotFound);
+            }
+            if let Some(attr) = effective_attribution.as_mut() {
+                if run.host_class.as_deref() != Some(attr.actor_host_class.as_str()) {
+                    return Err(Error::NotFound);
+                }
+                if run.ingress.is_some() {
+                    attr.source_ingress = run.ingress;
+                }
+            }
+        }
+
+        store_trace_authority_in_session(
+            &mut session,
+            &self.trusted_host,
+            authority,
+            effective_attribution.as_ref(),
+        )
+        .await?;
+        session.commit().await
     }
 
     /// Capture a service run's authenticated service-success facts exactly once:
@@ -807,6 +983,7 @@ impl HostService {
             &mut session,
             &self.trusted_host,
             &authority,
+            None,
         )
         .await?;
         session
@@ -828,7 +1005,21 @@ impl HostService {
         run_id: &str,
         evidence: TrustedHostExecutionEvidence,
     ) -> Result<HostApplicationRecord> {
+        self.record_application_with_attribution(caller, run_id, evidence, None)
+            .await
+    }
+
+    pub async fn record_application_with_attribution(
+        &self,
+        caller: &Context,
+        run_id: &str,
+        evidence: TrustedHostExecutionEvidence,
+        attribution: Option<&evo_core::HostAttribution>,
+    ) -> Result<HostApplicationRecord> {
         self.authorize_host_caller(caller)?;
+        if let Some(attr) = attribution {
+            attr.validate()?;
+        }
         let _guard = self.application_lock.lock().await;
         let snapshot =
             ReleaseStore::validate_run_snapshot_live(&self.trusted_host, &self.store, run_id)
@@ -894,11 +1085,12 @@ impl HostService {
                 && fingerprint(&existing.receipt)? == fingerprint(&expected_receipt)?;
             session.commit().await?;
             if same {
-                return ReleaseStore::record_applied_request(
+                return ReleaseStore::record_applied_request_with_attribution(
                     &self.trusted_host,
                     &self.store,
                     run_id,
                     evidence,
+                    attribution,
                 )
                 .await;
             }
@@ -907,8 +1099,14 @@ impl HostService {
             ));
         }
         session.commit().await?;
-        ReleaseStore::record_applied_request(&self.trusted_host, &self.store, run_id, evidence)
-            .await
+        ReleaseStore::record_applied_request_with_attribution(
+            &self.trusted_host,
+            &self.store,
+            run_id,
+            evidence,
+            attribution,
+        )
+        .await
     }
 
     async fn projection_skills(&self, snapshot: &RunApplicationSnapshot) -> Result<Vec<Skill>> {

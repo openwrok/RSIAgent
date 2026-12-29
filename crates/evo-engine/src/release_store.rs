@@ -1549,6 +1549,16 @@ impl ReleaseStore {
         run_id: &str,
         evidence: TrustedHostExecutionEvidence,
     ) -> Result<HostApplicationRecord> {
+        Self::record_applied_request_with_attribution(ctx, store, run_id, evidence, None).await
+    }
+
+    pub async fn record_applied_request_with_attribution(
+        ctx: &Context,
+        store: &Store,
+        run_id: &str,
+        evidence: TrustedHostExecutionEvidence,
+        attribution: Option<&evo_core::HostAttribution>,
+    ) -> Result<HostApplicationRecord> {
         ctx.require(&[Role::Host])?;
         identifier(run_id)?;
         let mut session = store.session().await?;
@@ -1671,7 +1681,9 @@ impl ReleaseStore {
             .put(ctx, "receipt", &id, ctx.actor(), &record)
             .await?;
         crate::formal_authority::attest_content(&mut session, ctx, "receipt", &id, &record).await?;
-        session.audit(ctx, "release.applied_request", &id).await?;
+        session
+            .audit_with_host_attribution(ctx, "release.applied_request", &id, attribution)
+            .await?;
         crate::monitoring::record_tool_only_diagnostic_in_session(
             &mut session,
             ctx,

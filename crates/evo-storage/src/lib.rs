@@ -5659,6 +5659,12 @@ impl Session {
             #[serde(borrow)]
             entity: std::borrow::Cow<'a, str>,
             timestamp: i64,
+            #[serde(default, borrow)]
+            actor_host: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            actor_host_class: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default)]
+            source_ingress: Option<evo_core::ServiceRunIngress>,
         }
         let invalid_chain = || Error::Conflict("audit chain or payload mismatch".into());
         let mut scanned = start.map(|state| state.count).unwrap_or(0);
@@ -5758,7 +5764,22 @@ impl Session {
                 }
                 let payload: AuditPayload<'_> =
                     serde_json::from_slice(raw_payload).map_err(|_| invalid_chain())?;
-                if payload.timestamp < 0 || identifier(payload.actor.as_ref()).is_err() {
+                let attribution_valid = match (
+                    payload.actor_host.as_deref(),
+                    payload.actor_host_class.as_deref(),
+                ) {
+                    (None, None) => payload.source_ingress.is_none(),
+                    (Some(actor_host), Some(actor_host_class)) => {
+                        payload.role == evo_core::Role::Host
+                            && identifier(actor_host).is_ok()
+                            && evo_core::validate_host_class(actor_host_class).is_ok()
+                    }
+                    _ => false,
+                };
+                if payload.timestamp < 0
+                    || identifier(payload.actor.as_ref()).is_err()
+                    || !attribution_valid
+                {
                     return Err(invalid_chain());
                 }
                 match subject {
@@ -5843,7 +5864,23 @@ impl Session {
     }
 
     pub async fn audit(&mut self, ctx: &Context, operation: &str, entity: &str) -> Result<()> {
-        self.append_audit(ctx, operation, entity).await?;
+        self.append_audit(ctx, operation, entity, None).await?;
+        Ok(())
+    }
+
+    /// Appends an audit row optionally carrying multi-identity Host attribution
+    /// metadata while keeping the kernel `Context` actor unchanged (plan2:AM-42,
+    /// plan2:MT-14). Single-identity calls (`None`) emit the exact 5-key baseline
+    /// payload.
+    pub async fn audit_with_host_attribution(
+        &mut self,
+        ctx: &Context,
+        operation: &str,
+        entity: &str,
+        attribution: Option<&evo_core::HostAttribution>,
+    ) -> Result<()> {
+        self.append_audit(ctx, operation, entity, attribution)
+            .await?;
         Ok(())
     }
 
@@ -5859,7 +5896,7 @@ impl Session {
         identifier(run_id)?;
         identifier(subject_id)?;
         let operation = kind.operation();
-        let (sequence, digest) = self.append_audit(ctx, operation, subject_id).await?;
+        let (sequence, digest) = self.append_audit(ctx, operation, subject_id, None).await?;
         let fact = ServiceSuccessFactV1 {
             schema_version: "rsia.service_success_fact.v1".into(),
             run_id: run_id.into(),
@@ -5878,7 +5915,12 @@ impl Session {
         ctx: &Context,
         operation: &str,
         entity: &str,
+        attribution: Option<&evo_core::HostAttribution>,
     ) -> Result<(i64, String)> {
+        if let Some(attr) = attribution {
+            ctx.require(&[evo_core::Role::Host])?;
+            attr.validate()?;
+        }
         let timestamp = self.clock.seconds()?;
         let prev: Option<String> = sqlx::query_scalar(
             "SELECT digest FROM audit WHERE namespace=? ORDER BY seq DESC LIMIT 1",
@@ -5888,7 +5930,20 @@ impl Session {
         .await
         .map_err(internal)?;
         let prev = prev.unwrap_or_default();
-        let payload=json!({"actor":ctx.actor(),"role":ctx.role(),"operation":operation,"entity":entity,"timestamp":timestamp}).to_string();
+        let payload = match attribution {
+            None => json!({"actor":ctx.actor(),"role":ctx.role(),"operation":operation,"entity":entity,"timestamp":timestamp}).to_string(),
+            Some(attr) => json!({
+                "actor": ctx.actor(),
+                "role": ctx.role(),
+                "operation": operation,
+                "entity": entity,
+                "timestamp": timestamp,
+                "actor_host": attr.actor_host,
+                "actor_host_class": attr.actor_host_class,
+                "source_ingress": attr.source_ingress
+            })
+            .to_string(),
+        };
         let digest = hash(format!("{prev}\n{payload}").as_bytes());
         let inserted = sqlx::query(
             "INSERT INTO audit(namespace,payload,previous_hash,digest) VALUES(?,?,?,?)",
