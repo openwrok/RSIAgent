@@ -1,7 +1,8 @@
 //! The three candidate families, derived without a model (plan2:AM-11,
 //! plan2:D-64, plan2:RV-69, plan2:D-121, plan2:A1-05). Every text comes from
 //! prepared events that passed the gate and from the redacted diff. A fix all
-//! of whose changed paths the tripwire replaced is only a gap reason.
+//! of whose changed paths the tripwire replaced is only a gap reason, as is
+//! every fix when the diff names grader material.
 use super::gate::gate;
 use super::lines::{Line, Structured, cut, structured};
 use super::prepare::{DiffInput, EventKind, Outcome, Prepared, ToolClass, TraceEvent, prepare};
@@ -10,6 +11,7 @@ use evo_core::Result;
 use evo_storage::memory::signal::{MemorySignal, SignalFamily, clean, normalize_path};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 pub const CANDIDATES_MAX: usize = 16;
@@ -48,14 +50,14 @@ pub fn extract(events: &[TraceEvent], diff: Option<DiffInput<'_>>) -> Result<Ext
     let mut gap_reasons = prepared.gap_reasons.clone();
     gap_reasons.extend(gated.gap_reasons);
     let mut hidden = Hidden::new()?;
-    let sections = prepared
+    let (sections, graded) = prepared
         .diff
         .as_ref()
         .map(|diff| sections(&diff.text, &mut hidden))
         .unwrap_or_default();
     let (executions, changes) = observed(&prepared.events, &gated.passed_event_indexes, &hidden)?;
     let mut drafts = Vec::new();
-    command_and_fix(&executions, &changes, &sections, &mut drafts)?;
+    command_and_fix(&executions, &changes, &sections, graded, &mut drafts)?;
     path_drafts(&changes, &sections, &mut drafts)?;
     let candidates = select(drafts, &mut gap_reasons)?;
     Ok(Extraction {
@@ -360,8 +362,11 @@ fn command_and_fix(
     executions: &[Execution],
     changes: &[Change],
     sections: &Sections<'_>,
+    graded: Option<usize>,
     drafts: &mut Vec<Draft>,
 ) -> Result<()> {
+    let rule_id = |at: usize| rules().map(|r| r.get(at).map(|rule| rule.rule_id.as_str()));
+    let graded = graded.map(rule_id).transpose()?.flatten();
     // The execution before, of each command.
     let mut previous: BTreeMap<&str, &Execution> = BTreeMap::new();
     let mut latest = LastChanges::default();
@@ -378,11 +383,9 @@ fn command_and_fix(
                 let path = |&at: &usize| changes[at].file.path.as_deref();
                 let paths = latest.all.range(from..).filter_map(path);
                 let patched = latest.patched.range(from..).filter_map(path);
-                let taken = match latest.first_taken(from) {
-                    Some(rule) => rules()?.get(rule).map(|rule| rule.rule_id.as_str()),
-                    None => None,
-                };
-                fix(failed, run.at, paths, patched, taken, sections, drafts)?;
+                let taken = latest.first_taken(from).map(rule_id).transpose()?.flatten();
+                let dropped = (graded, taken);
+                fix(failed, run.at, paths, patched, dropped, sections, drafts)?;
             }
         }
     }
@@ -422,7 +425,8 @@ fn fix<'a>(
     succeeded_at: u64,
     paths: impl Iterator<Item = &'a str>,
     patched: impl Iterator<Item = &'a str>,
-    taken: Option<&'static str>,
+    // Why there is none: always, or when no path is left to name.
+    (graded, taken): (Option<&'static str>, Option<&'static str>),
     sections: &Sections<'_>,
     drafts: &mut Vec<Draft>,
 ) -> Result<()> {
@@ -436,7 +440,7 @@ fn fix<'a>(
         return Ok(());
     };
     let shown: Vec<&str> = paths.take(CHANGED_PATHS_MAX).collect();
-    if let (true, Some(rule)) = (shown.is_empty(), taken) {
+    if let Some(rule) = graded.or(taken.filter(|_| shown.is_empty())) {
         drafts.push(Draft {
             signal,
             failed: None,
@@ -605,8 +609,10 @@ fn select(drafts: Vec<Draft>, gap_reasons: &mut Vec<String>) -> Result<Vec<Candi
 /// The file sections of a diff, by normalized path.
 type Sections<'a> = BTreeMap<String, Vec<&'a str>>;
 
-/// Sections that name a hidden path are left out, and their paths noted.
-fn sections<'a>(diff: &'a str, hidden: &mut Hidden) -> Sections<'a> {
+/// Sections that name a hidden path are left out, and their paths noted. Of the
+/// others, what is certainly of their file is kept. With them, the first rule of
+/// a rubric line anywhere in the diff but inside a hunk of such a section.
+fn sections<'a>(diff: &'a str, hidden: &mut Hidden) -> (Sections<'a>, Option<usize>) {
     let mut starts: Vec<usize> = diff
         .match_indices(SECTION_START)
         .map(|(at, _)| at)
@@ -614,8 +620,22 @@ fn sections<'a>(diff: &'a str, hidden: &mut Hidden) -> Sections<'a> {
         .collect();
     starts.push(diff.len());
     let mut out = Sections::new();
+    let mut graded: Option<usize> = None;
+    let mut note = |hidden: &Hidden, text: &str| {
+        let marked = text.lines().filter(|line| hidden.marked(line));
+        let rules = marked.filter_map(|line| hidden.replaced(line));
+        graded = rules.chain(graded).min();
+    };
+    note(hidden, &diff[..starts[0]]);
     for pair in starts.windows(2) {
         let section = &diff[pair[0]..pair[1]];
+        let (end, hunks) = certain(section);
+        let mut at = 0;
+        for hunk in hunks {
+            note(hidden, &section[at..hunk.start]);
+            at = hunk.end;
+        }
+        note(hidden, &section[at..]);
         if named_lines(section).any(|line| hidden.marked(line)) {
             let marks = named_lines(section).filter_map(|line| hidden.replaced(line));
             if let Some(rule) = marks.min() {
@@ -624,11 +644,93 @@ fn sections<'a>(diff: &'a str, hidden: &mut Hidden) -> Sections<'a> {
                     *kept = rule.min(*kept);
                 }
             }
-        } else if let Some(path) = section_path(section).and_then(|path| normalize_path(&path)) {
-            out.entry(path).or_default().push(section);
+        } else if let Some(path) =
+            section_path(&section[..end]).and_then(|path| normalize_path(&path))
+        {
+            out.entry(path).or_default().push(&section[..end]);
         }
     }
-    out
+    (out, graded)
+}
+
+/// What git writes between the first line of a section and its names.
+const EXTENDED: [&str; 12] = [
+    "old mode ",
+    "new mode ",
+    "deleted file mode ",
+    "new file mode ",
+    "copy from ",
+    "copy to ",
+    "rename from ",
+    "rename to ",
+    "similarity index ",
+    "dissimilarity index ",
+    "index ",
+    "Binary files ",
+];
+
+/// How far a section is certainly of one file: header lines that agree with its
+/// first, then hunks as long as their counts say. With where those hunks are,
+/// whose lines are the text of the file.
+fn certain(section: &str) -> (usize, Vec<Range<usize>>) {
+    fn bare(line: &str) -> &str {
+        line.strip_suffix('\n').unwrap_or(line)
+    }
+    let mut hunks = Vec::new();
+    let mut lines = section.split_inclusive('\n').peekable();
+    let first = lines.next().unwrap_or("");
+    let header = match bare(first).strip_prefix(SECTION_START) {
+        Some(header) if !header.ends_with('\r') => header,
+        _ => return (0, hunks),
+    };
+    let mut end = first.len();
+    let (mut old, mut new) = (false, false);
+    while let Some(raw) = lines.next_if(|line| !line.starts_with("@@")) {
+        let line = bare(raw);
+        let agrees = if line.ends_with('\r') {
+            false
+        } else if let Some(written) = line.strip_prefix("--- ").map(untabbed) {
+            let ours = written == "/dev/null" || header.starts_with(&format!("{written} "));
+            !std::mem::replace(&mut old, true) && !new && ours
+        } else if let Some(written) = line.strip_prefix("+++ ").map(untabbed) {
+            let ours = written == "/dev/null" || header.ends_with(&format!(" {written}"));
+            !std::mem::replace(&mut new, true) && old && ours
+        } else {
+            EXTENDED.iter().any(|start| line.starts_with(start)) || line == "GIT binary patch"
+        };
+        if !agrees {
+            return (end, hunks);
+        }
+        end += raw.len();
+    }
+    if !(old && new) {
+        return (end, hunks);
+    }
+    while let Some(raw) = lines.next() {
+        let Some((mut before, mut after)) = hunk_counts(bare(raw)) else {
+            break;
+        };
+        let mut length = raw.len();
+        while before > 0 || after > 0 {
+            let Some(raw) = lines.next() else {
+                return (end, hunks);
+            };
+            match raw.as_bytes().first() {
+                Some(b' ') if before > 0 && after > 0 => (before, after) = (before - 1, after - 1),
+                Some(b'-') if before > 0 => before -= 1,
+                Some(b'+') if after > 0 => after -= 1,
+                Some(b'\\') => {}
+                _ => return (end, hunks),
+            }
+            length += raw.len();
+        }
+        while let Some(raw) = lines.next_if(|line| line.starts_with('\\')) {
+            length += raw.len();
+        }
+        hunks.push(end..end + length);
+        end += length;
+    }
+    (end, hunks)
 }
 
 /// The lines ahead of the hunks that can name a file, and their prefix.
@@ -685,10 +787,30 @@ fn section_path(section: &str) -> Option<String> {
     }
 }
 
+/// Git ends a name that holds a space with a tab.
+fn untabbed(written: &str) -> &str {
+    written.strip_suffix('\t').unwrap_or(written)
+}
+
+/// How many lines a hunk header says it holds of each side.
+fn hunk_counts(line: &str) -> Option<(u64, u64)> {
+    let number = |text: &str| {
+        let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| text.parse::<u64>().ok()).flatten()
+    };
+    let count = |range: &str| {
+        let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+        number(start)?;
+        number(count)
+    };
+    let (old, rest) = line.strip_prefix("@@ -")?.split_once(" +")?;
+    let (new, _) = rest.split_once(" @@")?;
+    Some((count(old)?, count(new)?))
+}
+
 /// One name as git writes it, without its prefix.
 fn file_name(written: &str, prefix: &str) -> Option<String> {
-    // Git ends a name that holds a space with a tab.
-    let written = written.strip_suffix('\t').unwrap_or(written);
+    let written = untabbed(written);
     let name = if written.starts_with('"') {
         unquote(written)?
     } else {

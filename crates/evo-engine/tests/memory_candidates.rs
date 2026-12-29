@@ -161,6 +161,12 @@ impl Trace {
         ));
     }
 
+    /// `section`, with one more added line in its hunk.
+    fn longer_section(&mut self, path: &str, line: &str) {
+        self.section(path);
+        self.diff = self.diff.replace("+1,2 @@", "+1,3 @@") + line;
+    }
+
     fn extract(&self) -> Extraction {
         let diff = (!self.diff.is_empty()).then_some(DiffInput {
             diff: &self.diff,
@@ -357,7 +363,7 @@ fn summaries_and_details_are_built_from_structured_lines_and_patches() {
     trace.run_at(8, "make", "error", json!(2), "error: z\nerror: w");
     trace.section("a.rs");
     trace.diff.push_str(
-        "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n+1\n@@ -5,0 +6,2 @@ fn f\n+2\n@@ -9 +11 @@\n+3\n@@ -20 +23 @@\n+4\n",
+        "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -0,0 +1 @@\n+1\n@@ -5,0 +6,2 @@ fn f\n+2\n+2\n@@ -9,0 +11 @@\n+3\n@@ -20,0 +23 @@\n+4\n",
     );
     let got = trace.extract();
     assert_eq!(
@@ -494,8 +500,7 @@ fn full_trace(command: &str, output: &str, path: &str, patch_line: &str) -> Trac
     trace.run_at(1, command, "error", json!(1), output);
     trace.change(2, path);
     trace.run_at(3, command, "ok", json!(0), output);
-    trace.section(path);
-    trace.diff.push_str(patch_line);
+    trace.longer_section(path, patch_line);
     trace
 }
 
@@ -575,8 +580,7 @@ fn texts_are_cut_at_character_boundaries_and_output_is_stable() {
     trace.run_at(1, &format!("make {long}"), "error", json!(1), &output);
     trace.change(2, "a.c");
     trace.run_at(3, &format!("make {long}"), "ok", json!(0), &output);
-    trace.section("a.c");
-    trace.diff.push_str(&format!("+{}\n", long.repeat(4)));
+    trace.longer_section("a.c", &format!("+{}\n", long.repeat(4)));
     let got = trace.extract();
     let by_family = |name| got.candidates.iter().find(|c| family(c) == name).unwrap();
     let len = |name| by_family(name).own_details.as_ref().unwrap().len();
@@ -800,7 +804,11 @@ fn path_summary(path: &str, starts: &[&str]) -> String {
     trace.change(1, path);
     trace.diff = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n");
     for start in starts {
-        trace.diff.push_str(&format!("@@ -1 {start} @@\n"));
+        let added = start.split_once(',').map_or(1, |(_, n)| n.parse().unwrap());
+        let body = "+b\n".repeat(added);
+        trace
+            .diff
+            .push_str(&format!("@@ -1 {start} @@\n-a\n{body}"));
     }
     let got = trace.extract();
     assert_eq!(summaries(&got).len(), 1, "{got:?}");
@@ -1130,21 +1138,28 @@ fn secret_path() -> String {
 #[test]
 fn a_path_left_over_keeps_the_fix_with_its_own_patch_only() {
     let secret = secret_path();
-    for other in [HIDDEN, secret.as_str()] {
-        let diff = format!("{}{}", modified(other), modified("k.py"));
-        let got = fixed(&[other, "k.py"], &diff);
-        assert_eq!(
-            summaries(&got)[0],
-            "fix: make | was: error: x | changed: k.py",
-            "{other}"
-        );
-        assert_eq!(
-            got.candidates[0].own_details,
-            Some(format!("error: x\n{}", modified("k.py"))),
-            "{other}"
-        );
-        assert!(got.gap_reasons.is_empty(), "{other}");
-    }
+    // A hidden test in the patch takes the whole fix.
+    let diff = format!("{}{}", modified(HIDDEN), modified("k.py"));
+    let got = fixed(&[HIDDEN, "k.py"], &diff);
+    assert_eq!(
+        summaries(&got),
+        ["command: make -> exit 0", "edit: k.py | hunks: +1"]
+    );
+    assert_eq!(got.gap_reasons, ["output_tripwire:rubric_hidden_test_path"]);
+    let other = secret.as_str();
+    let diff = format!("{}{}", modified(other), modified("k.py"));
+    let got = fixed(&[other, "k.py"], &diff);
+    assert_eq!(
+        summaries(&got)[0],
+        "fix: make | was: error: x | changed: k.py",
+        "{other}"
+    );
+    assert_eq!(
+        got.candidates[0].own_details,
+        Some(format!("error: x\n{}", modified("k.py"))),
+        "{other}"
+    );
+    assert!(got.gap_reasons.is_empty(), "{other}");
     // The three are counted after the others are taken away.
     let got = fixed(&[HIDDEN, &secret, "a", "b", "c", "d"], "");
     assert_eq!(
@@ -1286,18 +1301,15 @@ fn a_section_naming_a_hidden_path_is_not_used() {
         let got = fixed(&all, &format!("{section}{}", modified("k.py")));
         assert_eq!(
             summaries(&got),
-            [
-                "fix: make | was: error: x | changed: k.py",
-                "command: make -> exit 0",
-                "edit: k.py | hunks: +1",
-            ],
+            ["command: make -> exit 0", "edit: k.py | hunks: +1"],
             "{section}"
         );
         assert_eq!(
-            got.candidates[0].own_details,
-            Some(format!("error: x\n{}", modified("k.py"))),
+            got.candidates[1].own_details,
+            Some(modified("k.py")),
             "{section}"
         );
+        assert_eq!(got.gap_reasons, ["output_tripwire:rubric_hidden_test_path"]);
     }
 }
 
@@ -1567,5 +1579,141 @@ fn no_trace_leaves_a_fragment_budget_reason() {
             "{:?}",
             got.gap_reasons
         );
+    }
+}
+
+const BOTH: [&str; 2] = ["a.py", "t.py"];
+
+/// The fix keeps `kept` of the patches and nothing else.
+fn assert_patch(got: &Extraction, kept: &str, what: &str) {
+    assert_eq!(got.candidates[0].family, SignalFamily::Fix, "{what:?}");
+    assert_eq!(
+        got.candidates[0].own_details,
+        Some(format!("error: x\n{kept}")),
+        "{what:?}"
+    );
+    assert!(got.gap_reasons.is_empty(), "{what:?}");
+}
+
+#[test]
+fn whatever_can_start_another_file_ends_a_section() {
+    let others = [
+        "diff --cc %\nindex 1,2..3\n--- a/%\n+++ b/%\n@@@ -1 -1 +1 @@@\n -assert 41\n",
+        "diff --combined %\n@@@ -1 -1 +1 @@@\n++assert 42\n",
+        "diff -ru a/% b/%\n--- a/%\n+++ b/%\n@@ -1 +1 @@\n-a\n+assert 42\n",
+        "Index: %\n===================================================================\n--- %\n+++ %\n",
+        "--- a/%\n+++ b/%\n@@ -1 +1 @@\n-assert 41\n+assert 42\n",
+        "--- %\t2026-01-01\n+++ %\t2026-01-02\n@@ -1 +1 @@\n-a\n+assert 42\n",
+        "*** a/%\n--- b/%\n***************\n*** 1 ****\n! assert 41\n",
+        "Only in b/%: assert 42\n",
+        "Submodule % 1111111..2222222:\n  > assert 42\n",
+    ];
+    for other in others {
+        let diff = format!("{}{}", modified("a.py"), other.replace('%', "t.py"));
+        let got = fixed(&BOTH, &diff);
+        assert_patch(&got, &modified("a.py"), other);
+        assert_eq!(summaries(&got)[2..], ["edit: a.py | hunks: +1"], "{other}");
+        // Naming a hidden test, it takes the whole fix.
+        let diff = format!(
+            "{}{}",
+            modified("a.py"),
+            other.replace('%', "eval/grader/t.py")
+        );
+        let got = fixed(&["a.py", "eval/grader/t.py"], &diff);
+        assert_eq!(
+            summaries(&got),
+            ["command: make -> exit 0", "edit: a.py | hunks: +1"],
+            "{other}"
+        );
+        assert!(!format!("{:?}", got.candidates).contains("assert"));
+        assert_eq!(got.gap_reasons, ["output_tripwire:rubric_hidden_test_path"]);
+    }
+    // Ahead of the first section too.
+    let got = fixed(
+        &["a.py"],
+        &format!("Index: hidden_tests/t.py\n{}", modified("a.py")),
+    );
+    assert_eq!(got.gap_reasons, ["output_tripwire:rubric_hidden_test_path"]);
+}
+
+#[test]
+fn a_header_that_names_another_file_does_not_join_a_section() {
+    let mode = "diff --git a/a.py b/a.py\nold mode 100644\nnew mode 100755\n";
+    for stray in [
+        "--- a/t.py\n+++ b/t.py\n@@ -1 +1 @@\n-a\n+b\n",
+        "--- a/a.py\n+++ b/t.py\n@@ -1 +1 @@\n-a\n+b\n",
+        "+++ b/a.py\n@@ -1 +1 @@\n-a\n+b\n",
+        "@@ -1 +1 @@\n-a\n+b\n",
+        "t.py | 2 +-\n",
+    ] {
+        let got = fixed(&["a.py"], &format!("{mode}{stray}"));
+        let kept = got.candidates[0].own_details.clone().unwrap();
+        assert!(!kept.contains("@@") && !kept.contains("t.py"), "{kept:?}");
+        assert!(kept.starts_with(&format!("error: x\n{mode}")), "{kept:?}");
+    }
+}
+
+#[test]
+fn a_hunk_ends_where_its_counts_say() {
+    let head = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n";
+    // Inside the counts these are a removed and an added line.
+    let inside =
+        format!("{head}@@ -1,2 +1,2 @@ fn f\n--- x\n+++ y\n z\n\\ No newline at end of file\n");
+    assert_patch(&fixed(&["a.py"], &inside), &inside, "inside");
+    let good = modified("a.py");
+    for rest in [
+        // After them a header, or a line too many.
+        "--- x\n+assert 41\n",
+        "+assert 41\n",
+        "-assert 41\n",
+        " assert 41\n",
+        "\nassert 41\n",
+        // Hunk headers that do not parse, and a combined one.
+        "@@ -a +1 @@\n+assert 41\n",
+        "@@ -1 +1\n+assert 41\n",
+        "@@ -1, +1 @@\n+assert 41\n",
+        "@@@ -1 -1 +1 @@@\n+assert 41\n",
+        // A hunk that stops short, or holds more of one kind than counted.
+        "@@ -5,3 +5,3 @@\n assert 41\n",
+        "@@ -5,2 +5 @@\n+assert 41\n+assert 41\n",
+        "@@ -5 +5,2 @@\n-assert 41\n-assert 41\n",
+    ] {
+        assert_patch(&fixed(&["a.py"], &format!("{good}{rest}")), &good, rest);
+        // The next section is read all the same.
+        let diff = format!("{good}{rest}{}", modified("t.py"));
+        let got = fixed(&BOTH, &diff);
+        assert_patch(&got, &format!("{good}{}", modified("t.py")), rest);
+    }
+}
+
+#[test]
+fn every_other_way_to_change_a_file_is_read_strictly() {
+    // Header lines alone, and what may not follow them.
+    for (header, rest) in [
+        ("old mode 100644\nnew mode 100755\n", "assert 41\n"),
+        (
+            "index 1..2 100644\nBinary files a/a.py and b/a.py differ\n",
+            "assert 41\n",
+        ),
+        ("index 1..2\nGIT binary patch\n", "literal 6\nassert 41\n"),
+    ] {
+        let kept = format!("diff --git a/a.py b/a.py\n{header}");
+        assert_patch(&fixed(&["a.py"], &format!("{kept}{rest}")), &kept, header);
+    }
+    let submodule = "diff --git a/a.py b/a.py\nindex 1..2 160000\n--- a/a.py\n+++ b/a.py\n\
+                     @@ -1 +1 @@\n-Subproject commit 1\n+Subproject commit 2\n";
+    assert_patch(&fixed(&["a.py"], submodule), submodule, "submodule");
+    let moved = renamed("o.py", "a.py");
+    assert_patch(&fixed(&["a.py"], &moved), &moved, "rename");
+    // Carriage returns in the file are its text; in a header they hide the name.
+    let text = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\r\n+b\r\n";
+    assert_patch(&fixed(&["a.py"], text), text, "text");
+    for crlf in [
+        modified("a.py").replace('\n', "\r\n"),
+        "diff --git a/a.py b/a.py\nold mode 100644\r\n".into(),
+    ] {
+        let got = fixed(&["a.py"], &crlf);
+        let details = got.candidates[0].own_details.clone().unwrap();
+        assert!(!details.contains('\r'), "{details:?}");
     }
 }
