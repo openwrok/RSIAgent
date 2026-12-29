@@ -9,6 +9,20 @@
   ],
   "node_version": "26.10.0",
   "python_version": "3.12",
+  "sandbox_job": {
+    "job": "sandbox-bwrap",
+    "runs_on": "ubuntu-24.04",
+    "bwrap_source": "Ubuntu archive package bubblewrap, apt-get; an AppArmor profile lets only /usr/bin/bwrap create user namespaces",
+    "command": [
+      "/usr/bin/python3",
+      "-B",
+      "-m",
+      "unittest",
+      "-v",
+      "eval.tests.test_sandbox_bwrap"
+    ],
+    "evidence": "that job's own log; not part of the frontend receipt"
+  },
   "zsh_job": {
     "job": "zsh-round-trip",
     "runs_on": "ubuntu-24.04",
@@ -113,6 +127,7 @@
         "scripts/smoke_workspace.py",
         "scripts/statistics_reference.py",
         "scripts/test_budget_report.py",
+        "scripts/test_bwrap_isolation.py",
         "scripts/test_check_build_inputs.py",
         "scripts/test_check_dependency_register.py",
         "scripts/test_check_harness2_v123.py",

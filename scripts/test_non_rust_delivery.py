@@ -126,6 +126,27 @@ class NonRustDeliveryTests(unittest.TestCase):
         (self.root / "frontend/hub/bff.mjs").unlink()
         self.assertTrue(delivery.inspect_contract(self.root))
 
+    def test_the_sandbox_job_is_pinned_and_cannot_be_skipped(self):
+        job = delivery.WORKFLOW.split("  sandbox-bwrap:\n")[1].split("  zsh-round-trip:\n")[0]
+        self.assertIn("    runs-on: ubuntu-24.04\n", job)
+        # A skipped test makes the last line "OK (skipped=1)"; a missing one changes the count.
+        self.assertIn("""          grep -q '^Ran 12 tests in ' "$RUNNER_TEMP/sandbox.txt"
+          test "$(tail -n 1 "$RUNNER_TEMP/sandbox.txt")" = OK
+""", job)
+        # The runner keeps its own restriction: only the profile of bwrap allows user namespaces.
+        self.assertIn('          test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1\n', job)
+        self.assertIn("          /usr/bin/unshare --user --map-root-user /usr/bin/true 2>&1 | grep -F 'write failed /proc/self/uid_map: Operation not permitted'\n", job)
+        self.assertIn("'profile bwrap /usr/bin/bwrap flags=(unconfined) {'", job)
+        for banned in ("sysctl", "chmod", "setcap", "curl", "wget", "pip ", "docker", "if:", "continue-on-error", "|| "):
+            self.assertNotIn(banned, job)
+        self.assertEqual(delivery.WORKFLOW.count("paths: ['frontend/**', 'eval/**', 'scripts/**',"), 2)
+        path = self.root / delivery.WORKFLOW_PATH
+        source = path.read_text()
+        before, _, after = source.partition("  sandbox-bwrap:\n")
+        for changed in (before + "  zsh-round-trip:\n" + after.split("  zsh-round-trip:\n")[1], source.replace("'eval/**', ", "")):
+            path.write_text(changed)
+            self.assertTrue(delivery.inspect_contract(self.root))
+
     def test_zsh_jobs_are_pinned_and_only_the_manual_one_may_be_skipped(self):
         jobs = delivery.WORKFLOW.split("  zsh-round-trip:\n")[1]
         linux, manual = jobs.split("  macos-system-shells-manual:\n")
