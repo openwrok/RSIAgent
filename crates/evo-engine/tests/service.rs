@@ -776,3 +776,164 @@ async fn inflight_prepare_slots_refuse_the_sixth_prepare_and_release_on_every_pa
     drop(guards);
     assert_eq!(service.inflight_prepare(), 0);
 }
+
+// ---------------------------------------------------------------------------
+// One revocable source per id: a service run and a trusted run (plan2:A1-19)
+// ---------------------------------------------------------------------------
+
+fn trace_authority(id: &str) -> StoredTraceAuthority {
+    StoredTraceAuthority {
+        schema_version: "rsia.optimization.source.v1".into(),
+        record: StoredRunRecord {
+            id: id.into(),
+            body: id.as_bytes().to_vec(),
+            parent_family: "family-a".into(),
+            task_origin: TaskOrigin::TrustedRun,
+            execution_attestation: ExecutionAttestation::TrustedHost,
+            purpose: Purpose::Development,
+        },
+        trace: OptimizationTrace {
+            run_id: id.into(),
+            parent_family: "family-a".into(),
+            source_digest: hash(id.as_bytes()),
+            purpose: Purpose::Development,
+            outcome: TraceOutcome::Success,
+            diagnosis: None,
+            excerpt: id.into(),
+            seed: 1,
+        },
+        excerpt_start: 0,
+        excerpt_end: id.len(),
+    }
+}
+
+fn keyed_prepare(request_key: &str) -> Prepare {
+    Prepare {
+        request_key: request_key.into(),
+        goal: "task".into(),
+        capabilities: vec![],
+    }
+}
+
+/// Every row of every table.
+fn tables(dir: &std::path::Path) -> serde_json::Value {
+    let output = std::process::Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(
+            r#"
+import json,sqlite3,sys
+c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+out={}
+for (name,) in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+    out[name]=sorted(repr(r) for r in c.execute('SELECT * FROM "'+name+'"'))
+print(json.dumps(out))
+"#,
+        )
+        .arg(dir.join("service.sqlite3"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// The revocation status of the namespace still answers for another source.
+async fn assert_source_live(service: &HostService, id: &str) {
+    let mut session = service.store().session().await.unwrap();
+    assert!(
+        session
+            .revocation_sources_live(&context("admin", Role::Admin), &[("run".into(), id.into())])
+            .await
+            .unwrap()
+    );
+    session.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_trace_cannot_be_stored_under_the_id_of_a_service_run() {
+    let (dir, service, host, config) = setup().await;
+    let agent = context("agent-a", Role::Agent);
+    let prepared = service
+        .prepare_complete(&agent, keyed_prepare("run-first"), &config)
+        .await
+        .unwrap();
+    let id = prepared.run.id.clone();
+    // A different id passes.
+    service
+        .record_trace(&host, &trace_authority("other-source"))
+        .await
+        .unwrap();
+
+    let before = tables(dir.path());
+    let refused = service.record_trace(&host, &trace_authority(&id)).await;
+    match refused {
+        Err(Error::Conflict(message)) => assert_eq!(
+            message,
+            format!(
+                "run {id} cannot be stored: a service run already has this id \
+                 (a revocation tombstone is keyed by id)"
+            )
+        ),
+        other => panic!("expected a Conflict, got {other:?}"),
+    }
+    assert_eq!(tables(dir.path()), before);
+    assert_source_live(&service, "other-source").await;
+    let replay = service
+        .prepare_complete(&agent, keyed_prepare("run-first"), &config)
+        .await
+        .unwrap();
+    assert_eq!(replay.run.id, id);
+}
+
+#[tokio::test]
+async fn prepare_cannot_create_a_service_run_under_the_id_of_a_trusted_run() {
+    let (dir, service, host, config) = setup().await;
+    let agent = context("agent-a", Role::Agent);
+    // The id prepare derives for this caller and key with a complete config.
+    let id = format!(
+        "run-{}",
+        &hash(
+            ["tenant-a", "agent-a", "prepare.v3", "trace-first"]
+                .join("\0")
+                .as_bytes()
+        )[..24]
+    );
+    service
+        .record_trace(&host, &trace_authority(&id))
+        .await
+        .unwrap();
+
+    let before = tables(dir.path());
+    let refused = service
+        .prepare_complete(&agent, keyed_prepare("trace-first"), &config)
+        .await;
+    match refused {
+        Err(Error::Conflict(message)) => assert_eq!(
+            message,
+            format!(
+                "service run {id} cannot be created: a run already has this id \
+                 (a revocation tombstone is keyed by id)"
+            )
+        ),
+        other => panic!("expected a Conflict, got {other:?}"),
+    }
+    // No run, edge, idempotency row or snapshot binding.
+    assert_eq!(tables(dir.path()), before);
+    assert_source_live(&service, &id).await;
+
+    // A different id passes, and its replay answers.
+    let first = service
+        .prepare_complete(&agent, keyed_prepare("another-key"), &config)
+        .await
+        .unwrap();
+    assert_ne!(first.run.id, id);
+    let replay = service
+        .prepare_complete(&agent, keyed_prepare("another-key"), &config)
+        .await
+        .unwrap();
+    assert_eq!(replay.run.id, first.run.id);
+}

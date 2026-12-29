@@ -3071,7 +3071,7 @@ async fn a_curriculum_body_that_is_not_a_tombstone_and_does_not_decode_stays_int
 async fn cleanup_with_forged_node(
     kind: &str,
     schema: &str,
-) -> evo_storage::lifecycle::CleanupStatus {
+) -> (evo_storage::lifecycle::CleanupStatus, Value) {
     let (_dir, store, admin) = exploration_fx::open("forged.sqlite3").await;
     exploration_fx::setup(&store).await;
     let body = if kind == "job" {
@@ -3080,7 +3080,7 @@ async fn cleanup_with_forged_node(
         serde_json::to_value(&job).unwrap()
     } else {
         json!({"id": "forged-node", "schema_version": schema, "operation": "exploration.start",
-               "payload_digest": "c".repeat(64), "payload": {}})
+               "payload_digest": "c".repeat(64), "payload": {"text": "derived from a source"}})
     };
     put_raw(&store, &admin, kind, "forged-node", &body).await;
     put_edge(
@@ -3090,7 +3090,9 @@ async fn cleanup_with_forged_node(
         ("run", "run-failure"),
     )
     .await;
-    revoke_and_clean(&store, &admin, "run-failure").await
+    let status = revoke_and_clean(&store, &admin, "run-failure").await;
+    let left = raw(&store, &admin, kind, "forged-node").await;
+    (status, left)
 }
 
 #[tokio::test]
@@ -3100,23 +3102,31 @@ async fn an_unknown_management_schema_or_object_kind_fails_the_cleanup_closed() 
         ("job", JOB_SCHEMA),
         ("artifact", INPUT_SCHEMA),
         ("job", "rsia.management_job.v2"),
+        ("artifact", "rsia.management_private_input.v2"),
     ] {
-        let status = cleanup_with_forged_node(kind, schema).await;
+        let (status, left) = cleanup_with_forged_node(kind, schema).await;
         assert_eq!(
             status.state,
             CleanupState::Complete,
             "{kind} {schema}: {status:?}"
         );
         assert_eq!(status.last_error, None);
+        if kind == "artifact" {
+            assert_eq!(left["schema_version"], "rsia.redacted.v1", "{schema}");
+            assert!(
+                !left.to_string().contains("derived from a source"),
+                "{left}"
+            );
+        }
     }
     // Any other version, or a known schema under the other kind, is unclassified.
     for (kind, schema) in [
         ("job", "rsia.management_job.v3"),
-        ("artifact", "rsia.management_private_input.v2"),
+        ("artifact", "rsia.management_private_input.v3"),
         ("artifact", JOB_SCHEMA),
         ("job", INPUT_SCHEMA),
     ] {
-        let status = cleanup_with_forged_node(kind, schema).await;
+        let (status, _) = cleanup_with_forged_node(kind, schema).await;
         assert_eq!(
             status.state,
             CleanupState::Failed,
