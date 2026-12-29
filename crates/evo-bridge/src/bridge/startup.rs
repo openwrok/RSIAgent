@@ -142,6 +142,7 @@ pub struct VerifiedStartup {
     pub caller: HealthCaller,
     pub scopes: Vec<ScopeId>,
     pub selected_bank: Option<SelectedBank>,
+    pub discovered_bank: Option<SelectedBank>,
     pub session: ResolvedSessionId,
 }
 
@@ -154,6 +155,7 @@ impl fmt::Debug for VerifiedStartup {
             .field("caller", &self.caller)
             .field("scopes", &self.scopes)
             .field("selected_bank", &self.selected_bank)
+            .field("discovered_bank", &self.discovered_bank)
             .field("session", &self.session)
             .finish()
     }
@@ -601,8 +603,9 @@ where
         return Err(BridgeError::AuthOrCallerRejected);
     }
 
-    // 8. Check optional `--bank-id` exists in `memory_banks` with state == "active" (exit 7).
-    let selected_bank = match config.bank_id.as_deref() {
+    // 8. Check optional `--bank-id` exists in `memory_banks` with state == "active" (exit 7),
+    //    or auto-discover when omitted and `memory_banks` has exactly one active bank.
+    let (selected_bank, discovered_bank) = match config.bank_id.as_deref() {
         Some(requested_bank_id) => {
             let banks = payload
                 .memory_banks
@@ -612,12 +615,28 @@ where
                 .iter()
                 .find(|bank| bank.bank_id == requested_bank_id && bank.state == "active")
                 .ok_or(BridgeError::BankUnavailable)?;
-            Some(SelectedBank {
-                bank_id: matched.bank_id.clone(),
-                bank_epoch_id: matched.bank_epoch_id.clone(),
-            })
+            (
+                Some(SelectedBank {
+                    bank_id: matched.bank_id.clone(),
+                    bank_epoch_id: matched.bank_epoch_id.clone(),
+                }),
+                None,
+            )
         }
-        None => None,
+        None => {
+            let discovered = payload.memory_banks.as_deref().and_then(|banks| {
+                let mut active = banks.iter().filter(|bank| bank.state == "active");
+                let first = active.next()?;
+                if active.next().is_some() {
+                    return None;
+                }
+                Some(SelectedBank {
+                    bank_id: first.bank_id.clone(),
+                    bank_epoch_id: first.bank_epoch_id.clone(),
+                })
+            });
+            (None, discovered)
+        }
     };
 
     // 9. Resolve session_id (never emitted to stderr; only `session_id_source=random` on fallback).
@@ -631,7 +650,46 @@ where
         caller,
         scopes,
         selected_bank,
+        discovered_bank,
         session,
+    })
+}
+
+/// Refreshes a cached active bank's `bank_epoch_id` by re-reading
+/// `GET <endpoint>/v2/health` once after `409 epoch_mismatch` (plan2:D-106).
+pub(crate) async fn refresh_active_bank_epoch(
+    client: &reqwest::Client,
+    endpoint: &str,
+    token: &BearerToken,
+    bank_id: &str,
+) -> Option<SelectedBank> {
+    let url = format!("{endpoint}/v2/health");
+    let mut response = client
+        .get(&url)
+        .bearer_auth(token.as_str())
+        .timeout(HEALTH_CHECK_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
+    if response.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len().saturating_add(chunk.len()) > MAX_HEALTH_BODY_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    reject_duplicate_json_keys(&body).ok()?;
+    let payload: HealthV2Payload = serde_json::from_slice(&body).ok()?;
+    let banks = payload.memory_banks?;
+    let matched = banks
+        .into_iter()
+        .find(|bank| bank.bank_id == bank_id && bank.state == "active")?;
+    Some(SelectedBank {
+        bank_id: matched.bank_id,
+        bank_epoch_id: matched.bank_epoch_id,
     })
 }
 
@@ -660,7 +718,7 @@ pub async fn run_startup_and_wait_eof(
     }
 }
 
-fn reject_duplicate_json_keys(bytes: &[u8]) -> Result<(), serde_json::Error> {
+pub(crate) fn reject_duplicate_json_keys(bytes: &[u8]) -> Result<(), serde_json::Error> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
     UniqueJson::deserialize(&mut de)?;
     de.end()

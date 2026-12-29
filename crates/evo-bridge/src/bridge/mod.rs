@@ -1,8 +1,14 @@
-//! Loopback MCP bridge startup checks, exit codes, and session state
-//! (plan2:MT-05, plan2:MT-06, plan2:MT-08, plan2:MT-15, plan2:MT-16, plan2:RV-88).
+//! Loopback MCP bridge startup checks, exit codes, stdio tool forwarding, and
+//! cancellation propagation (plan2:MT-05, plan2:MT-06, plan2:MT-07,
+//! plan2:MT-08, plan2:MT-09, plan2:MT-15, plan2:MT-16, plan2:RV-88).
 
+mod server;
 mod startup;
 
+pub use server::{
+    BridgeRunError, BridgeServer, MCP_MAX_FRAME_BYTES, StderrSink, run_bridge_stdio,
+    serve_bridge_strict,
+};
 pub use startup::{
     BearerToken, BridgeConfig, BridgeError, EXIT_AUTH_OR_CALLER_REJECTED, EXIT_BANK_UNAVAILABLE,
     EXIT_INVALID_ARGUMENT_OR_TOKEN, EXIT_NON_LOOPBACK_ENDPOINT, EXIT_OK, EXIT_SERVE_UNREACHABLE,
