@@ -5,11 +5,11 @@ use crate::lifecycle::{
     REVOKE_TOMBSTONE_SCHEMA, RevokeTombstone, TypedObjectRef, parse_strict_json,
     registered_import_source, valid_native_trace_authority,
 };
-use crate::memory::ids::is_record_id;
+use crate::memory::ids::{content_sha256, is_record_id};
 use crate::{REDACTED_SCHEMA, Session, internal, upstream_rows_in_tx};
 use evo_core::evidence::RevocableSourceKind;
 use evo_core::{Context, Error, Result, identifier, text};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{Row, Sqlite, Transaction};
 
 pub const MAX_UPSTREAM_CLOSURE_NODES: usize = 10_000;
@@ -163,6 +163,59 @@ pub(crate) async fn registered_memory_record_in_tx(
     .fetch_one(&mut **tx)
     .await
     .map_err(internal)
+}
+
+/// What pins a memory record where it is read as a dependency: it is a row of
+/// `memory_records`, not an object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemoryRecordWitness {
+    pub record_id: String,
+    pub bank_id: String,
+    pub state: String,
+    pub content_sha256: String,
+}
+
+impl Session {
+    /// `None` when the namespace holds no such record. The stored text has to
+    /// match its digest, except in a revoked record, whose text is gone.
+    #[doc(hidden)]
+    pub async fn memory_record_witness(
+        &mut self,
+        ctx: &Context,
+        id: &str,
+    ) -> Result<Option<MemoryRecordWitness>> {
+        identifier(id)?;
+        let Some(row) = sqlx::query(
+            "SELECT m.bank_id,m.state,m.content_sha256,m.narrative_summary,m.own_details,m.inherited_details_block
+               FROM memory_records m JOIN memory_banks b ON b.bank_id=m.bank_id
+              WHERE m.record_id=? AND b.namespace=?",
+        )
+        .bind(id)
+        .bind(ctx.namespace())
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal)?
+        else {
+            return Ok(None);
+        };
+        let text = |column: &str| row.try_get::<Option<String>, _>(column).map_err(internal);
+        let witness = MemoryRecordWitness {
+            record_id: id.into(),
+            bank_id: row.try_get("bank_id").map_err(internal)?,
+            state: row.try_get("state").map_err(internal)?,
+            content_sha256: row.try_get("content_sha256").map_err(internal)?,
+        };
+        if witness.state != "revoked"
+            && content_sha256(
+                text("narrative_summary")?.as_deref(),
+                text("own_details")?.as_deref(),
+                text("inherited_details_block")?.as_deref(),
+            )? != witness.content_sha256
+        {
+            return Err(Error::Conflict("memory record content differs".into()));
+        }
+        Ok(Some(witness))
+    }
 }
 
 /// One registered-source definition for every kind: a run carrying the complete
