@@ -144,6 +144,13 @@ def writable_by_others(info: os.stat_result, euid: int) -> bool:
     return info.st_uid not in (0, euid) or bool(info.st_mode & 0o022)
 
 
+def check_target(target: Path) -> None:
+    """What is in the target directory is run as root."""
+    for directory in lineage(target.resolve()):
+        if directory.exists() and writable_by_others(directory.stat(), os.geteuid()):
+            raise Refused(f"another user can write to {directory}, of CARGO_TARGET_DIR; unset it or give another")
+
+
 def check_build_parent(parent: Path) -> None:
     cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo").resolve()
     for directory in lineage(parent.resolve()):
@@ -262,6 +269,8 @@ def git(*args: str) -> str:
 
 def generate(out: Path, candidates: int, build_dir: Path | None = None) -> None:
     started = time.monotonic()
+    if os.environ.get("CARGO_TARGET_DIR"):
+        check_target(Path(os.environ["CARGO_TARGET_DIR"]))
     approval = approved_tag()
     with build_place(build_dir) as place:
         tree = place / "tree"

@@ -444,6 +444,18 @@ class BuildPlace(Sandbox):
                     self.assert_refused(self.main(), "can write to")
         self.assertEqual(self.cargo_calls(), [])
 
+    def test_a_target_directory_others_can_write_to_is_refused(self) -> None:
+        shared = self.box / "shared"
+        (shared / "target").mkdir(parents=True)
+        os.environ["CARGO_TARGET_DIR"] = str(shared / "target")
+        for directory in (shared, shared / "target"):
+            with self.subTest(directory.name):
+                directory.chmod(0o777)
+                self.assert_refused(self.main(), "CARGO_TARGET_DIR")
+                directory.chmod(0o755)
+        self.assertEqual(self.cargo_calls(), [])
+        self.assertEqual(self.main()[0], 0)
+
     def test_owner_and_mode(self) -> None:
         for uid, mode, expected in (
             (0, 0o755, False), (5, 0o700, False), (6, 0o700, True),

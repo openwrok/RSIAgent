@@ -46,9 +46,9 @@ checkout that has the tag:
 
     python3 fixtures/kernel-v1.0.1/generate.py --out /tmp/rsia-fixture
 
-`--candidates 3` is the quick check, and the minimum. `CARGO_TARGET_DIR` is used when set (give a
-directory only root can write to); otherwise the build goes into the build directory and is thrown
-away. The run uses uids 61001 to 61004, which need no account.
+`--candidates 3` is the quick check, and the minimum. `CARGO_TARGET_DIR` is used when set, and
+refused if another user can write to it or above it, since what it holds is run as root; otherwise
+the build goes into the build directory and is thrown away. The run uses uids 61001 to 61004, which need no account.
 
 **Approval.** Before anything is built, the script asks `scripts/owner_approval.py` whether the
 repository owner's approval of the tag stands now. It reads the pull request comments from GitHub.
