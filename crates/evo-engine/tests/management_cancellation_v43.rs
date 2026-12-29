@@ -2970,7 +2970,7 @@ async fn a_step_without_edits_still_succeeds_on_its_own_ledger() {
     assert_eq!(done.error_code, None);
     assert_eq!(root_stop(&fx, "management-scope").await, None);
     assert_eq!(
-        audits(&fx, "management.optimization.candidate_withheld").await,
+        audits(&fx, "management.optimization.candidate_ledger_unequal").await,
         0
     );
 }
