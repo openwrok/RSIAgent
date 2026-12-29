@@ -1,0 +1,835 @@
+//! End-to-end and vector conformance tests for `/v2/health` strict schema,
+//! `/v1/health` 8-key freeze, `rsia.credential_reachability.v1` FD-validated
+//! loading, all 8 reason classes, live clock freshness transitions, and
+//! `presence_item2` evaluation (plan2:AM-34, plan2:D-49, plan2:D-78,
+//! plan2:MT-11, plan2:RV-115, plan2:RV-118, plan2:RV-119).
+
+#![cfg(unix)]
+
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use evo_core::contract::{
+    CapabilityLevel, HostCapabilities, HostSurfaceClassificationV2, HostSurfaceRegistrationV2,
+    ReviewedHostSourceEnvelopeV1, SurfaceCoverage, SystemSnapshot,
+};
+use evo_core::{Context, Role, hash};
+use evo_engine::dispatch::ManagementDispatcher;
+use evo_engine::service::{CompleteHostPrepareConfig, HostPrepareConfig, HostService};
+use evo_http::{
+    AuthRegistry, CREDENTIAL_REACHABILITY_SCHEMA_V1, CredentialReachability, GATEWAY_HOST_ACTOR,
+    HealthControl, HealthResponseV1, HealthResponseV2, HttpState, IDENTITIES_SCHEMA_V1,
+    PRESENCE_VERIFIED_PLATFORMS, ReachabilityChannel, ReachabilityCredential, ReachabilityPlatform,
+    ReachabilityReasonClass, ReachabilityResultItem, ReachabilityState, ServeAuthEnv,
+    current_effective_uid, evaluate_freshness, load_reachability_file_with_hooks,
+    load_serve_auth_registry_with_euid, parse_reachability_bytes, parse_rfc3339_utc_seconds,
+    presence_item2_satisfied, router_with_health, typed_route_tool_source,
+};
+use evo_storage::Store;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs::{self, Permissions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicI64, Ordering},
+};
+use std::time::{Duration, Instant};
+use tower::ServiceExt;
+
+const NS: &str = "reach-ns";
+const ADMIN_TOKEN: &str = "reach-admin-token-0123456789abcdef";
+const AGENT_TOKEN: &str = "reach-agent-token-0123456789abcdef";
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn vectors_json() -> Value {
+    let path = repo_root()
+        .join("docs/phase2/norms/n8-client-local-formats/vectors/credential-reachability.json");
+    serde_json::from_slice(&fs::read(path).expect("read credential-reachability.json"))
+        .expect("parse vectors json")
+}
+
+fn private_tempdir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("create private tempdir")
+}
+
+fn write_mode(path: &Path, bytes: &[u8], mode: u32) {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .expect("open file");
+    file.write_all(bytes).expect("write file");
+    fs::set_permissions(path, Permissions::from_mode(mode)).expect("chmod");
+}
+
+async fn build_http_state(auth: AuthRegistry) -> (tempfile::TempDir, Store, HttpState) {
+    let dir = private_tempdir();
+    let db_path = dir.path().canonicalize().unwrap().join("reach.sqlite3");
+    write_mode(&db_path, b"", 0o600);
+    let store = Store::open(&db_path).await.unwrap();
+    let admin = Context::new(NS, "service-admin", Role::Admin).unwrap();
+    let host = Context::new(NS, GATEWAY_HOST_ACTOR, Role::Host).unwrap();
+    let source = ReviewedHostSourceEnvelopeV1 {
+        schema_version: "rsia.host_source_envelope.v1".into(),
+        source_kind: "reviewed_fixture".into(),
+        source_schema: "rsia.host_reviewed_declarations.v1".into(),
+        extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+        original_utf8: r#"{"schema_version":"rsia.host_reviewed_declarations.v1","host":"reference-host","host_version":"1.0.0","declarations":[{"name":"model","value_type":"string","enum_values":[],"default":{"kind":"value","value":"disabled"}}]}"#.into(),
+    };
+    let raw = serde_json::to_string(&source).unwrap();
+    evo_engine::hosts::register_reviewed_host_surface_json(
+        &admin,
+        &store,
+        "reference-surface",
+        &raw,
+        HostSurfaceRegistrationV2 {
+            adapter_version: "1.0.0".into(),
+            retired: vec![],
+            classifications: vec![HostSurfaceClassificationV2 {
+                name: "model".into(),
+                coverage: SurfaceCoverage::RuntimeOwned,
+                mapped_field: None,
+                consumer: None,
+                reason: "ToolOnly fixture".into(),
+                renamed_from: None,
+                test_ref: None,
+                capability: None,
+            }],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let legacy = HostPrepareConfig {
+        profile_id: "default".into(),
+        system_snapshot: SystemSnapshot {
+            schema_version: "rsia.system_snapshot.v2".into(),
+            profile_id: "default".into(),
+            host_id: "reference-host".into(),
+            host_version: "1.0.0".into(),
+            model_id: "disabled".into(),
+            mandatory_context_digest: hash(b"mandatory"),
+            tools: vec![],
+        },
+        host_surface_id: "reference-surface".into(),
+        host_capabilities: HostCapabilities {
+            available: BTreeSet::new(),
+            granted: BTreeSet::new(),
+        },
+        evolution_enabled: true,
+        capability_level: CapabilityLevel::ToolOnly,
+    };
+    let prepare_config =
+        CompleteHostPrepareConfig::from_producer(&legacy, typed_route_tool_source().unwrap())
+            .unwrap();
+    let service = HostService::new(store.clone(), host).unwrap();
+    let management =
+        ManagementDispatcher::new(store.clone(), auth.management_contexts().unwrap()).unwrap();
+    let state = HttpState {
+        service,
+        prepare_config,
+        auth,
+        management,
+    };
+    (dir, store, state)
+}
+
+async fn get_health(app: &axum::Router, uri: &str, token: &str) -> (StatusCode, Value, Vec<u8>) {
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap()
+        .to_vec();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    (status, value, bytes)
+}
+
+#[test]
+fn norm_vectors_parse_raw_freshness_and_presence_item2_all_match() {
+    let vectors = vectors_json();
+
+    // 1. parse_cases
+    for case in vectors["parse_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let bytes = serde_json::to_vec(&case["document"]).unwrap();
+        let valid = case["valid"].as_bool().unwrap();
+        let parsed = parse_reachability_bytes(&bytes, Some("default"));
+        if valid {
+            let doc = parsed.unwrap_or_else(|e| panic!("case {name} expected valid, got {e}"));
+            assert_eq!(doc.file_sha256, hash(&bytes));
+        } else {
+            let expected = case["error_class"].as_str().unwrap();
+            let err = parsed.expect_err(&format!("case {name} expected error {expected}"));
+            assert_eq!(err.as_str(), expected, "case {name}");
+        }
+    }
+
+    // 2. raw_cases (duplicate JSON key)
+    for case in vectors["raw_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let text = case["text"].as_str().unwrap();
+        let expected = case["error_class"].as_str().unwrap();
+        let err = parse_reachability_bytes(text.as_bytes(), Some("default"))
+            .expect_err(&format!("raw case {name} expected error"));
+        assert_eq!(err.as_str(), expected, "raw case {name}");
+    }
+
+    // 3. freshness_cases
+    for case in vectors["freshness_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let measured = parse_rfc3339_utc_seconds(case["measured_at_utc"].as_str().unwrap())
+            .unwrap_or_else(|| panic!("bad measured_at_utc in {name}"));
+        let now = parse_rfc3339_utc_seconds(case["now_utc"].as_str().unwrap())
+            .unwrap_or_else(|| panic!("bad now_utc in {name}"));
+        let expected_status = case["status"].as_str().unwrap();
+        match evaluate_freshness(measured, now) {
+            Ok(()) => assert_eq!(expected_status, "measured", "freshness case {name}"),
+            Err(class) => {
+                assert_eq!(expected_status, "unmeasured", "freshness case {name}");
+                assert_eq!(
+                    class.as_str(),
+                    case["error_class"].as_str().unwrap(),
+                    "freshness case {name}"
+                );
+            }
+        }
+    }
+
+    // 4. presence_item2_cases
+    for case in vectors["presence_item2_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let classes: BTreeSet<String> = case["identity_host_classes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let results: Vec<ReachabilityResultItem> =
+            serde_json::from_value(case["results_set"].clone()).unwrap();
+        let expected = case["self_approval_prevented"].as_bool().unwrap();
+        assert_eq!(
+            presence_item2_satisfied(&classes, &results),
+            expected,
+            "presence_item2 case {name}"
+        );
+    }
+
+    // Empty identity_host_classes fails closed.
+    assert!(!presence_item2_satisfied(&BTreeSet::new(), &[]));
+    assert!(PRESENCE_VERIFIED_PLATFORMS.is_empty());
+}
+
+#[test]
+fn all_eight_reason_classes_and_fd_validation_rules_hold() {
+    let dir = private_tempdir();
+    let euid = current_effective_uid().unwrap();
+
+    let valid_doc = json!({
+        "schema": CREDENTIAL_REACHABILITY_SCHEMA_V1,
+        "namespace": NS,
+        "platform": "macos-aarch64",
+        "measured_at_utc": "2026-12-01T00:00:00Z",
+        "results": [
+            {"host_class": "hc-a", "credential": "admin", "channel": "env", "reachable": false},
+            {"host_class": "hc-a", "credential": "admin", "channel": "file", "reachable": false},
+            {"host_class": "hc-a", "credential": "admin", "channel": "os_entry", "reachable": false},
+            {"host_class": "hc-a", "credential": "formal", "channel": "env", "reachable": false},
+            {"host_class": "hc-a", "credential": "formal", "channel": "file", "reachable": false},
+            {"host_class": "hc-a", "credential": "formal", "channel": "os_entry", "reachable": false}
+        ]
+    });
+    let valid_bytes = serde_json::to_vec(&valid_doc).unwrap();
+
+    // 1. reachability_file_unset (None and empty string)
+    assert_eq!(
+        load_reachability_file_with_hooks(None, Some(NS), euid, |_| {}).unwrap_err(),
+        ReachabilityReasonClass::ReachabilityFileUnset
+    );
+    assert_eq!(
+        load_reachability_file_with_hooks(Some(OsStr::new("")), Some(NS), euid, |_| {})
+            .unwrap_err(),
+        ReachabilityReasonClass::ReachabilityFileUnset
+    );
+
+    // 2. reachability_file_missing
+    let missing = dir.path().join("does-not-exist.json");
+    assert_eq!(
+        load_reachability_file_with_hooks(Some(missing.as_os_str()), Some(NS), euid, |_| {})
+            .unwrap_err(),
+        ReachabilityReasonClass::ReachabilityFileMissing
+    );
+
+    // 3. reachability_file_invalid_permissions (0644, sticky 1600, directory)
+    let world_readable = dir.path().join("mode-644.json");
+    write_mode(&world_readable, &valid_bytes, 0o644);
+    assert_eq!(
+        load_reachability_file_with_hooks(Some(world_readable.as_os_str()), Some(NS), euid, |_| {})
+            .unwrap_err(),
+        ReachabilityReasonClass::ReachabilityFileInvalidPermissions
+    );
+    let sticky = dir.path().join("mode-1600.json");
+    write_mode(&sticky, &valid_bytes, 0o1600);
+    assert_eq!(
+        load_reachability_file_with_hooks(Some(sticky.as_os_str()), Some(NS), euid, |_| {})
+            .unwrap_err(),
+        ReachabilityReasonClass::ReachabilityFileInvalidPermissions
+    );
+    let subdir = dir.path().join("a-dir");
+    fs::create_dir(&subdir).unwrap();
+    fs::set_permissions(&subdir, Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        load_reachability_file_with_hooks(Some(subdir.as_os_str()), Some(NS), euid, |_| {})
+            .unwrap_err(),
+        ReachabilityReasonClass::ReachabilityFileInvalidPermissions
+    );
+
+    // 4. reachability_file_owner_mismatch
+    let valid_path = dir.path().join("valid.json");
+    write_mode(&valid_path, &valid_bytes, 0o600);
+    assert_eq!(
+        load_reachability_file_with_hooks(
+            Some(valid_path.as_os_str()),
+            Some(NS),
+            euid.wrapping_add(1),
+            |_| {}
+        )
+        .unwrap_err(),
+        ReachabilityReasonClass::ReachabilityFileOwnerMismatch
+    );
+
+    // 5. reachability_file_symlink (direct symlink + TOCTOU replacement with symlink)
+    let link = dir.path().join("link.json");
+    symlink(&valid_path, &link).unwrap();
+    assert_eq!(
+        load_reachability_file_with_hooks(Some(link.as_os_str()), Some(NS), euid, |_| {})
+            .unwrap_err(),
+        ReachabilityReasonClass::ReachabilityFileSymlink
+    );
+    let swap_path = dir.path().join("swap.json");
+    write_mode(&swap_path, &valid_bytes, 0o600);
+    let target_for_swap = valid_path.clone();
+    assert_eq!(
+        load_reachability_file_with_hooks(Some(swap_path.as_os_str()), Some(NS), euid, move |p| {
+            fs::remove_file(p).unwrap();
+            symlink(&target_for_swap, p).unwrap();
+        })
+        .unwrap_err(),
+        ReachabilityReasonClass::ReachabilityFileSymlink
+    );
+
+    // 6. reachability_file_schema_invalid (unknown key, namespace mismatch, >64 KiB, >600 items)
+    let mut bad_extra = valid_doc.clone();
+    bad_extra["extra"] = json!(true);
+    let bad_extra_path = dir.path().join("bad-extra.json");
+    write_mode(
+        &bad_extra_path,
+        &serde_json::to_vec(&bad_extra).unwrap(),
+        0o600,
+    );
+    assert_eq!(
+        load_reachability_file_with_hooks(Some(bad_extra_path.as_os_str()), Some(NS), euid, |_| {})
+            .unwrap_err(),
+        ReachabilityReasonClass::ReachabilityFileSchemaInvalid
+    );
+    let mut bad_ns = valid_doc.clone();
+    bad_ns["namespace"] = json!("other-ns");
+    let bad_ns_path = dir.path().join("bad-ns.json");
+    write_mode(&bad_ns_path, &serde_json::to_vec(&bad_ns).unwrap(), 0o600);
+    assert_eq!(
+        load_reachability_file_with_hooks(Some(bad_ns_path.as_os_str()), Some(NS), euid, |_| {})
+            .unwrap_err(),
+        ReachabilityReasonClass::ReachabilityFileSchemaInvalid
+    );
+    let oversized_path = dir.path().join("oversized.json");
+    write_mode(&oversized_path, &vec![b' '; 64 * 1024 + 1], 0o600);
+    assert_eq!(
+        load_reachability_file_with_hooks(Some(oversized_path.as_os_str()), Some(NS), euid, |_| {})
+            .unwrap_err(),
+        ReachabilityReasonClass::ReachabilityFileSchemaInvalid
+    );
+
+    // Happy path succeeds and pins exact SHA-256.
+    let loaded =
+        load_reachability_file_with_hooks(Some(valid_path.as_os_str()), Some(NS), euid, |_| {})
+            .unwrap();
+    assert_eq!(loaded.file_sha256, hash(&valid_bytes));
+    assert_eq!(loaded.document.platform, ReachabilityPlatform::MacosAarch64);
+    assert_eq!(loaded.document.results.len(), 6);
+
+    // Verify all 8 reason class strings match governance/error-code-exceptions.toml.
+    let all_eight = [
+        ReachabilityReasonClass::ReachabilityFileUnset.as_str(),
+        ReachabilityReasonClass::ReachabilityFileMissing.as_str(),
+        ReachabilityReasonClass::ReachabilityFileInvalidPermissions.as_str(),
+        ReachabilityReasonClass::ReachabilityFileOwnerMismatch.as_str(),
+        ReachabilityReasonClass::ReachabilityFileSymlink.as_str(),
+        ReachabilityReasonClass::ReachabilityFileSchemaInvalid.as_str(),
+        ReachabilityReasonClass::ReachabilityFileStale.as_str(),
+        ReachabilityReasonClass::ReachabilityFileTimeInFuture.as_str(),
+    ];
+    assert_eq!(
+        all_eight,
+        [
+            "reachability_file_unset",
+            "reachability_file_missing",
+            "reachability_file_invalid_permissions",
+            "reachability_file_owner_mismatch",
+            "reachability_file_symlink",
+            "reachability_file_schema_invalid",
+            "reachability_file_stale",
+            "reachability_file_time_in_future",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn v2_health_live_clock_rollover_cached_startup_read_strict_schemas_and_v1_freeze() {
+    let dir = private_tempdir();
+    let euid = current_effective_uid().unwrap();
+
+    // Multi-identity auth with hc-a (6 complete results) + hc-b (missing -> presence item2 false).
+    let f_a = dir.path().join("a.tok");
+    write_mode(&f_a, AGENT_TOKEN.as_bytes(), 0o600);
+    let id_file = dir.path().join("identities.json");
+    write_mode(
+        &id_file,
+        serde_json::to_string(&json!({
+            "schema": IDENTITIES_SCHEMA_V1,
+            "namespace": NS,
+            "identities": [
+                {"role": "agent", "actor": "a-agent", "host_class": "hc-a", "ingress": "mcp_bridge", "token_file": f_a.to_str().unwrap()}
+            ]
+        }))
+        .unwrap()
+        .as_bytes(),
+        0o600,
+    );
+    let auth = load_serve_auth_registry_with_euid(
+        &ServeAuthEnv {
+            identities_file: Some(id_file.into_os_string()),
+            admin_token: Some(ADMIN_TOKEN.into()),
+            ..ServeAuthEnv::default()
+        },
+        NS,
+        "http-agent",
+        "evaluator",
+        euid,
+    )
+    .unwrap();
+    let (_db_dir, _store, state) = build_http_state(auth).await;
+
+    let doc = json!({
+        "schema": CREDENTIAL_REACHABILITY_SCHEMA_V1,
+        "namespace": NS,
+        "platform": "linux-x86_64",
+        "measured_at_utc": "2026-12-01T00:00:00Z",
+        "results": [
+            {"host_class": "hc-a", "credential": "admin", "channel": "env", "reachable": false},
+            {"host_class": "hc-a", "credential": "admin", "channel": "file", "reachable": false},
+            {"host_class": "hc-a", "credential": "admin", "channel": "os_entry", "reachable": false},
+            {"host_class": "hc-a", "credential": "formal", "channel": "env", "reachable": false},
+            {"host_class": "hc-a", "credential": "formal", "channel": "file", "reachable": false},
+            {"host_class": "hc-a", "credential": "formal", "channel": "os_entry", "reachable": false}
+        ]
+    });
+    let file_bytes = serde_json::to_vec(&doc).unwrap();
+    let expected_sha = hash(&file_bytes);
+    let reach_path = dir.path().join("reach.json");
+    write_mode(&reach_path, &file_bytes, 0o600);
+
+    let measured_unix = parse_rfc3339_utc_seconds("2026-12-01T00:00:00Z").unwrap();
+    let clock = Arc::new(AtomicI64::new(measured_unix + 60));
+    let emitted = Arc::new(Mutex::new(Vec::<ReachabilityReasonClass>::new()));
+
+    let reach_state = ReachabilityState::load_from_path_with_clock_and_sink(
+        Some(reach_path.as_os_str()),
+        Some(NS),
+        euid,
+        {
+            let clock = Arc::clone(&clock);
+            Arc::new(move || clock.load(Ordering::SeqCst))
+        },
+        {
+            let emitted = Arc::clone(&emitted);
+            Arc::new(move |class| emitted.lock().unwrap().push(class))
+        },
+    );
+
+    // Delete file immediately after startup load: serve must NOT re-read from disk.
+    fs::remove_file(&reach_path).unwrap();
+
+    let health = HealthControl::with_reachability(reach_state);
+    let app = router_with_health(state, health);
+
+    // 1. MT-11(a): /v1/health stays strictly 8 keys with all 7 frozen migration digests intact
+    //    (loaded from the frozen v2-health norm schema to avoid duplicating digest literals).
+    let (status, v1_val, v1_bytes) = get_health(&app, "/v1/health", ADMIN_TOKEN).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v1_val.as_object().unwrap().len(), 8);
+    let v1_parsed: HealthResponseV1 = serde_json::from_slice(&v1_bytes).unwrap();
+    let v2_schema: Value = serde_json::from_slice(
+        &fs::read(
+            repo_root()
+                .join("docs/phase2/norms/n4-http-routes/schemas/v2-health.response.schema.json"),
+        )
+        .expect("read v2-health.response.schema.json"),
+    )
+    .expect("parse v2-health schema");
+    let frozen_props = v2_schema["properties"]["schema_digests"]["properties"]
+        .as_object()
+        .unwrap();
+    assert_eq!(frozen_props.len(), 7);
+    for (name, spec) in frozen_props {
+        let expected_digest = spec["const"].as_str().unwrap();
+        assert_eq!(
+            v1_parsed.schema_digests.get(name).map(String::as_str),
+            Some(expected_digest),
+            "frozen migration digest {name} drifted in /v1/health"
+        );
+    }
+
+    // 2. Fresh response: status == "measured", exact SHA-256, 15 explicit keys, self_approval_prevented == false.
+    let (status, v2_val, v2_bytes) = get_health(&app, "/v2/health", AGENT_TOKEN).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v2_val.as_object().unwrap().len(), 15);
+    assert_eq!(v2_val["self_approval_prevented"], json!(false));
+    assert_eq!(
+        v2_val["credential_reachability"]["status"],
+        json!("measured")
+    );
+    assert_eq!(
+        v2_val["credential_reachability"]["measured_at_utc"],
+        json!("2026-12-01T00:00:00Z")
+    );
+    assert_eq!(
+        v2_val["credential_reachability"]["file_sha256"],
+        json!(expected_sha)
+    );
+    assert_eq!(
+        v2_val["credential_reachability"]["platform"],
+        json!("linux-x86_64")
+    );
+    assert_eq!(
+        v2_val["credential_reachability"]["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+    // Explicit null keys present (no skip_serializing_if).
+    assert!(v2_val.as_object().unwrap().contains_key("bank_epoch_id"));
+    assert!(v2_val["bank_epoch_id"].is_null());
+    assert!(v2_val.as_object().unwrap().contains_key("eval_arm_sha256"));
+    assert!(v2_val["eval_arm_sha256"].is_null());
+    assert!(v2_val.as_object().unwrap().contains_key("memory_banks"));
+    assert!(v2_val["memory_banks"].is_null());
+    assert!(
+        v2_val
+            .as_object()
+            .unwrap()
+            .contains_key("delivery_mismatch")
+    );
+    assert!(v2_val["delivery_mismatch"].is_null());
+
+    // MT-11(b): strict deserialization succeeds on valid payload and rejects unknown fields everywhere.
+    let parsed_v2: HealthResponseV2 = serde_json::from_slice(&v2_bytes).unwrap();
+    assert!(matches!(
+        parsed_v2.credential_reachability,
+        CredentialReachability::Measured { .. }
+    ));
+
+    let mut bad_top = v2_val.clone();
+    bad_top["unknown_top"] = json!(1);
+    assert!(serde_json::from_value::<HealthResponseV2>(bad_top).is_err());
+
+    let mut bad_caller = v2_val.clone();
+    bad_caller["caller"]["extra"] = json!("x");
+    assert!(serde_json::from_value::<HealthResponseV2>(bad_caller).is_err());
+
+    let mut bad_reach = v2_val.clone();
+    bad_reach["credential_reachability"]["extra"] = json!("x");
+    assert!(serde_json::from_value::<HealthResponseV2>(bad_reach).is_err());
+
+    let mut bad_item = v2_val.clone();
+    bad_item["credential_reachability"]["results"][0]["extra"] = json!("x");
+    assert!(serde_json::from_value::<HealthResponseV2>(bad_item).is_err());
+
+    assert!(emitted.lock().unwrap().is_empty());
+
+    // 3. MT-11(e): Advance clock past 30 days inside the SAME serve process -> flips to unmeasured,
+    //    and emits `reachability_file_stale` AT MOST ONCE across repeated calls.
+    clock.store(measured_unix + 30 * 86_400 + 1, Ordering::SeqCst);
+    for _ in 0..3 {
+        let (status, stale_val, stale_bytes) = get_health(&app, "/v2/health", ADMIN_TOKEN).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            stale_val["credential_reachability"],
+            json!({"status": "unmeasured"})
+        );
+        let parsed_unmeasured: HealthResponseV2 = serde_json::from_slice(&stale_bytes).unwrap();
+        assert!(matches!(
+            parsed_unmeasured.credential_reachability,
+            CredentialReachability::Unmeasured
+        ));
+        let mut bad_unmeasured = stale_val.clone();
+        bad_unmeasured["credential_reachability"]["extra"] = json!(true);
+        assert!(serde_json::from_value::<HealthResponseV2>(bad_unmeasured).is_err());
+    }
+    assert_eq!(
+        *emitted.lock().unwrap(),
+        vec![ReachabilityReasonClass::ReachabilityFileStale]
+    );
+
+    // 4. MT-11(e): Move clock > 5 minutes BEFORE measured_at_utc -> unmeasured + future reason once.
+    clock.store(measured_unix - 301, Ordering::SeqCst);
+    for _ in 0..2 {
+        let (status, fut_val, _) = get_health(&app, "/v2/health", ADMIN_TOKEN).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            fut_val["credential_reachability"],
+            json!({"status": "unmeasured"})
+        );
+    }
+    assert_eq!(
+        *emitted.lock().unwrap(),
+        vec![
+            ReachabilityReasonClass::ReachabilityFileStale,
+            ReachabilityReasonClass::ReachabilityFileTimeInFuture,
+        ]
+    );
+}
+
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn real_probe_script_merges_two_host_classes_drops_sentinel_and_feeds_real_serve_v2_health() {
+    let dir = private_tempdir();
+    let out_file = dir.path().join("reachability.json");
+    let probe = repo_root().join("scripts/probe_credential_reachability.py");
+    let sentinel = "RSIA_SENTINEL_SECRET_MARKER_DO_NOT_LEAK_987654321";
+
+    // Run probe for hc-b then hc-a into the SAME --out file with sentinel credential in env.
+    let formal_file = dir.path().join("formal.cred");
+    write_mode(&formal_file, format!("{sentinel}_FILE\n").as_bytes(), 0o600);
+
+    for hc in ["hc-b", "hc-a"] {
+        let proc = Command::new("python3.12")
+            .args([
+                probe.to_str().unwrap(),
+                "--host-class",
+                hc,
+                "--namespace",
+                NS,
+                "--out",
+                out_file.to_str().unwrap(),
+            ])
+            .env("RSIA_ADMIN_TOKEN", sentinel)
+            .env("RSIA_FORMAL_CREDENTIAL_FILE", &formal_file)
+            .env("RSIA_PROBE_SKIP_OS_KEYCHAIN", "1")
+            .output()
+            .expect("run probe_credential_reachability.py");
+        assert!(
+            proc.status.success(),
+            "probe failed: stderr={}",
+            String::from_utf8_lossy(&proc.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&proc.stdout).contains(sentinel),
+            "probe stdout leaked sentinel"
+        );
+        assert!(
+            !String::from_utf8_lossy(&proc.stderr).contains(sentinel),
+            "probe stderr leaked sentinel"
+        );
+    }
+
+    let raw_bytes = fs::read(&out_file).unwrap();
+    let raw_text = String::from_utf8(raw_bytes.clone()).unwrap();
+    assert!(!raw_text.contains(sentinel), "output file leaked sentinel");
+    let mode = fs::metadata(&out_file).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o600, "probe output must be 0600");
+
+    // Verify merged 12 items sorted by (host_class, credential, channel).
+    let parsed = parse_reachability_bytes(&raw_bytes, Some(NS)).unwrap();
+    assert_eq!(parsed.document.results.len(), 12);
+    assert_eq!(parsed.document.results[0].host_class, "hc-a");
+    assert_eq!(
+        parsed.document.results[0].credential,
+        ReachabilityCredential::Admin
+    );
+    assert_eq!(parsed.document.results[0].channel, ReachabilityChannel::Env);
+    assert!(parsed.document.results[0].reachable);
+
+    // Feed output file into real `rsia serve` and verify `/v2/health` matches SHA-256 and leaks 0 bytes.
+    let rsia_bin = repo_root().join("target/debug/rsia");
+    assert!(
+        rsia_bin.is_file(),
+        "missing built rsia binary at {}",
+        rsia_bin.display()
+    );
+    let data_dir = dir.path().join("data");
+    fs::create_dir(&data_dir).unwrap();
+    fs::set_permissions(&data_dir, Permissions::from_mode(0o700)).unwrap();
+    let db_path = data_dir.join("rsia.sqlite3");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = listener.local_addr().unwrap().to_string();
+    drop(listener);
+
+    let stderr_file = dir.path().join("serve.stderr");
+    let stderr_writer = fs::File::create(&stderr_file).unwrap();
+    let _serve = ChildGuard(
+        Command::new(&rsia_bin)
+            .args([
+                "serve",
+                "--bind",
+                &bind,
+                "--data",
+                db_path.to_str().unwrap(),
+                "--namespace",
+                NS,
+            ])
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("RSIA_HTTP_TOKEN", AGENT_TOKEN)
+            .env("RSIA_ADMIN_TOKEN", ADMIN_TOKEN)
+            .env("RSIA_CREDENTIAL_REACHABILITY_FILE", &out_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_writer))
+            .spawn()
+            .expect("spawn rsia serve"),
+    );
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(r) = client.get(format!("http://{bind}/healthz")).send().await
+            && r.status().is_success()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "serve failed to start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let resp = client
+        .get(format!("http://{bind}/v2/health"))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body_text = resp.text().await.unwrap();
+    assert!(
+        !body_text.contains(sentinel),
+        "/v2/health leaked sentinel credential"
+    );
+    let v2: Value = serde_json::from_str(&body_text).unwrap();
+    assert_eq!(v2["self_approval_prevented"], json!(false));
+    assert_eq!(v2["credential_reachability"]["status"], json!("measured"));
+    assert_eq!(
+        v2["credential_reachability"]["file_sha256"],
+        json!(hash(&raw_bytes))
+    );
+    assert_eq!(
+        v2["credential_reachability"]["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        12
+    );
+
+    // Also test real `rsia serve` with missing file -> does NOT block startup, logs exact stderr class once!
+    drop(_serve);
+    let missing_file = dir.path().join("missing-reach.json");
+    let stderr_missing = dir.path().join("serve-missing.stderr");
+    let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind2 = listener2.local_addr().unwrap().to_string();
+    drop(listener2);
+    let _serve2 = ChildGuard(
+        Command::new(&rsia_bin)
+            .args([
+                "serve",
+                "--bind",
+                &bind2,
+                "--data",
+                db_path.to_str().unwrap(),
+                "--namespace",
+                NS,
+            ])
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("RSIA_HTTP_TOKEN", AGENT_TOKEN)
+            .env("RSIA_ADMIN_TOKEN", ADMIN_TOKEN)
+            .env("RSIA_CREDENTIAL_REACHABILITY_FILE", &missing_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(fs::File::create(&stderr_missing).unwrap()))
+            .spawn()
+            .expect("spawn rsia serve with missing reachability file"),
+    );
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(r) = client.get(format!("http://{bind2}/healthz")).send().await
+            && r.status().is_success()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline2, "serve2 failed to start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let resp2 = client
+        .get(format!("http://{bind2}/v2/health"))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), reqwest::StatusCode::OK);
+    let v2_missing: Value = resp2.json().await.unwrap();
+    assert_eq!(
+        v2_missing["credential_reachability"],
+        json!({"status": "unmeasured"})
+    );
+    let stderr_content = fs::read_to_string(&stderr_missing).unwrap();
+    assert_eq!(
+        stderr_content
+            .lines()
+            .filter(|line| line.trim() == "reachability_file_missing")
+            .count(),
+        1,
+        "stderr must contain reachability_file_missing exactly once; got: {stderr_content}"
+    );
+}

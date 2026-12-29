@@ -401,7 +401,8 @@ async fn async_main() -> Result<()> {
                     .await
                     .with_context(|| format!("failed to bind {bind}"))?;
                 eprintln!("rsia http listening on {}", listener.local_addr()?);
-                let health = evo_http::HealthControl::new();
+                let reachability = evo_http::ReachabilityState::load_from_env(&namespace);
+                let health = evo_http::HealthControl::with_reachability(reachability);
                 axum::serve(
                     listener,
                     evo_http::router_with_health_and_prepare_configs(
