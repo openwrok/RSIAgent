@@ -667,7 +667,9 @@ def protected_facts(con,namespaces):
             "rsia.practice_attempt_set.v1","rsia.curriculum_artifact_envelope.v1",
             "rsia.management_job.v1","rsia.replay_economic_artifact_envelope.v1",
             "rsia.monitoring.consolidation_proposal.v2",
-            "rsia.management_job.v2", "rsia.trace_export.v1","rsia.practice_attempt_set.v2") or trace_redacted:
+            "rsia.management_job.v2", "rsia.trace_export.v1","rsia.practice_attempt_set.v2",
+            # Archiving a service run is not undone by a restore.
+            "rsia.service_run_archive.v1") or trace_redacted:
             facts.append((ns,kind,id,value))
     # Monetary state and irreversible dispatch counters must also agree.
     tables=[r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'root_budget%'")]

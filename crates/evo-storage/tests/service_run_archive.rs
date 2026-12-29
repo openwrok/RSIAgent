@@ -869,6 +869,28 @@ async fn a_backup_holds_the_archived_run() {
     assert_eq!(body, f.body("run1").await);
 }
 
+#[tokio::test]
+async fn an_archived_run_is_a_protected_fact_of_a_restore() {
+    let f = fixture().await;
+    f.old_run("run1", 31).await;
+    let mut session = f.store.session().await.unwrap();
+    session
+        .bump_watermark(&admin(), &hash(b"first"))
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    let key = ("n".to_owned(), "artifact".to_owned(), "run1".to_owned());
+    let facts = evo_storage::lifecycle::read_control_plane_facts(&f.path)
+        .await
+        .unwrap();
+    assert!(!facts.protected_objects.contains_key(&key));
+    f.page().await;
+    let facts = evo_storage::lifecycle::read_control_plane_facts(&f.path)
+        .await
+        .unwrap();
+    assert!(facts.protected_objects.contains_key(&key));
+}
+
 /// The cost of the instance count, which no index holds. Release build:
 /// `cargo test --release -p evo-storage --test service_run_archive -- --ignored --nocapture`.
 #[tokio::test]

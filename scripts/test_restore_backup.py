@@ -649,6 +649,32 @@ class RestoreTests(unittest.TestCase):
         self.assert_isolated(scenario, dest, result, "table objects_formal_parent already exists")
 
 
+    def test_service_run_archive_restores_and_an_older_backup_is_refused(self):
+        import re
+        rust = (ROOT / "crates/evo-storage/src/lifecycle.rs").read_text()
+        self.assertIn("PROTECTED_ARCHIVE_SCHEMA_VERSIONS: [&str; 1] = [SERVICE_RUN_ARCHIVE_SCHEMA];", rust)
+        source = (ROOT / "crates/evo-storage/src/memory/run_archive.rs").read_text()
+        schema = re.search(r'SERVICE_RUN_ARCHIVE_SCHEMA: &str = "([^"]+)";', source).group(1)
+        present = {"id":"service","owner":"agent","goal":"g","snapshot_id":"snap","improver_version":"unavailable","capabilities":[],"status":"prepared","source":"trusted_host_snapshot","created_at":1}
+        archived = {"schema_version":schema,"id":"service","owner":"agent","snapshot_id":"snap","created_at":1,"original_sha256":sha256_text(json.dumps(present)),"archived_at_ms":2}
+        scenario = Scenario(self, CURRENT)
+        con = connect(scenario.history)
+        con.execute("INSERT INTO objects(namespace,kind,id,owner,body) VALUES('legacy-a','artifact','service','agent',?)", (json.dumps(present),))
+        con.close()
+        older = scenario.backup("older")
+        con = connect(scenario.history)
+        con.execute("UPDATE objects SET body=? WHERE id='service'", (json.dumps(archived),))
+        con.close()
+        anchor = scenario.anchor()
+        backup = scenario.backup("archived")
+        dest, result = scenario.restore(backup, anchor, "archived-restore")
+        self.assert_restored(dest, result, 0, "none")
+        con = connect(dest / "rsia.sqlite3")
+        self.assertEqual(json.loads(con.execute("SELECT body FROM objects WHERE id='service'").fetchone()[0]), archived)
+        con.close()
+        dest, result = scenario.restore(older, anchor, "older-restore")
+        self.assert_isolated(scenario, dest, result, "consumed query/alpha/dispatch/accounting facts changed; make a fresh backup")
+
     def test_current_proposal_restore_protection_matches_rust(self):
         import re
         rust=(ROOT / "crates/evo-storage/src/lifecycle.rs").read_text()

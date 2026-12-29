@@ -5177,9 +5177,15 @@ pub const PROTECTED_ACTION_SCHEMA_VERSIONS: [&str; 14] = [
     "rsia.practice_attempt_set.v2",
 ];
 
+/// Archiving is a performed action that a restore must not undo: a backup that
+/// holds the run in its present form is behind the anchor (plan2:AM-50).
+/// `restore_backup.py` lists it with the two sets above.
+pub const PROTECTED_ARCHIVE_SCHEMA_VERSIONS: [&str; 1] = [SERVICE_RUN_ARCHIVE_SCHEMA];
+
 fn is_protected_schema(schema: &str) -> bool {
     PROTECTED_SCHEMA_VERSIONS.contains(&schema)
         || PROTECTED_ACTION_SCHEMA_VERSIONS.contains(&schema)
+        || PROTECTED_ARCHIVE_SCHEMA_VERSIONS.contains(&schema)
 }
 
 /// The exact table selector `restore_backup.py::protected_facts` uses. SQLite
