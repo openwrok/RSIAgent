@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const SNAPSHOT: &str = "tests/snapshots/memory_schema.json";
+/// Without it the ignored test fails, so `--include-ignored` hides no drift.
+const REWRITE: &str = "RSIA_REWRITE_MEMORY_SCHEMA_SNAPSHOT";
 
 const TABLES: [&str; 13] = [
     "code_rounds",
@@ -117,6 +119,18 @@ async fn indexes(connection: &mut SqliteConnection, table: &str) -> Vec<Value> {
     found
 }
 
+/// The stored text of a table or trigger, line by line. White space is kept: a
+/// line break decides whether a constraint behind a comment is one.
+async fn sql_lines(connection: &mut SqliteConnection, kind: &str, name: &str) -> Vec<String> {
+    let sql: String = sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE type=? AND name=?")
+        .bind(kind)
+        .bind(name)
+        .fetch_one(connection)
+        .await
+        .unwrap();
+    sql.split('\n').map(str::to_owned).collect()
+}
+
 async fn table(connection: &mut SqliteConnection, name: &str) -> Value {
     let columns: Vec<Value> = sqlx::query(
         "SELECT cid,name,type,\"notnull\",dflt_value,pk FROM pragma_table_info(?) ORDER BY cid",
@@ -160,14 +174,16 @@ async fn table(connection: &mut SqliteConnection, name: &str) -> Value {
     })
     .collect();
     let indexes = indexes(connection, name).await;
-    json!({"columns": columns, "indexes": indexes, "foreign_keys": foreign_keys})
+    let sql = sql_lines(connection, "table", name).await;
+    json!({"columns": columns, "indexes": indexes, "foreign_keys": foreign_keys, "sql": sql})
 }
 
-/// The tables 0009 creates, and the indexes it adds to earlier tables.
+/// The tables and triggers 0009 creates, and the indexes it adds to earlier tables.
 async fn describe() -> Value {
     let mut before = migrated(8).await;
     let old_tables = objects(&mut before, "table").await;
     let old_indexes = objects(&mut before, "index").await;
+    let old_triggers = objects(&mut before, "trigger").await;
     let mut connection = migrated(9).await;
     let mut tables = Map::new();
     for name in objects(&mut connection, "table").await.into_keys() {
@@ -188,7 +204,14 @@ async fn describe() -> Value {
             added.insert(name, index);
         }
     }
-    json!({"tables": tables, "indexes_on_existing_tables": added})
+    let mut triggers = Map::new();
+    for (name, owner) in objects(&mut connection, "trigger").await {
+        if !old_triggers.contains_key(&name) {
+            let sql = sql_lines(&mut connection, "trigger", &name).await;
+            triggers.insert(name, json!({"table": owner, "sql": sql}));
+        }
+    }
+    json!({"tables": tables, "indexes_on_existing_tables": added, "triggers": triggers})
 }
 
 fn snapshot_path() -> std::path::PathBuf {
@@ -196,8 +219,13 @@ fn snapshot_path() -> std::path::PathBuf {
 }
 
 #[tokio::test]
-#[ignore = "rewrites the snapshot; run by name after an intended schema change"]
+#[ignore = "rewrites the snapshot; run by name, with the variable set, after an intended change"]
 async fn regenerate_the_memory_schema_snapshot() {
+    assert_eq!(
+        std::env::var(REWRITE).as_deref(),
+        Ok("1"),
+        "set {REWRITE}=1 to rewrite the snapshot"
+    );
     let mut bytes = Vec::new();
     let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
     let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, formatter);
@@ -211,7 +239,7 @@ async fn the_memory_schema_matches_the_snapshot() {
     let expected: Value =
         serde_json::from_str(&std::fs::read_to_string(snapshot_path()).unwrap()).unwrap();
     let found = describe().await;
-    for section in ["tables", "indexes_on_existing_tables"] {
+    for section in ["tables", "indexes_on_existing_tables", "triggers"] {
         let expected = expected[section].as_object().unwrap();
         let found = found[section].as_object().unwrap();
         assert_eq!(
@@ -256,6 +284,25 @@ async fn migration_0009_adds_the_listed_tables_and_indexes() {
         .chain(["revoke_cleanup_jobs_open"])
         .collect();
     assert_eq!(added, listed);
+}
+
+/// An added column, a changed constraint or a dropped object of an earlier
+/// migration shows here; what 0009 adds is in the snapshot.
+#[tokio::test]
+async fn migration_0009_leaves_every_earlier_object_as_it_was() {
+    let mut stored = Vec::new();
+    for last in [8, 9] {
+        let mut connection = migrated(last).await;
+        let rows: Vec<(String, String, String, Option<String>)> =
+            sqlx::query_as("SELECT type,name,tbl_name,sql FROM sqlite_schema")
+                .fetch_all(&mut connection)
+                .await
+                .unwrap();
+        stored.push(rows.into_iter().collect::<BTreeSet<_>>());
+    }
+    assert!(stored[0].iter().any(|row| row.1 == "objects"));
+    let changed: Vec<_> = stored[0].difference(&stored[1]).collect();
+    assert!(changed.is_empty(), "{changed:?}");
 }
 
 fn hex() -> String {
