@@ -529,6 +529,19 @@ dependencies = [
 [[package]]
 name = "evo-bridge"
 version = "0.2.0"
+dependencies = [
+ "axum",
+ "evo-core",
+ "evo-mcp-schema",
+ "reqwest",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
 
 [[package]]
 name = "evo-core"
@@ -601,6 +614,11 @@ dependencies = [
 [[package]]
 name = "evo-mcp-schema"
 version = "0.2.0"
+dependencies = [
+ "evo-core",
+ "rmcp",
+ "serde_json",
+]
 
 [[package]]
 name = "evo-storage"
@@ -1644,6 +1662,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "evo-bridge",
  "evo-core",
  "evo-engine",
  "evo-http",
@@ -1657,6 +1676,10 @@ dependencies = [
  "tokio-util",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "rsia-bench"
+version = "0.2.0"
 
 [[package]]
 name = "rsia-checkpoint"

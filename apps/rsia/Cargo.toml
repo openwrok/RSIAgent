@@ -8,6 +8,7 @@ license-file.workspace = true
 evo-core = { path = "../../crates/evo-core" }
 evo-storage = { path = "../../crates/evo-storage" }
 evo-engine = { path = "../../crates/evo-engine" }
+evo-bridge = { path = "../../crates/evo-bridge" }
 evo-mcp = { path = "../../crates/evo-mcp" }
 evo-http = { path = "../../crates/evo-http" }
 anyhow.workspace = true

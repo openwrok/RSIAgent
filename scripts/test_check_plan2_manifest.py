@@ -240,6 +240,188 @@ class ManifestTest(Base):
         self.assertEqual(code, 1)
         self.assertIn("note.md: plan2:AM-09", text)
 
+    def test_ids_and_the_version_use_ascii_digits(self):
+        manifest = self.generate()
+        lib.check_format(manifest)
+        for change in (
+            lambda m: m["clauses"][0].update(id="AM-\uff10\uff11"),
+            lambda m: m.update(plan2_version="v\uff13.3.6"),
+        ):
+            broken = copy.deepcopy(manifest)
+            change(broken)
+            self.write(broken)
+            self.assertEqual(self.check(bodies=False)[0], 1)
+
+    def test_a_review_time_has_the_full_shape(self):
+        manifest = self.generate()
+        manifest["review"]["frozen_at_utc"] = "2026-12-30T05:09:37Z"
+        lib.check_format(manifest)
+        for refused in (
+            "2026-12-30T5:9:37Z",
+            "2026-1-30T05:09:37Z",
+            "\uff12026-12-30T05:09:37Z",
+            "2026-12-30T05:09:37Z\n",
+        ):
+            manifest["review"]["frozen_at_utc"] = refused
+            with self.assertRaisesRegex(lib.ManifestError, "frozen_at_utc must be a UTC time"):
+                lib.check_format(manifest)
+
+    def test_the_effective_date_is_not_before_the_review_date(self):
+        reviewed = {"reviewed_at_utc": "2027-01-04T23:59:59Z"}
+        for level, reviewer in (("self", oa.OWNER_ID), ("independent", REVIEWER)):
+            for date in ("2027-01-04", "2027-01-05"):
+                self.generate(level=level, reviewer=reviewer, effective_date_utc=date, **reviewed)
+            review = self.review_input(level=level, reviewer=reviewer, effective_date_utc="2027-01-03", **reviewed)
+            code, text = self.run_tool(generator, *self.arguments(), "--review", str(review))
+            self.assertEqual(code, 1, level)
+            self.assertIn("before the review date", text)
+        manifest = self.generate()
+        manifest["succession"]["effective_date_utc"] = "2027-01-03"
+        self.write(manifest)
+        self.assertEqual(self.check(bodies=False)[0], 1)
+
+    def test_a_waived_review_has_no_date_to_compare(self):
+        self.generate(
+            plan2_version="v3.3.7", level="waived", reviewer=None, reviewed_at_utc=None,
+            effective_date_utc="2000-01-01",
+        )
+        self.assertEqual(self.check(bodies=False)[0], 0)
+
+    def test_an_independent_review_is_not_before_the_freeze(self):
+        independent = {"level": "independent", "reviewer": REVIEWER}
+        self.generate(reviewed_at_utc="2027-01-01T00:00:00Z", **independent)
+        review = self.review_input(reviewed_at_utc="2026-12-31T23:59:59Z", **independent)
+        code, text = self.run_tool(generator, *self.arguments(), "--review", str(review))
+        self.assertEqual(code, 1, text)
+        self.assertIn("before the freeze", text)
+
+    def test_work_item_numbers_and_placeholders_are_not_clause_references(self):
+        self.generate()
+        tails = (
+            "P0-9", "P1-2", "P2-10", "RV-04", "RV-132", "UV-07", "ER-15", "AS-06", "K-19", "B-01",
+            "A-1", "H-3", "<id>", "{item}", "$am", "[A-Z", "AM-01.a_label", "D-02(b)", "AM-01\u7684",
+        )
+        (self.root / "note.md").write_text(
+            "".join(f"see plan2:{tail}\n" for tail in tails) + "a `plan2:` id and \"^plan2:\"\n",
+            encoding="utf-8",
+        )
+        git(self.root, "add", "-A")
+        code, text = self.check(bodies=False)
+        self.assertEqual(code, 0, text)
+
+    def test_a_reference_with_no_valid_shape_is_refused(self):
+        self.generate()
+        source = self.root / "note.md"
+        source.write_text("", encoding="utf-8")
+        git(self.root, "add", "-A")
+        for tail in (
+            "d-91", "D-9", "D91", "AM-1", "R1", "RV-4", "P0", "P0-", "XX-01", "AM-01x",
+            "D-\uff19\uff11", "\uff24-91",
+        ):
+            source.write_text(f"see plan2:{tail} here\n", encoding="utf-8")
+            code, text = self.check(bodies=False)
+            self.assertEqual(code, 1, tail)
+            self.assertIn("note.md: plan2:", text)
+
+    def test_a_letter_or_digit_of_any_script_after_an_id_is_refused(self):
+        self.generate()
+        source = self.root / "note.md"
+        source.write_text("", encoding="utf-8")
+        git(self.root, "add", "-A")
+        for tail in (
+            "D-91\uff11", "D-91\u0661", "D-01\uff11", "D-01\u0661", "R01\u0661", "A0A-01\uff41",
+            "P0-9\u0661", "RV-04\uff11", "A-1\uff21",
+        ):
+            source.write_text(f"see plan2:{tail} here\n", encoding="utf-8")
+            code, text = self.check(bodies=False)
+            self.assertEqual(code, 1, ascii(tail))
+            self.assertIn("note.md: plan2:", text)
+
+    def test_one_reference_does_not_swallow_the_next(self):
+        self.generate()
+        source = self.root / "note.md"
+        source.write_text("", encoding="utf-8")
+        git(self.root, "add", "-A")
+        for line, named in (
+            ("plan2:AM-01-plan2:D-999", "plan2:D-999"),
+            ("plan2:P0-9-plan2:AM-99", "plan2:AM-99"),
+        ):
+            source.write_text(f"see {line} here\n", encoding="utf-8")
+            code, text = self.check(bodies=False)
+            self.assertEqual(code, 1, line)
+            self.assertIn(f"note.md: {named}", text)
+
+    def test_the_manifest_and_references_take_ascii_digits_only(self):
+        manifest = self.generate()
+        source = self.root / "note.md"
+        source.write_text("", encoding="utf-8")
+        git(self.root, "add", "-A")
+        wide, arabic = "\uff11", "\u0661"
+
+        def clause_id(value):
+            return lambda m: m["clauses"][0].update(id=value)
+
+        def version(value):
+            return lambda m: m.update(plan2_version=value)
+
+        def frozen(value):
+            return lambda m: m["review"].update(frozen_at_utc=value)
+
+        refused = (
+            *(clause_id(value) for value in (
+                f"AM-0{wide}", f"D-0{arabic}", f"N-0{wide}", f"R0{arabic}", f"A0A-0{wide}",
+            )),
+            version(f"v{wide}.3.6"),
+            version(f"v3.{arabic}.6"),
+            *(frozen(value) for value in (
+                f"202{wide}-01-01T00:00:00Z", f"2027-0{wide}-01T00:00:00Z", f"2027-01-0{wide}T00:00:00Z", f"2026-12-1{wide}T00:00:00Z",
+                f"2027-01-01T0{wide}:00:00Z", f"2027-01-01T00:0{wide}:00Z", f"2027-01-01T00:00:0{wide}Z",
+            )),
+        )
+        for index, change in enumerate(refused):
+            broken = copy.deepcopy(manifest)
+            change(broken)
+            self.write(broken)
+            self.assertEqual(self.check(bodies=False)[0], 1, index)
+        self.write(manifest)
+        for tail in (
+            f"P{wide}-9", f"P0-{wide}", f"RV-0{arabic}", f"B-{wide}1", f"A-{wide}", f"H-{arabic}",
+            f"AM-0{wide}", f"D-{arabic}1", "P0-9x", "RV-04a", "B-01b", "A-12", "H-3x",
+        ):
+            source.write_text(f"see plan2:{tail} here\n", encoding="utf-8")
+            code, text = self.check(bodies=False)
+            self.assertEqual(code, 1, ascii(tail))
+            self.assertIn("references that are no id", text)
+
+    def test_a_document_with_a_non_ascii_digit_is_refused(self):
+        manifest = self.generate()
+        review = self.review_input()
+        written = (self.root / lib.MANIFEST_PATH).read_bytes()
+        for index, name, added in (
+            (0, "first", "| AM-\uff19\uff19 | secretword |"),
+            (0, "first", "| AM-01～AM-\uff19\uff19 | secretword |"),
+            (0, "first", "**D-04\uff12 secretword**"),
+            (0, "first", "secretword A0A-\uff19\uff19"),
+            (1, "second", "| A0A-\u0669\u0669 | secretword | ok |"),
+        ):
+            bodies = list(BODIES)
+            number = bodies[index].count(b"\n") + 1
+            bodies[index] += f"{added}\n".encode()
+            (self.work / f"{name}.md").write_bytes(bodies[index])
+            refusal = f"the {name} document, line {number}, has a non-ASCII digit"
+            code, text = self.run_tool(generator, *self.arguments(), "--review", str(review))
+            self.assertEqual(code, 1, text)
+            self.assertIn(refusal, text)
+            self.assertNotIn("secretword", text)
+            self.assertEqual((self.root / lib.MANIFEST_PATH).read_bytes(), written)
+            self.write(dict(manifest, files=lib.pinned_files(tuple(bodies), lib.DEFAULT_FILE_NAMES)))
+            code, text = self.check()
+            self.assertEqual(code, 1, text)
+            self.assertIn(refusal, text)
+            self.assertNotIn("secretword", text)
+            self.write(manifest)
+            (self.work / f"{name}.md").write_bytes(BODIES[index])
+
     def test_a_waived_review_is_for_one_version_and_names_nobody(self):
         waived = {"plan2_version": "v3.3.7", "level": "waived", "reviewer": None, "reviewed_at_utc": None}
         manifest = self.generate(**waived)
