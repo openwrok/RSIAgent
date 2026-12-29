@@ -22,6 +22,32 @@ pub(super) const OPERATIONS: [&str; 13] = [
     "view.skills.search",
 ];
 
+/// Read-only view execution context carrying only the validated namespace
+/// (`plan2:H1-09`). Never carries actor, role, or credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ViewContext {
+    namespace: String,
+}
+
+impl ViewContext {
+    pub(super) fn new(namespace: impl Into<String>) -> Result<Self> {
+        let namespace = namespace.into();
+        evo_core::identifier(&namespace)?;
+        Ok(Self { namespace })
+    }
+
+    pub(super) fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub(super) async fn begin_read(
+        &self,
+        store: &evo_storage::views::ReadOnlyStore,
+    ) -> Result<evo_storage::views::ReadOnlyTx> {
+        store.begin_read(self.namespace()).await
+    }
+}
+
 pub(super) fn dispatch(_ctx: &Context, _operation: &str) -> Result<()> {
     Err(Error::Invalid("management_operation_not_wired".into()))
 }
@@ -817,5 +843,91 @@ mod tests {
             revoked_stub("c-1"),
             json!({"id": "c-1", "state": "revoked"})
         );
+    }
+
+    #[test]
+    fn view_context_has_only_namespace_and_role_has_no_observer() {
+        let ctx = ViewContext::new("ns_a").unwrap();
+        assert_eq!(ctx.namespace(), "ns_a");
+        // Exhaustive destructuring fails to compile if a second field is ever added (plan2:H1-09).
+        let ViewContext { namespace } = ctx;
+        assert_eq!(namespace, "ns_a");
+
+        for bad in ["", "ns/bad", "ns\0a", &"a".repeat(129)] {
+            assert!(
+                matches!(ViewContext::new(bad), Err(Error::Invalid(_))),
+                "expected refusal for {bad:?}"
+            );
+        }
+
+        // Exhaustive match fails to compile if Role gains an Observer variant (plan2:H1-09).
+        for role in [
+            Role::Agent,
+            Role::Host,
+            Role::Evaluator,
+            Role::Admin,
+            Role::Worker,
+        ] {
+            match role {
+                Role::Agent | Role::Host | Role::Evaluator | Role::Admin | Role::Worker => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn view_context_opens_namespace_scoped_snapshot_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.sqlite3");
+        let reader_store = Store::open(&db).await.unwrap();
+        let writer_store = Store::open(&db).await.unwrap();
+
+        let admin_a = Context::new("ns_a", "admin_1", Role::Admin).unwrap();
+        let admin_b = Context::new("ns_b", "admin_1", Role::Admin).unwrap();
+        let mut s = writer_store.session().await.unwrap();
+        s.put(
+            &admin_a,
+            "artifact",
+            "a1",
+            "admin_1",
+            &json!({"id": "a1", "v": 1}),
+        )
+        .await
+        .unwrap();
+        s.put(
+            &admin_b,
+            "artifact",
+            "b1",
+            "admin_1",
+            &json!({"id": "b1", "v": 1}),
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+
+        let ro = evo_storage::views::ReadOnlyStore::from_store(&reader_store);
+        let ctx = ViewContext::new("ns_a").unwrap();
+        let mut tx = ctx.begin_read(&ro).await.unwrap();
+        assert_eq!(tx.namespace(), "ns_a");
+        assert!(tx.object_row("artifact", "a1").await.unwrap().is_some());
+        assert!(tx.object_row("artifact", "b1").await.unwrap().is_none());
+
+        // Concurrent write while tx is open must not leak into the active snapshot.
+        let mut s2 = writer_store.session().await.unwrap();
+        s2.put(
+            &admin_a,
+            "artifact",
+            "a2",
+            "admin_1",
+            &json!({"id": "a2", "v": 2}),
+        )
+        .await
+        .unwrap();
+        s2.commit().await.unwrap();
+
+        assert!(tx.object_row("artifact", "a2").await.unwrap().is_none());
+        tx.close().await.unwrap();
+
+        writer_store.close().await;
+        reader_store.close().await;
     }
 }
