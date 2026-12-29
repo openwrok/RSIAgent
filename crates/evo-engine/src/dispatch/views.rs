@@ -6,6 +6,8 @@
 use super::*;
 use serde_json::Map;
 
+mod candidate_diff;
+
 pub(super) const OPERATIONS: [&str; 13] = [
     "view.budget.summary",
     "view.candidate.diff",
