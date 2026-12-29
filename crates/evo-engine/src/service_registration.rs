@@ -115,7 +115,7 @@ fn service_id(object: &Map<String, Value>) -> Result<String> {
 
 /// Whether `endpoint` is loopback `http` (`true`) or `https` (`false`). The
 /// judgement is the one binding makes, so nothing registers that cannot bind.
-fn loopback_endpoint(endpoint: &str) -> Result<bool> {
+pub(crate) fn loopback_endpoint(endpoint: &str) -> Result<bool> {
     let mut stages: Map<String, Value> = RoutingStage::ALL
         .iter()
         .map(|stage| (stage.as_str().to_owned(), json!({"mode": "none"})))

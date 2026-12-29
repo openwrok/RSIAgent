@@ -197,6 +197,11 @@ pub trait ModelTransport: Send + Sync {
     fn service_id(&self) -> Option<&str> {
         None
     }
+    /// Whether the unbound [`ModelPort::dispatch`] may reach this transport.
+    /// That entry re-resolves no source authorization and claims no job.
+    fn serves_unbound_dispatch(&self) -> bool {
+        true
+    }
 
     async fn execute(
         &self,
@@ -986,8 +991,10 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
 impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
     async fn dispatch(&self, request: ModelRequest) -> Result<ModelResponse> {
         // The legacy API is a diagnostic/fixture API. A registered external
-        // capability must enter through dispatch_bound or dispatch_formal_task.
-        if self.transport.formal_capability().is_some() {
+        // capability must enter through dispatch_bound or dispatch_formal_task,
+        // and so must a registered service outside this machine (plan2:AM-49).
+        if self.transport.formal_capability().is_some() || !self.transport.serves_unbound_dispatch()
+        {
             return Err(Error::Forbidden);
         }
         if let Err(error) = request.validate() {

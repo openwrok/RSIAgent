@@ -17,6 +17,7 @@ use evo_core::optimization::{
 use evo_core::routing::{RoutingPolicy, SamplingProfile, ServicePrice, price_set_version};
 use evo_core::skill_edit::{EvidenceRef, skill_snapshot_digest};
 use evo_core::{Context, Error, Role, Strategy, hash};
+use evo_engine::broker::{BrokerConfig, PersistentModelBroker};
 use evo_engine::evidence::{
     StoredRunRecord, StoredTraceAuthority, store_source_selection, store_trace_authority,
 };
@@ -28,6 +29,7 @@ use evo_engine::model::{
     ModelPort, ModelRejectionKind, ModelResponse, ReadBoundModelRequest, RejectedDispatch,
 };
 use evo_engine::optimization::StepTerminalClass;
+use evo_engine::routed_transport::RoutedServiceTransport;
 use evo_engine::service_registration::{
     ServiceRegisterRequest, parse_service_register_request, registration_record,
     transport_code_digest,
@@ -1571,4 +1573,103 @@ async fn a_routed_dispatch_fits_a_two_mib_stack() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_routed_dispatch_fits_a_one_and_a_half_mib_stack() {
     a_routed_dispatch_fits(small_stack::HALF_AGAIN_UNDER_KIB).await;
+}
+
+const REMOTE_ENDPOINT: &str = "https://provider.invalid/v1/chat/completions";
+// Cargo sets this variable for every test process, so no test mutates the
+// environment.
+const PRESENT_KEY: &str = "CARGO_MANIFEST_DIR";
+
+/// The merge service moved to an endpoint outside this machine, and the
+/// reflection service left on its fixture.
+struct Mixed {
+    _dir: tempfile::TempDir,
+    store: Store,
+    services: Services,
+    router: StageBrokerRouter,
+    broker: PersistentModelBroker<RoutedServiceTransport>,
+    remote: ModelRequest,
+}
+
+async fn mixed() -> Mixed {
+    let mut services = Services::new(None);
+    let remote_id = service_id("merge");
+    services.registrations.insert(
+        remote_id.clone(),
+        registration(
+            &remote_id,
+            "model-merge",
+            REMOTE_ENDPOINT,
+            Some(PRESENT_KEY),
+            &transport_code_digest(),
+        ),
+    );
+    let (dir, _path, store) = seeded_store().await;
+    let router = router(&store, &services, &["reflection", "merge"]).await;
+    authorize_root(&store, router.pricing_version()).await;
+    let transport = RoutedServiceTransport::new(
+        NAMESPACE,
+        &services.registrations[&remote_id],
+        SamplingProfile::TemperatureZeroV1,
+        router.pricing_version(),
+    )
+    .unwrap();
+    let config = BrokerConfig {
+        billing_scope: SCOPE.into(),
+        actor: account().actor,
+        currency: "USD".into(),
+        pricing_version: router.pricing_version().into(),
+        max_cost_micros: CAP,
+        lease_seconds: 60,
+    };
+    let broker = PersistentModelBroker::new(store.clone(), transport, config).unwrap();
+    let remote = model_request("remote", ModelStage::Merge, &services.model_digest("merge"));
+    Mixed {
+        _dir: dir,
+        store,
+        services,
+        router,
+        broker,
+        remote,
+    }
+}
+
+#[tokio::test]
+async fn the_unbound_entry_point_reaches_loopback_services_only() {
+    let mixed = mixed().await;
+    let before = untouched(&mixed.store).await;
+    let ports: [&dyn ModelPort; 2] = [&mixed.router, &mixed.broker];
+    for port in ports {
+        let result = port.dispatch(mixed.remote.clone()).await;
+        assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+    }
+    assert!(calls(&mixed.store).await.is_empty());
+    assert_eq!(untouched(&mixed.store).await, before);
+
+    let local = model_request(
+        "local",
+        ModelStage::ReflectFailure,
+        &mixed.services.model_digest("reflection"),
+    );
+    let response = mixed.router.dispatch(local.clone()).await.unwrap();
+    assert_completed(&response, &local.request_id);
+    assert_eq!(
+        mixed.services.counts(),
+        mixed.services.expected(&[("reflection", 1)])
+    );
+}
+
+#[tokio::test]
+async fn the_unbound_entry_point_leaves_a_reservation_of_a_remote_service_alone() {
+    let mixed = mixed().await;
+    reserve(&mixed.store, &mixed.remote).await;
+    let row = format!("{:?}", calls(&mixed.store).await);
+    let before = untouched(&mixed.store).await;
+    let ports: [&dyn ModelPort; 2] = [&mixed.router, &mixed.broker];
+    for port in ports {
+        let result = port.dispatch(mixed.remote.clone()).await;
+        assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+        assert_eq!(format!("{:?}", calls(&mixed.store).await), row);
+        assert_eq!(untouched(&mixed.store).await, before);
+    }
 }

@@ -8,7 +8,7 @@
 use crate::bounded_chat::{BoundedChatCall, send_bounded_chat};
 use crate::broker::{ModelTransport, TransportCompletion};
 use crate::model::ModelExecutionProvenance;
-use crate::service_registration::verify_stored_registration;
+use crate::service_registration::{loopback_endpoint, verify_stored_registration};
 use async_trait::async_trait;
 use evo_core::model_protocol::{
     ModelProtocolId, RoutedChatProjectionInput, project_routed_chat_v1, routed_model_name,
@@ -132,6 +132,10 @@ impl ModelTransport for RoutedServiceTransport {
 
     fn service_id(&self) -> Option<&str> {
         Some(&self.service_id)
+    }
+
+    fn serves_unbound_dispatch(&self) -> bool {
+        matches!(loopback_endpoint(&self.endpoint), Ok(true))
     }
 
     async fn execute(
