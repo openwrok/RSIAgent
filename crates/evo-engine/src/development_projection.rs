@@ -2316,6 +2316,9 @@ impl DevRunner for ConfigProjectionDevelopmentRunner {
 
     async fn run(&self, request: DevelopmentRunRequest) -> Result<DevelopmentRunReport> {
         validate_development_request(&request)?;
+        if self.management.is_none() {
+            crate::optimization::refuse_job_group(&request.episode_id)?;
+        }
         let (c, root) = self.control().await?;
         let mut s = self.store.session().await?;
         let bundles = load_bundles(&mut s, &self.executor, &c, &request).await?;

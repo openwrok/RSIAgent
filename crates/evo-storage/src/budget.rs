@@ -3220,6 +3220,39 @@ impl Session {
         budget_call_in_tx(&mut self.tx, ctx, billing_scope, call_id).await
     }
 
+    /// The newest ledger event of one call. It stays when the call's row is
+    /// gone, so it is read by the root's membership and not by the row's.
+    pub async fn last_budget_call_event(
+        &mut self,
+        ctx: &Context,
+        billing_scope: &str,
+        call_id: &str,
+    ) -> Result<Option<RootBudgetLedgerEvent>> {
+        require_budget_reader(ctx)?;
+        identifier(billing_scope)?;
+        identifier(call_id)?;
+        require_namespace(&mut self.tx, billing_scope, ctx.namespace()).await?;
+        let row = sqlx::query(
+            "SELECT seq,call_id,event_kind,event_at,details FROM root_budget_events
+             WHERE billing_scope=? AND call_id=? ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(billing_scope)
+        .bind(call_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        row.map(|row| {
+            Ok(RootBudgetLedgerEvent {
+                sequence: row.try_get("seq").map_err(internal)?,
+                call_id: row.try_get("call_id").map_err(internal)?,
+                event_kind: row.try_get("event_kind").map_err(internal)?,
+                event_at: row.try_get("event_at").map_err(internal)?,
+                details: row.try_get("details").map_err(internal)?,
+            })
+        })
+        .transpose()
+    }
+
     pub async fn budget_calls_for_group(
         &mut self,
         ctx: &Context,

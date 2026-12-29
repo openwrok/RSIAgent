@@ -65,6 +65,13 @@ impl ClaimedJob {
         pause
     }
 
+    /// The dispatch group only this job's claim may write under.
+    pub(crate) fn episode(&self) -> String {
+        let identity =
+            fingerprint(&(self.admin.namespace(), self.admin.actor(), &self.job_id)).unwrap();
+        crate::optimization::management_episode_id(&identity)
+    }
+
     async fn job(&self, session: &mut Session) -> ManagementJobV2 {
         load_job_record_in_session(&self.admin, session, &self.job_id)
             .await
@@ -114,6 +121,14 @@ impl ClaimedJob {
         let mut session = store.session().await.unwrap();
         let mut job = self.job(&mut session).await;
         job.lease_until = 1;
+        self.put(session, &job).await;
+    }
+
+    /// Drops what the job has registered, leaving it as claimed.
+    pub(crate) async fn forget_progress(&self, store: &Store) {
+        let mut session = store.session().await.unwrap();
+        let mut job = self.job(&mut session).await;
+        job.optimization = None;
         self.put(session, &job).await;
     }
 

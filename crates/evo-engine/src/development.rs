@@ -3397,6 +3397,9 @@ impl DevRunner for RegisteredDevelopmentRunner {
 
     async fn run(&self, request: DevelopmentRunRequest) -> Result<DevelopmentRunReport> {
         validate_development_request(&request)?;
+        if self.management.is_none() {
+            crate::optimization::refuse_job_group(&request.episode_id)?;
+        }
         let control =
             load_development_control(&self.store, &self.executor, &self.control_id).await?;
         if control.executor_actor != self.executor.actor()

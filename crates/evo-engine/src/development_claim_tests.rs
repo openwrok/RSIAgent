@@ -40,6 +40,10 @@ struct World {
 
 impl World {
     async fn new(evaluator: Evaluator) -> Self {
+        Self::in_group(evaluator, "claim-episode").await
+    }
+
+    async fn in_group(evaluator: Evaluator, episode: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(&directory.path().join("claim.sqlite3"))
             .await
@@ -198,7 +202,7 @@ impl World {
             request_id: "claim-request".into(),
             namespace: NS.into(),
             purpose: Purpose::Development,
-            episode_id: "claim-episode".into(),
+            episode_id: episode.into(),
             step: 0,
             attempt: 0,
             manifest,
@@ -608,6 +612,90 @@ async fn receipts_issued_outside_the_job_are_not_adopted() {
 }
 
 /// The claimed path is the deepest one; a worker thread has 2 MiB.
+#[tokio::test]
+async fn an_evaluator_without_a_claim_refuses_a_job_group() {
+    let identity = "0".repeat(64);
+    for evaluator in EVALUATORS {
+        let world = World::in_group(evaluator, &format!("management-episode-{identity}")).await;
+        conflict(
+            world.runner(false).run(world.request.clone()).await,
+            "management_job_group_requires_claim",
+        );
+        assert!(world.rows().await.is_empty());
+
+        // One digit short of a job identity: an ordinary group.
+        let near = format!("management-episode-{}", &identity[1..]);
+        let world = World::in_group(evaluator, &near).await;
+        world
+            .runner(false)
+            .run(world.request.clone())
+            .await
+            .unwrap();
+        assert_eq!(world.rows().await.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_candidate_is_withheld_from_a_ledger_that_is_not_the_jobs() {
+    let world = World::new(Evaluator::Registered).await;
+    let withheld = |world: &World| {
+        let path = world._directory.path().join("claim.sqlite3");
+        async move {
+            let pool =
+                evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+                    .await
+                    .unwrap();
+            evo_storage::sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM audit WHERE json_extract(payload,'$.operation')=
+                 'management.optimization.candidate_withheld'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    // A job that has registered nothing, over an empty group: equal.
+    world.job.forget_progress(&world.store).await;
+    let mut session = world.store.session().await.unwrap();
+    world
+        .job
+        .claim
+        .check_candidate_ledger(&mut session)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    assert_eq!(withheld(&world).await, 0);
+
+    world
+        .store
+        .reserve_budget_call(
+            &world.executor,
+            &BudgetCallReservation {
+                billing_scope: SCOPE.into(),
+                call_id: "not-the-jobs".into(),
+                dispatch_group_id: world.job.episode(),
+                stage: BudgetStage::Reflection,
+                actual_input_digest: hash(b"foreign"),
+                request_artifact: None,
+                max_cost_micros: 1,
+                lease_token: "foreign-lease".into(),
+                lease_until: 700,
+                now: 100,
+            },
+        )
+        .await
+        .unwrap();
+    let mut session = world.store.session().await.unwrap();
+    world
+        .job
+        .claim
+        .check_candidate_ledger(&mut session)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    assert_eq!(withheld(&world).await, 1);
+}
+
 #[test]
 fn a_claimed_evaluation_fits_a_two_mebibyte_stack() {
     let _workspace = WORKSPACE_GATE.blocking_lock();

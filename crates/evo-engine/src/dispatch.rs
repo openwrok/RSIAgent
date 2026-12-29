@@ -28,7 +28,7 @@ use evo_core::{Context, Error, Result, Role, fingerprint, hash, identifier, now}
 use evo_storage::{Session, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -137,9 +137,11 @@ fn required_management_role(ctx: &Context, operation: &str) -> Result<()> {
 pub use evo_storage::{
     ManagementAssetExportResultV2, ManagementAssetExportState, ManagementBackupResultV2,
     ManagementBudgetResultV2, ManagementCancelArrival, ManagementConsolidationClaimState,
-    ManagementConsolidationTriggerState, ManagementDiagnostic, ManagementImportResultState,
-    ManagementImportResultV2, ManagementImportStatusCounts, ManagementJob, ManagementJobState,
-    ManagementJobV2, ManagementMonitoringResultV2, ManagementOptimizationCallProducer,
+    ManagementConsolidationTriggerState, ManagementDiagnostic, ManagementDiagnosticLedger,
+    ManagementForeignLedgerCall, ManagementImportResultState, ManagementImportResultV2,
+    ManagementImportStatusCounts, ManagementJob, ManagementJobState, ManagementJobV2,
+    ManagementLedgerAmount, ManagementLedgerCallEvent, ManagementMissingLedgerCall,
+    ManagementMonitoringResultV2, ManagementOptimizationCallProducer,
     ManagementOptimizationCallRef, ManagementOptimizationProgressV2,
     ManagementOptimizationResultV2, ManagementOptimizationStageRef, ManagementPartialResultV2,
     ManagementPendingTerminalState, ManagementProbeComposeResultV2, ManagementResult,
@@ -760,7 +762,25 @@ pub struct ManagementDispatcher {
     recovery_started: Arc<AtomicBool>,
     active_workers: Arc<Mutex<BTreeSet<String>>>,
     optimization_runtime: Option<Arc<crate::optimization::ManagementOptimizationRuntime>>,
+    /// The largest job record a ledger closing may write: the store's bound.
+    record_limit: usize,
 }
+
+const JOB_RECORD_LIMIT: usize = 4 * 1024 * 1024;
+/// The names a registered call is listed with when its row or reference differs.
+mod ledger_mismatch {
+    pub(super) const ROOT_BUDGET_ID: &str = "root_budget_id";
+    pub(super) const NAMESPACE: &str = "namespace";
+    pub(super) const REQUEST_SCHEMA: &str = "request_schema";
+    pub(super) const REQUEST_DIGEST: &str = "request_digest";
+    pub(super) const ACTUAL_INPUT_DIGEST: &str = "actual_input_digest";
+    pub(super) const PREPARED_STAGE: &str = "prepared_stage";
+    pub(super) const BUDGET_REF_OWNER: &str = "budget_ref_owner";
+    pub(super) const BUDGET_REF_DIGEST: &str = "budget_ref_digest";
+}
+const RECORD_TOO_LARGE_CODE: &str = "management_record_too_large";
+const LEDGER_MISSING_CODE: &str = "ledger_call_missing";
+const FOREIGN_LEDGER_CODE: &str = "foreign_ledger_call";
 
 impl ManagementDispatcher {
     pub fn new(store: Store, trusted_contexts: Vec<Context>) -> Result<Self> {
@@ -795,7 +815,16 @@ impl ManagementDispatcher {
             recovery_started: Arc::new(AtomicBool::new(false)),
             active_workers: Arc::new(Mutex::new(BTreeSet::new())),
             optimization_runtime: runtime.map(Arc::new),
+            record_limit: JOB_RECORD_LIMIT,
         })
+    }
+
+    /// Lets a test reach the oversized closing without millions of ledger rows.
+    /// It only lowers the bound.
+    #[doc(hidden)]
+    pub fn with_management_record_limit(mut self, limit: usize) -> Self {
+        self.record_limit = limit.min(JOB_RECORD_LIMIT);
+        self
     }
 
     /// Called by the trusted startup path after its data-directory writer lock.
@@ -1107,6 +1136,10 @@ impl ManagementDispatcher {
             && record.identity().state == ManagementJobState::Draining
         {
             self.optimization_budget_actions(ctx, job_id).await?;
+            // A job no worker claimed has nobody else to close it.
+            if record.generation() == 0 && record.identity().lease_token.is_none() {
+                self.spawn_job(job_id.to_owned())?;
+            }
         }
         Ok(record)
     }
@@ -1139,10 +1172,15 @@ impl ManagementDispatcher {
                     Err(error) => {
                         tracing::error!(job_id = %job_id, error = %error, "management background supervisor failed");
                         if !matches!(&error, Error::Conflict(reason) if reason == "management job lease fence changed")
-                            && let Err(record_error) =
-                                dispatcher.record_background_error(&job_id, &error).await
                         {
-                            tracing::error!(job_id = %job_id, error = %record_error, "management supervisor diagnostic unavailable");
+                            match dispatcher.record_background_error(&job_id, &error).await {
+                                // It drains for its ledger rows: go on to close it.
+                                Ok(true) => continue,
+                                Ok(false) => {}
+                                Err(record_error) => {
+                                    tracing::error!(job_id = %job_id, error = %record_error, "management supervisor diagnostic unavailable");
+                                }
+                            }
                         }
                         break;
                     }
@@ -1194,8 +1232,17 @@ impl ManagementDispatcher {
     }
 
     async fn run_job(&self, job_id: &str) -> Result<()> {
-        let (ctx, claimed) = self.claim(job_id).await?;
-        let Some(job) = claimed else { return Ok(()) };
+        let (ctx, claimed) = self.claim_or_close(job_id).await?;
+        let job = match claimed {
+            Claimed::Nothing => return Ok(()),
+            // No worker ran, and none will: only the closing is left.
+            Claimed::Close(job) => {
+                return self
+                    .finish_until_terminal(&ctx, &job, &ObservedWorkerExit::NeverStarted)
+                    .await;
+            }
+            Claimed::Run(job) => *job,
+        };
         let store = self.store.clone();
         let worker_ctx = ctx.clone();
         let worker_job = job.clone();
@@ -1257,8 +1304,17 @@ impl ManagementDispatcher {
             }
         };
         control.stop();
+        self.finish_until_terminal(&ctx, &job, &observed).await
+    }
+
+    async fn finish_until_terminal(
+        &self,
+        ctx: &Context,
+        job: &ManagementJobV2,
+        observed: &ObservedWorkerExit,
+    ) -> Result<()> {
         loop {
-            match self.finish_observed_worker(&ctx, &job, &observed).await {
+            match self.finish_observed_worker(ctx, job, observed).await {
                 Ok(state) if is_terminal(state) => return Ok(()),
                 Ok(_) => tokio::time::sleep(std::time::Duration::from_secs(20)).await,
                 Err(error @ (Error::ClockRegressed | Error::Internal)) => {
@@ -1276,7 +1332,16 @@ impl ManagementDispatcher {
     /// Delay before a capacity-deferred claim is retried.
     pub const CAPACITY_WAIT_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
 
+    #[cfg(test)]
     async fn claim(&self, job_id: &str) -> Result<(Context, Option<ManagementJobV2>)> {
+        let (ctx, claimed) = self.claim_or_close(job_id).await?;
+        Ok(match claimed {
+            Claimed::Run(job) => (ctx, Some(*job)),
+            Claimed::Nothing | Claimed::Close(_) => (ctx, None),
+        })
+    }
+
+    async fn claim_or_close(&self, job_id: &str) -> Result<(Context, Claimed)> {
         identifier(job_id)?;
         for trusted in self.trusted_contexts.iter() {
             let mut session = self.store.session().await?;
@@ -1297,17 +1362,32 @@ impl ManagementDispatcher {
             }
             if is_terminal(identity.state) {
                 session.commit().await?;
-                return Ok((trusted.clone(), None));
+                return Ok((trusted.clone(), Claimed::Nothing));
             }
             if identity.state != ManagementJobState::Queued {
                 let draining = identity.state == ManagementJobState::Draining;
+                // A step that was never claimed drains only for its ledger rows,
+                // and has no worker whose exit would close it.
+                if draining
+                    && identity.operation == "optimization.step"
+                    && record.generation() == 0
+                    && identity.lease_token.is_none()
+                {
+                    let job = load_job_record_in_session(trusted, &mut session, job_id)
+                        .await?
+                        .into_unfinished_v2()?;
+                    if job_group_holds_rows(trusted, &mut session, &job).await? {
+                        session.commit().await?;
+                        return Ok((trusted.clone(), Claimed::Close(Box::new(job))));
+                    }
+                }
                 session.commit().await?;
                 if draining {
                     consumer_progress_or_unknown(trusted, &self.store, &record).await?;
                 }
                 // Without an observed exit/startup witness this caller may read
                 // provenance, but it cannot assume the old worker has stopped.
-                return Ok((trusted.clone(), None));
+                return Ok((trusted.clone(), Claimed::Nothing));
             }
             // Full stable physical/private identity is checked before any
             // capacity-wait, v1 continuation or fresh claim write.
@@ -1327,9 +1407,7 @@ impl ManagementDispatcher {
                 // private content; revoked input cannot prevent this close.
                 let job = record.into_unfinished_v2()?;
                 session.commit().await?;
-                self.finish_observed_worker(trusted, &job, &ObservedWorkerExit::NeverStarted)
-                    .await?;
-                return Ok((trusted.clone(), None));
+                return Ok((trusted.clone(), Claimed::Close(Box::new(job))));
             }
             // The physical read's Internal/Clock error propagates untouched.
             // Only an actually read missing/redacted/invalid private body is
@@ -1369,7 +1447,7 @@ impl ManagementDispatcher {
                     .audit(trusted, "management.job.unknown_continuation", &job.id)
                     .await?;
                 session.commit().await?;
-                return Ok((trusted.clone(), None));
+                return Ok((trusted.clone(), Claimed::Nothing));
             }
             let request = match private {
                 Ok(request) => request,
@@ -1380,7 +1458,10 @@ impl ManagementDispatcher {
                         InputFault::Other(_) => "private_input_invalid",
                     };
                     let mut job = record.into_unfinished_v2()?;
-                    now()?;
+                    let at = now()?;
+                    if job_group_holds_rows(trusted, &mut session, &job).await? {
+                        return drain_for_closing(trusted, session, job, code, at).await;
+                    }
                     job.state = ManagementJobState::Failed;
                     job.step = phase.into();
                     job.error_code = Some(code.into());
@@ -1391,7 +1472,7 @@ impl ManagementDispatcher {
                         .audit(trusted, "management.job.private_input_failed", &job.id)
                         .await?;
                     session.commit().await?;
-                    return Ok((trusted.clone(), None));
+                    return Ok((trusted.clone(), Claimed::Nothing));
                 }
             };
             let admission = match validate_request_authority(trusted, &request) {
@@ -1407,7 +1488,11 @@ impl ManagementDispatcher {
                     return Err(error);
                 }
                 let mut job = record.into_unfinished_v2()?;
-                now()?;
+                let at = now()?;
+                if job_group_holds_rows(trusted, &mut session, &job).await? {
+                    let code = error_code(&error);
+                    return drain_for_closing(trusted, session, job, code, at).await;
+                }
                 job.state = ManagementJobState::Failed;
                 job.step = "failed".into();
                 job.error_code = Some(error_code(&error).into());
@@ -1418,7 +1503,7 @@ impl ManagementDispatcher {
                     .audit(trusted, "management.job.admission_failed", &job.id)
                     .await?;
                 session.commit().await?;
-                return Ok((trusted.clone(), None));
+                return Ok((trusted.clone(), Claimed::Nothing));
             }
             let mut job = record.into_unfinished_v2()?;
             // One trusted clock observation precedes every new timing write.
@@ -1464,7 +1549,7 @@ impl ManagementDispatcher {
                 .audit(trusted, "management.job.claim", &job.id)
                 .await?;
             session.commit().await?;
-            return Ok((trusted.clone(), Some(job)));
+            return Ok((trusted.clone(), Claimed::Run(Box::new(job))));
         }
         Err(Error::Forbidden)
     }
@@ -1484,7 +1569,7 @@ impl ManagementDispatcher {
 
     // A diagnostic is not worker-exit evidence. Running jobs are closed only
     // by the owned JoinHandle path above; this preserves the old fault API.
-    async fn record_background_error(&self, job_id: &str, error: &Error) -> Result<()> {
+    async fn record_background_error(&self, job_id: &str, error: &Error) -> Result<bool> {
         match error {
             Error::ClockRegressed => return Err(Error::ClockRegressed),
             Error::Internal => return Err(Error::Internal),
@@ -1504,7 +1589,7 @@ impl ManagementDispatcher {
             }
             if is_terminal(identity.state) {
                 session.commit().await?;
-                return Ok(());
+                return Ok(false);
             }
             if row.owner != identity.owner_actor || row.id != identity.id {
                 return Err(Error::Conflict(
@@ -1528,17 +1613,15 @@ impl ManagementDispatcher {
                 _ => error_code(error),
             };
             let at = now()?;
-            if job.diagnostics.len() >= 32 {
-                job.diagnostics.remove(0);
-            }
-            job.diagnostics.push(ManagementDiagnostic {
-                code: code.into(),
-                observed_generation: job.generation,
-                recorded_at: at,
-                ledger: None,
-            });
+            push_diagnostic(&mut job, code, at);
+            let mut close = false;
             if job.state == ManagementJobState::Queued {
-                if job.generation == 0 && job.lease_token.is_none() && job.result.is_none() {
+                let unclaimed =
+                    job.generation == 0 && job.lease_token.is_none() && job.result.is_none();
+                if unclaimed {
+                    close = job_group_holds_rows(context, &mut session, &job).await?;
+                }
+                if unclaimed && !close {
                     job.state = ManagementJobState::Failed;
                     job.step = "background_failed".into();
                     job.error_code = Some(code.into());
@@ -1554,7 +1637,7 @@ impl ManagementDispatcher {
                 .audit(context, "management.job.background_failed", &job.id)
                 .await?;
             session.commit().await?;
-            return Ok(());
+            return Ok(close);
         }
         Err(Error::Forbidden)
     }
@@ -1921,6 +2004,142 @@ impl JobOutcome {
     }
 }
 
+/// What a claim of a job leaves its supervisor to do.
+enum Claimed {
+    Nothing,
+    Run(Box<ManagementJobV2>),
+    Close(Box<ManagementJobV2>),
+}
+
+/// plan2:D-122: an optimization step whose dispatch group already holds ledger
+/// rows is not ended by the write at hand; it drains into the ledger closing.
+/// Read in the transaction that would write the end.
+async fn job_group_holds_rows(
+    ctx: &Context,
+    session: &mut Session,
+    job: &ManagementJobV2,
+) -> Result<bool> {
+    if job.operation != "optimization.step" {
+        return Ok(false);
+    }
+    let producer = fingerprint(&(ctx.namespace(), ctx.actor(), &job.id))?;
+    let episode = crate::optimization::management_episode_id(&producer);
+    Ok(!optimization_group_rows(ctx, session, &episode)
+        .await?
+        .is_empty())
+}
+
+const DIAGNOSTIC_LIMIT: usize = 32;
+
+/// The codes a job can end with, besides those of a step's terminal class, and
+/// the two a ledger closing raises.
+fn protected_diagnostic_code(code: &str) -> bool {
+    matches!(
+        code,
+        "invalid_input"
+            | "forbidden"
+            | "not_found"
+            | "conflict"
+            | "budget_unavailable"
+            | "cancelled"
+            | "clock_regressed"
+            | "occurrence_time_column_invalid"
+            | "internal_error"
+            | "blocked_partial_commit"
+            | "management_worker_exited"
+            | "optimization_backend_unconfigured"
+            | SOURCE_REVOKED_CODE
+            | RECORD_TOO_LARGE_CODE
+            | LEDGER_MISSING_CODE
+    ) || crate::optimization::STEP_TERMINAL_CODES.contains(&code)
+}
+
+/// The only way a diagnostic is added to a job. A full record drops its oldest
+/// entry that is not the latest one of a protected code.
+fn push_diagnostic(job: &mut ManagementJobV2, code: &str, at: i64) {
+    push_ledger_diagnostic(job, code, at, None);
+}
+
+fn push_ledger_diagnostic(
+    job: &mut ManagementJobV2,
+    code: &str,
+    at: i64,
+    ledger: Option<ManagementDiagnosticLedger>,
+) {
+    if job.diagnostics.len() >= DIAGNOSTIC_LIMIT {
+        let entries = &job.diagnostics;
+        let oldest = (0..entries.len())
+            .find(|&index| {
+                let held = &entries[index].code;
+                !protected_diagnostic_code(held)
+                    || held == code
+                    || entries[index + 1..].iter().any(|later| later.code == *held)
+            })
+            .unwrap_or(0);
+        job.diagnostics.remove(oldest);
+    }
+    job.diagnostics.push(ManagementDiagnostic {
+        code: code.into(),
+        observed_generation: job.generation,
+        recorded_at: at,
+        ledger,
+    });
+}
+
+/// Keeps the code a job was to end with when its ledger ends it instead, once.
+/// A cancellation that follows another recorded reason is not the original one.
+fn keep_end_reason(job: &mut ManagementJobV2, code: &str, at: i64) {
+    let kept = job.diagnostics.iter().any(|one| {
+        one.code == code
+            || (code == "cancelled"
+                && one.code != RECORD_TOO_LARGE_CODE
+                && one.code != LEDGER_MISSING_CODE)
+    });
+    if !kept {
+        push_diagnostic(job, code, at);
+    }
+}
+
+/// The code the job would end with had its ledger balanced, when one is known:
+/// the pending end, else what the observed exit says. A success has none.
+fn original_end_code(
+    job: &ManagementJobV2,
+    observed: &ObservedWorkerExit,
+) -> Result<Option<String>> {
+    if job.error_code.is_some() {
+        return Ok(job.error_code.clone());
+    }
+    let cancelled = job.cancel_requested.then(|| "cancelled".to_owned());
+    Ok(match observed {
+        ObservedWorkerExit::Completed(outcome)
+        | ObservedWorkerExit::BeforeConsumerFailed(outcome)
+        | ObservedWorkerExit::BeforeCommitFailed(outcome) => {
+            let mut ended = job.clone();
+            apply_completed_outcome(&mut ended, outcome)?;
+            ended.error_code
+        }
+        ObservedWorkerExit::Failed(code) => cancelled.or_else(|| Some(code.clone())),
+        ObservedWorkerExit::NeverStarted | ObservedWorkerExit::Restarted => cancelled,
+    })
+}
+
+async fn drain_for_closing(
+    ctx: &Context,
+    mut session: Session,
+    mut job: ManagementJobV2,
+    reason: &str,
+    at: i64,
+) -> Result<(Context, Claimed)> {
+    keep_end_reason(&mut job, reason, at);
+    job.state = ManagementJobState::Draining;
+    session.put(ctx, "job", &job.id, ctx.actor(), &job).await?;
+    session
+        .audit(ctx, "management.job.draining", &job.id)
+        .await?;
+    session.commit().await?;
+    Ok((ctx.clone(), Claimed::Close(Box::new(job))))
+}
+
 /// Private carrier minted only after this dispatcher's real successful claim.
 /// Its Context comes from authentication, never from the persisted request.
 #[derive(Clone)]
@@ -1960,6 +2179,27 @@ impl ManagementOptimizationClaim {
         // Original reserve/begin still decides stopped/root monetary refusals.
         // This guard adds job provenance, never a replacement budget decision.
         Ok(current)
+    }
+
+    /// plan2:D-122: a candidate is staged only on a ledger holding exactly the
+    /// registered calls, judged in the transaction that writes the terminal
+    /// candidate fact. No staging writes a record there yet, so a withheld
+    /// candidate leaves its audit; the job's closing decides how the job ends.
+    pub(crate) async fn check_candidate_ledger(&self, session: &mut Session) -> Result<()> {
+        let record = load_job_record_in_session(&self.caller, session, &self.job.id).await?;
+        if optimization_accounting_or_unknown(&self.caller, session, &record)
+            .await?
+            .is_none()
+        {
+            session
+                .audit(
+                    &self.caller,
+                    "management.optimization.candidate_withheld",
+                    &self.job.id,
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     fn check_stage_scope(&self, fact: &crate::optimization::StageFact) -> Result<()> {
@@ -5404,7 +5644,12 @@ struct OwnedOptimizationCall {
 }
 
 struct OptimizationAccounting {
+    /// Registered calls whose ledger row holds what was registered.
     calls: Vec<OwnedOptimizationCall>,
+    /// Rows of the job's group that no registration accounts for.
+    foreign: Vec<(evo_storage::budget::BudgetCallRecord, Option<Vec<String>>)>,
+    /// Registered calls the ledger does not hold.
+    missing: Vec<(ManagementOptimizationCallRef, Option<Vec<String>>)>,
     terminal: Option<crate::optimization::StageFact>,
     compiled: Vec<crate::optimization::StageFact>,
     historical_compiled: Vec<ManagementOptimizationStageRef>,
@@ -5412,16 +5657,26 @@ struct OptimizationAccounting {
     known_none: bool,
 }
 
+fn ledger_row_open(call: &evo_storage::budget::BudgetCallRecord) -> bool {
+    matches!(
+        call.state,
+        evo_storage::budget::BudgetCallState::Reserved
+            | evo_storage::budget::BudgetCallState::Dispatched
+            | evo_storage::budget::BudgetCallState::Uncertain
+    ) || (call.dispatch_id.is_some() && !call.execution_closed)
+}
+
 impl OptimizationAccounting {
+    /// The ledger rows of the group are exactly the registered calls.
+    fn balanced(&self) -> bool {
+        self.foreign.is_empty() && self.missing.is_empty()
+    }
+    fn rows(&self) -> impl Iterator<Item = &evo_storage::budget::BudgetCallRecord> {
+        let owned = self.calls.iter().map(|owned| &owned.call);
+        owned.chain(self.foreign.iter().map(|(call, _)| call))
+    }
     fn pending(&self) -> bool {
-        self.calls.iter().any(|owned| {
-            matches!(
-                owned.call.state,
-                evo_storage::budget::BudgetCallState::Reserved
-                    | evo_storage::budget::BudgetCallState::Dispatched
-                    | evo_storage::budget::BudgetCallState::Uncertain
-            ) || (owned.call.dispatch_id.is_some() && !owned.call.execution_closed)
-        })
+        self.calls.iter().any(|owned| ledger_row_open(&owned.call))
     }
     fn dispatched(&self) -> bool {
         self.calls
@@ -5449,14 +5704,7 @@ impl OptimizationAccounting {
     fn pending_views(&self) -> Vec<ManagementFeeCallView> {
         self.calls
             .iter()
-            .filter(|owned| {
-                matches!(
-                    owned.call.state,
-                    evo_storage::budget::BudgetCallState::Reserved
-                        | evo_storage::budget::BudgetCallState::Dispatched
-                        | evo_storage::budget::BudgetCallState::Uncertain
-                ) || (owned.call.dispatch_id.is_some() && !owned.call.execution_closed)
-            })
+            .filter(|owned| ledger_row_open(&owned.call))
             .map(|owned| ManagementFeeCallView {
                 billing_scope: owned.call.billing_scope.clone(),
                 call_id: owned.call.call_id.clone(),
@@ -5468,6 +5716,37 @@ impl OptimizationAccounting {
                 execution_closed: owned.call.execution_closed,
             })
             .collect()
+    }
+}
+
+type LedgerRows = BTreeMap<(String, String), evo_storage::budget::BudgetCallRecord>;
+
+/// Every ledger row of one job's dispatch group, keyed by (billing scope, call id).
+async fn optimization_group_rows(
+    ctx: &Context,
+    session: &mut Session,
+    episode: &str,
+) -> Result<LedgerRows> {
+    let mut rows = LedgerRows::new();
+    for scope in session.budget_call_scopes_for_group(ctx, episode).await? {
+        for call in session.budget_calls_for_group(ctx, &scope, episode).await? {
+            rows.insert((call.billing_scope.clone(), call.call_id.clone()), call);
+        }
+    }
+    Ok(rows)
+}
+
+/// A job that registered nothing owns no row of its group.
+fn unregistered_accounting(rows: LedgerRows) -> OptimizationAccounting {
+    OptimizationAccounting {
+        calls: Vec::new(),
+        foreign: rows.into_values().map(|call| (call, None)).collect(),
+        missing: Vec::new(),
+        terminal: None,
+        compiled: Vec::new(),
+        historical_compiled: Vec::new(),
+        historical_terminal: false,
+        known_none: false,
     }
 }
 
@@ -5501,10 +5780,13 @@ async fn optimization_live_accounting_in_session(
         return Ok(None);
     };
     let producer_identity = fingerprint(&(ctx.namespace(), ctx.actor(), &job.id))?;
-    let episode = format!("management-episode-{producer_identity}");
+    let episode = crate::optimization::management_episode_id(&producer_identity);
     let step_request = format!("management-opt-{producer_identity}");
-    let scopes = session.budget_call_scopes_for_group(ctx, &episode).await?;
+    let mut rows = optimization_group_rows(ctx, session, &episode).await?;
     if job.optimization.is_none() {
+        if !rows.is_empty() {
+            return Ok(Some(unregistered_accounting(rows)));
+        }
         // This is the real producer's never-entered phase, not an empty-query
         // assertion: every later step/call must append its reference atomically.
         let before = (job.state == ManagementJobState::Queued
@@ -5518,16 +5800,10 @@ async fn optimization_live_accounting_in_session(
             || (job.state == ManagementJobState::Blocked
                 && job.step == "optimization_backend_unconfigured"
                 && job.error_code.as_deref() == Some("optimization_backend_unconfigured"));
-        return Ok(
-            (before && scopes.is_empty()).then(|| OptimizationAccounting {
-                calls: Vec::new(),
-                terminal: None,
-                compiled: Vec::new(),
-                historical_compiled: Vec::new(),
-                historical_terminal: false,
-                known_none: true,
-            }),
-        );
+        return Ok(before.then(|| OptimizationAccounting {
+            known_none: true,
+            ..unregistered_accounting(rows)
+        }));
     }
     let progress = job.optimization.as_ref().ok_or(Error::Internal)?;
     let control = crate::development::management_control_in_session(
@@ -5624,6 +5900,8 @@ async fn optimization_live_accounting_in_session(
         None
     };
     let mut owned = Vec::new();
+    let mut foreign = Vec::new();
+    let mut missing = Vec::new();
     let mut referenced = BTreeSet::new();
     for reference in &progress.calls {
         if reference.generation == 0
@@ -5636,17 +5914,6 @@ async fn optimization_live_accounting_in_session(
             .root_budget(ctx, &reference.billing_scope)
             .await?
             .ok_or(Error::Budget)?;
-        if root.root_budget_id != reference.root_budget_id
-            || root.root_budget_id != control.root_budget_id
-            || root.billing_scope != control.billing_scope
-        {
-            return Ok(None);
-        }
-        let call = session
-            .budget_call(ctx, &reference.billing_scope, &reference.call_id)
-            .await?
-            .ok_or(Error::NotFound)?;
-        let artifact = call.request_artifact.as_ref().ok_or(Error::NotFound)?;
         let prepared = facts
             .get(&reference.prepared_stage_id)
             .ok_or(Error::NotFound)?;
@@ -5655,90 +5922,129 @@ async fn optimization_live_accounting_in_session(
             .iter()
             .find(|stage| stage.artifact_id == reference.prepared_stage_id)
             .ok_or(Error::NotFound)?;
-        if call.namespace != ctx.namespace()
-            || call.dispatch_group_id != episode
-            || call.actual_input_digest != reference.actual_input_digest
-            || artifact.schema_version != reference.request_schema
-            || artifact.digest != reference.request_digest
-            || hash(artifact.body.as_bytes()) != artifact.digest
-            || producer.generation != reference.generation
+        if producer.generation != reference.generation
             || prepared.kind != crate::optimization::StageFactKind::DispatchPrepared
         {
             return Ok(None);
         }
-        match reference.producer {
-            ManagementOptimizationCallProducer::Model => {
-                let bound: crate::model::ReadBoundModelRequest = serde_json::from_value(
-                    evo_storage::lifecycle::parse_strict_json(&artifact.body)?,
-                )
-                .map_err(|_| Error::Conflict("management_optimization_origin_unknown".into()))?;
-                bound.validate()?;
-                if bound.schema_version != crate::model::CURRENT_BOUND_MODEL_SCHEMA
-                    || !bound.compiler_use.is_current()
-                    || bound.request.namespace != ctx.namespace()
-                    || bound.request.episode_id != episode
-                    || bound.request.request_id != call.call_id
-                    || bound.request.cache_key_digest != call.actual_input_digest
-                    || prepared.request_id != call.call_id
-                    || prepared.input_digest != fingerprint(&bound)?
-                    || fingerprint(&bound.compiler_use.request)? != fingerprint(&request.compiler)?
-                    || fingerprint(&prepared.payload)?
-                        != fingerprint(&serde_json::to_value(&bound).map_err(|_| Error::Internal)?)?
-                {
-                    return Ok(None);
-                }
-            }
-            ManagementOptimizationCallProducer::Development => {
-                let original: crate::optimization::DevelopmentRunRequest =
-                    serde_json::from_value(prepared.payload.clone()).map_err(|_| {
-                        Error::Conflict("management_optimization_origin_unknown".into())
-                    })?;
-                if prepared.request_id != original.request_id
-                    || prepared.input_digest != fingerprint(&original)?
-                {
-                    return Ok(None);
-                }
-                crate::development::verify_management_budget_call(session, ctx, &call, &original)
-                    .await?;
-            }
-        }
-        let budget_ref_id = optimization_budget_ref_id(
-            ctx.namespace(),
-            &reference.billing_scope,
-            &reference.call_id,
-        )?;
-        let budget_ref = session
-            .object_row(ctx, "artifact", &budget_ref_id)
-            .await?
-            .ok_or(Error::NotFound)?;
-        if budget_ref.owner != reference.producer_actor
-            || hash(budget_ref.body.as_bytes()) != reference.budget_ref_digest
-        {
+        let Some(call) = rows.remove(&(reference.billing_scope.clone(), reference.call_id.clone()))
+        else {
+            missing.push((reference.clone(), None));
+            continue;
+        };
+        let artifact = call.request_artifact.as_ref().ok_or(Error::NotFound)?;
+        // A redacted request is judged by its original digest, historically.
+        if artifact.schema_version == REDACTED_SCHEMA {
             return Ok(None);
         }
-        validate_optimization_budget_ref(
-            &budget_ref.body,
-            &budget_ref_id,
-            ctx.namespace(),
-            &reference.billing_scope,
-            &reference.call_id,
-        )?;
-        owned.push(OwnedOptimizationCall {
-            reference: reference.clone(),
-            call,
-        });
-    }
-    let mut actual = BTreeSet::new();
-    for scope in scopes {
-        for call in session
-            .budget_calls_for_group(ctx, &scope, &episode)
-            .await?
+        let mut differs = BTreeSet::new();
+        if root.root_budget_id != reference.root_budget_id
+            || root.root_budget_id != control.root_budget_id
+            || root.billing_scope != control.billing_scope
         {
-            actual.insert((call.billing_scope, call.call_id));
+            differs.insert(ledger_mismatch::ROOT_BUDGET_ID);
+        }
+        if call.namespace != ctx.namespace() {
+            differs.insert(ledger_mismatch::NAMESPACE);
+        }
+        if call.actual_input_digest != reference.actual_input_digest {
+            differs.insert(ledger_mismatch::ACTUAL_INPUT_DIGEST);
+        }
+        if artifact.schema_version != reference.request_schema {
+            differs.insert(ledger_mismatch::REQUEST_SCHEMA);
+        }
+        if artifact.digest != reference.request_digest
+            || hash(artifact.body.as_bytes()) != artifact.digest
+        {
+            differs.insert(ledger_mismatch::REQUEST_DIGEST);
+        }
+        // The prepared fact is compared only with a row that is otherwise the
+        // registered one; another row would differ from it for those reasons.
+        if differs.is_empty() {
+            match reference.producer {
+                ManagementOptimizationCallProducer::Model => {
+                    let bound: crate::model::ReadBoundModelRequest = serde_json::from_value(
+                        evo_storage::lifecycle::parse_strict_json(&artifact.body)?,
+                    )
+                    .map_err(|_| {
+                        Error::Conflict("management_optimization_origin_unknown".into())
+                    })?;
+                    bound.validate()?;
+                    if bound.schema_version != crate::model::CURRENT_BOUND_MODEL_SCHEMA
+                        || !bound.compiler_use.is_current()
+                        || bound.request.namespace != ctx.namespace()
+                        || bound.request.episode_id != episode
+                        || bound.request.request_id != call.call_id
+                        || bound.request.cache_key_digest != call.actual_input_digest
+                        || prepared.request_id != call.call_id
+                        || prepared.input_digest != fingerprint(&bound)?
+                        || fingerprint(&bound.compiler_use.request)?
+                            != fingerprint(&request.compiler)?
+                        || fingerprint(&prepared.payload)?
+                            != fingerprint(
+                                &serde_json::to_value(&bound).map_err(|_| Error::Internal)?,
+                            )?
+                    {
+                        differs.insert(ledger_mismatch::PREPARED_STAGE);
+                    }
+                }
+                ManagementOptimizationCallProducer::Development => {
+                    let original: crate::optimization::DevelopmentRunRequest =
+                        serde_json::from_value(prepared.payload.clone()).map_err(|_| {
+                            Error::Conflict("management_optimization_origin_unknown".into())
+                        })?;
+                    if prepared.request_id != original.request_id
+                        || prepared.input_digest != fingerprint(&original)?
+                    {
+                        return Ok(None);
+                    }
+                    match crate::development::verify_management_budget_call(
+                        session, ctx, &call, &original,
+                    )
+                    .await
+                    {
+                        Ok(()) => {}
+                        Err(Error::Conflict(code))
+                            if code == "management_optimization_origin_unknown" =>
+                        {
+                            differs.insert(ledger_mismatch::PREPARED_STAGE);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+        if !compare_optimization_budget_ref(ctx, session, reference, &mut differs).await? {
+            return Ok(None);
+        }
+        if differs.is_empty() {
+            owned.push(OwnedOptimizationCall {
+                reference: reference.clone(),
+                call,
+            });
+        } else {
+            let differs: Vec<String> = differs.into_iter().map(str::to_owned).collect();
+            foreign.push((call, Some(differs.clone())));
+            missing.push((reference.clone(), Some(differs)));
         }
     }
-    if actual != referenced {
-        return Ok(None);
+    foreign.extend(rows.into_values().map(|call| (call, None)));
+    let compiled = facts
+        .values()
+        .filter(|fact| fact.kind == crate::optimization::StageFactKind::EditCompiled)
+        .cloned()
+        .collect();
+    if !foreign.is_empty() || !missing.is_empty() {
+        return Ok(Some(OptimizationAccounting {
+            calls: owned,
+            foreign,
+            missing,
+            terminal,
+            compiled,
+            historical_compiled: Vec::new(),
+            historical_terminal: false,
+            known_none: false,
+        }));
     }
     // A no-call completion also needs the actual terminal and every attempted
     // model dispatch's original NotDispatched observation. Empty refs are insufficient.
@@ -5789,13 +6095,10 @@ async fn optimization_live_accounting_in_session(
     if owned.is_empty() && !known_none {
         return Ok(None);
     }
-    let compiled = facts
-        .values()
-        .filter(|fact| fact.kind == crate::optimization::StageFactKind::EditCompiled)
-        .cloned()
-        .collect();
     Ok(Some(OptimizationAccounting {
         calls: owned,
+        foreign,
+        missing,
         terminal,
         compiled,
         historical_compiled: Vec::new(),
@@ -5920,6 +6223,47 @@ fn validate_optimization_budget_ref(
     Ok(())
 }
 
+/// Adds what differs in the call's budget reference to `differs`. `false` when
+/// the reference was redacted, which proves neither way.
+async fn compare_optimization_budget_ref(
+    ctx: &Context,
+    session: &mut Session,
+    reference: &ManagementOptimizationCallRef,
+    differs: &mut BTreeSet<&'static str>,
+) -> Result<bool> {
+    let id = optimization_budget_ref_id(
+        ctx.namespace(),
+        &reference.billing_scope,
+        &reference.call_id,
+    )?;
+    let row = session
+        .object_row(ctx, "artifact", &id)
+        .await?
+        .ok_or(Error::NotFound)?;
+    let owner = row.owner != reference.producer_actor;
+    let digest = hash(row.body.as_bytes()) != reference.budget_ref_digest;
+    if owner || digest {
+        if is_redacted(&evo_storage::lifecycle::parse_strict_json(&row.body)?) {
+            return Ok(false);
+        }
+        if owner {
+            differs.insert(ledger_mismatch::BUDGET_REF_OWNER);
+        }
+        if digest {
+            differs.insert(ledger_mismatch::BUDGET_REF_DIGEST);
+        }
+        return Ok(true);
+    }
+    validate_optimization_budget_ref(
+        &row.body,
+        &id,
+        ctx.namespace(),
+        &reference.billing_scope,
+        &reference.call_id,
+    )?;
+    Ok(true)
+}
+
 // Exactly lifecycle's existing object redaction, with its original raw TEXT
 // digest. These checks authorize historical reads only, never a new source use.
 fn optimization_object_redaction_matches(
@@ -6028,7 +6372,10 @@ async fn optimization_historical_accounting_in_session(
         return Ok(None);
     }
     let Some(progress) = &job.optimization else {
-        return Ok(None);
+        let producer = fingerprint(&(ctx.namespace(), ctx.actor(), &job.id))?;
+        let episode = crate::optimization::management_episode_id(&producer);
+        let rows = optimization_group_rows(ctx, session, &episode).await?;
+        return Ok((!rows.is_empty()).then(|| unregistered_accounting(rows)));
     };
     if progress.private_input_digest.is_empty() || progress.journal_actor.is_empty() {
         return Ok(None);
@@ -6065,7 +6412,7 @@ async fn optimization_historical_accounting_in_session(
         }
     }
     let producer = fingerprint(&(ctx.namespace(), ctx.actor(), &job.id))?;
-    let episode = format!("management-episode-{producer}");
+    let episode = crate::optimization::management_episode_id(&producer);
     let step_request = format!("management-opt-{producer}");
     let mut facts = std::collections::BTreeMap::new();
     let mut step = None;
@@ -6132,7 +6479,10 @@ async fn optimization_historical_accounting_in_session(
             _ => return Ok(None),
         }
     }
+    let mut rows = optimization_group_rows(ctx, session, &episode).await?;
     let mut owned = Vec::new();
+    let mut foreign = Vec::new();
+    let mut missing = Vec::new();
     let mut referenced = BTreeSet::new();
     for reference in &progress.calls {
         if reference.generation == 0
@@ -6154,6 +6504,13 @@ async fn optimization_historical_accounting_in_session(
             .root_budget(ctx, &reference.billing_scope)
             .await?
             .ok_or(Error::Budget)?;
+        let Some(call) = rows.remove(&(reference.billing_scope.clone(), reference.call_id.clone()))
+        else {
+            missing.push((reference.clone(), None));
+            continue;
+        };
+        let artifact = call.request_artifact.as_ref().ok_or(Error::NotFound)?;
+        let mut differs = BTreeSet::new();
         if root.root_budget_id != reference.root_budget_id
             || root.billing_scope != reference.billing_scope
             || (root.authorizing_namespace != ctx.namespace()
@@ -6162,65 +6519,51 @@ async fn optimization_historical_accounting_in_session(
                     .iter()
                     .any(|ns| ns == ctx.namespace()))
         {
+            differs.insert(ledger_mismatch::ROOT_BUDGET_ID);
+        }
+        if call.namespace != ctx.namespace() {
+            differs.insert(ledger_mismatch::NAMESPACE);
+        }
+        if call.actual_input_digest != reference.actual_input_digest {
+            differs.insert(ledger_mismatch::ACTUAL_INPUT_DIGEST);
+        }
+        if !optimization_request_history_matches(artifact, reference)? {
+            differs.insert(
+                if artifact.schema_version != reference.request_schema
+                    && artifact.schema_version != REDACTED_SCHEMA
+                {
+                    ledger_mismatch::REQUEST_SCHEMA
+                } else {
+                    ledger_mismatch::REQUEST_DIGEST
+                },
+            );
+        }
+        if !compare_optimization_budget_ref(ctx, session, reference, &mut differs).await? {
             return Ok(None);
         }
-        let call = session
-            .budget_call(ctx, &reference.billing_scope, &reference.call_id)
-            .await?
-            .ok_or(Error::NotFound)?;
-        if call.namespace != ctx.namespace()
-            || call.call_id != reference.call_id
-            || call.billing_scope != reference.billing_scope
-            || call.dispatch_group_id != episode
-            || call.actual_input_digest != reference.actual_input_digest
-            || call.lease_token != reference.lease_token
-            || call.lease_epoch != reference.lease_epoch
-        {
-            return Ok(None);
-        }
-        if !optimization_request_history_matches(
-            call.request_artifact.as_ref().ok_or(Error::NotFound)?,
-            reference,
-        )? {
-            return Ok(None);
-        }
-        let budget_ref_id = optimization_budget_ref_id(
-            ctx.namespace(),
-            &reference.billing_scope,
-            &reference.call_id,
-        )?;
-        let budget_ref = session
-            .object_row(ctx, "artifact", &budget_ref_id)
-            .await?
-            .ok_or(Error::NotFound)?;
-        if budget_ref.owner != reference.producer_actor
-            || hash(budget_ref.body.as_bytes()) != reference.budget_ref_digest
-        {
-            return Ok(None);
-        }
-        validate_optimization_budget_ref(
-            &budget_ref.body,
-            &budget_ref_id,
-            ctx.namespace(),
-            &reference.billing_scope,
-            &reference.call_id,
-        )?;
-        owned.push(OwnedOptimizationCall {
-            reference: reference.clone(),
-            call,
-        });
-    }
-    let mut actual = BTreeSet::new();
-    for scope in session.budget_call_scopes_for_group(ctx, &episode).await? {
-        for call in session
-            .budget_calls_for_group(ctx, &scope, &episode)
-            .await?
-        {
-            actual.insert((call.billing_scope, call.call_id));
+        if differs.is_empty() {
+            owned.push(OwnedOptimizationCall {
+                reference: reference.clone(),
+                call,
+            });
+        } else {
+            let differs: Vec<String> = differs.into_iter().map(str::to_owned).collect();
+            foreign.push((call, Some(differs.clone())));
+            missing.push((reference.clone(), Some(differs)));
         }
     }
-    if actual != referenced {
-        return Ok(None);
+    foreign.extend(rows.into_values().map(|call| (call, None)));
+    if !foreign.is_empty() || !missing.is_empty() {
+        return Ok(Some(OptimizationAccounting {
+            calls: owned,
+            foreign,
+            missing,
+            terminal: None,
+            compiled: Vec::new(),
+            historical_compiled: compiled_refs,
+            historical_terminal: completed.is_some(),
+            known_none: false,
+        }));
     }
     // Exact immutable observational refs, recorded by the real journal in its
     // producer transaction, prove every attempted dispatch never entered I/O.
@@ -6245,6 +6588,8 @@ async fn optimization_historical_accounting_in_session(
     }
     Ok(Some(OptimizationAccounting {
         calls: owned,
+        foreign,
+        missing,
         terminal: None,
         compiled: Vec::new(),
         historical_compiled: compiled_refs,
@@ -6298,7 +6643,18 @@ fn optimization_accounting_progress(
     Ok(ConsumerProgress::NotCommitted)
 }
 
+/// The account of a job whose ledger holds exactly its registered calls; an
+/// unbalanced ledger reports no account, like one that cannot be read.
 async fn optimization_accounting_or_unknown(
+    ctx: &Context,
+    session: &mut Session,
+    record: &VersionedManagementJob,
+) -> Result<Option<OptimizationAccounting>> {
+    let facts = optimization_ledger_or_unknown(ctx, session, record).await?;
+    Ok(facts.filter(OptimizationAccounting::balanced))
+}
+
+async fn optimization_ledger_or_unknown(
     ctx: &Context,
     session: &mut Session,
     record: &VersionedManagementJob,
@@ -7314,7 +7670,7 @@ impl ManagementDispatcher {
         let mut session = self.store.session().await?;
         let record = load_job_record_in_session(ctx, &mut session, job_id).await?;
         let requested = record.cancel_requested();
-        let facts = optimization_accounting_or_unknown(ctx, &mut session, &record).await?;
+        let facts = optimization_ledger_or_unknown(ctx, &mut session, &record).await?;
         session.commit().await?;
         let Some(facts) = facts else { return Ok(()) };
         for owned in facts.calls {
@@ -7585,6 +7941,12 @@ impl ManagementDispatcher {
             // This entry owns a real exit/startup witness. Budget work happens
             // outside the subsequent management writer transaction.
             self.optimization_budget_actions(ctx, &claimed.id).await?;
+            if let Some(state) = self
+                .close_unbalanced_optimization(ctx, claimed, observed)
+                .await?
+            {
+                return Ok(state);
+            }
         }
         if claimed.operation == "export.complete"
             && !matches!(
@@ -7817,15 +8179,7 @@ impl ManagementDispatcher {
                             last.code == *code && last.observed_generation == current.generation
                         })
                     {
-                        if current.diagnostics.len() >= 32 {
-                            current.diagnostics.remove(0);
-                        }
-                        current.diagnostics.push(ManagementDiagnostic {
-                            code: code.clone(),
-                            observed_generation: current.generation,
-                            recorded_at: _at,
-                            ledger: None,
-                        });
+                        push_diagnostic(&mut current, code, _at);
                     }
                 }
                 ConsumerProgress::Committed(mut outcome) => {
@@ -7919,6 +8273,252 @@ impl ManagementDispatcher {
     }
 }
 
+impl ManagementDispatcher {
+    /// Ends an optimization job whose ledger rows are not its registered calls
+    /// (plan2:D-122). `None` when the ledger is balanced or cannot be read. The
+    /// releases, the root stop, the audit and the terminal are one transaction.
+    async fn close_unbalanced_optimization(
+        &self,
+        ctx: &Context,
+        claimed: &ManagementJobV2,
+        observed: &ObservedWorkerExit,
+    ) -> Result<Option<ManagementJobState>> {
+        let mut session = self.store.session().await?;
+        let record = load_job_record_in_session(ctx, &mut session, &claimed.id).await?;
+        if is_terminal(record.identity().state) {
+            let state = record.identity().state;
+            session.commit().await?;
+            return Ok(Some(state));
+        }
+        let facts = optimization_ledger_or_unknown(ctx, &mut session, &record).await?;
+        let Some(mut facts) = facts.filter(|facts| !facts.balanced()) else {
+            session.commit().await?;
+            return Ok(None);
+        };
+        let mut current = record.into_unfinished_v2()?;
+        if !same_claim_fields(&current, claimed) {
+            return Err(Error::Conflict("management job lease fence changed".into()));
+        }
+        let before = fingerprint(&current)?;
+        let at = now()?;
+        // Reconciliation takes no Reserved row, so one that was never
+        // dispatched is released once its lease has run out.
+        for (call, _) in &mut facts.foreign {
+            if call.state != evo_storage::budget::BudgetCallState::Reserved
+                || call.dispatch_id.is_some()
+                || at <= call.lease_until
+            {
+                continue;
+            }
+            let fence = evo_storage::budget::BudgetCallFence {
+                billing_scope: call.billing_scope.clone(),
+                call_id: call.call_id.clone(),
+                actual_input_digest: call.actual_input_digest.clone(),
+                lease_token: call.lease_token.clone(),
+                lease_epoch: call.lease_epoch,
+                now: at,
+            };
+            *call = session
+                .release_undispatched_budget_call(ctx, &fence, "management_job_stopped")
+                .await?;
+        }
+        if current.cancel_requested {
+            let effect = !facts.compiled.is_empty()
+                || !facts.historical_compiled.is_empty()
+                || facts.rows().any(|call| call.dispatch_id.is_some());
+            if effect {
+                current.cancel_arrival = Some(ManagementCancelArrival::AfterSideEffect);
+            } else {
+                current
+                    .cancel_arrival
+                    .get_or_insert(ManagementCancelArrival::BeforeSideEffect);
+            }
+        }
+        // In the same write that drains or ends the job for its ledger.
+        if let Some(code) = original_end_code(&current, observed)? {
+            keep_end_reason(&mut current, &code, at);
+        }
+        if facts.rows().any(ledger_row_open) {
+            current.state = ManagementJobState::Draining;
+            if fingerprint(&current)? != before {
+                session
+                    .put(ctx, "job", &current.id, ctx.actor(), &current)
+                    .await?;
+                session
+                    .audit(ctx, "management.job.draining", &current.id)
+                    .await?;
+            }
+            session.commit().await?;
+            return Ok(Some(ManagementJobState::Draining));
+        }
+
+        facts.foreign.sort_by(|(a, _), (b, _)| {
+            (&a.billing_scope, &a.call_id).cmp(&(&b.billing_scope, &b.call_id))
+        });
+        facts.missing.sort_by(|(a, _), (b, _)| {
+            (&a.billing_scope, &a.call_id).cmp(&(&b.billing_scope, &b.call_id))
+        });
+        let foreign_calls: Vec<_> = facts
+            .foreign
+            .into_iter()
+            .map(|(call, mismatch)| ManagementForeignLedgerCall {
+                billing_scope: call.billing_scope,
+                call_id: call.call_id,
+                state: call.state,
+                reserved_micros: call.reserved_micros,
+                actual_cost_micros: call.actual_cost_micros,
+                mismatch,
+            })
+            .collect();
+        let mut missing_calls = Vec::new();
+        let mut roots = BTreeSet::new();
+        for (reference, mismatch) in facts.missing {
+            let last_event = session
+                .last_budget_call_event(ctx, &reference.billing_scope, &reference.call_id)
+                .await?
+                .map(ledger_call_event)
+                .transpose()?;
+            roots.insert(reference.billing_scope.clone());
+            missing_calls.push(ManagementMissingLedgerCall {
+                billing_scope: reference.billing_scope,
+                call_id: reference.call_id,
+                root_budget_id: reference.root_budget_id,
+                request_digest: reference.request_digest,
+                producer: reference.producer,
+                amount: ManagementLedgerAmount::Unknown,
+                last_event,
+                mismatch,
+            });
+        }
+        let code = if missing_calls.is_empty() {
+            FOREIGN_LEDGER_CODE
+        } else {
+            LEDGER_MISSING_CODE
+        };
+        let limit_bytes = u64::try_from(self.record_limit).map_err(|_| Error::Internal)?;
+        let ledger = ledger_summary(&foreign_calls, &missing_calls, limit_bytes)?;
+        let mut terminal = current.clone();
+        terminal.state = ManagementJobState::Blocked;
+        terminal.step = "optimization_ledger_unbalanced".into();
+        terminal.result = Some(ManagementResultV2::Optimization(
+            ManagementOptimizationResultV2::OptimizationLedgerUnbalanced {
+                foreign_calls,
+                missing_calls,
+            },
+        ));
+        terminal.error_code = Some(code.into());
+        terminal.pending_terminal_state = None;
+        terminal.lease_token = None;
+        terminal.lease_until = 0;
+        let fits = serde_json::to_string(&terminal)
+            .map_err(|_| Error::Internal)?
+            .len()
+            <= self.record_limit;
+        // A missing call that could not be written down is remembered apart
+        // from the overflow, which foreign rows alone may have raised first.
+        let missing_audited = current
+            .diagnostics
+            .iter()
+            .any(|one| one.code == LEDGER_MISSING_CODE);
+        // The lists may not fit, but a missing call still stops its root.
+        for scope in &roots {
+            session
+                .stop_root_budget(ctx, scope, LEDGER_MISSING_CODE, at)
+                .await?;
+        }
+        let audit = format!("management.optimization.{code}");
+        if fits {
+            if !(missing_audited && code == LEDGER_MISSING_CODE) {
+                session.audit(ctx, &audit, &terminal.id).await?;
+            }
+            session
+                .put(ctx, "job", &terminal.id, ctx.actor(), &terminal)
+                .await?;
+            session
+                .audit(ctx, "management.job.finish", &terminal.id)
+                .await?;
+            session.commit().await?;
+            return Ok(Some(ManagementJobState::Blocked));
+        }
+        current.state = ManagementJobState::Draining;
+        let mut raised = Vec::new();
+        if code == LEDGER_MISSING_CODE && !missing_audited {
+            session.audit(ctx, &audit, &current.id).await?;
+            raised.push((LEDGER_MISSING_CODE, None));
+        }
+        // One entry holds the lists' summary and follows them as they change.
+        match current
+            .diagnostics
+            .iter_mut()
+            .find(|one| one.code == RECORD_TOO_LARGE_CODE)
+        {
+            Some(held) if held.ledger.as_ref() == Some(&ledger) => {}
+            Some(held) => {
+                held.observed_generation = current.generation;
+                held.recorded_at = at;
+                held.ledger = Some(ledger);
+            }
+            None => raised.push((RECORD_TOO_LARGE_CODE, Some(ledger))),
+        }
+        for (code, ledger) in raised {
+            push_ledger_diagnostic(&mut current, code, at, ledger);
+        }
+        if fingerprint(&current)? != before {
+            session
+                .put(ctx, "job", &current.id, ctx.actor(), &current)
+                .await?;
+            session
+                .audit(ctx, "management.job.draining", &current.id)
+                .await?;
+        }
+        session.commit().await?;
+        Ok(Some(ManagementJobState::Draining))
+    }
+}
+
+/// What is kept of two call lists that do not fit: how long each is, and the
+/// size and digest of their canonical JSON.
+fn ledger_summary(
+    foreign_calls: &[ManagementForeignLedgerCall],
+    missing_calls: &[ManagementMissingLedgerCall],
+    limit_bytes: u64,
+) -> Result<ManagementDiagnosticLedger> {
+    // A `Value` object keeps its keys sorted, at every depth.
+    let lists = serde_json::json!({
+        "foreign_calls": foreign_calls,
+        "missing_calls": missing_calls,
+    });
+    let bytes = serde_json::to_vec(&lists).map_err(|_| Error::Internal)?;
+    let count = |len: usize| u64::try_from(len).map_err(|_| Error::Internal);
+    Ok(ManagementDiagnosticLedger {
+        foreign_calls: count(foreign_calls.len())?,
+        missing_calls: count(missing_calls.len())?,
+        list_bytes: count(bytes.len())?,
+        list_sha256: hash(&bytes),
+        limit_bytes,
+        terminal_list: false,
+    })
+}
+
+/// The kind and, where the event records one, the amount of a ledger event.
+fn ledger_call_event(
+    event: evo_storage::budget::RootBudgetLedgerEvent,
+) -> Result<ManagementLedgerCallEvent> {
+    let details: Value = serde_json::from_str(&event.details).map_err(|_| Error::Internal)?;
+    let amount_micros = [
+        "amount_micros",
+        "raw_amount_micros",
+        "reserved_micros",
+        "released_micros",
+    ]
+    .iter()
+    .find_map(|key| details.get(key).and_then(Value::as_i64));
+    Ok(ManagementLedgerCallEvent {
+        kind: event.event_kind,
+        amount_micros,
+    })
+}
+
 async fn cancel_job_atomic(
     ctx: &Context,
     store: &Store,
@@ -7991,7 +8591,10 @@ async fn cancel_job_atomic(
         && job.lease_token.is_none()
         && job.result.is_none();
     job.cancel_requested = true;
-    if never_claimed {
+    if never_claimed && job_group_holds_rows(ctx, &mut session, &job).await? {
+        keep_end_reason(&mut job, "cancelled", _at);
+        job.state = ManagementJobState::Draining;
+    } else if never_claimed {
         job.state = ManagementJobState::Cancelled;
         job.step = "cancelled_before_claim".into();
         job.error_code = Some("cancelled".into());
@@ -9594,6 +10197,164 @@ mod tests {
         match record {
             VersionedManagementJob::V2(job) => job,
             VersionedManagementJob::V1(_) => panic!("expected the current test job wire"),
+        }
+    }
+
+    #[test]
+    fn ledger_summary_matches_a_vector_computed_outside_the_engine() {
+        use evo_storage::budget::BudgetCallState;
+        let foreign = |id: &str, state, reserved, actual, mismatch: Option<&str>| {
+            ManagementForeignLedgerCall {
+                billing_scope: "shop-scope".into(),
+                call_id: id.into(),
+                state,
+                reserved_micros: reserved,
+                actual_cost_micros: actual,
+                mismatch: mismatch.map(|name| vec![name.to_owned()]),
+            }
+        };
+        let summary = ledger_summary(
+            &[
+                foreign("stray-row-1", BudgetCallState::Finalized, 7, Some(3), None),
+                foreign(
+                    "stray-row-2",
+                    BudgetCallState::Cancelled,
+                    5,
+                    None,
+                    Some("request_digest"),
+                ),
+            ],
+            &[ManagementMissingLedgerCall {
+                billing_scope: "shop-scope".into(),
+                call_id: "lost-row-é".into(),
+                root_budget_id: "shop-root".into(),
+                request_digest: "abc123".into(),
+                producer: evo_storage::ManagementOptimizationCallProducer::Development,
+                amount: ManagementLedgerAmount::Unknown,
+                last_event: Some(ManagementLedgerCallEvent {
+                    kind: "call_reserved".into(),
+                    amount_micros: Some(9),
+                }),
+                mismatch: None,
+            }],
+            64,
+        )
+        .unwrap();
+        assert_eq!((summary.foreign_calls, summary.missing_calls), (2, 1));
+        assert_eq!(summary.list_bytes, 516);
+        assert_eq!(
+            summary.list_sha256,
+            "d213b0ca5b4123006a635207b94a3ec115a7dbd26cddd77594908dd5964d31ff"
+        );
+    }
+
+    fn diagnostic_job(operation: &str) -> ManagementJobV2 {
+        let mut job = ag129_unit_job(ManagementJobState::Running);
+        job.operation = operation.into();
+        job.diagnostics.clear();
+        job
+    }
+
+    #[test]
+    fn a_full_record_keeps_the_latest_of_each_protected_code() {
+        let mut job = diagnostic_job("optimization.step");
+        for at in 0..32 {
+            push_diagnostic(&mut job, "noise", at);
+        }
+        keep_end_reason(&mut job, "keep_incumbent_not_improved", 100);
+        push_diagnostic(&mut job, LEDGER_MISSING_CODE, 101);
+        push_diagnostic(&mut job, RECORD_TOO_LARGE_CODE, 102);
+        for at in 200..300 {
+            push_diagnostic(&mut job, "noise", at);
+        }
+        assert_eq!(job.diagnostics.len(), 32);
+        let held = |code: &str| {
+            job.diagnostics
+                .iter()
+                .filter(|one| one.code == code)
+                .map(|one| one.recorded_at)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(held("keep_incumbent_not_improved"), [100]);
+        assert_eq!(held(LEDGER_MISSING_CODE), [101]);
+        assert_eq!(held(RECORD_TOO_LARGE_CODE), [102]);
+        assert_eq!(job.diagnostics.last().unwrap().recorded_at, 299);
+
+        // Only the latest entry of a protected code is held.
+        let mut job = diagnostic_job("optimization.step");
+        for at in 0..100 {
+            push_diagnostic(&mut job, "conflict", at);
+        }
+        let times: Vec<i64> = job.diagnostics.iter().map(|one| one.recorded_at).collect();
+        assert_eq!(times, (68..100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_ending_reason_is_kept_once_and_a_later_cancel_does_not_add_one() {
+        let mut job = diagnostic_job("optimization.step");
+        keep_end_reason(&mut job, "not_found", 1);
+        keep_end_reason(&mut job, "not_found", 2);
+        keep_end_reason(&mut job, "cancelled", 3);
+        let codes: Vec<&str> = job
+            .diagnostics
+            .iter()
+            .map(|one| one.code.as_str())
+            .collect();
+        assert_eq!(codes, ["not_found"]);
+    }
+
+    #[test]
+    fn the_original_end_is_the_pending_code_else_the_observed_exit() {
+        let mut job = diagnostic_job("optimization.step");
+        let code = |job: &ManagementJobV2, observed| original_end_code(job, &observed).unwrap();
+        assert_eq!(code(&job, ObservedWorkerExit::Restarted), None);
+        assert_eq!(
+            code(&job, ObservedWorkerExit::Failed("not_found".into())),
+            Some("not_found".into())
+        );
+        job.error_code = Some("no_edit_suggestions".into());
+        assert_eq!(
+            code(&job, ObservedWorkerExit::Restarted),
+            Some("no_edit_suggestions".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn diagnostics_of_other_operations_carry_no_ledger_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("plain.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
+        for operation in ["experiment.register", "evaluation.start"] {
+            let mut job = diagnostic_job(operation);
+            job.request_key = "plain".into();
+            job.id = stable_id("management-job", &admin, operation, "plain");
+            job.private_input_ref = stable_id("management-input", &admin, operation, "plain");
+            job.owner_actor = admin.actor().into();
+            job.owner_role = Role::Admin;
+            let mut session = store.session().await.unwrap();
+            session
+                .put(&admin, "job", &job.id, admin.actor(), &job)
+                .await
+                .unwrap();
+            session.commit().await.unwrap();
+            dispatcher
+                .record_background_error(&job.id, &Error::Conflict("stale fence".into()))
+                .await
+                .unwrap();
+            let mut session = store.session().await.unwrap();
+            let row = session
+                .object_row(&admin, "job", &job.id)
+                .await
+                .unwrap()
+                .unwrap();
+            session.commit().await.unwrap();
+            let body: Value = serde_json::from_str(&row.body).unwrap();
+            let diagnostics = body["diagnostics"].as_array().unwrap();
+            assert_eq!(diagnostics.len(), 1, "{operation}");
+            assert!(diagnostics[0].get("ledger").is_none(), "{operation}");
         }
     }
 

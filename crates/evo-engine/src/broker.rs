@@ -267,6 +267,7 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         namespace: &str,
         request: crate::model::FormalTaskRequest,
     ) -> Result<crate::streaming_evaluator::ExecutionReceiptV2> {
+        crate::optimization::refuse_job_group(&request.task.ticket_id)?;
         let ctx = self.broker_context(namespace)?;
         let capability = self.transport.formal_capability().ok_or(Error::Forbidden)?;
         let now = self.now()?;
@@ -945,6 +946,7 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
         if self.transport.formal_capability().is_some() {
             return Err(Error::Forbidden);
         }
+        crate::optimization::refuse_job_group(&request.episode_id)?;
         if let Err(error) = request.validate() {
             return Ok(ModelResponse::Rejected {
                 request_id: request.request_id,
@@ -1205,6 +1207,9 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
     ) -> Result<ModelResponse> {
         bound.validate()?;
         let request = bound.request.clone();
+        if management.is_none() {
+            crate::optimization::refuse_job_group(&request.episode_id)?;
+        }
         let ctx = self.broker_context(&request.namespace)?;
         let now = self.now()?;
         let lease_until = now
