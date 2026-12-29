@@ -45,6 +45,7 @@ pub mod service;
 pub mod service_registration;
 pub mod stage_router;
 pub mod startup_gate;
+pub mod step_control;
 pub mod streaming_evaluator;
 pub mod trace_export;
 pub mod zip_reader;
