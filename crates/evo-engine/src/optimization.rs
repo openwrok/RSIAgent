@@ -2120,7 +2120,12 @@ impl StoreOptimizationJournal {
                 }
             }
             if fact.kind == StageFactKind::TerminalCandidate {
-                Box::pin(claim.check_candidate_ledger(&mut session)).await?;
+                match Box::pin(claim.check_candidate_ledger(&mut session)).await? {
+                    crate::dispatch::CandidateLedger::Equal => {}
+                    // Nothing stages a candidate yet, so withholding one writes
+                    // no record here.
+                    crate::dispatch::CandidateLedger::DoNotStage => {}
+                }
             }
         }
         if session

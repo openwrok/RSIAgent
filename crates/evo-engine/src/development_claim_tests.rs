@@ -5,8 +5,8 @@ use crate::development::{
     RegisteredDevelopmentRunner, RegisteredPureFunctionProfileV1, RegisteredTargetInputV1,
     register_development_control, registered_runner_digest, verify_management_budget_call,
 };
-use crate::dispatch::OptimizationStepManagementRequest;
 use crate::dispatch::claim_fixture::{ClaimedJob, claimed_job, root_bundle};
+use crate::dispatch::{CandidateLedger, OptimizationStepManagementRequest};
 use crate::evidence::{StoredRunRecord, StoredTraceAuthority, store_trace_authority};
 use crate::optimization::{OptimizationJournal, StageDependency, StoreOptimizationJournal};
 use crate::streaming_evaluator::{FixedGraderMethod, FixedGraderSpec};
@@ -682,22 +682,38 @@ async fn a_candidate_is_withheld_from_a_ledger_that_is_not_the_jobs() {
                     .unwrap();
             evo_storage::sqlx::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM audit WHERE json_extract(payload,'$.operation')=
-                 'management.optimization.candidate_withheld'",
+                 'management.optimization.candidate_ledger_unequal'",
             )
             .fetch_one(&pool)
             .await
             .unwrap()
         }
     };
+    // Facts the journal of another actor wrote: the account cannot be read,
+    // which stages nothing either.
+    let mut session = world.store.session().await.unwrap();
+    assert_eq!(
+        world
+            .job
+            .claim
+            .check_candidate_ledger(&mut session)
+            .await
+            .unwrap(),
+        CandidateLedger::DoNotStage
+    );
+    drop(session);
     // A job that has registered nothing, over an empty group: equal.
     world.job.forget_progress(&world.store).await;
     let mut session = world.store.session().await.unwrap();
-    world
-        .job
-        .claim
-        .check_candidate_ledger(&mut session)
-        .await
-        .unwrap();
+    assert_eq!(
+        world
+            .job
+            .claim
+            .check_candidate_ledger(&mut session)
+            .await
+            .unwrap(),
+        CandidateLedger::Equal
+    );
     session.commit().await.unwrap();
     assert_eq!(withheld(&world).await, 0);
 
@@ -721,14 +737,91 @@ async fn a_candidate_is_withheld_from_a_ledger_that_is_not_the_jobs() {
         .await
         .unwrap();
     let mut session = world.store.session().await.unwrap();
-    world
-        .job
-        .claim
-        .check_candidate_ledger(&mut session)
-        .await
-        .unwrap();
+    assert_eq!(
+        world
+            .job
+            .claim
+            .check_candidate_ledger(&mut session)
+            .await
+            .unwrap(),
+        CandidateLedger::DoNotStage
+    );
     session.commit().await.unwrap();
     assert_eq!(withheld(&world).await, 1);
+}
+
+/// The journal is where a candidate reaches the ledger check, in the
+/// transaction that writes its terminal fact.
+#[tokio::test]
+async fn a_terminal_candidate_written_by_the_journal_is_checked_against_the_ledger() {
+    let world = World::new(Evaluator::Registered).await;
+    let proposer = Context::new(NS, "optimizer", Role::Worker).unwrap();
+    let journal =
+        StoreOptimizationJournal::new(world.store.clone(), proposer, "optimizer").unwrap();
+    let fact = |kind: StageFactKind| {
+        StageFact {
+            schema_version: OPTIMIZATION_STAGE_FACT_SCHEMA.into(),
+            artifact_id: String::new(),
+            namespace: NS.into(),
+            episode_id: world.request.episode_id.clone(),
+            step: world.request.step,
+            attempt: world.request.attempt,
+            stage: OptimizationJournalStage::Development,
+            kind,
+            request_id: "claim-model".into(),
+            input_digest: hash(b"claim-step-input"),
+            output_digest: None,
+            dependencies: vec![],
+            payload: serde_json::json!({}),
+        }
+        .seal()
+        .unwrap()
+    };
+    let prepared = fact(StageFactKind::StepPrepared);
+    let prepared_id = prepared.artifact_id.clone();
+    journal.commit(prepared).await.unwrap();
+    world.job.own_stage(&world.store, &prepared_id).await;
+    let mut session = world.store.session().await.unwrap();
+    session
+        .reserve_budget_call_with_stage_plan_typed(
+            &world.executor,
+            &BudgetCallReservation {
+                billing_scope: SCOPE.into(),
+                call_id: "not-the-jobs".into(),
+                dispatch_group_id: world.job.episode(),
+                stage: BudgetStage::Reflection,
+                actual_input_digest: hash(b"foreign"),
+                request_artifact: None,
+                max_cost_micros: 1,
+                lease_token: "foreign-lease".into(),
+                lease_until: 700,
+                now: 100,
+            },
+            &[],
+            &StagePlanAttribution::Control(StagePlanControlSelector {
+                control_kind: CONTROL_KIND.into(),
+                namespace: NS.into(),
+                control_id: "claim-control".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    session.commit().await.unwrap();
+    let candidate = fact(StageFactKind::TerminalCandidate);
+    let candidate_id = candidate.artifact_id.clone();
+    journal
+        .for_management(world.job.claim.clone())
+        .commit(candidate)
+        .await
+        .unwrap();
+    let rows = written(&world).await;
+    let unequal = rows
+        .iter()
+        .filter(|row| row.contains("management.optimization.candidate_ledger_unequal"))
+        .count();
+    assert_eq!(unequal, 1);
+    assert!(rows.iter().any(|row| row.contains(&candidate_id)));
 }
 
 /// Every row of the database, to show that a refusal wrote nothing.

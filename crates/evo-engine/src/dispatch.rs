@@ -2185,6 +2185,14 @@ pub(crate) struct ManagementOptimizationClaim {
     control: WorkerControl,
 }
 
+/// Whether a terminal candidate may be staged on its job's ledger.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CandidateLedger {
+    Equal,
+    DoNotStage,
+}
+
 pub(crate) enum ManagementOptimizationCallSource<'a> {
     Model(&'a crate::model::ReadBoundModelRequest),
     Development(&'a crate::optimization::DevelopmentRunRequest),
@@ -2216,23 +2224,28 @@ impl ManagementOptimizationClaim {
 
     /// plan2:D-122: a candidate is staged only on a ledger holding exactly the
     /// registered calls, judged in the transaction that writes the terminal
-    /// candidate fact. No staging writes a record there yet, so a withheld
-    /// candidate leaves its audit; the job's closing decides how the job ends.
-    pub(crate) async fn check_candidate_ledger(&self, session: &mut Session) -> Result<()> {
+    /// candidate fact. An account that cannot be read stages nothing either.
+    /// An unequal ledger leaves its audit; the job's closing decides how the
+    /// job ends.
+    pub(crate) async fn check_candidate_ledger(
+        &self,
+        session: &mut Session,
+    ) -> Result<CandidateLedger> {
         let record = load_job_record_in_session(&self.caller, session, &self.job.id).await?;
         if optimization_accounting_or_unknown(&self.caller, session, &record)
             .await?
-            .is_none()
+            .is_some()
         {
-            session
-                .audit(
-                    &self.caller,
-                    "management.optimization.candidate_withheld",
-                    &self.job.id,
-                )
-                .await?;
+            return Ok(CandidateLedger::Equal);
         }
-        Ok(())
+        session
+            .audit(
+                &self.caller,
+                "management.optimization.candidate_ledger_unequal",
+                &self.job.id,
+            )
+            .await?;
+        Ok(CandidateLedger::DoNotStage)
     }
 
     fn check_stage_scope(&self, fact: &crate::optimization::StageFact) -> Result<()> {
