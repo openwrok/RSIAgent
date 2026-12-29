@@ -410,6 +410,21 @@ reason = "content of model_routing_policies table rows and preimage of the polic
 anchor = "plan2:AM-29"
 
 [[not_a_format_added]]
+name = "rsia.model_service_registration.v1"
+reason = "content of model_service_registrations table rows and preimage of the registration digest, not an object node; the migration guard and the time column registration cover the table"
+anchor = "plan2:AM-38"
+
+[[not_a_format_added]]
+name = "rsia.routed_model_identity.v1"
+reason = "preimage of the model digest inside a service registration; nothing stores it"
+anchor = "plan2:RV-134"
+
+[[not_a_format_added]]
+name = "rsia.single_service_price.v1"
+reason = "preimage of the price version inside a service registration; nothing stores it"
+anchor = "plan2:D-70"
+
+[[not_a_format_added]]
 name = "rsia.view_cursor.v1"
 reason = "version inside a paging cursor handed to the caller; nothing stores it"
 anchor = "plan2:H1-04"
