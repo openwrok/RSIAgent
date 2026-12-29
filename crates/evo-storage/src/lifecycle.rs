@@ -1,6 +1,7 @@
 //! Resumable cleanup derived from the authoritative tombstone, watermark and typed edges.
 
 use super::{Store, internal};
+use evo_core::evidence::RevocableSourceKind;
 use evo_core::{Context, Error, Result, Role, fingerprint, identifier};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -243,7 +244,7 @@ impl BackupPreparation {
         if std::fs::symlink_metadata(&destination).is_ok() {
             return Err(Error::Conflict("backup destination already exists".into()));
         }
-        evo_core::now()?;
+        self.store.now()?;
         let temporary_name = format!(".{}.tmp-{}", self.name.as_str(), uuid::Uuid::new_v4());
         let temp = parent.join(&temporary_name);
         create_backup_dir(&temp)?;
@@ -506,7 +507,7 @@ impl PreparingBackup {
             blobs,
             migrations,
             watermarks,
-            created_at: evo_core::now()?,
+            created_at: self.store.now()?,
         };
         let raw = serde_json::to_string_pretty(&manifest).map_err(internal)?;
         write_backup_member(&self.temp.join("backup-manifest.json"), raw.as_bytes()).await?;
@@ -1036,14 +1037,17 @@ impl LifecycleStore {
             return status.ok_or(Error::Internal);
         }
         if source.kind == "artifact" {
-            let row = existing_source.ok_or(Error::NotFound)?;
-            if !parse_strict_json(&row.body)
-                .ok()
-                .as_ref()
-                .is_some_and(|value| registered_import_source(ctx.namespace(), &source, value))
+            existing_source.ok_or(Error::NotFound)?;
+            if !crate::revocation::registered_source_in_tx(
+                &mut session.tx,
+                ctx.namespace(),
+                RevocableSourceKind::ImportSource,
+                &source.id,
+            )
+            .await?
             {
                 return Err(Error::Invalid(
-                    "only a strict E16 import_source artifact is a revocable source".into(),
+                    "only a strict E16 import_source artifact or a service run is a revocable source".into(),
                 ));
             }
         }
@@ -4469,29 +4473,8 @@ async fn cleanup_node_content(
         ) => true,
         // E09 practice attempt sets carry source-derived scores and output digests.
         ("artifact", "rsia.practice_attempt_set.v1" | "rsia.practice_attempt_set.v2", _) => true,
-        // Service Run is bare content; exact keys and its declared type bound this case.
-        ("artifact", "", _)
-            if value.as_object().is_some_and(|m| {
-                m.len() == 9
-                    && [
-                        "id",
-                        "owner",
-                        "goal",
-                        "snapshot_id",
-                        "improver_version",
-                        "capabilities",
-                        "status",
-                        "source",
-                        "created_at",
-                    ]
-                    .iter()
-                    .all(|key| m.contains_key(*key))
-                    && serde_json::from_value::<evo_core::Run>(value.clone())
-                        .is_ok_and(|run| run.source == "trusted_host_snapshot")
-            }) =>
-        {
-            true
-        }
+        // Service Run is bare content; its strict shape bounds this case.
+        ("artifact", "", _) if crate::revocation::service_run_body(&value).is_some() => true,
         // E03's persisted SourceSelection predates a schema field; exact fields define its shape.
         ("artifact", "", _) => value.as_object().is_some_and(|m| {
             m.len() == 4
@@ -4503,7 +4486,11 @@ async fn cleanup_node_content(
         // management job (for exploration.start the whole world and its run
         // closure). It is content derived from sources and is redacted; the
         // preserved job above keeps the id of the redacted input.
-        ("artifact", "rsia.management_private_input.v1", _) => true,
+        (
+            "artifact",
+            "rsia.management_private_input.v1" | "rsia.management_private_input.v2",
+            _,
+        ) => true,
         ("artifact", "rsia.monitoring.environment.v2", "tool_only_diagnostic") => true,
         _ => false,
     };
@@ -5073,8 +5060,8 @@ pub const PROTECTED_SCHEMA_VERSIONS: [&str; 11] = [
 ///   amount or a history that happened is not reversed by a deletion), so a backup
 ///   that predates one of them is behind the anchor.
 ///
-/// `rsia.management_private_input.v1` is deliberately absent: it is the request
-/// payload, not an action or an account. So is the mutable scope index
+/// `rsia.management_private_input.v1` and `rsia.management_private_input.v2` are
+/// deliberately absent: they are request payloads, not actions or accounts. So is the mutable scope index
 /// `rsia.monitoring.consolidation_scope.v1`: each of its `claim_ids` is written in
 /// the transaction of its (protected) claim and its `invalidated_by` only in the
 /// transaction of the (protected) drift record, so what it decides is compared

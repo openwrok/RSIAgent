@@ -19,9 +19,11 @@ pub mod executor;
 pub mod exploration;
 pub mod formal_authority;
 pub mod groups;
+pub mod host_certification;
 pub mod hosts;
 pub mod import;
 pub mod lifecycle;
+pub mod memory_extract;
 pub mod meta;
 pub mod meta_experiment;
 pub mod model;
@@ -38,7 +40,16 @@ pub mod review;
 mod revocation_gate;
 pub mod seeds;
 pub mod service;
+pub mod service_registration;
 pub mod startup_gate;
 pub mod streaming_evaluator;
 pub mod trace_export;
 pub mod zip_reader;
+
+/// Builds a future straight into its box. An unoptimized poll frame keeps room
+/// for every future the function constructs itself, even one it boxes at once;
+/// one built here costs that frame a pointer.
+#[inline(never)]
+pub(crate) fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}

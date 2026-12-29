@@ -1,9 +1,10 @@
 """Unit and adversarial tests for scripts/validate_budget_authorization.py."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import copy
 import dataclasses
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
 import io
@@ -16,7 +17,7 @@ import sys
 import tempfile
 from types import MappingProxyType
 import unittest
-from typing import Callable
+from typing import Callable, Iterator
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -2781,6 +2782,97 @@ class WrittenOnceTests(_RepoCase):
                                     price_snapshots=dict(OLD_SNAPSHOTS))
         self.assertIn(self.REWRITTEN, self.codes(result))
 
+class UnreadableTreeTests(_RepoCase):
+    """A tree git cannot list refuses the run; it never reads as holding no authorization file."""
+
+    FIRST = "eval/budget/budget-auth-a1-gold.json"
+    SECOND = "eval/budget/budget-auth-a1-gold-s2.json"
+    VERIFY = "--verify-git-commit"
+
+    def approved_first(self) -> FakeGitHub:
+        github = self.git_repo(None)
+        self.put(make_valid_doc("B-05", limit_usd_micros=1_000_000))
+        self.commit()
+        self.approve_all(github, self.FIRST)
+        return github
+
+    @contextmanager
+    def failing_tree(self, only: int | None = None) -> Iterator[list]:
+        """Fail the listing of the committed authorization files: every one, or only the nth."""
+        calls: list = []
+        real = vba._run_git
+
+        def run(cwd, args, **kwargs):
+            if args[0] == "ls-tree" and tuple(args[-2:]) == ("eval/budget", "eval/gate0"):
+                calls.append(args)
+                if only in (None, len(calls)):
+                    return subprocess.CompletedProcess(args, 128, b"", b"")
+            return real(cwd, args, **kwargs)
+
+        with patch.object(vba, "_run_git", run):
+            yield calls
+
+    def assert_unreadable(self, *extra: str) -> dict:
+        report = self.assert_rejected("git_history_error", *extra)
+        found = [e for e in report["collection_errors"] if e["code"] == "git_history_error"]
+        self.assertEqual([e["source"] for e in found], [None], report)
+        for entry in report["files"]:
+            self.assertIsNot(entry["effective"], True, entry)
+        return report
+
+    def test_a_deleted_successor_is_not_overlooked(self) -> None:
+        self.approved_first()
+        self.put(self.renew(self.root / self.FIRST, "B-05", 2, settled=0, limit_usd_micros=1_000_000))
+        self.commit()
+        (self.root / self.SECOND).unlink()
+        for named in ((), (str(self.root / self.FIRST),)):
+            self.assert_rejected("git_working_tree_drift", self.VERIFY, *named)
+        with self.failing_tree(only=1) as calls:
+            report = self.assert_unreadable(self.VERIFY)
+        self.assertTrue(calls)
+        self.assertIsNone(report["files"][0]["effective"], report)
+
+    def test_the_same_layout_is_accepted_while_git_works(self) -> None:
+        self.approved_first()
+        with self.failing_tree(only=0) as calls:  # counts the listings and fails none
+            report = self.assert_accepted(self.VERIFY)
+            self.assert_accepted("--check-history", "HEAD")
+        self.assertIs(report["files"][0]["effective"], True)
+        self.assertEqual(len(calls), 2)
+
+    def test_the_check_of_entry_records_refuses(self) -> None:
+        self.approved_first()
+        with self.failing_tree():
+            report = self.assert_unreadable("--check-history", "HEAD")
+        self.assertEqual(report["history"]["violations"], [])
+
+    def test_the_lines_of_a_rewritten_record_refuse(self) -> None:
+        self.approved_first()
+        path = self.records("reports/experiments/exp-1", [row(1, 7)])
+        self.commit()
+        path.unlink()
+        self.commit()
+        before = self.scan("--check-history", "HEAD")[1]
+        self.assertNotIn("git_history_error", self.codes(before))
+        for only, extra in ((1, ("--check-history", "HEAD")), (2, (self.VERIFY,))):
+            with self.subTest(extra):
+                with self.failing_tree(only=only) as calls:
+                    report = self.assert_unreadable(*extra)
+                self.assertGreaterEqual(len(calls), only)
+                # What the history did show is still listed, on every line.
+                self.assertEqual(report["history"]["violations"], before["history"]["violations"])
+
+    def test_every_listing_failing_gives_one_error(self) -> None:
+        self.approved_first()
+        path = self.records("reports/experiments/exp-1", [row(1, 7)])
+        self.commit()
+        path.unlink()
+        self.commit()
+        for extra in (("--check-history", "HEAD"), (self.VERIFY,)):
+            with self.subTest(extra), self.failing_tree():
+                self.assert_unreadable(*extra)
+
+
 class SeriesEquivalenceTests(_RepoCase):
     """Naming one file of a series gives the verdict of naming the series and of the full scan."""
 
@@ -3248,6 +3340,235 @@ class SupersededFileRepairTests(_RepoCase):
         self.assertIn("names the path only", text)
 
 
+class PriceSnapshotAtCommitTests(_RepoCase):
+    """A source that was there but did not hold the cited snapshot is a price fault too."""
+
+    VERIFY = "--verify-git-commit"
+    LATE = "price_source_late"
+    BOTH = {"price_source_late", "price_snapshot_sha256_mismatch"}
+    say = SupersededFileRepairTests.say
+    entry = SupersededFileRepairTests.entry
+
+    @staticmethod
+    def source_of(doc: dict) -> tuple[str, bytes]:
+        """The price source of a fixture, as (path, correct bytes)."""
+        with tempfile.TemporaryDirectory() as other:
+            root = Path(other)
+            seed_price_source(root, doc)
+            path = next(p for p in root.rglob("*") if p.is_file())
+            return path.relative_to(root).as_posix(), path.read_bytes()
+
+    def write(self, rel: str, raw: bytes) -> None:
+        (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / rel).write_bytes(raw)
+
+    @staticmethod
+    def other_bytes(rel: str, raw: bytes, doc: dict) -> bytes:
+        """The same source holding another snapshot than the file cites."""
+        other = next(v for k, v in SNAPSHOT_OBJECTS.items() if k != doc["price_snapshot_sha256"])
+        if rel.startswith("eval/price-snapshots/"):
+            return jcs_bytes(other)
+        body = json.loads(raw)
+        if "cost_metric" in body:
+            body["cost_metric"]["price_snapshot"] = other
+        else:
+            body["price_snapshot"] = other
+        return json.dumps(body).encode()
+
+    def superseded(self, line: str, *, early: str, spend: int) -> tuple[FakeGitHub, str, str]:
+        """A first file committed over `early`, the source then corrected, a renewal."""
+        github = self.git_repo(None)
+        over = {"authorized_at_utc": "2027-05-01T00:00:00Z"}
+        if line == "B-01":
+            records = "reports/gate0/g0-20270115-a"
+        else:
+            over["limit_usd_micros"] = 100
+        doc = make_valid_doc(line, **over)
+        rel, raw = self.source_of(doc)
+        if early != "absent":
+            self.write(rel, self.other_bytes(rel, raw, doc) if early == "other" else raw)
+        first = self.put(doc, seed=False)
+        self.commit()
+        if line != "B-01":
+            records = vba.dispatch_directory(line, doc.get("registration_id"))
+        rows = [row(1, spend, part="smoke", arm_run_id="a" * 32, request_seq=0)] if line == "B-01" else [row(1, spend)]
+        self.records(records, rows if spend else [])
+        self.commit()
+        if early != "same":
+            self.write(rel, raw)
+            self.commit()
+        if line != "B-01":
+            second = self.put(self.renew(first, line, 2, settled=spend, limit_usd_micros=100), seed=False)
+        else:
+            parts = [{"part": "smoke", "limit_usd_micros": 15_000_000},
+                     {"part": "pilot", "limit_usd_micros": 120_000_000},
+                     {"part": "canary", "limit_usd_micros": 13_440_000},
+                     {"part": "main", "limit_usd_micros": 571_560_000 - spend}]
+            second = self.put(self.renew(first, line, 2, settled=spend, registration_id="g0-20270301-b",
+                                         limit_usd_micros=720_000_000 - spend, parts=parts), renewal=False)
+        self.commit()
+        old, new = (p.relative_to(self.root).as_posix() for p in (first, second))
+        self.say(github, ("revoke", old), ("approve", new))
+        return github, old, new
+
+    def price_codes(self, entry: dict) -> set:
+        return set(error_codes(entry["errors"])) & self.BOTH
+
+    def test_another_snapshot_at_commit_with_spend_is_refused(self) -> None:
+        for line in ("B-01", "B-05"):
+            with self.subTest(line=line):
+                self.setUp()
+                _, old, new = self.superseded(line, early="other", spend=5)
+                code, report = self.scan(self.VERIFY)
+                self.assertEqual(code, 1, report)
+                self.assertIn("price_snapshot_sha256_mismatch", error_codes(self.entry(report, old)["errors"]))
+                self.assertIn(self.LATE, report["superseded_faults"][0]["codes"])
+                self.assertFalse(self.entry(report, new)["effective"] and report["valid"])
+
+    def test_another_snapshot_at_commit_without_spend_is_listed(self) -> None:
+        for line in ("B-01", "B-05"):
+            with self.subTest(line=line):
+                self.setUp()
+                self.superseded(line, early="other", spend=0)
+                report = self.assert_accepted(self.VERIFY)
+                self.assertEqual([set(f["codes"]) for f in report["superseded_faults"]], [self.BOTH])
+
+    def test_a_source_absent_at_commit_stays_an_order_fault(self) -> None:
+        for line in ("B-01", "B-05"):
+            for spend in (0, 5):
+                with self.subTest(line=line, spend=spend):
+                    self.setUp()
+                    self.superseded(line, early="absent", spend=spend)
+                    report = self.assert_accepted(self.VERIFY)
+                    self.assertEqual([f["codes"] for f in report["superseded_faults"]], [[self.LATE]])
+
+    def test_a_git_failure_reading_the_source_at_commit_is_refused(self) -> None:
+        for failing in (("show",), ("show", "ls-tree")):
+            with self.subTest(failing=failing):
+                self.setUp()
+                _, old, _ = self.superseded("B-05", early="same", spend=5)
+                self.assert_accepted(self.VERIFY)
+                rel = self.source_of(make_valid_doc("B-05"))[0]
+                code, report = self.scan_failing(rel, failing)
+                self.assertEqual(code, 1, report)
+                self.assertEqual(self.price_codes(self.entry(report, old)), {"price_snapshot_sha256_mismatch"})
+
+    def scan_failing(self, rel: str, failing: tuple) -> tuple[int, dict]:
+        """Scan while these git commands fail for rel at the first commit."""
+        first = self.git("log", "--reverse", "--format=%H").splitlines()[0]
+        real = vba._run_git
+
+        def run(root, args, **kwargs):
+            hit = (args[0] == "show" and args[1] == f"{first}:{rel}") or (
+                args[0] == "ls-tree" and first in args and args[-1] == rel)
+            if hit and args[0] in failing:
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal")
+            return real(root, args, **kwargs)
+
+        with patch.object(vba, "_run_git", run):
+            return self.scan(self.VERIFY)
+
+    def delete_source(self, line: str) -> str:
+        rel = self.source_of(make_valid_doc(line, **({} if line == "B-01" else {"limit_usd_micros": 100})))[0]
+        self.git("rm", "-q", rel)
+        self.commit()
+        return rel
+
+    # B-05 cites a content-addressed file, B-08 a registration; neither has parts.
+    DELETED_LINES = ("B-01", "B-05", "B-08")
+
+    def test_another_snapshot_then_deleted_with_spend_is_refused(self) -> None:
+        for line in self.DELETED_LINES:
+            with self.subTest(line=line):
+                self.setUp()
+                _, old, new = self.superseded(line, early="other", spend=5)
+                self.delete_source(line)
+                code, report = self.scan(self.VERIFY)
+                self.assertEqual(code, 1, report)
+                codes = [e["code"] for e in self.entry(report, old)["errors"]]
+                self.assertEqual(codes.count("price_snapshot_sha256_mismatch"), 1, report)
+                self.assertNotIn(self.LATE, self.codes(report))
+                self.assertIsNot(self.entry(report, new)["effective"], True)
+
+    def test_another_snapshot_then_deleted_without_spend_is_listed(self) -> None:
+        for line in ("B-05", "B-08"):
+            with self.subTest(line=line):
+                self.setUp()
+                self.superseded(line, early="other", spend=0)
+                self.delete_source(line)
+                report = self.assert_accepted(self.VERIFY)
+                self.assertEqual([f["codes"] for f in report["superseded_faults"]],
+                                 [["price_snapshot_sha256_mismatch"]])
+
+    def test_a_source_that_matched_or_never_was_then_deleted_adds_nothing(self) -> None:
+        for line in self.DELETED_LINES:
+            for early in ("same", "absent"):
+                for spend in (0, 5):
+                    with self.subTest(line=line, early=early, spend=spend):
+                        self.setUp()
+                        self.superseded(line, early=early, spend=spend)
+                        self.delete_source(line)
+                        _, report = self.scan(self.VERIFY)
+                        self.assertFalse(self.BOTH & self.codes(report), report)
+                        self.assertEqual(report["superseded_faults"], [])
+
+    def test_a_git_failure_with_the_source_deleted_is_refused(self) -> None:
+        for line in ("B-05", "B-08"):
+            with self.subTest(line=line):
+                self.setUp()
+                _, old, _ = self.superseded(line, early="same", spend=5)
+                rel = self.delete_source(line)
+                self.assert_accepted(self.VERIFY)
+                code, report = self.scan_failing(rel, ("show", "ls-tree"))
+                self.assertEqual(code, 1, report)
+                self.assertEqual(self.price_codes(self.entry(report, old)), {"price_snapshot_sha256_mismatch"})
+
+    def test_a_present_mismatch_is_reported_once(self) -> None:
+        _, old, _ = self.superseded("B-08", early="other", spend=5)
+        rel, raw = self.source_of(make_valid_doc("B-08", limit_usd_micros=100))
+        self.write(rel, self.other_bytes(rel, raw, make_valid_doc("B-08")))
+        self.commit()
+        _, report = self.scan(self.VERIFY)
+        self.assertEqual([e["code"] for e in self.entry(report, old)["errors"]].count("price_snapshot_sha256_mismatch"), 1)
+
+    def only_file(self, line: str, early, **overrides) -> dict:
+        """One effective file whose source held `early` when it was committed."""
+        github = self.git_repo(None)
+        doc = make_valid_doc(line, **overrides)
+        rel, raw = self.source_of(doc)
+        before = early(rel, raw, doc)
+        if before is not None:
+            self.write(rel, before)
+        path = self.put(doc, seed=False)
+        self.commit()
+        self.write(rel, raw)
+        self.commit("2027-06-02T00:00:00Z")
+        self.approve_all(github, path.relative_to(self.root).as_posix())
+        code, report = self.scan(self.VERIFY)
+        self.assertEqual(code, 1, report)
+        return report["files"][0]
+
+    def test_every_kind_of_source_tells_the_two_faults_apart(self) -> None:
+        kinds = [("B-01", {}), ("B-12", {}), ("B-07", {}), ("B-09", {"registration_id": "r-balanced"}),
+                 ("B-14", {}), ("B-05", {})]
+        for line, overrides in kinds:
+            with self.subTest(line=line, early="other"):
+                self.setUp()
+                self.assertEqual(self.price_codes(self.only_file(line, self.other_bytes, **overrides)), self.BOTH)
+            with self.subTest(line=line, early="malformed"):
+                self.setUp()
+                self.assertEqual(self.price_codes(self.only_file(line, lambda *_: b"{", **overrides)), self.BOTH)
+            with self.subTest(line=line, early="absent"):
+                self.setUp()
+                self.assertEqual(self.price_codes(self.only_file(line, lambda *_: None, **overrides)), {self.LATE})
+
+    def test_a_registration_without_a_snapshot_at_commit_is_not_absent(self) -> None:
+        def bare(rel: str, raw: bytes, doc: dict) -> bytes:
+            return json.dumps({"registration_id": doc["registration_id"]}).encode()
+
+        self.assertEqual(self.price_codes(self.only_file("B-07", bare)), self.BOTH)
+
+
 # ----------------------------------------------------------------------
 # plan2:D-121: remaining values of a renewal, ledger readings, B-14
 # corrections and reruns; plan2:D-79: which file is effective.
@@ -3666,6 +3987,28 @@ class CorrectionAndRerunTests(_LedgerCase):
                     write_json(path, dict(good, budget=dict(good["budget"], **{key: good["budget"][key] + delta})))
                     self.assert_rejected("registration_budget_mismatch")
 
+    def test_a_malformed_registration_budget_has_its_own_code(self) -> None:
+        self.first()
+        path = self.root / f"eval/registrations/{self.REG}.json"
+        good = meta_registration(self.REG)
+        budget = good["budget"]
+        malformed = (
+            ("not an object", [budget]),
+            ("missing key", {k: v for k, v in budget.items() if k != "search_micros"}),
+            ("extra key", dict(budget, note=1)),
+            ("wrong line", dict(budget, budget_line="B-05")),
+            ("text", dict(budget, search_micros=str(budget["search_micros"]))),
+            ("boolean", dict(budget, per_group_micros=True)),
+        )
+        for name, value in malformed:
+            with self.subTest(name):
+                write_json(path, dict(good, budget=value))
+                codes = self.codes(self.assert_rejected("registration_budget_invalid"))
+                self.assertNotIn("registration_budget_mismatch", codes)
+        write_json(path, dict(good, budget=dict(budget, search_micros=-1)))
+        self.assertNotIn("registration_budget_invalid",
+                         self.codes(self.assert_rejected("registration_budget_mismatch")))
+
     def supplement(self, registration_id: str = RERUN, *, stream_seq: int = 1, prefix: str = "r",
                    **overrides) -> Path:
         original = (self.root / f"eval/registrations/{self.REG}.json").read_bytes()
@@ -3797,6 +4140,56 @@ class CorrectionAndRerunTests(_LedgerCase):
         self.rerun(second, 3, settled=6)
         self.assert_rejected("ledger_prior_totals")
 
+    def test_a_rerun_priced_right_gets_no_price_fault_when_its_supplement_is_deleted(self) -> None:
+        github = self.git_repo(None)
+        self.rerun_series()
+        self.commit()
+        self.approve_all(github, self.FIRST)
+        self.git("rm", "-q", f"eval/registrations/{self.RERUN}.json")
+        self.commit()
+        report = self.assert_rejected("price_snapshot_missing", "--verify-git-commit")
+        self.assertNotIn("price_snapshot_sha256_mismatch", self.codes(report))
+
+    def late_messages(self, report: dict) -> list:
+        return [e["message"] for f in report["files"] for e in f["errors"] if e["code"] == "registration_late"]
+
+    def test_a_late_rerun_registration_says_it_cannot_be_cured_in_place(self) -> None:
+        github = self.git_repo(None)
+        first = self.first()
+        self.reading(first, self.roots(), settled=0, open_reserve=0)
+        self.rerun(first)
+        self.commit()
+        self.supplement()
+        self.commit()
+        self.approve_all(github, self.FIRST, "eval/budget/budget-auth-a4-s2.json")
+        messages = self.late_messages(self.assert_rejected("registration_late", "--verify-git-commit"))
+        self.assertIn(f"eval/registrations/{self.RERUN}.json was not in the repository when the "
+                      "authorization was committed; this cannot be cured in place", messages)
+        self.assertFalse([m for m in messages if "changed after" in m])
+
+    def test_a_registration_that_could_not_be_read_is_not_called_missing(self) -> None:
+        github = self.git_repo(None)
+        self.rerun_series()
+        self.commit()
+        then = self.git("rev-parse", "HEAD")
+        write_json(self.root / "note.json", {})
+        self.commit()
+        self.approve_all(github, self.FIRST, "eval/budget/budget-auth-a4-s2.json")
+        self.assert_accepted("--verify-git-commit")
+        rel = f"eval/registrations/{self.RERUN}.json"
+        run = vba._run_git
+        for name, listing_fails in (("show", False), ("show and listing", True)):
+            def broken(cwd: Path, args: list, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+                if list(args) == ["show", f"{then}:{rel}"] or (
+                    listing_fails and args[0] == "ls-tree" and then in args and rel in args
+                ):
+                    return subprocess.CompletedProcess(["git"], 128, b"", b"fatal")
+                return run(cwd, args, **kwargs)
+
+            with self.subTest(name), patch.object(vba, "_run_git", broken):
+                messages = self.late_messages(self.assert_rejected("registration_late", "--verify-git-commit"))
+                self.assertEqual(messages, [f"{rel} could not be read at the commit of the authorization"])
+
     def test_rerun_registration_is_committed_no_later_than_the_rerun(self) -> None:
         github = self.git_repo(None)
         self.rerun_series()
@@ -3806,7 +4199,10 @@ class CorrectionAndRerunTests(_LedgerCase):
         path = self.root / f"eval/registrations/{self.RERUN}.json"
         path.write_text(path.read_text() + "\n", encoding="utf-8")
         self.commit()
-        self.assert_rejected("registration_late", "--verify-git-commit")
+        messages = self.late_messages(self.assert_rejected("registration_late", "--verify-git-commit"))
+        self.assertIn(f"eval/registrations/{self.RERUN}.json changed after the authorization was committed: "
+                      "it did not hold these bytes then", messages)
+        self.assertFalse([m for m in messages if "was not in the repository" in m])
 
     def test_holdout_call_ids_are_not_written(self) -> None:
         first = self.first()
@@ -3945,6 +4341,183 @@ class EffectiveFileTests(_RepoCase):
         entry = self.assert_accepted(self.VERIFY)["files"][0]
         self.assertIs(entry["effective"], True)
         self.assertNotIn("effective", entry["not_checked"])
+
+    # The 14-day check counted from T0 ----------------------------------
+    T0_WINDOW = "--require-t0-window"
+    NOW = datetime(2027, 6, 1, tzinfo=timezone.utc)
+
+    def at(self, **before) -> str:
+        return (self.NOW - timedelta(**before)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def fault(self, status: str, at: str | None = None, *candidates: str | None) -> str | None:
+        t0 = {"status": status, "path": None, "authorized_at_utc": at}
+        if candidates:
+            t0["candidates"] = [{"path": str(n), "authorized_at_utc": c} for n, c in enumerate(candidates)]
+        return vba._t0_window_fault(t0, self.NOW)
+
+    def test_t0_window_of_a_set_date_ends_at_14_days(self) -> None:
+        self.assertIsNone(self.fault("set", self.at()))
+        self.assertIsNone(self.fault("set", self.at(days=14, seconds=-1)))
+        for before in ({"days": 14}, {"days": 14, "seconds": 1}):
+            with self.subTest(before):
+                self.assertIn("14 days or more", self.fault("set", self.at(**before)))
+        self.assertIn("future", self.fault("set", self.at(seconds=-1)))
+        self.assertIsNotNone(self.fault("set", None))
+
+    def test_t0_window_of_an_undetermined_date_counts_from_the_earliest_candidate(self) -> None:
+        fresh, stale = self.at(days=1), self.at(days=14)
+        self.assertIsNone(self.fault("undetermined", None, fresh, self.at(days=13)))
+        for candidates in ((stale, fresh), (fresh, stale)):
+            with self.subTest(candidates=candidates):
+                self.assertIn("14 days or more", self.fault("undetermined", None, *candidates))
+        self.assertIsNone(self.fault("undetermined", None, self.at(days=14, seconds=-1)))
+        for candidates in ((None,), (fresh, None), (fresh, "soon")):
+            with self.subTest(candidates=candidates):
+                self.assertIn("without a date", self.fault("undetermined", None, *candidates))
+        self.assertIn("future", self.fault("undetermined", None, fresh, self.at(seconds=-1)))
+        self.assertIn("no candidate", self.fault("undetermined"))
+
+    def test_t0_window_of_no_t0(self) -> None:
+        self.assertIsNone(self.fault("not_set"))
+        self.assertIsNotNone(vba._t0_window_fault(None, self.NOW))
+        self.assertIsNotNone(self.fault("something_else", self.at()))
+
+    def window(self, now: str, *extra: str) -> tuple[int, dict]:
+        with patch.object(vba, "_utc_now", return_value=vba.parse_iso_utc(now)):
+            return self.scan(*extra)
+
+    def test_t0_window_option_changes_only_the_exit_code(self) -> None:
+        github = self.gate0()
+        self.say(github, ("approve", self.G1), ("approve", self.G2))
+        plain_code, plain = self.scan(self.VERIFY)
+        self.assertEqual(plain_code, 0, plain)
+        self.assertEqual(plain["gate0_t0"]["authorized_at_utc"], "2027-05-01T00:00:00Z")
+        for now, expected in (("2027-05-14T23:59:59Z", 0), ("2027-05-15T00:00:00Z", 1),
+                              ("2027-04-30T23:59:59Z", 1)):
+            with self.subTest(now):
+                self.assertEqual(self.window(now, self.VERIFY, self.T0_WINDOW), (expected, plain))
+                self.assertEqual(self.window(now, self.VERIFY), (0, plain))
+
+    def test_t0_window_option_keeps_a_refused_run_refused(self) -> None:
+        github = self.gate0()
+        self.say(github)  # nothing approved: T0 is not set, and the run is refused
+        code, report = self.window("2027-05-02T00:00:00Z", self.VERIFY, self.T0_WINDOW)
+        self.assertEqual((code, report["valid"], report["gate0_t0"]["status"]), (1, False, "not_set"))
+
+    def test_t0_window_option_needs_the_approvals(self) -> None:
+        for args in (["--repo-root", ".", self.T0_WINDOW], [self.T0_WINDOW, "--check-history"]):
+            with self.subTest(args=args):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                    vba.main(args)
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn(self.T0_WINDOW, stderr.getvalue())
+        self.assertIn(self.T0_WINDOW, vba.build_arg_parser().format_help())
+
+    def usage_error(self, *args: str) -> str:
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+            vba.main(list(args))
+        self.assertEqual(caught.exception.code, 2)
+        return stderr.getvalue()
+
+    def test_t0_window_option_needs_a_full_scan(self) -> None:
+        github = self.gate0()
+        self.say(github, ("approve", self.G1), ("approve", self.G2))
+        named = str(self.root / self.G2)
+        for args in (["--repo-root", str(self.root), named], [named]):
+            with self.subTest(args=len(args)):
+                self.assertIn(f"{self.T0_WINDOW} needs a full scan",
+                              self.usage_error(*args, self.VERIFY, self.T0_WINDOW))
+        self.assertIn("full scan", vba.build_arg_parser().format_help())
+
+    def no_gate0(self) -> FakeGitHub:
+        """An approved B-05 file and no Gate 0 authorization at all."""
+        github = self.git_repo(None)
+        self.put(make_valid_doc("B-05"))
+        self.records("reports/budget/B-05", [])
+        self.commit()
+        self.say(github, ("approve", self.FIRST))
+        return github
+
+    def assert_window_refused(self, *extra: str) -> dict:
+        code, report = self.window("2027-05-02T00:00:00Z", self.VERIFY, self.T0_WINDOW, *extra)
+        self.assertEqual(code, 1, report)
+        self.assertIsNone(report["gate0_t0"])
+        return report
+
+    def test_t0_window_without_a_gate0_file_has_not_started(self) -> None:
+        self.no_gate0()
+        plain_code, plain = self.scan(self.VERIFY)
+        self.assertEqual((plain_code, plain["gate0_t0"]), (0, None), plain)
+        self.assertEqual(self.window("2027-05-02T00:00:00Z", self.VERIFY, self.T0_WINDOW), (0, plain))
+
+    def test_t0_window_without_a_gate0_file_needs_a_valid_report(self) -> None:
+        github = self.no_gate0()
+        self.say(github)
+        report = self.assert_window_refused()
+        history = report["history"]
+        self.assertEqual(
+            (report["valid"], history["commit_is_main_head"], history["main_is_github_head"]),
+            (False, True, True),
+        )
+
+    def test_t0_window_without_a_gate0_file_needs_the_head_of_main(self) -> None:
+        self.no_gate0()
+        old = self.git("rev-parse", "HEAD")
+        write_json(self.root / "note.json", {})
+        self.commit()
+        report = self.assert_window_refused("--commit", old)
+        self.assertEqual((report["valid"], report["history"]["commit_is_main_head"]), (True, False))
+
+    def test_t0_window_without_a_gate0_file_needs_githubs_head(self) -> None:
+        github = self.no_gate0()
+        github.head = "f" * 40
+        report = self.assert_window_refused()
+        self.assertIs(report["history"]["main_is_github_head"], False)
+
+    def test_t0_not_started_needs_every_condition(self) -> None:
+        def report(**changes: object) -> dict:
+            history = {"commit_is_main_head": True, "main_is_github_head": True}
+            history.update({k: changes.pop(k) for k in list(changes) if k in history})
+            return {"valid": True, "gate0_t0": None, "history": history,
+                    "files": [{"path": self.FIRST}], **changes}
+
+        self.assertTrue(vba._t0_not_started(report()))
+        for name, changes in (
+            ("invalid", {"valid": False}),
+            ("not the head of main", {"commit_is_main_head": False}),
+            ("not GitHub's head", {"main_is_github_head": False}),
+            ("GitHub's head not read", {"main_is_github_head": None}),
+            ("no history", {"history": None}),
+            ("a T0", {"gate0_t0": {"status": "not_set"}}),
+            ("a B-01 file", {"files": [{"path": self.FIRST}, {"path": self.G1}]}),
+            ("a path that does not tell", {"files": [{"path": "elsewhere.json"}]}),
+        ):
+            with self.subTest(name):
+                self.assertFalse(vba._t0_not_started(report(**changes)))
+        without = report()
+        del without["gate0_t0"]
+        self.assertFalse(vba._t0_not_started(without))
+
+    def test_t0_window_refuses_a_b01_file_deleted_on_main(self) -> None:
+        github = self.no_gate0()
+        path = self.put(make_valid_doc("B-01"))
+        self.commit()
+        path.unlink()
+        self.commit()
+        self.say(github, ("approve", self.FIRST))
+        report = self.assert_window_refused()
+        self.assertIn("authorization_history_rewritten", self.codes(report))
+
+    def test_t0_window_refuses_a_b01_approval_that_is_not_on_main(self) -> None:
+        github = self.no_gate0()
+        github.comments.append(comment(
+            f"RSIA approve file {self.G1} commit {self.git('rev-parse', 'HEAD')} sha256 {HEX_A}",
+            9, "2027-07-09T00:00:00Z",
+        ))
+        report = self.assert_window_refused()
+        self.assertFalse(report["valid"])
 
     # T0 ----------------------------------------------------------------
     G1 = "eval/gate0/g0-20270115-a/budget-auth-gate0-g0-20270115-a.json"
@@ -4829,6 +5402,7 @@ class SupersededToleranceTests(_LedgerCase):
     def test_a_rerun_is_held_to_the_limits_of_its_original_not_its_totals(self) -> None:
         for code_name, copied in (("prior_totals", True), ("ledger_prior_totals", True),
                                   ("authorized_at_after_commit", True), ("registration_budget_mismatch", False),
+                                  ("registration_budget_invalid", False),
                                   ("billing_scope_split_mismatch", False), ("limit_exceeds_line_cap", False)):
             with self.subTest(code_name):
                 docs = {
@@ -4849,6 +5423,41 @@ class SupersededToleranceTests(_LedgerCase):
                     results, list(docs.items()), {}, {"old", "new"}, [], approvals_read=False, usage={},
                     low_limits=set(), supplemented={"new": docs["old"]["registration_id"]})
                 self.assertEqual(results[1]["valid"], copied)
+
+    def test_a_malformed_registration_budget_is_never_set_aside(self) -> None:
+        for name, change, code_name in (
+            ("malformed", {"note": 1}, "registration_budget_invalid"),
+            ("differs", {"per_group_micros": 23_999_999}, "registration_budget_mismatch"),
+        ):
+            with self.subTest(name):
+                cases = CorrectionAndRerunTests("test_correction_faults")
+                cases.setUp()
+                self.addCleanup(cases.doCleanups)
+                github = cases.git_repo(None)
+                first = cases.first()
+                path = cases.root / f"eval/registrations/{cases.REG}.json"
+                body = json.loads(path.read_text())
+                body["budget"].update(change)
+                write_jcs(path, body)
+                cases.commit()
+                cases.reading(first, cases.roots(), settled=0, open_reserve=0)
+                cases.register("a4-b", "a4b")
+                second = cases.put(cases.renew(first, "B-14", 2, settled=0, registration_id="a4-b",
+                                               billing_scopes=scope_items(216_000_000, 34_000_000, "a4b")),
+                                   renewal=True)
+                cases.commit(self.T1)
+                rels = [p.relative_to(cases.root).as_posix() for p in (first, second)]
+                SupersededFileRepairTests.say(cases, github, ("revoke", rels[0]), ("approve", rels[1]))
+                code, report = cases.scan(self.VERIFY)
+                old = self.entry(report, rels[0])
+                self.assertIsNotNone(old["superseded_approval"], report)
+                if name == "differs":
+                    self.assertEqual(code, 0, report)
+                    self.assertEqual([f[:2] for f in self.listed(report)], [(rels[0], [code_name])])
+                else:
+                    self.assertEqual((code, report["valid"], old["valid"]), (1, False, False), report)
+                    self.assertEqual(error_codes(old["errors"]), {code_name})
+                    self.assertEqual(report["superseded_faults"], [])
 
     def test_a_row_recorded_too_low_and_made_up_can_be_told(self) -> None:
         github = self.git_repo(None)
@@ -5199,7 +5808,9 @@ class RegistrationInPlaceTests(_LedgerCase):
         self.edit(lambda doc: doc.update(price_snapshot=price))
         second, verbs = self.next_file(first)
         report = self.released(second, *verbs)
-        self.assertEqual([found["codes"] for found in report["superseded_faults"]], [["price_source_late"]])
+        # The registration was there without a snapshot: the price fault is listed with the order fault.
+        self.assertEqual([found["codes"] for found in report["superseded_faults"]],
+                         [["price_snapshot_sha256_mismatch", "price_source_late"]])
 
     def test_scopes_edited_to_match_the_file_in_use_refuse(self) -> None:
         first = self.other_scopes()

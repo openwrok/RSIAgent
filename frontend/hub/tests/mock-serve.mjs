@@ -21,8 +21,10 @@ const release = {
 export const RESPONSES = {
   'view.candidates.list': page([{ ...candidate, state: 'pending' }, { id: 'cand-2', state: 'revoked' }]),
   'view.candidates.pending': page([candidate]),
-  // No response schema is fixed yet for this view and for view.skills.search.
-  'view.candidate.diff': page([]),
+  'view.candidate.diff': {
+    ...page([{ path: 'skill.content', change: 'modified', unified_diff: '-a\n+b\n', added_bytes: 2, removed_bytes: 2, truncated: false }]),
+    candidate_id: 'cand-1', parent_digest: HEX, bundle_digest: HEX, edit_manifest_digest: HEX, truncated: false,
+  },
   'view.releases.chain': page([release], {
     truncated: false, pointer: { active_release_id: 'rel-1', epoch: 1 }, uncertified: null,
   }),
@@ -34,8 +36,8 @@ export const RESPONSES = {
   'view.skills.list': page([{
     skill_id: 'skill-1', digest: HEX, content_bytes: 3, content_prefix: 'abc', applicability_prefix: '',
   }]),
-  'view.skills.search': page([]),
-  'view.jobs.list': page([{ job_id: 'job-1', created_at: 1 }]),
+  'view.skills.search': page([{ skill_id: 'skill-1', digest: HEX, content_bytes: 12, content_prefix: 'content', applicability_prefix: 'when', score: 1 }]),
+  'view.jobs.list': page([{ job_id: 'job-1', operation: 'optimization.step', actor: 'admin-1', state: 'queued', error_code: null, created_at: 1, finished_at: null }]),
   'view.budget.summary': page([], { routing_binding: null }),
   'view.memory.banks': page([], { as_of_seq: 0 }),
   'view.memory.records': page([], { as_of_seq: 0 }),

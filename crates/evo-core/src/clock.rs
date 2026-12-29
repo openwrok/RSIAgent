@@ -24,10 +24,54 @@ pub(crate) fn sample_millis() -> Result<i64> {
 }
 /// Refuses a clock that is behind a data directory's recorded occurrence floor.
 pub fn admit_floor(floor_millis: i64) -> Result<()> {
-    if sample_millis()? < floor_millis {
-        return Err(Error::ClockRegressed);
+    Clock::process().admit_floor(floor_millis)
+}
+
+/// The time source of one store. Every clone shares one floor.
+#[derive(Clone, Default)]
+pub struct Clock {
+    /// `None` is the system clock under the process-wide floor.
+    #[cfg(feature = "test-seams")]
+    injected: Option<std::sync::Arc<Injected>>,
+}
+
+#[cfg(feature = "test-seams")]
+struct Injected {
+    source: Box<dyn Fn() -> SystemTime + Send + Sync>,
+    floor: Mutex<i64>,
+}
+
+impl Clock {
+    pub fn process() -> Self {
+        Self::default()
     }
-    Ok(())
+    /// A clock over `source` with its own floor, unrelated to the process floor.
+    #[cfg(feature = "test-seams")]
+    pub fn injected(source: impl Fn() -> SystemTime + Send + Sync + 'static) -> Self {
+        Self {
+            injected: Some(std::sync::Arc::new(Injected {
+                source: Box::new(source),
+                floor: Mutex::new(0),
+            })),
+        }
+    }
+    pub fn millis(&self) -> Result<i64> {
+        #[cfg(feature = "test-seams")]
+        if let Some(injected) = &self.injected {
+            return admit_sample(&injected.floor, || (injected.source)());
+        }
+        sample_millis()
+    }
+    pub fn seconds(&self) -> Result<i64> {
+        Ok(self.millis()? / 1000)
+    }
+    /// Refuses a clock that is behind a data directory's recorded occurrence floor.
+    pub fn admit_floor(&self, floor_millis: i64) -> Result<()> {
+        if self.millis()? < floor_millis {
+            return Err(Error::ClockRegressed);
+        }
+        Ok(())
+    }
 }
 
 fn elapsed(time: SystemTime) -> Result<Duration> {
