@@ -1,0 +1,12 @@
+//! Loopback MCP bridge startup checks, exit codes, and session state
+//! (plan2:MT-05, plan2:MT-06, plan2:MT-08, plan2:MT-15, plan2:MT-16, plan2:RV-88).
+
+mod startup;
+
+pub use startup::{
+    BearerToken, BridgeConfig, BridgeError, EXIT_AUTH_OR_CALLER_REJECTED, EXIT_BANK_UNAVAILABLE,
+    EXIT_INVALID_ARGUMENT_OR_TOKEN, EXIT_NON_LOOPBACK_ENDPOINT, EXIT_OK, EXIT_SERVE_UNREACHABLE,
+    EXIT_VERSION_OR_DIGEST_MISMATCH, ExpectedHealthIdentity, HEALTH_CHECK_TIMEOUT, HealthCaller,
+    SelectedBank, VerifiedStartup, classify_endpoint, read_token_file, read_token_file_with_hooks,
+    run_startup_and_wait_eof, startup_check, startup_check_with_env, startup_check_with_timeout,
+};
