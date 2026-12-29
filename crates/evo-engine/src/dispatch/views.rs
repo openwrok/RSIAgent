@@ -8,7 +8,7 @@ use serde_json::Map;
 
 mod candidate_diff;
 mod candidates;
-mod findings;
+pub(super) mod findings;
 mod jobs_budget;
 mod releases;
 mod reports;
