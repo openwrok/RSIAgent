@@ -918,6 +918,7 @@ pattern = '''RevocableSourceKind::|ManagementRevocationSourceKind|\bvalidate_sou
 "crates/evo-storage/src/revocation.rs::registered_source_in_tx" = 2
 "crates/evo-storage/src/revocation.rs::revocation_dependency" = 1
 "crates/evo-storage/src/revocation.rs::valid_tombstone" = 1
+"crates/evo-storage/src/upgrade_scan.rs::check_run_service_run_collisions" = 1
 "scripts/restore_backup.py::verify_delta" = 1
 "scripts/restore_backup.py::verify_delta_event" = 1
 
