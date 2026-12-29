@@ -8,6 +8,9 @@ mod routed_world;
 mod trusted_compiler_inputs;
 
 use evo_core::{hash, now};
+use evo_engine::development::projection::{
+    ConfigProjectionControlV1, ConfigProjectionTaskV1, register_config_projection_control,
+};
 use evo_engine::development::{CONTROL_KIND, storage_id};
 use evo_engine::dispatch::{
     ManagementDispatcher, ManagementJobState, ManagementJobV2, VersionedManagementJob,
@@ -17,7 +20,7 @@ use evo_engine::optimization::{
 };
 use evo_storage::sqlx;
 use routed_world::{
-    PaidWorld, ROUTED_CAP, ROUTED_SLOTS, RoutingTable, paid_runner, paid_world,
+    PaidWorld, ROUTED_CAP, ROUTED_SLOTS, RoutingTable, authorize, paid_runner, paid_world,
     register_identity_control,
 };
 use serde_json::{Value, json};
@@ -27,12 +30,13 @@ use std::time::{Duration, Instant};
 /// says what its suggestions do.
 async fn world(model: &str) -> (PaidWorld, RoutingTable) {
     let table = RoutingTable::named("n", "svc", model, &ROUTED_SLOTS, 200, 1_500_000);
-    let world = paid_world(
+    let mut world = paid_world(
         &table.price_version(),
         ROUTED_CAP,
         &["run-failure", "run-success"],
     )
     .await;
+    world._dir.take_turn();
     let mut session = world.store.session().await.unwrap();
     for (id, registration) in &table.registrations {
         session
@@ -169,6 +173,78 @@ async fn assert_unspent(world: &PaidWorld, table: &RoutingTable, job: &Managemen
 
 fn blocked(code: &str) -> (ManagementJobState, &str, Option<&str>) {
     (ManagementJobState::Blocked, code, Some(code))
+}
+
+/// A step naming `control_id` is refused as a control the runtime does not serve
+/// is, before anything is reserved or sent.
+async fn assert_runtime_differs(mut world: PaidWorld, table: &RoutingTable, control_id: &str) {
+    world.request["development_control_id"] = json!(control_id);
+    let job = run(&world, table).await;
+    assert_eq!(
+        outcome(&job),
+        (ManagementJobState::Failed, "failed", Some("conflict"))
+    );
+    assert_unspent(&world, table, &job).await;
+}
+
+#[tokio::test]
+async fn a_control_that_is_not_stored_is_a_conflict() {
+    let (world, table) = world("scoring").await;
+    assert_runtime_differs(world, &table, "management-absent").await;
+}
+
+#[tokio::test]
+async fn a_control_of_another_billing_root_is_a_conflict() {
+    let (world, table) = world("scoring").await;
+    let environment = world.request["compiler"]["environment_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    authorize(
+        &world.store,
+        &world.admin,
+        "other",
+        &table.price_version(),
+        ROUTED_CAP,
+        &environment,
+    )
+    .await;
+    assert_runtime_differs(world, &table, "other-development").await;
+}
+
+#[tokio::test]
+async fn a_control_of_another_proposer_is_a_conflict() {
+    let (world, table) = world("scoring").await;
+    let environment = world.request["compiler"]["environment_digest"]
+        .as_str()
+        .unwrap();
+    let control = ConfigProjectionControlV1::registered(
+        "proposed-elsewhere",
+        "n",
+        "management-scope",
+        "management-root",
+        "dev-executor",
+        "dev-grader",
+        "another-optimizer",
+        "proposed-elsewhere-manifest",
+        vec![
+            ConfigProjectionTaskV1::registered(
+                "family-a",
+                json!({"template":"F","layer_count":2,"key_type":"B","placement":"E","seed":1}),
+            )
+            .unwrap(),
+        ],
+        environment.into(),
+        hash(b"rules"),
+        hash(b"tools"),
+        vec!["run-failure".into(), "run-success".into()],
+        1,
+    )
+    .unwrap();
+    register_config_projection_control(&world.admin, &world.store, control)
+        .await
+        .unwrap();
+    assert_runtime_differs(world, &table, "proposed-elsewhere").await;
 }
 
 #[tokio::test]

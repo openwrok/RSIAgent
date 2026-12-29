@@ -45,7 +45,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 
 /// The config projection target allows one temporary workspace in a process,
-/// so the worlds of different tests take turns. A test may hold several.
+/// so whatever reaches that evaluation takes a turn; the rest runs in parallel.
+/// A test may hold several turns. One that evaluates without a turn gets the
+/// workspace's own error when it meets another, not a passing result.
 static WORKSPACE: (Mutex<Option<(ThreadId, usize)>>, Condvar) = (Mutex::new(None), Condvar::new());
 
 pub struct WorkspaceTurn(ThreadId);
@@ -76,10 +78,17 @@ impl Drop for WorkspaceTurn {
     }
 }
 
-/// The directory of a world, held with its turn at the workspace.
+/// The directory of a world, and its turn at the workspace if it takes one.
 pub struct WorldDir {
     _dir: tempfile::TempDir,
-    _turn: WorkspaceTurn,
+    turn: Option<WorkspaceTurn>,
+}
+
+impl WorldDir {
+    /// Held as long as the world is.
+    pub fn take_turn(&mut self) {
+        self.turn.get_or_insert_with(WorkspaceTurn::take);
+    }
 }
 
 pub struct PaidWorld {
@@ -209,7 +218,6 @@ pub async fn paid_world(
     per_call_cap_micros: i64,
     run_ids: &[&str],
 ) -> PaidWorld {
-    let turn = WorkspaceTurn::take();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("paid.sqlite3");
     let store = Store::open(&path).await.unwrap();
@@ -380,7 +388,7 @@ pub async fn paid_world(
     PaidWorld {
         _dir: WorldDir {
             _dir: dir,
-            _turn: turn,
+            turn: None,
         },
         path,
         store,

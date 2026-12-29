@@ -2889,9 +2889,7 @@ impl ManagementOptimizationRuntime {
             || control.root_budget_id != budget.root_budget_id
             || control.environment_digest != request.compiler.environment_digest
         {
-            return Err(Error::Conflict(
-                "management optimization runtime differs from original control".into(),
-            ));
+            return Err(Error::Conflict(crate::development::RUNTIME_DIFFERS.into()));
         }
         let mut session = store.session().await?;
         let current =

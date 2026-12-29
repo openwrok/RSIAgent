@@ -3175,30 +3175,19 @@ async fn run_optimization_management(
         },
         _ => None,
     };
-    let Some(runtime) = runtime else {
-        block_optimization(job, "optimization_backend_unconfigured");
-        return Ok(());
-    };
-    // The route is judged first: it needs nothing beyond the job and its policy.
-    // Each refusal below precedes the first reservation.
-    let evaluator =
-        match crate::boxed(|| runtime.job_evaluator(&request.development_control_id)).await? {
-            Ok(evaluator) => evaluator,
-            Err(code) => {
-                block_optimization(job, code);
-                return Ok(());
-            }
-        };
-    let (inputs, budget) = match crate::boxed(|| {
-        runtime.resolve_inputs(ctx, store, &job.id, &request, &evaluator.control)
+    let (runtime, evaluator, inputs, budget) = match crate::boxed(|| {
+        prepare_optimization(ctx, store, &job.id, &request, runtime)
     })
-    .await
+    .await?
     {
-        Err(Error::Conflict(code)) if code == ZERO_SKILL_MISSING_CODE => {
-            block_optimization(job, ZERO_SKILL_MISSING_CODE);
+        Ok(prepared) => prepared,
+        // Nothing has been reserved or sent.
+        Err(code) => {
+            job.state = ManagementJobState::Blocked;
+            job.step = code.into();
+            job.error_code = Some(code.into());
             return Ok(());
         }
-        resolved => resolved?,
     };
     let claim = Arc::new(ManagementOptimizationClaim {
         caller: ctx.clone(),
@@ -3221,14 +3210,45 @@ async fn run_optimization_management(
     Ok(())
 }
 
-/// A step that ends here has reserved and sent nothing.
-fn block_optimization(job: &mut ManagementJobV2, code: &str) {
-    job.state = ManagementJobState::Blocked;
-    job.step = code.into();
-    job.error_code = Some(code.into());
+type PreparedOptimization<'a> = (
+    &'a crate::optimization::ManagementOptimizationRuntime,
+    crate::development::JobEvaluator,
+    crate::optimization::OptimizationStepOwnedInputs,
+    crate::broker::BudgetPortBinding,
+);
+
+/// Everything a step needs before its first reservation, or the code it is
+/// blocked with when it cannot have it.
+async fn prepare_optimization<'a>(
+    ctx: &Context,
+    store: &Store,
+    job_id: &str,
+    request: &OptimizationStepManagementRequest,
+    runtime: Option<&'a crate::optimization::ManagementOptimizationRuntime>,
+) -> Result<std::result::Result<PreparedOptimization<'a>, &'static str>> {
+    let Some(runtime) = runtime else {
+        return Ok(Err("optimization_backend_unconfigured"));
+    };
+    // The route is judged first: it needs nothing beyond the job and its policy.
+    let evaluator =
+        match crate::boxed(|| runtime.job_evaluator(&request.development_control_id)).await? {
+            Ok(evaluator) => evaluator,
+            Err(code) => return Ok(Err(code)),
+        };
+    match crate::boxed(|| runtime.resolve_inputs(ctx, store, job_id, request, &evaluator.control))
+        .await
+    {
+        Err(Error::Conflict(code)) if code == ZERO_SKILL_MISSING_CODE => {
+            Ok(Err(ZERO_SKILL_MISSING_CODE))
+        }
+        resolved => {
+            let (inputs, budget) = resolved?;
+            Ok(Ok((runtime, evaluator, inputs, budget)))
+        }
+    }
 }
 
-/// Whether `job` ended as [`block_optimization`] ends it.
+/// Whether `job` was blocked before it reserved anything.
 fn blocked_before_reservation(job: &ManagementJobV2) -> bool {
     job.state == ManagementJobState::Blocked
         && matches!(

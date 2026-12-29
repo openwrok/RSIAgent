@@ -1039,13 +1039,17 @@ struct PaidFixture {
 }
 async fn paid_fixture(mode: u8) -> PaidFixture {
     let PaidWorld {
-        _dir: dir,
+        _dir: mut dir,
         path,
         store,
         admin,
         journal,
         request,
     } = paid_world("price-v1", 20, &["run-failure", "run-success"]).await;
+    // The modes whose reflection answers with an edit go on to evaluate it.
+    if matches!(mode, 0 | 3 | 6) {
+        dir.take_turn();
+    }
     let gate = Gate::new(mode);
     let broker = Arc::new(
         PersistentModelBroker::new(
@@ -4392,6 +4396,7 @@ impl Routed {
     /// The step ran to its end: the fixture's candidate does not beat the
     /// incumbent, so the job is blocked with that class.
     async fn completed(&self) -> ManagementJobV2 {
+        let _turn = routed_world::WorkspaceTurn::take();
         let job = self
             .run(&self.dispatcher(), ManagementJobState::Blocked)
             .await;
@@ -4930,7 +4935,9 @@ async fn a_ranking_service_retired_after_reflection_gets_no_request() {
     // Without the retirement this step does ask the ranking service.
     let table = RoutingTable::new("wide", &ROUTED_SLOTS, 200);
     let fx = Routed::of(table, &runs, 8, &[], true).await;
+    let turn = routed_world::WorkspaceTurn::take();
     fx.run(&fx.dispatcher(), ManagementJobState::Blocked).await;
+    drop(turn);
     assert_eq!(fx.counts(), [2, 0, 1, 0]);
 
     let table = RoutingTable::new("wide", &ROUTED_SLOTS, 200);

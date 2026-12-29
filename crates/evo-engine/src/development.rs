@@ -2555,6 +2555,10 @@ pub(crate) struct JobEvaluator {
     pub runner: projection::ConfigProjectionDevelopmentRunner,
 }
 
+/// A step whose control is not the one this runtime can serve.
+pub(crate) const RUNTIME_DIFFERS: &str =
+    "management optimization runtime differs from original control";
+
 const JOB_STOPPED_RELEASE: &str = "management_pre_dispatch_v1.job_stopped";
 
 /// A storage or clock fault proves nothing about the claim, so nothing is
@@ -2787,7 +2791,12 @@ impl RegisteredDevelopmentRunner {
         control_id: &str,
     ) -> Result<std::result::Result<JobEvaluator, &'static str>> {
         use crate::development_evaluator::{process_uid_is_refused, select_evaluator};
-        let selected = select_evaluator(&self.store, &self.executor, control_id).await?;
+        // Only the control record itself is read here, so `NotFound` is its
+        // absence.
+        let selected = match select_evaluator(&self.store, &self.executor, control_id).await {
+            Err(Error::NotFound) => return Err(Error::Conflict(RUNTIME_DIFFERS.into())),
+            selected => selected?,
+        };
         if let Some(code) = selected.terminal_code() {
             return Ok(Err(code));
         }
