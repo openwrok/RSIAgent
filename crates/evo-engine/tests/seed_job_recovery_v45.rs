@@ -387,6 +387,9 @@ async fn seed_storage_fence_refuses_stale_lease_generation_and_operation() {
         pending_terminal_state: None,
         optimization: None,
         backup: None,
+        routing_policy_digest: None,
+        routing_model_digest: None,
+        development_control_id: None,
     };
     let mut session = fixture.store.session().await.unwrap();
     session
@@ -474,6 +477,9 @@ async fn seed_cancel_before_and_after_effect_are_honest() {
         pending_terminal_state: None,
         optimization: None,
         backup: None,
+        routing_policy_digest: None,
+        routing_model_digest: None,
+        development_control_id: None,
     };
     let mut session = fixture.store.session().await.unwrap();
     session

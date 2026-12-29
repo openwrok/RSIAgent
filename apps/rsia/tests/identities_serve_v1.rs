@@ -1473,6 +1473,9 @@ async fn mt12_and_mt08_restart_token_rotation_revocation_queued_job_and_zero_lea
         pending_terminal_state: None,
         optimization: None,
         backup: None,
+        routing_policy_digest: None,
+        routing_model_digest: None,
+        development_control_id: None,
     };
     {
         let store = Store::open(&db_path).await.unwrap();

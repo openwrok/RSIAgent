@@ -993,6 +993,9 @@ async fn stale_asset_export_worker_cannot_publish_or_delete() {
         pending_terminal_state: None,
         optimization: None,
         backup: None,
+        routing_policy_digest: None,
+        routing_model_digest: None,
+        development_control_id: None,
     };
     let mut session = store.session().await.unwrap();
     session
@@ -1243,6 +1246,9 @@ async fn accepted_job(store: &Store, ctx: &Context, key: &str, operation: &str) 
         pending_terminal_state: None,
         optimization: None,
         backup: None,
+        routing_policy_digest: None,
+        routing_model_digest: None,
+        development_control_id: None,
     };
     let mut session = store.session().await.unwrap();
     session.put(ctx, "job", &id, owner, &job).await.unwrap();
