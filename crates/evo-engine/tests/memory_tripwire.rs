@@ -74,16 +74,112 @@ fn secrets() -> Vec<(&'static str, String, String)> {
         "git clone https://me:",
         "@example.com/r.git",
     );
-    with("assignment_unquoted", "export API_KEY=", " && make");
+    with("assignment_env", "export API_KEY=", " && make");
     with("assignment_unquoted", "client_secret: ", "");
     with("assignment_unquoted", "Password = ", "");
-    with("assignment_unquoted", "RSIA_HOST_TOKEN=", "");
+    with("assignment_env", "RSIA_HOST_TOKEN=", "");
     with("assignment_double_quoted", "{\"access_token\": \"", "\"}");
     with("assignment_double_quoted", "{\\\"apiKey\\\": \\\"", "\\\"}");
     with("assignment_double_quoted", "env[\"API_KEY\"] = \"", "\"");
     with("assignment_double_quoted", "let token: &str = \"", "\";");
     with("assignment_single_quoted", "password: '", "'");
+    keys_and_options(&mut out);
     out
+}
+
+/// Vendor key forms and command line options, two or more per rule.
+fn keys_and_options(out: &mut Vec<(&'static str, String, String)>) {
+    let mut whole = |rule, secret: String| out.push((rule, format!("a {secret} b"), secret));
+    // Split so that no scanner takes the source for a leak.
+    let sk = |middle: &str, n| format!("s{}-{middle}{}", "k", random(n));
+    whole("model_api_key", sk("ant-api03-", 95));
+    whole("model_api_key", sk("ant-admin01-", 95));
+    whole("model_api_key", sk("proj-", 120));
+    whole("model_api_key", sk("svcacct-", 80));
+    whole("model_api_key", sk("admin-", 60));
+    whole("model_api_key", sk("", 48));
+    whole("model_api_key", sk("", 32));
+    let xox = |kind: &str, rest: String| format!("xo{}{kind}-{rest}", "x");
+    let numbers = "123456789012-1234567890123";
+    for kind in ["b", "p", "a", "r", "s", "e"] {
+        whole(
+            "slack_token",
+            xox(kind, format!("{numbers}-{}", random(24))),
+        );
+    }
+    whole("slack_token", xox("a", format!("2-{}", random(30))));
+    whole(
+        "slack_token",
+        format!("xo{}e.{}", "x", xox("p", format!("1-{}", upper(160)))),
+    );
+    whole(
+        "slack_token",
+        format!("xa{}-1-A0{}-{numbers}-{}", "pp", upper(9), random(64)),
+    );
+    whole("npm_token", format!("npm{}{}", "_", random(36)));
+    whole("npm_token", format!("//r/:_auth npm{}{}", "_", random(36)));
+
+    let hook = |path: &str, tail: String| {
+        let secret = format!("T0{}/{tail}", upper(9));
+        let text = format!("post https://hooks.slack.com/{path}/{secret} ok");
+        ("slack_webhook", text, secret)
+    };
+    out.push(hook("services", format!("B0{}/{}", upper(9), random(24))));
+    out.push(hook(
+        "workflows",
+        format!("A0{}/123456789012345678/{}", upper(9), random(24)),
+    ));
+    out.push(hook("triggers", format!("1234567890123/{}", random(32))));
+
+    let value = random(24);
+    let mut option = |rule, before: &str, value: &str, after: &str| {
+        out.push((rule, format!("{before}{value}{after}"), value.into()));
+    };
+    let names = [
+        "password",
+        "passwd",
+        "token",
+        "api-key",
+        "apikey",
+        "secret",
+        "client-secret",
+        "access-token",
+        "auth-token",
+        "api_key",
+        "secret-key",
+        "refresh-token",
+    ];
+    for name in names {
+        let flag = format!("x --{name} ");
+        option("secret_option_unquoted", &flag, &value, " -v");
+    }
+    option("secret_option_unquoted", "x --token=", &value, "");
+    option("secret_option_unquoted", "x --password ", "hunter2!", "");
+    option(
+        "secret_option_double_quoted",
+        "x --password \"",
+        &value,
+        "\"",
+    );
+    option(
+        "secret_option_double_quoted",
+        "x --token=\"",
+        &value,
+        "\" y",
+    );
+    option(
+        "secret_option_double_quoted",
+        "x --secret \\\"",
+        &value,
+        "\\\"",
+    );
+    option("secret_option_single_quoted", "x --password '", &value, "'");
+    option(
+        "secret_option_single_quoted",
+        "x --api-key='",
+        &value,
+        "' y",
+    );
 }
 
 fn rubric() -> Vec<(&'static str, String)> {
@@ -227,6 +323,7 @@ fn every_rule_has_a_hit_and_a_near_miss_that_passes() {
             "assignment_single_quoted",
             format!("secret = '{}'", "a".repeat(20)),
         ),
+        ("assignment_env", "API_KEY = in-your-vault".into()),
         ("assignment_unquoted", "password=aaaaaaaaaaaa".into()),
         ("assignment_unquoted", "set KEY= in your environment".into()),
         ("assignment_unquoted", "fn f(token: string)".into()),
@@ -240,6 +337,16 @@ fn every_rule_has_a_hit_and_a_near_miss_that_passes() {
         ),
         ("", "commit 3e0af9056b3c6d9f7a8986f2c59e9363184b03aa".into()),
         ("", "id 123e4567-e89b-42d3-a456-426614174000".into()),
+        ("model_api_key", format!("s{}-{}", "k", random(31))),
+        ("slack_token", format!("xo{}o-123456-{}", "x", random(20))),
+        ("slack_webhook", "https://hooks.slack.com/services/".into()),
+        ("npm_token", format!("npm{}{}", "_", random(35))),
+        (
+            "secret_option_double_quoted",
+            "x --password \"$PASS\"".into(),
+        ),
+        ("secret_option_single_quoted", "x --password '$PASS'".into()),
+        ("secret_option_unquoted", "x --password $PASS".into()),
         ("rubric_f2p", "fail to pass".into()),
         ("rubric_p2p", "pass to pass".into()),
         ("rubric_grader_field", "grader_uid".into()),
@@ -294,10 +401,10 @@ fn overlapping_hits_become_one_range_named_by_the_first() {
     // The assignment starts earlier.
     let hits = detect(&format!("TOKEN=x.{token}")).unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].rule_id, "assignment_unquoted");
+    assert_eq!(hits[0].rule_id, "assignment_env");
     // A hit inside a character widens to the whole of it.
     let text = format!("TOKEN={}é", random(10));
-    assert_eq!(redacted(&text), "TOKEN=[REDACTED:assignment_unquoted]");
+    assert_eq!(redacted(&text), "TOKEN=[REDACTED:assignment_env]");
 }
 
 fn wrapper(body: &str) -> String {
@@ -319,7 +426,7 @@ fn the_surviving_part_of_a_hit_and_a_joined_secret_are_redacted() {
     // The hit begins outside the wrapper and ends inside it.
     let head = random(20);
     let text = format!("TOKEN={head}{}", wrapper("x"));
-    assert_eq!(redacted(&text), "TOKEN=[REDACTED:assignment_unquoted]");
+    assert_eq!(redacted(&text), "TOKEN=[REDACTED:assignment_env]");
     let dashes = "-".repeat(5);
     let text = format!("{dashes}BEGIN PRIVATE KEY{dashes}{}\n{head}", wrapper("x"));
     assert_eq!(redacted(&text), "[REDACTED:private_key]");
@@ -378,7 +485,7 @@ fn a_hit_in_a_later_diff_section_keeps_its_place_after_a_dropped_one() {
     let got = prepare(&[], Some(input)).unwrap().diff.unwrap();
     assert_eq!(
         got.text,
-        "diff --git a/y b/y\n+\ndiff --git a/z b/z\n+TOKEN=[REDACTED:assignment_unquoted] é\n"
+        "diff --git a/y b/y\n+\ndiff --git a/z b/z\n+TOKEN=[REDACTED:assignment_env] é\n"
     );
 }
 
@@ -404,6 +511,17 @@ fn a_rule_file_with_anything_unexpected_is_refused() {
             .len(),
         1
     );
+    for key in ["value_needs", "unless"] {
+        let with = format!("{rule}{key} = 'y'\n");
+        assert_eq!(parse_rules(&with).unwrap().len(), 1);
+        for bad in [
+            format!("{with}{key} = 'y'\n"),
+            with.replace("'y'", "'('"),
+            with.replace("'y'", "1"),
+        ] {
+            assert!(parse_rules(&bad).is_err(), "{bad}");
+        }
+    }
     for bad in [
         format!("{rule}extra = 'y'\n"),
         format!("{rule}class = 'secret'\n"),
@@ -430,6 +548,12 @@ fn hostile_input_is_handled_in_near_linear_time() {
         "password: \"".into(),
         "://a:".into(),
         format!("ey{}", "J"),
+        "key=a1b2c3d4(".into(),
+        "key=a1b2c3d4,".into(),
+        "key=a1b2c3d4;a".into(),
+        " TOKEN".into(),
+        "\\nTOKEN=".into(),
+        "--secret a/".into(),
         "é\\'\"<[REDACTED:".into(),
     ];
     let start = Instant::now();
@@ -441,5 +565,225 @@ fn hostile_input_is_handled_in_near_linear_time() {
         start.elapsed() < Duration::from_secs(60),
         "{:?}",
         start.elapsed()
+    );
+}
+
+#[test]
+fn key_and_option_rules_pass_over_code() {
+    let dashed = |tail: &str| format!("s{}-{tail}", "k");
+    let hooks = "https://hooks.slack.com";
+    let clean = [
+        "--password-file x".into(),
+        "--password $PASS".into(),
+        "--password \"$PASS\"".into(),
+        "--password <password>".into(),
+        "--password \"<password>\"".into(),
+        "--token ${{ secrets.X }}".into(),
+        "--token ${TOKEN}".into(),
+        "--token \"$(cat t)\"".into(),
+        "--token expected_identifier".into(),
+        "--secret my-secret-name --region x".into(),
+        "docker build --secret id=npmrc,src=.npmrc .".into(),
+        "--secret ./deploy/key2.txt".into(),
+        "login --password".into(),
+        "login --password --verbose".into(),
+        "login --password\nnext1line2".into(),
+        "--token-ttl 3600000 --max-tokens 4096000".into(),
+        "cmd.arg(\"--token \").arg(value)".into(),
+        "format!(\"--password \\\"{}\\\"\", p)".into(),
+        "<div class=\"sk-cube-grid sk-cube\">".into(),
+        "task-queue-worker-configuration-options-loader".into(),
+        "risk-assessment-framework-for-distributed-systems".into(),
+        dashed("proj-management-dashboard-component-wrapper"),
+        dashed("admin-panel-navigation-sidebar-collapsed-state"),
+        dashed(&"a".repeat(48)),
+        "npm_config_registry npm_lifecycle_event npm_package_version".into(),
+        "xoxo-gossip-girl-2007-season-finale".into(),
+        "xoxb-your-token-here".into(),
+        format!("{hooks}/services/T00000000/B00000000/{}", "X".repeat(24)),
+        format!("{hooks}/services/..."),
+    ];
+    for text in &clean {
+        assert_eq!(detect(text).unwrap(), [], "{text}");
+    }
+    for text in [
+        "token: expected_identifier",
+        "--token=expected_identifier",
+        "--token=${TOKEN}",
+        "idempotency_key: format!(\"{}-{}\", run, step)",
+        "let auth_token = required_management_token()?;",
+    ] {
+        assert_eq!(detect(text).unwrap(), [], "{text}");
+    }
+}
+
+/// The one rule that must find `value`, and nothing but it.
+fn assert_value(rule: &str, before: &str, value: &str, after: &str) {
+    let text = format!("{before}{value}{after}");
+    let hits = detect(&text).unwrap();
+    let found: Vec<_> = hits
+        .iter()
+        .map(|h| (h.rule_id, &text[h.range.clone()]))
+        .collect();
+    assert_eq!(found, [(rule, value)], "{text:?}");
+}
+
+#[test]
+fn the_environment_form_is_found_at_each_start() {
+    // Letters and punctuation only: the value conditions are loose.
+    let value = "qWe!rTy?uIo,pAs";
+    for start in [
+        "",
+        "+",
+        "-",
+        " ",
+        "+ ",
+        "a\n+",
+        "x ",
+        "x\t ",
+        "x;",
+        "x&&",
+        "export ",
+        "docker run -e ",
+        "a\n",
+        "env(\"",
+        "env('",
+        "see `",
+        "\"a\\n",
+    ] {
+        for name in ["TOKEN", "DB2_PASSWORD_", "MY_SECRET", "APIKEY9"] {
+            assert_value("assignment_env", &format!("{start}{name}="), value, "");
+            let other = random(8);
+            assert_value("assignment_env", &format!("{start}{name}="), &other, "");
+        }
+    }
+    for text in [
+        format!("TOKEN={}", random(7)),
+        format!("TOKEN={}", "ab".repeat(8)),
+        "TOKEN=$OTHER_ONE".into(),
+        "TOKEN=<your-token>".into(),
+        "TOKEN=(one-two-three)".into(),
+        "TOKEN = qWe!rTyuIopAs".into(),
+        "TOKEN= qWe!rTyuIopAs".into(),
+        "TOKEN =qWe!rTyuIopAs".into(),
+        "TOKEN==qWe!rTyuIopAs".into(),
+        "Token=qWe!rTyuIopAs".into(),
+        "my_TOKEN=qWe!rTyuIopAs".into(),
+        "a.TOKEN=qWe!rTyuIopAs".into(),
+        "x?TOKEN=qWe!rTyuIopAs".into(),
+        "x&TOKEN=qWe!rTyuIopAs".into(),
+        "x+TOKEN=qWe!rTyuIopAs".into(),
+        "NAME=qWe!rTyuIopAs".into(),
+    ] {
+        assert_eq!(detect(&text).unwrap(), [], "{text:?}");
+    }
+}
+
+#[test]
+fn other_unquoted_forms_need_a_whole_value_of_letters_and_digits() {
+    let value = random(16);
+    for before in [
+        "token: ",
+        "api_key = ",
+        "client.secret := ",
+        "password => ",
+        "{\"token\": ",
+        "auth_token=",
+    ] {
+        for after in [
+            "",
+            " # c",
+            "\n",
+            "\"",
+            "')",
+            "`.",
+            ",",
+            ";",
+            ",\n  x: 1",
+            "}",
+            "]",
+            ")",
+            "),",
+            "\\n",
+            "\\\"",
+            " \\",
+        ] {
+            assert_value("assignment_unquoted", before, &value, after);
+        }
+    }
+    for value in ["a1+/=_.~!@#$%^*&-", "/a1b2c3d4", "9a8b7c6d5e"] {
+        assert_value("assignment_unquoted", "token: ", value, "");
+    }
+    // Lists of `name=value`: each secret is found, the next one too.
+    for after in [";Database=d", ", User Id=u", ",other=1"] {
+        assert_value("assignment_unquoted", "Server=a;Password=", &value, after);
+    }
+    let other = random(16);
+    let list = format!("token={value},secret={other};x=1");
+    let hits = detect(&list).unwrap();
+    let found: Vec<_> = hits.iter().map(|h| &list[h.range.clone()]).collect();
+    assert_eq!(found, [&value, &other]);
+    // Cut off by another character: code, or only the front of something.
+    for after in [
+        "(x)", "::b", ":x", "<T>", "?;", ">", "|x", "{}", "[0]", ",x", ";x", ")x", "\"x", "\\x",
+        "é",
+    ] {
+        let text = format!("key: {value}{after}");
+        assert_eq!(detect(&text).unwrap(), [], "{text:?}");
+    }
+    for text in [
+        "key: abcdefghijkl".into(),
+        "key: 1234567890.5".into(),
+        format!("key: {}", random(7)),
+        format!("key: {}", "a1".repeat(8)),
+        format!("key: _{value}"),
+        format!("key: -{value}"),
+        format!("key: <{value}"),
+        format!("key: ${value}"),
+        format!("key: &{value}"),
+        format!("key: .{value}"),
+        format!("key: ={value}"),
+        "key: nl80211_get(a)".into(),
+    ] {
+        assert_eq!(detect(&text).unwrap(), [], "{text:?}");
+    }
+}
+
+#[test]
+fn a_resource_name_after_the_secret_option_is_no_hit() {
+    let long = "projects/p1/secrets/n2/versions/3";
+    for name in ["projects/abc123", long, "team/ab12cd/ef34"] {
+        for text in [
+            format!("x --secret {name} -v"),
+            format!("x --secret {name}"),
+            format!("x --secret \"{name}\""),
+            format!("x --secret '{name}'"),
+            format!("x --secret \\\"{name}\\\""),
+        ] {
+            assert_eq!(detect(&text).unwrap(), [], "{text:?}");
+        }
+    }
+    assert_eq!(detect("x --secret=projects/p1/secrets/n2").unwrap(), []);
+    assert_value("assignment_unquoted", "x secret=", "myprojects/p1", "");
+    let one = "ab12/cd34ef56";
+    let two = "ab12/cd34/ef56";
+    for (rule, quote) in [
+        ("secret_option_unquoted", ""),
+        ("secret_option_double_quoted", "\""),
+        ("secret_option_single_quoted", "'"),
+    ] {
+        assert_value(rule, &format!("x --secret {quote}"), one, quote);
+        for flag in ["secret-key", "client-secret", "password", "token"] {
+            assert_value(rule, &format!("x --{flag} {quote}"), two, quote);
+        }
+    }
+}
+
+#[test]
+fn a_key_is_found_after_an_escaped_line_break() {
+    let key = format!("s{}-{}", "k", random(48));
+    assert_eq!(
+        redacted(&format!("\"a\\n{key}\"")),
+        "\"a\\n[REDACTED:model_api_key]\""
     );
 }
