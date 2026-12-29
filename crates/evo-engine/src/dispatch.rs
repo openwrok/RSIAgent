@@ -1194,7 +1194,7 @@ impl ManagementDispatcher {
     }
 
     async fn run_job(&self, job_id: &str) -> Result<()> {
-        let (ctx, claimed) = self.claim(job_id).await?;
+        let (ctx, claimed) = crate::boxed(|| self.claim(job_id)).await?;
         let Some(job) = claimed else { return Ok(()) };
         let store = self.store.clone();
         let worker_ctx = ctx.clone();
@@ -1203,29 +1203,33 @@ impl ManagementDispatcher {
         let worker_control = control.clone();
         let optimization_runtime = self.optimization_runtime.clone();
         let mut handle = tokio::spawn(async move {
-            let request = match load_private_request(&worker_ctx, &store, &worker_job).await {
-                Ok(request) => request,
-                Err(fault) => {
-                    let step = match &fault {
-                        InputFault::Redacted { .. } => "private_input_redacted",
-                        InputFault::Other(_) => "private_input_invalid",
-                    };
-                    return ObservedWorkerExit::BeforeConsumerFailed(JobOutcome {
-                        state: ManagementJobState::Failed,
-                        step: step.into(),
-                        result: None,
-                        error_code: Some(fault.error_code().into()),
-                    });
-                }
-            };
-            match execute_request(
-                &worker_ctx,
-                &store,
-                &worker_job,
-                request,
-                &worker_control,
-                optimization_runtime.as_deref(),
-            )
+            let request =
+                match crate::boxed(|| load_private_request(&worker_ctx, &store, &worker_job)).await
+                {
+                    Ok(request) => request,
+                    Err(fault) => {
+                        let step = match &fault {
+                            InputFault::Redacted { .. } => "private_input_redacted",
+                            InputFault::Other(_) => "private_input_invalid",
+                        };
+                        return ObservedWorkerExit::BeforeConsumerFailed(JobOutcome {
+                            state: ManagementJobState::Failed,
+                            step: step.into(),
+                            result: None,
+                            error_code: Some(fault.error_code().into()),
+                        });
+                    }
+                };
+            match crate::boxed(|| {
+                execute_request(
+                    &worker_ctx,
+                    &store,
+                    &worker_job,
+                    request,
+                    &worker_control,
+                    optimization_runtime.as_deref(),
+                )
+            })
             .await
             .or_else(|error| {
                 execution_outcome(worker_job, Err(error)).map(ObservedWorkerExit::Completed)
@@ -1235,7 +1239,7 @@ impl ManagementDispatcher {
             }
         });
         let mut ticks = tokio::time::interval(std::time::Duration::from_secs(20));
-        ticks.tick().await;
+        crate::boxed(|| ticks.tick()).await;
         let observed = loop {
             tokio::select! {
                 biased;
@@ -1246,7 +1250,7 @@ impl ManagementDispatcher {
                     };
                 }
                 _ = ticks.tick() => {
-                    if let Err(error) = renew_claim(&ctx, &self.store, &job).await {
+                    if let Err(error) = crate::boxed(|| renew_claim(&ctx, &self.store, &job)).await {
                         // The same actual handle remains owned and awaited.
                         // Time/storage failure stops future steps; it does not
                         // prove network completion, refund money or abort work.
@@ -1258,12 +1262,14 @@ impl ManagementDispatcher {
         };
         control.stop();
         loop {
-            match self.finish_observed_worker(&ctx, &job, &observed).await {
+            match crate::boxed(|| self.finish_observed_worker(&ctx, &job, &observed)).await {
                 Ok(state) if is_terminal(state) => return Ok(()),
-                Ok(_) => tokio::time::sleep(std::time::Duration::from_secs(20)).await,
+                Ok(_) => {
+                    crate::boxed(|| tokio::time::sleep(std::time::Duration::from_secs(20))).await
+                }
                 Err(error @ (Error::ClockRegressed | Error::Internal)) => {
                     tracing::error!(job_id = %job.id, error = %error, "observed management exit awaiting healthy clock/storage");
-                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    crate::boxed(|| tokio::time::sleep(std::time::Duration::from_secs(20))).await;
                 }
                 Err(error) => return Err(error),
             }
@@ -2604,108 +2610,174 @@ async fn execute_request(
     let mut job = claimed.clone();
     let result = match request {
         ParsedRequest::ExperimentRegister(request) => {
-            return run_experiment_register(ctx, store, job, *request, control).await;
+            return crate::boxed(|| run_experiment_register(ctx, store, job, *request, control))
+                .await;
         }
         ParsedRequest::ExperimentRegisterCurrent(request) => {
-            run_experiment_register_current(ctx, store, &mut job, *request, control).await
+            crate::boxed(|| {
+                run_experiment_register_current(ctx, store, &mut job, *request, control)
+            })
+            .await
         }
         ParsedRequest::EvaluationStart(request) => {
-            return run_evaluation_start(ctx, store, job, request, control).await;
+            return crate::boxed(|| run_evaluation_start(ctx, store, job, request, control)).await;
         }
         ParsedRequest::EvaluationStatus(request) => {
-            return run_evaluation_status(ctx, store, job, request, control).await;
+            return crate::boxed(|| run_evaluation_status(ctx, store, job, request, control)).await;
         }
         ParsedRequest::ReplayRun(request) => {
-            run_replay(ctx, store, &mut job, *request, control).await
+            crate::boxed(|| run_replay(ctx, store, &mut job, *request, control)).await
         }
         ParsedRequest::CurriculumStep(request) => {
-            run_curriculum_step(ctx, store, &mut job, request, control).await
+            crate::boxed(|| run_curriculum_step(ctx, store, &mut job, request, control)).await
         }
         ParsedRequest::ExplorationStart(request) => {
-            return run_exploration_start(ctx, store, job, *request, control).await;
+            return crate::boxed(|| run_exploration_start(ctx, store, job, *request, control))
+                .await;
         }
         ParsedRequest::OptimizationStep(request) => {
-            run_optimization_management(
-                ctx,
-                store,
-                &mut job,
-                *request,
-                control,
-                optimization_runtime,
-            )
+            crate::boxed(|| {
+                run_optimization_management(
+                    ctx,
+                    store,
+                    &mut job,
+                    *request,
+                    control,
+                    optimization_runtime,
+                )
+            })
             .await
         }
         ParsedRequest::TraceExportPrepare(request) => {
-            return run_trace_export_prepare(ctx, store, job, *request, control).await;
+            return crate::boxed(|| run_trace_export_prepare(ctx, store, job, *request, control))
+                .await;
         }
         ParsedRequest::TraceExportPublish(request) => {
-            return run_trace_export_publish(ctx, store, job, *request, control).await;
+            return crate::boxed(|| run_trace_export_publish(ctx, store, job, *request, control))
+                .await;
         }
         ParsedRequest::BackupCreate(request) => {
-            return backup::execute(ctx, store, claimed, request, control).await;
+            return crate::boxed(|| backup::execute(ctx, store, claimed, request, control)).await;
         }
         ParsedRequest::BudgetRootAuthorize(request) => {
-            return run_budget_root_authorize(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_budget_root_authorize(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::BudgetStagePlanBind(request) => {
-            return run_budget_stage_plan_bind(ctx, store, claimed.clone(), *request, control)
-                .await;
+            return crate::boxed(|| {
+                run_budget_stage_plan_bind(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::BudgetCallsListOpen(request) => {
-            return run_budget_calls_list_open(ctx, store, claimed.clone(), *request, control)
-                .await;
+            return crate::boxed(|| {
+                run_budget_calls_list_open(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::BudgetCallReconcile(request) => {
-            return run_budget_call_reconcile(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_budget_call_reconcile(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::ImportRegister(request) => {
-            return run_import_register(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_import_register(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::ImportExecute(request) => {
-            return run_import_execute(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_import_execute(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::AssetStage(request) => {
-            return run_asset_stage(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_asset_stage(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::AssetAbort(request) => {
-            return run_asset_abort(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_asset_abort(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::AssetHandoff(request) => {
-            return run_asset_handoff(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_asset_handoff(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::ExportPrepare(request) => {
-            return run_export_prepare(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_export_prepare(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::ExportComplete(request) => {
-            return run_export_complete(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_export_complete(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::ExportAbort(request) => {
-            return run_export_abort(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_export_abort(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::MonitoringDriftRecord(request) => {
-            return run_monitoring_drift_record(ctx, store, claimed.clone(), *request, control)
-                .await;
+            return crate::boxed(|| {
+                run_monitoring_drift_record(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::ConsolidationTrigger(request) => {
-            return run_consolidation_trigger(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_consolidation_trigger(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::SeedInstall(request) => {
-            return run_seed_install(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_seed_install(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::SeedResetStage(request) => {
-            return run_seed_reset_stage(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_seed_reset_stage(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::SourceRevoke(request) => {
-            return run_source_revoke(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_source_revoke(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::CleanupContinue(request) => {
-            return run_cleanup_continue(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_cleanup_continue(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::DevelopmentProbeComposeEnable(request) => {
-            return run_probe_compose_enable(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_probe_compose_enable(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::DevelopmentProbeComposeDisable(request) => {
-            return run_probe_compose_disable(ctx, store, claimed.clone(), *request, control).await;
+            return crate::boxed(|| {
+                run_probe_compose_disable(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
         }
         ParsedRequest::Blocked(_) => {
             control.admit_step()?;
@@ -2726,16 +2798,16 @@ async fn run_optimization_management(
     control: &WorkerControl,
     runtime: Option<&crate::optimization::ManagementOptimizationRuntime>,
 ) -> Result<()> {
-    checkpoint_claim(ctx, store, job, "before_optimization_resolve", control).await?;
+    crate::boxed(|| checkpoint_claim(ctx, store, job, "before_optimization_resolve", control))
+        .await?;
     let Some(runtime) = runtime else {
         job.state = ManagementJobState::Blocked;
         job.step = "optimization_backend_unconfigured".into();
         job.error_code = Some("optimization_backend_unconfigured".into());
         return Ok(());
     };
-    let (inputs, budget) = runtime
-        .resolve_inputs(ctx, store, &job.id, &request)
-        .await?;
+    let (inputs, budget) =
+        crate::boxed(|| runtime.resolve_inputs(ctx, store, &job.id, &request)).await?;
     let claim = Arc::new(ManagementOptimizationClaim {
         caller: ctx.clone(),
         job: job.clone(),
@@ -2746,7 +2818,7 @@ async fn run_optimization_management(
         routing_policy_digest: runtime.routing_policy_digest().map(str::to_owned),
         routing_model_digest: runtime.routing_model_digest().map(str::to_owned),
     });
-    let (completed, compiled) = runtime.run_claimed(store, claim, &inputs).await?;
+    let (completed, compiled) = crate::boxed(|| runtime.run_claimed(store, claim, &inputs)).await?;
     let outcome = optimization_terminal_outcome(&completed, &compiled)?;
     job.state = outcome.state;
     job.step = outcome.step;

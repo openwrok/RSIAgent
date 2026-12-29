@@ -1276,16 +1276,16 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         // Accounting before content (plan §11, §6.6, E04): a same-key replay of a
         // settled call records its lost close before the checks below, which may
         // refuse it; their refusal and its return value are unchanged.
-        self.close_settled_bound_execution(&ctx, &request, &artifact, now)
-            .await?;
+        crate::boxed(|| self.close_settled_bound_execution(&ctx, &request, &artifact, now)).await?;
         // A malformed redaction has no qualified request identity. Refuse that
         // read before content authority; a valid same-key paid replay was
         // already closed above. Typed access refusals retain their original
         // later priority, while database errors still propagate.
-        if let Ok(Some(call)) = self
-            .store
-            .budget_call_typed(&ctx, &self.config.billing_scope, &request.request_id)
-            .await?
+        if let Ok(Some(call)) = crate::boxed(|| {
+            self.store
+                .budget_call_typed(&ctx, &self.config.billing_scope, &request.request_id)
+        })
+        .await?
             && call.request_artifact.as_ref().is_some_and(|stored| {
                 stored.schema_version == REDACTED_ARTIFACT_SCHEMA
                     && redacted_request_identity(stored).is_none()
@@ -1296,31 +1296,32 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                 &BudgetPreDispatchRefusal::CallIdReused,
             ));
         }
-        let mut session = self.store.session().await?;
-        bound.verify_current(&mut session, &ctx).await?;
+        let mut session = crate::boxed(|| self.store.session()).await?;
+        crate::boxed(|| bound.verify_current(&mut session, &ctx)).await?;
         if let Some(cap) = self.transport.formal_capability() {
-            cap.validate_optimizer_in_session(&mut session, &ctx, &bound)
-                .await?;
+            crate::boxed(|| cap.validate_optimizer_in_session(&mut session, &ctx, &bound)).await?;
         }
         let source_ids: Vec<_> = request
             .source_closure
             .iter()
             .map(|s| s.id.clone())
             .collect();
-        crate::evidence::validate_stored_sources(
-            &mut session,
-            &ctx,
-            &source_ids,
-            request.revoke_watermark,
-        )
+        crate::boxed(|| {
+            crate::evidence::validate_stored_sources(
+                &mut session,
+                &ctx,
+                &source_ids,
+                request.revoke_watermark,
+            )
+        })
         .await?;
-        let root = session
-            .root_budget(&ctx, &self.config.billing_scope)
+        let root = crate::boxed(|| session.root_budget(&ctx, &self.config.billing_scope))
             .await?
             .ok_or(Error::Budget)?;
-        let recorded = session
-            .budget_call(&ctx, &self.config.billing_scope, &request.request_id)
-            .await?;
+        let recorded = crate::boxed(|| {
+            session.budget_call(&ctx, &self.config.billing_scope, &request.request_id)
+        })
+        .await?;
         let unrecorded = recorded.is_none();
         if let Some(call) = recorded {
             if call.actual_input_digest != request.cache_key_digest
@@ -1337,7 +1338,7 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                 ));
             }
             if let Some(claim) = management {
-                claim.require_call(&mut session, &call, &artifact).await?;
+                crate::boxed(|| claim.require_call(&mut session, &call, &artifact)).await?;
             }
             if call.state != BudgetCallState::Reserved {
                 let response = bound_existing_response(&request, &root, &call)?;
@@ -1389,7 +1390,7 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             now,
         };
         if let Some(claim) = management
-            && let Err(error) = claim.admit_new(&mut session).await
+            && let Err(error) = crate::boxed(|| claim.admit_new(&mut session)).await
         {
             if let Some(response) = management_pre_commit_refusal(&request, &error) {
                 return Ok(response);
@@ -1400,9 +1401,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             return Ok(refusal);
         }
         if unrecorded
-            && let Some(refusal) = self
-                .registration_refusal(&mut session, &ctx, &request)
-                .await?
+            && let Some(refusal) =
+                crate::boxed(|| self.registration_refusal(&mut session, &ctx, &request)).await?
         {
             return Ok(refusal);
         }
@@ -1414,25 +1414,28 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             }),
             None => StagePlanAttribution::Unattributed,
         };
-        let mut call = match session
-            .reserve_budget_call_with_stage_plan_typed(
+        let mut call = match crate::boxed(|| {
+            session.reserve_budget_call_with_stage_plan_typed(
                 &ctx,
                 &reservation,
                 &source_ids,
                 &attribution,
             )
-            .await?
+        })
+        .await?
         {
             Ok(call) => call,
             Err(refusal) => {
                 if refusal.is_stage_plan() {
                     drop(session);
-                    self.append_stage_plan_refusal(
-                        &ctx,
-                        &reservation.billing_scope,
-                        reservation.stage,
-                        &refusal,
-                    )
+                    crate::boxed(|| {
+                        self.append_stage_plan_refusal(
+                            &ctx,
+                            &reservation.billing_scope,
+                            reservation.stage,
+                            &refusal,
+                        )
+                    })
                     .await?;
                 }
                 return Ok(pre_dispatch_refusal(&request, &refusal));
@@ -1478,8 +1481,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                 )
                 .await?;
             if let Some(claim) = management
-                && let Err(error) = claim
-                    .record_call(
+                && let Err(error) = crate::boxed(|| {
+                    claim.record_call(
                         &mut session,
                         ctx.actor(),
                         crate::dispatch::ManagementOptimizationCallSource::Model(&bound),
@@ -1487,7 +1490,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                         &root,
                         &artifact,
                     )
-                    .await
+                })
+                .await
             {
                 if let Some(response) = management_pre_commit_refusal(&request, &error) {
                     return Ok(response);
@@ -1497,7 +1501,7 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             session.commit().await?;
             return Ok(undispatched_terminal_response(&request, &released));
         } else {
-            match session.begin_budget_dispatch_typed(&ctx, &fence).await? {
+            match crate::boxed(|| session.begin_budget_dispatch_typed(&ctx, &fence)).await? {
                 Ok(decision) => decision,
                 Err(BudgetPreDispatchRefusal::SourceRevoked) => {
                     // Drop this session, including a reservation/refence made in
@@ -1514,13 +1518,15 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                     // both are released here, with exactly one refusal event, in
                     // this same commit. A dispatched or uncertain call never
                     // reaches this branch and is never refunded.
-                    self.release_stage_plan_refusal_in_session(
-                        &mut session,
-                        &ctx,
-                        &fence,
-                        call.stage,
-                        &refusal,
-                    )
+                    crate::boxed(|| {
+                        self.release_stage_plan_refusal_in_session(
+                            &mut session,
+                            &ctx,
+                            &fence,
+                            call.stage,
+                            &refusal,
+                        )
+                    })
                     .await?;
                     session.commit().await?;
                     return Ok(pre_dispatch_refusal(&request, &refusal));
@@ -1534,8 +1540,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                         )
                         .await?;
                     if let Some(claim) = management
-                        && let Err(error) = claim
-                            .record_call(
+                        && let Err(error) = crate::boxed(|| {
+                            claim.record_call(
                                 &mut session,
                                 ctx.actor(),
                                 crate::dispatch::ManagementOptimizationCallSource::Model(&bound),
@@ -1543,7 +1549,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                                 &root,
                                 &artifact,
                             )
-                            .await
+                        })
+                        .await
                     {
                         if let Some(response) = management_pre_commit_refusal(&request, &error) {
                             return Ok(response);
@@ -1556,8 +1563,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             }
         };
         if let Some(claim) = management
-            && let Err(error) = claim
-                .record_call(
+            && let Err(error) = crate::boxed(|| {
+                claim.record_call(
                     &mut session,
                     ctx.actor(),
                     crate::dispatch::ManagementOptimizationCallSource::Model(&bound),
@@ -1565,7 +1572,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                     &root,
                     &artifact,
                 )
-                .await
+            })
+            .await
         {
             if let Some(response) = management_pre_commit_refusal(&request, &error) {
                 return Ok(response);
@@ -1578,8 +1586,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         if !decision.new_dispatch {
             return bound_existing_response(&request, &root, &decision.call);
         }
-        let response = self
-            .execute_committed_model(
+        let response = crate::boxed(|| {
+            self.execute_committed_model(
                 ctx.clone(),
                 request.clone(),
                 root,
@@ -1587,9 +1595,13 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                 fence,
                 provenance,
             )
-            .await?;
-        let mut current = self.store.session().await?;
-        if bound.verify_current(&mut current, &ctx).await.is_err() {
+        })
+        .await?;
+        let mut current = crate::boxed(|| self.store.session()).await?;
+        if crate::boxed(|| bound.verify_current(&mut current, &ctx))
+            .await
+            .is_err()
+        {
             if let ModelResponse::Completed {
                 execution_receipt, ..
             } = response
