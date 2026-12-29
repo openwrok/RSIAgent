@@ -90,17 +90,18 @@ fn only_questions(content: &str) -> bool {
 /// parentheses is judged by the first stage of its pipeline; `sudo`, `env`,
 /// `time`, `nohup` and `sh -c` are looked through. A read-only program other than
 /// `curl` and `wget` does not count when its command has no pipe and sends stdout
-/// to an ordinary file by `>`, `>>`, `1>` or `&>`, and nowhere else. An unclosed
-/// quote, no command at all or a here-document whose end is in doubt counts as
-/// read-only.
+/// to an ordinary file by `>`, `>>` or `1>`, and nowhere else. An unclosed quote, no
+/// command at all or a here-document whose end is in doubt counts as read-only.
 fn reads_verbatim(command: &str, depth: usize) -> bool {
-    let Some(commands) = parse(command, depth) else {
-        return true;
+    let reads = |line: &str| {
+        parse(line, depth).is_none_or(|commands| {
+            let read_only = |command| judge(command, depth) == Verdict::ReadOnly;
+            commands.is_empty() || commands.iter().any(read_only)
+        })
     };
-    commands.is_empty()
-        || commands
-            .iter()
-            .any(|command| judge(command, depth) == Verdict::ReadOnly)
+    // A POSIX shell takes `a &> f` for `a &` and then `> f`. Which shell runs the
+    // line is not known, so both readings must pass.
+    reads(command) || command.contains("&>") && reads(&command.replace("&>", "& >"))
 }
 
 #[derive(Default)]
@@ -200,14 +201,7 @@ fn judge(command: &Command, mut depth: usize) -> Verdict {
             "sh" | "bash" | "zsh" | "dash" => {
                 // A redirection of the shell's own does not cover what its
                 // command line sends elsewhere, so it is never `ToFile`.
-                let posix = matches!(program, "sh" | "dash");
                 let reads = shell_script(words).is_some_and(|script| {
-                    // A POSIX shell takes `a &> f` for `a &` and then `> f`.
-                    let script = if posix {
-                        script.replace("&>", "& >")
-                    } else {
-                        script
-                    };
                     depth >= SHELL_DEPTH || reads_verbatim(&script, depth + 1)
                 });
                 return if reads {
@@ -322,9 +316,7 @@ fn is_assignment(word: &str) -> bool {
 enum Operator {
     /// `>`, `>>`.
     Write,
-    /// `&>`: both streams.
-    Both,
-    /// `>|`, `>&`, `&>>`.
+    /// `>|`, `>&`, `&>`, `&>>`.
     OtherWrite,
     /// `<`, `<>`, `<&`, `<<<`.
     Read,
@@ -387,13 +379,11 @@ impl Parser {
 
     fn apply(&mut self, redirect: Redirect, target: Option<String>, quoted: bool) {
         let writes_stdout = match redirect.operator {
-            Operator::Write | Operator::Both | Operator::OtherWrite => {
-                redirect.names_stdout != Some(false)
-            }
+            Operator::Write | Operator::OtherWrite => redirect.names_stdout != Some(false),
             Operator::Read | Operator::HereDocument { .. } => redirect.names_stdout == Some(true),
         };
         if writes_stdout && !self.piped {
-            let to_file = matches!(redirect.operator, Operator::Write | Operator::Both)
+            let to_file = matches!(redirect.operator, Operator::Write)
                 && !redirect.padded
                 && target.as_deref().is_some_and(is_ordinary_file);
             if !to_file {
@@ -595,11 +585,8 @@ fn parse(command: &str, depth: usize) -> Option<Vec<Command>> {
             let operator = match c {
                 '&' => {
                     next('>');
-                    if next('>') {
-                        Operator::OtherWrite
-                    } else {
-                        Operator::Both
-                    }
+                    next('>');
+                    Operator::OtherWrite
                 }
                 '>' if next('&') || next('|') => Operator::OtherWrite,
                 '>' if next('>') && numbered => Operator::OtherWrite,

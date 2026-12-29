@@ -2809,6 +2809,291 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
                 self.assertEqual(len(gate_tools.before_calls), 0)
         self.assertEqual(p_tools.arm_state().disallowed_tool_type_requests, 4)
 
+    def test_concurrent_close_serialized_no_attribute_error_single_unregister(self) -> None:
+        """Concurrent proxy.close() calls serialize cleanly, drain in-flight dispatch, and unregister once."""
+        in_upstream = threading.Event()
+        release_upstream = threading.Event()
+
+        def slow_handler(h: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            in_upstream.set()
+            release_upstream.wait(timeout=5)
+            _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+
+        up = _FakeUpstream(slow_handler)
+        self.addCleanup(up.close)
+
+        unreg_count = 0
+        unreg_lock = threading.Lock()
+        unreg_done = threading.Event()
+
+        class _CountingGate:
+            budget_line = "B-01"
+
+            def __init__(self) -> None:
+                self.before_calls: list[Any] = []
+                self.after_calls: list[dict[str, Any]] = []
+
+            def register_proxy(self, _proxy_id: str) -> None:
+                return None
+
+            def unregister_proxy(self, _proxy_id: str) -> None:
+                nonlocal unreg_count
+                with unreg_lock:
+                    unreg_count += 1
+                unreg_done.set()
+
+            def before_forward(self, ctx: Any) -> Any:
+                self.before_calls.append(ctx)
+                return self.mp_ref.PreForwardDecision(
+                    allowed=True, token=f"tok-{len(self.before_calls)}"
+                )
+
+            def after_settle(self, ctx: Any, token: str, **kwargs: Any) -> None:
+                self.after_calls.append({"token": token, **kwargs})
+
+        gate = _CountingGate()
+        gate.mp_ref = self.mp  # type: ignore[attr-defined]
+        proxy = self._start_h_proxy(up, gate=gate)
+
+        class _ObsLock:
+            def __init__(self) -> None:
+                self._inner = threading.Lock()
+                self.waiter_queued = threading.Event()
+
+            def __enter__(self) -> _ObsLock:
+                if not self._inner.acquire(blocking=False):
+                    self.waiter_queued.set()
+                    self._inner.acquire()
+                return self
+
+            def __exit__(self, *_exc: Any) -> None:
+                self._inner.release()
+
+        obs_serial = _ObsLock()
+        proxy._dispatch_serial_lock = obs_serial  # type: ignore[assignment]
+
+        req_body = json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8")
+        req_result: dict[str, Any] = {}
+
+        def _do_req() -> None:
+            req_result["resp"] = self._raw_post(proxy, req_body)
+
+        t_req = threading.Thread(target=_do_req, daemon=True)
+        t_req.start()
+        self.assertTrue(in_upstream.wait(timeout=5))
+
+        n_closers = 8
+        barrier = threading.Barrier(n_closers)
+        close_errors: list[BaseException] = []
+        close_returned_early: list[bool] = []
+        err_lock = threading.Lock()
+
+        def _do_close() -> None:
+            barrier.wait(timeout=5)
+            try:
+                proxy.close()
+                if not unreg_done.is_set():
+                    with err_lock:
+                        close_returned_early.append(True)
+            except BaseException as exc:  # pragma: no cover
+                with err_lock:
+                    close_errors.append(exc)
+
+        closers = [threading.Thread(target=_do_close, daemon=True) for _ in range(n_closers)]
+        for t in closers:
+            t.start()
+        # Wait deterministically until the lock holder hits _dispatch_serial_lock behind in-flight request!
+        self.assertTrue(obs_serial.waiter_queued.wait(timeout=5))
+        self.assertTrue(all(t.is_alive() for t in closers))
+        release_upstream.set()
+        t_req.join(timeout=5)
+        for t in closers:
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive())
+
+        self.assertEqual(close_errors, [])
+        self.assertEqual(close_returned_early, [])
+        self.assertEqual(unreg_count, 1)
+        self.assertEqual(req_result["resp"][0], 200)
+        self.assertEqual(len(gate.after_calls), 1)
+
+        # Rapid 20-round barrier stress to deterministically catch unlocked concurrent close() races.
+        for _ in range(20):
+            up_r = _FakeUpstream(
+                lambda h, r: _send_json_response(
+                    h, 200, {"model": self.reg_model, "usage": {"input_tokens": 1, "output_tokens": 1}}
+                )
+            )
+            self.addCleanup(up_r.close)
+            unreg_r = 0
+
+            class _SimpleCountGate:
+                budget_line = "B-01"
+
+                def register_proxy(self, _pid: str) -> None:
+                    return None
+
+                def unregister_proxy(self, _pid: str) -> None:
+                    nonlocal unreg_r
+                    unreg_r += 1
+
+                def before_forward(self, ctx: Any) -> Any:
+                    return self.mp_ref.PreForwardDecision(allowed=True, token="tok")
+
+                def after_settle(self, ctx: Any, token: str, **kwargs: Any) -> None:
+                    return None
+
+            g_r = _SimpleCountGate()
+            g_r.mp_ref = self.mp  # type: ignore[attr-defined]
+            p_r = self._start_h_proxy(up_r, gate=g_r)
+            b_r = threading.Barrier(8)
+            errs_r: list[BaseException] = []
+
+            def _close_r(p_obj: Any = p_r, bar: Any = b_r, bag: list[BaseException] = errs_r) -> None:
+                bar.wait(timeout=5)
+                try:
+                    p_obj.close()
+                except BaseException as exc:  # pragma: no cover
+                    bag.append(exc)
+
+            threads_r = [threading.Thread(target=_close_r, daemon=True) for _ in range(8)]
+            for t in threads_r:
+                t.start()
+            for t in threads_r:
+                t.join(timeout=5)
+            self.assertEqual(errs_r, [])
+            self.assertEqual(unreg_r, 1)
+
+    def test_non_model_path_refuses_503_when_closing_and_rejects_surrogate_expected_model(self) -> None:
+        """Non-model path checks _closing (503, 0 outbound) and expected_model_version rejects surrogates."""
+        import socket
+
+        # 1) expected_model_version with lone surrogate must raise ValueError (not UnicodeEncodeError).
+        up_m = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 1, "output_tokens": 1}}
+            )
+        )
+        self.addCleanup(up_m.close)
+        cfg_surr = self.mp.MeteringProxyConfig(
+            model_endpoint=f"http://{up_m.host}:{up_m.port}/v1/messages",
+            network_allowlist=(f"{up_m.host}:{up_m.port}",),
+            prices=self.prices,
+            profile_max_output_tokens=200,
+            wall_clock_limit_ms=60_000,
+            bound_context=self._bound_ctx(),
+            dispatch_gate=self._make_gate(),
+            expected_model_version="\ud800",
+            allowed_request_body_keys=("model", "max_tokens"),
+            allowed_request_headers=("content-type",),
+        )
+        with self.assertRaises(ValueError) as cm_surr:
+            self.mp.MeteringProxyServer(cfg_surr)
+        self.assertNotIsInstance(cm_surr.exception, UnicodeEncodeError)
+
+        # 2) Non-model allowlisted host:port succeeds when open, refuses 503 with 0 outbound when _closing=True.
+        non_model_up = _FakeUpstream(
+            lambda h, r: _send_json_response(h, 200, {"mirror": "ok"})
+        )
+        self.addCleanup(non_model_up.close)
+
+        in_unreg = threading.Event()
+        release_unreg = threading.Event()
+
+        class _HoldUnregGate:
+            budget_line = "B-01"
+
+            def register_proxy(self, _pid: str) -> None:
+                return None
+
+            def unregister_proxy(self, _pid: str) -> None:
+                in_unreg.set()
+                release_unreg.wait(timeout=5)
+
+            def before_forward(self, ctx: Any) -> Any:
+                return self.mp_ref.PreForwardDecision(allowed=True, token="tok")
+
+            def after_settle(self, ctx: Any, token: str, **kwargs: Any) -> None:
+                return None
+
+        gate_nm = _HoldUnregGate()
+        gate_nm.mp_ref = self.mp  # type: ignore[attr-defined]
+        cfg_nm = self.mp.MeteringProxyConfig(
+            model_endpoint=f"http://{up_m.host}:{up_m.port}/v1/messages",
+            network_allowlist=(
+                f"{up_m.host}:{up_m.port}",
+                f"{non_model_up.host}:{non_model_up.port}",
+            ),
+            prices=self.prices,
+            profile_max_output_tokens=200,
+            wall_clock_limit_ms=60_000,
+            bound_context=self._bound_ctx(),
+            dispatch_gate=gate_nm,
+            expected_model_version=self.reg_model,
+            allowed_request_body_keys=("model", "max_tokens"),
+            allowed_request_headers=("content-type",),
+        )
+        p_nm = self.mp.MeteringProxyServer(cfg_nm)
+        p_nm.start()
+        self.addCleanup(p_nm.close)
+
+        # Positive control: non-model GET succeeds while open.
+        conn_ok = http.client.HTTPConnection("127.0.0.1", p_nm.port, timeout=5)
+        try:
+            conn_ok.request("GET", f"http://{non_model_up.host}:{non_model_up.port}/pkg/index.json")
+            r_ok = conn_ok.getresponse()
+            r_ok.read()
+            self.assertEqual(r_ok.status, 200)
+        finally:
+            conn_ok.close()
+        self.assertEqual(len(non_model_up.requests), 1)
+
+        # Now deterministically pause inside _read_request_body on a non-model request,
+        # invoke close() so _closing=True while socket is still open, then deliver body -> 503, 0 new outbound!
+        reading_body = threading.Event()
+        orig_read_body = p_nm._read_request_body
+
+        def _wrapped_read_body(*args: Any, **kwargs: Any) -> bytes:
+            reading_body.set()
+            return orig_read_body(*args, **kwargs)
+
+        p_nm._read_request_body = _wrapped_read_body  # type: ignore[method-assign]
+        nm_body = b"ping=1"
+        sock = socket.create_connection(("127.0.0.1", p_nm.port), timeout=5)
+        t_close: threading.Thread | None = None
+        try:
+            hdrs = (
+                f"POST http://{non_model_up.host}:{non_model_up.port}/pkg/upload HTTP/1.1\r\n"
+                f"Host: {non_model_up.host}:{non_model_up.port}\r\n"
+                f"Content-Length: {len(nm_body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(hdrs)
+            self.assertTrue(reading_body.wait(timeout=5))
+
+            t_close = threading.Thread(target=p_nm.close, daemon=True)
+            t_close.start()
+            self.assertTrue(in_unreg.wait(timeout=5))
+
+            sock.sendall(nm_body)
+            raw_resp = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw_resp += chunk
+        finally:
+            sock.close()
+            release_unreg.set()
+            if t_close is not None:
+                t_close.join(timeout=5)
+
+        self.assertIn(b" 503 ", raw_resp)
+        self.assertIn(b"proxy_closing", raw_resp)
+        self.assertEqual(len(non_model_up.requests), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
