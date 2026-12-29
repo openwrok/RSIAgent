@@ -33,3 +33,9 @@ tempfile = "3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Tests hash, parse and store the same records many times. Only third-party code is
+# optimized: this workspace's own crates keep the plain dev profile, and debug
+# assertions and overflow checks stay on everywhere.
+[profile.dev.package."*"]
+opt-level = 2
