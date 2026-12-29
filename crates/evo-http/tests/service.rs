@@ -3365,7 +3365,8 @@ async fn put_memory_record(store: &evo_storage::Store, database: &std::path::Pat
 async fn a_trace_under_the_id_of_a_memory_record_is_a_conflict_that_writes_nothing() {
     let (dir, state) = state(registry()).await;
     let database = dir.path().join("http.sqlite3");
-    put_memory_record(state.service.store(), &database, "rec-taken").await;
+    let taken = format!("rec_{}", "a".repeat(32));
+    put_memory_record(state.service.store(), &database, &taken).await;
     let (base, task) = spawn(state).await;
     let client = reqwest::Client::new();
     let trace = |id: &str| {
@@ -3386,7 +3387,7 @@ async fn a_trace_under_the_id_of_a_memory_record_is_a_conflict_that_writes_nothi
         &base,
         "/v1/host/trace",
         Some(HOST_TOKEN),
-        trace("rec-taken"),
+        trace(&taken),
     )
     .await;
     assert_eq!(refused.status(), StatusCode::CONFLICT);
@@ -3397,7 +3398,7 @@ async fn a_trace_under_the_id_of_a_memory_record_is_a_conflict_that_writes_nothi
         &base,
         "/v1/host/trace",
         Some(HOST_TOKEN),
-        trace("rec-free"),
+        trace(&format!("rec_{}", "b".repeat(32))),
     )
     .await;
     assert_eq!(stored.status(), StatusCode::OK);

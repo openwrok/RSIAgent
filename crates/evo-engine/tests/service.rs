@@ -975,40 +975,10 @@ async fn put_memory_record(store: &evo_storage::Store, database: &std::path::Pat
 #[tokio::test]
 async fn a_trace_cannot_be_stored_under_the_id_of_a_memory_record() {
     let (dir, service, host, _config) = setup().await;
-    put_memory_record(
-        service.store(),
-        &dir.path().join("service.sqlite3"),
-        "rec-taken",
-    )
-    .await;
-    let before = tables(dir.path());
-    let refused = service
-        .record_trace(&host, &trace_authority("rec-taken"))
-        .await;
-    assert!(
-        matches!(&refused, Err(Error::Conflict(m)) if m.contains("a memory record already has this id")),
-        "{refused:?}"
-    );
-    assert_eq!(tables(dir.path()), before);
-}
-
-#[tokio::test]
-async fn prepare_cannot_create_a_service_run_under_the_id_of_a_memory_record() {
-    let (dir, service, _host, config) = setup().await;
-    let agent = context("agent-a", Role::Agent);
-    let id = format!(
-        "run-{}",
-        &hash(
-            ["tenant-a", "agent-a", "prepare.v3", "record-first"]
-                .join("\0")
-                .as_bytes()
-        )[..24]
-    );
+    let id = format!("rec_{}", "a".repeat(32));
     put_memory_record(service.store(), &dir.path().join("service.sqlite3"), &id).await;
     let before = tables(dir.path());
-    let refused = service
-        .prepare_complete(&agent, keyed_prepare("record-first"), &config)
-        .await;
+    let refused = service.record_trace(&host, &trace_authority(&id)).await;
     assert!(
         matches!(&refused, Err(Error::Conflict(m)) if m.contains("a memory record already has this id")),
         "{refused:?}"

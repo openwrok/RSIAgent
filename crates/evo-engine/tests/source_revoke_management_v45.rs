@@ -524,35 +524,61 @@ async fn put_memory_record(store: &evo_storage::Store, database: &std::path::Pat
     .execute(&mut connection)
     .await
     .unwrap();
+    sqlx::query("UPDATE memory_banks SET current_seq=1,record_count=1,active_count=1")
+        .execute(&mut connection)
+        .await
+        .unwrap();
     connection.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn a_memory_record_is_revoked_and_its_unfinished_cleanup_is_reported() {
+async fn a_memory_record_is_revoked_and_its_text_is_cleared() {
+    use evo_storage::sqlx::{self, Connection};
     let fixture = Fixture::new().await;
-    put_memory_record(&fixture.store, &fixture.database, "rec-source").await;
+    let record = format!("rec_{}", "a".repeat(32));
+    put_memory_record(&fixture.store, &fixture.database, &record).await;
     let status = fixture
         .run_job(
             OPERATION,
-            revoke_payload("revoke-record", "memory_record", "rec-source"),
+            revoke_payload("revoke-record", "memory_record", &record),
         )
         .await;
     let (kind, id, cleanup_job_id, _, _) = revoked(&status);
     assert_eq!(
         (kind, id.as_str()),
-        (ManagementRevocationSourceKind::MemoryRecord, "rec-source")
-    );
-    let page = fixture
-        .run_job(
-            "cleanup.continue",
-            continue_payload("continue-record", &cleanup_job_id, 16),
+        (
+            ManagementRevocationSourceKind::MemoryRecord,
+            record.as_str()
         )
-        .await;
-    assert_eq!(page["state"], json!("blocked"), "{page}");
-    assert_eq!(
-        page["result"]["source_kind"],
-        json!("memory_record"),
-        "{page}"
     );
-    assert_eq!(page["result"]["cleanup_state"], json!("failed"), "{page}");
+    let mut last = Value::Null;
+    for key in 0..20 {
+        last = fixture
+            .run_job(
+                "cleanup.continue",
+                continue_payload(&format!("record-page-{key}"), &cleanup_job_id, 16),
+            )
+            .await;
+        assert_eq!(
+            last["result"]["source_kind"],
+            json!("memory_record"),
+            "{last}"
+        );
+        if last["result"]["cleanup_state"] == json!("complete") {
+            break;
+        }
+    }
+    assert_eq!(last["result"]["cleanup_state"], json!("complete"), "{last}");
+    let mut connection =
+        sqlx::SqliteConnection::connect(&format!("sqlite://{}", fixture.database.display()))
+            .await
+            .unwrap();
+    let (state, summary): (String, Option<String>) =
+        sqlx::query_as("SELECT state,narrative_summary FROM memory_records WHERE record_id=?")
+            .bind(&record)
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
+    assert_eq!(state, "revoked");
+    assert_ne!(summary.as_deref(), Some("summary"));
 }
