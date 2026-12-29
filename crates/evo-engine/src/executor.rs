@@ -64,6 +64,10 @@ pub(crate) struct ObservedPeerIdentity {
     pid: Option<u32>,
 }
 impl ObservedPeerIdentity {
+    #[cfg(test)]
+    pub(crate) fn for_test(uid: u32, gid: u32, pid: Option<u32>) -> Self {
+        Self { uid, gid, pid }
+    }
     pub(crate) fn uid(&self) -> u32 {
         self.uid
     }
