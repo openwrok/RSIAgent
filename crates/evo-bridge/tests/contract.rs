@@ -4,6 +4,7 @@
 
 mod support;
 
+use evo_core::capacity::{CapacityItem, MAX_PREPARE, MAX_RUNS, MAX_SKILLS};
 use evo_core::{CandidateState, Proposal, fingerprint, now};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Method};
@@ -14,8 +15,9 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use support::mock_serve::{
-    MockConfig, MockIdentity, RunningMock, check_binary_freshness, format_explicit_rsia_bin_notice,
-    resolve_rsia_binary, resolve_rsia_binary_from, rsia_dependency_source_paths,
+    MockConfig, MockIdentity, PrepareHold, RunningMock, check_binary_freshness,
+    format_explicit_rsia_bin_notice, resolve_rsia_binary, resolve_rsia_binary_from,
+    rsia_dependency_source_paths,
 };
 use support::schema_check::{
     ErrorCodeRegistry, KNOWN_UNENFORCED_X_KEYWORDS, SchemaStore, jcs_canonical,
@@ -502,6 +504,7 @@ impl RealServe {
 #[derive(Debug)]
 struct Observed {
     status: u16,
+    content_type: Option<String>,
     body: Value,
     error_code: Option<String>,
 }
@@ -509,6 +512,7 @@ struct Observed {
 #[derive(Debug)]
 struct RawObserved {
     status: u16,
+    content_type: Option<String>,
     bytes: Vec<u8>,
 }
 
@@ -568,8 +572,17 @@ async fn send_raw(
         .await
         .unwrap_or_else(|e| panic!("request to {base_url}{path} failed: {e}"));
     let status = resp.status().as_u16();
+    let content_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let bytes = resp.bytes().await.unwrap().to_vec();
-    RawObserved { status, bytes }
+    RawObserved {
+        status,
+        content_type,
+        bytes,
+    }
 }
 
 async fn send_case(client: &Client, base_url: &str, spec: &CaseSpec) -> Observed {
@@ -598,6 +611,7 @@ async fn send_case(client: &Client, base_url: &str, spec: &CaseSpec) -> Observed
         .map(String::from);
     Observed {
         status: raw.status,
+        content_type: raw.content_type,
         body,
         error_code,
     }
@@ -632,6 +646,20 @@ fn assert_case_matches_with_context(
         "[{}] mock vs real status mismatch",
         spec.name
     );
+    if spec.expected_status == 200 {
+        let mock_ct = mock.content_type.as_deref().unwrap_or("");
+        let real_ct = real.content_type.as_deref().unwrap_or("");
+        assert!(
+            mock_ct.starts_with("application/json"),
+            "[{}] mock 200 Content-Type must be application/json, got {mock_ct:?}",
+            spec.name
+        );
+        assert!(
+            real_ct.starts_with("application/json"),
+            "[{}] real 200 Content-Type must be application/json, got {real_ct:?}",
+            spec.name
+        );
+    }
     assert_eq!(
         mock.error_code.as_deref(),
         spec.expected_error_code,
@@ -6206,4 +6234,663 @@ fn schema_and_error_code_validators_reject_contract_violations() {
         )
         .unwrap_err();
     assert!(err.contains("duplicate array item"), "{err}");
+}
+
+#[tokio::test]
+async fn feedback_and_prepare_can_share_same_request_key_on_both_servers() {
+    let client = Client::builder().no_proxy().build().unwrap();
+    let mock = RunningMock::spawn(MockConfig::single_identity_parity(
+        NAMESPACE,
+        AGENT_ACTOR,
+        AGENT_TOKEN,
+        HOST_TOKEN,
+        ADMIN_TOKEN,
+        EVALUATOR_ACTOR,
+        EVALUATOR_TOKEN,
+    ))
+    .await;
+    let real = RealServe::spawn(true).await;
+    let schemas = SchemaStore::load_default();
+    let errors = ErrorCodeRegistry::load_default();
+
+    let shared_key = "shared-prepare-feedback-key";
+    let prep_spec = CaseSpec {
+        name: "prepare_allow_shared_key",
+        method: Method::POST,
+        path: "/v1/tools/prepare",
+        token: Some(AGENT_TOKEN),
+        extra_headers: &[],
+        raw_body: Some(
+            json!({
+                "request_key": shared_key,
+                "goal": "shared key prepare",
+                "capabilities": ["fs_read"]
+            })
+            .to_string(),
+        ),
+        expected_status: 200,
+        expected_error_code: None,
+        response_schema: None,
+    };
+    let before = now().unwrap();
+    let mock_prep = send_case(&client, &mock.base_url, &prep_spec).await;
+    let real_prep = send_case(&client, &real.base_url, &prep_spec).await;
+    let after = now().unwrap();
+    let mut mock_aliases = IdAliasTable::default();
+    let mut real_aliases = IdAliasTable::default();
+    assert_case_matches_with_context(
+        &prep_spec,
+        &mock_prep,
+        &real_prep,
+        &ParityContext {
+            mock_aliases: &mock_aliases,
+            real_aliases: &real_aliases,
+            time_window: Some(TimeWindow {
+                before_secs: before,
+                after_secs: after,
+            }),
+            schemas: &schemas,
+            errors: &errors,
+        },
+    );
+    let mock_run_id = mock_prep.body["run"]["id"].as_str().unwrap().to_owned();
+    let real_run_id = real_prep.body["run"]["id"].as_str().unwrap().to_owned();
+    mock_aliases.register("run", &mock_run_id);
+    real_aliases.register("run", &real_run_id);
+
+    // Feedback reusing the EXACT SAME request_key used by prepare succeeds on both servers.
+    let fb_base = CaseSpec {
+        name: "feedback_allow_shared_key",
+        method: Method::POST,
+        path: "/v1/tools/feedback",
+        token: Some(AGENT_TOKEN),
+        extra_headers: &[],
+        raw_body: None,
+        expected_status: 200,
+        expected_error_code: None,
+        response_schema: None,
+    };
+    let fb_body = |run_id: &str| {
+        json!({
+            "request_key": shared_key,
+            "run_id": run_id,
+            "outcome": "success",
+            "details": "feedback using same request_key as prepare"
+        })
+        .to_string()
+    };
+    let mock_fb = send_case(
+        &client,
+        &mock.base_url,
+        &fb_base.with_body(fb_body(&mock_run_id)),
+    )
+    .await;
+    let real_fb = send_case(
+        &client,
+        &real.base_url,
+        &fb_base.with_body(fb_body(&real_run_id)),
+    )
+    .await;
+    assert_case_matches_with_context(
+        &fb_base,
+        &mock_fb,
+        &real_fb,
+        &ParityContext {
+            mock_aliases: &mock_aliases,
+            real_aliases: &real_aliases,
+            time_window: None,
+            schemas: &schemas,
+            errors: &errors,
+        },
+    );
+}
+
+#[tokio::test]
+async fn capacity_bounds_runs_and_skills_match_real_serve() {
+    assert_eq!(MAX_PREPARE, 5);
+    assert_eq!(MAX_RUNS, 1_000);
+    assert_eq!(MAX_SKILLS, 1_000);
+    assert_eq!(CapacityItem::InflightPrepare.label(), "inflight_prepare");
+    assert_eq!(CapacityItem::Run.label(), "runs");
+    assert_eq!(CapacityItem::Skill.label(), "skills");
+
+    let client = Client::builder().no_proxy().build().unwrap();
+    let schemas = SchemaStore::load_default();
+    let errors = ErrorCodeRegistry::load_default();
+
+    // 1. Run capacity (MAX_RUNS = 1,000): 1..=1,000 pass, replay at full passes, 1,001 -> 409 runs.
+    let mock_runs = RunningMock::spawn(MockConfig::single_identity_parity(
+        NAMESPACE,
+        AGENT_ACTOR,
+        AGENT_TOKEN,
+        HOST_TOKEN,
+        ADMIN_TOKEN,
+        EVALUATOR_ACTOR,
+        EVALUATOR_TOKEN,
+    ))
+    .await;
+    let real_runs = RealServe::spawn(true).await;
+
+    for i in 0..MAX_RUNS {
+        let body = json!({
+            "request_key": format!("cap-run-{i}"),
+            "goal": "capacity run fill",
+            "capabilities": []
+        })
+        .to_string();
+        let m = send_raw(
+            &client,
+            &mock_runs.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&body),
+        )
+        .await;
+        let r = send_raw(
+            &client,
+            &real_runs.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&body),
+        )
+        .await;
+        assert_eq!(
+            m.status,
+            200,
+            "mock run #{i} failed: {}",
+            String::from_utf8_lossy(&m.bytes)
+        );
+        assert_eq!(
+            r.status,
+            200,
+            "real run #{i} failed: {}",
+            String::from_utf8_lossy(&r.bytes)
+        );
+    }
+
+    // Zero-delta replay of an existing key remains 200 at full run capacity on both servers.
+    let replay_run = json!({
+        "request_key": "cap-run-0",
+        "goal": "capacity run fill",
+        "capabilities": []
+    })
+    .to_string();
+    let m_rep = send_raw(
+        &client,
+        &mock_runs.base_url,
+        Method::POST,
+        "/v1/tools/prepare",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(&replay_run),
+    )
+    .await;
+    let r_rep = send_raw(
+        &client,
+        &real_runs.base_url,
+        Method::POST,
+        "/v1/tools/prepare",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(&replay_run),
+    )
+    .await;
+    assert_eq!(m_rep.status, 200);
+    assert_eq!(r_rep.status, 200);
+
+    // 1,001st distinct prepare must fail with 409 conflict + exact runs details on both servers.
+    let over_run_spec = CaseSpec {
+        name: "prepare_reject_runs_capacity",
+        method: Method::POST,
+        path: "/v1/tools/prepare",
+        token: Some(AGENT_TOKEN),
+        extra_headers: &[],
+        raw_body: Some(
+            json!({
+                "request_key": format!("cap-run-{MAX_RUNS}"),
+                "goal": "capacity run overflow",
+                "capabilities": []
+            })
+            .to_string(),
+        ),
+        expected_status: 409,
+        expected_error_code: Some("conflict"),
+        response_schema: None,
+    };
+    let m_over = send_case(&client, &mock_runs.base_url, &over_run_spec).await;
+    let r_over = send_case(&client, &real_runs.base_url, &over_run_spec).await;
+    assert_case_matches(&over_run_spec, &m_over, &r_over, &schemas, &errors);
+    assert_eq!(
+        m_over.body,
+        json!({
+            "error": {
+                "code": "conflict",
+                "details": {
+                    "item": "runs",
+                    "used": MAX_RUNS,
+                    "limit": MAX_RUNS,
+                    "delta": 1
+                }
+            }
+        })
+    );
+    drop(real_runs);
+    drop(mock_runs);
+
+    // 2. Skill capacity (MAX_SKILLS = 1,000): 1..=1,000 skill proposes pass, replay passes,
+    //    1,001st skill propose -> 409 skills, while an improver propose still succeeds (200).
+    let mock_skills = RunningMock::spawn(MockConfig::single_identity_parity(
+        NAMESPACE,
+        AGENT_ACTOR,
+        AGENT_TOKEN,
+        HOST_TOKEN,
+        ADMIN_TOKEN,
+        EVALUATOR_ACTOR,
+        EVALUATOR_TOKEN,
+    ))
+    .await;
+    let real_skills = RealServe::spawn(true).await;
+
+    let seed_prep = json!({
+        "request_key": "cap-skill-seed-run",
+        "goal": "seed run for skills capacity",
+        "capabilities": []
+    })
+    .to_string();
+    let m_seed: Value = serde_json::from_slice(
+        &send_raw(
+            &client,
+            &mock_skills.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&seed_prep),
+        )
+        .await
+        .bytes,
+    )
+    .unwrap();
+    let r_seed: Value = serde_json::from_slice(
+        &send_raw(
+            &client,
+            &real_skills.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&seed_prep),
+        )
+        .await
+        .bytes,
+    )
+    .unwrap();
+    let m_run_id = m_seed["run"]["id"].as_str().unwrap();
+    let m_snap_id = m_seed["run"]["snapshot_id"].as_str().unwrap();
+    let r_run_id = r_seed["run"]["id"].as_str().unwrap();
+    let r_snap_id = r_seed["run"]["snapshot_id"].as_str().unwrap();
+
+    let make_skill_proposal = |run_id: &str, snap_id: &str, key: &str| {
+        json!({
+            "request_key": key,
+            "run_id": run_id,
+            "kind": "skill",
+            "parent_snapshot": snap_id,
+            "hypothesis": "bounded capacity skill",
+            "applicability": "capacity test",
+            "counterexample": "none",
+            "content": "skill body",
+            "required_capabilities": [],
+            "evidence_refs": [],
+            "dependencies": []
+        })
+        .to_string()
+    };
+
+    for i in 0..MAX_SKILLS {
+        let key = format!("cap-skill-{i}");
+        let m_body = make_skill_proposal(m_run_id, m_snap_id, &key);
+        let r_body = make_skill_proposal(r_run_id, r_snap_id, &key);
+        let m = send_raw(
+            &client,
+            &mock_skills.base_url,
+            Method::POST,
+            "/v1/tools/propose",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&m_body),
+        )
+        .await;
+        let r = send_raw(
+            &client,
+            &real_skills.base_url,
+            Method::POST,
+            "/v1/tools/propose",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&r_body),
+        )
+        .await;
+        assert_eq!(
+            m.status,
+            200,
+            "mock skill #{i} failed: {}",
+            String::from_utf8_lossy(&m.bytes)
+        );
+        assert_eq!(
+            r.status,
+            200,
+            "real skill #{i} failed: {}",
+            String::from_utf8_lossy(&r.bytes)
+        );
+    }
+
+    // Zero-delta replay of skill #0 at full skill capacity stays 200 on both servers.
+    let m_srep = send_raw(
+        &client,
+        &mock_skills.base_url,
+        Method::POST,
+        "/v1/tools/propose",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(&make_skill_proposal(m_run_id, m_snap_id, "cap-skill-0")),
+    )
+    .await;
+    let r_srep = send_raw(
+        &client,
+        &real_skills.base_url,
+        Method::POST,
+        "/v1/tools/propose",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(&make_skill_proposal(r_run_id, r_snap_id, "cap-skill-0")),
+    )
+    .await;
+    assert_eq!(m_srep.status, 200);
+    assert_eq!(r_srep.status, 200);
+
+    // 1,001st skill propose must fail with 409 conflict + exact skills details on both servers.
+    let over_skill_spec = CaseSpec {
+        name: "propose_reject_skills_capacity",
+        method: Method::POST,
+        path: "/v1/tools/propose",
+        token: Some(AGENT_TOKEN),
+        extra_headers: &[],
+        raw_body: None,
+        expected_status: 409,
+        expected_error_code: Some("conflict"),
+        response_schema: None,
+    };
+    let overflow_key = format!("cap-skill-{MAX_SKILLS}");
+    let m_sover = send_case(
+        &client,
+        &mock_skills.base_url,
+        &over_skill_spec.with_body(make_skill_proposal(m_run_id, m_snap_id, &overflow_key)),
+    )
+    .await;
+    let r_sover = send_case(
+        &client,
+        &real_skills.base_url,
+        &over_skill_spec.with_body(make_skill_proposal(r_run_id, r_snap_id, &overflow_key)),
+    )
+    .await;
+    assert_case_matches(&over_skill_spec, &m_sover, &r_sover, &schemas, &errors);
+    assert_eq!(
+        m_sover.body,
+        json!({
+            "error": {
+                "code": "conflict",
+                "details": {
+                    "item": "skills",
+                    "used": MAX_SKILLS,
+                    "limit": MAX_SKILLS,
+                    "delta": 1
+                }
+            }
+        })
+    );
+
+    // An `improver` proposal does NOT consume a skill slot and still succeeds (200) on both servers.
+    let make_improver = |run_id: &str, snap_id: &str| {
+        json!({
+            "request_key": "cap-improver-after-max-skills",
+            "run_id": run_id,
+            "kind": "improver",
+            "parent_snapshot": snap_id,
+            "hypothesis": "improver exempt from skill cap",
+            "applicability": "capacity test",
+            "counterexample": "none",
+            "content": json!({
+                "schema_version": "evo.strategy.v1",
+                "instruction": "bounded strategy",
+                "max_candidates": 2,
+                "max_rounds": 2,
+                "require_counterexample": true
+            })
+            .to_string(),
+            "required_capabilities": [],
+            "evidence_refs": [],
+            "dependencies": []
+        })
+        .to_string()
+    };
+    let m_imp = send_raw(
+        &client,
+        &mock_skills.base_url,
+        Method::POST,
+        "/v1/tools/propose",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(&make_improver(m_run_id, m_snap_id)),
+    )
+    .await;
+    let r_imp = send_raw(
+        &client,
+        &real_skills.base_url,
+        Method::POST,
+        "/v1/tools/propose",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(&make_improver(r_run_id, r_snap_id)),
+    )
+    .await;
+    assert_eq!(
+        m_imp.status,
+        200,
+        "mock improver: {}",
+        String::from_utf8_lossy(&m_imp.bytes)
+    );
+    assert_eq!(
+        r_imp.status,
+        200,
+        "real improver: {}",
+        String::from_utf8_lossy(&r_imp.bytes)
+    );
+
+    // A new `prepare` when skills are full is also refused with 409 `skills` on both servers (`admit_new_run`).
+    let prep_at_max_skills_spec = CaseSpec {
+        name: "prepare_reject_skills_capacity",
+        method: Method::POST,
+        path: "/v1/tools/prepare",
+        token: Some(AGENT_TOKEN),
+        extra_headers: &[],
+        raw_body: Some(
+            json!({
+                "request_key": "cap-prep-when-skills-full",
+                "goal": "new prepare at max skills",
+                "capabilities": []
+            })
+            .to_string(),
+        ),
+        expected_status: 409,
+        expected_error_code: Some("conflict"),
+        response_schema: None,
+    };
+    let m_ps = send_case(&client, &mock_skills.base_url, &prep_at_max_skills_spec).await;
+    let r_ps = send_case(&client, &real_skills.base_url, &prep_at_max_skills_spec).await;
+    assert_case_matches(&prep_at_max_skills_spec, &m_ps, &r_ps, &schemas, &errors);
+    assert_eq!(
+        m_ps.body,
+        json!({
+            "error": {
+                "code": "conflict",
+                "details": {
+                    "item": "skills",
+                    "used": MAX_SKILLS,
+                    "limit": MAX_SKILLS,
+                    "delta": 1
+                }
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn capacity_bound_inflight_prepare_matches_max_prepare_on_mock() {
+    assert_eq!(MAX_PREPARE, 5);
+    assert_eq!(CapacityItem::InflightPrepare.label(), "inflight_prepare");
+
+    let hold = PrepareHold::new(MAX_PREPARE as usize);
+    let mut cfg = MockConfig::single_identity_parity(
+        NAMESPACE,
+        AGENT_ACTOR,
+        AGENT_TOKEN,
+        HOST_TOKEN,
+        ADMIN_TOKEN,
+        EVALUATOR_ACTOR,
+        EVALUATOR_TOKEN,
+    );
+    cfg.faults.prepare_hold = Some(hold.clone());
+    let mock = RunningMock::spawn(cfg).await;
+    let client = Client::builder().no_proxy().build().unwrap();
+    let schemas = SchemaStore::load_default();
+    let errors = ErrorCodeRegistry::load_default();
+
+    // Launch MAX_PREPARE (5) concurrent prepares and hold them in flight.
+    let mut admitted_tasks = Vec::new();
+    for i in 0..MAX_PREPARE {
+        let client = client.clone();
+        let base_url = mock.base_url.clone();
+        admitted_tasks.push(tokio::spawn(async move {
+            let body = json!({
+                "request_key": format!("inflight-admitted-{i}"),
+                "goal": "hold inflight slot",
+                "capabilities": []
+            })
+            .to_string();
+            send_raw(
+                &client,
+                &base_url,
+                Method::POST,
+                "/v1/tools/prepare",
+                Some(AGENT_TOKEN),
+                &[],
+                Some(&body),
+            )
+            .await
+        }));
+    }
+    timeout(Duration::from_secs(5), hold.wait_all_entered())
+        .await
+        .expect("all MAX_PREPARE requests must enter in-flight slot");
+
+    // Send 59 additional concurrent prepares (64 distinct keys total): every one
+    // must be refused with 409 conflict + exact inflight_prepare details.
+    let mut rejected_tasks = Vec::new();
+    for i in MAX_PREPARE..64 {
+        let client = client.clone();
+        let base_url = mock.base_url.clone();
+        rejected_tasks.push(tokio::spawn(async move {
+            let body = json!({
+                "request_key": format!("inflight-overflow-{i}"),
+                "goal": "overflow inflight slot",
+                "capabilities": []
+            })
+            .to_string();
+            send_raw(
+                &client,
+                &base_url,
+                Method::POST,
+                "/v1/tools/prepare",
+                Some(AGENT_TOKEN),
+                &[],
+                Some(&body),
+            )
+            .await
+        }));
+    }
+
+    let mut count_409 = 0usize;
+    for task in rejected_tasks {
+        let raw = timeout(Duration::from_secs(5), task)
+            .await
+            .expect("overflow prepare must return 409 immediately instead of entering hold")
+            .expect("overflow task join");
+        assert_eq!(
+            raw.status,
+            409,
+            "overflow prepare must return 409, got {}: {}",
+            raw.status,
+            String::from_utf8_lossy(&raw.bytes)
+        );
+        let parsed: Value = serde_json::from_slice(&raw.bytes).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "error": {
+                    "code": "conflict",
+                    "details": {
+                        "item": "inflight_prepare",
+                        "used": MAX_PREPARE,
+                        "limit": MAX_PREPARE,
+                        "delta": 1
+                    }
+                }
+            })
+        );
+        errors
+            .validate_error("POST /v1/tools/prepare", raw.status, &parsed, &schemas)
+            .expect("409 inflight_prepare error must conform to error-body schema");
+        count_409 += 1;
+    }
+    assert_eq!(count_409, 59);
+
+    // Release the 5 held prepares and confirm all 5 finish with 200 OK.
+    hold.release();
+    let mut count_200 = 0usize;
+    for task in admitted_tasks {
+        let raw = task.await.expect("admitted task join");
+        assert_eq!(
+            raw.status,
+            200,
+            "admitted prepare must return 200, got {}: {}",
+            raw.status,
+            String::from_utf8_lossy(&raw.bytes)
+        );
+        count_200 += 1;
+    }
+    assert_eq!(count_200, MAX_PREPARE as usize);
+
+    // After release, all in-flight slots are freed so a new prepare succeeds.
+    let after_body = json!({
+        "request_key": "inflight-after-release",
+        "goal": "verify slot release",
+        "capabilities": []
+    })
+    .to_string();
+    let after = send_raw(
+        &client,
+        &mock.base_url,
+        Method::POST,
+        "/v1/tools/prepare",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(&after_body),
+    )
+    .await;
+    assert_eq!(after.status, 200);
 }

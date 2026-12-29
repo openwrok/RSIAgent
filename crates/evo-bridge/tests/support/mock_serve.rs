@@ -12,14 +12,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use evo_core::capacity::{CapacityConflict, CapacityItem};
 use evo_core::contract::CapabilityLevel;
 use evo_core::evidence::{
     EvidenceMember, ExecutionAttestation, Purpose, TaskOrigin, verify_evidence_member_content_v3,
 };
 use evo_core::optimization::OptimizationTrace;
 use evo_core::{
-    Candidate, CandidateState, Feedback, FeedbackRecord, Inspect, Prepare, Prepared, Proposal, Run,
-    Validate, fingerprint, hash, identifier, now, text,
+    ArtifactKind, Candidate, CandidateState, Feedback, FeedbackRecord, Inspect, Prepare, Prepared,
+    Proposal, Run, Validate, fingerprint, hash, identifier, now, text,
 };
 use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -28,9 +29,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
@@ -62,11 +65,66 @@ pub struct MockBank {
     pub allow_host_scope_promotion: bool,
 }
 
+/// Synchronization latch allowing tests to hold admitted `prepare` requests
+/// in flight so `CapacityItem::InflightPrepare` saturation is deterministic.
+#[derive(Debug)]
+pub struct PrepareHold {
+    entered: AtomicUsize,
+    target: usize,
+    all_entered: Notify,
+    release: Notify,
+    released: AtomicBool,
+}
+
+impl PrepareHold {
+    pub fn new(target: usize) -> Arc<Self> {
+        Arc::new(Self {
+            entered: AtomicUsize::new(0),
+            target,
+            all_entered: Notify::new(),
+            release: Notify::new(),
+            released: AtomicBool::new(false),
+        })
+    }
+
+    pub async fn wait_all_entered(&self) {
+        loop {
+            let notified = self.all_entered.notified();
+            if self.entered.load(Ordering::SeqCst) >= self.target {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+
+    async fn wait_release(&self) {
+        let prev = self.entered.fetch_add(1, Ordering::SeqCst);
+        if prev + 1 >= self.target {
+            self.all_entered.notify_waiters();
+        }
+        loop {
+            let notified = self.release.notified();
+            if self.released.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MockFaults {
     pub delivery_mismatch_v2: bool,
     pub promotion_disabled: bool,
     pub shutting_down: bool,
+    /// Optional latch that holds admitted `prepare` handlers in flight until
+    /// released, used to test `CapacityItem::InflightPrepare` deterministically.
+    pub prepare_hold: Option<Arc<PrepareHold>>,
     /// Deliberately emits an invalid schema-backed 200 body on `GET /v1/health`
     /// to verify the mock server's pre-emit schema guard intercepts it.
     pub emit_invalid_ok_response: bool,
@@ -235,6 +293,23 @@ impl MockStore {
         self.next_seq += 1;
         self.next_seq
     }
+
+    fn skill_count(&self) -> u64 {
+        self.candidates
+            .values()
+            .filter(|(_, cand)| cand.proposal.kind == ArtifactKind::Skill)
+            .count() as u64
+    }
+}
+
+struct InflightPrepareGuard {
+    counter: Arc<AtomicU64>,
+}
+
+impl Drop for InflightPrepareGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 type MockResult<T> = Result<T, Box<Response>>;
@@ -246,6 +321,7 @@ struct MockAppState {
     schemas: Arc<SchemaStore>,
     errors: Arc<ErrorCodeRegistry>,
     store: Arc<Mutex<MockStore>>,
+    inflight_prepare: Arc<AtomicU64>,
 }
 
 impl MockAppState {
@@ -408,6 +484,35 @@ impl MockAppState {
         (status, Json(body)).into_response()
     }
 
+    fn capacity_err_response(&self, route: &str, conflict: CapacityConflict) -> Response {
+        self.err_response(
+            route,
+            StatusCode::CONFLICT,
+            "conflict",
+            Some(serde_json::to_value(&conflict).expect("serialize CapacityConflict")),
+        )
+    }
+
+    fn begin_inflight_prepare(&self, route: &str) -> MockResult<InflightPrepareGuard> {
+        loop {
+            let current = self.inflight_prepare.load(Ordering::Acquire);
+            if let Err(evo_core::Error::Capacity(conflict)) =
+                CapacityItem::InflightPrepare.admit(current, 1)
+            {
+                return Err(Box::new(self.capacity_err_response(route, conflict)));
+            }
+            if self
+                .inflight_prepare
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(InflightPrepareGuard {
+                    counter: Arc::clone(&self.inflight_prepare),
+                });
+            }
+        }
+    }
+
     /// Validates every schema-backed 200 response before emitting it on the wire.
     fn ok_schema_response(&self, route: &str, schema_file: &str, body: Value) -> Response {
         self.schemas
@@ -512,6 +617,7 @@ impl RunningMock {
             schemas: Arc::new(SchemaStore::load_default()),
             errors: Arc::new(ErrorCodeRegistry::load_default()),
             store: Arc::clone(&store),
+            inflight_prepare: Arc::new(AtomicU64::new(0)),
         };
 
         let (app, mounted) = MockRouterBuilder::new()
@@ -696,7 +802,7 @@ async fn prepare(State(state): State<MockAppState>, headers: HeaderMap, body: By
 
     if let Some(proto_val) = raw_val.get("protocol_version") {
         if proto_val.as_u64() == Some(2) && proto_val.is_u64() {
-            return prepare_v2(&state, route, &caller, &raw_val);
+            return prepare_v2(&state, route, &caller, &raw_val).await;
         }
         return state.err_response(
             route,
@@ -733,6 +839,13 @@ async fn prepare(State(state): State<MockAppState>, headers: HeaderMap, body: By
     {
         return state.err_response(route, StatusCode::FORBIDDEN, "forbidden", None);
     }
+    let _inflight = match state.begin_inflight_prepare(route) {
+        Ok(guard) => guard,
+        Err(resp) => return *resp,
+    };
+    if let Some(hold) = &state.config.faults.prepare_hold {
+        hold.wait_release().await;
+    }
 
     let payload_digest =
         sha256_hex(jcs_canonical(&serde_json::to_value(&request).unwrap()).as_bytes());
@@ -747,6 +860,16 @@ async fn prepare(State(state): State<MockAppState>, headers: HeaderMap, body: By
             Json(serde_json::to_value(existing_prepared).unwrap()),
         )
             .into_response();
+    }
+    if let Err(evo_core::Error::Capacity(conflict)) =
+        CapacityItem::Run.admit(store.runs.len() as u64, 1)
+    {
+        return state.capacity_err_response(route, conflict);
+    }
+    if let Err(evo_core::Error::Capacity(conflict)) =
+        CapacityItem::Skill.admit(store.skill_count(), 1)
+    {
+        return state.capacity_err_response(route, conflict);
     }
 
     let seq = store.next_id();
@@ -784,7 +907,7 @@ async fn prepare(State(state): State<MockAppState>, headers: HeaderMap, body: By
         .into_response()
 }
 
-fn prepare_v2(
+async fn prepare_v2(
     state: &MockAppState,
     route: &str,
     caller: &MockIdentity,
@@ -884,6 +1007,14 @@ fn prepare_v2(
     });
     let payload_hash = sha256_hex(jcs_canonical(&preimage).as_bytes());
 
+    let _inflight = match state.begin_inflight_prepare(route) {
+        Ok(guard) => guard,
+        Err(resp) => return *resp,
+    };
+    if let Some(hold) = &state.config.faults.prepare_hold {
+        hold.wait_release().await;
+    }
+
     let mut store = state.store.lock().expect("mock store lock");
     let key = (caller.actor.clone(), req_key.clone());
     if let Some((existing_hash, existing_resp)) = store.prepare_v2_by_key.get(&key) {
@@ -898,6 +1029,16 @@ fn prepare_v2(
         let mut replayed = existing_resp.clone();
         replayed["replayed"] = json!(true);
         return state.ok_schema_response(route, "prepare-v2.response.schema.json", replayed);
+    }
+    if let Err(evo_core::Error::Capacity(conflict)) =
+        CapacityItem::Run.admit(store.runs.len() as u64, 1)
+    {
+        return state.capacity_err_response(route, conflict);
+    }
+    if let Err(evo_core::Error::Capacity(conflict)) =
+        CapacityItem::Skill.admit(store.skill_count(), 1)
+    {
+        return state.capacity_err_response(route, conflict);
     }
 
     let seq = store.next_id();
@@ -1150,6 +1291,13 @@ async fn propose(State(state): State<MockAppState>, headers: HeaderMap, body: By
         ) {
             return state.err_response(route, StatusCode::FORBIDDEN, "forbidden", None);
         }
+    }
+
+    if request.kind == ArtifactKind::Skill
+        && let Err(evo_core::Error::Capacity(conflict)) =
+            CapacityItem::Skill.admit(store.skill_count(), 1)
+    {
+        return state.capacity_err_response(route, conflict);
     }
 
     let seq = store.next_id();
