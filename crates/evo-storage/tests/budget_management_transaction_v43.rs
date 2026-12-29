@@ -915,6 +915,9 @@ fn budget_job(operation: &str, result: ManagementBudgetResultV2) -> ManagementJo
         pending_terminal_state: None,
         optimization: None,
         backup: None,
+        routing_policy_digest: None,
+        routing_model_digest: None,
+        development_control_id: None,
     }
 }
 
@@ -1105,4 +1108,31 @@ fn budget_results_round_trip_and_keep_their_physical_operation_binding() {
         decode_management_job(&serde_json::to_string(&original).unwrap()).unwrap(),
         VersionedManagementJob::V1(_)
     ));
+}
+
+#[tokio::test]
+async fn only_an_admin_reads_the_last_event_of_a_call() {
+    let (_dir, store) = store().await;
+    let admin = ctx("ns-a", "admin", Role::Admin);
+    let worker = ctx("ns-a", "worker", Role::Worker);
+    store
+        .authorize_root_budget(&admin, &authorization("root-1", "scope-1"))
+        .await
+        .unwrap();
+    store
+        .reserve_budget_call(&worker, &reservation("scope-1", "call-1", 10, 100))
+        .await
+        .unwrap();
+    let mut session = store.session().await.unwrap();
+    let refused = session
+        .last_budget_call_event(&worker, "scope-1", "call-1")
+        .await;
+    assert!(matches!(refused, Err(Error::Forbidden)), "{refused:?}");
+    let event = session
+        .last_budget_call_event(&admin, "scope-1", "call-1")
+        .await
+        .unwrap()
+        .expect("the reservation left an event");
+    assert_eq!(event.call_id.as_deref(), Some("call-1"));
+    session.commit().await.unwrap();
 }

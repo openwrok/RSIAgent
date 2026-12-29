@@ -171,3 +171,81 @@ What an approval does not prove:
 - The check itself lives in the repository, so a window could change it. A change to `scripts/owner_approval.py`, or to the parts of `scripts/verify_v101_release.py` and `scripts/validate_budget_authorization.py` that call it, goes into its own pull request, is reviewed by someone who did not write it, and you are told before it is merged. Whoever wants to be sure opens the comment on GitHub and compares.
 - It depends on the security of GitHub and of your account.
 - It is not a signature. Do not call a release "signed". Release notes say `owner_approval: github_comment <address>` and `tag_signature: none`.
+
+## Polling findings outside a session (`rsia findings`)
+
+`rsia findings` queries `view.findings.list` over the loopback management endpoint using an Observer token file (`0600`, non-symlink), writes `items` as JSON to stdout, and exits `0` when no matching unacknowledged findings exist, `1` when matching unacknowledged `warn`/`critical` findings exist, and `3` when the server is unreachable (plan2:H3-05, plan2:AM-56).
+
+RSIA does not install scheduled tasks and does not send any network traffic outside the local machine. If you want periodic polling or notifications, configure your host scheduler yourself and supply your own `--on-new` handler command.
+
+### cron (Linux / macOS)
+
+Poll every 15 minutes and invoke a user-supplied notification script only when new findings appear:
+
+```cron
+*/15 * * * * /usr/local/bin/rsia findings --endpoint http://127.0.0.1:7788 --observer-token-file /etc/rsia/observer.token --state-file /var/lib/rsia/findings-state.json --on-new /usr/local/bin/notify-findings >/dev/null
+```
+
+### launchd (macOS)
+
+Save a user LaunchAgent plist (replace the placeholder paths with your own locations) and load it with `launchctl`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.rsia.findings-poll</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/rsia</string>
+    <string>findings</string>
+    <string>--endpoint</string>
+    <string>http://127.0.0.1:7788</string>
+    <string>--observer-token-file</string>
+    <string>/path/to/observer.token</string>
+    <string>--state-file</string>
+    <string>/path/to/findings-state.json</string>
+    <string>--on-new</string>
+    <string>/path/to/notify-findings.sh</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>900</integer>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+```
+
+### systemd (Linux)
+
+Pair a oneshot service unit with a timer unit (adjust paths and user to match your deployment):
+
+`rsia-findings.service`:
+
+```ini
+[Unit]
+Description=Poll RSIA out-of-session findings
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/rsia findings --endpoint http://127.0.0.1:7788 --observer-token-file /etc/rsia/observer.token --state-file /var/lib/rsia/findings-state.json --on-new /usr/local/bin/notify-findings
+SuccessExitStatus=0 1
+```
+
+`rsia-findings.timer`:
+
+```ini
+[Unit]
+Description=Run RSIA findings poll every 15 minutes
+
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```

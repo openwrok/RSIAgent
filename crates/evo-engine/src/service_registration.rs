@@ -115,7 +115,7 @@ fn service_id(object: &Map<String, Value>) -> Result<String> {
 
 /// Whether `endpoint` is loopback `http` (`true`) or `https` (`false`). The
 /// judgement is the one binding makes, so nothing registers that cannot bind.
-fn loopback_endpoint(endpoint: &str) -> Result<bool> {
+pub(crate) fn loopback_endpoint(endpoint: &str) -> Result<bool> {
     let mut stages: Map<String, Value> = RoutingStage::ALL
         .iter()
         .map(|stage| (stage.as_str().to_owned(), json!({"mode": "none"})))
@@ -150,6 +150,27 @@ fn loopback_endpoint(endpoint: &str) -> Result<bool> {
     } else {
         Err(invalid())
     }
+}
+
+/// The closing conditions between an endpoint and its credential (plan2:RV-135):
+/// loopback takes the loopback kind and names no variable, anything else takes
+/// another kind and names one.
+pub(crate) fn check_endpoint_credential(
+    loopback: bool,
+    kind: &str,
+    environment_key: &Value,
+) -> Result<()> {
+    require(loopback == (kind == LOOPBACK_KIND))?;
+    if loopback {
+        return require(environment_key.is_null());
+    }
+    let name = bounded(environment_key, 64)?.as_bytes();
+    require(
+        name[0].is_ascii_uppercase()
+            && name
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_'),
+    )
 }
 
 /// Exactly the registration keys, or `request_key`, `service_id` and
@@ -215,20 +236,8 @@ pub fn parse_service_register_request(payload: &Value) -> Result<ServiceRegister
         )?;
     }
 
-    // The closing conditions (plan2:RV-135).
-    require(loopback == (kind == LOOPBACK_KIND))?;
-    let environment_key = &object["credential_environment_key"];
-    if loopback {
-        require(environment_key.is_null() && parent.is_none())?;
-    } else {
-        let name = bounded(environment_key, 64)?.as_bytes();
-        require(
-            name[0].is_ascii_uppercase()
-                && name
-                    .iter()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_'),
-        )?;
-    }
+    check_endpoint_credential(loopback, kind, &object["credential_environment_key"])?;
+    require(!loopback || parent.is_none())?;
     let parent_billing_scope = match parent {
         Some(scope) => Some(scope.as_str().ok_or_else(invalid)?.to_owned()),
         None => {
