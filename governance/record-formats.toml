@@ -1007,3 +1007,23 @@ anchor = "plan2:D-115"
 name = "rsia.session_scope.v1"
 reason = "canonical digest preimage schema string used to derive sess: ScopeId values; never stored as a record"
 anchor = "plan2:D-53"
+
+[[not_a_format_added]]
+name = "rsia.capture_ingest_id.v1"
+reason = "canonical digest preimage schema string used to derive client ingest_id values; never stored as a record"
+anchor = "plan2:RV-80"
+
+[[not_a_format_added]]
+name = "rsia.capture_intent_id.v1"
+reason = "canonical digest preimage schema string used to derive client promote_scope intent_id values; never stored as a record"
+anchor = "plan2:RV-80"
+
+[[not_a_format_added]]
+name = "rsia.capture_trace_id.v1"
+reason = "canonical digest preimage schema string used to derive client trusted-trace record.id values; never stored as a record"
+anchor = "plan2:D-97"
+
+[[not_a_format_added]]
+name = "rsia.memory_ingest.v1"
+reason = "HTTP request wire schema version for POST /v1/host/memory/ingest_trace payloads; never stored as a persistent record format"
+anchor = "plan2:AM-11"
