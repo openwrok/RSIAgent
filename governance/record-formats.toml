@@ -525,18 +525,7 @@ class = "stored"
 capacity = "external_services"
 counted_as = "rsia.registered_external_provider.v3"
 cleanup = "keep_metadata"
-occurrence_time = ""
-[format.named_only]
-reason = "the record type and its checks exist; nothing writes it and the host reader refuses it"
-anchor = "plan2:D-113"
-pattern = 'rsia\.registered_formal_host\.v3|\bHOST_SCHEMA_V3\b|\bRegisteredFormalHostV3\b'
-[format.named_only.sites]
-"crates/evo-engine/src/formal_authority.rs::const HOST_SCHEMA_V3" = 1
-"crates/evo-engine/src/formal_authority.rs::impl RegisteredFormalHostV3" = 1
-"crates/evo-engine/src/formal_authority.rs::recompute_id" = 1
-"crates/evo-engine/src/formal_authority.rs::struct RegisteredFormalHostV3" = 1
-"crates/evo-engine/src/formal_authority.rs::validate_content" = 1
-"crates/evo-engine/src/formal_authority.rs::validate_serving_host" = 1
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.host_certification.v1"
@@ -635,7 +624,7 @@ class = "stored"
 capacity = "external_services"
 counted_as = "rsia.registered_external_provider.v3"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.instance_kind.v1"
@@ -859,16 +848,16 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::execute" = 5
 "crates/evo-engine/src/formal_authority.rs::from_original" = 6
 "crates/evo-engine/src/formal_authority.rs::issue_complete_authority_in_session" = 2
-"crates/evo-engine/src/formal_authority.rs::new" = 2
-"crates/evo-engine/src/formal_authority.rs::persist_principal_action" = 2
+"crates/evo-engine/src/formal_authority.rs::new" = 3
+"crates/evo-engine/src/formal_authority.rs::persist_principal_action" = 3
 "crates/evo-engine/src/formal_authority.rs::preflight_current_candidate_principal" = 3
 "crates/evo-engine/src/formal_authority.rs::principal" = 1
 "crates/evo-engine/src/formal_authority.rs::principal_set" = 4
 "crates/evo-engine/src/formal_authority.rs::process_principal" = 4
 "crates/evo-engine/src/formal_authority.rs::record_episode_cost_in_session" = 2
-"crates/evo-engine/src/formal_authority.rs::record_grader_action" = 5
-"crates/evo-engine/src/formal_authority.rs::record_operator_action" = 5
-"crates/evo-engine/src/formal_authority.rs::require_principal_action" = 2
+"crates/evo-engine/src/formal_authority.rs::record_grader_action" = 13
+"crates/evo-engine/src/formal_authority.rs::record_operator_action" = 6
+"crates/evo-engine/src/formal_authority.rs::require_principal_action" = 1
 "crates/evo-engine/src/formal_authority.rs::serve_owned" = 1
 "crates/evo-engine/src/formal_authority.rs::shared_fields" = 6
 "crates/evo-engine/src/formal_authority.rs::struct IndependentGradeCapture" = 5
@@ -884,6 +873,7 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::validate_optimizer_in_session" = 2
 "crates/evo-engine/src/formal_authority.rs::validate_pairing" = 3
 "crates/evo-engine/src/formal_authority.rs::validate_serving_host" = 1
+"crates/evo-engine/src/formal_authority.rs::validate_shape" = 1
 
 # Code that lists which kinds of source can be revoked (plan2:D-90).
 [[inventory]]
