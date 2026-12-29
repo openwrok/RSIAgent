@@ -480,15 +480,15 @@ pub(crate) async fn store_trace_authority_in_session(
             return Err(Error::Conflict("immutable source authority differs".into()));
         }
     } else {
-        // A run and an E16 import_source artifact are the two revocation sources, and
-        // a revocation tombstone is keyed by the id of its source alone: a run that
-        // shares its id with an import source would share its tombstone, and
-        // whichever was revoked first would make the other unrevocable. The id of an
-        // import source is derived from its selection, the id of a run is chosen by
-        // the caller, so refuse here, before anything is written. An object of any
-        // other kind with this id is a different object and does not matter, and
-        // neither does an artifact that only claims the import_source schema. A
-        // stored conflicting pair isolates the namespace from new sources.
+        // A run and a source artifact (an E16 import_source or a service run) are
+        // the revocation sources, and a revocation tombstone is keyed by the id of
+        // its source alone: a run that shares its id with a source artifact would
+        // share its tombstone, and whichever was revoked first would make the other
+        // unrevocable. The id of a run stored here is chosen by the caller, so
+        // refuse here, before anything is written. An object of any other kind with
+        // this id is a different object and does not matter, and neither does an
+        // artifact that only claims the import_source schema. A stored conflicting
+        // pair isolates the namespace from new sources.
         if session
             .registered_revocable_source(
                 context,
@@ -497,8 +497,17 @@ pub(crate) async fn store_trace_authority_in_session(
             )
             .await?
         {
+            let import_source = session
+                .get::<serde_json::Value>(context, "artifact", &authority.record.id)
+                .await?
+                .is_some_and(|v| v["schema_version"] == crate::import::IMPORT_SOURCE_SCHEMA);
+            let holder = if import_source {
+                "an E16 import_source artifact"
+            } else {
+                "a service run"
+            };
             return Err(Error::Conflict(format!(
-                "run {} cannot be stored: an E16 import_source artifact already has this id \
+                "run {} cannot be stored: {holder} already has this id \
                  (a revocation tombstone is keyed by id)",
                 authority.record.id
             )));
