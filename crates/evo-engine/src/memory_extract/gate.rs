@@ -11,6 +11,12 @@ const READ_ONLY: [&str; 10] = [
     "cat", "less", "head", "tail", "curl", "wget", "grep", "rg", "find", "ls",
 ];
 const READ_ONLY_GIT: [&str; 3] = ["log", "show", "diff"];
+/// Programs that may run what they read (an initial list).
+const INTERPRETERS: [&str; 30] = [
+    "sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "csh", "tcsh", "su", "ssh", "xargs", "eval",
+    "source", "python", "pypy", "ipython", "node", "nodejs", "deno", "bun", "perl", "ruby", "irb",
+    "php", "lua", "julia", "R", "Rscript", "awk",
+];
 /// How deep `sh -c` and `env -S` may nest before the command is refused.
 const SHELL_DEPTH: usize = 8;
 /// What may be read to judge one command: this many times its length, plus the
@@ -143,9 +149,9 @@ fn only_questions(content: &str) -> bool {
 /// stage of its pipeline; `sudo`, `env`, `time`, `nohup` and `sh -c` are looked
 /// through. A read-only program other than `curl` and `wget` does not count when
 /// its command has no pipe and sends stdout to an ordinary file by `>`, `>>` or
-/// `1>`, and nowhere else. An unclosed quote, no command at all, a
-/// here-document whose end is in doubt or a limit that is met counts as
-/// read-only.
+/// `1>`, and nowhere else. An unclosed quote, no command at all, a here-string,
+/// a here-document that is unquoted, given to an interpreter or of doubtful end,
+/// or a limit that is met counts as read-only.
 fn unread(command: &str, depth: usize, budget: &mut Budget) -> Option<Vec<Command>> {
     let mut reading =
         |line: &str| parse(line, depth, budget).filter(|commands| !commands.is_empty());
@@ -294,6 +300,48 @@ fn judge(command: &Command, mut depth: usize, budget: &mut Budget) -> Verdict {
     Verdict::Other
 }
 
+/// Whether a stage in a pipeline with a here-document may run its body. A stage
+/// with no program of its own, such as a closing `}` or `done`, may pass it on
+/// to any.
+fn may_run_its_input(words: &[String]) -> bool {
+    let name = |word: &str| {
+        let base = word.rsplit('/').next().unwrap_or(word);
+        base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+            .to_owned()
+    };
+    let program = words.iter().find(|word| {
+        !(is_assignment(word) || word.starts_with('-'))
+            && !matches!(
+                word.as_str(),
+                "!" | "{"
+                    | "}"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "elif"
+                    | "fi"
+                    | "do"
+                    | "done"
+                    | "while"
+                    | "until"
+                    | "esac"
+                    | "sudo"
+                    | "env"
+                    | "time"
+                    | "nohup"
+            )
+    });
+    let has = |program: &str| words.iter().any(|word| name(word) == program);
+    let option = |letters: &[char]| {
+        (words.iter()).any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains(letters))
+    };
+    program.is_none_or(|program| program == "." || program.contains('$'))
+        || (words.iter()).any(|word| INTERPRETERS.contains(&name(word).as_str()))
+        // A shell of `sudo`, and the string `env` splits.
+        || has("sudo") && option(&['s', 'i'])
+        || has("env") && (option(&['S']) || words.iter().any(|w| w.starts_with("--s")))
+}
+
 /// The option of a wrapper in `word` that takes a value, and the value when it
 /// is joined to it. Long names may be shortened; short options may be joined.
 fn value_option<'a>(wrapper: &str, word: &'a str) -> Option<(&'a str, Option<&'a str>)> {
@@ -394,7 +442,6 @@ struct Redirect {
 
 struct HereDocument {
     end: String,
-    quoted: bool,
     strip_tabs: bool,
     /// Its command is a read-only program writing to an ordinary file.
     accepted: bool,
@@ -410,6 +457,11 @@ struct Parser {
     quoted: bool,
     redirect: Option<Redirect>,
     piped: bool,
+    /// The words of the current stage after a pipe.
+    later: Vec<String>,
+    /// Something was met whose text may be run or sent back: an unquoted
+    /// here-document, a here-string or one given to an interpreter.
+    refused: bool,
     /// The here-documents opened on this line, and where those of the current
     /// command start.
     opened: Vec<HereDocument>,
@@ -431,7 +483,7 @@ impl Parser {
         match self.redirect.take() {
             Some(redirect) => self.apply(redirect, Some(word), quoted),
             None if !self.piped => self.command.words.push(word),
-            None => {}
+            None => self.later.push(word),
         }
     }
 
@@ -454,9 +506,10 @@ impl Parser {
         if let Operator::HereDocument { strip_tabs } = redirect.operator {
             // Within a substitution its body may not be the lines that follow.
             self.doubt |= self.parens > 0 || self.backtick;
+            // The body of an unquoted one is expanded.
+            self.refused |= !quoted;
             self.opened.push(HereDocument {
                 end: target.unwrap_or_default(),
-                quoted,
                 strip_tabs,
                 accepted: false,
             });
@@ -471,8 +524,25 @@ impl Parser {
         }
     }
 
+    /// Ends a stage of a pipeline that may have been given a here-document.
+    fn check_input(&mut self) {
+        if self.own < self.opened.len() {
+            let words = if self.piped {
+                &self.later
+            } else {
+                &self.command.words
+            };
+            self.refused |= may_run_its_input(words);
+        }
+        self.later.clear();
+    }
+
     /// `None` when the command reads verbatim.
     fn end_command(&mut self, budget: &mut Budget) -> Option<()> {
+        self.check_input();
+        if self.refused {
+            return None;
+        }
         let command = std::mem::take(&mut self.command);
         if !command.words.is_empty() || command.redirected && !self.piped {
             let verdict = judge(&command, self.depth, budget);
@@ -515,10 +585,9 @@ impl Parser {
     }
 }
 
-/// Reads up to the line that ends a here-document. `None` when there is none, or
-/// when an expanded body could end elsewhere or send text past the file.
+/// Reads up to the line that ends a here-document, whose body is taken as it
+/// stands. `None` when there is none.
 fn skip_body(chars: &mut Peekable<Chars>, document: &HereDocument) -> Option<()> {
-    let (mut substitutes, mut escapes) = (false, false);
     loop {
         let mut line = String::new();
         let mut next = chars.next();
@@ -532,19 +601,10 @@ fn skip_body(chars: &mut Peekable<Chars>, document: &HereDocument) -> Option<()>
             &line
         };
         if text == document.end {
-            break;
+            return Some(());
         }
         next?;
-        if !document.quoted {
-            // A trailing backslash joins this line to the next.
-            if (line.len() - line.trim_end_matches('\\').len()) % 2 == 1 {
-                return None;
-            }
-            substitutes |= line.contains("$(") || line.contains('`');
-            escapes |= [">&", "dev/", "proc/"].iter().any(|s| line.contains(s));
-        }
     }
-    (!(substitutes && escapes)).then_some(())
 }
 
 /// The commands of a command line. `None` when one reads verbatim, a quote is
@@ -663,6 +723,8 @@ fn parse(command: &str, depth: usize, budget: &mut Budget) -> Option<Vec<Command
                 '>' => Operator::Write,
                 '<' if next('<') => {
                     if next('<') {
+                        // A here-string.
+                        parser.refused = true;
                         Operator::Read
                     } else {
                         Operator::HereDocument {
@@ -690,6 +752,7 @@ fn parse(command: &str, depth: usize, budget: &mut Budget) -> Option<Vec<Command
             Some('|') if chars.next_if_eq(&'|').is_none() => {
                 chars.next_if_eq(&'&');
                 parser.end_stage();
+                parser.check_input();
                 parser.command.stdout = Stdout::Elsewhere;
                 parser.piped = true;
             }
