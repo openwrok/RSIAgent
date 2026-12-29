@@ -264,8 +264,8 @@ struct LastChanges<'a> {
 
 impl<'a> LastChanges<'a> {
     fn advance(&mut self, changes: &'a [Change], to: usize, sections: &Sections<'_>) {
-        for at in self.next..to {
-            let Some(path) = changes[at].path.as_deref() else {
+        for (at, change) in changes.iter().enumerate().take(to).skip(self.next) {
+            let Some(path) = change.path.as_deref() else {
                 continue;
             };
             if let Some(before) = self.last.insert(path, at) {
