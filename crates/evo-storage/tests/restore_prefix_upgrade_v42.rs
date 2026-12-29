@@ -55,12 +55,14 @@ const NOT_A_PREFIX: &str =
     "unsupported manifest migrations: not a prefix of the current migration set";
 const PREDATES: &str =
     "backup predates the root budget ledger (0005); protected facts cannot be verified";
-const RECEIPT_KEYS: [&str; 6] = [
+const RECEIPT_KEYS: [&str; 8] = [
     "backup_manifest_sha256",
     "isolated",
     "receipt_scope",
     "replayed_revoke_events",
     "schema_version",
+    "scrub_status",
+    "service_start_blocked",
     "trusted_anchor",
 ];
 const ANCHOR_KEYS: [&str; 5] = [
@@ -616,10 +618,18 @@ fn assert_restored(output: &Output, events: usize, applied: &str) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stdout} {stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
     assert_eq!(
-        stdout,
-        format!("RESTORE_OK events={events} migrations_applied={applied}\n"),
+        lines[0],
+        format!("RESTORE_OK events={events} migrations_applied={applied}"),
         "{stderr}"
+    );
+    assert!(
+        lines[1].starts_with("SCRUB_REQUIRED ")
+            && lines[1].contains("service cannot start yet")
+            && lines[1].contains("rsia restore-scrub --data-dir "),
+        "{stdout}"
     );
     assert!(stderr.is_empty(), "{stderr}");
 }
@@ -650,6 +660,13 @@ async fn assert_gate_facts_admit(restored: &Path, anchor: &Path) -> ControlPlane
     assert_eq!(receipt["schema_version"], "rsia.restore_receipt.v2");
     assert_eq!(receipt["isolated"], json!(false));
     assert_eq!(receipt["receipt_scope"], "local_only_not_for_export");
+    assert_eq!(receipt["scrub_status"], "pending");
+    assert!(
+        receipt["service_start_blocked"]
+            .as_str()
+            .is_some_and(|s| s.contains("rsia restore-scrub --data-dir")),
+        "{receipt}"
+    );
 
     let data = read_control_plane_facts(&restored.join("rsia.sqlite3"))
         .await

@@ -66,6 +66,7 @@ RECEIPT_KEYS = {
     "trusted_anchor",
     "receipt_scope",
 }
+UNSCRUBBED_RECEIPT_KEYS = RECEIPT_KEYS | {"scrub_status", "service_start_blocked"}
 ANCHOR_KEYS = {"path_local_only", "watermarks", "control_plane_digest", "verified_at", "scope"}
 
 
@@ -454,12 +455,27 @@ class UpgradeStepTests(unittest.TestCase):
 
 
 class RestoreTests(unittest.TestCase):
-    def assert_restored(self, dest, result, events, applied):
+    def assert_restored(self, dest, result, events, applied, *, scrubbed=False):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
-        self.assertEqual(result.stdout, f"RESTORE_OK events={events} migrations_applied={applied}\n")
+        lines = result.stdout.splitlines()
         receipt = json.loads((dest / "restore.json").read_text())
-        self.assertEqual(set(receipt), RECEIPT_KEYS)
+        if scrubbed:
+            self.assertEqual(
+                result.stdout,
+                f"RESTORE_OK events={events} migrations_applied={applied}\n",
+            )
+            self.assertEqual(set(receipt), RECEIPT_KEYS)
+        else:
+            self.assertEqual(len(lines), 2, result.stdout)
+            self.assertEqual(lines[0], f"RESTORE_OK events={events} migrations_applied={applied}")
+            self.assertTrue(lines[-1].startswith("SCRUB_REQUIRED "), lines[-1])
+            self.assertIn("service cannot start yet", lines[-1])
+            self.assertIn(f"rsia restore-scrub --data-dir {dest}", lines[-1])
+            self.assertEqual(set(receipt), UNSCRUBBED_RECEIPT_KEYS)
+            self.assertEqual(receipt["scrub_status"], "pending")
+            self.assertIn("service cannot start yet", receipt["service_start_blocked"])
+            self.assertIn(f"rsia restore-scrub --data-dir {dest}", receipt["service_start_blocked"])
         self.assertEqual(set(receipt["trusted_anchor"]), ANCHOR_KEYS)
         self.assertEqual(receipt["schema_version"], "rsia.restore_receipt.v2")
         self.assertEqual(receipt["replayed_revoke_events"], events)
@@ -1615,13 +1631,16 @@ raise SystemExit(code)
         self.assertEqual(result.stderr, "")
         lines = result.stdout.splitlines()
         self.assertEqual(lines[0], "RESTORE_OK events=0 migrations_applied=7,8,9,10")
-        self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[1].startswith("AG157_PY_SQLITE_V1 "))
-        observed = json.loads(lines[1].split(" ", 1)[1])
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[1].startswith("SCRUB_REQUIRED "), lines[1])
+        self.assertIn("service cannot start yet", lines[1])
+        self.assertIn(f"rsia restore-scrub --data-dir {dest}", lines[1])
+        self.assertTrue(lines[2].startswith("AG157_PY_SQLITE_V1 "))
+        observed = json.loads(lines[2].split(" ", 1)[1])
         self.assertEqual(observed["umask_after_restore"], 0)
         self.assertTrue(observed["version"])
         self.assertTrue(observed["source_id"])
-        print(lines[1])  # Actual Python linkage; SQLx linkage has its own Rust evidence.
+        print(lines[2])  # Actual Python linkage; SQLx linkage has its own Rust evidence.
         self.assertEqual(database_image(dest / "rsia.sqlite3"), database_image(anchor))
         for path in [dest, *dest.rglob("*")]:
             info = path.lstat()
@@ -2160,13 +2179,29 @@ print(json.dumps({{"epochs_rotated": 0}}))
             with self.subTest(mode=mode):
                 log_file.unlink(missing_ok=True)
                 dest, result = self.run_restore(scenario, backup, anchor, f"dest-{mode}", **kwargs)
-                RestoreTests.assert_restored(self, dest, result, 0, "none")
+                RestoreTests.assert_restored(self, dest, result, 0, "none", scrubbed=True)
                 self.assertTrue((dest / "restore.scrub.json").is_file())
                 self.assertFalse((dest / ".rsia.lock").exists())
                 recorded = json.loads(log_file.read_text())
                 self.assertEqual(recorded["args"][0], "restore-scrub")
                 self.assertIn("--data-dir", recorded["args"])
                 self.assertEqual(recorded["anchor"], str(anchor.resolve()))
+
+    def test_without_rsia_bin_reports_service_start_blocked_in_last_line_and_receipt(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = scenario.anchor()
+        dest, result = self.run_restore(scenario, backup, anchor, "dest-unscrubbed")
+        RestoreTests.assert_restored(self, dest, result, 0, "none", scrubbed=False)
+        self.assertFalse((dest / "restore.scrub.json").exists())
+        last_line = result.stdout.splitlines()[-1]
+        self.assertTrue(last_line.startswith("SCRUB_REQUIRED "), last_line)
+        self.assertIn("service cannot start yet", last_line)
+        self.assertIn(f"rsia restore-scrub --data-dir {dest}", last_line)
+        receipt = json.loads((dest / "restore.json").read_text())
+        self.assertEqual(receipt["scrub_status"], "pending")
+        self.assertIn("service cannot start yet", receipt["service_start_blocked"])
+        self.assertIn(f"rsia restore-scrub --data-dir {dest}", receipt["service_start_blocked"])
 
     def test_failed_or_incomplete_or_missing_rsia_bin_isolates_restore(self):
         scenario = Scenario(self, CURRENT)
