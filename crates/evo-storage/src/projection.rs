@@ -131,6 +131,82 @@ pub async fn projections_complete(store: &Store) -> Result<bool> {
     Ok(missing == 0)
 }
 
+/// Sets the rows whose source is revoked to `revoked`, 500 to a transaction,
+/// and returns how many there were; with `write` false it only counts them. A
+/// revoked source is what the backfill takes for one. A cleared record no
+/// longer names its own sources, so its redaction counts, for a report also
+/// that of the candidate its ticket names.
+pub(crate) async fn revoke_projections(store: &Store, write: bool) -> Result<u64> {
+    let mut tx = store.pool.begin().await.map_err(internal)?;
+    let sources = collect(&mut tx).await?;
+    let mut stale = Vec::new();
+    let candidate_roots = |id: &str| {
+        [
+            ("artifact".to_owned(), id.to_owned()),
+            ("candidate".to_owned(), id.to_owned()),
+        ]
+    };
+    let rows: Vec<Key> = sqlx::query_as(
+        "SELECT namespace,candidate_id FROM view_candidate_index WHERE state<>'revoked'",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(internal)?;
+    for key in rows {
+        if sources.candidates.get(&key).is_some_and(|c| c.revoked)
+            || upstream_revoked(&mut tx, &key.0, &candidate_roots(&key.1)).await?
+        {
+            stale.push((REVOKE_CANDIDATE, key));
+        }
+    }
+    let rows: Vec<Key> =
+        sqlx::query_as("SELECT namespace,report_id FROM view_report_index WHERE state<>'revoked'")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(internal)?;
+    for key in rows {
+        let report = sources.reports.get(&key);
+        let physical = format!("e05-{}", fingerprint(&(FORMAL_KIND, &key.1))?);
+        let mut revoked = report.is_some_and(|r| r.revoked)
+            || upstream_revoked(&mut tx, &key.0, &[("artifact".into(), physical)]).await?;
+        let ticket = report.map_or(&key.1, |r| &r.ticket_id);
+        if let Some(named) = sources.tickets.get(&(key.0.clone(), ticket.clone())) {
+            for id in named {
+                revoked =
+                    revoked || upstream_revoked(&mut tx, &key.0, &candidate_roots(id)).await?;
+            }
+        }
+        if revoked {
+            stale.push((REVOKE_REPORT, key));
+        }
+    }
+    tx.rollback().await.map_err(internal)?;
+    if write {
+        for page in stale.chunks(500) {
+            let mut tx = store
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(internal)?;
+            for (update, (namespace, id)) in page {
+                sqlx::query(*update)
+                    .bind(namespace)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(internal)?;
+            }
+            tx.commit().await.map_err(internal)?;
+        }
+    }
+    Ok(stale.len() as u64)
+}
+
+const REVOKE_CANDIDATE: &str =
+    "UPDATE view_candidate_index SET state='revoked' WHERE namespace=? AND candidate_id=?";
+const REVOKE_REPORT: &str =
+    "UPDATE view_report_index SET state='revoked' WHERE namespace=? AND report_id=?";
+
 /// (namespace, candidate id or report id)
 type Key = (String, String);
 type Refs = Vec<(String, String)>;
