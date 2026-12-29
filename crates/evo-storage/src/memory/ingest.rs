@@ -8,6 +8,7 @@ use super::banks::{CountDelta, DiffOp, MemoryBank, admit, is_session_scope};
 use super::error::MemoryError;
 use super::ids::{content_sha256, extracted_record_id, lineage_id, thread_id};
 use super::tokens::memory_tokens_v1;
+use crate::memory::run_archive::SERVICE_RUN_ARCHIVE_SCHEMA;
 use crate::revocation::{MAX_UPSTREAM_CLOSURE_NODES, registered_source_in_tx};
 use crate::{CLOSURE_FROM_ROOTS, Session, internal};
 use evo_core::capacity::{MAX_CODE_ROUND_PATCH_BYTES, MAX_CODE_ROUNDS, MemoryLimit};
@@ -155,9 +156,9 @@ fn check_code_round(round: &CodeRoundInput) -> Result<()> {
     }
 }
 
-/// The store has no archived form of a service run yet, so this is false today.
-fn run_is_archived(_run: &Value) -> bool {
-    false
+/// Anything that claims the archive schema, well formed or not, takes no ingest.
+fn run_is_archived(run: &Value) -> bool {
+    run["schema_version"] == SERVICE_RUN_ARCHIVE_SCHEMA
 }
 
 fn inherited_block(previous_summary: &str) -> String {
@@ -185,7 +186,7 @@ impl Session {
         outcome
     }
 
-    async fn savepoint(&mut self, statement: &'static str) -> Result<()> {
+    pub(super) async fn savepoint(&mut self, statement: &'static str) -> Result<()> {
         sqlx::query(statement)
             .execute(&mut *self.tx)
             .await
