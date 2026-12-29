@@ -12,8 +12,9 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,10 @@ pub const RESERVED_SCOPE_PREFIX_CODE: &str = "reserved_scope_prefix";
 
 /// Timeout for `git -C <cwd> rev-parse --show-toplevel` (plan2:RV-84).
 pub const GIT_TOPLEVEL_TIMEOUT: Duration = Duration::from_millis(1_000);
+
+/// Maximum stdout bytes accepted from `git rev-parse --show-toplevel` (64 KiB)
+/// (plan2:RV-84).
+pub const MAX_GIT_STDOUT_BYTES: usize = 64 * 1024;
 
 /// Git environment variables cleared before invoking `git` (plan2:RV-84).
 pub const GIT_CLEARED_ENV_VARS: [&str; 5] = [
@@ -157,15 +162,15 @@ pub struct ScopeId(String);
 
 impl ScopeId {
     /// Validates a user- or host-supplied scope identifier, rejecting the
-    /// reserved `sess:` prefix (plan2:MT-15, plan2:D-53).
+    /// reserved `sess:` prefix and `@session` (plan2:MT-15, plan2:D-53).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::ReservedScopePrefix`] if `raw` begins with `sess:`, or
-    /// [`Error::InvalidScopeId`] if it is empty, exceeds 128 bytes, or contains
-    /// control characters.
+    /// Returns [`Error::ReservedScopePrefix`] if `raw` begins with `sess:` or
+    /// equals `@session`, or [`Error::InvalidScopeId`] if it is empty, exceeds
+    /// 128 bytes, or contains control characters.
     pub fn parse_user_provided(raw: &str) -> Result<Self, Error> {
-        if raw.starts_with(SESSION_SCOPE_PREFIX) {
+        if raw.starts_with(SESSION_SCOPE_PREFIX) || raw == "@session" {
             return Err(Error::ReservedScopePrefix);
         }
         if raw.is_empty() || raw.len() > 128 || raw.chars().any(char::is_control) {
@@ -442,17 +447,12 @@ pub fn derive_session_scope(
     )))
 }
 
-/// Derives `proj:` + `hex(SHA-256("rsia.project_scope.v1\0" || normalized_root))[0..32]`
-/// from an already-resolved absolute root path (plan2:MT-15, plan2:D-106,
-/// plan2:RV-84).
-///
-/// # Errors
-///
-/// Returns [`Error::ProjectScopeUnavailable`] if `root_path` is not valid
-/// UTF-8, is empty, or is not absolute.
-pub fn derive_project_scope_from_root(root_path: &Path) -> Result<ScopeId, Error> {
+fn derive_project_scope_from_root(root_path: &Path) -> Result<ScopeId, Error> {
     let raw = root_path.to_str().ok_or(Error::ProjectScopeUnavailable)?;
-    if raw.is_empty() || !root_path.is_absolute() {
+    if raw.is_empty()
+        || !root_path.is_absolute()
+        || raw.split('/').any(|seg| seg == "." || seg == "..")
+    {
         return Err(Error::ProjectScopeUnavailable);
     }
     let trimmed = raw.trim_end_matches('/');
@@ -472,10 +472,15 @@ pub fn derive_project_scope_from_root(root_path: &Path) -> Result<ScopeId, Error
 /// `cwd`) and derives its `proj:` [`ScopeId`] (plan2:MT-15, plan2:D-106,
 /// plan2:RV-84).
 ///
+/// Requires an absolute path to an existing directory. Callers that default a
+/// missing hook `cwd` field to the current process directory must resolve it to
+/// an absolute path before calling this function.
+///
 /// # Errors
 ///
-/// Returns [`Error::ProjectScopeUnavailable`] if `cwd` cannot be canonicalized
-/// or the resolved root path is not valid UTF-8.
+/// Returns [`Error::ProjectScopeUnavailable`] if `cwd` is empty, relative, does
+/// not name an existing directory, cannot be canonicalized, or the resolved
+/// root path is not valid UTF-8.
 pub fn derive_project_scope_from_cwd(cwd: &Path) -> Result<ScopeId, Error> {
     let root = resolve_project_root_with_git(cwd, OsStr::new("git"), GIT_TOPLEVEL_TIMEOUT)?;
     derive_project_scope_from_root(&root)
@@ -488,8 +493,8 @@ pub fn project_scope_stderr_diagnostic(scope: &ScopeId) -> String {
     format!("project_scope={scope}")
 }
 
-/// Validates a user- or host-supplied `--scope` value, rejecting reserved
-/// `sess:` prefixes (plan2:MT-15, plan2:D-53).
+/// Validates a user- or host-supplied `--scope` value, rejecting the reserved
+/// `sess:` prefix and `@session` (plan2:MT-15, plan2:D-53).
 ///
 /// # Errors
 ///
@@ -520,6 +525,11 @@ fn clear_git_env_vars(cmd: &mut Command) {
 fn build_git_command(cwd: &Path, git_program: &OsStr) -> Command {
     let mut cmd = Command::new(git_program);
     clear_git_env_vars(&mut cmd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
     cmd.arg("-C")
         .arg(cwd)
         .args(["rev-parse", "--show-toplevel"])
@@ -532,9 +542,6 @@ fn build_git_command(cwd: &Path, git_program: &OsStr) -> Command {
 fn git_stdout_to_path(mut raw: Vec<u8>) -> Option<PathBuf> {
     if raw.last() == Some(&b'\n') {
         raw.pop();
-        if raw.last() == Some(&b'\r') {
-            raw.pop();
-        }
     }
     if raw.is_empty() {
         return None;
@@ -549,33 +556,94 @@ fn git_stdout_to_path(mut raw: Vec<u8>) -> Option<PathBuf> {
     }
 }
 
+#[cfg(unix)]
+fn kill_process_group(pgid: u32) {
+    let target = format!("-{pgid}");
+    let run = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
+    let posix_args = ["-s", "KILL", "--", target.as_str()];
+    let primary = run("/bin/kill", &posix_args).or_else(|_| run("kill", &posix_args));
+    if !primary.is_ok_and(|status| status.success()) {
+        let compat_args = ["-9", target.as_str()];
+        let _ = run("/bin/kill", &compat_args).or_else(|_| run("kill", &compat_args));
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pgid: u32) {}
+
+fn cleanup_process_group(child: &mut Child, pgid: u32, reader: thread::JoinHandle<()>) {
+    kill_process_group(pgid);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+}
+
+enum GitStdoutRead {
+    Ok(Vec<u8>),
+    TooLarge,
+    IoError,
+}
+
 fn try_git_toplevel(cwd: &Path, git_program: &OsStr, timeout: Duration) -> Option<PathBuf> {
-    let mut child = build_git_command(cwd, git_program).spawn().ok()?;
     let deadline = Instant::now() + timeout;
+    let mut child = build_git_command(cwd, git_program).spawn().ok()?;
+    let pgid = child.id();
+    let Some(stdout) = child.stdout.take() else {
+        kill_process_group(pgid);
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    let (tx, rx) = mpsc::sync_channel::<GitStdoutRead>(1);
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let limit = (MAX_GIT_STDOUT_BYTES + 1) as u64;
+        let outcome = match stdout.take(limit).read_to_end(&mut buf) {
+            Ok(_) if buf.len() > MAX_GIT_STDOUT_BYTES => GitStdoutRead::TooLarge,
+            Ok(_) => GitStdoutRead::Ok(buf),
+            Err(_) => GitStdoutRead::IoError,
+        };
+        let _ = tx.send(outcome);
+    });
+
+    let bytes = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(GitStdoutRead::Ok(bytes)) => bytes,
+        Ok(GitStdoutRead::TooLarge | GitStdoutRead::IoError) | Err(_) => {
+            cleanup_process_group(&mut child, pgid, reader);
+            return None;
+        }
+    };
+
     let poll_interval = Duration::from_millis(5);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                kill_process_group(pgid);
+                let _ = reader.join();
                 if !status.success() {
                     return None;
                 }
-                let mut stdout = Vec::new();
-                child.stdout.take()?.read_to_end(&mut stdout).ok()?;
-                let toplevel = git_stdout_to_path(stdout)?;
+                let toplevel = git_stdout_to_path(bytes)?;
                 return fs::canonicalize(toplevel).ok();
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    cleanup_process_group(&mut child, pgid, reader);
                     return None;
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 thread::sleep(poll_interval.min(remaining));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                cleanup_process_group(&mut child, pgid, reader);
                 return None;
             }
         }
@@ -587,10 +655,17 @@ fn resolve_project_root_with_git(
     git_program: &OsStr,
     timeout: Duration,
 ) -> Result<PathBuf, Error> {
-    if let Some(toplevel) = try_git_toplevel(cwd, git_program, timeout) {
+    if cwd.as_os_str().is_empty() || !cwd.is_absolute() {
+        return Err(Error::ProjectScopeUnavailable);
+    }
+    let canonical_cwd = fs::canonicalize(cwd).map_err(|_| Error::ProjectScopeUnavailable)?;
+    if !canonical_cwd.is_dir() {
+        return Err(Error::ProjectScopeUnavailable);
+    }
+    if let Some(toplevel) = try_git_toplevel(&canonical_cwd, git_program, timeout) {
         return Ok(toplevel);
     }
-    fs::canonicalize(cwd).map_err(|_| Error::ProjectScopeUnavailable)
+    Ok(canonical_cwd)
 }
 
 #[cfg(test)]
@@ -773,6 +848,8 @@ mod tests {
     fn random_fallback_generates_1000_unique_hex_ids_with_diagnostic_and_no_leak() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut seen = HashSet::with_capacity(1_000);
+        let mut seen_upper_half = HashSet::with_capacity(1_000);
+        let mut seen_lower_half = HashSet::with_capacity(1_000);
         for _ in 0..1_000 {
             let resolved =
                 resolve_session_id_with(Tool::ClaudeCode, |_| None).expect("random fallback");
@@ -793,9 +870,19 @@ mod tests {
                 !format!("{resolved:?}").contains(sid),
                 "Debug must redact session_id"
             );
+            seen_upper_half.insert(sid[..16].to_owned());
+            seen_lower_half.insert(sid[16..].to_owned());
             assert!(seen.insert(sid.to_owned()), "duplicate random session_id");
         }
         assert_eq!(seen.len(), 1_000);
+        assert!(
+            seen_upper_half.len() > 900,
+            "first 8 random bytes must vary across draws"
+        );
+        assert!(
+            seen_lower_half.len() > 900,
+            "second 8 random bytes must vary across draws (must read full 16 bytes)"
+        );
 
         // Empty host env var also falls back to random.
         let empty_env =
@@ -806,6 +893,39 @@ mod tests {
             Some(RANDOM_SESSION_ID_DIAGNOSTIC)
         );
         assert_eq!(fs::read_dir(dir.path()).expect("read_dir").count(), 0);
+    }
+
+    #[test]
+    fn only_claude_code_reads_host_session_env_var() {
+        for tool in Tool::ALL {
+            if tool == Tool::ClaudeCode {
+                assert_eq!(host_session_env_var(tool), Some(CLAUDE_CODE_SESSION_ENV));
+                let resolved = resolve_session_id_with(tool, |key| {
+                    assert_eq!(key, CLAUDE_CODE_SESSION_ENV);
+                    Some("example-host-session-0001".to_owned())
+                })
+                .expect("claude-code env lookup");
+                assert_eq!(resolved.source(), SessionIdSource::HostEnv);
+                assert_eq!(
+                    resolved.session_id().as_str(),
+                    "80e1389982d550e59904e270c13f226e"
+                );
+            } else {
+                assert_eq!(
+                    host_session_env_var(tool),
+                    None,
+                    "tool {tool} must not read CLAUDE_CODE_SESSION_ID"
+                );
+                let mut queried = false;
+                let resolved = resolve_session_id_with(tool, |_| {
+                    queried = true;
+                    Some("example-host-session-0001".to_owned())
+                })
+                .expect("non-claude random fallback");
+                assert!(!queried, "tool {tool} must not invoke env lookup");
+                assert_eq!(resolved.source(), SessionIdSource::Random);
+            }
+        }
     }
 
     #[test]
@@ -829,10 +949,11 @@ mod tests {
             "sess:",
             "sess:e3889dd150b1af1be523f48386a6aff5",
             "sess:anything",
+            "@session",
         ] {
             let err = validate_user_scope_id(reserved)
-                .expect_err("sess: prefix must be rejected locally");
-            assert_eq!(err, Error::ReservedScopePrefix);
+                .expect_err("sess: prefix and @session must be rejected locally");
+            assert_eq!(err, Error::ReservedScopePrefix, "input {reserved:?}");
             assert_eq!(err.code(), "reserved_scope_prefix");
             assert_eq!(err.cli_exit_code(), 2);
         }
@@ -841,13 +962,10 @@ mod tests {
         for invalid in ["", too_long.as_str(), "proj:bad\0id", "proj:bad\nid"] {
             let err = validate_user_scope_id(invalid).expect_err("invalid scope must fail");
             assert_eq!(err, Error::InvalidScopeId, "input {invalid:?}");
+            assert_eq!(err.cli_exit_code(), 2);
         }
 
-        for allowed in [
-            "proj:3d6616fc5184f154f01ace6a707c2465",
-            "@session",
-            "team-alpha",
-        ] {
+        for allowed in ["proj:3d6616fc5184f154f01ace6a707c2465", "team-alpha"] {
             let parsed = validate_user_scope_id(allowed).expect("valid user scope");
             assert_eq!(parsed.as_str(), allowed);
         }
@@ -927,12 +1045,23 @@ mod tests {
             .get_envs()
             .filter_map(|(k, v)| if v.is_none() { Some(k) } else { None })
             .collect();
-        for var in GIT_CLEARED_ENV_VARS {
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        ] {
             assert!(
                 removed.contains(OsStr::new(var)),
                 "git command must clear {var}"
             );
         }
+        assert_eq!(
+            GIT_TOPLEVEL_TIMEOUT,
+            Duration::from_millis(1_000),
+            "default git toplevel timeout must be 1 second"
+        );
 
         // Verify clearing against a poisoned Command pointing at a real decoy git repo.
         let decoy = base.path().join("decoy");
@@ -1037,6 +1166,321 @@ mod tests {
         assert_eq!(
             derive_project_scope_from_cwd(Path::new("/nonexistent/rsia-missing-cwd-path")),
             Err(Error::ProjectScopeUnavailable)
+        );
+        assert_eq!(Error::ProjectScopeUnavailable.cli_exit_code(), 1);
+        assert_eq!(Error::RandomSourceUnavailable.cli_exit_code(), 1);
+    }
+
+    #[test]
+    fn empty_relative_and_file_cwd_are_rejected_without_invoking_git() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let repo = base.path().join("repo");
+        fs::create_dir_all(&repo).expect("create repo");
+        run_git(&repo, &["init", "-b", "main"]);
+        let file = repo.join("README.md");
+        fs::write(&file, b"hello\n").expect("write readme");
+
+        for bad_cwd in [
+            Path::new(""),
+            Path::new("."),
+            Path::new("crates"),
+            file.as_path(),
+        ] {
+            let err = derive_project_scope_from_cwd(bad_cwd)
+                .expect_err(&format!("cwd {bad_cwd:?} must be rejected"));
+            assert_eq!(err, Error::ProjectScopeUnavailable, "cwd {bad_cwd:?}");
+            assert_eq!(err.cli_exit_code(), 1);
+        }
+
+        #[cfg(unix)]
+        {
+            let file_link = base.path().join("readme-link");
+            std::os::unix::fs::symlink(&file, &file_link).expect("symlink to file");
+            assert_eq!(
+                derive_project_scope_from_cwd(&file_link),
+                Err(Error::ProjectScopeUnavailable)
+            );
+
+            // Confirm git is never spawned for empty, relative, or file cwd.
+            let marker = base.path().join("git-was-invoked");
+            let fake_git = base.path().join("sentinel-git.sh");
+            fs::write(
+                &fake_git,
+                format!("#!/bin/sh\necho invoked > '{}'\n", marker.display()),
+            )
+            .expect("write sentinel git");
+            fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755))
+                .expect("chmod sentinel git");
+            for bad_cwd in [Path::new(""), Path::new("."), file.as_path()] {
+                assert_eq!(
+                    resolve_project_root_with_git(
+                        bad_cwd,
+                        fake_git.as_os_str(),
+                        GIT_TOPLEVEL_TIMEOUT
+                    ),
+                    Err(Error::ProjectScopeUnavailable)
+                );
+            }
+            assert!(
+                !marker.exists(),
+                "git must not be invoked when cwd is empty, relative, or not a directory"
+            );
+        }
+    }
+
+    #[test]
+    fn git_stdout_strips_only_trailing_lf_and_root_rejects_dot_segments() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let parsed = git_stdout_to_path(b"/tmp/dir\r\n".to_vec()).expect("valid path");
+            assert_eq!(
+                parsed.as_os_str().as_bytes(),
+                b"/tmp/dir\r",
+                "trailing CR must be preserved on Unix"
+            );
+        }
+        assert_eq!(
+            derive_project_scope_from_root(Path::new("/home/u/../repo")),
+            Err(Error::ProjectScopeUnavailable)
+        );
+        assert_eq!(
+            derive_project_scope_from_root(Path::new("/home/u/./repo")),
+            Err(Error::ProjectScopeUnavailable)
+        );
+    }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: u32) -> bool {
+        let status = Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .or_else(|_| {
+                Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+            })
+            .expect("invoke kill -0");
+        status.success()
+    }
+
+    #[cfg(unix)]
+    fn wait_until_pid_dead(pid: u32) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < deadline {
+            if !pid_is_alive(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        !pid_is_alive(pid)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_process_group_timeout_stdout_cap_canonicalize_nonzero_and_stderr_null() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let real_repo = base.path().join("real-repo");
+        let sub = real_repo.join("sub");
+        fs::create_dir_all(&sub).expect("create real-repo/sub");
+        let other_dir = base.path().join("other-dir");
+        fs::create_dir_all(&other_dir).expect("create other-dir");
+        let repo_link = base.path().join("repo-link");
+        std::os::unix::fs::symlink(&real_repo, &repo_link).expect("symlink repo");
+
+        let canonical_repo = fs::canonicalize(&real_repo).expect("canonical real_repo");
+        let canonical_sub = fs::canonicalize(&sub).expect("canonical sub");
+
+        // 1. Returned toplevel symlink must be canonicalized.
+        let sym_git = base.path().join("sym-git.sh");
+        fs::write(
+            &sym_git,
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", repo_link.display()),
+        )
+        .expect("write sym-git");
+        fs::set_permissions(&sym_git, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let got_sym =
+            resolve_project_root_with_git(&sub, sym_git.as_os_str(), GIT_TOPLEVEL_TIMEOUT)
+                .expect("sym-git");
+        assert_eq!(
+            got_sym, canonical_repo,
+            "git toplevel output must be canonicalized"
+        );
+        assert_ne!(got_sym, repo_link, "symlink must be resolved");
+
+        // 2. Non-zero git exit must be ignored even if stdout printed a valid directory.
+        let nonzero_git = base.path().join("nonzero-git.sh");
+        fs::write(
+            &nonzero_git,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{}'\nexit 1\n",
+                other_dir.display()
+            ),
+        )
+        .expect("write nonzero-git");
+        fs::set_permissions(&nonzero_git, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let got_nonzero =
+            resolve_project_root_with_git(&sub, nonzero_git.as_os_str(), GIT_TOPLEVEL_TIMEOUT)
+                .expect("nonzero-git fallback");
+        assert_eq!(
+            got_nonzero, canonical_sub,
+            "non-zero git exit must fall back to canonicalized cwd"
+        );
+
+        // 3. git stderr must point to /dev/null (never inherited).
+        let stderr_marker = base.path().join("stderr-check.txt");
+        let stderr_git = base.path().join("stderr-git.sh");
+        fs::write(
+            &stderr_git,
+            format!(
+                "#!/bin/sh\npython3 -c 'import os,sys; s2=os.fstat(2); sn=os.stat(\"/dev/null\"); open(sys.argv[1],\"w\").write(\"DEVNULL\" if (s2.st_dev,s2.st_ino)==(sn.st_dev,sn.st_ino) else \"INHERITED\")' '{}'\nprintf '%s\\n' '{}'\n",
+                stderr_marker.display(),
+                real_repo.display()
+            ),
+        )
+        .expect("write stderr-git");
+        fs::set_permissions(&stderr_git, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let _ = resolve_project_root_with_git(&sub, stderr_git.as_os_str(), GIT_TOPLEVEL_TIMEOUT)
+            .expect("stderr-git");
+        assert_eq!(
+            fs::read_to_string(&stderr_marker).expect("read stderr marker"),
+            "DEVNULL",
+            "git stderr must be redirected to /dev/null, not inherited"
+        );
+
+        // 4. Parent exits fast while grandchild holds stdout open for 6s:
+        //    must honor shared deadline (< 2s), fall back to cwd, and kill grandchild.
+        let gc_stdout_pid = base.path().join("gc-stdout.pid");
+        let gc_stdout_git = base.path().join("gc-stdout-git.sh");
+        fs::write(
+            &gc_stdout_git,
+            format!(
+                "#!/bin/sh\n(sleep 6) &\nprintf '%s\\n' \"$!\" > '{}'\nprintf '%s\\n' '{}'\nexit 0\n",
+                gc_stdout_pid.display(),
+                real_repo.display()
+            ),
+        )
+        .expect("write gc-stdout-git");
+        fs::set_permissions(&gc_stdout_git, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let start = Instant::now();
+        let got_gc_stdout = resolve_project_root_with_git(
+            &sub,
+            gc_stdout_git.as_os_str(),
+            Duration::from_millis(400),
+        )
+        .expect("grandchild stdout timeout fallback");
+        let elapsed = start.elapsed();
+        assert_eq!(got_gc_stdout, canonical_sub);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "grandchild holding stdout must not extend past deadline: {elapsed:?}"
+        );
+        let pid: u32 = fs::read_to_string(&gc_stdout_pid)
+            .expect("read gc-stdout pid")
+            .trim()
+            .parse()
+            .expect("parse pid");
+        assert!(
+            wait_until_pid_dead(pid),
+            "grandchild holding stdout (pid {pid}) must be killed on timeout"
+        );
+
+        // 5. Parent and grandchild both hang: both must be killed on timeout.
+        let hang_pids = base.path().join("hang.pids");
+        let hang_git = base.path().join("hang-git.sh");
+        fs::write(
+            &hang_git,
+            format!(
+                "#!/bin/sh\n(sleep 8) &\nprintf '%s %s\\n' \"$$\" \"$!\" > '{}'\nexec sleep 8\n",
+                hang_pids.display()
+            ),
+        )
+        .expect("write hang-git");
+        fs::set_permissions(&hang_git, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let start = Instant::now();
+        let got_hang =
+            resolve_project_root_with_git(&sub, hang_git.as_os_str(), Duration::from_millis(400))
+                .expect("hang timeout fallback");
+        assert_eq!(got_hang, canonical_sub);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let pids: Vec<u32> = fs::read_to_string(&hang_pids)
+            .expect("read hang pids")
+            .split_whitespace()
+            .map(|s| s.parse().expect("parse pid"))
+            .collect();
+        assert_eq!(pids.len(), 2);
+        for p in pids {
+            assert!(
+                wait_until_pid_dead(p),
+                "process {p} in timed-out process group must be killed"
+            );
+        }
+
+        // 6. Normal fast exit with detached background grandchild closing stdout:
+        //    succeeds AND still terminates the process group.
+        let bg_pid_file = base.path().join("bg.pid");
+        let bg_git = base.path().join("bg-git.sh");
+        fs::write(
+            &bg_git,
+            format!(
+                "#!/bin/sh\n(exec >/dev/null 2>&1; sleep 8) &\nprintf '%s\\n' \"$!\" > '{}'\nprintf '%s\\n' '{}'\nexit 0\n",
+                bg_pid_file.display(),
+                real_repo.display()
+            ),
+        )
+        .expect("write bg-git");
+        fs::set_permissions(&bg_git, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let got_bg = resolve_project_root_with_git(&sub, bg_git.as_os_str(), GIT_TOPLEVEL_TIMEOUT)
+            .expect("normal exit with bg grandchild");
+        assert_eq!(got_bg, canonical_repo);
+        let bg_pid: u32 = fs::read_to_string(&bg_pid_file)
+            .expect("read bg pid")
+            .trim()
+            .parse()
+            .expect("parse bg pid");
+        assert!(
+            wait_until_pid_dead(bg_pid),
+            "background grandchild (pid {bg_pid}) must be killed even on normal exit"
+        );
+
+        // 7. Oversized stdout (> 64 KiB) aborts immediately without waiting for timeout
+        //    and kills the process group.
+        assert_eq!(MAX_GIT_STDOUT_BYTES, 64 * 1024);
+        let big_pid_file = base.path().join("big.pid");
+        let big_git = base.path().join("big-git.sh");
+        fs::write(
+            &big_git,
+            format!(
+                "#!/bin/sh\n(sleep 8) &\nprintf '%s\\n' \"$!\" > '{}'\ndd if=/dev/zero bs=1024 count=70 2>/dev/null | tr '\\0' 'a'\nsleep 8\n",
+                big_pid_file.display()
+            ),
+        )
+        .expect("write big-git");
+        fs::set_permissions(&big_git, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let start = Instant::now();
+        let got_big =
+            resolve_project_root_with_git(&sub, big_git.as_os_str(), Duration::from_secs(4))
+                .expect("oversized stdout fallback");
+        let elapsed = start.elapsed();
+        assert_eq!(got_big, canonical_sub);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "oversized stdout must abort immediately on 64 KiB cap, not wait for timeout: {elapsed:?}"
+        );
+        let big_pid: u32 = fs::read_to_string(&big_pid_file)
+            .expect("read big pid")
+            .trim()
+            .parse()
+            .expect("parse big pid");
+        assert!(
+            wait_until_pid_dead(big_pid),
+            "grandchild (pid {big_pid}) must be killed when stdout exceeds 64 KiB"
         );
     }
 }

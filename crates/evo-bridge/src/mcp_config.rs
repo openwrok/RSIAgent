@@ -21,6 +21,10 @@ const HOOK_EVENT_SCHEMA_JSON: &str = include_str!(
 /// point until v2 hook subcommands are delivered (plan2:D-106, plan2:MT-18).
 pub const HOOKS_AVAILABLE: bool = false;
 
+/// Maximum number of `--scope` values accepted by `rsia mcp-config`
+/// (plan2:D-106, plan2:D-115).
+pub const MAX_SCOPES: usize = 8;
+
 /// Machine error code returned for `--part hooks` while [`HOOKS_AVAILABLE`] is
 /// false (plan2:D-106, plan2:MT-18).
 pub const HOOKS_NOT_AVAILABLE_CODE: &str = "hooks_not_available_before_v2";
@@ -210,6 +214,10 @@ pub enum Error {
     InvalidEndpoint,
     MissingStateDir,
     EmptyArgument(&'static str),
+    InvalidBankId,
+    ReservedScopePrefix,
+    InvalidScope,
+    TooManyScopes { count: usize, max: usize },
     MultipleScopesWithWriteHooks { count: usize },
     HooksNotAvailableBeforeV2,
     McpFormatNotAvailable(Tool),
@@ -228,6 +236,10 @@ impl Error {
             Error::InvalidEndpoint => "invalid_endpoint",
             Error::MissingStateDir => "missing_state_dir",
             Error::EmptyArgument(_) => "invalid_argument",
+            Error::InvalidBankId => "invalid_bank_id",
+            Error::ReservedScopePrefix => crate::scope::RESERVED_SCOPE_PREFIX_CODE,
+            Error::InvalidScope => "invalid_scope_id",
+            Error::TooManyScopes { .. } => "too_many_scopes",
             Error::MultipleScopesWithWriteHooks { .. } => {
                 "multiple_scopes_not_supported_for_write_hooks"
             }
@@ -252,6 +264,10 @@ impl Error {
             | Error::InvalidEndpoint
             | Error::MissingStateDir
             | Error::EmptyArgument(_)
+            | Error::InvalidBankId
+            | Error::ReservedScopePrefix
+            | Error::InvalidScope
+            | Error::TooManyScopes { .. }
             | Error::MultipleScopesWithWriteHooks { .. } => 2,
             Error::HooksNotAvailableBeforeV2
             | Error::McpFormatNotAvailable(_)
@@ -279,6 +295,12 @@ impl fmt::Display for Error {
             }
             Error::MissingStateDir => f.write_str("--state-dir is required for --part hooks"),
             Error::EmptyArgument(flag) => write!(f, "{flag} must not be empty"),
+            Error::InvalidBankId => f.write_str("invalid --bank-id identifier"),
+            Error::ReservedScopePrefix => f.write_str(crate::scope::RESERVED_SCOPE_PREFIX_CODE),
+            Error::InvalidScope => f.write_str("invalid --scope value"),
+            Error::TooManyScopes { count, max } => {
+                write!(f, "at most {max} --scope values are allowed (got {count})")
+            }
             Error::MultipleScopesWithWriteHooks { count } => {
                 write!(
                     f,
@@ -384,11 +406,26 @@ fn validate_common(request: &Request) -> Result<(), Error> {
     if request.host_token_file.as_deref() == Some("") {
         return Err(Error::EmptyArgument("--host-token-file"));
     }
-    if request.bank_id.as_deref() == Some("") {
-        return Err(Error::EmptyArgument("--bank-id"));
+    if let Some(bank_id) = request.bank_id.as_deref() {
+        if bank_id.is_empty() {
+            return Err(Error::EmptyArgument("--bank-id"));
+        }
+        evo_core::identifier(bank_id).map_err(|_| Error::InvalidBankId)?;
     }
-    if request.scopes.iter().any(String::is_empty) {
-        return Err(Error::EmptyArgument("--scope"));
+    if request.scopes.len() > MAX_SCOPES {
+        return Err(Error::TooManyScopes {
+            count: request.scopes.len(),
+            max: MAX_SCOPES,
+        });
+    }
+    for scope in &request.scopes {
+        if scope.is_empty() {
+            return Err(Error::EmptyArgument("--scope"));
+        }
+        crate::scope::validate_user_scope_id(scope).map_err(|err| match err {
+            crate::scope::Error::ReservedScopePrefix => Error::ReservedScopePrefix,
+            _ => Error::InvalidScope,
+        })?;
     }
     Ok(())
 }
@@ -1264,5 +1301,64 @@ mod tests {
                 "proj:11111111111111111111111111111111",
             ]
         );
+    }
+
+    #[test]
+    fn invalid_scopes_reserved_prefixes_excess_scopes_and_invalid_bank_ids_are_rejected() {
+        for reserved in ["sess:e3", "sess:", "@session"] {
+            let mut req = base_request(Tool::ClaudeCode, Part::Mcp);
+            req.scopes = vec![reserved.to_owned()];
+            let err = render(&req).expect_err(&format!("reserved scope {reserved:?} must fail"));
+            assert_eq!(err, Error::ReservedScopePrefix, "scope {reserved:?}");
+            assert_eq!(err.code(), "reserved_scope_prefix");
+            assert_eq!(err.cli_exit_code(), 2);
+
+            let mut hooks_req = base_request(Tool::ClaudeCode, Part::Hooks);
+            hooks_req.state_dir = Some("/tmp/fake dir/state".to_owned());
+            hooks_req.scopes = vec![reserved.to_owned()];
+            assert_eq!(render_hooks(&hooks_req), Err(Error::ReservedScopePrefix));
+        }
+
+        let long_scope = "a".repeat(500);
+        for bad_scope in ["proj:bad\nline", "proj:bad\0nul", long_scope.as_str()] {
+            let mut req = base_request(Tool::Generic, Part::Mcp);
+            req.scopes = vec![bad_scope.to_owned()];
+            let err = render(&req).expect_err("invalid scope must fail");
+            assert_eq!(err, Error::InvalidScope);
+            assert_eq!(err.cli_exit_code(), 2);
+        }
+
+        // 8 scopes are allowed on MCP and read-only hooks; 9 scopes are rejected.
+        let eight_scopes: Vec<String> = (0..8).map(|i| format!("proj:{i:032x}")).collect();
+        let mut ok_eight = base_request(Tool::Generic, Part::Mcp);
+        ok_eight.scopes = eight_scopes.clone();
+        assert!(render(&ok_eight).is_ok(), "8 scopes must be accepted");
+
+        let mut nine_scopes = eight_scopes;
+        nine_scopes.push(format!("proj:{:032x}", 8));
+        let mut too_many = base_request(Tool::Generic, Part::Mcp);
+        too_many.scopes = nine_scopes;
+        let err = render(&too_many).expect_err("9 scopes must be rejected");
+        assert_eq!(err, Error::TooManyScopes { count: 9, max: 8 });
+        assert_eq!(err.cli_exit_code(), 2);
+
+        let long_bank = "b".repeat(129);
+        for bad_bank in [
+            "bank with space",
+            "bank\nnewline",
+            "bank/slash",
+            "bank;semi",
+            long_bank.as_str(),
+        ] {
+            let mut req = base_request(Tool::ClaudeCode, Part::Mcp);
+            req.bank_id = Some(bad_bank.to_owned());
+            let err = render(&req).expect_err(&format!("invalid bank_id {bad_bank:?} must fail"));
+            assert_eq!(err, Error::InvalidBankId, "bank_id {bad_bank:?}");
+            assert_eq!(err.cli_exit_code(), 2);
+        }
+
+        let mut ok_bank = base_request(Tool::ClaudeCode, Part::Mcp);
+        ok_bank.bank_id = Some("bank_vec.1:a-b".to_owned());
+        assert!(render(&ok_bank).is_ok());
     }
 }
