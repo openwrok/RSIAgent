@@ -148,6 +148,21 @@ impl StatePaths {
         self.tool_dir
             .join(format!("{}.{batch}.pending.json", self.session_id.as_str()))
     }
+
+    /// Returns `<state-dir>/<tool>/<session_id>.capture.json`.
+    #[must_use]
+    pub fn capture_state(&self) -> PathBuf {
+        self.tool_dir
+            .join(format!("{}.capture.json", self.session_id.as_str()))
+    }
+
+    /// Returns isolated per-session `RSIA_CHECKPOINT_STATE_DIR`
+    /// `<state-dir>/<tool>/<session_id>.ckpt`.
+    #[must_use]
+    pub fn checkpoint_state_dir(&self) -> PathBuf {
+        self.tool_dir
+            .join(format!("{}.ckpt", self.session_id.as_str()))
+    }
 }
 
 #[derive(Serialize)]
@@ -338,18 +353,18 @@ pub fn ensure_state_dir(dir: &Path) -> Result<(), CaptureError> {
     }
 }
 
-fn ensure_state_tree(state_root: &Path, tool_dir: &Path) -> Result<(), CaptureError> {
+pub(crate) fn ensure_state_tree(state_root: &Path, tool_dir: &Path) -> Result<(), CaptureError> {
     ensure_state_dir(state_root)?;
     ensure_state_dir(tool_dir)?;
     Ok(())
 }
 
 /// RAII exclusive file lock over `<session_id>.lock` (`flock`, bounded wait).
-struct SessionLockGuard {
+pub(crate) struct SessionLockGuard {
     _file: File,
 }
 
-fn acquire_session_lock(
+pub(crate) fn acquire_session_lock(
     lock_path: &Path,
     timeout: Duration,
 ) -> Result<SessionLockGuard, CaptureError> {
@@ -380,7 +395,7 @@ fn acquire_session_lock(
     }
 }
 
-fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), CaptureError> {
+pub(crate) fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), CaptureError> {
     let parent = path.parent().ok_or(CaptureError::IoError)?;
     let pid = std::process::id();
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -807,6 +822,7 @@ fn is_rsia_session_state_filename(name: &str) -> bool {
             | "skills.json"
             | "notices.json"
             | "compact.json"
+            | "capture.json"
             | "events.jsonl"
             | "lock"
     ) || (suffix.ends_with(".pending.json")
