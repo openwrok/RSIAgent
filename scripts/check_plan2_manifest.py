@@ -2,7 +2,8 @@
 """Check governance/plan2-manifest.json (plan2:A0A-14, plan2:D-91, plan2:A0A-09).
 
 Without the documents (CI): the manifest's own format, and that every `plan2:<id>`
-written in a tracked file, for an id of a clause family, is one of its clauses.
+written in a tracked file, for an id of a clause family, is one of its clauses, and that any
+other tail that starts like an id is a work-item or record number.
 With --first and --second (private paths): every digest is recomputed as well.
 For an independent review level, --commit also checks the approvals of the manifest
 at that commit (plan2:D-117); without it they are not checked and the output says so.
@@ -21,12 +22,19 @@ import plan2_independent_review as independent
 import plan2_manifest_lib as lib
 from owner_approval import ApprovalError
 
-# Only clause families are looked up: `plan2:` also prefixes work-item and record numbers.
-REFERENCE_RE = re.compile(rf"plan2:({lib.ID_PATTERN})(?![A-Za-z0-9])")
+# A tail that does not start with a letter or digit is a placeholder or no reference at all.
+# Digits are those of any script (\d), letters the ASCII and full-width ones.
+_ALNUM = r"A-Za-zＡ-Ｚａ-ｚ\d"
+# The look-ahead takes no text, so a `plan2:` inside another's tail is looked at too.
+REFERENCE_RE = re.compile(rf"plan2:(?=([{_ALNUM}][{_ALNUM}-]*))")
+# Only clause families are looked up: `plan2:` also prefixes work-item and record numbers,
+# and these are all the shapes of those.
+CLAUSE_RE = re.compile(rf"({lib.ID_PATTERN})(?![{_ALNUM}])")
+NUMBER_RE = re.compile(rf"(?:P[0-9]-[0-9]+|(?:AS|B|ER|K|RV|UV)-[0-9]{{2,}}|[AH]-[0-9])(?![{_ALNUM}])")
 
 
 def repository_references(repo_root: Path) -> list[tuple[str, str]]:
-    """(path, id) of every `plan2:<id>` in a tracked file, tests of the checkers aside."""
+    """(path, tail) of every `plan2:<id>` in a tracked file, tests of the checkers aside."""
     listing = subprocess.run(
         ["git", "-C", str(repo_root), "ls-files", "-z"], check=True, capture_output=True
     ).stdout.decode("utf-8")
@@ -48,9 +56,21 @@ def check(repo_root: Path, bodies: tuple[bytes, bytes] | None, revision: str | N
     manifest = lib.parse_json(path.read_bytes())
     lib.check_format(manifest)
     ids = {entry["id"] for entry in manifest["clauses"]}
-    unknown = sorted({f"{name}: plan2:{item}" for name, item in repository_references(repo_root) if item not in ids})
+    unknown, malformed = set(), set()
+    for name, tail in repository_references(repo_root):
+        clause = CLAUSE_RE.match(tail)
+        if clause:
+            if clause.group(1) not in ids:
+                unknown.add(f"{name}: plan2:{clause.group(1)}")
+        elif not NUMBER_RE.match(tail):
+            malformed.add(f"{name}: plan2:{tail}")
+    problems = []
     if unknown:
-        raise lib.ManifestError("references outside clauses: " + "; ".join(unknown))
+        problems.append("references outside clauses: " + "; ".join(sorted(unknown)))
+    if malformed:
+        problems.append("references that are no id: " + "; ".join(sorted(malformed)))
+    if problems:
+        raise lib.ManifestError("; ".join(problems))
     if bodies is not None:
         lib.check_bodies(manifest, bodies)
     if manifest["review"]["level"] == lib.INDEPENDENT and revision is not None:
