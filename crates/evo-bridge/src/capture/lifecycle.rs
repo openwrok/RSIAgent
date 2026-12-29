@@ -408,12 +408,49 @@ impl Default for CaptureSessionState {
     }
 }
 
-fn load_capture_state(path: &Path) -> CaptureSessionState {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<CaptureSessionState>(&s).ok())
-        .filter(|s| s.schema == HOOK_CAPTURE_STATE_SCHEMA && s.next_batch >= 1)
-        .unwrap_or_default()
+/// Maximum byte size accepted for `<session_id>.capture.json` before treating
+/// it as malformed state.
+const MAX_CAPTURE_STATE_BYTES: u64 = 64 * 1024;
+
+/// Diagnostic written to stderr when `<session_id>.capture.json` is malformed,
+/// contains unknown fields, fails schema validation, or is not a regular file.
+pub const CAPTURE_STATE_INVALID_DIAGNOSTIC: &str = "capture_state_invalid_ignored";
+
+fn load_capture_state(path: &Path, stderr_lines: &mut Vec<String>) -> CaptureSessionState {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return CaptureSessionState::default();
+        }
+        Err(_) => {
+            stderr_lines.push(CAPTURE_STATE_INVALID_DIAGNOSTIC.into());
+            return CaptureSessionState::default();
+        }
+    };
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_CAPTURE_STATE_BYTES
+    {
+        stderr_lines.push(CAPTURE_STATE_INVALID_DIAGNOSTIC.into());
+        return CaptureSessionState::default();
+    }
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return CaptureSessionState::default();
+        }
+        Err(_) => {
+            stderr_lines.push(CAPTURE_STATE_INVALID_DIAGNOSTIC.into());
+            return CaptureSessionState::default();
+        }
+    };
+    match serde_json::from_str::<CaptureSessionState>(&raw) {
+        Ok(state) if state.schema == HOOK_CAPTURE_STATE_SCHEMA && state.next_batch >= 1 => state,
+        _ => {
+            stderr_lines.push(CAPTURE_STATE_INVALID_DIAGNOSTIC.into());
+            CaptureSessionState::default()
+        }
+    }
 }
 
 fn save_capture_state(path: &Path, state: &CaptureSessionState) -> Result<(), CaptureError> {
@@ -469,6 +506,7 @@ fn finish_capture(
     generic_error_class: Option<&str>,
 ) -> CaptureRunResult {
     if tool == Tool::Generic {
+        stderr_lines.clear();
         stderr_lines.push(
             json!({
                 "status": generic_status,
@@ -1453,27 +1491,21 @@ fn build_ingest_payload_bytes(
     (bytes, trace_events)
 }
 
-fn parse_pending_filename(name: &str) -> Option<(String, u64)> {
+fn parse_pending_filename(name: &str) -> Option<(SessionId, u64)> {
     let stripped = name.strip_suffix(".pending.json")?;
-    let (sid, batch_str) = stripped.split_once('.')?;
-    if sid.len() != 32
-        || !sid
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return None;
-    }
+    let (sid_raw, batch_str) = stripped.split_once('.')?;
+    let sid = SessionId::parse(sid_raw).ok()?;
     let batch = batch_str.parse::<u64>().ok()?;
     if batch < 1 {
         return None;
     }
-    Some((sid.to_owned(), batch))
+    Some((sid, batch))
 }
 
 /// Resends existing `<sid>.<batch>.pending.json` files in `tool_dir` verbatim
 /// before constructing any new batch (plan2:D-115, plan2:ER-27).
 ///
-/// Returns `true` when no pending files remain transiently unsent.
+/// Returns `(all_settled, any_committed)`.
 #[allow(clippy::too_many_arguments)]
 async fn resend_existing_pending_files(
     client: &reqwest::Client,
@@ -1486,9 +1518,10 @@ async fn resend_existing_pending_files(
     runtime: &CaptureRuntimeConfig,
     deadline: Instant,
     stderr_lines: &mut Vec<String>,
-) -> bool {
+) -> (bool, bool) {
     let mut all_settled = true;
-    let mut pending_files: Vec<(String, u64, PathBuf)> = Vec::new();
+    let mut any_committed = false;
+    let mut pending_files: Vec<(SessionId, u64, PathBuf)> = Vec::new();
     if let Ok(entries) = fs::read_dir(tool_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -1500,7 +1533,7 @@ async fn resend_existing_pending_files(
             }
         }
     }
-    pending_files.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    pending_files.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then(a.1.cmp(&b.1)));
 
     for (sid, batch, path) in pending_files {
         if Instant::now() >= deadline {
@@ -1536,8 +1569,9 @@ async fn resend_existing_pending_files(
         {
             IngestPostResult::Succeeded(resp) => {
                 if resp.status == "committed" {
-                    let cap_state_path = tool_dir.join(format!("{sid}.capture.json"));
-                    let cap_state = load_capture_state(&cap_state_path);
+                    any_committed = true;
+                    let cap_state_path = tool_dir.join(format!("{}.capture.json", sid.as_str()));
+                    let cap_state = load_capture_state(&cap_state_path, stderr_lines);
                     let target = cap_state.scope_id.as_deref().or(default_target_scope);
                     if let (Some(run_id), Some(target_scope)) =
                         (run_id_from_pending.as_deref(), target)
@@ -1547,7 +1581,7 @@ async fn resend_existing_pending_files(
                             token,
                             requested_bank_id,
                             bank,
-                            &sid,
+                            sid.as_str(),
                             batch,
                             run_id,
                             target_scope,
@@ -1573,7 +1607,7 @@ async fn resend_existing_pending_files(
             }
         }
     }
-    all_settled
+    (all_settled, any_committed)
 }
 
 /// Prunes unlinked event buffers (no `run_id` in recall state) older than
@@ -1626,6 +1660,7 @@ fn find_oldest_legacy_session(
     tool: Tool,
     current_sid: &SessionId,
     idle_age: Duration,
+    stderr_lines: &mut Vec<String>,
 ) -> Option<SessionId> {
     let tool_dir = state_root.join(tool.as_str());
     let entries = fs::read_dir(&tool_dir).ok()?;
@@ -1688,7 +1723,7 @@ fn find_oldest_legacy_session(
             continue;
         };
         let paths = StatePaths::new(state_root, tool, &sid);
-        let state = load_capture_state(&paths.capture_state());
+        let state = load_capture_state(&paths.capture_state(), stderr_lines);
         let has_pending = fs::read_dir(&tool_dir)
             .ok()
             .into_iter()
@@ -1698,7 +1733,7 @@ fn find_oldest_legacy_session(
                 e.file_name()
                     .to_str()
                     .and_then(parse_pending_filename)
-                    .is_some_and(|(s, _)| s == sid_str)
+                    .is_some_and(|(s, _)| s.as_str() == sid_str)
             });
         if state.ended && !has_pending {
             continue;
@@ -1721,7 +1756,7 @@ async fn finalize_session_end(
     runtime: &CaptureRuntimeConfig,
     deadline: Instant,
     stderr_lines: &mut Vec<String>,
-) -> Result<(), &'static str> {
+) -> Result<&'static str, &'static str> {
     let endpoint = opts.endpoint.as_deref().ok_or("missing_endpoint")?;
     let token_path = opts
         .host_token_file
@@ -1730,7 +1765,7 @@ async fn finalize_session_end(
     let token = read_token_file(token_path).map_err(|_| "token_file_invalid")?;
     let client = build_http_client()?;
 
-    let mut state = load_capture_state(&paths.capture_state());
+    let mut state = load_capture_state(&paths.capture_state(), stderr_lines);
     let target_scope = derive_target_scope(opts.scope.as_ref(), cwd)
         .or_else(|| state.scope_id.clone())
         .ok_or("scope_unavailable")?;
@@ -1766,7 +1801,7 @@ async fn finalize_session_end(
         state.post_worktree_state_sha256 = None;
         state.post_gap_reasons.clear();
         let _ = save_capture_state(&paths.capture_state(), &state);
-        return Ok(());
+        return Ok("skipped");
     }
 
     let mut bank = fetch_host_bank(
@@ -1779,7 +1814,7 @@ async fn finalize_session_end(
     .await?;
 
     // Step 1: Resend any existing pending requests in this tool directory verbatim first.
-    let pending_all_settled = if has_any_pending {
+    let (pending_all_settled, mut any_committed) = if has_any_pending {
         resend_existing_pending_files(
             &client,
             endpoint,
@@ -1794,7 +1829,7 @@ async fn finalize_session_end(
         )
         .await
     } else {
-        true
+        (true, false)
     };
 
     if buffered_events.is_empty() {
@@ -1806,7 +1841,11 @@ async fn finalize_session_end(
             state.post_worktree_state_sha256 = None;
             state.post_gap_reasons.clear();
             let _ = save_capture_state(&paths.capture_state(), &state);
-            return Ok(());
+            return Ok(if any_committed {
+                "committed"
+            } else {
+                "no_candidates"
+            });
         }
         return Err("capture_incomplete");
     }
@@ -1916,8 +1955,9 @@ async fn finalize_session_end(
         };
 
         // Step 3: On `committed`, promote active records from `@session` to `target_scope`.
-        if ingest_resp.status == "committed"
-            && let Err(code) = promote_committed_records(
+        if ingest_resp.status == "committed" {
+            any_committed = true;
+            if let Err(code) = promote_committed_records(
                 &client,
                 endpoint,
                 token.as_str(),
@@ -1932,10 +1972,11 @@ async fn finalize_session_end(
                 deadline,
             )
             .await
-        {
-            all_batches_succeeded = false;
-            stderr_lines.push(code.into());
-            break;
+            {
+                all_batches_succeeded = false;
+                stderr_lines.push(code.into());
+                break;
+            }
         }
 
         // Step 4 (per batch): Remove pending file; remove buffer & checkpoints on final batch.
@@ -1976,7 +2017,11 @@ async fn finalize_session_end(
         state.post_worktree_state_sha256 = None;
         state.post_gap_reasons.clear();
         let _ = save_capture_state(&paths.capture_state(), &state);
-        Ok(())
+        Ok(if any_committed {
+            "committed"
+        } else {
+            "no_candidates"
+        })
     } else {
         let _ = save_capture_state(&paths.capture_state(), &state);
         Err("capture_incomplete")
@@ -1995,7 +2040,7 @@ async fn upload_flush_batch(
     runtime: &CaptureRuntimeConfig,
     deadline: Instant,
     stderr_lines: &mut Vec<String>,
-) -> Result<(), &'static str> {
+) -> Result<&'static str, &'static str> {
     let Some((_, run_id)) = resolve_session_run_id(paths) else {
         // Put events back at the front so nothing is lost.
         let _ = prepend_events_on_rollback(paths, &events, runtime.lock_timeout);
@@ -2017,7 +2062,7 @@ async fn upload_flush_batch(
     )
     .await?;
 
-    let mut state = load_capture_state(&paths.capture_state());
+    let mut state = load_capture_state(&paths.capture_state(), stderr_lines);
     let target_scope = derive_target_scope(opts.scope.as_ref(), cwd)
         .or_else(|| state.scope_id.clone())
         .ok_or("scope_unavailable")?;
@@ -2072,7 +2117,11 @@ async fn upload_flush_batch(
                 .await?;
             }
             let _ = fs::remove_file(&pending_path);
-            Ok(())
+            Ok(if resp.status == "committed" {
+                "committed"
+            } else {
+                "no_candidates"
+            })
         }
         IngestPostResult::RejectedPermanent(code) | IngestPostResult::TransientFailed(code) => {
             Err(code)
@@ -2188,7 +2237,7 @@ pub async fn run_capture(
                     Some(code),
                 );
             }
-            finish_capture(opts.tool, 0, String::new(), stderr_lines, "ok", None)
+            finish_capture(opts.tool, 0, String::new(), stderr_lines, "buffered", None)
         }
 
         CapturePhase::Event => {
@@ -2219,7 +2268,7 @@ pub async fn run_capture(
             // If events arrive after a previous `end`, clear the end marker so
             // the new batch (next_batch already incremented by `end`, no start checkpoint)
             // will be finalized on the next end/legacy sweep.
-            let mut state = load_capture_state(&paths.capture_state());
+            let mut state = load_capture_state(&paths.capture_state(), &mut stderr_lines);
             if state.ended {
                 state.ended = false;
                 state.pre_tree_sha = None;
@@ -2232,7 +2281,8 @@ pub async fn run_capture(
             if outcome.should_flush
                 && let Ok(FlushDecision::ReadyBatch { events, .. }) =
                     prepare_flush_batch(&paths, runtime.lock_timeout)
-                && let Err(code) = upload_flush_batch(
+            {
+                match upload_flush_batch(
                     opts,
                     &paths,
                     meta.cwd.as_deref(),
@@ -2242,23 +2292,36 @@ pub async fn run_capture(
                     &mut stderr_lines,
                 )
                 .await
-            {
-                stderr_lines.push(code.into());
-                return finish_capture(
-                    opts.tool,
-                    0,
-                    String::new(),
-                    stderr_lines,
-                    "failed",
-                    Some(code),
-                );
+                {
+                    Ok(status) => {
+                        return finish_capture(
+                            opts.tool,
+                            0,
+                            String::new(),
+                            stderr_lines,
+                            status,
+                            None,
+                        );
+                    }
+                    Err(code) => {
+                        stderr_lines.push(code.into());
+                        return finish_capture(
+                            opts.tool,
+                            0,
+                            String::new(),
+                            stderr_lines,
+                            "failed",
+                            Some(code),
+                        );
+                    }
+                }
             }
 
-            finish_capture(opts.tool, 0, String::new(), stderr_lines, "ok", None)
+            finish_capture(opts.tool, 0, String::new(), stderr_lines, "buffered", None)
         }
 
         CapturePhase::Flush => {
-            let mut state = load_capture_state(&paths.capture_state());
+            let mut state = load_capture_state(&paths.capture_state(), &mut stderr_lines);
             // Update turn-end checkpoint when in a git worktree (except pi).
             if !opts.no_diff
                 && opts.tool != Tool::Pi
@@ -2280,7 +2343,7 @@ pub async fn run_capture(
 
             match prepare_flush_batch(&paths, runtime.lock_timeout) {
                 Ok(FlushDecision::ReadyBatch { events, .. }) => {
-                    if let Err(code) = upload_flush_batch(
+                    match upload_flush_batch(
                         opts,
                         &paths,
                         meta.cwd.as_deref(),
@@ -2291,20 +2354,24 @@ pub async fn run_capture(
                     )
                     .await
                     {
-                        stderr_lines.push(code.into());
-                        return finish_capture(
-                            opts.tool,
-                            0,
-                            String::new(),
-                            stderr_lines,
-                            "failed",
-                            Some(code),
-                        );
+                        Ok(status) => {
+                            finish_capture(opts.tool, 0, String::new(), stderr_lines, status, None)
+                        }
+                        Err(code) => {
+                            stderr_lines.push(code.into());
+                            finish_capture(
+                                opts.tool,
+                                0,
+                                String::new(),
+                                stderr_lines,
+                                "failed",
+                                Some(code),
+                            )
+                        }
                     }
-                    finish_capture(opts.tool, 0, String::new(), stderr_lines, "flushed", None)
                 }
                 Ok(FlushDecision::BelowThreshold { .. }) => {
-                    finish_capture(opts.tool, 0, String::new(), stderr_lines, "ok", None)
+                    finish_capture(opts.tool, 0, String::new(), stderr_lines, "skipped", None)
                 }
                 Err(err) => {
                     let code = err.code();
@@ -2323,7 +2390,7 @@ pub async fn run_capture(
 
         CapturePhase::Start => {
             // Step 1: Capture session start checkpoint in isolated RSIA_CHECKPOINT_STATE_DIR.
-            let mut state = load_capture_state(&paths.capture_state());
+            let mut state = load_capture_state(&paths.capture_state(), &mut stderr_lines);
             let worktree = resolve_worktree_for_cwd(meta.cwd.as_deref());
             state.worktree_root = worktree.clone();
             state.scope_id = derive_target_scope(opts.scope.as_ref(), meta.cwd.as_deref());
@@ -2352,6 +2419,7 @@ pub async fn run_capture(
                     opts.tool,
                     &sid,
                     runtime.legacy_idle_age,
+                    &mut stderr_lines,
                 )
             {
                 let legacy_paths = StatePaths::new(&opts.state_dir, opts.tool, &legacy_sid);
@@ -2371,11 +2439,11 @@ pub async fn run_capture(
                 }
             }
 
-            finish_capture(opts.tool, 0, String::new(), stderr_lines, "ok", None)
+            finish_capture(opts.tool, 0, String::new(), stderr_lines, "buffered", None)
         }
 
         CapturePhase::End if opts.print_request => {
-            let state = load_capture_state(&paths.capture_state());
+            let state = load_capture_state(&paths.capture_state(), &mut stderr_lines);
             let Some((_, run_id)) = resolve_session_run_id(&paths) else {
                 stderr_lines.push("run_id_unavailable".into());
                 return finish_capture(
@@ -2428,7 +2496,7 @@ pub async fn run_capture(
                     if out.trimmed {
                         stderr_lines.push("batch_trimmed".into());
                     }
-                    finish_capture(opts.tool, 0, out.json, stderr_lines, "ok", None)
+                    finish_capture(opts.tool, 0, out.json, stderr_lines, "buffered", None)
                 }
                 Err(err) => {
                     let code = err.code();
@@ -2458,7 +2526,9 @@ pub async fn run_capture(
             )
             .await
             {
-                Ok(()) => finish_capture(opts.tool, 0, String::new(), stderr_lines, "ok", None),
+                Ok(status) => {
+                    finish_capture(opts.tool, 0, String::new(), stderr_lines, status, None)
+                }
                 Err(code) => {
                     stderr_lines.push(code.into());
                     finish_capture(
@@ -2508,6 +2578,13 @@ pub async fn run_capture_cli(args: &[String]) -> i32 {
             eprintln!("stdin_read_failed");
         }
         return 0;
+    }
+
+    if opts.tool == Tool::Generic
+        && let Err(err) = parse_generic_hook_event(&raw_stdin)
+    {
+        eprintln!("{}", json!({"status": "failed", "error_class": err.code()}));
+        return 1;
     }
 
     // Fail closed when `governance/memory-tripwire.toml` is absent: never send unredacted content.

@@ -460,13 +460,13 @@ async fn recall_end_to_end_delivers_three_segments_persists_state_handles_compac
     let status1: Value = serde_json::from_str(res1.stderr_lines.last().unwrap()).unwrap();
     assert_eq!(status1["status"], "delivered");
 
-    // Verify sent prepare payload redacted goal secret and sent v2 memory block with mode="query".
+    // Verify sent prepare payload redacted goal secret and sent v2 memory block with mode="relevance".
     {
         let sent = &captured_prepares.lock().unwrap()[0];
         assert_eq!(sent["protocol_version"], 2);
         assert_eq!(sent["capabilities"], json!(["fs_read"]));
         assert_eq!(sent["memory"]["bank_id"], "bank-one");
-        assert_eq!(sent["memory"]["mode"], "query");
+        assert_eq!(sent["memory"]["mode"], "relevance");
         assert!(
             !sent["goal"]
                 .as_str()
