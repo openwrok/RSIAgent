@@ -2745,6 +2745,13 @@ async fn an_optimization_status_answers_from_the_job_it_moved_to_while_it_was_re
 struct LoopbackService {
     endpoint: String,
     bodies: Arc<Mutex<Vec<Value>>>,
+    hold: Arc<Mutex<Option<Hold>>>,
+}
+
+/// Holds the answer of the next request between the two signals.
+struct Hold {
+    received: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 impl LoopbackService {
@@ -2756,6 +2763,8 @@ impl LoopbackService {
         );
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let seen = bodies.clone();
+        let hold = Arc::new(Mutex::new(None::<Hold>));
+        let paused = hold.clone();
         let model = model.to_owned();
         std::thread::spawn(move || {
             // Status 0: the request is taken and never answered.
@@ -2803,6 +2812,10 @@ impl LoopbackService {
                 } else {
                     String::new()
                 };
+                if let Some(hold) = paused.lock().unwrap().take() {
+                    hold.received.send(()).unwrap();
+                    hold.release.recv().unwrap();
+                }
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2810,7 +2823,21 @@ impl LoopbackService {
                 );
             }
         });
-        Self { endpoint, bodies }
+        Self {
+            endpoint,
+            bodies,
+            hold,
+        }
+    }
+
+    fn hold_next(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (received, arrived) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *self.hold.lock().unwrap() = Some(Hold {
+            received,
+            release: released,
+        });
+        (arrived, release)
     }
 
     fn count(&self) -> usize {
@@ -2819,30 +2846,51 @@ impl LoopbackService {
 }
 
 /// The edit `fixture_suggestion` makes, in the words of the output contract.
+/// A model named `wide-…` answers every batch with three edits, so that two
+/// batches leave more than the final selection and the step asks for a ranking.
 fn loopback_answer(request: &Value) -> String {
     let batch: Value =
         serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+    // A ranking request has the parent Skill there; the pool follows it.
+    if batch.get("source_closure").is_none() {
+        let pool: Value =
+            serde_json::from_str(request["messages"][2]["content"].as_str().unwrap()).unwrap();
+        return json!([pool[0]["id"]]).to_string();
+    }
+    let count = match request["model"].as_str() {
+        Some(model) if model.starts_with("wide-") => 3,
+        _ => 1,
+    };
     let source = batch["source_closure"][0].clone();
     let (id, field, counterexamples) = match batch["id"].as_str().unwrap() {
         "reflection-failure" => ("fix-rule", "content", json!([])),
         "reflection-success" => ("preserve-rule", "applicability", json!([source])),
         other => panic!("unexpected batch {other}"),
     };
-    json!([{
-        "id": id,
-        "hypothesis": "bounded fixture hypothesis",
-        "batch_ids": [batch["id"]],
-        "support": [source],
-        "counterexamples": counterexamples,
-        "dependencies": [source],
-        "edit": {"field": field,
-                 "operation": {"op": "insert", "at": "end", "text": " [fixture]"}},
-    }])
-    .to_string()
+    let edits: Vec<_> = (0..count)
+        .map(|n| {
+            json!({
+                "id": if n == 0 { id.to_owned() } else { format!("{id}-{n}") },
+                "hypothesis": "bounded fixture hypothesis",
+                "batch_ids": [batch["id"]],
+                "support": [source],
+                "counterexamples": counterexamples,
+                "dependencies": [source],
+                "edit": {"field": field,
+                         "operation": {"op": "insert", "at": "end", "text": " [fixture]"}},
+            })
+        })
+        .collect();
+    json!(edits).to_string()
 }
 
 const ROUTED_SLOTS: [&str; 4] = ["reflection", "merge", "ranking", "consolidation"];
 const ROUTED_CAP: i64 = 1_000;
+
+/// Service ids take no underscore.
+fn service_id(slot: &str) -> String {
+    format!("svc-{}", slot.replace('_', "-"))
+}
 
 /// A routing policy over `slots`; `model` names the models behind them.
 struct RoutingTable {
@@ -2854,8 +2902,10 @@ struct RoutingTable {
 
 impl RoutingTable {
     fn new(model: &str, slots: &[&'static str], status: u16) -> Self {
+        let development = slots.contains(&"development_execution");
         let services: BTreeMap<_, _> = ROUTED_SLOTS
             .into_iter()
+            .chain(development.then_some("development_execution"))
             .map(|slot| {
                 (
                     slot,
@@ -2866,7 +2916,7 @@ impl RoutingTable {
         let mut registrations = BTreeMap::new();
         let mut prices = BTreeMap::new();
         for (slot, service) in &services {
-            let id = format!("svc-{slot}");
+            let id = service_id(slot);
             let ServiceRegisterRequest::Register(description) =
                 parse_service_register_request(&json!({
                     "request_key": format!("register-{id}"),
@@ -2922,7 +2972,7 @@ impl RoutingTable {
         .into_iter()
         .map(|stage| {
             let route = if slots.contains(&stage) {
-                json!({"mode": "service", "service_id": format!("svc-{stage}")})
+                json!({"mode": "service", "service_id": service_id(stage)})
             } else {
                 json!({"mode": "none"})
             };
@@ -2991,7 +3041,44 @@ impl Routed {
         max_suggestions: usize,
     ) -> Self {
         let table = RoutingTable::new("model", slots, status);
+        Self::of(table, run_ids, max_suggestions, &[], true).await
+    }
+
+    /// `table` with every service registered and those of `retired` retired
+    /// before the router is built.
+    async fn of(
+        mut table: RoutingTable,
+        run_ids: &[&str],
+        max_suggestions: usize,
+        retired: &[&str],
+        allow_rank_call: bool,
+    ) -> Self {
         let world = paid_world(&table.price_version(), ROUTED_CAP, run_ids).await;
+        let mut session = world.store.session().await.unwrap();
+        for (id, registration) in &table.registrations {
+            let key = format!("register-{id}");
+            session
+                .insert_service_registration(
+                    &world.admin,
+                    id,
+                    &registration.registration_json,
+                    &registration.registration_digest,
+                    &key,
+                    &hash(key.as_bytes()),
+                    1,
+                )
+                .await
+                .unwrap();
+        }
+        session.commit().await.unwrap();
+        for slot in retired {
+            retire(&world.store, &world.admin, slot).await;
+            table
+                .registrations
+                .get_mut(&service_id(slot))
+                .unwrap()
+                .retired = true;
+        }
         let router = table.router(&world.store);
         let runtime = ManagementOptimizationRuntime::routed(
             router.clone(),
@@ -3000,7 +3087,7 @@ impl Routed {
             RoutedOptimizationSettings {
                 max_suggestions,
                 protected_ranges: vec![],
-                allow_rank_call: true,
+                allow_rank_call,
             },
         );
         Self {
@@ -3472,4 +3559,176 @@ async fn a_settled_closed_call_keeps_its_charge_when_restarted_under_other_model
         1,
     )
     .await;
+}
+
+async fn retire(store: &Store, admin: &Context, slot: &str) {
+    let id = service_id(slot);
+    let key = format!("retire-{id}");
+    let mut session = store.session().await.unwrap();
+    session
+        .retire_service_registration(admin, &id, &key, &hash(key.as_bytes()), 2)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+}
+
+fn assert_refused_at_start(fx: &Routed) {
+    assert!(
+        matches!(
+            &fx.runtime,
+            Err(Error::Conflict(reason)) if reason == "routing_service_retired"
+        ),
+        "{:?}",
+        fx.runtime.as_ref().err()
+    );
+}
+
+#[tokio::test]
+async fn a_retired_service_of_a_stage_the_step_does_not_surely_call_lets_it_complete() {
+    for slot in ["merge", "consolidation", "development_execution"] {
+        let mut slots = ROUTED_SLOTS.to_vec();
+        slots.push("development_execution");
+        let table = RoutingTable::new("model", &slots, 200);
+        let fx = Routed::of(table, &["run-failure"], 8, &[slot], true).await;
+        fx.completed().await;
+        assert_eq!(fx.counts(), [1, 0, 0, 0], "{slot}");
+    }
+}
+
+#[tokio::test]
+async fn a_retired_service_of_a_sure_stage_refuses_the_job_at_its_start() {
+    for (slot, allow_rank_call) in [
+        ("reflection", true),
+        ("reflection", false),
+        ("ranking", true),
+    ] {
+        let table = RoutingTable::new("model", &ROUTED_SLOTS, 200);
+        let fx = Routed::of(table, &["run-failure"], 8, &[slot], allow_rank_call).await;
+        assert_refused_at_start(&fx);
+        assert_eq!(fx.counts(), [0; 4]);
+        assert!(ledger(&fx).await.0.is_empty());
+    }
+    let table = RoutingTable::new("model", &ROUTED_SLOTS, 200);
+    let fx = Routed::of(table, &["run-failure"], 8, &["ranking"], false).await;
+    fx.completed().await;
+    assert_eq!(fx.counts(), [1, 0, 0, 0]);
+}
+
+/// How often the job reached a terminal state and its step a terminal record.
+async fn terminals(fx: &Routed, job: &ManagementJobV2) -> (i64, usize) {
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fx.path.display()))
+        .await
+        .unwrap();
+    let finished: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit
+          WHERE json_extract(payload,'$.operation')='management.job.finish'
+            AND json_extract(payload,'$.entity')=?",
+    )
+    .bind(&job.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let steps = job
+        .optimization
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .filter(|stage| stage.kind == "step_completed")
+        .count();
+    (finished, steps)
+}
+
+/// Runs the job, retiring the service of `slot` while the reflection service
+/// still holds its first answer.
+async fn retired_during_reflection(fx: &Routed, slot: &str) -> ManagementJobV2 {
+    let (arrived, release) = fx.services["reflection"].hold_next();
+    let dispatcher = fx.dispatcher();
+    let record = dispatcher
+        .submit(&fx.admin, "optimization.step", fx.request.clone())
+        .await
+        .unwrap();
+    let id = record.identity().id.to_owned();
+    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
+        .await
+        .unwrap();
+    retire(&fx.store, &fx.admin, slot).await;
+    release.send(()).unwrap();
+    let job = fx.run(&dispatcher, ManagementJobState::Failed).await;
+    assert_eq!(job.id, id);
+    job
+}
+
+/// The reflection calls stay paid and closed, and nothing else was reserved.
+async fn assert_only_paid_reflections(fx: &Routed, calls: usize) {
+    let (rows, reserved, spent) = ledger(fx).await;
+    assert_eq!(rows.len(), calls, "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|row| row.0 == "finalized" && row.1 == 1 && row.2.is_some()),
+        "{rows:?}"
+    );
+    assert_eq!(reserved, 0);
+    assert_eq!(spent, rows.iter().filter_map(|row| row.2).sum::<i64>());
+}
+
+#[tokio::test]
+async fn a_ranking_service_retired_after_reflection_gets_no_request() {
+    let runs = ["run-failure", "run-success"];
+    // Without the retirement this step does ask the ranking service.
+    let table = RoutingTable::new("wide", &ROUTED_SLOTS, 200);
+    let fx = Routed::of(table, &runs, 8, &[], true).await;
+    fx.run(&fx.dispatcher(), ManagementJobState::Blocked).await;
+    assert_eq!(fx.counts(), [2, 0, 1, 0]);
+
+    let table = RoutingTable::new("wide", &ROUTED_SLOTS, 200);
+    let fx = Routed::of(table, &runs, 8, &[], true).await;
+    let job = retired_during_reflection(&fx, "ranking").await;
+    assert_eq!(
+        job.error_code.as_deref(),
+        Some("routing_service_retired"),
+        "{job:?}"
+    );
+    assert_eq!(fx.counts(), [2, 0, 0, 0]);
+    assert_only_paid_reflections(&fx, 2).await;
+    assert_eq!(terminals(&fx, &job).await, (1, 1));
+}
+
+#[tokio::test]
+async fn a_reflection_service_retired_between_two_batches_gets_no_second_reservation() {
+    let table = RoutingTable::new("model", &ROUTED_SLOTS, 200);
+    let fx = Routed::of(table, &["run-failure", "run-success"], 8, &[], true).await;
+    let job = retired_during_reflection(&fx, "reflection").await;
+    assert_eq!(
+        job.error_code.as_deref(),
+        Some("routing_service_retired"),
+        "{job:?}"
+    );
+    assert_eq!(fx.counts(), [1, 0, 0, 0]);
+    assert_only_paid_reflections(&fx, 1).await;
+    assert_eq!(terminals(&fx, &job).await, (1, 1));
+}
+
+#[tokio::test]
+async fn a_retirement_refusal_lands_the_same_after_a_restart() {
+    let table = RoutingTable::new("model", &ROUTED_SLOTS, 200);
+    let fx = Routed::of(table, &["run-failure"], 8, &[], true).await;
+    // The router predates the retirement, so the job starts and its first
+    // reservation is refused.
+    retire(&fx.store, &fx.admin, "reflection").await;
+    let id = interrupted_job(
+        &fx,
+        "SELECT COUNT(*) FROM objects
+          WHERE kind='job' AND json_extract(body,'$.pending_terminal_state')='failed'",
+    )
+    .await;
+    let other = RoutingTable::new("other", &ROUTED_SLOTS, 200);
+    let job = settles_once(&fx, &id, &other).await;
+    assert_eq!(
+        (job.state, job.error_code.as_deref()),
+        (ManagementJobState::Failed, Some("routing_service_retired"))
+    );
+    assert_eq!(fx.counts(), [0; 4]);
+    assert!(ledger(&fx).await.0.is_empty());
 }

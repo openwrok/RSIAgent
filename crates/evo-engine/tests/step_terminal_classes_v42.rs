@@ -4924,3 +4924,53 @@ async fn ag129_exploration_returns_initial_clock_refusal_without_new_node_or_rou
 async fn ag129_exploration_keeps_dispatched_budget_on_clock_refusal_without_settlement() {
     ag129_r7_exploration_clock_refusal(true).await;
 }
+
+const RETIRED_REASON: &str = "broker_pre_dispatch_v1.routing_service_retired";
+
+#[tokio::test]
+async fn only_the_engines_own_refusal_ends_a_step_as_a_retired_service() {
+    // The step is replayed from its journaled answer after a crash, so the
+    // journal has to keep the fixed reason.
+    let driven = Setup {
+        model: ModelScript::Reject {
+            kind: ModelRejectionKind::Unauthorized,
+            reason: RETIRED_REASON.into(),
+        },
+        fault: JournalFault::Crash {
+            kind: StageFactKind::ResponseObserved,
+            stage: None,
+            message: "crash".into(),
+        },
+        ..Setup::default()
+    }
+    .drive()
+    .await;
+    assert_eq!(driven.model_calls, 1);
+    let class = class_of(driven.outcome.as_ref().unwrap());
+    assert_eq!(class, Some(StepTerminalClass::RoutingServiceRetired));
+    assert_eq!(class.unwrap().code(), "routing_service_retired");
+
+    // A refusal after dispatch, or of another kind, is not that refusal.
+    for kind in [
+        ModelRejectionKind::ProviderRejected,
+        ModelRejectionKind::CancelledBeforeDispatch,
+    ] {
+        let driven = Setup {
+            model: ModelScript::Reject {
+                kind,
+                reason: RETIRED_REASON.into(),
+            },
+            ..Setup::default()
+        }
+        .drive()
+        .await;
+        assert_eq!(
+            class_of(driven.outcome.as_ref().unwrap()),
+            Some(StepTerminalClass::ModelRejected { kind })
+        );
+        let facts = stage_facts(&driven.env.store).await;
+        for fact in fact_of(&facts, StageFactKind::DispatchObserved) {
+            assert!(!fact.payload.to_string().contains(RETIRED_REASON));
+        }
+    }
+}

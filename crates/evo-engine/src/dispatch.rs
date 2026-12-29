@@ -5843,6 +5843,12 @@ fn optimization_terminal_outcome_with_compiled(
         return Ok(optimization_partial_outcome());
     }
     let (state, error_code) = match outcome {
+        // Failed, not blocked: a retirement is a change of the service
+        // configuration, not a verdict on the step (plan2:RV-133). Earlier
+        // calls of the job may already have been paid for.
+        crate::optimization::OptimizationStepOutcome::Rejected {
+            class: class @ crate::optimization::StepTerminalClass::RoutingServiceRetired,
+        } => (ManagementJobState::Failed, Some(class.code().into())),
         crate::optimization::OptimizationStepOutcome::Rejected { class }
         | crate::optimization::OptimizationStepOutcome::Uncertain { class } => {
             (ManagementJobState::Blocked, Some(class.code().into()))

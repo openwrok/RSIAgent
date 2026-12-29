@@ -130,6 +130,10 @@ impl ModelTransport for RoutedServiceTransport {
         Some(self.model_digest())
     }
 
+    fn service_id(&self) -> Option<&str> {
+        Some(&self.service_id)
+    }
+
     async fn execute(
         &self,
         request: &ModelRequest,

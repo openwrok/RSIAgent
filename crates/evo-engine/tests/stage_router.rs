@@ -36,12 +36,13 @@ use evo_storage::budget::{
     BudgetArtifact, BudgetCallRecord, BudgetCallReservation, BudgetCallState, BudgetStage,
     RootBudgetAuthorization,
 };
-use evo_storage::routing::ServiceRegistration;
+use evo_storage::routing::{ServiceRegistration, ServiceState};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 const NAMESPACE: &str = "n";
@@ -97,10 +98,26 @@ fn host() -> Context {
 struct Fixture {
     endpoint: String,
     requests: Arc<Mutex<Vec<String>>>,
+    hold: Arc<Mutex<Option<Hold>>>,
+}
+
+/// Holds the answer of the next request between the two signals.
+struct Hold {
+    received: Sender<()>,
+    release: Receiver<()>,
 }
 
 impl Fixture {
     fn new(model: &str, status: u16) -> Self {
+        Self::serving(model, "fixture output", status)
+    }
+
+    /// Answers with `text` as the model's name, output and error body.
+    fn answering(text: &str, status: u16) -> Self {
+        Self::serving(text, text, status)
+    }
+
+    fn serving(model: &str, output: &str, status: u16) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!(
             "http://{}/v1/chat/completions",
@@ -108,7 +125,10 @@ impl Fixture {
         );
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = requests.clone();
+        let hold = Arc::new(Mutex::new(None::<Hold>));
+        let held = hold.clone();
         let model = model.to_owned();
+        let output = output.to_owned();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -140,11 +160,21 @@ impl Fixture {
                 let body = json!({
                     "id": format!("chatcmpl-{model}-{count}"),
                     "model": model,
-                    "choices": [{"message": {"content": "fixture output"}, "finish_reason": "stop"}],
+                    "choices": [{"message": {"content": output}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": 3, "completion_tokens": 5},
                 })
                 .to_string();
-                let body = if status == 200 { body } else { String::new() };
+                let body = if status == 200 {
+                    body
+                } else if output == "fixture output" {
+                    String::new()
+                } else {
+                    json!({"error": {"message": output}}).to_string()
+                };
+                if let Some(hold) = held.lock().unwrap().take() {
+                    hold.received.send(()).unwrap();
+                    hold.release.recv().unwrap();
+                }
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -152,7 +182,21 @@ impl Fixture {
                 );
             }
         });
-        Self { endpoint, requests }
+        Self {
+            endpoint,
+            requests,
+            hold,
+        }
+    }
+
+    fn hold_next(&self) -> (Receiver<()>, Sender<()>) {
+        let (received, arrived) = channel();
+        let (release, released) = channel();
+        *self.hold.lock().unwrap() = Some(Hold {
+            received,
+            release: released,
+        });
+        (arrived, release)
     }
 
     fn count(&self) -> usize {
@@ -305,7 +349,10 @@ fn routes(slots: &[&'static str]) -> RoutingPolicy {
     policy(&routes)
 }
 
-fn router(store: &Store, services: &Services, slots: &[&'static str]) -> StageBrokerRouter {
+/// Every service is registered in the store first: the broker sends only for an
+/// active registration.
+async fn router(store: &Store, services: &Services, slots: &[&'static str]) -> StageBrokerRouter {
+    register_all(store, services).await;
     StageBrokerRouter::new(
         store.clone(),
         NAMESPACE,
@@ -640,7 +687,7 @@ fn assert_no_slot(response: &ModelResponse, request_id: &str) {
 async fn each_stage_reaches_only_its_own_service_on_one_root() {
     let services = Services::new(None);
     let (_dir, _path, store) = seeded_store().await;
-    let router = router(&store, &services, &SLOTS);
+    let router = router(&store, &services, &SLOTS).await;
     authorize_root(&store, router.pricing_version()).await;
     let mut sent: BTreeMap<&'static str, usize> = BTreeMap::new();
     for (index, (stage, slot, _)) in STAGES.into_iter().enumerate() {
@@ -680,7 +727,7 @@ async fn each_stage_reaches_only_its_own_service_on_one_root() {
 async fn the_bound_entry_points_reach_the_slot_of_their_stage() {
     let services = Services::new(None);
     let (_dir, _path, store) = seeded_store().await;
-    let router = router(&store, &services, &SLOTS);
+    let router = router(&store, &services, &SLOTS).await;
     authorize_root(&store, router.pricing_version()).await;
     let stages = [
         (ModelStage::Merge, services.model_digest("merge")),
@@ -714,7 +761,7 @@ async fn the_bound_entry_points_reach_the_slot_of_their_stage() {
 async fn an_empty_slot_refuses_every_entry_point_without_reserving() {
     let services = Services::new(None);
     let (_dir, _path, store) = seeded_store().await;
-    let router = router(&store, &services, &["reflection", "development_execution"]);
+    let router = router(&store, &services, &["reflection", "development_execution"]).await;
     authorize_root(&store, router.pricing_version()).await;
     assert!(!router.has_ranking());
     let digest = services.model_digest("reflection");
@@ -744,7 +791,7 @@ async fn an_empty_slot_refuses_every_entry_point_without_reserving() {
 async fn a_request_frozen_for_another_slots_model_is_not_sent() {
     let services = Services::new(None);
     let (_dir, _path, store) = seeded_store().await;
-    let router = router(&store, &services, &SLOTS);
+    let router = router(&store, &services, &SLOTS).await;
     authorize_root(&store, router.pricing_version()).await;
     let request = model_request(
         "wrong",
@@ -765,7 +812,7 @@ async fn a_request_frozen_for_another_slots_model_is_not_sent() {
 async fn a_bound_request_for_another_slots_model_reserves_nothing() {
     let services = Services::new(None);
     let (_dir, _path, store) = seeded_store().await;
-    let router = router(&store, &services, &SLOTS);
+    let router = router(&store, &services, &SLOTS).await;
     authorize_root(&store, router.pricing_version()).await;
     let wrong = services.model_digest("reflection");
     let stages = [
@@ -814,7 +861,7 @@ fn merge_moved(services: &Services, store: &Store) -> StageBrokerRouter {
 async fn a_paid_call_is_replayed_after_its_stage_moved_to_another_model() {
     let services = Services::new(None);
     let (_dir, _path, store) = seeded_store().await;
-    let paid = router(&store, &services, &SLOTS);
+    let paid = router(&store, &services, &SLOTS).await;
     authorize_root(&store, paid.pricing_version()).await;
     let digest = services.model_digest("merge");
     let request = model_request("paid", ModelStage::Merge, &digest);
@@ -881,7 +928,7 @@ async fn reserve(store: &Store, request: &ModelRequest) {
 async fn a_reserved_call_is_recovered_by_the_present_rules() {
     let services = Services::new(None);
     let (_dir, _path, store) = seeded_store().await;
-    let router = router(&store, &services, &SLOTS);
+    let router = router(&store, &services, &SLOTS).await;
     authorize_root(&store, router.pricing_version()).await;
     let matching = model_request(
         "resumed",
@@ -912,7 +959,7 @@ async fn a_reserved_call_is_recovered_by_the_present_rules() {
 async fn a_failing_slot_is_neither_retried_nor_replaced() {
     let services = Services::new(Some("ranking"));
     let (_dir, _path, store) = seeded_store().await;
-    let router = router(&store, &services, &SLOTS);
+    let router = router(&store, &services, &SLOTS).await;
     authorize_root(&store, router.pricing_version()).await;
     let request = model_request("down", ModelStage::Rank, &services.model_digest("ranking"));
     for _ in 0..2 {
@@ -932,7 +979,7 @@ async fn a_failing_slot_is_neither_retried_nor_replaced() {
 async fn a_root_priced_for_another_set_releases_the_reservation() {
     let services = Services::new(None);
     let (_dir, _path, store) = seeded_store().await;
-    let router = router(&store, &services, &SLOTS);
+    let router = router(&store, &services, &SLOTS).await;
     authorize_root(&store, "another-price-set").await;
     let request = model_request(
         "mispriced",
@@ -958,20 +1005,23 @@ async fn a_root_priced_for_another_set_releases_the_reservation() {
 async fn the_development_transport_is_the_bound_service_and_stays_apart() {
     let services = Services::new(None);
     let (_dir, _path, store) = seeded_store().await;
-    let with = router(&store, &services, &SLOTS);
+    let with = router(&store, &services, &SLOTS).await;
     assert_eq!(
-        with.development_transport().unwrap().model_digest(),
+        with.development_transport()
+            .unwrap()
+            .unwrap()
+            .model_digest(),
         services.model_digest("development_execution")
     );
-    let without = router(&store, &services, &["reflection"]);
-    assert!(without.development_transport().is_none());
+    let without = router(&store, &services, &["reflection"]).await;
+    assert!(without.development_transport().unwrap().is_none());
 }
 
 #[tokio::test]
 async fn the_derived_values_follow_the_policy() {
     let services = Services::new(None);
     let (_dir, _path, store) = seeded_store().await;
-    let full = router(&store, &services, &SLOTS);
+    let full = router(&store, &services, &SLOTS).await;
     let expected: BTreeMap<_, _> = STAGES
         .into_iter()
         .map(|(stage, slot, _)| (stage, (services.model_digest(slot), sampling_digest())))
@@ -1022,7 +1072,7 @@ async fn the_derived_values_follow_the_policy() {
         full.pricing_version(),
         price_set_version(&policy, &prices).unwrap()
     );
-    let only = router(&store, &services, &["reflection"]);
+    let only = router(&store, &services, &["reflection"]).await;
     assert_eq!(only.stage_models().len(), 2);
 }
 
@@ -1030,7 +1080,7 @@ async fn the_derived_values_follow_the_policy() {
 async fn a_same_priced_replacement_changes_the_pricing_version() {
     let mut services = Services::new(None);
     let (_dir, _path, store) = seeded_store().await;
-    let before = router(&store, &services, &["reflection"]);
+    let before = router(&store, &services, &["reflection"]).await;
     let endpoint = services.fixtures["reflection"].endpoint.clone();
     services.registrations.insert(
         "svc-other".into(),
@@ -1076,11 +1126,6 @@ async fn refused(
 async fn one_service_that_must_not_send_refuses_the_whole_router() {
     let endpoint = "http://127.0.0.1:9/v1/chat/completions";
     for slot in ["consolidation", "development_execution"] {
-        let error = refused(slot, |all, id| all.get_mut(id).unwrap().retired = true).await;
-        assert!(
-            matches!(&error, Error::Conflict(code) if code == "routing_service_retired"),
-            "{error:?}"
-        );
         let error = refused(slot, |all, id| {
             let changed = registration(id, "model", endpoint, None, &hash(b"other build"));
             all.insert(id.into(), changed);
@@ -1145,7 +1190,7 @@ async fn an_unrouted_entry_under_its_own_id_is_accepted() {
         &transport_code_digest(),
     );
     services.registrations.insert("svc-unrouted".into(), spare);
-    router(&store, &services, &SLOTS);
+    router(&store, &services, &SLOTS).await;
 }
 
 #[tokio::test]
@@ -1164,8 +1209,318 @@ async fn the_router_never_shows_a_credential() {
             &transport_code_digest(),
         ),
     );
-    let shown = format!("{:?}", router(&store, &services, &SLOTS));
+    let shown = format!("{:?}", router(&store, &services, &SLOTS).await);
     assert!(shown.contains("StageBrokerRouter"));
     assert!(shown.contains("svc-development-execution"));
     assert!(!shown.contains(env!("CARGO_MANIFEST_DIR")));
+}
+
+async fn register_all(store: &Store, services: &Services) {
+    let mut session = store.session().await.unwrap();
+    for (id, registration) in &services.registrations {
+        if session.service_state(&admin(), id).await.unwrap() != ServiceState::Unregistered {
+            continue;
+        }
+        let key = format!("register-{id}");
+        session
+            .insert_service_registration(
+                &admin(),
+                id,
+                &registration.registration_json,
+                &registration.registration_digest,
+                &key,
+                &hash(key.as_bytes()),
+                1,
+            )
+            .await
+            .unwrap();
+    }
+    session.commit().await.unwrap();
+}
+
+async fn retire(store: &Store, slot: &str) {
+    let id = service_id(slot);
+    let key = format!("retire-{id}");
+    let mut session = store.session().await.unwrap();
+    session
+        .retire_service_registration(&admin(), &id, &key, &hash(key.as_bytes()), 2)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+}
+
+const RETIRED_REASON: &str = "broker_pre_dispatch_v1.routing_service_retired";
+
+fn assert_retired(response: &ModelResponse, request_id: &str) {
+    assert!(
+        matches!(
+            response,
+            ModelResponse::Rejected {
+                request_id: refused,
+                kind: ModelRejectionKind::Unauthorized,
+                reason,
+                dispatch: RejectedDispatch::NotDispatched,
+            } if refused == request_id && reason == RETIRED_REASON
+        ),
+        "{response:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_retired_service_leaves_its_slot_retired() {
+    for slot in SLOTS {
+        let mut services = Services::new(None);
+        let (_dir, _path, store) = seeded_store().await;
+        let before = router(&store, &services, &SLOTS).await;
+        services
+            .registrations
+            .get_mut(&service_id(slot))
+            .unwrap()
+            .retired = true;
+        let after = router(&store, &services, &SLOTS).await;
+        assert_eq!(after.pricing_version(), before.pricing_version());
+        assert_eq!(after.routing_model_digest(), before.routing_model_digest());
+        assert_eq!(after.stage_models(), before.stage_models());
+        assert!(after.has_ranking(), "{slot}");
+        match after.development_transport() {
+            Err(Error::Conflict(code)) if slot == "development_execution" => {
+                assert_eq!(code, "routing_service_retired");
+            }
+            Ok(Some(_)) if slot != "development_execution" => {}
+            other => panic!("{slot}: {:?}", other.map(|transport| transport.is_some())),
+        }
+        authorize_root(&store, after.pricing_version()).await;
+        for (stage, routed, _) in STAGES {
+            if routed != slot {
+                continue;
+            }
+            let request = model_request("gone", stage, &services.model_digest(slot));
+            let response = after.dispatch(request.clone()).await.unwrap();
+            assert_retired(&response, &request.request_id);
+        }
+        assert_eq!(services.counts(), services.expected(&[]));
+        assert!(calls(&store).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_service_the_store_does_not_hold_gets_no_request() {
+    let services = Services::new(None);
+    let (_dir, _path, store) = seeded_store().await;
+    let router = StageBrokerRouter::new(
+        store.clone(),
+        NAMESPACE,
+        &routes(&SLOTS),
+        &services.registrations,
+        account(),
+    )
+    .unwrap();
+    authorize_root(&store, router.pricing_version()).await;
+    let request = model_request(
+        "unknown",
+        ModelStage::Merge,
+        &services.model_digest("merge"),
+    );
+    let bound = CurrentBoundModelRequest::new(
+        model_request(
+            "unknown-bound",
+            ModelStage::Rank,
+            &services.model_digest("ranking"),
+        ),
+        current_compiler_use(&store, 1).await,
+    )
+    .unwrap();
+    let before = untouched(&store).await;
+    let response = router.dispatch(request.clone()).await.unwrap();
+    assert_wrong_model(&response, &request.request_id);
+    let response = router
+        .dispatch_compiler_bound(read_bound(&bound))
+        .await
+        .unwrap();
+    assert_wrong_model(&response, "optimizer-unknown-bound");
+    assert_eq!(services.counts(), services.expected(&[]));
+    assert!(calls(&store).await.is_empty());
+    assert_eq!(untouched(&store).await, before);
+}
+
+#[tokio::test]
+async fn a_retirement_committed_first_stops_every_new_reservation() {
+    let services = Services::new(None);
+    let (_dir, _path, store) = seeded_store().await;
+    let router = router(&store, &services, &SLOTS).await;
+    authorize_root(&store, router.pricing_version()).await;
+    let paid = model_request("paid", ModelStage::Merge, &services.model_digest("merge"));
+    let first = router.dispatch(paid.clone()).await.unwrap();
+    assert_completed(&first, &paid.request_id);
+    retire(&store, "merge").await;
+    retire(&store, "ranking").await;
+    let before = untouched(&store).await;
+
+    let request = model_request("late", ModelStage::Merge, &services.model_digest("merge"));
+    let response = router.dispatch(request.clone()).await.unwrap();
+    assert_retired(&response, &request.request_id);
+    let bound = CurrentBoundModelRequest::new(
+        model_request(
+            "late-bound",
+            ModelStage::Rank,
+            &services.model_digest("ranking"),
+        ),
+        current_compiler_use(&store, 1).await,
+    )
+    .unwrap();
+    let response = router
+        .dispatch_compiler_bound(read_bound(&bound))
+        .await
+        .unwrap();
+    assert_retired(&response, "optimizer-late-bound");
+
+    // A settled call is replayed as before, and another stage still serves.
+    let again = router.dispatch(paid).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&again).unwrap(),
+        serde_json::to_value(&first).unwrap()
+    );
+    assert_eq!(services.counts(), services.expected(&[("merge", 1)]));
+    assert_eq!(calls(&store).await.len(), 1);
+    assert_eq!(untouched(&store).await.0, before.0);
+    assert_eq!(untouched(&store).await.1, before.1);
+    let other = model_request(
+        "other",
+        ModelStage::Consolidate,
+        &services.model_digest("consolidation"),
+    );
+    let response = router.dispatch(other.clone()).await.unwrap();
+    assert_completed(&response, &other.request_id);
+}
+
+#[tokio::test]
+async fn a_settled_bound_call_is_replayed_after_its_service_retired() {
+    let services = Services::new(None);
+    let (_dir, _path, store) = seeded_store().await;
+    let router = router(&store, &services, &SLOTS).await;
+    authorize_root(&store, router.pricing_version()).await;
+    let bound = CurrentBoundModelRequest::new(
+        model_request(
+            "paid-bound",
+            ModelStage::Merge,
+            &services.model_digest("merge"),
+        ),
+        current_compiler_use(&store, 1).await,
+    )
+    .unwrap();
+    let first = router
+        .dispatch_compiler_bound(read_bound(&bound))
+        .await
+        .unwrap();
+    assert_completed(&first, "optimizer-paid-bound");
+    retire(&store, "merge").await;
+    let before = untouched(&store).await;
+    let again = router
+        .dispatch_compiler_bound(read_bound(&bound))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&again).unwrap(),
+        serde_json::to_value(&first).unwrap()
+    );
+    assert_eq!(services.counts(), services.expected(&[("merge", 1)]));
+    assert_eq!(calls(&store).await.len(), 1);
+    assert_eq!(untouched(&store).await, before);
+}
+
+#[tokio::test]
+async fn a_reserved_call_of_a_retired_service_is_recovered_by_the_present_rules() {
+    let services = Services::new(None);
+    let (_dir, _path, store) = seeded_store().await;
+    let router = router(&store, &services, &SLOTS).await;
+    authorize_root(&store, router.pricing_version()).await;
+    let request = model_request(
+        "resumed",
+        ModelStage::Merge,
+        &services.model_digest("merge"),
+    );
+    reserve(&store, &request).await;
+    retire(&store, "merge").await;
+    let response = router.dispatch(request.clone()).await.unwrap();
+    assert_completed(&response, &request.request_id);
+    assert_eq!(services.counts(), services.expected(&[("merge", 1)]));
+}
+
+#[tokio::test]
+async fn a_call_reserved_before_the_retirement_is_sent_and_settled() {
+    let services = Services::new(None);
+    let (_dir, _path, store) = seeded_store().await;
+    let router = Arc::new(router(&store, &services, &SLOTS).await);
+    authorize_root(&store, router.pricing_version()).await;
+    let (arrived, release) = services.fixtures["merge"].hold_next();
+    let digest = services.model_digest("merge");
+    let request = model_request("in-flight", ModelStage::Merge, &digest);
+    let sending = {
+        let (router, request) = (router.clone(), request.clone());
+        tokio::spawn(async move { router.dispatch(request).await })
+    };
+    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
+        .await
+        .unwrap();
+    retire(&store, "merge").await;
+    release.send(()).unwrap();
+    let response = sending.await.unwrap().unwrap();
+    assert_completed(&response, &request.request_id);
+    let next = model_request("next", ModelStage::Merge, &digest);
+    let response = router.dispatch(next.clone()).await.unwrap();
+    assert_retired(&response, &next.request_id);
+    let calls = calls(&store).await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].state, BudgetCallState::Finalized);
+    assert!(calls[0].execution_closed);
+    assert_eq!(services.counts(), services.expected(&[("merge", 1)]));
+}
+
+#[tokio::test]
+async fn no_provider_answer_reads_as_a_retirement() {
+    // The provider's words reach neither the kind nor the reason of a refusal.
+    for status in [200, 401, 503] {
+        let mut services = Services::new(None);
+        let (_dir, _path, store) = seeded_store().await;
+        let fixture = Fixture::answering(RETIRED_REASON, status);
+        services.registrations.insert(
+            "svc-echo".into(),
+            registration(
+                "svc-echo",
+                RETIRED_REASON,
+                &fixture.endpoint,
+                None,
+                &transport_code_digest(),
+            ),
+        );
+        let router = StageBrokerRouter::new(
+            store.clone(),
+            NAMESPACE,
+            &policy(&[
+                ("merge", "svc-echo".into()),
+                ("reflection", service_id("reflection")),
+            ]),
+            &services.registrations,
+            account(),
+        )
+        .unwrap();
+        register_all(&store, &services).await;
+        authorize_root(&store, router.pricing_version()).await;
+        let digest = services.registrations["svc-echo"].model_digest.clone();
+        let response = router
+            .dispatch(model_request("echo", ModelStage::Merge, &digest))
+            .await
+            .unwrap();
+        assert_eq!(fixture.count(), 1);
+        match status {
+            200 => assert!(
+                matches!(response, ModelResponse::Completed { .. }),
+                "{response:?}"
+            ),
+            _ => assert!(
+                matches!(response, ModelResponse::Uncertain { .. }),
+                "{response:?}"
+            ),
+        }
+    }
 }

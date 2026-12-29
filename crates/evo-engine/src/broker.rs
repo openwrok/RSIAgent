@@ -18,6 +18,7 @@ use evo_storage::budget::{
     BudgetStage, E05TicketWitness, ModelCallSettlementEvidence, RootBudgetRecord,
     StagePlanAttribution, StagePlanControlSelector, StagePlanRefusal, UsageCharge,
 };
+use evo_storage::routing::ServiceState;
 use evo_storage::{Session, Store};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -26,6 +27,10 @@ const MODEL_REQUEST_ARTIFACT_SCHEMA: &str = "rsia.model_request.artifact.v1";
 const MODEL_TRANSPORT_ARTIFACT_SCHEMA: &str = "rsia.model_transport.artifact.v1";
 const MODEL_RESPONSE_ARTIFACT_SCHEMA: &str = "rsia.model_response.artifact.v1";
 const PRE_DISPATCH_REASON_PREFIX: &str = "broker_pre_dispatch_v1.";
+/// The reason of the refusal of a new reservation for a retired service: the
+/// prefix above and `routing_service_retired`. The engine's own words, which the
+/// optimization step matches exactly and its journal keeps.
+const RETIRED_SERVICE_REASON: &str = "broker_pre_dispatch_v1.routing_service_retired";
 /// The close a bound replay records for a settled call whose execution close was
 /// lost between its settlement commit and its close commit.
 const BOUND_RECOVERY_CLOSE_REASON: &str = "recovered_bound_response";
@@ -185,6 +190,11 @@ pub trait ModelTransport: Send + Sync {
     /// The digest of the only model this transport serves (plan2:AM-49).
     /// `None` leaves the model of a request unjudged before the reservation.
     fn served_model_digest(&self) -> Option<&str> {
+        None
+    }
+    /// The registered service this transport sends to (plan2:AM-49). `None`
+    /// names no registration, and none is judged.
+    fn service_id(&self) -> Option<&str> {
         None
     }
 
@@ -884,11 +894,28 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
     /// is reserved.
     fn unserved_model_refusal(&self, request: &ModelRequest) -> Option<ModelResponse> {
         let served = self.transport.served_model_digest()?;
-        (served != request.model_digest).then(|| ModelResponse::Rejected {
-            request_id: request.request_id.clone(),
-            kind: ModelRejectionKind::Unauthorized,
-            reason: format!("{PRE_DISPATCH_REASON_PREFIX}configuration_mismatch"),
-            dispatch: RejectedDispatch::NotDispatched,
+        (served != request.model_digest)
+            .then(|| configuration_mismatch_refusal(request.request_id.clone()))
+    }
+
+    /// The refusal of a new reservation whose service is not registered and
+    /// active. Read in the Session that reserves, so a retirement committed
+    /// after this read makes the reservation's write fail.
+    async fn registration_refusal(
+        &self,
+        session: &mut Session,
+        ctx: &Context,
+        request: &ModelRequest,
+    ) -> Result<Option<ModelResponse>> {
+        let Some(service_id) = self.transport.service_id() else {
+            return Ok(None);
+        };
+        Ok(match session.service_state(ctx, service_id).await? {
+            ServiceState::Active => None,
+            ServiceState::Retired => Some(retired_service_refusal(request.request_id.clone())),
+            ServiceState::Unregistered => {
+                Some(configuration_mismatch_refusal(request.request_id.clone()))
+            }
         })
     }
 
@@ -1059,6 +1086,18 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
             .map(|source| source.id.clone())
             .collect::<Vec<_>>();
         let mut session = self.store.session().await?;
+        // Asked again here: the call may have been reserved since the read above.
+        if !recorded
+            && session
+                .budget_call(&ctx, &self.config.billing_scope, &request.request_id)
+                .await?
+                .is_none()
+            && let Some(refusal) = self
+                .registration_refusal(&mut session, &ctx, &request)
+                .await?
+        {
+            return Ok(refusal);
+        }
         let mut call = match session
             .reserve_budget_call_with_sources_typed(&ctx, &reservation, &source_ids)
             .await?
@@ -1360,6 +1399,13 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         if unrecorded && let Some(refusal) = self.unserved_model_refusal(&request) {
             return Ok(refusal);
         }
+        if unrecorded
+            && let Some(refusal) = self
+                .registration_refusal(&mut session, &ctx, &request)
+                .await?
+        {
+            return Ok(refusal);
+        }
         let attribution = match development_control {
             Some(selector) => StagePlanAttribution::Control(StagePlanControlSelector {
                 control_kind: selector.kind.clone(),
@@ -1563,6 +1609,39 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         current.commit().await?;
         Ok(response)
     }
+}
+
+/// The request does not fit what the transport may serve; nothing was sent.
+fn configuration_mismatch_refusal(request_id: String) -> ModelResponse {
+    ModelResponse::Rejected {
+        request_id,
+        kind: ModelRejectionKind::Unauthorized,
+        reason: format!("{PRE_DISPATCH_REASON_PREFIX}configuration_mismatch"),
+        dispatch: RejectedDispatch::NotDispatched,
+    }
+}
+
+pub(crate) fn retired_service_refusal(request_id: String) -> ModelResponse {
+    ModelResponse::Rejected {
+        request_id,
+        kind: ModelRejectionKind::Unauthorized,
+        reason: RETIRED_SERVICE_REASON.into(),
+        dispatch: RejectedDispatch::NotDispatched,
+    }
+}
+
+/// Only [`retired_service_refusal`] makes this combination: a provider's answer
+/// is either uncertain, completed or a rejection after dispatch.
+pub(crate) fn is_retired_service_refusal(response: &ModelResponse) -> bool {
+    matches!(
+        response,
+        ModelResponse::Rejected {
+            kind: ModelRejectionKind::Unauthorized,
+            reason,
+            dispatch: RejectedDispatch::NotDispatched,
+            ..
+        } if reason == RETIRED_SERVICE_REASON
+    )
 }
 
 // Only before the authorization commit and transport I/O. This actual phase

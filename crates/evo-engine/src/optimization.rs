@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::broker::is_retired_service_refusal;
 use crate::compiler::compile_skill_edits;
 use crate::model::{
     DevelopmentControlSelector, ModelExecutionReceipt, ModelPort, ModelRejectionKind, ModelResponse,
@@ -406,12 +407,13 @@ pub async fn request_suggestions(
     request: ModelRequest,
     batches: &[ReflectionBatch],
 ) -> Result<SuggestionOutcome> {
-    suggestion_outcome(port, request, batches)
+    let (outcome, _) = suggestion_outcome(port, request, batches)
         .await?
         // The text of the parser's error is not kept: it echoes the answer.
         .ok_or_else(|| {
             Error::Invalid("optimizer suggestions are not a valid suggestion list".into())
-        })
+        })?;
+    Ok(outcome)
 }
 
 /// [`request_suggestions`], with the one verdict that is no outcome and no error: `None`
@@ -419,16 +421,25 @@ pub async fn request_suggestions(
 /// it holds more suggestions than the request allowed, or one of them does not fit the
 /// parent skill or the source closure). The step records that exit
 /// as a class of its own, and writes no fact for it, as it never did.
+/// The flag marks the engine's own refusal of a retired service, which the
+/// outcome alone cannot tell apart.
 async fn suggestion_outcome(
     port: Option<&dyn ModelPort>,
     request: ModelRequest,
     batches: &[ReflectionBatch],
-) -> Result<Option<SuggestionOutcome>> {
+) -> Result<Option<(SuggestionOutcome, bool)>> {
     request.validate()?;
     validate_model_source_scope(&request, batches)?;
     let port = port.ok_or(Error::NotFound)?;
     let response = port.dispatch(request.clone()).await?;
     response.validate_against(&request)?;
+    if is_retired_service_refusal(&response) {
+        let outcome = SuggestionOutcome::Rejected {
+            kind: ModelRejectionKind::Unauthorized,
+            dependency_ids: vec![],
+        };
+        return Ok(Some((outcome, true)));
+    }
     let (response_id, output, output_digest, execution_receipt) = match response {
         ModelResponse::Completed {
             response_id,
@@ -448,10 +459,13 @@ async fn suggestion_outcome(
                     receipt.usage_record_id,
                 ],
             };
-            return Ok(Some(SuggestionOutcome::Rejected {
-                kind,
-                dependency_ids,
-            }));
+            return Ok(Some((
+                SuggestionOutcome::Rejected {
+                    kind,
+                    dependency_ids,
+                },
+                false,
+            )));
         }
         ModelResponse::Uncertain {
             dispatch_id,
@@ -463,19 +477,25 @@ async fn suggestion_outcome(
             let mut dependency_ids = vec![dispatch_id, root_budget_id];
             dependency_ids.extend(provider_request_id);
             dependency_ids.extend(usage_record_id);
-            return Ok(Some(SuggestionOutcome::Uncertain { dependency_ids }));
+            return Ok(Some((
+                SuggestionOutcome::Uncertain { dependency_ids },
+                false,
+            )));
         }
     };
     let Ok(answered) = parse_model_suggestions(&output) else {
         return Ok(None);
     };
     if answered.is_empty() {
-        return Ok(Some(SuggestionOutcome::NoChange {
-            response_id,
-            output,
-            output_digest,
-            receipt: execution_receipt,
-        }));
+        return Ok(Some((
+            SuggestionOutcome::NoChange {
+                response_id,
+                output,
+                output_digest,
+                receipt: execution_receipt,
+            },
+            false,
+        )));
     }
     if answered.len() > request.max_suggestions || answered.len() > MAX_SUGGESTIONS {
         return Ok(None);
@@ -503,13 +523,16 @@ async fn suggestion_outcome(
     if validate_suggestion_pool(batches, &suggestions).is_err() {
         return Ok(None);
     }
-    Ok(Some(SuggestionOutcome::Suggestions {
-        items: suggestions,
-        response_id,
-        output,
-        output_digest,
-        receipt: execution_receipt,
-    }))
+    Ok(Some((
+        SuggestionOutcome::Suggestions {
+            items: suggestions,
+            response_id,
+            output,
+            output_digest,
+            receipt: execution_receipt,
+        },
+        false,
+    )))
 }
 
 fn validate_model_source_scope(request: &ModelRequest, batches: &[ReflectionBatch]) -> Result<()> {
@@ -2695,6 +2718,13 @@ impl ManagementOptimizationRuntime {
         let routing_policy_digest = router.routing_policy_digest().to_owned();
         let routing_model_digest = router.routing_model_digest().to_owned();
         let allow_rank_call = settings.allow_rank_call && router.has_ranking();
+        // Only the stages this step is sure to call; a retirement after this
+        // is refused at the reservation.
+        if router.is_retired(ModelStage::ReflectFailure)
+            || (allow_rank_call && router.is_retired(ModelStage::Rank))
+        {
+            return Err(Error::Conflict("routing_service_retired".into()));
+        }
         let mut runtime = Self::from_backend(
             std::sync::Arc::new(RoutedOptimizationBackends { router, runner }),
             journal_context,
@@ -3068,6 +3098,8 @@ pub enum StepTerminalClass {
     DevelopmentReportRejected,
     /// Any other refusal of the step, by the kind of the error that ended it.
     StepError { error: StepErrorKind },
+    /// The service of a stage was retired before the next call to it was reserved.
+    RoutingServiceRetired,
 
     // ----- uncertain: the dispatch was paid for and its outcome cannot be recorded
     /// The usage of a model call is unknown.
@@ -3144,6 +3176,7 @@ impl StepTerminalClass {
             Self::EditCompileFailed => "edit_compile_failed",
             Self::BundleCompileFailed => "bundle_compile_failed",
             Self::DevelopmentReportRejected => "development_report_rejected",
+            Self::RoutingServiceRetired => "routing_service_retired",
             Self::StepError { error } => match error {
                 StepErrorKind::Invalid => "step_error_invalid",
                 StepErrorKind::Forbidden => "step_error_forbidden",
@@ -3333,14 +3366,14 @@ async fn run_optimization_step_inner(
             serde_json::to_value(&model_request).map_err(|_| Error::Internal)?,
         )
         .await?;
-        let outcome = match suggestion_outcome(
+        let (outcome, retired) = match suggestion_outcome(
             Some(model),
             model_request.clone(),
             std::slice::from_ref(batch),
         )
         .await
         {
-            Ok(Some(outcome)) => outcome,
+            Ok(Some(answer)) => answer,
             // The exit that ends the step without a fact of its own, as it always did:
             // only the terminal fact of the step (`StepCompleted`) records it.
             Ok(None) => {
@@ -3369,7 +3402,11 @@ async fn run_optimization_step_inner(
                 kind,
                 dependency_ids,
             } => {
-                let class = StepTerminalClass::ModelRejected { kind };
+                let class = if retired {
+                    StepTerminalClass::RoutingServiceRetired
+                } else {
+                    StepTerminalClass::ModelRejected { kind }
+                };
                 commit_model_fact(
                     journal,
                     &model_request,
@@ -3470,7 +3507,19 @@ async fn run_optimization_step_inner(
         )
         .await
         {
-            Ok(selected) => selected,
+            Ok(Some(selected)) => selected,
+            Ok(None) => {
+                let class = StepTerminalClass::RoutingServiceRetired;
+                commit_terminal(
+                    journal,
+                    &request.model_context,
+                    StageFactKind::TerminalRejected,
+                    &class,
+                    vec![],
+                )
+                .await?;
+                return Ok(OptimizationStepOutcome::Rejected { class });
+            }
             Err(error) => return Err(error),
         }
     } else {
@@ -3895,6 +3944,7 @@ fn validate_batch_grant(
     Ok(())
 }
 
+/// `None` when the ranking service was retired before the call was reserved.
 async fn rank_suggestions(
     model: &dyn ModelPort,
     journal: &dyn OptimizationJournal,
@@ -3903,7 +3953,7 @@ async fn rank_suggestions(
     suggestions: &[EditSuggestion],
     parent: &SkillSnapshot,
     strategy: &Strategy,
-) -> Result<Vec<String>> {
+) -> Result<Option<Vec<String>>> {
     let source_closure: Vec<_> = batches
         .iter()
         .flat_map(|batch| batch.source_closure.iter().cloned())
@@ -3965,6 +4015,7 @@ async fn rank_suggestions(
     let response = model.dispatch(request.clone()).await?;
     response.validate_against(&request)?;
     let response_payload = serde_json::to_value(&response).map_err(|_| Error::Internal)?;
+    let retired = is_retired_service_refusal(&response);
     let ModelResponse::Completed {
         output,
         output_digest,
@@ -3982,6 +4033,9 @@ async fn rank_suggestions(
             response_payload,
         )
         .await?;
+        if retired {
+            return Ok(None);
+        }
         return Err(Error::Invalid("ranking model did not complete".into()));
     };
     commit_model_fact(
@@ -4013,7 +4067,7 @@ async fn rank_suggestions(
             "ranking selected invalid suggestion ids".into(),
         ));
     }
-    Ok(selected)
+    Ok(Some(selected))
 }
 
 async fn commit_model_fact(
@@ -4338,10 +4392,13 @@ struct RecoveryModel<'a> {
 /// What the journal keeps of a model's answer: all of it, except the words a rejection
 /// came with. They are the provider's, they do not decide anything (the typed kind
 /// does), and a rejected call has nothing else to recover from them, so the journal
-/// keeps the code of the kind where they were. The answer a completed call returned is
-/// the model's work product and is kept whole, as the recovery of the step needs it.
+/// keeps the code of the kind where they were. The engine's fixed refusal of a retired
+/// service is kept whole, so that a replay ends the step the same way. The answer a
+/// completed call returned is the model's work product and is kept whole too, as the
+/// recovery of the step needs it.
 fn journaled_response(response: &ModelResponse) -> Result<serde_json::Value> {
     let kept = match response {
+        retired if is_retired_service_refusal(retired) => retired.clone(),
         ModelResponse::Rejected {
             request_id,
             kind,
@@ -5463,6 +5520,7 @@ mod step_terminal_class_tests {
             C::FixtureEvidenceNotAccepted,
             C::DevelopmentEvidenceRejected,
             C::LegacyUnclassified,
+            C::RoutingServiceRetired,
         ];
         classes.extend(
             [
@@ -5527,6 +5585,7 @@ mod step_terminal_class_tests {
             C::FixtureEvidenceNotAccepted => 29,
             C::DevelopmentEvidenceRejected => 30,
             C::LegacyUnclassified => 31,
+            C::RoutingServiceRetired => 32,
         }
     }
 
@@ -5534,7 +5593,7 @@ mod step_terminal_class_tests {
     fn every_variant_is_listed_and_has_its_own_fixed_snake_case_code() {
         let classes = every_class();
         let variants: BTreeSet<usize> = classes.iter().map(ordinal).collect();
-        assert_eq!(variants, (0..=31).collect::<BTreeSet<_>>());
+        assert_eq!(variants, (0..=32).collect::<BTreeSet<_>>());
         let codes: BTreeSet<&str> = classes.iter().map(StepTerminalClass::code).collect();
         assert_eq!(codes.len(), classes.len(), "two classes share a code");
         for code in &codes {

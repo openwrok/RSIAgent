@@ -6,6 +6,7 @@
 //! anything is reserved, and no failure is retried or moved to another service.
 use crate::broker::{
     BrokerConfig, BudgetPortBinding, ManagementOptimizationModelPort, PersistentModelBroker,
+    retired_service_refusal,
 };
 use crate::dispatch::ManagementOptimizationClaim;
 use crate::model::{
@@ -45,7 +46,32 @@ struct Price {
     output_micros_per_mtok: u64,
 }
 
-type Slot = Option<Arc<PersistentModelBroker<RoutedServiceTransport>>>;
+/// What the policy's route of one stage became.
+enum Slot<T = Arc<PersistentModelBroker<RoutedServiceTransport>>> {
+    Unrouted,
+    /// The routed service is retired: nothing was built to send to it, and the
+    /// stage stays routed (plan2:RV-133).
+    Retired,
+    Ready(T),
+}
+
+impl<T> Slot<T> {
+    fn map<U>(&self, ready: impl FnOnce(&T) -> U) -> Slot<U> {
+        match self {
+            Self::Unrouted => Slot::Unrouted,
+            Self::Retired => Slot::Retired,
+            Self::Ready(value) => Slot::Ready(ready(value)),
+        }
+    }
+
+    /// The answer of a slot that has no port.
+    fn refusal(&self, request_id: &str) -> ModelResponse {
+        match self {
+            Self::Retired => retired_service_refusal(request_id.into()),
+            Self::Unrouted | Self::Ready(_) => no_service(request_id.into()),
+        }
+    }
+}
 
 pub struct StageBrokerRouter {
     reflection: Slot,
@@ -53,7 +79,7 @@ pub struct StageBrokerRouter {
     ranking: Slot,
     consolidation: Slot,
     /// Not a model stage: the development evaluator reserves for itself.
-    development_execution: Option<Arc<RoutedServiceTransport>>,
+    development_execution: Slot<Arc<RoutedServiceTransport>>,
     stage_models: BTreeMap<ModelStage, (String, String)>,
     routing_model_digest: String,
     routing_policy_digest: String,
@@ -66,14 +92,17 @@ impl std::fmt::Debug for StageBrokerRouter {
             .field("routing_policy_digest", &self.routing_policy_digest)
             .field("routing_model_digest", &self.routing_model_digest)
             .field("pricing_version", &self.pricing_version)
-            .field("development_execution", &self.development_execution)
+            .field(
+                "development_execution",
+                &self.development_transport().ok().flatten(),
+            )
             .finish_non_exhaustive()
     }
 }
 
 impl StageBrokerRouter {
     /// Builds every slot the policy routes. One service that must not send
-    /// refuses the whole router.
+    /// refuses the whole router; a retired one only leaves its slot retired.
     pub fn new(
         store: Store,
         namespace: &str,
@@ -104,22 +133,27 @@ impl StageBrokerRouter {
             models.insert(id.to_owned(), stored.model_digest);
         }
         let pricing_version = price_set_version(policy, &prices)?;
-        let transport = |stage| -> Result<Option<RoutedServiceTransport>> {
+        let transport = |stage| -> Result<Slot<RoutedServiceTransport>> {
             let StageRoute::Service { service_id } = policy.route(stage) else {
-                return Ok(None);
+                return Ok(Slot::Unrouted);
             };
             let registration = registrations.get(service_id).ok_or(Error::NotFound)?;
+            if registration.retired {
+                return Ok(Slot::Retired);
+            }
             RoutedServiceTransport::new(
                 namespace,
                 registration,
                 policy.sampling_profile(),
                 &pricing_version,
             )
-            .map(Some)
+            .map(Slot::Ready)
         };
         let slot = |stage| -> Result<Slot> {
-            let Some(transport) = transport(stage)? else {
-                return Ok(None);
+            let transport = match transport(stage)? {
+                Slot::Unrouted => return Ok(Slot::Unrouted),
+                Slot::Retired => return Ok(Slot::Retired),
+                Slot::Ready(transport) => transport,
             };
             let config = BrokerConfig {
                 billing_scope: account.billing_scope.clone(),
@@ -130,13 +164,17 @@ impl StageBrokerRouter {
                 lease_seconds: account.lease_seconds,
             };
             PersistentModelBroker::new(store.clone(), transport, config)
-                .map(|broker| Some(Arc::new(broker)))
+                .map(|broker| Slot::Ready(Arc::new(broker)))
         };
         let reflection = slot(RoutingStage::Reflection)?;
         let merge = slot(RoutingStage::Merge)?;
         let ranking = slot(RoutingStage::Ranking)?;
         let consolidation = slot(RoutingStage::Consolidation)?;
-        let development_execution = transport(RoutingStage::DevelopmentExecution)?.map(Arc::new);
+        let development_execution = match transport(RoutingStage::DevelopmentExecution)? {
+            Slot::Unrouted => Slot::Unrouted,
+            Slot::Retired => Slot::Retired,
+            Slot::Ready(transport) => Slot::Ready(Arc::new(transport)),
+        };
 
         let sampling = routed_sampling_digest_v1(
             ModelProtocolId::ChatCompletionsNonstreamV1,
@@ -186,12 +224,25 @@ impl StageBrokerRouter {
         &self.pricing_version
     }
 
+    /// Whether the policy routes ranking, to a retired service included: a
+    /// retirement never turns ranking off silently.
     pub fn has_ranking(&self) -> bool {
-        self.ranking.is_some()
+        !matches!(self.ranking, Slot::Unrouted)
     }
 
-    pub fn development_transport(&self) -> Option<&Arc<RoutedServiceTransport>> {
-        self.development_execution.as_ref()
+    /// Whether the service of `stage` was retired when the router was built.
+    pub(crate) fn is_retired(&self, stage: ModelStage) -> bool {
+        matches!(self.slot(stage), Slot::Retired)
+    }
+
+    /// The transport of the development slot: `None` when the policy does not
+    /// route it, an error when its service is retired.
+    pub fn development_transport(&self) -> Result<Option<&Arc<RoutedServiceTransport>>> {
+        match &self.development_execution {
+            Slot::Unrouted => Ok(None),
+            Slot::Retired => Err(Error::Conflict("routing_service_retired".into())),
+            Slot::Ready(transport) => Ok(Some(transport)),
+        }
     }
 
     fn slot(&self, stage: ModelStage) -> &Slot {
@@ -206,8 +257,10 @@ impl StageBrokerRouter {
     /// The root every slot charges, read through the reflection slot.
     pub(crate) async fn budget_binding(&self, namespace: &str) -> Result<BudgetPortBinding> {
         match &self.reflection {
-            Some(broker) => broker.budget_binding(namespace).await,
-            None => Err(Error::Conflict("optimization_backend_unconfigured".into())),
+            Slot::Ready(broker) => broker.budget_binding(namespace).await,
+            Slot::Unrouted | Slot::Retired => {
+                Err(Error::Conflict("optimization_backend_unconfigured".into()))
+            }
         }
     }
 
@@ -216,10 +269,7 @@ impl StageBrokerRouter {
         &self,
         claim: Arc<ManagementOptimizationClaim>,
     ) -> ManagementStageBrokerPort {
-        let port = |slot: &Slot| {
-            slot.as_ref()
-                .map(|broker| broker.for_management(claim.clone()))
-        };
+        let port = |slot: &Slot| slot.map(|broker| broker.for_management(claim.clone()));
         ManagementStageBrokerPort {
             reflection: port(&self.reflection),
             merge: port(&self.merge),
@@ -229,7 +279,7 @@ impl StageBrokerRouter {
     }
 }
 
-type ManagementSlot = Option<ManagementOptimizationModelPort<RoutedServiceTransport>>;
+type ManagementSlot = Slot<ManagementOptimizationModelPort<RoutedServiceTransport>>;
 
 pub(crate) struct ManagementStageBrokerPort {
     reflection: ManagementSlot,
@@ -257,8 +307,8 @@ impl ModelPort for ManagementStageBrokerPort {
 
     async fn dispatch_compiler_bound(&self, bound: ReadBoundModelRequest) -> Result<ModelResponse> {
         match self.slot(bound.request.stage) {
-            Some(port) => port.dispatch_compiler_bound(bound).await,
-            None => Ok(no_service(bound.request.request_id.clone())),
+            Slot::Ready(port) => port.dispatch_compiler_bound(bound).await,
+            other => Ok(other.refusal(&bound.request.request_id)),
         }
     }
 
@@ -268,11 +318,11 @@ impl ModelPort for ManagementStageBrokerPort {
         selector: Option<DevelopmentControlSelector>,
     ) -> Result<ModelResponse> {
         match self.slot(bound.request.stage) {
-            Some(port) => {
+            Slot::Ready(port) => {
                 port.dispatch_compiler_bound_with_development_control(bound, selector)
                     .await
             }
-            None => Ok(no_service(bound.request.request_id.clone())),
+            other => Ok(other.refusal(&bound.request.request_id)),
         }
     }
 }
@@ -291,22 +341,22 @@ fn no_service(request_id: String) -> ModelResponse {
 impl ModelPort for StageBrokerRouter {
     async fn dispatch(&self, request: ModelRequest) -> Result<ModelResponse> {
         match self.slot(request.stage) {
-            Some(broker) => broker.dispatch(request).await,
-            None => Ok(no_service(request.request_id)),
+            Slot::Ready(broker) => broker.dispatch(request).await,
+            other => Ok(other.refusal(&request.request_id)),
         }
     }
 
     async fn dispatch_bound(&self, bound: BoundModelRequest) -> Result<ModelResponse> {
         match self.slot(bound.request.stage) {
-            Some(broker) => broker.dispatch_bound(bound).await,
-            None => Ok(no_service(bound.request.request_id)),
+            Slot::Ready(broker) => broker.dispatch_bound(bound).await,
+            other => Ok(other.refusal(&bound.request.request_id)),
         }
     }
 
     async fn dispatch_compiler_bound(&self, bound: ReadBoundModelRequest) -> Result<ModelResponse> {
         match self.slot(bound.request.stage) {
-            Some(broker) => broker.dispatch_compiler_bound(bound).await,
-            None => Ok(no_service(bound.request.request_id.clone())),
+            Slot::Ready(broker) => broker.dispatch_compiler_bound(bound).await,
+            other => Ok(other.refusal(&bound.request.request_id)),
         }
     }
 
@@ -316,12 +366,12 @@ impl ModelPort for StageBrokerRouter {
         selector: Option<DevelopmentControlSelector>,
     ) -> Result<ModelResponse> {
         match self.slot(bound.request.stage) {
-            Some(broker) => {
+            Slot::Ready(broker) => {
                 broker
                     .dispatch_compiler_bound_with_development_control(bound, selector)
                     .await
             }
-            None => Ok(no_service(bound.request.request_id.clone())),
+            other => Ok(other.refusal(&bound.request.request_id)),
         }
     }
 }

@@ -253,6 +253,26 @@ fn formal_request() -> FormalTaskRequest {
     }
 }
 
+/// The broker sends only for a service registered and active in the store, and
+/// reads nothing else of the row.
+async fn register(store: &Store, admin: &Context) {
+    let row = registration("http://127.0.0.1:9/v1/chat/completions");
+    let mut session = store.session().await.unwrap();
+    session
+        .insert_service_registration(
+            admin,
+            "service-a",
+            &row.registration_json,
+            &row.registration_digest,
+            "register-1",
+            &hash(b"register-1"),
+            1,
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+}
+
 async fn broker(
     transport: RoutedServiceTransport,
     total_limit_micros: i64,
@@ -282,6 +302,7 @@ async fn broker(
         )
         .await
         .unwrap();
+    register(&store, &admin).await;
     let broker = PersistentModelBroker::new(
         store.clone(),
         transport,
