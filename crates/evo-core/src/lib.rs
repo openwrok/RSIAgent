@@ -24,6 +24,7 @@ pub mod prepare_contract;
 pub mod replay;
 pub mod replay_economics;
 pub mod routing;
+pub mod search_tokens;
 pub mod sequential;
 pub mod skill_edit;
 pub mod strategy;
