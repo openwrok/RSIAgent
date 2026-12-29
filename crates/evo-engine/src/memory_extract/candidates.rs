@@ -4,7 +4,7 @@
 use super::gate::gate;
 use super::lines::{Line, Structured, cut, structured};
 use super::prepare::{DiffInput, EventKind, Outcome, Prepared, ToolClass, TraceEvent, prepare};
-use super::tripwire::detect;
+use super::tripwire::{Class, detect, rules};
 use evo_core::Result;
 use evo_storage::memory::signal::{MemorySignal, SignalFamily, clean, normalize_path};
 use std::cell::OnceCell;
@@ -46,12 +46,13 @@ pub fn extract(events: &[TraceEvent], diff: Option<DiffInput<'_>>) -> Result<Ext
     let gated = gate(&prepared.events);
     let mut gap_reasons = prepared.gap_reasons.clone();
     gap_reasons.extend(gated.gap_reasons);
-    let (executions, changes) = observed(&prepared.events, &gated.passed_event_indexes)?;
+    let mut hidden = Hidden::new()?;
     let sections = prepared
         .diff
         .as_ref()
-        .map(|diff| sections(&diff.text))
+        .map(|diff| sections(&diff.text, &mut hidden))
         .unwrap_or_default();
+    let (executions, changes) = observed(&prepared.events, &gated.passed_event_indexes, &hidden)?;
     let mut drafts = Vec::new();
     command_and_fix(&executions, &changes, &sections, &mut drafts)?;
     path_drafts(&changes, &sections, &mut drafts)?;
@@ -99,7 +100,7 @@ impl Command {
 struct Call<'a> {
     event: &'a TraceEvent,
     command: OnceCell<Option<Rc<Command>>>,
-    path: OnceCell<Option<Rc<str>>>,
+    path: OnceCell<Option<Option<Rc<str>>>>,
 }
 
 /// A command result that passed the gate.
@@ -114,12 +115,49 @@ struct Execution {
 /// A passed change of one file.
 struct Change {
     at: u64,
-    /// Normalized.
-    path: Rc<str>,
+    /// Normalized; `None` for a hidden file, which only counts as a change.
+    path: Option<Rc<str>>,
+}
+
+/// Grader material that no candidate may name or show.
+struct Hidden {
+    /// What redaction leaves of a match of a rubric rule.
+    markers: Vec<String>,
+    /// Every path of a diff section that names a marked one.
+    paths: BTreeSet<String>,
+}
+
+impl Hidden {
+    fn new() -> Result<Self> {
+        let rubric = rules()?.iter().filter(|rule| rule.class == Class::Rubric);
+        Ok(Self {
+            markers: rubric
+                .map(|rule| format!("[REDACTED:{}]", rule.rule_id))
+                .collect(),
+            paths: BTreeSet::new(),
+        })
+    }
+
+    fn marked(&self, text: &str) -> bool {
+        self.markers.iter().any(|marker| text.contains(marker))
+    }
+
+    /// What a change event of `path` changed; `None` when it names no file.
+    fn change(&self, path: &str) -> Option<Option<Rc<str>>> {
+        if self.marked(path) {
+            return Some(None);
+        }
+        let path = normalize_path(path)?;
+        Some((!self.paths.contains(&path)).then(|| path.into()))
+    }
 }
 
 /// Executions and changes, each ordered by `event_index`.
-fn observed(events: &[TraceEvent], passed: &[u64]) -> Result<(Vec<Execution>, Vec<Change>)> {
+fn observed(
+    events: &[TraceEvent],
+    passed: &[u64],
+    hidden: &Hidden,
+) -> Result<(Vec<Execution>, Vec<Change>)> {
     let passed: BTreeSet<u64> = passed.iter().copied().collect();
     let mut ordered: Vec<&TraceEvent> = events.iter().collect();
     ordered.sort_by_key(|event| event.event_index);
@@ -164,13 +202,14 @@ fn observed(events: &[TraceEvent], passed: &[u64]) -> Result<(Vec<Execution>, Ve
                 exit_code: event.exit_code,
                 output: structured(event.content.as_deref().unwrap_or(""))?,
             });
-        } else {
-            let normalized = |path: &str| normalize_path(path).map(Rc::from);
+        } else if event.outcome != Some(Outcome::Error) {
+            // A failed edit changed nothing.
             let path = match event.path.as_deref() {
-                Some(path) => normalized(path),
+                Some(path) => hidden.change(path),
                 None => call.and_then(|call| {
                     let path = call.event.path.as_deref();
-                    call.path.get_or_init(|| path.and_then(normalized)).clone()
+                    let change = || path.and_then(|path| hidden.change(path));
+                    call.path.get_or_init(change).clone()
                 }),
             };
             if let Some(path) = path {
@@ -226,7 +265,9 @@ struct LastChanges<'a> {
 impl<'a> LastChanges<'a> {
     fn advance(&mut self, changes: &'a [Change], to: usize, sections: &Sections<'_>) {
         for at in self.next..to {
-            let path = &*changes[at].path;
+            let Some(path) = changes[at].path.as_deref() else {
+                continue;
+            };
             if let Some(before) = self.last.insert(path, at) {
                 self.all.remove(&before);
                 self.patched.remove(&before);
@@ -289,8 +330,9 @@ fn command_and_fix(
             if from < to {
                 latest.advance(changes, to, sections);
                 // Of the paths changed between, in the order of their last change.
-                let paths = latest.all.range(from..).map(|&at| &*changes[at].path);
-                let patched = latest.patched.range(from..).map(|&at| &*changes[at].path);
+                let path = |&at: &usize| changes[at].path.as_deref();
+                let paths = latest.all.range(from..).filter_map(path);
+                let patched = latest.patched.range(from..).filter_map(path);
                 fix(failed, run.at, paths, patched, sections, drafts)?;
             }
         }
@@ -375,7 +417,7 @@ fn fix<'a>(
 fn path_drafts(changes: &[Change], sections: &Sections<'_>, drafts: &mut Vec<Draft>) -> Result<()> {
     let last: BTreeMap<&str, u64> = changes
         .iter()
-        .map(|change| (&*change.path, change.at))
+        .filter_map(|change| Some((change.path.as_deref()?, change.at)))
         .collect();
     for (path, at) in last {
         let (Some(parts), Some(signal)) = (sections.get(path), MemorySignal::path(path)) else {
@@ -495,7 +537,8 @@ fn select(drafts: Vec<Draft>, gap_reasons: &mut Vec<String>) -> Result<Vec<Candi
 /// The file sections of a diff, by normalized path.
 type Sections<'a> = BTreeMap<String, Vec<&'a str>>;
 
-fn sections(diff: &str) -> Sections<'_> {
+/// Sections that name a hidden path are left out, and their paths noted.
+fn sections<'a>(diff: &'a str, hidden: &mut Hidden) -> Sections<'a> {
     let mut starts: Vec<usize> = diff
         .match_indices(SECTION_START)
         .map(|(at, _)| at)
@@ -505,11 +548,47 @@ fn sections(diff: &str) -> Sections<'_> {
     let mut out = Sections::new();
     for pair in starts.windows(2) {
         let section = &diff[pair[0]..pair[1]];
-        if let Some(path) = section_path(section).and_then(|path| normalize_path(&path)) {
+        if named_lines(section).any(|line| hidden.marked(line)) {
+            let paths = section_names(section);
+            hidden
+                .paths
+                .extend(paths.filter_map(|path| normalize_path(&path)));
+        } else if let Some(path) = section_path(section).and_then(|path| normalize_path(&path)) {
             out.entry(path).or_default().push(section);
         }
     }
     out
+}
+
+/// The lines ahead of the hunks that can name a file, and their prefix.
+const NAMING: [(&str, &str); 6] = [
+    ("--- ", "a/"),
+    ("+++ ", "b/"),
+    ("rename from ", ""),
+    ("rename to ", ""),
+    ("copy from ", ""),
+    ("copy to ", ""),
+];
+
+/// The header of a section and its `NAMING` lines.
+fn named_lines(section: &str) -> impl Iterator<Item = &str> {
+    let head = section.lines().take_while(|line| !line.starts_with("@@"));
+    head.enumerate()
+        .filter(|(i, line)| *i == 0 || NAMING.iter().any(|(start, _)| line.starts_with(start)))
+        .map(|(_, line)| line)
+}
+
+/// Every path a section names, old and new.
+fn section_names(section: &str) -> impl Iterator<Item = String> + '_ {
+    named_lines(section).filter_map(|line| {
+        if let Some(header) = line.strip_prefix(SECTION_START) {
+            return header_path(header);
+        }
+        NAMING.iter().find_map(|(start, prefix)| {
+            line.strip_prefix(start)
+                .and_then(|name| file_name(name, prefix))
+        })
+    })
 }
 
 /// The new path of a section, the old one for a deletion. `None` when it cannot

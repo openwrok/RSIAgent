@@ -1018,3 +1018,154 @@ fn overlapping_windows_name_the_changes_of_their_own_fix() {
         ["one.c", "three.c", "two.c", "four.c", "five.c"]
     );
 }
+
+#[test]
+fn a_failed_edit_is_no_change() {
+    for kind in ["file_change", "tool_result"] {
+        for (outcome, counts) in [
+            (json!("error"), false),
+            (json!("ok"), true),
+            (Value::Null, true),
+        ] {
+            let mut trace = Trace::default();
+            trace.run_at(1, "make", "error", json!(1), "error: x");
+            trace.events.push(event(
+                json!({"event_index": 20, "kind": "tool_call", "tool_class": "edit",
+                    "call_id": "e", "path": "a.c"}),
+            ));
+            trace.events.push(event(
+                json!({"event_index": 21, "kind": kind, "tool_class": "edit",
+                    "call_id": "e", "path": "a.c", "outcome": outcome}),
+            ));
+            trace.run_at(3, "make", "ok", json!(0), "");
+            trace.section("a.c");
+            let got = trace.extract();
+            let want: &[&str] = if counts {
+                &[
+                    "fix: make | was: error: x | changed: a.c",
+                    "command: make -> exit 0",
+                    "edit: a.c | hunks: +1,2",
+                ]
+            } else {
+                &["command: make -> exit 0"]
+            };
+            assert_eq!(summaries(&got), want, "{kind} {outcome}");
+        }
+    }
+}
+
+const HIDDEN: &str = "hidden_tests/test_a.py";
+
+/// `make` fails, the `changed` files change, `make` succeeds; `diff` is the
+/// attachment.
+fn fixed(changed: &[&str], diff: &str) -> Extraction {
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "error", json!(1), "error: x");
+    for (at, path) in (2..).zip(changed) {
+        trace.change(at, path);
+    }
+    trace.run_at(20, "make", "ok", json!(0), "");
+    trace.diff = diff.into();
+    trace.extract()
+}
+
+fn modified(path: &str) -> String {
+    format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n")
+}
+
+fn renamed(from: &str, to: &str) -> String {
+    format!(
+        "diff --git a/{from} b/{to}\nsimilarity index 90%\nrename from {from}\nrename to {to}\n\
+         --- a/{from}\n+++ b/{to}\n@@ -1 +1 @@\n-assert 41\n+assert 42\n"
+    )
+}
+
+/// The fix is made, and nothing of the hidden file is in it or beside it.
+fn assert_bare_fix(got: &Extraction) {
+    assert_eq!(
+        summaries(got),
+        ["fix: make | was: error: x", "command: make -> exit 0"]
+    );
+    assert_eq!(got.candidates[0].own_details.as_deref(), Some("error: x\n"));
+    assert_eq!(got.candidates[1].own_details, None);
+}
+
+#[test]
+fn a_fix_whose_only_change_is_a_hidden_test_has_no_path_and_no_patch() {
+    assert_bare_fix(&fixed(&[HIDDEN], &modified(HIDDEN)));
+}
+
+#[test]
+fn a_fix_whose_only_change_is_a_rename_out_of_a_hidden_path_has_no_path_and_no_patch() {
+    assert_bare_fix(&fixed(&["n.py"], &renamed(HIDDEN, "n.py")));
+}
+
+#[test]
+fn a_section_naming_a_hidden_path_is_not_used() {
+    let deleted = format!(
+        "diff --git a/{HIDDEN} b/{HIDDEN}\ndeleted file mode 100644\n--- a/{HIDDEN}\n\
+         +++ /dev/null\n@@ -1 +0,0 @@\n-assert 41\n"
+    );
+    let quoted = "diff --git \"a/hidden_tests/\\303\\251.py\" \"b/hidden_tests/\\303\\251.py\"\n\
+                  --- \"a/hidden_tests/\\303\\251.py\"\n+++ \"b/hidden_tests/\\303\\251.py\"\n\
+                  @@ -1 +1 @@\n-a\n+assert 42\n";
+    let binary = format!("diff --git a/{HIDDEN} b/{HIDDEN}\nBinary files differ\n");
+    let copied = format!(
+        "diff --git a/o.py b/{HIDDEN}\nsimilarity index 100%\ncopy from o.py\ncopy to {HIDDEN}\n"
+    );
+    let cases: &[(&[&str], &str)] = &[
+        (&["o.py", HIDDEN], &renamed("o.py", HIDDEN)),
+        (&[HIDDEN, "n.py"], &renamed(HIDDEN, "n.py")),
+        (&[HIDDEN], &deleted),
+        (&["hidden_tests/é.py"], quoted),
+        (&[HIDDEN], &binary),
+        (&["o.py"], &copied),
+    ];
+    for (changed, section) in cases {
+        // Beside an ordinary file, which is used as ever.
+        let mut all = changed.to_vec();
+        all.push("k.py");
+        let got = fixed(&all, &format!("{section}{}", modified("k.py")));
+        assert_eq!(
+            summaries(&got),
+            [
+                "fix: make | was: error: x | changed: k.py",
+                "command: make -> exit 0",
+                "edit: k.py | hunks: +1",
+            ],
+            "{section}"
+        );
+        assert_eq!(
+            got.candidates[0].own_details,
+            Some(format!("error: x\n{}", modified("k.py"))),
+            "{section}"
+        );
+    }
+}
+
+#[test]
+fn a_hidden_path_in_the_text_of_a_file_or_a_secret_in_a_path_does_not_hide_it() {
+    let mentions = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n\
+                    -x\n+open('hidden_tests/test_a.py')\n";
+    let got = fixed(&["a.py"], mentions);
+    assert_eq!(
+        summaries(&got),
+        [
+            "fix: make | was: error: x | changed: a.py",
+            "command: make -> exit 0",
+            "edit: a.py | hunks: +1",
+        ]
+    );
+    let details = got.candidates[0].own_details.as_deref().unwrap();
+    assert!(
+        details.ends_with("+open('[REDACTED:rubric_hidden_test_path]')\n"),
+        "{details}"
+    );
+    let secret = format!("ghp_{}", "a1B2".repeat(10));
+    let got = fixed(&[&secret], &modified(&secret));
+    assert_eq!(
+        summaries(&got)[0],
+        "fix: make | was: error: x | changed: [REDACTED:github_token]"
+    );
+    assert_eq!(summaries(&got).len(), 3);
+}
