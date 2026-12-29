@@ -76,6 +76,36 @@ including the warning not to freeze the old `profile_id`.
 To check a provider record, compare its `transport_code_digest` with the SHA-256 of
 `crates/evo-engine/src/bounded_chat.rs` in the source your programs were built from.
 
+## What a revocation leaves behind
+
+This is about memory (plan2:D-77, plan2:K-19). For candidates, packages and evaluations see
+[Revocation cleanup](known-limits.md#revocation-cleanup).
+
+A revoked source is refused for use at once. Its stored text is cleared by the cleanup job.
+`cleanup_state: complete` means that no row that can still be queried holds text derived only from
+that source. **It does not mean that the text is gone from the disk.**
+
+- **Cleared:** the three text columns of each reached row of `memory_records`
+  (`narrative_summary`, `own_details`, `inherited_details_block`), the patches in
+  `code_rounds.patch_blob`, and the rows of `memory_token_postings` for those records. If the
+  source is a service run, also its `goal`, the stored response in `idempotency`, and the patches
+  of all its code rounds. Patches cannot be recovered.
+- **Kept, without text:** the digest columns (`content_sha256`, `signal_sha256`,
+  `payload_sha256`, `original_patch_sha256`, `redacted_patch_sha256`, `worktree_state_sha256`,
+  `request_payload_sha256`, `memory_context_sha256`, `request_digest`, `first_response_digest`,
+  `acceptance_attestation_digest`, `ns_revoke_digest`, `policy_digest`); the first response of an
+  ingest in `memory_ingests.first_response_json`, which holds ids and counts; the ids, times and
+  owners in `memory_recall_receipts`, `memory_recall_receipt_items`, `memory_diff_events`,
+  `memory_ingests`, `memory_promotions` and `memory_snapshots`; and `rsia.memory_acceptance.v1`
+  records. Someone who can guess a short text can check the guess against its digest.
+- **May remain on the medium:** old content in free pages of the SQLite file, in the write-ahead
+  log and on the storage device. Backups made before the revocation and exported files are not
+  changed either.
+- **Copies outside the engine:** memory text that a host has already put into a session stays in
+  the host's own session record; for Claude Code that is the file `transcript_path` names. Delete
+  that session with the host's own means. A session started after the revocation does not get the
+  record.
+
 ## Phase-2 plan pin
 
 `governance/plan2-manifest.json` pins the two private phase-2 plan documents by digest (plan2:D-91, plan2:A0A-14). It holds ids, digests, sizes, dates and a numeric account id, never text.
@@ -144,3 +174,81 @@ What an approval does not prove:
 - The check itself lives in the repository, so a window could change it. A change to `scripts/owner_approval.py`, or to the parts of `scripts/verify_v101_release.py` and `scripts/validate_budget_authorization.py` that call it, goes into its own pull request, is reviewed by someone who did not write it, and you are told before it is merged. Whoever wants to be sure opens the comment on GitHub and compares.
 - It depends on the security of GitHub and of your account.
 - It is not a signature. Do not call a release "signed". Release notes say `owner_approval: github_comment <address>` and `tag_signature: none`.
+
+## Polling findings outside a session (`rsia findings`)
+
+`rsia findings` queries `view.findings.list` over the loopback management endpoint using an Observer token file (`0600`, non-symlink), writes `items` as JSON to stdout, and exits `0` when no matching unacknowledged findings exist, `1` when matching unacknowledged `warn`/`critical` findings exist, and `3` when the server is unreachable (plan2:H3-05, plan2:AM-56).
+
+RSIA does not install scheduled tasks and does not send any network traffic outside the local machine. If you want periodic polling or notifications, configure your host scheduler yourself and supply your own `--on-new` handler command.
+
+### cron (Linux / macOS)
+
+Poll every 15 minutes and invoke a user-supplied notification script only when new findings appear:
+
+```cron
+*/15 * * * * /usr/local/bin/rsia findings --endpoint http://127.0.0.1:7788 --observer-token-file /etc/rsia/observer.token --state-file /var/lib/rsia/findings-state.json --on-new /usr/local/bin/notify-findings >/dev/null
+```
+
+### launchd (macOS)
+
+Save a user LaunchAgent plist (replace the placeholder paths with your own locations) and load it with `launchctl`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.rsia.findings-poll</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/rsia</string>
+    <string>findings</string>
+    <string>--endpoint</string>
+    <string>http://127.0.0.1:7788</string>
+    <string>--observer-token-file</string>
+    <string>/path/to/observer.token</string>
+    <string>--state-file</string>
+    <string>/path/to/findings-state.json</string>
+    <string>--on-new</string>
+    <string>/path/to/notify-findings.sh</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>900</integer>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+```
+
+### systemd (Linux)
+
+Pair a oneshot service unit with a timer unit (adjust paths and user to match your deployment):
+
+`rsia-findings.service`:
+
+```ini
+[Unit]
+Description=Poll RSIA out-of-session findings
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/rsia findings --endpoint http://127.0.0.1:7788 --observer-token-file /etc/rsia/observer.token --state-file /var/lib/rsia/findings-state.json --on-new /usr/local/bin/notify-findings
+SuccessExitStatus=0 1
+```
+
+`rsia-findings.timer`:
+
+```ini
+[Unit]
+Description=Run RSIA findings poll every 15 minutes
+
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```

@@ -18,8 +18,11 @@
 //! cannot import one another; the transport is scripted instead of a model port so
 //! every model call reaches the real `PersistentModelBroker` and the real ledger.
 
+#[path = "support/model_answer.rs"]
+mod model_answer;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
+
 use async_trait::async_trait;
 use evo_core::contract::{
     CapabilityLevel, HostCapabilities, HostSurfaceManifest, ImproverPatch, Profile, SkillSnapshot,
@@ -1169,6 +1172,9 @@ enum Injection {
     Cancel,
     /// Answers, and is billed, with text that is not JSON.
     InvalidJson,
+    /// Answers, and is billed, with well-formed edits whose `find` text the
+    /// parent skill does not contain.
+    MisplacedEdit,
     /// Answers without a usage record: nothing to reconcile the cost against.
     MissingCost,
     /// Answers only after the call's lease has expired.
@@ -1233,8 +1239,11 @@ impl ScriptedTransport {
             .iter()
             .any(|part| part.label == "rank-controls")
         {
-            return serde_json::to_string(&["fix-rule-0", "preserve-rule-0"])
-                .map_err(|_| Error::Internal);
+            return serde_json::to_string(&[
+                "reflection-failure:fix-rule-0",
+                "reflection-success:preserve-rule-0",
+            ])
+            .map_err(|_| Error::Internal);
         }
         let input = |label: &str| -> Result<&str> {
             request
@@ -1297,8 +1306,21 @@ impl ScriptedTransport {
                 },
             })
             .collect();
-        serde_json::to_string(&suggestions).map_err(|_| Error::Internal)
+        Ok(crate::model_answer::model_answer(request, &suggestions))
     }
+}
+
+/// The same answer, every edit now replacing text that is nowhere in the parent.
+fn misplaced(answer: &str) -> String {
+    let mut items: Vec<serde_json::Value> = serde_json::from_str(answer).expect("model answer");
+    for item in &mut items {
+        item["edit"]["operation"] = serde_json::json!({
+            "op": "replace",
+            "find": "text the parent skill does not contain",
+            "text": "replacement",
+        });
+    }
+    serde_json::to_string(&items).expect("model answer")
 }
 
 #[async_trait]
@@ -1334,10 +1356,14 @@ impl ModelTransport for ScriptedTransport {
                     .await?;
             }
             Injection::LateResult => self.clock.store(CLOCK_LATE, Ordering::SeqCst),
-            Injection::None | Injection::InvalidJson | Injection::MissingCost => {}
+            Injection::None
+            | Injection::InvalidJson
+            | Injection::MisplacedEdit
+            | Injection::MissingCost => {}
         }
         let output = match self.script.injection {
             Injection::InvalidJson => "not json".to_string(),
+            Injection::MisplacedEdit => misplaced(&self.output(request)?),
             _ => self.output(request)?,
         };
         let mut answer = completion(request, output);
@@ -1996,6 +2022,33 @@ async fn a_consolidation_answer_that_is_not_json_is_billed_and_rejected() {
         run.record.reason
     );
     // The stored answer is what a repeat gets back, not a second provider call.
+    assert!(matches!(
+        run.assert_never_redispatched().await,
+        ModelResponse::Completed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_consolidation_edit_that_does_not_fit_the_parent_is_billed_and_rejected() {
+    let run = inject(
+        Injection::MisplacedEdit,
+        Expected {
+            outcome: ConsolidationRunOutcome::Rejected,
+            claim: ConsolidationClaimState::CompletedRejected,
+        },
+    )
+    .await;
+    // The answer parses; only reading it against the parent skill refuses it.
+    assert_eq!(run.call.state, BudgetCallState::Finalized);
+    assert_eq!(run.call.actual_cost_micros, Some(COST_MICROS));
+    assert_eq!(run.call.response_usable, Some(true));
+    assert_eq!(run.root.spent_micros, COST_MICROS);
+    assert_eq!(run.root.reserved_micros, 0);
+    assert_eq!(
+        run.record.reason, "suggestion_shape_invalid",
+        "{}",
+        run.record.reason
+    );
     assert!(matches!(
         run.assert_never_redispatched().await,
         ModelResponse::Completed { .. }

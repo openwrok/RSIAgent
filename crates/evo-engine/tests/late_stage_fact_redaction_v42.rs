@@ -59,8 +59,11 @@
 //! (`exercise_late_revocation`: its hand-written tombstone is the unreadable one
 //! above, so the late `DispatchObserved` it checks is now the redacted object).
 
+#[path = "support/model_answer.rs"]
+mod model_answer;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
+
 use async_trait::async_trait;
 use evo_core::contract::{HostCapabilities, ImproverPatch, Profile, SkillSnapshot};
 use evo_core::evidence::{
@@ -507,7 +510,7 @@ fn suggestions_output(request: &ModelRequest) -> Result<String> {
             },
         },
     };
-    Ok(serde_json::to_string(&vec![suggestion]).unwrap())
+    Ok(crate::model_answer::model_answer(request, &[suggestion]))
 }
 
 /// A model that answers every request with the marker and counts its calls.
