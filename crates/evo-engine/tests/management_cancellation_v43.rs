@@ -4348,3 +4348,65 @@ async fn a_missing_call_audited_while_oversized_is_not_audited_again_when_it_fit
     assert_eq!(missing.len(), 1);
     assert_eq!(audits(&fx, audit).await, 1);
 }
+
+/// The terminal fact is committed but the job row never took its outcome, and
+/// the registered rows no longer keep their requests. The historical account
+/// cannot read such a step, so the live one has to list the rows and end it.
+#[tokio::test]
+async fn an_unreadable_request_still_ends_a_step_that_lost_its_outcome() {
+    let fx = paid_fixture(4).await;
+    let pool = sql(&fx).await;
+    sqlx::query(
+        "CREATE TRIGGER lost BEFORE UPDATE ON objects
+         WHEN NEW.kind='job' AND json_extract(NEW.body,'$.state')
+         IN ('succeeded','failed','blocked','cancelled')
+         BEGIN SELECT RAISE(ABORT,'injected'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let claimed = paid_start(&fx).await;
+    let started = Instant::now();
+    while count(
+        &fx,
+        "SELECT COUNT(*) FROM objects WHERE kind='artifact'
+         AND json_extract(body,'$.kind')='step_completed'",
+    )
+    .await
+        == 0
+    {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The worker has returned and its own closing has been refused.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let done = sqlx::query(
+        "UPDATE objects SET body=json_set(json_remove(body,'$.pending_terminal_state'),
+         '$.state','running','$.error_code',NULL,'$.result',NULL) WHERE kind='job' AND id=?",
+    )
+    .bind(&claimed.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    let emptied = sqlx::query(
+        "UPDATE root_budget_calls SET request_artifact_schema=NULL,
+         request_artifact_digest=NULL,request_artifact_body=NULL
+         WHERE billing_scope='management-scope'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert!(emptied > 0);
+    sqlx::query("DROP TRIGGER lost")
+        .execute(&pool)
+        .await
+        .unwrap();
+    restart(&fx).await;
+    let (foreign, missing) = ledger_terminal(&fx, &claimed.id, "ledger_call_missing").await;
+    assert_eq!(foreign.len() as u64, emptied);
+    assert_eq!(missing.len() as u64, emptied);
+    let listed = Some(vec!["request_digest".to_owned()]);
+    assert!(missing.iter().all(|call| call.mismatch == listed));
+}
