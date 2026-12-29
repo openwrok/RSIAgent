@@ -414,6 +414,7 @@ pub fn paid_runner(store: &Store) -> Arc<RegisteredDevelopmentRunner> {
 pub struct LoopbackService {
     pub endpoint: String,
     pub bodies: Arc<Mutex<Vec<Value>>>,
+    #[allow(dead_code)] // not every test crate that shares this module holds an answer
     hold: Arc<Mutex<Option<Hold>>>,
 }
 
@@ -499,6 +500,7 @@ impl LoopbackService {
         }
     }
 
+    #[allow(dead_code)] // not every test crate that shares this module holds an answer
     pub fn hold_next(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (received, arrived) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel();

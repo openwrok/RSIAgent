@@ -9,7 +9,7 @@ use crate::development::{
     need_record, registered_runner_digest,
 };
 use evo_core::{Context, Result, identifier};
-use evo_storage::Store;
+use evo_storage::{OwnedConfigWorkspace, Store};
 
 /// One registered evaluation contract.
 #[derive(Debug)]
@@ -76,31 +76,10 @@ impl SelectedEvaluator {
     }
 }
 
-/// Whether the local config target refuses a process with these user ids: it
-/// runs only when neither the real nor the effective one is 0.
-fn uid_is_refused(real: u32, effective: u32) -> bool {
-    real == 0 || effective == 0
-}
-
-/// Read from `/proc`, so Linux only; elsewhere the target's own check still
-/// refuses, though only once it is run. An unreadable status refuses.
+/// Whether the local config target refuses this process: it runs in an
+/// `OwnedConfigWorkspace`, so that type's condition is the answer.
 pub(crate) fn process_uid_is_refused() -> bool {
-    if !cfg!(target_os = "linux") {
-        return false;
-    }
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| status_uids(&status))
-        .is_none_or(|(real, effective)| uid_is_refused(real, effective))
-}
-
-fn status_uids(status: &str) -> Option<(u32, u32)> {
-    let mut ids = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Uid:"))?
-        .split_whitespace()
-        .map(str::parse);
-    Some((ids.next()?.ok()?, ids.next()?.ok()?))
+    !OwnedConfigWorkspace::process_is_supported()
 }
 
 /// Picks by the record's own `schema_version`; each parser is strict, so a body
@@ -125,29 +104,4 @@ pub async fn select_evaluator(
             load_development_control(store, ctx, control_id).await?,
         )),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{status_uids, uid_is_refused};
-
-    #[test]
-    fn a_real_or_effective_uid_of_zero_is_refused() {
-        for (real, effective, refused) in [
-            (0, 0, true),
-            (0, 1000, true),
-            (1000, 0, true),
-            (1000, 1000, false),
-            (65534, 65534, false),
-        ] {
-            assert_eq!(uid_is_refused(real, effective), refused);
-        }
-    }
-
-    #[test]
-    fn the_uid_line_gives_the_real_and_effective_ids() {
-        let status = "Name:\tx\nUid:\t1000\t0\t0\t0\nGid:\t7\t7\t7\t7\n";
-        assert_eq!(status_uids(status), Some((1000, 0)));
-        assert_eq!(status_uids("Name:\tx\n"), None);
-    }
 }

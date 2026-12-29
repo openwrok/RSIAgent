@@ -106,6 +106,9 @@ pub struct DevelopmentRunRequest {
     pub step: u32,
     pub attempt: u32,
     pub manifest: DevelopmentManifest,
+    /// The bundle evaluated as the parent: the zero-skill bundle for an empty
+    /// root, else the parent release's; never compared with the digest of the
+    /// authorization compiled against (`ModelRequestContext::bundle_digest`).
     pub parent_bundle_digest: String,
     pub candidate_bundle_digest: String,
     pub environment_digest: String,

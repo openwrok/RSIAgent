@@ -286,6 +286,66 @@ async fn a_candidate_that_does_not_score_keeps_the_incumbent() {
     assert_evaluated(&world, &job).await;
 }
 
+/// An empty root's two bundle digests name different things: the authorization
+/// compiled against, and the zero-skill bundle that is evaluated.
+#[tokio::test]
+async fn an_empty_root_compiles_against_its_authorization_and_evaluates_the_zero_skill_bundle() {
+    let (world, table) = world("scoring").await;
+    // Before the step, the only stored bundle is the zero-skill one.
+    let pool = sql(&world).await;
+    let zero: String = sqlx::query_scalar(
+        "SELECT substr(id, length('formal-bundle-') + 1) FROM objects \
+         WHERE kind='artifact' AND id LIKE 'formal-bundle-%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let job = run(&world, &table).await;
+    let prepared: String = sqlx::query_scalar(
+        "SELECT body FROM objects WHERE kind='artifact' \
+         AND json_extract(body,'$.kind')='step_prepared'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let prepared: StageFact = serde_json::from_str(&prepared).unwrap();
+    let authorization = &world.request["compiler"]["profile"]["parent_digest"];
+    assert_eq!(&prepared.payload["context"]["bundle_digest"], authorization);
+    assert_eq!(
+        prepared.payload["development"]["parent_bundle_digest"],
+        json!(zero)
+    );
+    assert_ne!(authorization, &json!(zero));
+    assert_eq!(
+        completed_payload(&world, &job).await["selection"]["parent_bundle_digest"],
+        json!(zero)
+    );
+}
+
+/// The evaluator is chosen before the compile request's purpose is read.
+#[tokio::test]
+async fn another_purpose_with_an_identity_only_control_is_blocked_for_the_control() {
+    let (mut world, table) = world("scoring").await;
+    let environment = world.request["compiler"]["environment_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    register_identity_control(
+        &world.store,
+        &world.admin,
+        "management",
+        "identity-development",
+        &environment,
+    )
+    .await;
+    world.request["development_control_id"] = json!("identity-development");
+    world.request["compiler"]["purpose"] = json!("inspection");
+    let job = run(&world, &table).await;
+    assert_eq!(outcome(&job), blocked("development_runner_identity_only"));
+    assert_unspent(&world, &table, &job).await;
+}
+
 /// The zero-skill credential is read as of its own watermark.
 #[tokio::test]
 async fn a_later_revoke_watermark_leaves_the_zero_skill_parent_readable() {
