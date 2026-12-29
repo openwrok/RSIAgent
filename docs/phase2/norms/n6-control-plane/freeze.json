@@ -356,14 +356,22 @@
       "needed_by": [
         "plan2:UV-42"
       ]
+    },
+    {
+      "id": "n6-output-contract-text",
+      "path": "vectors/output-contract.json",
+      "sha256": "df25f1e962c4b8896f9b6a37f62262ff2ddcea2c511222268270331bdff75099",
+      "anchors": [
+        "plan2:D-97",
+        "plan2:RV-36",
+        "plan2:H2-13"
+      ],
+      "target_path": "conformance-vectors/control-plane/vectors/output-contract.json",
+      "status": "candidate",
+      "scope": "indexed"
     }
   ],
   "pending": [
-    {
-      "id": "output-contract-text",
-      "reason": "固定文字未给出",
-      "blocked_by": "任务 plan2:H-2（常量 OUTPUT_CONTRACT_V1）；验收 plan2:H2-13"
-    },
     {
       "id": "ranking-contract-text",
       "reason": "排序输出契约 RANKING_CONTRACT_V1 的固定文字未给出",
