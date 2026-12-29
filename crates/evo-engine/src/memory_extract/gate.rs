@@ -3,6 +3,8 @@
 use super::prepare::{EventKind, ToolClass, TraceEvent};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
+use std::iter::Peekable;
+use std::str::Chars;
 
 /// Their output is the text of a file or a page (an initial list).
 const READ_ONLY: [&str; 10] = [
@@ -86,18 +88,71 @@ fn only_questions(content: &str) -> bool {
 /// Whether a command line runs a read-only program, so that its output is refused
 /// whole. Each command between `;`, `&`, `&&`, `||`, newlines, backticks and
 /// parentheses is judged by the first stage of its pipeline; `sudo`, `env`,
-/// `time`, `nohup` and `sh -c` are looked through. An unclosed quote or no
-/// command at all counts as read-only.
+/// `time`, `nohup` and `sh -c` are looked through. A read-only program whose whole
+/// stdout goes to an ordinary file does not count. An unclosed quote, no command
+/// at all or a here-document whose end is in doubt counts as read-only.
 fn reads_verbatim(command: &str, depth: usize) -> bool {
-    let Some(commands) = first_stages(command) else {
+    let Some(commands) = parse(command, depth) else {
         return true;
     };
-    commands.is_empty() || commands.iter().any(|words| runs_read_only(words, depth))
+    commands.is_empty()
+        || commands
+            .iter()
+            .any(|command| judge(command, depth) == Verdict::ReadOnly)
 }
 
-/// The verdict on one simple command, given as its words.
-fn runs_read_only(words: &[String], mut depth: usize) -> bool {
-    let mut words: VecDeque<String> = words.iter().cloned().collect();
+#[derive(Default)]
+struct Command {
+    /// The words of the first pipeline stage, unquoted and without redirections.
+    words: Vec<String>,
+    stdout: Stdout,
+    redirected: bool,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Stdout {
+    #[default]
+    Kept,
+    /// All of it goes to an ordinary file.
+    File,
+    /// To a pipe, a descriptor or a special file, or it cannot be told.
+    Elsewhere,
+}
+
+#[derive(PartialEq)]
+enum Verdict {
+    ReadOnly,
+    /// A read-only program whose output goes to an ordinary file.
+    ToFile,
+    Other,
+}
+
+/// A path under `dev` or `proc` can lead back to the output; `/dev/null` cannot.
+fn is_device(path: &str) -> bool {
+    !path.ends_with("/dev/null") && path.split('/').any(|part| matches!(part, "dev" | "proc"))
+}
+
+fn is_ordinary_file(target: &str) -> bool {
+    !target.is_empty()
+        && !target.contains(['$', '`', '*', '?', '[', '{', '~'])
+        && !is_device(target)
+}
+
+/// The verdict on one command.
+fn judge(command: &Command, mut depth: usize) -> Verdict {
+    let listed = || {
+        // An argument such as `-o /dev/stderr` writes past the redirection.
+        let past = command
+            .words
+            .iter()
+            .any(|w| w.contains('/') && is_device(w));
+        if command.stdout == Stdout::File && !past {
+            Verdict::ToFile
+        } else {
+            Verdict::ReadOnly
+        }
+    };
+    let mut words: VecDeque<String> = command.words.iter().cloned().collect();
     let mut wrapper = "";
     while let Some(word) = words.pop_front() {
         let word = word.as_str();
@@ -119,17 +174,17 @@ fn runs_read_only(words: &[String], mut depth: usize) -> bool {
                 // further arguments of its own. Its escapes and variables are
                 // not followed.
                 let Some(line) = value else {
-                    return true;
+                    return Verdict::ReadOnly;
                 };
                 if line.contains(['\\', '$'])
                     || depth >= SHELL_DEPTH
                     || reads_verbatim(&line, depth + 1)
                 {
-                    return true;
+                    return Verdict::ReadOnly;
                 }
                 depth += 1;
-                let split = first_stages(&line).unwrap_or_default();
-                for word in split.into_iter().flatten().rev() {
+                let split = parse(&line, depth).unwrap_or_default();
+                for word in split.into_iter().flat_map(|c| c.words).rev() {
                     words.push_front(word);
                 }
             }
@@ -142,9 +197,16 @@ fn runs_read_only(words: &[String], mut depth: usize) -> bool {
             "time" => wrapper = "time",
             "nohup" => wrapper = "nohup",
             "sh" | "bash" | "zsh" | "dash" => {
-                return shell_script(words).is_some_and(|script| {
+                // A redirection of the shell's own does not cover what its
+                // command line sends elsewhere, so it is never `ToFile`.
+                let reads = shell_script(words).is_some_and(|script| {
                     depth >= SHELL_DEPTH || reads_verbatim(&script, depth + 1)
                 });
+                return if reads {
+                    Verdict::ReadOnly
+                } else {
+                    Verdict::Other
+                };
             }
             "git" => {
                 while let Some(word) = words.pop_front() {
@@ -154,15 +216,20 @@ fn runs_read_only(words: &[String], mut depth: usize) -> bool {
                     {
                         words.pop_front();
                     } else if !word.starts_with('-') {
-                        return READ_ONLY_GIT.contains(&word.as_str());
+                        return if READ_ONLY_GIT.contains(&word.as_str()) {
+                            listed()
+                        } else {
+                            Verdict::Other
+                        };
                     }
                 }
-                return false;
+                return Verdict::Other;
             }
-            _ => return READ_ONLY.contains(&program),
+            _ if READ_ONLY.contains(&program) => return listed(),
+            _ => return Verdict::Other,
         }
     }
-    false
+    Verdict::Other
 }
 
 /// The option of a wrapper in `word` that takes a value, and the value when it
@@ -241,42 +308,208 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
-/// The words of the first pipeline stage of each command, unquoted and without
-/// its redirections. `None` when a quote is left open.
-fn first_stages(command: &str) -> Option<Vec<Vec<String>>> {
-    let mut commands = Vec::new();
-    let mut words: Vec<String> = Vec::new();
-    let mut word: Option<String> = None;
-    // Whether the word was quoted or escaped in part.
-    let mut quoted = false;
-    // Whether the next word is the target of a redirection, and whether this
-    // command has had one.
-    let (mut target, mut redirected) = (false, false);
-    let mut piped = false;
-    // The unquoted `$` characters just read, for `$'…'`.
+#[derive(Clone, Copy)]
+enum Operator {
+    /// `>`, `>>`, `>|`.
+    Write,
+    /// `>&`, `&>`, `&>>`: a descriptor, or two streams at once.
+    Duplicate,
+    /// `<`, `<>`, `<&`, `<<<`.
+    Read,
+    HereDocument {
+        strip_tabs: bool,
+    },
+}
+
+/// A redirection waiting for its target.
+struct Redirect {
+    operator: Operator,
+    /// Whether a descriptor was named, and whether it is 1.
+    names_stdout: Option<bool>,
+}
+
+struct HereDocument {
+    end: String,
+    quoted: bool,
+    strip_tabs: bool,
+    /// Its command is a read-only program writing to an ordinary file.
+    accepted: bool,
+}
+
+#[derive(Default)]
+struct Parser {
+    depth: usize,
+    commands: Vec<Command>,
+    command: Command,
+    word: Option<String>,
+    /// Whether the word was quoted or escaped in part.
+    quoted: bool,
+    redirect: Option<Redirect>,
+    piped: bool,
+    /// The here-documents opened on this line, and where those of the current
+    /// command start.
+    opened: Vec<HereDocument>,
+    own: usize,
+    parens: usize,
+    backtick: bool,
+    /// The lines of an earlier here-document were read as commands.
+    read_as_commands: bool,
+    /// Something was met that hides where a here-document starts or ends.
+    doubt: bool,
+}
+
+impl Parser {
+    fn end_word(&mut self) {
+        let quoted = std::mem::take(&mut self.quoted);
+        let Some(word) = self.word.take() else {
+            return;
+        };
+        match self.redirect.take() {
+            Some(redirect) => self.apply(redirect, Some(word), quoted),
+            None if !self.piped => self.command.words.push(word),
+            None => {}
+        }
+    }
+
+    fn apply(&mut self, redirect: Redirect, target: Option<String>, quoted: bool) {
+        let writes_stdout = match redirect.operator {
+            Operator::Write | Operator::Duplicate => redirect.names_stdout != Some(false),
+            Operator::Read | Operator::HereDocument { .. } => redirect.names_stdout == Some(true),
+        };
+        if writes_stdout && !self.piped {
+            let to_file = matches!(redirect.operator, Operator::Write)
+                && target.as_deref().is_some_and(is_ordinary_file);
+            if !to_file {
+                self.command.stdout = Stdout::Elsewhere;
+            } else if self.command.stdout == Stdout::Kept && !self.command.words.is_empty() {
+                // One that stands before the program does not count.
+                self.command.stdout = Stdout::File;
+            }
+        }
+        if let Operator::HereDocument { strip_tabs } = redirect.operator {
+            // Within a substitution its body may not be the lines that follow.
+            self.doubt |= self.parens > 0 || self.backtick;
+            self.opened.push(HereDocument {
+                end: target.unwrap_or_default(),
+                quoted,
+                strip_tabs,
+                accepted: false,
+            });
+        }
+    }
+
+    /// Ends the word and a redirection left without a target.
+    fn end_stage(&mut self) {
+        self.end_word();
+        if let Some(redirect) = self.redirect.take() {
+            self.apply(redirect, None, false);
+        }
+    }
+
+    fn end_command(&mut self) {
+        let command = std::mem::take(&mut self.command);
+        if !command.words.is_empty() || command.redirected && !self.piped {
+            if self.own < self.opened.len() && judge(&command, self.depth) == Verdict::ToFile {
+                for document in &mut self.opened[self.own..] {
+                    document.accepted = true;
+                }
+            }
+            self.commands.push(command);
+        }
+        self.own = self.opened.len();
+        self.piped = false;
+    }
+
+    /// Takes the bodies that follow a line. `None` when one has to be skipped
+    /// and its end is in doubt.
+    fn end_line(&mut self, chars: &mut Peekable<Chars>) -> Option<()> {
+        let opened = std::mem::take(&mut self.opened);
+        self.own = 0;
+        if !opened.iter().any(|document| document.accepted) {
+            self.read_as_commands |= !opened.is_empty();
+            return Some(());
+        }
+        if self.read_as_commands || self.doubt {
+            return None;
+        }
+        for document in opened {
+            let plain_end = !document.end.is_empty()
+                && (document.end.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !(document.accepted && plain_end) {
+                return None;
+            }
+            skip_body(chars, &document)?;
+        }
+        Some(())
+    }
+}
+
+/// Reads up to the line that ends a here-document. `None` when there is none, or
+/// when an expanded body could end elsewhere or send text past the file.
+fn skip_body(chars: &mut Peekable<Chars>, document: &HereDocument) -> Option<()> {
+    let (mut substitutes, mut escapes) = (false, false);
+    loop {
+        let mut line = String::new();
+        let mut next = chars.next();
+        while let Some(c) = next.filter(|&c| c != '\n') {
+            line.push(c);
+            next = chars.next();
+        }
+        let text = if document.strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            &line
+        };
+        if text == document.end {
+            break;
+        }
+        next?;
+        if !document.quoted {
+            // A trailing backslash joins this line to the next.
+            if (line.len() - line.trim_end_matches('\\').len()) % 2 == 1 {
+                return None;
+            }
+            substitutes |= line.contains("$(") || line.contains('`');
+            escapes |= [">&", "dev/", "proc/"].iter().any(|s| line.contains(s));
+        }
+    }
+    (!(substitutes && escapes)).then_some(())
+}
+
+/// The commands of a command line. `None` when a quote is left open or the end of
+/// a here-document is in doubt.
+fn parse(command: &str, depth: usize) -> Option<Vec<Command>> {
+    let mut parser = Parser {
+        depth,
+        // A carriage return is part of a word to a shell, not a blank.
+        doubt: command.contains('\r'),
+        ..Parser::default()
+    };
+    // The unquoted `$` characters just read, for `$'…'`, `${…}` and `$[…]`.
     let mut dollars = 0usize;
-    let mut backtick = false;
     let mut chars = command.chars().peekable();
     loop {
         let c = chars.next();
-        let ansi = dollars % 2 == 1;
+        let before = dollars;
         dollars = if c == Some('$') { dollars + 1 } else { 0 };
+        parser.doubt |= before > 0 && matches!(c, Some('{' | '['));
         match c {
             Some('\'') => {
-                let word = word.get_or_insert_default();
-                quoted = true;
+                let word = parser.word.get_or_insert_default();
+                parser.quoted = true;
                 loop {
                     match chars.next()? {
                         '\'' => break,
-                        '\\' if ansi => word.extend(['\\', chars.next()?]),
+                        '\\' if before % 2 == 1 => word.extend(['\\', chars.next()?]),
                         c => word.push(c),
                     }
                 }
                 continue;
             }
             Some('"') => {
-                let word = word.get_or_insert_default();
-                quoted = true;
+                let word = parser.word.get_or_insert_default();
+                parser.quoted = true;
+                let start = word.len();
                 loop {
                     match chars.next()? {
                         '"' => break,
@@ -288,19 +521,24 @@ fn first_stages(command: &str) -> Option<Vec<Vec<String>>> {
                         c => word.push(c),
                     }
                 }
+                // Quotes may nest in a substitution, which is not followed.
+                parser.doubt |= ["$(", "${", "$[", "`"]
+                    .iter()
+                    .any(|s| word[start..].contains(s));
                 continue;
             }
             Some('\\') => {
                 if let Some(c) = chars.next()
                     && c != '\n'
                 {
-                    word.get_or_insert_default().push(c);
-                    quoted = true;
+                    parser.word.get_or_insert_default().push(c);
+                    parser.quoted = true;
                 }
                 continue;
             }
-            Some('#') if word.is_none() => {
+            Some('#') if parser.word.is_none() => {
                 // A comment inside backticks ends where they do.
+                let backtick = parser.backtick;
                 while chars
                     .next_if(|&c| c != '\n' && !(backtick && c == '`'))
                     .is_some()
@@ -313,51 +551,89 @@ fn first_stages(command: &str) -> Option<Vec<Vec<String>>> {
                     ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`'
                 ) =>
             {
-                word.get_or_insert_default().push(c);
+                parser.word.get_or_insert_default().push(c);
                 continue;
             }
             _ => {}
         }
-        let redirect = matches!(c, Some('<' | '>')) || c == Some('&') && chars.peek() == Some(&'>');
-        // Digits that touch the operator name its descriptor.
-        if redirect
-            && !quoted
-            && word
-                .as_deref()
-                .is_some_and(|w| w.bytes().all(|b| b.is_ascii_digit()))
+        if let Some(c) = c
+            && (matches!(c, '<' | '>') || c == '&' && chars.peek() == Some(&'>'))
         {
-            word = None;
-        }
-        if let Some(word) = word.take()
-            && !std::mem::take(&mut target)
-            && !piped
-        {
-            words.push(word);
-        }
-        quoted = false;
-        if redirect {
-            while chars
-                .next_if(|&c| matches!(c, '<' | '>' | '&' | '|' | '-'))
-                .is_some()
-            {}
-            (target, redirected) = (true, true);
+            // Digits or `{name}` touching the operator name its descriptor.
+            let descriptor = parser.word.as_deref().filter(|w| {
+                c != '&'
+                    && !parser.quoted
+                    && (w.bytes().all(|b| b.is_ascii_digit())
+                        || w.starts_with('{') && w.ends_with('}'))
+            });
+            let names_stdout = descriptor.map(|w| w.trim_start_matches('0') == "1");
+            if names_stdout.is_some() {
+                parser.word = None;
+            }
+            parser.end_stage();
+            let mut next = |wanted| chars.next_if_eq(&wanted).is_some();
+            let operator = match c {
+                '&' => {
+                    next('>');
+                    next('>');
+                    Operator::Duplicate
+                }
+                '>' if next('&') => Operator::Duplicate,
+                '>' => {
+                    let _ = next('>') || next('|');
+                    Operator::Write
+                }
+                '<' if next('<') => {
+                    if next('<') {
+                        Operator::Read
+                    } else {
+                        Operator::HereDocument {
+                            strip_tabs: next('-'),
+                        }
+                    }
+                }
+                _ => {
+                    let _ = next('&') || next('>');
+                    Operator::Read
+                }
+            };
+            parser.redirect = Some(Redirect {
+                operator,
+                names_stdout,
+            });
+            parser.command.redirected = true;
             continue;
         }
         match c {
-            Some(' ' | '\t' | '\r') => {}
+            // A blank may stand between an operator and its target.
+            Some(' ' | '\t' | '\r') => parser.end_word(),
             // `||` ends the command; `|` and `|&` start a later stage.
             Some('|') if chars.next_if_eq(&'|').is_none() => {
                 chars.next_if_eq(&'&');
-                (target, piped) = (false, true);
+                parser.end_stage();
+                parser.command.stdout = Stdout::Elsewhere;
+                parser.piped = true;
             }
             _ => {
-                backtick ^= c == Some('`');
-                if !words.is_empty() || redirected && !piped {
-                    commands.push(std::mem::take(&mut words));
+                parser.end_stage();
+                // The same when one begins or ends between it and its body.
+                parser.doubt |= matches!(c, Some('(' | ')' | '`')) && !parser.opened.is_empty();
+                // The command goes on after a substitution, where it may send
+                // its output elsewhere.
+                if c == Some('(') || c == Some('`') && !parser.backtick {
+                    parser.command.stdout = Stdout::Elsewhere;
                 }
-                (target, redirected, piped) = (false, false, false);
-                if c.is_none() {
-                    return Some(commands);
+                parser.end_command();
+                match c {
+                    Some('(') => parser.parens += 1,
+                    Some(')') => parser.parens = parser.parens.saturating_sub(1),
+                    Some('`') => parser.backtick = !parser.backtick,
+                    Some('\n') => parser.end_line(&mut chars)?,
+                    None => {
+                        let unended = parser.opened.iter().any(|document| document.accepted);
+                        return (!unended).then_some(parser.commands);
+                    }
+                    _ => {}
                 }
             }
         }
