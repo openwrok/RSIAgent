@@ -589,7 +589,7 @@ async fn observer_is_refused_403_on_every_non_view_route_and_operation_even_with
         })
         .map(|entry| entry.name)
         .collect();
-    assert_eq!(unwired_views.len(), 8);
+    assert_eq!(unwired_views.len(), 5);
     for op in unwired_views {
         let uri = format!("/v1/manage/{op}");
         for token in [OBSERVER_A_TOKEN, ADMIN_TOKEN, EVALUATOR_TOKEN] {
@@ -603,21 +603,42 @@ async fn observer_is_refused_403_on_every_non_view_route_and_operation_even_with
         }
     }
 
-    // 4. Wired view.findings.list succeeds for Observer, Admin, and Evaluator over HTTP.
+    // 4. Wired candidate and findings views succeed (or 404 on missing diff id)
+    // for Observer, Admin, and Evaluator over HTTP.
     for token in [OBSERVER_A_TOKEN, ADMIN_TOKEN, EVALUATOR_TOKEN] {
+        for op in [
+            "view.findings.list",
+            "view.candidates.list",
+            "view.candidates.pending",
+        ] {
+            let (status, answer) = send_raw(
+                &app,
+                "POST",
+                &format!("/v1/manage/{op}"),
+                Some(token),
+                &[],
+                "{}",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{op}: {answer}");
+            assert!(answer["items"].is_array());
+            assert!(answer["as_of_ms"].is_i64());
+        }
         let (status, answer) = send_raw(
             &app,
             "POST",
-            "/v1/manage/view.findings.list",
+            "/v1/manage/view.candidate.diff",
             Some(token),
             &[],
-            "{}",
+            r#"{"candidate_id":"missing-candidate"}"#,
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "view.findings.list: {answer}");
-        assert!(answer["items"].is_array());
-        assert!(answer["truncated_kinds"].is_array());
-        assert!(answer["as_of_ms"].is_i64());
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "view.candidate.diff: {answer}"
+        );
+        assert_eq!(answer, json!({"error": {"code": "not_found"}}));
     }
 
     assert_eq!(data_version(&mut watcher).await, version, "zero writes");
