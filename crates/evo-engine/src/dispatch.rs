@@ -38,6 +38,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+pub use views::{VIEW_REQUEST_MAX_BYTES, ViewContext, is_view_wired};
 
 const JOB_SCHEMA: &str = "rsia.management_job.v2";
 const INPUT_SCHEMA: &str = "rsia.management_private_input.v1";
@@ -1107,6 +1108,35 @@ impl ManagementDispatcher {
         Ok(record)
     }
 
+    /// Executes a registered synchronous read-only view under `ctx` using a
+    /// strictly read-only storage handle (`plan2:H1-02`, `plan2:H1-09`).
+    pub async fn execute_view(
+        &self,
+        ctx: &ViewContext,
+        operation: &str,
+        request: &Value,
+        request_bytes: usize,
+    ) -> Result<Value> {
+        let entry = evo_core::management_registry::lookup(operation)
+            .ok_or_else(|| Error::Invalid("unknown_management_operation".into()))?;
+        if entry.plane != evo_core::management_registry::Plane::Dispatch {
+            return Err(Error::Invalid("management_operation_plane_mismatch".into()));
+        }
+        if entry.execution != evo_core::management_registry::ExecutionKind::SyncReadonlyView
+            || entry.role != evo_core::management_registry::RoleRequirement::ViewReader
+        {
+            return Err(Error::Invalid(
+                "management operation requires dedicated route".into(),
+            ));
+        }
+        if !views::is_view_wired(entry.name) {
+            return Err(Error::Invalid("management_operation_not_wired".into()));
+        }
+        let as_of_ms = self.store.now_millis()?;
+        let readonly = evo_storage::views::ReadOnlyStore::from_store(&self.store);
+        views::execute_view(ctx, &readonly, entry.name, request, request_bytes, as_of_ms).await
+    }
+
     fn spawn_job(&self, job_id: String) -> Result<()> {
         if !self
             .active_workers
@@ -1619,10 +1649,16 @@ async fn persist_management(
     }
     // Phase-2 names are registered and not yet wired (plan2:A0A-10): refused
     // before payload parsing or any write. The views check the role first, so
-    // that Agent and Host get `forbidden` (plan2:AM-27).
+    // that Agent and Host get `forbidden` (plan2:AM-27); wired views require
+    // the synchronous read-only entry rather than async job submission.
     if entry.plan2_clause.is_some() {
         if entry.role == evo_core::management_registry::RoleRequirement::ViewReader {
             ctx.require(&[Role::Admin, Role::Evaluator])?;
+            if views::is_view_wired(entry.name) {
+                return Err(Error::Invalid(
+                    "management operation requires dedicated route".into(),
+                ));
+            }
         }
         return Err(Error::Invalid("management_operation_not_wired".into()));
     }
