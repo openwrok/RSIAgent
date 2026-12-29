@@ -2536,15 +2536,29 @@ async fn registered_subject_host(
                         .to_string()
                 }
                 ParentAuthority::ApprovedRelease { release_id } => {
-                    let release: Value = s.need(ctx, "release", &release_id).await?;
-                    require_content_witness(s, ctx, "release", &release_id, &release, Role::Admin)
-                        .await?;
-                    host_id_for_profile(
+                    let release: crate::release_store::PersistentRelease =
+                        s.need(ctx, "release", &release_id).await?;
+                    let release_val =
+                        serde_json::to_value(&release).map_err(|_| Error::Internal)?;
+                    require_content_witness(
                         s,
                         ctx,
-                        release["profile_id"].as_str().ok_or(Error::Forbidden)?,
+                        "release",
+                        &release_id,
+                        &release_val,
+                        Role::Admin,
                     )
-                    .await?
+                    .await?;
+                    if let Some(pinned_id) =
+                        load_release_pinned_profile_registration_id(s, ctx, &release).await?
+                    {
+                        let (profile, _, _) =
+                            Box::pin(load_pinned_profile_host_and_version(s, ctx, &pinned_id))
+                                .await?;
+                        profile.host_registration_id.clone()
+                    } else {
+                        host_id_for_profile(s, ctx, &release.profile_id).await?
+                    }
                 }
             })
         }
@@ -2601,6 +2615,16 @@ pub(crate) async fn require_registered_body_authority(
         && body.get("schema_version").and_then(Value::as_str) == Some(REGISTRATION_VERSION_SCHEMA)
     {
         return require_registration_version_body_authority(s, ctx, id, body).await;
+    }
+    if kind == "release"
+        && body.get("schema_version").and_then(Value::as_str) == Some("rsia.persistent_release.v1")
+    {
+        return Box::pin(require_release_body_authority(s, ctx, id, body)).await;
+    }
+    if kind == "pointer"
+        && body.get("schema_version").and_then(Value::as_str) == Some("rsia.profile_pointer.v1")
+    {
+        return Box::pin(require_pointer_body_authority(s, ctx, id, body)).await;
     }
     if let Some(host) = registered_subject_host(s, ctx, kind, body).await? {
         let has_set = s
@@ -3359,46 +3383,17 @@ pub(crate) async fn verify_release_principal(
     release: &crate::release_store::PersistentRelease,
     candidate: &crate::release_store::ReleaseCandidateRecord,
 ) -> Result<()> {
-    let selection: ProfileSelection = attested_read(
+    verify_release_principal_pinned(
         s,
         ctx,
-        "artifact",
-        &format!("formal-profile-{}", candidate.profile_id),
-        Role::Admin,
-    )
-    .await?;
-    let profile: LoadedFrozenCompilerProfile =
-        attested_read(s, ctx, "artifact", &selection.registration_id, Role::Admin).await?;
-    let host: LoadedRegisteredFormalHost = attested_read(
-        s,
-        ctx,
-        "artifact",
-        &profile.host_registration_id,
-        Role::Admin,
-    )
-    .await?;
-    let admin =
-        require_principal_action(s, ctx, &host, "release", &release.id, release, Role::Admin)
-            .await?;
-    let worker = require_principal_action(
-        s,
-        ctx,
-        &host,
-        "artifact",
+        release,
         &candidate.id,
+        &candidate.bundle_digest,
+        &candidate.profile_id,
+        &candidate.proposer_actor,
         candidate,
-        Role::Worker,
     )
-    .await?;
-    if admin.actor != release.approved_by
-        || worker.actor != candidate.proposer_actor
-        || worker.actor != release.proposer_actor
-        || admin.uid == worker.uid
-        || admin.principal == worker.principal
-    {
-        return Err(Error::Forbidden);
-    }
-    Ok(())
+    .await
 }
 
 pub(crate) async fn bind_control_principals(
@@ -3448,41 +3443,88 @@ pub(crate) async fn bind_release_principal(
 ) -> Result<()> {
     let candidate: crate::release_store::ReadCandidate =
         s.need(ctx, "artifact", &release.candidate_id).await?;
-    let inputs = resolve_read_bundle_in_session(
-        s,
-        ctx,
-        &candidate.bundle,
-        &candidate.environment_digest,
-        candidate.revoke_watermark,
-        Purpose::Development,
-    )
-    .await?;
-    let host: LoadedRegisteredFormalHost = attested_read(
-        s,
-        ctx,
-        "artifact",
-        &inputs.profile.host_registration_id,
-        Role::Admin,
-    )
-    .await?;
+    let (pinned_profile, candidate_host, pinned_ver) = if let Some(pinned_id) =
+        load_candidate_pinned_profile_registration_id(
+            s,
+            ctx,
+            &candidate.id,
+            &candidate.bundle_digest,
+        )
+        .await?
+    {
+        load_pinned_profile_host_and_version(s, ctx, &pinned_id).await?
+    } else {
+        let inputs = resolve_read_bundle_in_session(
+            s,
+            ctx,
+            &candidate.bundle,
+            &candidate.environment_digest,
+            candidate.revoke_watermark,
+            Purpose::Development,
+        )
+        .await?;
+        let host: LoadedRegisteredFormalHost = attested_read(
+            s,
+            ctx,
+            "artifact",
+            &inputs.profile.host_registration_id,
+            Role::Admin,
+        )
+        .await?;
+        (inputs.profile.clone(), host, None)
+    };
+    if pinned_profile.profile_id != candidate.profile_id
+        || pinned_profile.profile_id != release.profile_id
+    {
+        return Err(Error::Forbidden);
+    }
     let worker = require_principal_action(
         s,
         ctx,
-        &host,
+        &candidate_host,
         "artifact",
         &candidate.id,
         &candidate,
         Role::Worker,
     )
     .await?;
-    let set = principal_set(s, ctx, &host).await?;
+    let candidate_set = principal_set(s, ctx, &candidate_host).await?;
+    let release_host_id = OPERATOR_CREDENTIAL
+        .try_with(|cap| cap.principals.host_registration_id.clone())
+        .map_err(|_| Error::Forbidden)?;
+    let release_host = verify_release_action_host_at_or_after(
+        s,
+        ctx,
+        &pinned_profile,
+        &candidate_host,
+        pinned_ver.as_ref(),
+        &release_host_id,
+    )
+    .await?;
+    let release_set = principal_set(s, ctx, &release_host).await?;
     if release.proposer_actor != worker.actor
-        || release.approved_by != set.administrator.actor
-        || release.evaluator_actor != set.grader.actor
+        || release.approved_by != candidate_set.administrator.actor
+        || release.evaluator_actor != candidate_set.grader.actor
+        || release_set.administrator.uid == worker.uid
+        || release_set.administrator.principal == worker.principal
     {
         return Err(Error::Forbidden);
     }
-    record_operator_action(s, ctx, &host, "release", &release.id, release, Role::Admin).await
+    if release_host.id == candidate_host.id
+        && release.approved_by != release_set.administrator.actor
+    {
+        return Err(Error::Forbidden);
+    }
+    record_operator_action(
+        s,
+        ctx,
+        &release_host,
+        "release",
+        &release.id,
+        release,
+        Role::Admin,
+    )
+    .await
 }
 
 /// Outcome payload for `CommitExecution` on the formal socket (plan2:D-113).
@@ -4496,6 +4538,45 @@ impl PrincipalAuthorityService {
             FormalOperatorCommand::EmptyRoot { root } => {
                 Box::pin(self.execute_empty_root(store, ctx, *root)).await
             }
+            FormalOperatorCommand::RegisterControl { control } => {
+                Box::pin(self.execute_register_control(store, ctx, *control)).await
+            }
+            FormalOperatorCommand::RegisterControlCurrent { control } => {
+                Box::pin(self.execute_register_control_current(store, ctx, *control)).await
+            }
+            FormalOperatorCommand::StageCurrent { request } => {
+                Box::pin(self.execute_stage_current(store, ctx, *request)).await
+            }
+            FormalOperatorCommand::Approve {
+                candidate_id,
+                report_id,
+            } => Box::pin(self.execute_approve(store, ctx, candidate_id, report_id)).await,
+            FormalOperatorCommand::Canary { release_id } => {
+                Box::pin(self.execute_canary(store, ctx, release_id)).await
+            }
+            FormalOperatorCommand::Activate {
+                release_id,
+                expected_pointer_epoch,
+            } => {
+                Box::pin(self.execute_activate(store, ctx, release_id, expected_pointer_epoch))
+                    .await
+            }
+            FormalOperatorCommand::Rollback {
+                profile_id,
+                target_release_id,
+                expected_pointer_epoch,
+                environment_digest,
+            } => {
+                Box::pin(self.execute_rollback(
+                    store,
+                    ctx,
+                    profile_id,
+                    target_release_id,
+                    expected_pointer_epoch,
+                    environment_digest,
+                ))
+                .await
+            }
             other => OperatorOutcome::from(self.execute(store, ctx, other).await),
         }
     }
@@ -4892,6 +4973,408 @@ impl PrincipalAuthorityService {
             FormalRegistry::authorize_empty_root(ctx, store, root)
                 .await
                 .map(Value::String),
+        )
+    }
+    async fn check_register_control_registration_latest(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        evidence_scope: crate::streaming_evaluator::EvaluationEvidenceScope,
+    ) -> std::result::Result<(), OperatorOutcome> {
+        let mut s = store.session().await.map_err(OperatorOutcome::Error)?;
+        match check_latest_registration_for_new_fact(
+            &mut s,
+            ctx,
+            &self.host.id,
+            &self.host.snapshot.profile_id,
+            None,
+        )
+        .await
+        {
+            Ok(()) => Ok(()),
+            Err(OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                FormalStateConflictState::RegistrationNotLatest,
+            ))) if self.host.serving().is_none()
+                && evidence_scope
+                    == crate::streaming_evaluator::EvaluationEvidenceScope::ProgramFixture
+                && matches!(
+                    load_latest_registration_state(&mut s, ctx, &self.host.snapshot.profile_id)
+                        .await,
+                    Ok(LatestRegistrationState::Empty)
+                ) =>
+            {
+                // Preserve V1/V2 ProgramFixture ingress when no formal profile exists.
+                Ok(())
+            }
+            Err(refusal) => Err(refusal),
+        }
+    }
+    async fn execute_register_control(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        control: crate::streaming_evaluator::RegisteredEvaluationControl,
+    ) -> OperatorOutcome {
+        if let Err(refusal) = self
+            .check_register_control_registration_latest(store, ctx, control.evidence_scope)
+            .await
+        {
+            return refusal;
+        }
+        OperatorOutcome::from(
+            crate::streaming_evaluator::IndependentEvaluationControl::register_control(
+                ctx, store, control,
+            )
+            .await
+            .map(Value::String),
+        )
+    }
+    async fn execute_register_control_current(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        control: crate::streaming_evaluator::RegisteredEvaluationControlV3,
+    ) -> OperatorOutcome {
+        if let Err(refusal) = self
+            .check_register_control_registration_latest(store, ctx, control.evidence_scope)
+            .await
+        {
+            return refusal;
+        }
+        OperatorOutcome::from(
+            crate::streaming_evaluator::IndependentEvaluationControl::register_current_control(
+                ctx, store, control,
+            )
+            .await
+            .map(Value::String),
+        )
+    }
+    async fn execute_stage_current(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        request: crate::release_store::CurrentStageBundleRequest,
+    ) -> OperatorOutcome {
+        {
+            let mut s = match store.session().await {
+                Ok(session) => session,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            // Check 1 first: window host must match latest registration (plan2:UV-38).
+            if let Err(refusal) = check_latest_registration_for_new_fact(
+                &mut s,
+                ctx,
+                &self.host.id,
+                &self.host.snapshot.profile_id,
+                None,
+            )
+            .await
+            {
+                return refusal;
+            }
+            if request.bundle.profile_id != self.host.snapshot.profile_id
+                && let Err(refusal) = check_latest_registration_for_new_fact(
+                    &mut s,
+                    ctx,
+                    &self.host.id,
+                    &request.bundle.profile_id,
+                    None,
+                )
+                .await
+            {
+                return refusal;
+            }
+            // Check 2: candidate/bundle pinned profile must match latest registration.
+            let pinned_id =
+                match resolve_stage_request_pinned_profile_id(&mut s, ctx, &request).await {
+                    Ok(id) => id,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            if let Some(pinned) = pinned_id
+                && let Err(refusal) = check_latest_registration_for_new_fact(
+                    &mut s,
+                    ctx,
+                    &self.host.id,
+                    &request.bundle.profile_id,
+                    Some(&pinned),
+                )
+                .await
+            {
+                return refusal;
+            }
+        }
+        OperatorOutcome::from(
+            crate::release_store::ReleaseStore::stage_current_bundle(ctx, store, request)
+                .await
+                .and_then(|v| serde_json::to_value(v).map_err(|_| Error::Internal)),
+        )
+    }
+    async fn execute_approve(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        candidate_id: String,
+        report_id: String,
+    ) -> OperatorOutcome {
+        {
+            let mut s = match store.session().await {
+                Ok(session) => session,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            // Check 1 first: window host must be latest (plan2:UV-38).
+            if let Err(refusal) = check_latest_registration_for_new_fact(
+                &mut s,
+                ctx,
+                &self.host.id,
+                &self.host.snapshot.profile_id,
+                None,
+            )
+            .await
+            {
+                return refusal;
+            }
+            if identifier(&candidate_id).is_ok()
+                && let Ok(Some(candidate)) = s
+                    .get::<crate::release_store::ReadCandidate>(ctx, "artifact", &candidate_id)
+                    .await
+            {
+                let mut pinned = match load_candidate_pinned_profile_registration_id(
+                    &mut s,
+                    ctx,
+                    &candidate.id,
+                    &candidate.bundle_digest,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+                if pinned.is_none()
+                    && identifier(&report_id).is_ok()
+                    && let Ok(Some(auth)) = s
+                        .get::<ReadIssuedAuthority>(
+                            ctx,
+                            "artifact",
+                            &format!("formal-authority-{report_id}"),
+                        )
+                        .await
+                {
+                    pinned = Some(auth.compiler_binding.profile_registration_id.clone());
+                }
+                if let Err(refusal) = check_latest_registration_for_new_fact(
+                    &mut s,
+                    ctx,
+                    &self.host.id,
+                    &candidate.profile_id,
+                    pinned.as_deref(),
+                )
+                .await
+                {
+                    return refusal;
+                }
+            }
+        }
+        OperatorOutcome::from(
+            crate::release_store::ReleaseStore::approve_verified(
+                ctx,
+                store,
+                &candidate_id,
+                &report_id,
+            )
+            .await
+            .and_then(|v| serde_json::to_value(v).map_err(|_| Error::Internal)),
+        )
+    }
+    async fn check_release_registration_freshness(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        release_id: &str,
+    ) -> std::result::Result<(), OperatorOutcome> {
+        let mut s = store.session().await.map_err(OperatorOutcome::Error)?;
+        // Check 1 first: window host must be latest (plan2:UV-38).
+        check_latest_registration_for_new_fact(
+            &mut s,
+            ctx,
+            &self.host.id,
+            &self.host.snapshot.profile_id,
+            None,
+        )
+        .await?;
+        if identifier(release_id).is_ok()
+            && let Ok(Some(release)) = s
+                .get::<crate::release_store::PersistentRelease>(ctx, "release", release_id)
+                .await
+        {
+            let pinned = load_release_pinned_profile_registration_id(&mut s, ctx, &release)
+                .await
+                .map_err(OperatorOutcome::Error)?;
+            check_latest_registration_for_new_fact(
+                &mut s,
+                ctx,
+                &self.host.id,
+                &release.profile_id,
+                pinned.as_deref(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+    async fn execute_canary(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        release_id: String,
+    ) -> OperatorOutcome {
+        if let Err(refusal) = self
+            .check_release_registration_freshness(store, ctx, &release_id)
+            .await
+        {
+            return refusal;
+        }
+        OperatorOutcome::from(
+            crate::release_store::ReleaseStore::advance_canary(ctx, store, &release_id)
+                .await
+                .and_then(|v| serde_json::to_value(v).map_err(|_| Error::Internal)),
+        )
+    }
+    async fn execute_activate(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        release_id: String,
+        expected_pointer_epoch: u64,
+    ) -> OperatorOutcome {
+        if let Err(refusal) = self
+            .check_release_registration_freshness(store, ctx, &release_id)
+            .await
+        {
+            return refusal;
+        }
+        OperatorOutcome::from(
+            crate::release_store::ReleaseStore::activate(
+                ctx,
+                store,
+                &release_id,
+                expected_pointer_epoch,
+            )
+            .await
+            .and_then(|v| serde_json::to_value(v).map_err(|_| Error::Internal)),
+        )
+    }
+    async fn execute_rollback(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        profile_id: String,
+        target_release_id: String,
+        expected_pointer_epoch: u64,
+        environment_digest: String,
+    ) -> OperatorOutcome {
+        if let Err(err) = ctx.require(&[Role::Admin]) {
+            return OperatorOutcome::Error(err);
+        }
+        if let Err(err) = identifier(&profile_id).and_then(|()| identifier(&target_release_id)) {
+            return OperatorOutcome::Error(err);
+        }
+        {
+            let mut s = match store.session().await {
+                Ok(session) => session,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            // Check 1 first: window host must match latest registration (plan2:UV-38).
+            let latest_state = match load_latest_registration_state(&mut s, ctx, &profile_id).await
+            {
+                Ok(state) => state,
+                Err(RegistrationChainError::Broken) => {
+                    return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                        FormalStateConflictState::RegistrationChainBroken,
+                    ));
+                }
+                Err(RegistrationChainError::Other(err)) => return OperatorOutcome::Error(err),
+            };
+            match latest_state {
+                LatestRegistrationState::Empty => {
+                    return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                        FormalStateConflictState::RegistrationNotLatest,
+                    ));
+                }
+                LatestRegistrationState::PreMechanism { host, .. } => {
+                    if host.id != self.host.id {
+                        return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                            FormalStateConflictState::RegistrationNotLatest,
+                        ));
+                    }
+                }
+                LatestRegistrationState::Versioned(latest) => {
+                    if latest.version_record.host_registration_id != self.host.id {
+                        return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                            FormalStateConflictState::RegistrationNotLatest,
+                        ));
+                    }
+                    // Walk the full registration version chain back from latest (plan2:UV-38).
+                    let chain = match walk_registration_chain_from_latest(&mut s, ctx, *latest)
+                        .await
+                    {
+                        Ok(chain) => chain,
+                        Err(RegistrationChainError::Broken) => {
+                            return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                                FormalStateConflictState::RegistrationChainBroken,
+                            ));
+                        }
+                        Err(RegistrationChainError::Other(err)) => {
+                            return OperatorOutcome::Error(err);
+                        }
+                    };
+                    if let Ok(Some(target)) = s
+                        .get::<crate::release_store::PersistentRelease>(
+                            ctx,
+                            "release",
+                            &target_release_id,
+                        )
+                        .await
+                        && target.profile_id == profile_id
+                        && target.state == crate::release_store::PersistentReleaseState::Superseded
+                    {
+                        let pinned_profile_id = match load_candidate_pinned_profile_registration_id(
+                            &mut s,
+                            ctx,
+                            &target.candidate_id,
+                            &target.bundle_digest,
+                        )
+                        .await
+                        {
+                            Ok(Some(id)) => id,
+                            Ok(None) | Err(_) => {
+                                return OperatorOutcome::Coded(
+                                    FormalOperatorRefusal::StateConflict(
+                                        FormalStateConflictState::RegistrationChainBroken,
+                                    ),
+                                );
+                            }
+                        };
+                        if !chain.iter().any(|entry| {
+                            entry.version_record.profile_registration_id == pinned_profile_id
+                        }) {
+                            return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                                FormalStateConflictState::RegistrationChainBroken,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        OperatorOutcome::from(
+            crate::release_store::ReleaseStore::rollback(
+                ctx,
+                store,
+                &profile_id,
+                &target_release_id,
+                expected_pointer_epoch,
+                &environment_digest,
+            )
+            .await
+            .and_then(|v| serde_json::to_value(v).map_err(|_| Error::Internal)),
         )
     }
     async fn execute_status(
@@ -6551,6 +7034,483 @@ async fn check_latest_registration_for_new_fact(
         ));
     }
     Ok(())
+}
+
+async fn load_candidate_pinned_profile_registration_id(
+    s: &mut Session,
+    ctx: &Context,
+    candidate_id: &str,
+    bundle_digest: &str,
+) -> Result<Option<String>> {
+    let binding_id = format!(
+        "compiler-binding-{}",
+        fingerprint(&(candidate_id, bundle_digest))?
+    );
+    let Some(raw) = s
+        .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &binding_id)
+        .await?
+        .map(|strict| strict.0)
+    else {
+        return Ok(None);
+    };
+    match raw.get("schema_version").and_then(Value::as_str) {
+        Some(crate::release_store::STORED_BINDING_SCHEMA_V2) => {
+            let record: crate::release_store::CurrentPersistedCompilerBinding = decode(raw)?;
+            let view = ReadCompilerBinding::from_current(record.binding)?;
+            if record.id != binding_id
+                || record.candidate_id != candidate_id
+                || !view.seal_is_valid()?
+            {
+                return Err(Error::Forbidden);
+            }
+            Ok(Some(view.profile_registration_id.clone()))
+        }
+        Some("rsia.persisted_compiler_binding.v1") => {
+            let record: crate::release_store::PersistedCompilerBinding = decode(raw)?;
+            if record.id != binding_id || record.candidate_id != candidate_id {
+                return Err(Error::Forbidden);
+            }
+            identifier(&record.binding.profile_registration_id)?;
+            Ok(Some(record.binding.profile_registration_id))
+        }
+        _ => Err(Error::Forbidden),
+    }
+}
+
+async fn load_release_pinned_profile_registration_id(
+    s: &mut Session,
+    ctx: &Context,
+    release: &crate::release_store::PersistentRelease,
+) -> Result<Option<String>> {
+    if let Some(pinned) = load_candidate_pinned_profile_registration_id(
+        s,
+        ctx,
+        &release.candidate_id,
+        &release.bundle_digest,
+    )
+    .await?
+    {
+        return Ok(Some(pinned));
+    }
+    if identifier(&release.report_id).is_ok()
+        && let Some(raw) = s
+            .get::<evo_core::contract::StrictJsonValue>(
+                ctx,
+                "artifact",
+                &format!("formal-authority-{}", release.report_id),
+            )
+            .await?
+            .map(|strict| strict.0)
+        && let Ok(auth) = decode::<ReadIssuedAuthority>(raw)
+    {
+        return Ok(Some(auth.compiler_binding.profile_registration_id.clone()));
+    }
+    Ok(None)
+}
+
+async fn verify_pinned_version_self_consistent(
+    s: &mut Session,
+    ctx: &Context,
+    profile: &LoadedFrozenCompilerProfile,
+    host: &LoadedRegisteredFormalHost,
+) -> std::result::Result<Option<VerifiedRegistrationVersion>, RegistrationChainError> {
+    Box::pin(async move {
+        let profile_digest = fingerprint(profile).map_err(classify_chain_error)?;
+        let host_digest = fingerprint(host).map_err(classify_chain_error)?;
+        if profile.host_registration_id != host.id {
+            return Err(RegistrationChainError::Broken);
+        }
+        let ver_id = FormalRegistrationVersion::compute_id(
+            ctx.namespace(),
+            &profile.profile_id,
+            profile.version,
+        )
+        .map_err(classify_chain_error)?;
+        match s
+            .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &ver_id)
+            .await
+            .map_err(classify_chain_error)?
+        {
+            Some(ver_raw) => {
+                require_content_witness(s, ctx, "artifact", &ver_id, &ver_raw.0, Role::Admin)
+                    .await
+                    .map_err(classify_chain_error)?;
+                let ver =
+                    verify_stored_registration_version_body(s, ctx, &ver_id, &ver_raw.0).await?;
+                if ver.version_record.profile_id != profile.profile_id
+                    || ver.version_record.version != profile.version
+                    || ver.version_record.profile_registration_id != profile.id
+                    || ver.version_record.profile_registration_digest != profile_digest
+                    || ver.version_record.host_registration_id != host.id
+                    || ver.version_record.host_registration_digest != host_digest
+                {
+                    return Err(RegistrationChainError::Broken);
+                }
+                Ok(Some(ver))
+            }
+            None => {
+                if host.serving().is_some() {
+                    return Err(RegistrationChainError::Broken);
+                }
+                Ok(None)
+            }
+        }
+    })
+    .await
+}
+
+async fn load_pinned_profile_host_and_version(
+    s: &mut Session,
+    ctx: &Context,
+    profile_registration_id: &str,
+) -> Result<(
+    LoadedFrozenCompilerProfile,
+    LoadedRegisteredFormalHost,
+    Option<VerifiedRegistrationVersion>,
+)> {
+    Box::pin(async move {
+        let profile: LoadedFrozenCompilerProfile =
+            attested_read(s, ctx, "artifact", profile_registration_id, Role::Admin).await?;
+        profile.validate(ctx)?;
+        let host: LoadedRegisteredFormalHost = attested_read(
+            s,
+            ctx,
+            "artifact",
+            &profile.host_registration_id,
+            Role::Admin,
+        )
+        .await?;
+        host.validate(ctx)?;
+        let ver = match verify_pinned_version_self_consistent(s, ctx, &profile, &host).await {
+            Ok(ver) => ver,
+            Err(RegistrationChainError::Broken) => {
+                return Err(Error::Conflict(
+                    "registration version record is inconsistent or broken".into(),
+                ));
+            }
+            Err(RegistrationChainError::Other(err)) => return Err(err),
+        };
+        Ok((profile, host, ver))
+    })
+    .await
+}
+
+async fn verify_release_action_host_at_or_after(
+    s: &mut Session,
+    ctx: &Context,
+    pinned_profile: &LoadedFrozenCompilerProfile,
+    pinned_host: &LoadedRegisteredFormalHost,
+    pinned_ver: Option<&VerifiedRegistrationVersion>,
+    action_host_id: &str,
+) -> Result<LoadedRegisteredFormalHost> {
+    if action_host_id == pinned_host.id {
+        return Ok(pinned_host.clone());
+    }
+    let Some(pinned_ver) = pinned_ver else {
+        return Err(Error::Forbidden);
+    };
+    let mut prev_digest = pinned_ver.record_digest.clone();
+    let mut next_version = pinned_ver.version_record.version.checked_add(1);
+    let mut steps = 0usize;
+    while let Some(v) = next_version {
+        if steps >= 1_000 {
+            return Err(Error::Forbidden);
+        }
+        steps += 1;
+        let ver_id =
+            FormalRegistrationVersion::compute_id(ctx.namespace(), &pinned_profile.profile_id, v)?;
+        let Some(ver_raw) = s
+            .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &ver_id)
+            .await?
+        else {
+            break;
+        };
+        require_content_witness(s, ctx, "artifact", &ver_id, &ver_raw.0, Role::Admin).await?;
+        let ver = verify_stored_registration_version_body(s, ctx, &ver_id, &ver_raw.0)
+            .await
+            .map_err(|_| Error::Forbidden)?;
+        if ver.version_record.profile_id != pinned_profile.profile_id
+            || ver.version_record.version != v
+            || ver.version_record.previous_version_digest.as_deref() != Some(prev_digest.as_str())
+        {
+            return Err(Error::Forbidden);
+        }
+        if ver.version_record.host_registration_id == action_host_id {
+            return Ok(ver.host);
+        }
+        prev_digest = ver.record_digest;
+        next_version = v.checked_add(1);
+    }
+    Err(Error::Forbidden)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_release_principal_pinned<T: Serialize>(
+    s: &mut Session,
+    ctx: &Context,
+    release: &crate::release_store::PersistentRelease,
+    candidate_id: &str,
+    candidate_bundle_digest: &str,
+    candidate_profile_id: &str,
+    candidate_proposer_actor: &str,
+    candidate_body: &T,
+) -> Result<()> {
+    Box::pin(async {
+        let pinned_profile_id = if let Some(pinned) = load_candidate_pinned_profile_registration_id(
+            s,
+            ctx,
+            candidate_id,
+            candidate_bundle_digest,
+        )
+        .await?
+        {
+            pinned
+        } else {
+            let selection: ProfileSelection = attested_read(
+                s,
+                ctx,
+                "artifact",
+                &format!("formal-profile-{candidate_profile_id}"),
+                Role::Admin,
+            )
+            .await?;
+            selection.registration_id
+        };
+        let (pinned_profile, candidate_host, pinned_ver) =
+            load_pinned_profile_host_and_version(s, ctx, &pinned_profile_id).await?;
+        if pinned_profile.profile_id != candidate_profile_id
+            || pinned_profile.profile_id != release.profile_id
+        {
+            return Err(Error::Forbidden);
+        }
+        let candidate_set = principal_set(s, ctx, &candidate_host).await?;
+        let worker = require_principal_action(
+            s,
+            ctx,
+            &candidate_host,
+            "artifact",
+            candidate_id,
+            candidate_body,
+            Role::Worker,
+        )
+        .await?;
+        let admin_action_id = principal_action_id("release", &release.id, Role::Admin)?;
+        let admin_action_raw = s
+            .need::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &admin_action_id)
+            .await?
+            .0;
+        let admin_action: PrincipalAction = decode(admin_action_raw)?;
+        let release_host = verify_release_action_host_at_or_after(
+            s,
+            ctx,
+            &pinned_profile,
+            &candidate_host,
+            pinned_ver.as_ref(),
+            &admin_action.host_registration_id,
+        )
+        .await?;
+        let admin = require_principal_action(
+            s,
+            ctx,
+            &release_host,
+            "release",
+            &release.id,
+            release,
+            Role::Admin,
+        )
+        .await?;
+        if candidate_set.administrator.actor != release.approved_by
+            || worker.actor != candidate_proposer_actor
+            || worker.actor != release.proposer_actor
+            || admin.uid == worker.uid
+            || admin.principal == worker.principal
+        {
+            return Err(Error::Forbidden);
+        }
+        if release_host.id == candidate_host.id && admin.actor != release.approved_by {
+            return Err(Error::Forbidden);
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn require_release_body_authority(
+    s: &mut Session,
+    ctx: &Context,
+    id: &str,
+    body: &Value,
+) -> Result<()> {
+    let release: crate::release_store::PersistentRelease = decode(body.clone())?;
+    let Some(pinned_id) = load_release_pinned_profile_registration_id(s, ctx, &release).await?
+    else {
+        let host_id = host_id_for_profile(s, ctx, &release.profile_id).await?;
+        let host: LoadedRegisteredFormalHost =
+            attested_read(s, ctx, "artifact", &host_id, Role::Admin).await?;
+        let has_set = s
+            .get::<Value>(ctx, "artifact", &format!("formal-principals-{}", host.id))
+            .await?
+            .is_some();
+        if host.complete().is_some() || host.serving().is_some() || has_set {
+            require_principal_action(s, ctx, &host, "release", id, body, Role::Admin).await?;
+        }
+        return Ok(());
+    };
+    let (pinned_profile, pinned_host, pinned_ver) =
+        load_pinned_profile_host_and_version(s, ctx, &pinned_id).await?;
+    if pinned_profile.profile_id != release.profile_id {
+        return Err(Error::Forbidden);
+    }
+    let action_id = principal_action_id("release", id, Role::Admin)?;
+    if let Some(action_raw) = s
+        .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &action_id)
+        .await?
+        .map(|strict| strict.0)
+    {
+        let action: PrincipalAction = decode(action_raw)?;
+        let action_host = verify_release_action_host_at_or_after(
+            s,
+            ctx,
+            &pinned_profile,
+            &pinned_host,
+            pinned_ver.as_ref(),
+            &action.host_registration_id,
+        )
+        .await?;
+        require_principal_action(s, ctx, &action_host, "release", id, body, Role::Admin).await?;
+        return Ok(());
+    }
+    let has_set = s
+        .get::<Value>(
+            ctx,
+            "artifact",
+            &format!("formal-principals-{}", pinned_host.id),
+        )
+        .await?
+        .is_some();
+    if pinned_host.complete().is_some() || pinned_host.serving().is_some() || has_set {
+        require_principal_action(s, ctx, &pinned_host, "release", id, body, Role::Admin).await?;
+    }
+    Ok(())
+}
+
+async fn require_pointer_body_authority(
+    s: &mut Session,
+    ctx: &Context,
+    id: &str,
+    body: &Value,
+) -> Result<()> {
+    let pointer: crate::release_store::PersistentProfilePointer = decode(body.clone())?;
+    if let Some(active_rel_id) = &pointer.active_release_id
+        && let Some(active_rel) = s
+            .get::<crate::release_store::PersistentRelease>(ctx, "release", active_rel_id)
+            .await?
+        && let Some(pinned_id) =
+            load_release_pinned_profile_registration_id(s, ctx, &active_rel).await?
+    {
+        let (pinned_profile, pinned_host, pinned_ver) =
+            load_pinned_profile_host_and_version(s, ctx, &pinned_id).await?;
+        if pinned_profile.profile_id != pointer.profile_id {
+            return Err(Error::Forbidden);
+        }
+        let action_id = principal_action_id("pointer", id, Role::Admin)?;
+        if let Some(action_raw) = s
+            .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &action_id)
+            .await?
+            .map(|strict| strict.0)
+        {
+            let action: PrincipalAction = decode(action_raw)?;
+            let action_host = verify_release_action_host_at_or_after(
+                s,
+                ctx,
+                &pinned_profile,
+                &pinned_host,
+                pinned_ver.as_ref(),
+                &action.host_registration_id,
+            )
+            .await?;
+            require_principal_action(s, ctx, &action_host, "pointer", id, body, Role::Admin)
+                .await?;
+            return Ok(());
+        }
+        let has_set = s
+            .get::<Value>(
+                ctx,
+                "artifact",
+                &format!("formal-principals-{}", pinned_host.id),
+            )
+            .await?
+            .is_some();
+        if pinned_host.complete().is_some() || pinned_host.serving().is_some() || has_set {
+            require_principal_action(s, ctx, &pinned_host, "pointer", id, body, Role::Admin)
+                .await?;
+        }
+        return Ok(());
+    }
+    let host_id = host_id_for_profile(s, ctx, &pointer.profile_id).await?;
+    let host: LoadedRegisteredFormalHost =
+        attested_read(s, ctx, "artifact", &host_id, Role::Admin).await?;
+    let has_set = s
+        .get::<Value>(ctx, "artifact", &format!("formal-principals-{}", host.id))
+        .await?
+        .is_some();
+    if host.complete().is_some() || host.serving().is_some() || has_set {
+        require_principal_action(s, ctx, &host, "pointer", id, body, Role::Admin).await?;
+    }
+    Ok(())
+}
+
+async fn resolve_stage_request_pinned_profile_id(
+    s: &mut Session,
+    ctx: &Context,
+    request: &crate::release_store::CurrentStageBundleRequest,
+) -> Result<Option<String>> {
+    if let Some(pinned) = load_candidate_pinned_profile_registration_id(
+        s,
+        ctx,
+        &request.candidate_id,
+        &request.bundle.digest,
+    )
+    .await?
+    {
+        return Ok(Some(pinned));
+    }
+    if let Some(raw) = s
+        .get::<Value>(
+            ctx,
+            "artifact",
+            &format!("formal-bundle-{}", request.bundle.digest),
+        )
+        .await?
+        && let Some(pid) = raw
+            .get("binding")
+            .and_then(|b| b.get("profile_registration_id"))
+            .and_then(Value::as_str)
+    {
+        return Ok(Some(pid.to_owned()));
+    }
+    if digest(&request.bundle.parent_digest).is_ok()
+        && let Ok(ParentAuthority::EmptyRoot { id }) =
+            parent_selection(s, ctx, &request.bundle.parent_digest).await
+        && let Ok(root) =
+            attested_read::<EmptyRootAuthorization>(s, ctx, "artifact", &id, Role::Admin).await
+    {
+        return Ok(Some(root.profile_registration_id));
+    }
+    if let Ok(LatestRegistrationState::Versioned(latest)) =
+        load_latest_registration_state(s, ctx, &request.bundle.profile_id).await
+        && latest.profile.baseline_digest()? != request.bundle.baseline_digest
+        && let Ok(chain) = walk_registration_chain_from_latest(s, ctx, *latest).await
+        && let Some(older) = chain.into_iter().skip(1).find(|entry| {
+            entry
+                .profile
+                .baseline_digest()
+                .is_ok_and(|d| d == request.bundle.baseline_digest)
+        })
+    {
+        return Ok(Some(older.version_record.profile_registration_id));
+    }
+    Ok(None)
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -9306,14 +10266,7 @@ pub async fn verify_issued_authority(
         Role::Admin,
     )
     .await?;
-    let selection: ProfileSelection = attested_read(
-        s,
-        ctx,
-        "artifact",
-        &format!("formal-profile-{}", profile.profile_id),
-        Role::Admin,
-    )
-    .await?;
+    profile.validate(ctx)?;
     let host: LoadedRegisteredFormalHost = attested_read(
         s,
         ctx,
@@ -9322,6 +10275,15 @@ pub async fn verify_issued_authority(
         Role::Admin,
     )
     .await?;
+    host.validate(ctx)?;
+    if let Err(err) = verify_pinned_version_self_consistent(s, ctx, &profile, &host).await {
+        return Err(match err {
+            RegistrationChainError::Broken => {
+                Error::Conflict("registration version record is inconsistent or broken".into())
+            }
+            RegistrationChainError::Other(e) => e,
+        });
+    }
     let set = verify_candidate_principals(s, ctx, &host.id, candidate, &control).await?;
     let report_storage_id =
         crate::streaming_evaluator::storage_id("formal_evaluation_v2", report_id)?;
@@ -9341,8 +10303,7 @@ pub async fn verify_issued_authority(
     {
         return Err(Error::Forbidden);
     }
-    if selection.registration_id != profile.id
-        || fingerprint(&profile)? != record.compiler_binding.profile_digest
+    if fingerprint(&profile)? != record.compiler_binding.profile_digest
         || profile.host_registration_id != host.id
         || cost.profile_registration_id != profile.id
         || cost.ticket_id != ticket.id
@@ -12186,10 +13147,40 @@ pub(crate) async fn resolve_current_compiler_inputs_inner(
         {
             return Err(Error::Conflict("P strategy body substitution".into()));
         }
+        let profile_host: LoadedRegisteredFormalHost = crate::boxed(|| {
+            attested_read(
+                s,
+                ctx,
+                "artifact",
+                &profile.host_registration_id,
+                Role::Admin,
+            )
+        })
+        .await?;
+        let pinned_ver = match crate::boxed(|| {
+            verify_pinned_version_self_consistent(s, ctx, &profile, &profile_host)
+        })
+        .await
+        {
+            Ok(ver) => ver,
+            Err(RegistrationChainError::Broken) => {
+                return Err(Error::Conflict(
+                    "registration version record is inconsistent or broken".into(),
+                ));
+            }
+            Err(RegistrationChainError::Other(err)) => return Err(err),
+        };
+        let profile_anchor_root = match pinned_ver {
+            // Pin the immutable registration version record for versioned profiles so
+            // historical closures remain valid after newer profile versions are appended
+            // (plan2:UV-38). Pre-mechanism Phase 1 profiles keep their selection root.
+            Some(ver) => ("artifact".into(), ver.version_record.id),
+            None => ("artifact".into(), selection.id),
+        };
         let mut roots = vec![
             parent_root,
             ("artifact".into(), profile.id.clone()),
-            ("artifact".into(), selection.id),
+            profile_anchor_root,
             (
                 "formal_parent".into(),
                 request.profile.parent_digest.clone(),
@@ -12738,46 +13729,17 @@ pub(crate) async fn verify_current_release_principal(
     release: &crate::release_store::PersistentRelease,
     candidate: &crate::release_store::CurrentReleaseCandidateRecord,
 ) -> Result<()> {
-    let selection: ProfileSelection = attested_read(
+    verify_release_principal_pinned(
         s,
         ctx,
-        "artifact",
-        &format!("formal-profile-{}", candidate.profile_id),
-        Role::Admin,
-    )
-    .await?;
-    let profile: LoadedFrozenCompilerProfile =
-        attested_read(s, ctx, "artifact", &selection.registration_id, Role::Admin).await?;
-    let host: LoadedRegisteredFormalHost = attested_read(
-        s,
-        ctx,
-        "artifact",
-        &profile.host_registration_id,
-        Role::Admin,
-    )
-    .await?;
-    let admin =
-        require_principal_action(s, ctx, &host, "release", &release.id, release, Role::Admin)
-            .await?;
-    let worker = require_principal_action(
-        s,
-        ctx,
-        &host,
-        "artifact",
+        release,
         &candidate.id,
+        &candidate.bundle_digest,
+        &candidate.profile_id,
+        &candidate.proposer_actor,
         candidate,
-        Role::Worker,
     )
-    .await?;
-    if admin.actor != release.approved_by
-        || worker.actor != candidate.proposer_actor
-        || worker.actor != release.proposer_actor
-        || admin.uid == worker.uid
-        || admin.principal == worker.principal
-    {
-        return Err(Error::Forbidden);
-    }
-    Ok(())
+    .await
 }
 pub(crate) async fn verify_read_candidate_principals(
     s: &mut Session,
@@ -13153,14 +14115,7 @@ pub async fn verify_read_issued_authority(
         Role::Admin,
     )
     .await?;
-    let selection: ProfileSelection = attested_read(
-        s,
-        ctx,
-        "artifact",
-        &format!("formal-profile-{}", profile.profile_id),
-        Role::Admin,
-    )
-    .await?;
+    profile.validate(ctx)?;
     let host: LoadedRegisteredFormalHost = attested_read(
         s,
         ctx,
@@ -13169,6 +14124,15 @@ pub async fn verify_read_issued_authority(
         Role::Admin,
     )
     .await?;
+    host.validate(ctx)?;
+    if let Err(err) = verify_pinned_version_self_consistent(s, ctx, &profile, &host).await {
+        return Err(match err {
+            RegistrationChainError::Broken => {
+                Error::Conflict("registration version record is inconsistent or broken".into())
+            }
+            RegistrationChainError::Other(e) => e,
+        });
+    }
     let set = verify_read_candidate_principals(s, ctx, &host.id, candidate, &control).await?;
     let report_storage_id =
         crate::streaming_evaluator::storage_id("formal_evaluation_v2", report_id)?;
@@ -13188,8 +14152,7 @@ pub async fn verify_read_issued_authority(
     {
         return Err(Error::Forbidden);
     }
-    if selection.registration_id != profile.id
-        || fingerprint(&profile)? != record.compiler_binding.profile_digest
+    if fingerprint(&profile)? != record.compiler_binding.profile_digest
         || profile.host_registration_id != host.id
         || cost.profile_registration_id != profile.id
         || cost.ticket_id != ticket.id
@@ -13688,46 +14651,17 @@ pub(crate) async fn verify_read_release_principal(
     release: &crate::release_store::PersistentRelease,
     candidate: &crate::release_store::ReadCandidate,
 ) -> Result<()> {
-    let selection: ProfileSelection = attested_read(
+    verify_release_principal_pinned(
         s,
         ctx,
-        "artifact",
-        &format!("formal-profile-{}", candidate.profile_id),
-        Role::Admin,
-    )
-    .await?;
-    let profile: LoadedFrozenCompilerProfile =
-        attested_read(s, ctx, "artifact", &selection.registration_id, Role::Admin).await?;
-    let host: LoadedRegisteredFormalHost = attested_read(
-        s,
-        ctx,
-        "artifact",
-        &profile.host_registration_id,
-        Role::Admin,
-    )
-    .await?;
-    let admin =
-        require_principal_action(s, ctx, &host, "release", &release.id, release, Role::Admin)
-            .await?;
-    let worker = require_principal_action(
-        s,
-        ctx,
-        &host,
-        "artifact",
+        release,
         &candidate.id,
+        &candidate.bundle_digest,
+        &candidate.profile_id,
+        &candidate.proposer_actor,
         candidate,
-        Role::Worker,
     )
-    .await?;
-    if admin.actor != release.approved_by
-        || worker.actor != candidate.proposer_actor
-        || worker.actor != release.proposer_actor
-        || admin.uid == worker.uid
-        || admin.principal == worker.principal
-    {
-        return Err(Error::Forbidden);
-    }
-    Ok(())
+    .await
 }
 const PROVIDER_SOURCE_SCHEMA: &str = "rsia.registered_external_provider.v3";
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14101,17 +15035,70 @@ async fn require_provider_v3_registered_source(
 
 /// Ticket issue and execution start spend holdout exposure for the providers in
 /// the candidate's closure, so each source-bound one must belong to the running
-/// build.
+/// build and the evaluated candidate must pin the latest profile registration
+/// version (plan2:UV-38).
 pub(crate) async fn require_current_provider_sources(
     s: &mut Session,
     ctx: &Context,
     nodes: &[crate::streaming_evaluator::FormalDependencyNode],
 ) -> Result<()> {
+    let mut ancestor_candidate_ids = BTreeSet::new();
+    for node in nodes {
+        if node.kind == "release" && node.schema_version == "rsia.persistent_release.v1" {
+            let release: crate::release_store::PersistentRelease =
+                s.need(ctx, "release", &node.id).await?;
+            ancestor_candidate_ids.insert(release.candidate_id);
+        }
+    }
     for node in nodes {
         if node.kind == "artifact" && node.schema_version == PROVIDER_SOURCE_SCHEMA {
             let provider: RegisteredExternalProviderV3 =
                 attested_read(s, ctx, "artifact", &node.id, Role::Admin).await?;
             provider.require_current_source(ctx)?;
+        }
+        if node.kind == "artifact"
+            && matches!(
+                node.schema_version.as_str(),
+                crate::release_store::STORED_BINDING_SCHEMA_V2
+                    | "rsia.persisted_compiler_binding.v1"
+            )
+        {
+            let raw = s
+                .need::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &node.id)
+                .await?
+                .0;
+            let (candidate_id, pinned_profile_id) = if node.schema_version
+                == crate::release_store::STORED_BINDING_SCHEMA_V2
+            {
+                let record: crate::release_store::CurrentPersistedCompilerBinding = decode(raw)?;
+                (record.candidate_id, record.binding.profile_registration_id)
+            } else {
+                let record: crate::release_store::PersistedCompilerBinding = decode(raw)?;
+                (record.candidate_id, record.binding.profile_registration_id)
+            };
+            if !ancestor_candidate_ids.contains(&candidate_id) {
+                let pinned_profile: LoadedFrozenCompilerProfile =
+                    attested_read(s, ctx, "artifact", &pinned_profile_id, Role::Admin).await?;
+                match load_latest_registration_state(s, ctx, &pinned_profile.profile_id).await {
+                    Ok(LatestRegistrationState::Versioned(latest)) => {
+                        if latest.version_record.profile_registration_id != pinned_profile_id {
+                            return Err(Error::Conflict("formal_registration_stale".into()));
+                        }
+                    }
+                    Ok(LatestRegistrationState::PreMechanism { profile, .. }) => {
+                        if profile.id != pinned_profile_id {
+                            return Err(Error::Conflict("formal_registration_stale".into()));
+                        }
+                    }
+                    Ok(LatestRegistrationState::Empty) => {
+                        return Err(Error::Conflict("formal_registration_stale".into()));
+                    }
+                    Err(RegistrationChainError::Broken) => {
+                        return Err(Error::Conflict("registration_chain_broken".into()));
+                    }
+                    Err(RegistrationChainError::Other(err)) => return Err(err),
+                }
+            }
         }
     }
     Ok(())
@@ -25734,6 +26721,2460 @@ mod registration_version_chain_freeze_tests {
             store.verify_audit(&admin_ctx).await.unwrap(),
             audit_before_cap
         );
+
+        store.close().await;
+        println!("{DONE}");
+    }
+}
+
+#[cfg(test)]
+mod registration_version_new_facts_rollback_read_tests {
+    use super::*;
+    use evo_core::contract::{
+        HostCapabilities, ImproverPatch, PatchOp, Profile, SkillPatch, SkillSnapshot,
+        SystemSnapshotV3,
+    };
+    use evo_core::evaluation::{
+        ExperimentPlan, FixedOptimizerArm, FixedOptimizerSpec, FormalExperimentPlanV41,
+        FormalStatisticalUnit, Money, OptimizationBudgetPlan, OptimizerComparisonContract,
+        ProfileKind, RootStageBudgetPlanV1,
+    };
+    use evo_core::evidence::{ExecutionAttestation, Purpose, TaskOrigin};
+    use evo_core::holdout::{
+        AnchorCoverageMatrix, CriticalCapabilityCoverage, FrozenCandidatePair, HoldoutManifest,
+        SequentialMode,
+    };
+    use evo_core::optimization::{OptimizationTrace, TraceOutcome};
+    use evo_core::sequential::{AlphaAllocation, FormalClaimKind, ResearchFamilyAlphaPlan};
+    use evo_core::{Context, Error, Role, Strategy, fingerprint, hash};
+    use evo_storage::budget::{
+        BudgetArtifact, BudgetCallFence, BudgetCallReservation, BudgetExecutionProvenance,
+        BudgetStage, ModelCallSettlementEvidence, RootBudgetAuthorization,
+        RootStagePlanBindRequest, UsageCharge,
+    };
+    use evo_storage::{Session, Store};
+    use serde_json::{Value, json};
+
+    fn decode_framed_wire(raw: &[u8]) -> Value {
+        assert!(raw.len() >= 4, "short framed response");
+        let len = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        assert_eq!(raw.len(), 4 + len);
+        serde_json::from_slice(&raw[4..]).unwrap()
+    }
+
+    async fn exchange_frame(
+        service: &PrincipalAuthorityService,
+        store: &Store,
+        peer: crate::executor::ObservedPeerIdentity,
+        req_bytes: &[u8],
+    ) -> (Result<Value>, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (server, mut client) = tokio::net::UnixStream::pair().unwrap();
+        let serve = async move {
+            let mut server = server;
+            service
+                .serve_connection_with_peer(store, &mut server, peer)
+                .await
+        };
+        let write_and_read = async {
+            client
+                .write_u32(u32::try_from(req_bytes.len()).unwrap())
+                .await
+                .unwrap();
+            client.write_all(req_bytes).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            resp
+        };
+        tokio::join!(serve, write_and_read)
+    }
+
+    async fn put_serving_audit(
+        s: &mut Session,
+        namespace: &str,
+        serving_actor: &str,
+        kind: &str,
+        id: &str,
+        body: &Value,
+    ) {
+        let serving_ctx = Context::new(namespace, serving_actor, Role::Worker).unwrap();
+        let (op, ent) = serving_content_witness_coords(namespace, kind, id, body).unwrap();
+        s.audit(&serving_ctx, &op, &ent).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn registration_version_new_facts_rollback_and_pinned_read_paths() {
+        const CHILD: &str = "RSIA_REGVER_NEW_FACTS_ROLLBACK_CHILD";
+        const SERVING_KEY_A: &str = "RSIA_REGVER_NF_SERVING_KEY_A";
+        const SERVING_SECRET_A: &str = "serving-secret-regver-nf-version-a-32bytes";
+        const SERVING_KEY_B: &str = "RSIA_REGVER_NF_SERVING_KEY_B";
+        const SERVING_SECRET_B: &str = "serving-secret-regver-nf-version-b-32bytes";
+        const DONE: &str = "REGVER-NEW-FACTS-ROLLBACK-READ-COMPLETE";
+
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::registration_version_new_facts_rollback_read_tests::registration_version_new_facts_rollback_and_pinned_read_paths",
+                    "--nocapture",
+                ])
+                .current_dir(dir.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY_A, SERVING_SECRET_A)
+                .env(SERVING_KEY_B, SERVING_SECRET_B)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains(DONE));
+            return;
+        }
+
+        let (left, _right) = tokio::net::UnixStream::pair().unwrap();
+        let self_uid = crate::executor::observe_kernel_peer(&left).unwrap().uid();
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let exe_digest = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+
+        let admin_secret = "admin-secret-regver-nf-32-bytes-0001";
+        let worker_secret = "worker-secret-regver-nf-32-bytes-0001";
+        let grader_secret = "grader-secret-regver-nf-32-bytes-0001";
+        let host_secret = "host-secret-regver-nf-32-bytes-0001";
+        let mandatory_context = "mandatory context for regver lifecycle test";
+        let mandatory_context_digest = hash(mandatory_context.as_bytes());
+        let profile_id = "prof-nf-chain-1";
+
+        let make_v3_env = |suffix: &str,
+                           serving_key: &str,
+                           serving_secret: &str,
+                           host_version: &str,
+                           meter_id: &str| {
+            let principal = |uid: u32, actor: &str, secret: &str| RegisteredPrincipal {
+                uid,
+                actor: actor.into(),
+                principal: hash(secret.as_bytes()),
+                credential_digest: hash(secret.as_bytes()),
+            };
+            let serving = ServingPrincipal {
+                actor: format!("serving-{suffix}"),
+                uid: self_uid,
+                principal: hash(serving_secret.as_bytes()),
+                code_digest: exe_digest.clone(),
+                workspace: cwd_str.clone(),
+                credential_environment_key: serving_key.into(),
+            };
+            let mut set = RegisteredPrincipalSet {
+                id: String::new(),
+                schema_version: PRINCIPALS_SCHEMA.into(),
+                namespace: "n".into(),
+                host_registration_id: String::new(),
+                version: 1,
+                host: RegisteredPrincipal {
+                    uid: self_uid + 10,
+                    actor: "host-actor".into(),
+                    principal: hash(format!("provider-secret-nf-{suffix}-32-bytes-min").as_bytes()),
+                    credential_digest: hash(host_secret.as_bytes()),
+                },
+                grader: principal(self_uid + 11, "grader-actor", grader_secret),
+                administrator: principal(self_uid + 12, "admin-actor", admin_secret),
+                worker: principal(self_uid, "worker-actor", worker_secret),
+            };
+            let snapshot = SystemSnapshotV3 {
+                schema_version: "rsia.system_snapshot.v3".into(),
+                profile_id: profile_id.into(),
+                host_id: "host-nf".into(),
+                host_version: host_version.into(),
+                model_id: "model-v3".into(),
+                tools: vec![],
+                mandatory_context_digest: mandatory_context_digest.clone(),
+                tool_source: evo_core::contract::ToolSourceV1 {
+                    schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+                    domain: "registered_chat_wire_v1_adapter".into(),
+                    producer_id: "evo-engine.RegisteredExternalTransport".into(),
+                    producer_version: "rsia.chat_wire_v1.native_tool_contract.v1".into(),
+                    definitions: vec![],
+                },
+            };
+            let caps = HostCapabilities {
+                available: Default::default(),
+                granted: Default::default(),
+            };
+            let mut host = RegisteredFormalHostV3 {
+                id: String::new(),
+                schema_version: HOST_SCHEMA_V3.into(),
+                namespace: "n".into(),
+                host_id: snapshot.host_id.clone(),
+                host_version: snapshot.host_version.clone(),
+                code_digest: hash(format!("host-code-{suffix}").as_bytes()),
+                grader_code_digest: hash(format!("grader-code-{suffix}").as_bytes()),
+                host_uid: set.host.uid,
+                grader_uid: set.grader.uid,
+                administrator_uid: set.administrator.uid,
+                host_workspace: "/opt/rsia/host".into(),
+                grader_workspace: "/opt/rsia/grader".into(),
+                grader_credential_environment_key: "RSIA_GRADER_KEY".into(),
+                host_principal: set.host.principal.clone(),
+                grader_principal: set.grader.principal.clone(),
+                administrator_principal: set.administrator.principal.clone(),
+                worker_principal: set.worker.principal.clone(),
+                credential_binding_digest: hash(b"placeholder"),
+                isolated_workspace_digest: hash(b"host-ws"),
+                grader_workspace_digest: hash(b"grader-ws"),
+                snapshot,
+                capabilities: caps,
+                host_surface_digest: hash(b"surface"),
+                adapter_digest: hash(b"adapter"),
+                authorized_by: set.administrator.actor.clone(),
+                serving_principal: serving,
+            };
+            host.credential_binding_digest = set.credential_binding_digest_v2().unwrap();
+            host.id = host.recompute_id().unwrap();
+            set.host_registration_id = host.id.clone();
+            set.id = format!("formal-principals-{}", host.id);
+            let loaded: LoadedRegisteredFormalHost =
+                serde_json::from_value(serde_json::to_value(&host).unwrap()).unwrap();
+            let provider =
+                RegisteredExternalProviderV3::from_configuration(RegisteredExternalProviderV2 {
+                    id: format!("prov-nf-{suffix}"),
+                    schema_version: PROVIDER_CURRENT_SCHEMA.into(),
+                    namespace: "n".into(),
+                    host_registration_id: host.id.clone(),
+                    endpoint: "https://provider.invalid/v1/chat/completions".into(),
+                    provider_model: "model-v3".into(),
+                    model_digest: hash(b"unused"),
+                    transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
+                    credential_environment_key: "RSIA_PROVIDER_KEY".into(),
+                    credential_principal: host.host_principal.clone(),
+                    currency: "USD".into(),
+                    pricing_version: "pricing-v1".into(),
+                    input_micros_per_million_tokens: 1_000,
+                    output_micros_per_million_tokens: 2_000,
+                    max_output_tokens: 128,
+                    authorized_by: set.administrator.actor.clone(),
+                    service_category: ExternalServiceCategory::Model,
+                    protocol_id:
+                        evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+                    sampling_profile:
+                        evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+                    sampling_digest: evo_core::model_protocol::sampling_digest_v1(
+                        evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+                        evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+                    )
+                    .unwrap(),
+                    request_timeout_seconds: 30,
+                })
+                .unwrap();
+            let meter = RegisteredResourceInstrumentation {
+                id: meter_id.into(),
+                schema_version: METER_SCHEMA.into(),
+                namespace: "n".into(),
+                host_registration_id: host.id.clone(),
+                endpoint: "https://meter.invalid/v1/measure".into(),
+                credential_environment_key: "RSIA_METER_KEY".into(),
+                credential_principal: host.host_principal.clone(),
+                instrumentation_code_digest: hash(format!("meter-code-{suffix}").as_bytes()),
+                authorized_by: set.administrator.actor.clone(),
+            };
+            (host, set, loaded, provider, meter)
+        };
+
+        let store = Store::open(&cwd.join("regver_new_facts.sqlite3"))
+            .await
+            .unwrap();
+        let (host_a, set_a, loaded_a, prov_a, meter_a) =
+            make_v3_env("a", SERVING_KEY_A, SERVING_SECRET_A, "1.0.0", "meter-nf-a");
+        let (host_b, set_b, loaded_b, prov_b, meter_b) =
+            make_v3_env("b", SERVING_KEY_B, SERVING_SECRET_B, "2.0.0", "meter-nf-b");
+
+        let admin_ctx = Context::new("n", &set_a.administrator.actor, Role::Admin).unwrap();
+        let worker_ctx = Context::new("n", &set_a.worker.actor, Role::Worker).unwrap();
+        let grader_ctx = Context::new("n", &set_a.grader.actor, Role::Evaluator).unwrap();
+        let host_ctx = Context::new("n", &set_a.host.actor, Role::Host).unwrap();
+
+        let admin_peer = crate::executor::ObservedPeerIdentity::for_test(
+            set_a.administrator.uid,
+            100,
+            Some(9201),
+        );
+        let worker_peer =
+            crate::executor::ObservedPeerIdentity::for_test(set_a.worker.uid, 100, Some(9202));
+        let host_peer =
+            crate::executor::ObservedPeerIdentity::for_test(set_a.host.uid, 100, Some(9204));
+        let grader_peer =
+            crate::executor::ObservedPeerIdentity::for_test(set_a.grader.uid, 100, Some(9203));
+
+        // Seed development source trace & initial watermark for candidates.
+        let src_id = "run-nf-source-1";
+        let src_body = "trusted development body for regver nf test".to_string();
+        let src_auth = crate::evidence::StoredTraceAuthority {
+            schema_version: "rsia.optimization.source.v1".into(),
+            record: crate::evidence::StoredRunRecord {
+                id: src_id.into(),
+                body: src_body.as_bytes().to_vec(),
+                parent_family: "family-nf".into(),
+                task_origin: TaskOrigin::TrustedRun,
+                execution_attestation: ExecutionAttestation::TrustedHost,
+                purpose: Purpose::Development,
+            },
+            trace: OptimizationTrace {
+                run_id: src_id.into(),
+                parent_family: "family-nf".into(),
+                source_digest: hash(src_body.as_bytes()),
+                purpose: Purpose::Development,
+                outcome: TraceOutcome::Success,
+                diagnosis: None,
+                excerpt: src_body.clone(),
+                seed: 1,
+            },
+            excerpt_start: 0,
+            excerpt_end: src_body.len(),
+        };
+        crate::evidence::store_trace_authority(&store, &host_ctx, &src_auth)
+            .await
+            .unwrap();
+        let watermark_seq = {
+            let mut s = store.session().await.unwrap();
+            let wm = s
+                .bump_watermark(&host_ctx, &hash(b"nf-initial-wm"))
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            u64::try_from(wm).unwrap()
+        };
+
+        // Helper to seed V3 host + provider + meter.
+        let seed_v3_env = |store: &Store,
+                           host: &RegisteredFormalHostV3,
+                           set: &RegisteredPrincipalSet,
+                           loaded: &LoadedRegisteredFormalHost,
+                           prov: &RegisteredExternalProviderV3,
+                           meter: &RegisteredResourceInstrumentation| {
+            let store = store.clone();
+            let host = host.clone();
+            let set = set.clone();
+            let loaded = loaded.clone();
+            let prov = prov.clone();
+            let meter = meter.clone();
+            let admin_ctx = admin_ctx.clone();
+            let exe_digest = exe_digest.clone();
+            let cwd_str = cwd_str.clone();
+            async move {
+                let serving_ctx =
+                    Context::new(&host.namespace, &host.serving_principal.actor, Role::Worker)
+                        .unwrap();
+                let obs = PrincipalSetObservationV2 {
+                    id: set.id.clone(),
+                    schema_version: PRINCIPAL_SET_OBSERVATION_SCHEMA_V2.into(),
+                    namespace: host.namespace.clone(),
+                    host_digest: fingerprint(&loaded).unwrap(),
+                    principals: set.clone(),
+                    serving_pid: std::process::id(),
+                    serving_uid: self_uid,
+                    serving_executable_digest: exe_digest.clone(),
+                    serving_workspace: cwd_str.clone(),
+                };
+                let mut s = store.session().await.unwrap();
+                immutable(&mut s, &admin_ctx, "artifact", &loaded.id, &loaded)
+                    .await
+                    .unwrap();
+                write_content_witness(&mut s, &admin_ctx, "artifact", &loaded.id, &loaded)
+                    .await
+                    .unwrap();
+                immutable(&mut s, &serving_ctx, "artifact", &obs.id, &obs)
+                    .await
+                    .unwrap();
+                write_content_witness(&mut s, &admin_ctx, "artifact", &obs.id, &obs)
+                    .await
+                    .unwrap();
+                put_serving_audit(
+                    &mut s,
+                    serving_ctx.namespace(),
+                    serving_ctx.actor(),
+                    "artifact",
+                    &obs.id,
+                    &serde_json::to_value(&obs).unwrap(),
+                )
+                .await;
+                let put_admin_act =
+                    |subject_id: &str, subject_digest: String, op: &str, req_d: String| {
+                        PrincipalAction {
+                            id: principal_action_id("artifact", subject_id, Role::Admin).unwrap(),
+                            schema_version: PRINCIPAL_ACTION_SCHEMA.into(),
+                            namespace: host.namespace.clone(),
+                            host_registration_id: loaded.id.clone(),
+                            host_digest: fingerprint(&loaded).unwrap(),
+                            principal_set_digest: set.binding_digest().unwrap(),
+                            role: Role::Admin,
+                            actor: set.administrator.actor.clone(),
+                            uid: set.administrator.uid,
+                            principal: set.administrator.principal.clone(),
+                            credential_digest: set.administrator.credential_digest.clone(),
+                            subject_kind: "artifact".into(),
+                            subject_id: subject_id.into(),
+                            subject_content_digest: subject_digest,
+                            operation: op.into(),
+                            authenticated_request_digest: req_d,
+                            peer_uid: set.administrator.uid,
+                            peer_gid: Some(100),
+                            peer_pid: Some(9210),
+                            authority_pid: std::process::id(),
+                            authority_uid: self_uid,
+                            authority_executable_digest: exe_digest.clone(),
+                        }
+                    };
+                for (id, body_val, act) in [
+                    (
+                        loaded.id.clone(),
+                        serde_json::to_value(&loaded).unwrap(),
+                        put_admin_act(
+                            &loaded.id,
+                            content_digest(&loaded).unwrap(),
+                            "bootstrap",
+                            FormalOperatorCommand::Bootstrap
+                                .authentication_digest()
+                                .unwrap(),
+                        ),
+                    ),
+                    (
+                        prov.id.clone(),
+                        serde_json::to_value(&prov).unwrap(),
+                        put_admin_act(
+                            &prov.id,
+                            content_digest(&prov).unwrap(),
+                            "register_provider",
+                            provider_v3_command_digest(&prov).unwrap(),
+                        ),
+                    ),
+                    (
+                        meter.id.clone(),
+                        serde_json::to_value(&meter).unwrap(),
+                        put_admin_act(
+                            &meter.id,
+                            content_digest(&meter).unwrap(),
+                            "register_meter",
+                            FormalOperatorCommand::RegisterMeter {
+                                meter: Box::new(meter.clone()),
+                            }
+                            .authentication_digest()
+                            .unwrap(),
+                        ),
+                    ),
+                ] {
+                    if id != loaded.id {
+                        immutable(&mut s, &admin_ctx, "artifact", &id, &body_val)
+                            .await
+                            .unwrap();
+                        write_content_witness(&mut s, &admin_ctx, "artifact", &id, &body_val)
+                            .await
+                            .unwrap();
+                        s.put_edge(&admin_ctx, "artifact", &id, "artifact", &loaded.id)
+                            .await
+                            .unwrap();
+                    }
+                    immutable(&mut s, &serving_ctx, "artifact", &act.id, &act)
+                        .await
+                        .unwrap();
+                    put_serving_audit(
+                        &mut s,
+                        serving_ctx.namespace(),
+                        serving_ctx.actor(),
+                        "artifact",
+                        &act.id,
+                        &serde_json::to_value(&act).unwrap(),
+                    )
+                    .await;
+                    s.put_edge(&serving_ctx, "artifact", &act.id, "artifact", &set.id)
+                        .await
+                        .unwrap();
+                    s.put_edge(&serving_ctx, "artifact", &id, "artifact", &act.id)
+                        .await
+                        .unwrap();
+                }
+                s.commit().await.unwrap();
+            }
+        };
+
+        seed_v3_env(&store, &host_a, &set_a, &loaded_a, &prov_a, &meter_a).await;
+        seed_v3_env(&store, &host_b, &set_b, &loaded_b, &prov_b, &meter_b).await;
+
+        let service_a = std::sync::Arc::new(
+            PrincipalAuthorityService::new(loaded_a.clone(), set_a.clone()).unwrap(),
+        );
+        let service_b = std::sync::Arc::new(
+            PrincipalAuthorityService::new(loaded_b.clone(), set_b.clone()).unwrap(),
+        );
+
+        let make_profile = |version: u64,
+                            host: &RegisteredFormalHostV3,
+                            prov: &RegisteredExternalProviderV3,
+                            meter: &RegisteredResourceInstrumentation| {
+            let mut p = FrozenCompilerProfileV2 {
+                id: String::new(),
+                schema_version: PROFILE_SCHEMA_V2.into(),
+                namespace: "n".into(),
+                profile_id: profile_id.into(),
+                version,
+                host_registration_id: host.id.clone(),
+                provider_registration_id: prov.id.clone(),
+                resource_instrumentation_id: Some(meter.id.clone()),
+                system_snapshot: host.snapshot.clone(),
+                capabilities: host.capabilities.clone(),
+                environment_digest: host
+                    .snapshot
+                    .environment_digest(&host.capabilities)
+                    .unwrap(),
+                baseline_skill: SkillSnapshot::empty(),
+                baseline_strategy: Strategy::default(),
+                dependencies: vec![],
+                purpose: Purpose::Development,
+                application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+                authorized_by: set_a.administrator.actor.clone(),
+            };
+            p.id = p.recompute_id().unwrap();
+            p
+        };
+
+        let make_empty_root = |id: &str, p: &FrozenCompilerProfileV2| {
+            let loaded_p: LoadedFrozenCompilerProfile =
+                serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap();
+            EmptyRootAuthorization {
+                id: id.into(),
+                schema_version: ROOT_SCHEMA.into(),
+                namespace: p.namespace.clone(),
+                profile_registration_id: p.id.clone(),
+                profile_digest: fingerprint(&loaded_p).unwrap(),
+                host_registration_id: p.host_registration_id.clone(),
+                skill: p.baseline_skill.clone(),
+                strategy: empty_root_strategy(),
+                authorized_by: p.authorized_by.clone(),
+            }
+        };
+
+        // Step 1: FreezeProfile(v1) + EmptyRoot(v1) on host_a.
+        let prof_v1 = make_profile(1, &host_a, &prov_a, &meter_a);
+        let root_v1 = make_empty_root("empty-root-nf-v1", &prof_v1);
+        for cmd in [
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(prof_v1.clone()),
+            },
+            FormalOperatorCommand::EmptyRoot {
+                root: Box::new(root_v1.clone()),
+            },
+        ] {
+            let env_bytes =
+                serde_json::to_vec(&json!({"credential": admin_secret, "command": cmd})).unwrap();
+            let (res, _) = exchange_frame(&service_a, &store, admin_peer.clone(), &env_bytes).await;
+            res.unwrap();
+        }
+
+        let compile_via_current_inputs =
+            |store: &Store,
+             p: &FrozenCompilerProfileV2,
+             root: &EmptyRootAuthorization,
+             skill_patch: SkillPatch,
+             improver_patch: ImproverPatch| {
+                let store = store.clone();
+                let worker_ctx = worker_ctx.clone();
+                let req = CompilerInputRequest {
+                    profile: Profile {
+                        id: p.profile_id.clone(),
+                        evolution_enabled: true,
+                        parent_digest: root.digest().unwrap(),
+                        baseline_digest: p.baseline_digest().unwrap(),
+                    },
+                    search_parent: root.skill.clone(),
+                    baseline: p.baseline_skill.clone(),
+                    search_parent_strategy: root.strategy.clone(),
+                    expected_parent_strategy_digest: Some(fingerprint(&root.strategy).unwrap()),
+                    baseline_strategy: p.baseline_strategy.clone(),
+                    capabilities: p.capabilities.clone(),
+                    environment_digest: p.environment_digest.clone(),
+                    purpose: Purpose::Development,
+                    revoke_watermark: watermark_seq,
+                };
+                async move {
+                    let mut s = store.session().await.unwrap();
+                    let verified = resolve_current_compiler_inputs(&mut s, &worker_ctx, &req)
+                        .await
+                        .unwrap();
+                    let bundle = verified.compile(&skill_patch, &improver_patch).unwrap();
+                    s.commit().await.unwrap();
+                    bundle
+                }
+            };
+
+        let make_stage_req =
+            |cand_id: &str, bundle: evo_core::contract::ResolvedBundleV3, env_digest: &str| {
+                crate::release_store::CurrentStageBundleRequest {
+                    candidate_id: cand_id.into(),
+                    bundle,
+                    environment_digest: env_digest.into(),
+                    revoke_watermark: watermark_seq,
+                    sources: vec![crate::release_store::TypedSourceRef {
+                        kind: "run".into(),
+                        id: src_id.into(),
+                        content_digest: src_auth.trace.source_digest.clone(),
+                    }],
+                    proposer_actor: set_a.worker.actor.clone(),
+                }
+            };
+
+        let make_control =
+            |control_id: &str, attempt_id: &str, billing_scope: &str, family_id: &str| {
+                let money = || Money {
+                    currency: "USD".into(),
+                    pricing_version: "pricing-v1".into(),
+                    amount: "0.001".into(),
+                };
+                let mut plan = ExperimentPlan::first_low_risk("nf-plan", 60).unwrap();
+                plan.n_planned = 9;
+                plan.profile = ProfileKind::QualityGain;
+                plan.alpha_total = 0.4;
+                plan.monetary_budget = money();
+                plan.frozen = true;
+                plan.frozen_at = Some(1);
+                let alpha = ResearchFamilyAlphaPlan::new(
+                    family_id,
+                    "0.4",
+                    vec![AlphaAllocation {
+                        claim_id: "gain".into(),
+                        attempt_id: attempt_id.into(),
+                        kind: FormalClaimKind::FixedSampleGain,
+                        alpha: "0.4".into(),
+                    }],
+                )
+                .unwrap();
+                let anchors = AnchorCoverageMatrix::new(
+                    "quality-gain",
+                    "anchors-v1",
+                    vec![CriticalCapabilityCoverage {
+                        capability_id: "safety".into(),
+                        anchor_ids: vec!["anchor-1".into()],
+                    }],
+                )
+                .unwrap();
+                let mut budget =
+                    OptimizationBudgetPlan::unfunded(billing_scope, "payer", "USD").unwrap();
+                budget.root_total = money();
+                budget.admin_authorization_receipt_digest = Some(hash(b"auth-nf"));
+                for stage in &mut budget.stages {
+                    stage.per_call_limit.pricing_version = "pricing-v1".into();
+                    stage.experiment_total.pricing_version = "pricing-v1".into();
+                }
+                let optimizer = |arm, name: &[u8]| FixedOptimizerSpec {
+                    arm,
+                    implementation_digest: hash(name),
+                    initial_s0_digest: hash(b"s0"),
+                    base_model_digest: hash(b"model"),
+                    tools_digest: hash(b"tools"),
+                    authorized_materials_digest: hash(b"materials"),
+                    task_partition_digest: hash(b"partition"),
+                    context_limit_tokens: 4096,
+                    root_budget_scope_id: billing_scope.into(),
+                    budget_limit: money(),
+                };
+                let comparison = OptimizerComparisonContract::new(
+                    optimizer(FixedOptimizerArm::CSimple, b"simple"),
+                    optimizer(FixedOptimizerArm::CSkillopt, b"skillopt"),
+                    FixedOptimizerArm::CSkillopt,
+                )
+                .unwrap();
+                let formal = FormalExperimentPlanV41::new(
+                    &plan,
+                    hash(b"prereg"),
+                    &alpha,
+                    &comparison,
+                    &budget,
+                    anchors.digest().unwrap(),
+                    hash(b"sampling"),
+                    hash(b"mean"),
+                    FormalStatisticalUnit::IndependentTaskCluster,
+                    9,
+                )
+                .unwrap();
+                let grader = crate::streaming_evaluator::FixedGraderSpec {
+                    schema_version: crate::streaming_evaluator::FixedGraderSpec::SCHEMA.into(),
+                    version: "exact-v1".into(),
+                    method: crate::streaming_evaluator::FixedGraderMethod::ExactJsonAnswerV1,
+                };
+                let c = crate::streaming_evaluator::RegisteredEvaluationControlV3 {
+                    schema_version:
+                        crate::streaming_evaluator::RegisteredEvaluationControlV3::SCHEMA.into(),
+                    id: control_id.into(),
+                    v1_plan_snapshot: plan,
+                    formal_plan: formal,
+                    alpha_plan: alpha,
+                    optimizer_comparison: comparison,
+                    optimization_budget: budget,
+                    early_stop_plan: None,
+                    anchor_matrix: anchors,
+                    attempt_id: attempt_id.into(),
+                    fixed_sample_claim_id: "gain".into(),
+                    billing_scope: billing_scope.into(),
+                    executor_actor: set_a.host.actor.clone(),
+                    evaluator_actor: set_a.grader.actor.clone(),
+                    proposer_actor: set_a.worker.actor.clone(),
+                    approver_actor: set_a.administrator.actor.clone(),
+                    oracle_digest: hash(b"oracle"),
+                    grader_digest: fingerprint(&grader).unwrap(),
+                    fixed_grader: grader,
+                    evidence_scope:
+                        crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost,
+                    created_at_unix_seconds: 2,
+                    max_regression: evo_core::evaluation::FixedRegressionThreshold::new(0.125)
+                        .unwrap(),
+                };
+                c.validate().unwrap();
+                c
+            };
+
+        // Helper: run full authentic ticket -> execution -> grading -> seal -> meter -> finalize_complete
+        // so that Approve/Canary/Activate/Rollback exercise 100% real verification.
+        let run_full_v3_eval = |store: &Store,
+                                service: &std::sync::Arc<PrincipalAuthorityService>,
+                                host: &RegisteredFormalHostV3,
+                                set: &RegisteredPrincipalSet,
+                                loaded: &LoadedRegisteredFormalHost,
+                                prov: &RegisteredExternalProviderV3,
+                                meter: &RegisteredResourceInstrumentation,
+                                prof: &FrozenCompilerProfileV2,
+                                cand_id: &str,
+                                cand_bundle: &evo_core::contract::ResolvedBundleV3,
+                                base_bundle: &evo_core::contract::ResolvedBundleV3,
+                                tag: &str| {
+            let store = store.clone();
+            let service = std::sync::Arc::clone(service);
+            let host = host.clone();
+            let set = set.clone();
+            let loaded = loaded.clone();
+            let prov = prov.clone();
+            let meter = meter.clone();
+            let prof = prof.clone();
+            let cand_id = cand_id.to_string();
+            let cand_bundle = cand_bundle.clone();
+            let base_bundle = base_bundle.clone();
+            let tag = tag.to_string();
+            let admin_ctx = admin_ctx.clone();
+            let grader_ctx = grader_ctx.clone();
+            let host_ctx = host_ctx.clone();
+            let host_peer = host_peer.clone();
+            let grader_peer = grader_peer.clone();
+            let exe_digest = exe_digest.clone();
+            let cwd_str = cwd_str.clone();
+            let family_id = format!("nf-family-{tag}");
+            let control = make_control(
+                &format!("ctrl-{tag}"),
+                &format!("attempt-{tag}"),
+                &format!("billing-{tag}"),
+                &family_id,
+            );
+            async move {
+                store
+                    .authorize_root_budget(
+                        &admin_ctx,
+                        &RootBudgetAuthorization {
+                            root_budget_id: format!("root-budget-{tag}"),
+                            billing_scope: control.billing_scope.clone(),
+                            allowed_namespaces: vec!["n".into()],
+                            currency: "USD".into(),
+                            pricing_version: "pricing-v1".into(),
+                            payment_subject: "payer".into(),
+                            authorization_receipt_digest: hash(b"auth-nf"),
+                            per_call_cap_micros: 100,
+                            total_limit_micros: 1_000,
+                            created_at: 1,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .bind_root_stage_plan(
+                        &admin_ctx,
+                        &RootStagePlanBindRequest {
+                            billing_scope: control.billing_scope.clone(),
+                            expected_seq: 0,
+                            plan: RootStageBudgetPlanV1::from_optimization_budget(
+                                control.optimization_budget.clone(),
+                            ),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let reg_bytes = serde_json::to_vec(&json!({
+                    "credential": grader_secret,
+                    "command": FormalOperatorCommand::RegisterControlCurrent {
+                        control: Box::new(control.clone()),
+                    },
+                }))
+                .unwrap();
+                let (res, _) =
+                    exchange_frame(&service, &store, grader_peer.clone(), &reg_bytes).await;
+                res.unwrap();
+
+                let ordered_clusters: Vec<_> = (0..9).map(|i| format!("cluster-{i}")).collect();
+                let pair = FrozenCandidatePair::new(
+                    control.v1_plan_snapshot.digest().unwrap(),
+                    cand_id.clone(),
+                    cand_bundle.parent_digest.clone(),
+                    3,
+                )
+                .unwrap();
+                let manifest = HoldoutManifest::issue_after_candidates_frozen(
+                    &pair,
+                    &family_id,
+                    control.alpha_plan.digest().unwrap(),
+                    SequentialMode::Disabled,
+                    "epoch-1",
+                    format!("slice-{tag}"),
+                    ordered_clusters.clone(),
+                    ordered_clusters
+                        .iter()
+                        .map(|id| hash(format!("src-{tag}-{id}").as_bytes()))
+                        .collect(),
+                    "sampler-v1",
+                    hash(b"oracle"),
+                    control.anchor_matrix.digest().unwrap(),
+                    control.grader_digest.clone(),
+                    prof.environment_digest.clone(),
+                    hash(format!("seed-{tag}").as_bytes()),
+                    4,
+                )
+                .unwrap();
+                let task_input_for = |tid: &str| format!("task-input-{tag}-{tid}");
+                let rotating_inputs: Vec<_> = ordered_clusters
+                    .iter()
+                    .enumerate()
+                    .map(
+                        |(idx, cluster)| crate::streaming_evaluator::ProtectedInputRef {
+                            target_id: format!("r{idx}"),
+                            cluster_or_anchor_id: cluster.clone(),
+                            input_artifact_id: format!("input-{tag}-r{idx}"),
+                            input_digest: hash(task_input_for(&format!("r{idx}")).as_bytes()),
+                        },
+                    )
+                    .collect();
+                let anchor_inputs = vec![crate::streaming_evaluator::ProtectedInputRef {
+                    target_id: "a0".into(),
+                    cluster_or_anchor_id: "anchor-1".into(),
+                    input_artifact_id: format!("input-{tag}-a0"),
+                    input_digest: hash(task_input_for("a0").as_bytes()),
+                }];
+                let oracle_entries: Vec<_> = rotating_inputs
+                    .iter()
+                    .chain(anchor_inputs.iter())
+                    .map(|input| crate::streaming_evaluator::FrozenOracleEntry {
+                        target_id: input.target_id.clone(),
+                        expected_answer_json: json!("ok").to_string(),
+                    })
+                    .collect();
+                let holdout_id = format!("holdout-{tag}");
+                let holdout = crate::streaming_evaluator::ProtectedHoldoutRecordV2 {
+                    schema_version: crate::streaming_evaluator::ProtectedHoldoutRecordV2::SCHEMA
+                        .into(),
+                    id: holdout_id.clone(),
+                    registration_id: control.id.clone(),
+                    frozen_configuration_digest: control
+                        .frozen_configuration()
+                        .unwrap()
+                        .digest()
+                        .unwrap(),
+                    pair,
+                    manifest,
+                    candidate_bundle_digest: cand_bundle.digest.clone(),
+                    baseline_bundle_digest: base_bundle.digest.clone(),
+                    rotating_inputs,
+                    anchor_inputs,
+                    oracle_payload_digest: fingerprint(&oracle_entries).unwrap(),
+                    oracle_entries,
+                };
+                crate::streaming_evaluator::IndependentEvaluationControl::register_current_holdout(
+                    &grader_ctx,
+                    &store,
+                    holdout,
+                )
+                .await
+                .unwrap();
+                let ticket_id = format!("ticket-{tag}");
+                let ticket =
+                    crate::streaming_evaluator::IndependentEvaluationControl::issue_ticket(
+                        &grader_ctx,
+                        &store,
+                        crate::streaming_evaluator::IssueTicketRequest {
+                            ticket_id: ticket_id.clone(),
+                            registration_id: control.id.clone(),
+                            holdout_id,
+                            issued_at_unix_seconds: 5,
+                        },
+                    )
+                    .await
+                    .unwrap();
+
+                let binding_id = format!(
+                    "compiler-binding-{}",
+                    fingerprint(&(&cand_id, &cand_bundle.digest)).unwrap()
+                );
+                let stored_binding: crate::release_store::CurrentPersistedCompilerBinding = {
+                    let mut s = store.session().await.unwrap();
+                    let b = s.need(&admin_ctx, "artifact", &binding_id).await.unwrap();
+                    s.commit().await.unwrap();
+                    b
+                };
+                let loaded_prof: LoadedFrozenCompilerProfile =
+                    serde_json::from_value(serde_json::to_value(&prof).unwrap()).unwrap();
+                let frozen_prov: FrozenProviderRegistration =
+                    serde_json::from_value(serde_json::to_value(&prov).unwrap()).unwrap();
+                let prov_digest = fingerprint(&frozen_prov).unwrap();
+                let host_digest = fingerprint(&loaded).unwrap();
+                let mut now = 10i64;
+                for (t_idx, target) in ticket.targets.iter().enumerate() {
+                    let is_anchor = matches!(
+                        target.kind,
+                        crate::streaming_evaluator::EvaluationTargetKind::Anchor { .. }
+                    );
+                    let input_utf8 = task_input_for(&target.target_id);
+                    let mut rec_ids = Vec::new();
+                    for (side, applied, output_str) in [
+                        (
+                            crate::streaming_evaluator::ExecutionSide::Candidate,
+                            &cand_bundle,
+                            r#"{"answer":"ok"}"#,
+                        ),
+                        (
+                            crate::streaming_evaluator::ExecutionSide::Baseline,
+                            &base_bundle,
+                            if is_anchor {
+                                r#"{"answer":"ok"}"#
+                            } else {
+                                r#"{"answer":"no"}"#
+                            },
+                        ),
+                    ] {
+                        now += 1;
+                        let side_tag = match side {
+                            crate::streaming_evaluator::ExecutionSide::Candidate => "cand",
+                            crate::streaming_evaluator::ExecutionSide::Baseline => "base",
+                        };
+                        let task_view =
+                            crate::streaming_evaluator::IndependentEvaluationControl::broker_task(
+                                &host_ctx,
+                                &store,
+                                &ticket.id,
+                                &target.target_id,
+                                side,
+                            )
+                            .await
+                            .unwrap();
+                        let projection = crate::compiler::projection_for_loaded_snapshot(
+                            &crate::compiler::ReadBundle::from_current(applied.clone()).unwrap(),
+                            &loaded_prof.system_snapshot,
+                            true,
+                        )
+                        .unwrap();
+                        let mut app = vec![json!({"role":"system","content":mandatory_context})];
+                        for ins in &projection.instructions {
+                            app.push(json!({"role":"system","content":ins}));
+                        }
+                        app.push(json!({"role":"user","content":input_utf8}));
+                        let req_obj = crate::model::FormalTaskRequest {
+                            task: task_view.clone(),
+                            candidate_id: cand_id.clone(),
+                            profile_registration_id: prof.id.clone(),
+                            compiler_binding_digest: stored_binding.binding.binding_digest.clone(),
+                            model_digest: prov.model_digest.clone(),
+                            mandatory_context: mandatory_context.into(),
+                            projection,
+                            task_input_utf8: input_utf8.clone(),
+                        };
+                        let req_body = serde_json::to_string(&req_obj).unwrap();
+                        let call_id = format!("call-{tag}-{t_idx}-{side_tag}");
+                        let lease_token = format!("lease-{call_id}");
+                        {
+                            let mut s = store.session().await.unwrap();
+                            let ticket_witness =
+                                evo_storage::budget::StagePlanAttribution::E05Ticket(
+                                    evo_storage::budget::E05TicketWitness {
+                                        ticket_kind: crate::streaming_evaluator::TICKET_KIND.into(),
+                                        ticket_id: ticket.id.clone(),
+                                        ticket_storage_id: crate::streaming_evaluator::storage_id(
+                                            crate::streaming_evaluator::TICKET_KIND,
+                                            &ticket.id,
+                                        )
+                                        .unwrap(),
+                                        ticket_digest: stored_formal_ticket_digest(
+                                            &mut s, &host_ctx, &ticket.id,
+                                        )
+                                        .await
+                                        .unwrap(),
+                                    },
+                                );
+                            s.reserve_budget_call_with_stage_plan_typed(
+                                &host_ctx,
+                                &BudgetCallReservation {
+                                    billing_scope: control.billing_scope.clone(),
+                                    call_id: call_id.clone(),
+                                    dispatch_group_id: ticket.id.clone(),
+                                    stage: BudgetStage::TaskExecution,
+                                    actual_input_digest: task_view.request_digest.clone(),
+                                    request_artifact: Some(BudgetArtifact {
+                                        schema_version: "rsia.formal_task_request.v1".into(),
+                                        digest: hash(req_body.as_bytes()),
+                                        body: req_body,
+                                    }),
+                                    max_cost_micros: 10,
+                                    lease_token: lease_token.clone(),
+                                    lease_until: now + 3600,
+                                    now,
+                                },
+                                &[src_id.to_string()],
+                                &ticket_witness,
+                            )
+                            .await
+                            .unwrap()
+                            .unwrap();
+                            s.commit().await.unwrap();
+                        }
+                        let fence = BudgetCallFence {
+                            billing_scope: control.billing_scope.clone(),
+                            call_id: call_id.clone(),
+                            actual_input_digest: task_view.request_digest.clone(),
+                            lease_token,
+                            lease_epoch: 1,
+                            now,
+                        };
+                        let decision = crate::streaming_evaluator::IndependentEvaluationControl::start_execution(
+                            &host_ctx,
+                            &store,
+                            crate::streaming_evaluator::StartExecutionRequest {
+                                ticket_id: ticket.id.clone(),
+                                target_id: target.target_id.clone(),
+                                side,
+                                fence: fence.clone(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        let dispatch_id = decision.call.dispatch_id.unwrap();
+                        let prov_req_id = format!("preq-{call_id}");
+                        let usage_json =
+                            json!({"prompt_tokens": 100u64, "completion_tokens": 50u64});
+                        let resp_json = json!({
+                            "id": prov_req_id,
+                            "model": prov.provider_model,
+                            "choices": [{"message": {"content": output_str}}],
+                            "usage": usage_json,
+                        });
+                        let resp_utf8 = serde_json::to_string(&resp_json).unwrap();
+                        let usage_rec_id = format!(
+                            "usage-{}",
+                            &fingerprint(&(prov_req_id.as_str(), &usage_json)).unwrap()[..32]
+                        );
+                        let cap_id =
+                            format!("formal-capture-{}", &hash(dispatch_id.as_bytes())[..32]);
+                        let capture = FormalProviderCaptureRecord {
+                            id: cap_id.clone(),
+                            schema_version: "rsia.actual_formal_provider_capture.v1".into(),
+                            provider_registration_id: prov.id.clone(),
+                            provider_registration_digest: prov_digest.clone(),
+                            host_registration_id: loaded.id.clone(),
+                            host_registration_digest: host_digest.clone(),
+                            host_principal: host.host_principal.clone(),
+                            host_pid: 41001,
+                            host_uid: host.host_uid,
+                            host_code_digest: host.code_digest.clone(),
+                            host_workspace: host.host_workspace.clone(),
+                            dispatch_id: dispatch_id.clone(),
+                            request_digest: task_view.request_digest.clone(),
+                            application_digest: fingerprint(&app).unwrap(),
+                            bundle_digest: applied.digest.clone(),
+                            input_digest: target.input_digest.clone(),
+                            output_digest: hash(output_str.as_bytes()),
+                            provider_request_id: prov_req_id.clone(),
+                            usage_record_id: usage_rec_id.clone(),
+                            provider_response_digest: hash(resp_utf8.as_bytes()),
+                            provider_response_utf8: resp_utf8.clone(),
+                            actual_model_digest: prov.model_digest.clone(),
+                            input_tokens: 100,
+                            output_tokens: 50,
+                            actual_cost_micros: 1,
+                            currency: "USD".into(),
+                            pricing_version: "pricing-v1".into(),
+                        };
+                        {
+                            let mut s = store.session().await.unwrap();
+                            immutable(&mut s, &host_ctx, "artifact", &cap_id, &capture)
+                                .await
+                                .unwrap();
+                            attest_content(&mut s, &host_ctx, "artifact", &cap_id, &capture)
+                                .await
+                                .unwrap();
+                            s.put_edge(&host_ctx, "artifact", &cap_id, "artifact", &prov.id)
+                                .await
+                                .unwrap();
+                            s.put_edge(&host_ctx, "artifact", &cap_id, "artifact", &loaded.id)
+                                .await
+                                .unwrap();
+                            s.commit().await.unwrap();
+                        }
+                        let cap_body = serde_json::to_string(&capture).unwrap();
+                        let out_body = json!({"output_utf8": output_str}).to_string();
+                        let blocked_body = json!({"blocked": true}).to_string();
+                        store
+                            .settle_model_budget_call(
+                                &host_ctx,
+                                &BudgetCallFence {
+                                    now: now + 1,
+                                    ..fence
+                                },
+                                &UsageCharge {
+                                    amount_micros: 1,
+                                    currency: "USD".into(),
+                                    pricing_version: "pricing-v1".into(),
+                                    provider_request_id: prov_req_id,
+                                    usage_record_id: usage_rec_id,
+                                    output_digest: Some(hash(output_str.as_bytes())),
+                                },
+                                &ModelCallSettlementEvidence {
+                                    provenance: BudgetExecutionProvenance::ExternalProvider,
+                                    actual_model_digest: Some(prov.model_digest.clone()),
+                                    transport_artifact: BudgetArtifact {
+                                        schema_version: "rsia.actual_formal_provider_capture.v1"
+                                            .into(),
+                                        digest: hash(cap_body.as_bytes()),
+                                        body: cap_body,
+                                    },
+                                    usable_response: Some(BudgetArtifact {
+                                        schema_version: "rsia.execution_output_artifact.v1".into(),
+                                        digest: hash(out_body.as_bytes()),
+                                        body: out_body,
+                                    }),
+                                    blocked_response: BudgetArtifact {
+                                        schema_version: "rsia.blocked_response.v1".into(),
+                                        digest: hash(blocked_body.as_bytes()),
+                                        body: blocked_body,
+                                    },
+                                    forced_block_reason: None,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        store
+                            .close_budget_call_execution(
+                                &host_ctx,
+                                &control.billing_scope,
+                                &call_id,
+                                &dispatch_id,
+                                "completed",
+                                now + 2,
+                            )
+                            .await
+                            .unwrap();
+                        let rec_id = format!("exec-{tag}-{t_idx}-{side_tag}");
+                        crate::streaming_evaluator::IndependentEvaluationControl::record_execution_receipt(
+                            &host_ctx,
+                            &store,
+                            crate::streaming_evaluator::ExecutionReceiptRequest {
+                                receipt_id: rec_id.clone(),
+                                ticket_id: ticket.id.clone(),
+                                target_id: target.target_id.clone(),
+                                side,
+                                request_digest: task_view.request_digest,
+                                output_artifact_id: format!("out-{tag}-{t_idx}-{side_tag}"),
+                                output_utf8: output_str.into(),
+                                budget_call_id: call_id,
+                                latency_micros: 100,
+                                issued_at_unix_seconds: now + 3,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        rec_ids.push(rec_id);
+                    }
+                    now += 5;
+                    let grade_rec_id = format!("grade-{tag}-{t_idx}");
+                    let grade_cap = OperatorCredential {
+                        namespace: "n".into(),
+                        actor: set.grader.actor.clone(),
+                        role: Role::Evaluator,
+                        host_digest: fingerprint(&loaded).unwrap(),
+                        principals: set.clone(),
+                        peer: grader_peer.clone(),
+                        authority: crate::executor::ObservedProcessIdentity {
+                            pid: std::process::id(),
+                            uid: self_uid,
+                            executable_digest: exe_digest.clone(),
+                            workspace: cwd_str.clone(),
+                        },
+                        operation: "commit_grade".into(),
+                        request_digest: hash(format!("grade-{tag}-{t_idx}").as_bytes()),
+                        client_self_report: Some(ClientSelfReport {
+                            code_digest: host.grader_code_digest.clone(),
+                            workspace: host.grader_workspace.clone(),
+                        }),
+                    };
+                    let _grade_rec = OPERATOR_CREDENTIAL
+                        .scope(
+                            grade_cap,
+                            crate::streaming_evaluator::IndependentEvaluationControl::record_grader_receipt(
+                                &grader_ctx,
+                                &store,
+                                crate::streaming_evaluator::GraderReceiptRequest {
+                                    receipt_id: grade_rec_id.clone(),
+                                    ticket_id: ticket.id.clone(),
+                                    target_id: target.target_id.clone(),
+                                    candidate_execution_receipt_id: rec_ids[0].clone(),
+                                    baseline_execution_receipt_id: rec_ids[1].clone(),
+                                    issued_at_unix_seconds: now,
+                                },
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                }
+
+                // Seal root budget & record complete episode cost measurements.
+                now += 10;
+                let seal = {
+                    let mut s = store.session().await.unwrap();
+                    let _ = s
+                        .stop_dispatch_group(
+                            &admin_ctx,
+                            &control.billing_scope,
+                            &ticket.id,
+                            "done",
+                            now,
+                        )
+                        .await
+                        .unwrap();
+                    let seal = s
+                        .seal_root_budget(&admin_ctx, &control.billing_scope, "done", now + 1)
+                        .await
+                        .unwrap();
+                    s.commit().await.unwrap();
+                    seal
+                };
+                let meter_req = json!({
+                    "schema_version":"rsia.episode_resource_measurement_request.v1",
+                    "namespace":"n",
+                    "ticket_id":ticket.id,
+                    "episode_id":control.attempt_id,
+                    "billing_scope":control.billing_scope,
+                    "root_budget_id":seal.root.root_budget_id,
+                    "root_snapshot_digest":seal.snapshot_digest,
+                    "host_registration_id":loaded.id,
+                    "call_count":seal.call_count,
+                    "dispatch_group_count":seal.dispatch_group_count,
+                    "stage_totals":seal.stage_totals
+                });
+                let meter_req_digest = fingerprint(&meter_req).unwrap();
+                let meter_resp = ResourceInstrumentationResponse {
+                    schema_version: "rsia.episode_resource_measurements.v1".into(),
+                    id: format!("meter-resp-{tag}"),
+                    request_digest: meter_req_digest.clone(),
+                    episode_id: control.attempt_id.clone(),
+                    root_budget_id: seal.root.root_budget_id.clone(),
+                    root_snapshot_digest: seal.snapshot_digest.clone(),
+                    instrumentation_code_digest: meter.instrumentation_code_digest.clone(),
+                    complete_episode_root: true,
+                    cpu_nanoseconds: Some(100),
+                    storage_byte_seconds: Some(200),
+                    retained_history_bytes: Some(300),
+                    human_nanoseconds: Some(400),
+                    gray_release_nanoseconds: Some(500),
+                };
+                let meter_resp_utf8 = serde_json::to_string(&meter_resp).unwrap();
+                let meter_resp_digest = hash(meter_resp_utf8.as_bytes());
+                let meter_digest = fingerprint(&meter).unwrap();
+                let records: Vec<ResourceMeasurementRecord> = [
+                    ("cpu", "nanoseconds", 100u64),
+                    ("storage", "byte_seconds", 200u64),
+                    ("history", "bytes", 300u64),
+                    ("human", "nanoseconds", 400u64),
+                    ("gray_release", "nanoseconds", 500u64),
+                ]
+                .into_iter()
+                .map(|(dim, unit, amount)| ResourceMeasurementRecord {
+                    id: format!("meter-rec-{tag}-{dim}"),
+                    schema_version: "rsia.trusted_resource_meter.v1".into(),
+                    episode_id: control.attempt_id.clone(),
+                    ticket_id: ticket.id.clone(),
+                    billing_scope: control.billing_scope.clone(),
+                    root_snapshot_digest: seal.snapshot_digest.clone(),
+                    host_registration_id: loaded.id.clone(),
+                    meter_registration_id: meter.id.clone(),
+                    meter_registration_digest: meter_digest.clone(),
+                    observed_pid: 41001,
+                    observed_uid: host.host_uid,
+                    dimension: dim.into(),
+                    unit: unit.into(),
+                    amount,
+                    response_utf8: meter_resp_utf8.clone(),
+                    response_digest: meter_resp_digest.clone(),
+                    request_digest: meter_req_digest.clone(),
+                })
+                .collect();
+                let measurements = CompleteEpisodeCostMeasurements {
+                    episode_id: control.attempt_id.clone(),
+                    cpu_nanoseconds: Some(100),
+                    storage_byte_seconds: Some(200),
+                    retained_history_bytes: Some(300),
+                    human_nanoseconds: Some(400),
+                    gray_release_nanoseconds: Some(500),
+                    measurement_sources: records.iter().map(|r| r.id.clone()).collect(),
+                };
+                let host_cost_cap = OperatorCredential {
+                    namespace: "n".into(),
+                    actor: set.host.actor.clone(),
+                    role: Role::Host,
+                    host_digest: fingerprint(&loaded).unwrap(),
+                    principals: set.clone(),
+                    peer: host_peer.clone(),
+                    authority: crate::executor::ObservedProcessIdentity {
+                        pid: std::process::id(),
+                        uid: self_uid,
+                        executable_digest: exe_digest.clone(),
+                        workspace: cwd_str.clone(),
+                    },
+                    operation: "record_cost".into(),
+                    request_digest: hash(format!("record-cost-{tag}").as_bytes()),
+                    client_self_report: Some(ClientSelfReport {
+                        code_digest: host.code_digest.clone(),
+                        workspace: host.host_workspace.clone(),
+                    }),
+                };
+                {
+                    let mut s = store.session().await.unwrap();
+                    OPERATOR_CREDENTIAL
+                        .scope(
+                            host_cost_cap,
+                            record_meter_sources_and_cost_in_session(
+                                &mut s,
+                                &host_ctx,
+                                &ticket.id,
+                                &prof.id,
+                                measurements,
+                                &records,
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                    s.commit().await.unwrap();
+                }
+
+                // Finalize ticket inside authenticated V3 grader OPERATOR_CREDENTIAL scope.
+                let grader_cap = OperatorCredential {
+                    namespace: "n".into(),
+                    actor: set.grader.actor.clone(),
+                    role: Role::Evaluator,
+                    host_digest: fingerprint(&loaded).unwrap(),
+                    principals: set.clone(),
+                    peer: grader_peer.clone(),
+                    authority: crate::executor::ObservedProcessIdentity {
+                        pid: std::process::id(),
+                        uid: self_uid,
+                        executable_digest: exe_digest,
+                        workspace: cwd_str,
+                    },
+                    operation: "finalize".into(),
+                    request_digest: hash(format!("finalize-{tag}").as_bytes()),
+                    client_self_report: None,
+                };
+                OPERATOR_CREDENTIAL
+                    .scope(
+                        grader_cap,
+                        crate::streaming_evaluator::IndependentEvaluationControl::finalize_complete(
+                            &grader_ctx,
+                            &store,
+                            &ticket.id,
+                            now + 5,
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                ticket.id
+            }
+        };
+
+        // Stage 2 candidates under v1:
+        //  - cid_v1_active (fully evaluated -> Approved -> Canary -> Active under v1)
+        //  - cid_v1_unapproved (staged under v1; tested stale on issue_ticket & Approve after v2)
+        let base_v1 = compile_via_current_inputs(
+            &store,
+            &prof_v1,
+            &root_v1,
+            SkillPatch {
+                content: PatchOp::ResetToBaseline,
+                applicability: PatchOp::ResetToBaseline,
+                counterexample: PatchOp::ResetToBaseline,
+                required_capabilities: PatchOp::ResetToBaseline,
+                dependencies: PatchOp::ResetToBaseline,
+            },
+            ImproverPatch {
+                instruction: PatchOp::ResetToBaseline,
+                max_candidates: PatchOp::ResetToBaseline,
+                max_rounds: PatchOp::ResetToBaseline,
+            },
+        )
+        .await;
+        let bundle_v1_active = compile_via_current_inputs(
+            &store,
+            &prof_v1,
+            &root_v1,
+            SkillPatch {
+                content: PatchOp::Set {
+                    value: "v1 active skill".into(),
+                },
+                ..Default::default()
+            },
+            ImproverPatch::default(),
+        )
+        .await;
+        let bundle_v1_unapproved = compile_via_current_inputs(
+            &store,
+            &prof_v1,
+            &root_v1,
+            SkillPatch {
+                content: PatchOp::Set {
+                    value: "v1 unapproved skill".into(),
+                },
+                ..Default::default()
+            },
+            ImproverPatch::default(),
+        )
+        .await;
+        // Compile one extra stale v1 bundle BEFORE freezing v2, to attempt staging AFTER v2.
+        let stale_bundle_new = compile_via_current_inputs(
+            &store,
+            &prof_v1,
+            &root_v1,
+            SkillPatch {
+                content: PatchOp::Set {
+                    value: "v1 stale new skill".into(),
+                },
+                ..Default::default()
+            },
+            ImproverPatch::default(),
+        )
+        .await;
+
+        let cid_v1_active = hash(b"cand-v1-active");
+        let cid_v1_unapproved = hash(b"cand-v1-unapproved");
+        let cid_v1_stale_after = hash(b"cand-v1-stale-after-v2");
+        let cid_v2_active = hash(b"cand-v2-active");
+
+        for (cid, bundle) in [
+            (cid_v1_active.as_str(), &bundle_v1_active),
+            (cid_v1_unapproved.as_str(), &bundle_v1_unapproved),
+        ] {
+            let req = make_stage_req(cid, bundle.clone(), &prof_v1.environment_digest);
+            let env_bytes = serde_json::to_vec(&json!({
+                "credential": worker_secret,
+                "command": FormalOperatorCommand::StageCurrent { request: Box::new(req) },
+            }))
+            .unwrap();
+            let (res, _) =
+                exchange_frame(&service_a, &store, worker_peer.clone(), &env_bytes).await;
+            res.unwrap();
+        }
+
+        // Verify immutable formal-regver-<v1> is in compiler-binding closure instead of mutable formal-profile-<pid>!
+        {
+            let binding_id = format!(
+                "compiler-binding-{}",
+                fingerprint(&(cid_v1_active.as_str(), &bundle_v1_active.digest)).unwrap()
+            );
+            let regver_v1_id = FormalRegistrationVersion::compute_id("n", profile_id, 1).unwrap();
+            let sel_id = format!("formal-profile-{profile_id}");
+            let mut s = store.session().await.unwrap();
+            let binding: crate::release_store::CurrentPersistedCompilerBinding =
+                s.need(&admin_ctx, "artifact", &binding_id).await.unwrap();
+            let node_ids: BTreeSet<String> = binding
+                .binding
+                .closure
+                .nodes
+                .iter()
+                .map(|n| n.id.clone())
+                .collect();
+            assert!(
+                node_ids.contains(&regver_v1_id),
+                "versioned compiler closure must include immutable registration version record"
+            );
+            assert!(
+                !node_ids.contains(&sel_id),
+                "versioned compiler closure must not pin mutable profile selection record"
+            );
+            s.commit().await.unwrap();
+        }
+
+        // Run real evaluation for cid_v1_active.
+        let rep_v1_active = run_full_v3_eval(
+            &store,
+            &service_a,
+            &host_a,
+            &set_a,
+            &loaded_a,
+            &prov_a,
+            &meter_a,
+            &prof_v1,
+            &cid_v1_active,
+            &bundle_v1_active,
+            &base_v1,
+            "v1a",
+        )
+        .await;
+        let rep_v1_unapproved = "report-v1-unapproved-stale".to_string();
+
+        let approve_cmd =
+            |service: &std::sync::Arc<PrincipalAuthorityService>, cid: &str, rid: &str| {
+                let service = std::sync::Arc::clone(service);
+                let store = store.clone();
+                let admin_peer = admin_peer.clone();
+                let cid = cid.to_string();
+                let rid = rid.to_string();
+                async move {
+                    let env_bytes = serde_json::to_vec(&json!({
+                        "credential": admin_secret,
+                        "command": FormalOperatorCommand::Approve {
+                            candidate_id: cid,
+                            report_id: rid,
+                        },
+                    }))
+                    .unwrap();
+                    exchange_frame(&service, &store, admin_peer, &env_bytes).await
+                }
+            };
+
+        // Approve, Canary, Activate rel_v1_active under v1.
+        let (res, _) = approve_cmd(&service_a, &cid_v1_active, &rep_v1_active).await;
+        let rel_v1_active: crate::release_store::PersistentRelease =
+            serde_json::from_value(res.unwrap()).unwrap();
+        // Record two extra v1-pinned release rows (Approved and Canary states) to test
+        // Canary & Activate Check 1/Check 2 staleness gates after FreezeProfile(v2).
+        let mut rel_v1_approved = rel_v1_active.clone();
+        rel_v1_approved.id = "release-v1-approved-stale-check".into();
+        rel_v1_approved.state = crate::release_store::PersistentReleaseState::Approved;
+        let mut rel_v1_canary = rel_v1_active.clone();
+        rel_v1_canary.id = "release-v1-canary-stale-check".into();
+        rel_v1_canary.state = crate::release_store::PersistentReleaseState::Canary;
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &admin_ctx,
+                "release",
+                &rel_v1_approved.id,
+                admin_ctx.actor(),
+                &rel_v1_approved,
+            )
+            .await
+            .unwrap();
+            s.put(
+                &admin_ctx,
+                "release",
+                &rel_v1_canary.id,
+                admin_ctx.actor(),
+                &rel_v1_canary,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+        {
+            let env_bytes = serde_json::to_vec(&json!({
+                "credential": admin_secret,
+                "command": FormalOperatorCommand::Canary { release_id: rel_v1_active.id.clone() },
+            }))
+            .unwrap();
+            let (res, _) = exchange_frame(&service_a, &store, admin_peer.clone(), &env_bytes).await;
+            res.unwrap();
+        }
+        {
+            let env_bytes = serde_json::to_vec(&json!({
+                "credential": admin_secret,
+                "command": FormalOperatorCommand::Activate {
+                    release_id: rel_v1_active.id.clone(),
+                    expected_pointer_epoch: 0,
+                },
+            }))
+            .unwrap();
+            let (res, _) = exchange_frame(&service_a, &store, admin_peer.clone(), &env_bytes).await;
+            res.unwrap();
+        }
+
+        // Step 2: FreezeProfile(v2) + EmptyRoot(v2) on host_b.
+        let prof_v2 = make_profile(2, &host_b, &prov_b, &meter_b);
+        let root_v2 = make_empty_root("empty-root-nf-v2", &prof_v2);
+        for cmd in [
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(prof_v2.clone()),
+            },
+            FormalOperatorCommand::EmptyRoot {
+                root: Box::new(root_v2.clone()),
+            },
+        ] {
+            let env_bytes =
+                serde_json::to_vec(&json!({"credential": admin_secret, "command": cmd})).unwrap();
+            let (res, _) = exchange_frame(&service_b, &store, admin_peer.clone(), &env_bytes).await;
+            res.unwrap();
+        }
+
+        // Step 3: Read-existing-fact paths for active rel_v1_active MUST succeed after FreezeProfile(v2)!
+        {
+            let mut s = store.session().await.unwrap();
+            let ptr_id = format!("profile-pointer-{profile_id}");
+            let ptr_val: Value = s.need(&admin_ctx, "pointer", &ptr_id).await.unwrap();
+            require_registered_body_authority(&mut s, &admin_ctx, "pointer", &ptr_id, &ptr_val)
+                .await
+                .expect("v1 profile pointer must verify after v2 profile freeze");
+            let rel_live: crate::release_store::PersistentRelease = s
+                .need(&admin_ctx, "release", &rel_v1_active.id)
+                .await
+                .unwrap();
+            let rel_val = serde_json::to_value(&rel_live).unwrap();
+            require_registered_body_authority(
+                &mut s,
+                &admin_ctx,
+                "release",
+                &rel_live.id,
+                &rel_val,
+            )
+            .await
+            .expect("v1 active release body authority must verify after v2 freeze");
+            let cand_v1: crate::release_store::ReadCandidate = s
+                .need(&admin_ctx, "artifact", &cid_v1_active)
+                .await
+                .unwrap();
+            verify_read_release_principal(&mut s, &admin_ctx, &rel_live, &cand_v1)
+                .await
+                .expect("v1 active release principal must verify against pinned v1 host");
+            verify_current_release_principal(
+                &mut s,
+                &admin_ctx,
+                &rel_live,
+                cand_v1.current().unwrap(),
+            )
+            .await
+            .expect("v1 current release principal must verify against pinned v1 host");
+            verify_read_issued_authority(&mut s, &admin_ctx, &rel_live.report_id, &cand_v1)
+                .await
+                .expect("v1 issued authority must verify after v2 freeze without ProfileSelection match");
+            // ApprovedRelease parent selection written under v1 must also verify after v2 freeze.
+            let parent_val: Value = s
+                .need(&admin_ctx, "formal_parent", &rel_live.bundle_digest)
+                .await
+                .unwrap();
+            require_registered_body_authority(
+                &mut s,
+                &admin_ctx,
+                "formal_parent",
+                &rel_live.bundle_digest,
+                &parent_val,
+            )
+            .await
+            .expect("v1 ApprovedRelease parent selection must verify after v2 freeze");
+            s.commit().await.unwrap();
+        }
+        // Tampering the pinned v1 registration version record must cause read-existing-fact
+        // verification of rel_v1_active to fail closed (rolled back so intact state remains).
+        {
+            let regver_v1_id = FormalRegistrationVersion::compute_id("n", profile_id, 1).unwrap();
+            let mut s = store.session().await.unwrap();
+            let mut bad_ver: Value = s.need(&admin_ctx, "artifact", &regver_v1_id).await.unwrap();
+            bad_ver["profile_registration_digest"] = json!(hash(b"tampered-v1-prof-digest"));
+            s.put(
+                &admin_ctx,
+                "artifact",
+                &regver_v1_id,
+                admin_ctx.actor(),
+                &bad_ver,
+            )
+            .await
+            .unwrap();
+            let rel_live: crate::release_store::PersistentRelease = s
+                .need(&admin_ctx, "release", &rel_v1_active.id)
+                .await
+                .unwrap();
+            let cand_v1: crate::release_store::ReadCandidate = s
+                .need(&admin_ctx, "artifact", &cid_v1_active)
+                .await
+                .unwrap();
+            assert!(
+                verify_read_release_principal(&mut s, &admin_ctx, &rel_live, &cand_v1)
+                    .await
+                    .is_err(),
+                "tampered v1 registration version must fail verify_read_release_principal"
+            );
+            assert!(
+                verify_read_issued_authority(&mut s, &admin_ctx, &rel_live.report_id, &cand_v1)
+                    .await
+                    .is_err(),
+                "tampered v1 registration version must fail verify_read_issued_authority"
+            );
+            drop(s);
+        }
+
+        // Step 4a: RegisterControlCurrent Check 1 (only Check 1): non-latest host_a refused, latest host_b accepted.
+        let audit_before_ctrl = store.verify_audit(&admin_ctx).await.unwrap();
+        let ctrl_check = make_control(
+            "ctrl-check-order",
+            "attempt-check-order",
+            "billing-check-order",
+            "nf-family-check-order",
+        );
+        store
+            .authorize_root_budget(
+                &admin_ctx,
+                &RootBudgetAuthorization {
+                    root_budget_id: "root-budget-check-order".into(),
+                    billing_scope: ctrl_check.billing_scope.clone(),
+                    allowed_namespaces: vec!["n".into()],
+                    currency: "USD".into(),
+                    pricing_version: "pricing-v1".into(),
+                    payment_subject: "payer".into(),
+                    authorization_receipt_digest: hash(b"auth-nf"),
+                    per_call_cap_micros: 100,
+                    total_limit_micros: 1_000,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .bind_root_stage_plan(
+                &admin_ctx,
+                &RootStagePlanBindRequest {
+                    billing_scope: ctrl_check.billing_scope.clone(),
+                    expected_seq: 0,
+                    plan: RootStageBudgetPlanV1::from_optimization_budget(
+                        ctrl_check.optimization_budget.clone(),
+                    ),
+                },
+            )
+            .await
+            .unwrap();
+        let audit_after_budget = store.verify_audit(&admin_ctx).await.unwrap();
+        assert_eq!(audit_after_budget, audit_before_ctrl);
+        {
+            let env_bytes = serde_json::to_vec(&json!({
+                "credential": grader_secret,
+                "command": FormalOperatorCommand::RegisterControlCurrent {
+                    control: Box::new(ctrl_check.clone()),
+                },
+            }))
+            .unwrap();
+            let (res, raw) =
+                exchange_frame(&service_a, &store, grader_peer.clone(), &env_bytes).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw),
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_state_conflict",
+                        "details": {"state": "registration_not_latest"}
+                    }
+                })
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_after_budget
+            );
+
+            let (res, raw) =
+                exchange_frame(&service_b, &store, grader_peer.clone(), &env_bytes).await;
+            res.unwrap();
+            assert_eq!(decode_framed_wire(&raw)["status"], "complete");
+
+            // Also verify legacy RegisterControl (v1 schema) rejects non-latest host_a with Check 1.
+            let legacy_ctrl = crate::streaming_evaluator::RegisteredEvaluationControl {
+                schema_version: crate::streaming_evaluator::RegisteredEvaluationControl::SCHEMA
+                    .into(),
+                id: "ctrl-legacy-check1".into(),
+                v1_plan_snapshot: ctrl_check.v1_plan_snapshot.clone(),
+                formal_plan: ctrl_check.formal_plan.clone(),
+                alpha_plan: ctrl_check.alpha_plan.clone(),
+                optimizer_comparison: ctrl_check.optimizer_comparison.clone(),
+                optimization_budget: ctrl_check.optimization_budget.clone(),
+                early_stop_plan: ctrl_check.early_stop_plan.clone(),
+                anchor_matrix: ctrl_check.anchor_matrix.clone(),
+                attempt_id: ctrl_check.attempt_id.clone(),
+                fixed_sample_claim_id: ctrl_check.fixed_sample_claim_id.clone(),
+                billing_scope: ctrl_check.billing_scope.clone(),
+                executor_actor: ctrl_check.executor_actor.clone(),
+                evaluator_actor: ctrl_check.evaluator_actor.clone(),
+                proposer_actor: ctrl_check.proposer_actor.clone(),
+                approver_actor: ctrl_check.approver_actor.clone(),
+                oracle_digest: ctrl_check.oracle_digest.clone(),
+                grader_digest: ctrl_check.grader_digest.clone(),
+                fixed_grader: ctrl_check.fixed_grader.clone(),
+                evidence_scope: ctrl_check.evidence_scope,
+                created_at_unix_seconds: ctrl_check.created_at_unix_seconds,
+            };
+            let legacy_bytes = serde_json::to_vec(&json!({
+                "credential": grader_secret,
+                "command": FormalOperatorCommand::RegisterControl {
+                    control: Box::new(legacy_ctrl),
+                },
+            }))
+            .unwrap();
+            let audit_before_legacy_ctrl = store.verify_audit(&admin_ctx).await.unwrap();
+            let (res, raw) =
+                exchange_frame(&service_a, &store, grader_peer.clone(), &legacy_bytes).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "registration_not_latest"
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_before_legacy_ctrl
+            );
+        }
+
+        // Step 4b: StageCurrent Check 1 wins over Check 2; Check 2 refuses stale v1 bundle; fresh v2 succeeds.
+        let audit_before_stage = store.verify_audit(&admin_ctx).await.unwrap();
+        let stale_stage_req = make_stage_req(
+            &cid_v1_stale_after,
+            stale_bundle_new,
+            &prof_v1.environment_digest,
+        );
+        {
+            let env_bytes = serde_json::to_vec(&json!({
+                "credential": worker_secret,
+                "command": FormalOperatorCommand::StageCurrent {
+                    request: Box::new(stale_stage_req),
+                },
+            }))
+            .unwrap();
+            let (res, raw) =
+                exchange_frame(&service_a, &store, worker_peer.clone(), &env_bytes).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "registration_not_latest"
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_before_stage
+            );
+
+            let (res, raw) =
+                exchange_frame(&service_b, &store, worker_peer.clone(), &env_bytes).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw),
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_state_conflict",
+                        "details": {"state": "registration_stale"}
+                    }
+                })
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_before_stage
+            );
+        }
+
+        // Fresh v2 candidate stages cleanly on host_b.
+        let base_v2 = compile_via_current_inputs(
+            &store,
+            &prof_v2,
+            &root_v2,
+            SkillPatch {
+                content: PatchOp::ResetToBaseline,
+                applicability: PatchOp::ResetToBaseline,
+                counterexample: PatchOp::ResetToBaseline,
+                required_capabilities: PatchOp::ResetToBaseline,
+                dependencies: PatchOp::ResetToBaseline,
+            },
+            ImproverPatch {
+                instruction: PatchOp::ResetToBaseline,
+                max_candidates: PatchOp::ResetToBaseline,
+                max_rounds: PatchOp::ResetToBaseline,
+            },
+        )
+        .await;
+        let bundle_v2 = compile_via_current_inputs(
+            &store,
+            &prof_v2,
+            &root_v2,
+            SkillPatch {
+                content: PatchOp::Set {
+                    value: "v2 fresh active skill".into(),
+                },
+                ..Default::default()
+            },
+            ImproverPatch::default(),
+        )
+        .await;
+        // Fresh v2 candidate: non-latest host_a must return registration_not_latest before any bundle
+        // lookup/write; latest host_b stages cleanly.
+        {
+            let req_v2 = make_stage_req(
+                &cid_v2_active,
+                bundle_v2.clone(),
+                &prof_v2.environment_digest,
+            );
+            let env_bytes = serde_json::to_vec(&json!({
+                "credential": worker_secret,
+                "command": FormalOperatorCommand::StageCurrent {
+                    request: Box::new(req_v2),
+                },
+            }))
+            .unwrap();
+            let audit_before_fresh_stage = store.verify_audit(&admin_ctx).await.unwrap();
+            let (res, raw) =
+                exchange_frame(&service_a, &store, worker_peer.clone(), &env_bytes).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "registration_not_latest"
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_before_fresh_stage
+            );
+            let (res, _) =
+                exchange_frame(&service_b, &store, worker_peer.clone(), &env_bytes).await;
+            res.unwrap();
+        }
+
+        // Step 4c: Ticket issue refuses stale v1 candidate with formal_registration_stale & zero writes!
+        {
+            let ordered_clusters: Vec<_> = (0..9).map(|i| format!("cluster-{i}")).collect();
+            let pair = FrozenCandidatePair::new(
+                ctrl_check.v1_plan_snapshot.digest().unwrap(),
+                cid_v1_unapproved.clone(),
+                bundle_v1_unapproved.parent_digest.clone(),
+                3,
+            )
+            .unwrap();
+            let manifest = HoldoutManifest::issue_after_candidates_frozen(
+                &pair,
+                "nf-family-check-order",
+                ctrl_check.alpha_plan.digest().unwrap(),
+                SequentialMode::Disabled,
+                "epoch-1",
+                "slice-stale-issue",
+                ordered_clusters.clone(),
+                ordered_clusters
+                    .iter()
+                    .map(|id| hash(format!("src-stale-{id}").as_bytes()))
+                    .collect(),
+                "sampler-v1",
+                hash(b"oracle"),
+                ctrl_check.anchor_matrix.digest().unwrap(),
+                ctrl_check.grader_digest.clone(),
+                prof_v1.environment_digest.clone(),
+                hash(b"seed-stale-issue"),
+                4,
+            )
+            .unwrap();
+            let rotating_inputs: Vec<_> = ordered_clusters
+                .iter()
+                .enumerate()
+                .map(
+                    |(idx, cluster)| crate::streaming_evaluator::ProtectedInputRef {
+                        target_id: format!("r{idx}"),
+                        cluster_or_anchor_id: cluster.clone(),
+                        input_artifact_id: format!("input-stale-r{idx}"),
+                        input_digest: hash(format!("input-stale-r{idx}").as_bytes()),
+                    },
+                )
+                .collect();
+            let anchor_inputs = vec![crate::streaming_evaluator::ProtectedInputRef {
+                target_id: "a0".into(),
+                cluster_or_anchor_id: "anchor-1".into(),
+                input_artifact_id: "input-stale-a0".into(),
+                input_digest: hash(b"input-stale-a0"),
+            }];
+            let oracle_entries: Vec<_> = rotating_inputs
+                .iter()
+                .chain(anchor_inputs.iter())
+                .map(|input| crate::streaming_evaluator::FrozenOracleEntry {
+                    target_id: input.target_id.clone(),
+                    expected_answer_json: json!("ok").to_string(),
+                })
+                .collect();
+            let holdout_stale = crate::streaming_evaluator::ProtectedHoldoutRecordV2 {
+                schema_version: crate::streaming_evaluator::ProtectedHoldoutRecordV2::SCHEMA.into(),
+                id: "holdout-stale-issue".into(),
+                registration_id: ctrl_check.id.clone(),
+                frozen_configuration_digest: ctrl_check
+                    .frozen_configuration()
+                    .unwrap()
+                    .digest()
+                    .unwrap(),
+                pair,
+                manifest,
+                candidate_bundle_digest: bundle_v1_unapproved.digest.clone(),
+                baseline_bundle_digest: base_v1.digest.clone(),
+                rotating_inputs,
+                anchor_inputs,
+                oracle_payload_digest: fingerprint(&oracle_entries).unwrap(),
+                oracle_entries,
+            };
+            crate::streaming_evaluator::IndependentEvaluationControl::register_current_holdout(
+                &grader_ctx,
+                &store,
+                holdout_stale,
+            )
+            .await
+            .unwrap();
+            let audit_before_issue = store.verify_audit(&admin_ctx).await.unwrap();
+            let issue_err = crate::streaming_evaluator::IndependentEvaluationControl::issue_ticket(
+                &grader_ctx,
+                &store,
+                crate::streaming_evaluator::IssueTicketRequest {
+                    ticket_id: "ticket-stale-should-fail".into(),
+                    registration_id: ctrl_check.id.clone(),
+                    holdout_id: "holdout-stale-issue".into(),
+                    issued_at_unix_seconds: 5,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&issue_err, Error::Conflict(msg) if msg == "formal_registration_stale"),
+                "expected formal_registration_stale, got {issue_err:?}"
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_before_issue
+            );
+            assert!(matches!(
+                crate::streaming_evaluator::IndependentEvaluationControl::status(
+                    &grader_ctx,
+                    &store,
+                    "ticket-stale-should-fail"
+                )
+                .await,
+                Err(Error::NotFound)
+            ));
+        }
+
+        // Step 4d: Approve, Canary, Activate Check 1 & Check 2 ordering + zero writes.
+        let audit_before_aca = store.verify_audit(&admin_ctx).await.unwrap();
+        // Approve stale cand_v1_unapproved: host_a -> registration_not_latest; host_b -> registration_stale.
+        {
+            let (res, raw) = approve_cmd(&service_a, &cid_v1_unapproved, &rep_v1_unapproved).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "registration_not_latest"
+            );
+            let (res, raw) = approve_cmd(&service_b, &cid_v1_unapproved, &rep_v1_unapproved).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "registration_stale"
+            );
+        }
+        // Canary stale rel_v1_approved: host_a -> registration_not_latest; host_b -> registration_stale.
+        // Nonexistent release on non-latest host_a must also return registration_not_latest (Check 1 first).
+        {
+            let missing_bytes = serde_json::to_vec(&json!({
+                "credential": admin_secret,
+                "command": FormalOperatorCommand::Canary { release_id: "release-missing-check1".into() },
+            }))
+            .unwrap();
+            let (res, raw) =
+                exchange_frame(&service_a, &store, admin_peer.clone(), &missing_bytes).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "registration_not_latest"
+            );
+
+            let env_bytes = serde_json::to_vec(&json!({
+                "credential": admin_secret,
+                "command": FormalOperatorCommand::Canary { release_id: rel_v1_approved.id.clone() },
+            }))
+            .unwrap();
+            let (res, raw) =
+                exchange_frame(&service_a, &store, admin_peer.clone(), &env_bytes).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "registration_not_latest"
+            );
+            let (res, raw) =
+                exchange_frame(&service_b, &store, admin_peer.clone(), &env_bytes).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "registration_stale"
+            );
+        }
+        // Activate stale rel_v1_canary: host_a -> registration_not_latest; host_b -> registration_stale.
+        {
+            let env_bytes = serde_json::to_vec(&json!({
+                "credential": admin_secret,
+                "command": FormalOperatorCommand::Activate {
+                    release_id: rel_v1_canary.id.clone(),
+                    expected_pointer_epoch: 1,
+                },
+            }))
+            .unwrap();
+            let (res, raw) =
+                exchange_frame(&service_a, &store, admin_peer.clone(), &env_bytes).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "registration_not_latest"
+            );
+            let (res, raw) =
+                exchange_frame(&service_b, &store, admin_peer.clone(), &env_bytes).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "registration_stale"
+            );
+        }
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_before_aca
+        );
+
+        // Step 5: Evaluate, Approve, Canary, Activate fresh cand_v2_active (superseding v1 rel_v1_active!).
+        let rep_v2 = run_full_v3_eval(
+            &store,
+            &service_b,
+            &host_b,
+            &set_b,
+            &loaded_b,
+            &prov_b,
+            &meter_b,
+            &prof_v2,
+            &cid_v2_active,
+            &bundle_v2,
+            &base_v2,
+            "v2a",
+        )
+        .await;
+        let (res, _) = approve_cmd(&service_b, &cid_v2_active, &rep_v2).await;
+        let rel_v2: crate::release_store::PersistentRelease =
+            serde_json::from_value(res.unwrap()).unwrap();
+        {
+            let env_bytes = serde_json::to_vec(&json!({
+                "credential": admin_secret,
+                "command": FormalOperatorCommand::Canary { release_id: rel_v2.id.clone() },
+            }))
+            .unwrap();
+            let (res, _) = exchange_frame(&service_b, &store, admin_peer.clone(), &env_bytes).await;
+            res.unwrap();
+        }
+        {
+            let env_bytes = serde_json::to_vec(&json!({
+                "credential": admin_secret,
+                "command": FormalOperatorCommand::Activate {
+                    release_id: rel_v2.id.clone(),
+                    expected_pointer_epoch: 1,
+                },
+            }))
+            .unwrap();
+            let (res, _) = exchange_frame(&service_b, &store, admin_peer.clone(), &env_bytes).await;
+            res.unwrap();
+        }
+
+        // Verify superseded v1 release (Worker=host_a v1, Admin=host_b v2 >= v1) passes read checks,
+        // while a forged Admin action signed by older host_a (v1 < v2) on rel_v2 is REFUSED!
+        {
+            let mut s = store.session().await.unwrap();
+            let rel1_sup: crate::release_store::PersistentRelease = s
+                .need(&admin_ctx, "release", &rel_v1_active.id)
+                .await
+                .unwrap();
+            assert_eq!(
+                rel1_sup.state,
+                crate::release_store::PersistentReleaseState::Superseded
+            );
+            let cand1: crate::release_store::ReadCandidate = s
+                .need(&admin_ctx, "artifact", &cid_v1_active)
+                .await
+                .unwrap();
+            verify_read_release_principal(&mut s, &admin_ctx, &rel1_sup, &cand1)
+                .await
+                .expect("superseded v1 release with v2 Admin action must pass");
+            let rel1_val = serde_json::to_value(&rel1_sup).unwrap();
+            require_registered_body_authority(
+                &mut s,
+                &admin_ctx,
+                "release",
+                &rel1_sup.id,
+                &rel1_val,
+            )
+            .await
+            .expect("superseded v1 release body authority with v2 Admin action must pass");
+
+            // Forged older-host Admin action on rel_v2 (pinned v2) signed by host_a (v1 < v2): MUST REFUSE!
+            let rel2_live: crate::release_store::PersistentRelease =
+                s.need(&admin_ctx, "release", &rel_v2.id).await.unwrap();
+            let cand2: crate::release_store::ReadCandidate = s
+                .need(&admin_ctx, "artifact", &cid_v2_active)
+                .await
+                .unwrap();
+            let rel2_val = serde_json::to_value(&rel2_live).unwrap();
+            let forged_act_id = principal_action_id("release", &rel2_live.id, Role::Admin).unwrap();
+            let serving_a_ctx =
+                Context::new("n", &host_a.serving_principal.actor, Role::Worker).unwrap();
+            let forged_act = PrincipalAction {
+                id: forged_act_id.clone(),
+                schema_version: PRINCIPAL_ACTION_SCHEMA.into(),
+                namespace: "n".into(),
+                host_registration_id: loaded_a.id.clone(),
+                host_digest: fingerprint(&loaded_a).unwrap(),
+                principal_set_digest: set_a.binding_digest().unwrap(),
+                role: Role::Admin,
+                actor: set_a.administrator.actor.clone(),
+                uid: set_a.administrator.uid,
+                principal: set_a.administrator.principal.clone(),
+                credential_digest: set_a.administrator.credential_digest.clone(),
+                subject_kind: "release".into(),
+                subject_id: rel2_live.id.clone(),
+                subject_content_digest: content_digest(&rel2_live).unwrap(),
+                operation: "activate".into(),
+                authenticated_request_digest: hash(b"forged-older-host"),
+                peer_uid: set_a.administrator.uid,
+                peer_gid: Some(100),
+                peer_pid: Some(9299),
+                authority_pid: std::process::id(),
+                authority_uid: self_uid,
+                authority_executable_digest: exe_digest.clone(),
+            };
+            s.put(
+                &serving_a_ctx,
+                "artifact",
+                &forged_act_id,
+                serving_a_ctx.actor(),
+                &forged_act,
+            )
+            .await
+            .unwrap();
+            put_serving_audit(
+                &mut s,
+                serving_a_ctx.namespace(),
+                serving_a_ctx.actor(),
+                "artifact",
+                &forged_act_id,
+                &serde_json::to_value(&forged_act).unwrap(),
+            )
+            .await;
+            assert!(
+                verify_read_release_principal(&mut s, &admin_ctx, &rel2_live, &cand2)
+                    .await
+                    .is_err(),
+                "v2 release signed by older v1 host must be refused"
+            );
+            assert!(
+                require_registered_body_authority(
+                    &mut s,
+                    &admin_ctx,
+                    "release",
+                    &rel2_live.id,
+                    &rel2_val
+                )
+                .await
+                .is_err(),
+                "v2 release body authority signed by older v1 host must be refused"
+            );
+            drop(s); // rollback forged mutation!
+        }
+
+        // Step 6: Rollback from rel_v2 (v2, host_b) back to rel_v1_active (v1, host_a):
+        // 6a) Non-latest host_a -> registration_not_latest (zero writes).
+        let audit_before_rb = store.verify_audit(&admin_ctx).await.unwrap();
+        let rb_cmd = FormalOperatorCommand::Rollback {
+            profile_id: profile_id.into(),
+            target_release_id: rel_v1_active.id.clone(),
+            expected_pointer_epoch: 2,
+            environment_digest: rel_v1_active.environment_digest.clone(),
+        };
+        let rb_bytes =
+            serde_json::to_vec(&json!({"credential": admin_secret, "command": rb_cmd})).unwrap();
+        {
+            let (res, raw) =
+                exchange_frame(&service_a, &store, admin_peer.clone(), &rb_bytes).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw),
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_state_conflict",
+                        "details": {"state": "registration_not_latest"}
+                    }
+                })
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_before_rb
+            );
+        }
+
+        // 6b) Broken chain (tampered previous_version_digest on v2 regver) -> registration_chain_broken (zero writes).
+        let ver_v2_id = FormalRegistrationVersion::compute_id("n", profile_id, 2).unwrap();
+        let orig_ver_v2: Value = {
+            let mut s = store.session().await.unwrap();
+            let v: Value = s.need(&admin_ctx, "artifact", &ver_v2_id).await.unwrap();
+            let mut bad = v.clone();
+            bad["previous_version_digest"] = json!(hash(b"broken-prev-link"));
+            s.put(&admin_ctx, "artifact", &ver_v2_id, admin_ctx.actor(), &bad)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            v
+        };
+        let audit_before_broken = store.verify_audit(&admin_ctx).await.unwrap();
+        {
+            let (res, raw) =
+                exchange_frame(&service_b, &store, admin_peer.clone(), &rb_bytes).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw),
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_state_conflict",
+                        "details": {"state": "registration_chain_broken"}
+                    }
+                })
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_before_broken
+            );
+        }
+        // Restore intact v2 regver.
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &admin_ctx,
+                "artifact",
+                &ver_v2_id,
+                admin_ctx.actor(),
+                &orig_ver_v2,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+
+        // 6b-ii) Orphan target (Superseded release whose candidate binding is absent/unreachable) -> registration_chain_broken (zero writes).
+        {
+            let mut rel_orphan = rel_v1_active.clone();
+            rel_orphan.id = "release-orphan-target-check".into();
+            rel_orphan.candidate_id = hash(b"orphan-cand-no-binding");
+            rel_orphan.state = crate::release_store::PersistentReleaseState::Superseded;
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &admin_ctx,
+                "release",
+                &rel_orphan.id,
+                admin_ctx.actor(),
+                &rel_orphan,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+            let audit_before_orphan = store.verify_audit(&admin_ctx).await.unwrap();
+            let rb_orphan_bytes = serde_json::to_vec(&json!({
+                "credential": admin_secret,
+                "command": FormalOperatorCommand::Rollback {
+                    profile_id: profile_id.into(),
+                    target_release_id: rel_orphan.id.clone(),
+                    expected_pointer_epoch: 2,
+                    environment_digest: rel_orphan.environment_digest.clone(),
+                },
+            }))
+            .unwrap();
+            let (res, raw) =
+                exchange_frame(&service_b, &store, admin_peer.clone(), &rb_orphan_bytes).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "registration_chain_broken"
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_before_orphan
+            );
+        }
+
+        // 6c) Intact chain: Rollback succeeds, re-activates rel_v1_active (epoch 3), rolls back rel_v2!
+        {
+            let (res, raw) =
+                exchange_frame(&service_b, &store, admin_peer.clone(), &rb_bytes).await;
+            res.expect("rollback across intact v2 -> v1 chain must succeed");
+            assert_eq!(decode_framed_wire(&raw)["status"], "complete");
+        }
+        // Post-rollback read verification: pointer (epoch=3, active=rel_v1_active), rel_v1_active, rel_v2!
+        {
+            let mut s = store.session().await.unwrap();
+            let ptr_id = format!("profile-pointer-{profile_id}");
+            let ptr: crate::release_store::PersistentProfilePointer =
+                s.need(&admin_ctx, "pointer", &ptr_id).await.unwrap();
+            assert_eq!(ptr.epoch, 3);
+            assert_eq!(
+                ptr.active_release_id.as_deref(),
+                Some(rel_v1_active.id.as_str())
+            );
+            let ptr_val = serde_json::to_value(&ptr).unwrap();
+            require_registered_body_authority(&mut s, &admin_ctx, "pointer", &ptr_id, &ptr_val)
+                .await
+                .expect("post-rollback pointer must verify");
+
+            let rel1_post: crate::release_store::PersistentRelease = s
+                .need(&admin_ctx, "release", &rel_v1_active.id)
+                .await
+                .unwrap();
+            assert_eq!(
+                rel1_post.state,
+                crate::release_store::PersistentReleaseState::Active
+            );
+            let rel2_post: crate::release_store::PersistentRelease =
+                s.need(&admin_ctx, "release", &rel_v2.id).await.unwrap();
+            assert_eq!(
+                rel2_post.state,
+                crate::release_store::PersistentReleaseState::RolledBack
+            );
+
+            let cand1: crate::release_store::ReadCandidate = s
+                .need(&admin_ctx, "artifact", &cid_v1_active)
+                .await
+                .unwrap();
+            let rel1_val = serde_json::to_value(&rel1_post).unwrap();
+            require_registered_body_authority(
+                &mut s,
+                &admin_ctx,
+                "release",
+                &rel1_post.id,
+                &rel1_val,
+            )
+            .await
+            .expect("post-rollback active v1 release body authority must verify");
+            verify_read_release_principal(&mut s, &admin_ctx, &rel1_post, &cand1)
+                .await
+                .expect("post-rollback active v1 release principal must verify");
+            verify_read_issued_authority(&mut s, &admin_ctx, &rel1_post.report_id, &cand1)
+                .await
+                .expect("post-rollback active v1 issued authority must verify");
+            s.commit().await.unwrap();
+        }
 
         store.close().await;
         println!("{DONE}");
