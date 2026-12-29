@@ -273,3 +273,143 @@ pub const MAX_ACTIVE_LEASES: u64 = CapacityItem::ActiveLease.limit();
 pub const MAX_STAGED_PACKAGES: u64 = CapacityItem::StagingPackage.limit();
 pub const MAX_CONCURRENT_DISPATCH: u64 = CapacityItem::ConcurrentManagementDispatch.limit();
 pub const MAX_SKILL_GROUPS_PER_JOB: u64 = CapacityItem::SkillGroupPerJob.limit();
+
+// Phase-2 limits that have a fixed number (plan2:AM-07, plan2:AM-38, plan2:AM-50).
+// Derived limits have none. governance/capacity-limits.json records what each does when full.
+pub const MAX_MEMORY_BANKS: u64 = 100;
+pub const MAX_ACTIVE_SHARED_RECORDS: u64 = 2_000;
+pub const MAX_ACTIVE_SESSION_RECORDS: u64 = 1_000;
+pub const MAX_MEMORY_RECORDS: u64 = 500_000;
+pub const MAX_MEMORY_DIFF_EVENTS: u64 = 1_000_000;
+/// Upstream closure a single record may have when written; reads allow more.
+pub const MAX_RECORD_UPSTREAM_NODES: u64 = 9_000;
+pub const MAX_LIVE_SNAPSHOTS: u64 = 100;
+pub const MAX_SNAPSHOTS: u64 = 10_000;
+pub const MAX_MEMORY_PROMOTIONS: u64 = 50_000;
+pub const MAX_MEMORY_INGESTS: u64 = 50_000;
+pub const MAX_ECHO_SPANS_BYTES: usize = 16_384;
+pub const MAX_CODE_THREADS: u64 = 20_000;
+pub const MAX_CODE_ROUNDS: u64 = 20_000;
+pub const MAX_CODE_ROUND_PATCH_BYTES: usize = 1_048_576;
+pub const MAX_RECALL_RECEIPTS: u64 = 100_000;
+pub const MAX_RECALL_RECEIPT_ITEMS: u64 = 55;
+pub const MAX_ARCHIVED_SERVICE_RUNS: u64 = 200_000;
+pub const MAX_MEMORY_ACCEPTANCES: u64 = 50_000;
+pub const MAX_MEMORY_POLICY_ENABLEMENTS: u64 = 1_000;
+pub const MAX_DEV_CHANNEL_ENABLEMENTS: u64 = 1_000;
+pub const MAX_FINDING_ACKS: u64 = 10_000;
+/// Each development compiler profile, empty root and profile selection record.
+pub const MAX_DEV_PROFILE_RECORDS_PER_NAMESPACE: u64 = 1;
+pub const MAX_DEV_PARENT_SELECTIONS: u64 = 1_200;
+pub const MAX_INSTANCE_KIND_RECORDS: u64 = 1;
+pub const MAX_DELIVERY_SURFACE_RECORDS: u64 = 10_000;
+pub const MAX_DELIVERY_SURFACE_SELECTIONS_PER_POINTER: u64 = 1;
+pub const MAX_FORMAL_REGISTRATION_VERSIONS: u64 = 1_000;
+pub const MAX_META_HOLDOUTS: u64 = 10;
+pub const MAX_HOST_CERTIFICATIONS: u64 = 100;
+pub const MAX_ROUTING_POLICIES: u64 = 1_000;
+pub const MAX_ROUTING_BINDINGS: u64 = 10_000;
+pub const MAX_ACTIVE_MODEL_SERVICES: u64 = 1_000;
+pub const MAX_BUDGET_LIMIT_AMENDS: u64 = 100;
+pub const MAX_AGENT_IDENTITIES: u64 = 8;
+pub const MAX_HOST_IDENTITIES: u64 = 8;
+pub const MAX_OBSERVER_IDENTITIES: u64 = 1;
+pub const MAX_TAINT_TRACE_ITEMS: usize = 10_000;
+pub const MAX_STEP_SOURCE_RUNS: usize = 16;
+pub const MAX_LINEAGE_DEPTH: u64 = 16;
+pub const MAX_LINEAGE_SOURCES: usize = 256;
+
+/// The limits a `memory_capacity_exceeded` refusal can name in `details.limit_name`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryLimit {
+    BankCount,
+    ActiveRecordsShared,
+    ActiveRecordsSession,
+    RecordsTotal,
+    DiffEvents,
+    SnapshotsLive,
+    SnapshotsTotal,
+    Promotions,
+    Ingests,
+    RecallReceipts,
+    Acceptances,
+    PolicyEnablements,
+}
+
+impl MemoryLimit {
+    pub const ALL: [Self; 12] = [
+        Self::BankCount,
+        Self::ActiveRecordsShared,
+        Self::ActiveRecordsSession,
+        Self::RecordsTotal,
+        Self::DiffEvents,
+        Self::SnapshotsLive,
+        Self::SnapshotsTotal,
+        Self::Promotions,
+        Self::Ingests,
+        Self::RecallReceipts,
+        Self::Acceptances,
+        Self::PolicyEnablements,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::BankCount => "bank_count",
+            Self::ActiveRecordsShared => "active_records_shared",
+            Self::ActiveRecordsSession => "active_records_session",
+            Self::RecordsTotal => "records_total",
+            Self::DiffEvents => "diff_events",
+            Self::SnapshotsLive => "snapshots_live",
+            Self::SnapshotsTotal => "snapshots_total",
+            Self::Promotions => "promotions",
+            Self::Ingests => "ingests",
+            Self::RecallReceipts => "recall_receipts",
+            Self::Acceptances => "acceptances",
+            Self::PolicyEnablements => "policy_enablements",
+        }
+    }
+
+    pub const fn limit(self) -> u64 {
+        match self {
+            Self::BankCount => MAX_MEMORY_BANKS,
+            Self::ActiveRecordsShared => MAX_ACTIVE_SHARED_RECORDS,
+            Self::ActiveRecordsSession => MAX_ACTIVE_SESSION_RECORDS,
+            Self::RecordsTotal => MAX_MEMORY_RECORDS,
+            Self::DiffEvents => MAX_MEMORY_DIFF_EVENTS,
+            Self::SnapshotsLive => MAX_LIVE_SNAPSHOTS,
+            Self::SnapshotsTotal => MAX_SNAPSHOTS,
+            Self::Promotions => MAX_MEMORY_PROMOTIONS,
+            Self::Ingests => MAX_MEMORY_INGESTS,
+            Self::RecallReceipts => MAX_RECALL_RECEIPTS,
+            Self::Acceptances => MAX_MEMORY_ACCEPTANCES,
+            Self::PolicyEnablements => MAX_MEMORY_POLICY_ENABLEMENTS,
+        }
+    }
+}
+
+/// The bounds one store enforces (plan2:RV-112). Every store a shipped build
+/// opens has the default; only test seams open one with another set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapacityLimits {
+    pub active_shared_records: u64,
+    pub active_session_records: u64,
+    pub record_upstream_nodes: u64,
+    pub code_threads: u64,
+    pub diff_events: u64,
+    pub runs: u64,
+    pub finding_acks: u64,
+}
+
+impl Default for CapacityLimits {
+    fn default() -> Self {
+        Self {
+            active_shared_records: MAX_ACTIVE_SHARED_RECORDS,
+            active_session_records: MAX_ACTIVE_SESSION_RECORDS,
+            record_upstream_nodes: MAX_RECORD_UPSTREAM_NODES,
+            code_threads: MAX_CODE_THREADS,
+            diff_events: MAX_MEMORY_DIFF_EVENTS,
+            runs: MAX_RUNS,
+            finding_acks: MAX_FINDING_ACKS,
+        }
+    }
+}
