@@ -522,8 +522,13 @@ fn a_secret_in_any_of_the_four_places_reaches_no_candidate() {
         let text = format!("{:?}", got.candidates);
         assert!(!text.contains(&secret[..12]), "{place}: {text}");
         assert!(text.contains("[REDACTED:github_token]"), "{place}: {text}");
-        // A marker is not a hit.
-        assert!(got.gap_reasons.is_empty(), "{place}: {:?}", got.gap_reasons);
+        // A marker is not a hit; a fix with only a marked path is withheld.
+        let want: &[&str] = if place == 2 {
+            &["output_tripwire:github_token"]
+        } else {
+            &[]
+        };
+        assert_eq!(got.gap_reasons, want, "{place}");
     }
 }
 
@@ -1226,6 +1231,7 @@ fn a_withheld_fix_is_judged_by_the_changes_of_its_own_runs() {
             "output_tripwire:github_token",
             "output_tripwire:rubric_hidden_test_path",
             "output_tripwire:rubric_hidden_test_path",
+            "output_tripwire:github_token",
         ]
     );
 }
@@ -1315,11 +1321,15 @@ fn a_hidden_path_in_the_text_of_a_file_or_a_secret_in_a_path_does_not_hide_it() 
     );
     let secret = secret_path();
     let got = fixed(&[&secret], &modified(&secret));
+    // The path candidate is as it was.
     assert_eq!(
-        summaries(&got)[0],
-        "fix: make | was: error: x | changed: [REDACTED:github_token]"
+        summaries(&got),
+        [
+            "command: make -> exit 0",
+            "edit: [REDACTED:github_token] | hunks: +1",
+        ]
     );
-    assert_eq!(summaries(&got).len(), 3);
+    assert_eq!(got.gap_reasons, ["output_tripwire:github_token"]);
 }
 
 #[test]

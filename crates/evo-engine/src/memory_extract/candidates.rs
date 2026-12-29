@@ -1,8 +1,7 @@
 //! The three candidate families, derived without a model (plan2:AM-11,
 //! plan2:D-64, plan2:RV-69, plan2:D-121, plan2:A1-05). Every text comes from
 //! prepared events that passed the gate and from the redacted diff. A fix all
-//! of whose changed paths the tripwire replaced, a hidden file among them, is
-//! only a gap reason.
+//! of whose changed paths the tripwire replaced is only a gap reason.
 use super::gate::gate;
 use super::lines::{Line, Structured, cut, structured};
 use super::prepare::{DiffInput, EventKind, Outcome, Prepared, ToolClass, TraceEvent, prepare};
@@ -285,39 +284,16 @@ fn first_hit<'a>(
         .or_else(|| lines.into_iter().find_map(|line| line.hit)))
 }
 
-/// Paths, each at its last change.
+/// The changes before a position: each path that may be named at its last
+/// change, and each rule that took one away at its last. It only moves forward,
+/// so that many fixes do not each walk every change between.
 #[derive(Default)]
-struct Paths<'a> {
+struct LastChanges<'a> {
+    next: usize,
     last: BTreeMap<&'a str, usize>,
     /// The positions of `last`, and those of them whose path has a section.
     all: BTreeSet<usize>,
     patched: BTreeSet<usize>,
-}
-
-impl<'a> Paths<'a> {
-    fn insert(&mut self, path: &'a str, at: usize, sections: &Sections<'_>) {
-        if let Some(before) = self.last.insert(path, at) {
-            self.all.remove(&before);
-            self.patched.remove(&before);
-        }
-        self.all.insert(at);
-        if sections.contains_key(path) {
-            self.patched.insert(at);
-        }
-    }
-}
-
-/// The changes before a position. It only moves forward, so that many fixes do
-/// not each walk every change between.
-#[derive(Default)]
-struct LastChanges<'a> {
-    next: usize,
-    /// Paths the tripwire left as they were, and those it replaced a secret in.
-    left: Paths<'a>,
-    marked: Paths<'a>,
-    /// The last change of a hidden file.
-    hidden: Option<usize>,
-    /// Each rule that took a path away, at its last change.
     taken: BTreeMap<usize, usize>,
 }
 
@@ -326,25 +302,21 @@ impl<'a> LastChanges<'a> {
         for (at, change) in changes.iter().enumerate().take(to).skip(self.next) {
             if let Some(rule) = change.file.taken {
                 self.taken.insert(rule, at);
+                continue;
             }
-            match (change.file.path.as_deref(), change.file.taken) {
-                (None, _) => self.hidden = Some(at),
-                (Some(path), None) => self.left.insert(path, at, sections),
-                (Some(path), Some(_)) => self.marked.insert(path, at, sections),
+            let Some(path) = change.file.path.as_deref() else {
+                continue;
+            };
+            if let Some(before) = self.last.insert(path, at) {
+                self.all.remove(&before);
+                self.patched.remove(&before);
+            }
+            self.all.insert(at);
+            if sections.contains_key(path) {
+                self.patched.insert(at);
             }
         }
         self.next = self.next.max(to);
-    }
-
-    /// The paths a fix names for the changes since `from`. Secret-marked ones
-    /// count only when no other file changed.
-    fn named(&self, from: usize) -> &Paths<'a> {
-        let left = self.left.all.range(from..).next().is_some();
-        if left || self.hidden.is_some_and(|at| at >= from) {
-            &self.left
-        } else {
-            &self.marked
-        }
     }
 
     /// The first rule of the file that took away a path changed since `from`.
@@ -404,9 +376,8 @@ fn command_and_fix(
                 latest.advance(changes, to, sections);
                 // Of the paths changed between, in the order of their last change.
                 let path = |&at: &usize| changes[at].file.path.as_deref();
-                let named = latest.named(from);
-                let paths = named.all.range(from..).filter_map(path);
-                let patched = named.patched.range(from..).filter_map(path);
+                let paths = latest.all.range(from..).filter_map(path);
+                let patched = latest.patched.range(from..).filter_map(path);
                 let taken = match latest.first_taken(from) {
                     Some(rule) => rules()?.get(rule).map(|rule| rule.rule_id.as_str()),
                     None => None,
