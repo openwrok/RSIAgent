@@ -203,9 +203,17 @@ impl AuthIdentity {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AuthRegistry {
     identities: Arc<BTreeMap<String, AuthIdentity>>,
+}
+
+impl std::fmt::Debug for AuthRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthRegistry")
+            .field("identities_count", &self.identities.len())
+            .finish()
+    }
 }
 
 impl AuthRegistry {
@@ -1003,10 +1011,36 @@ async fn prepare(
         )
         .into());
     }
-    let result = state
-        .service
-        .prepare_complete(&caller, request, &state.prepare_config)
-        .await?;
+    let result = if let Some(host_class) = caller_identity.host_class() {
+        let run_ingress = match caller_identity.ingress() {
+            Some("http") => Some(evo_core::ServiceRunIngress::Http),
+            Some("mcp_bridge") => Some(evo_core::ServiceRunIngress::McpBridge),
+            _ => None,
+        };
+        state
+            .service
+            .prepare_complete_with_meta(
+                &caller,
+                request,
+                &state.prepare_config,
+                evo_engine::service::ServiceRunMeta {
+                    host_class: Some(host_class.to_string()),
+                    ingress: run_ingress,
+                    host_registration: Some(PrepareConfigTable::infer_registration(
+                        &state.prepare_config,
+                    )),
+                    session_id: None,
+                    host_model: None,
+                    eval_arm_sha256: None,
+                },
+            )
+            .await?
+    } else {
+        state
+            .service
+            .prepare_complete(&caller, request, &state.prepare_config)
+            .await?
+    };
     to_json(result)
 }
 
@@ -1096,8 +1130,17 @@ async fn read_snapshot(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let caller = state.auth.authenticate(&headers)?;
+    let caller_identity = state.auth.authenticate_identity(&headers)?;
+    let caller = caller_identity.context()?;
     let input: HostSnapshotInput = strict_typed(&body, "invalid_snapshot_payload")?;
+    caller.require(&[Role::Host])?;
+    identifier(&input.run_id)?;
+    if let Some(host_class) = caller_identity.host_class() {
+        let scope = state.service.run_host_scope(&caller, &input.run_id).await?;
+        if scope.host_class.as_deref() != Some(host_class) {
+            return Err(Error::NotFound.into());
+        }
+    }
     to_json(
         state
             .service
@@ -1111,9 +1154,28 @@ async fn record_trace(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let caller = state.auth.authenticate(&headers)?;
+    let caller_identity = state.auth.authenticate_identity(&headers)?;
+    let caller = caller_identity.context()?;
     let authority: StoredTraceAuthority = strict_typed(&body, "invalid_trace_payload")?;
-    state.service.record_trace(&caller, &authority).await?;
+    let attribution = caller_identity
+        .host_class()
+        .map(|host_class| evo_core::HostAttribution {
+            actor_host: caller_identity.actor().to_string(),
+            actor_host_class: host_class.to_string(),
+            source_ingress: Some(evo_core::ServiceRunIngress::Http),
+        });
+    state
+        .service
+        .record_trace_with_attribution(&caller, &authority, attribution.as_ref())
+        .await
+        .map_err(|error| match error {
+            Error::Invalid(ref msg) if msg.starts_with("record.body:") => HttpError {
+                status: StatusCode::BAD_REQUEST,
+                code: "invalid_input",
+                details: Some(json!({"field": "record.body"})),
+            },
+            other => HttpError::from(other),
+        })?;
     Ok(Json(json!({"id":authority.record.id,"stored":true})))
 }
 
@@ -1122,12 +1184,27 @@ async fn record_application(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let caller = state.auth.authenticate(&headers)?;
+    let caller_identity = state.auth.authenticate_identity(&headers)?;
+    let caller = caller_identity.context()?;
     let input: HostApplicationInput = strict_typed(&body, "invalid_application_payload")?;
+    caller.require(&[Role::Host])?;
     identifier(&input.run_id)?;
+    let attribution = if let Some(host_class) = caller_identity.host_class() {
+        let scope = state.service.run_host_scope(&caller, &input.run_id).await?;
+        if scope.host_class.as_deref() != Some(host_class) {
+            return Err(Error::NotFound.into());
+        }
+        Some(evo_core::HostAttribution {
+            actor_host: caller_identity.actor().to_string(),
+            actor_host_class: host_class.to_string(),
+            source_ingress: scope.ingress,
+        })
+    } else {
+        None
+    };
     let result = state
         .service
-        .record_application(
+        .record_application_with_attribution(
             &caller,
             &input.run_id,
             TrustedHostExecutionEvidence {
@@ -1141,6 +1218,7 @@ async fn record_application(
                 execution_receipt_id: input.execution_receipt_id,
                 truncated: input.truncated,
             },
+            attribution.as_ref(),
         )
         .await?;
     to_json(result)
@@ -1422,10 +1500,15 @@ mod tests {
     fn registry_hashes_tokens_and_rejects_short_secrets() {
         let identity = AuthIdentity::new("n", "a", Role::Agent).unwrap();
         assert!(AuthRegistry::from_plaintext(vec![("short".into(), identity.clone())]).is_err());
-        let registry =
-            AuthRegistry::from_plaintext(vec![("0123456789abcdef".into(), identity)]).unwrap();
+        let token = "0123456789abcdef";
+        let digest = hash(token.as_bytes());
+        let registry = AuthRegistry::from_plaintext(vec![(token.into(), identity)]).unwrap();
         assert!(registry.is_configured());
-        assert!(!registry.identities.contains_key("0123456789abcdef"));
+        assert!(!registry.identities.contains_key(token));
+        let rendered = format!("{registry:?}");
+        assert!(!rendered.contains(token));
+        assert!(!rendered.contains(&digest));
+        assert!(rendered.contains("identities_count: 1"));
     }
 
     #[test]
