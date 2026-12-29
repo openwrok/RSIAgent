@@ -133,19 +133,12 @@ pub async fn projections_complete(store: &Store) -> Result<bool> {
 
 /// Sets the rows whose source is revoked to `revoked`, 500 to a transaction,
 /// and returns how many there were; with `write` false it only counts them. A
-/// revoked source is what the backfill takes for one. A cleared record no
-/// longer names its own sources, so its redaction counts, for a report also
-/// that of the candidate its ticket names.
+/// revoked source is what the backfill takes for one, and also, since a
+/// cleared record no longer names its own sources, its redaction.
 pub(crate) async fn revoke_projections(store: &Store, write: bool) -> Result<u64> {
     let mut tx = store.pool.begin().await.map_err(internal)?;
     let sources = collect(&mut tx).await?;
     let mut stale = Vec::new();
-    let candidate_roots = |id: &str| {
-        [
-            ("artifact".to_owned(), id.to_owned()),
-            ("candidate".to_owned(), id.to_owned()),
-        ]
-    };
     let rows: Vec<Key> = sqlx::query_as(
         "SELECT namespace,candidate_id FROM view_candidate_index WHERE state<>'revoked'",
     )
@@ -153,8 +146,12 @@ pub(crate) async fn revoke_projections(store: &Store, write: bool) -> Result<u64
     .await
     .map_err(internal)?;
     for key in rows {
+        let roots = [
+            ("artifact".into(), key.1.clone()),
+            ("candidate".into(), key.1.clone()),
+        ];
         if sources.candidates.get(&key).is_some_and(|c| c.revoked)
-            || upstream_revoked(&mut tx, &key.0, &candidate_roots(&key.1)).await?
+            || upstream_revoked(&mut tx, &key.0, &roots).await?
         {
             stale.push((REVOKE_CANDIDATE, key));
         }
@@ -165,18 +162,10 @@ pub(crate) async fn revoke_projections(store: &Store, write: bool) -> Result<u64
             .await
             .map_err(internal)?;
     for key in rows {
-        let report = sources.reports.get(&key);
         let physical = format!("e05-{}", fingerprint(&(FORMAL_KIND, &key.1))?);
-        let mut revoked = report.is_some_and(|r| r.revoked)
-            || upstream_revoked(&mut tx, &key.0, &[("artifact".into(), physical)]).await?;
-        let ticket = report.map_or(&key.1, |r| &r.ticket_id);
-        if let Some(named) = sources.tickets.get(&(key.0.clone(), ticket.clone())) {
-            for id in named {
-                revoked =
-                    revoked || upstream_revoked(&mut tx, &key.0, &candidate_roots(id)).await?;
-            }
-        }
-        if revoked {
+        if sources.reports.get(&key).is_some_and(|r| r.revoked)
+            || upstream_revoked(&mut tx, &key.0, &[("artifact".into(), physical)]).await?
+        {
             stale.push((REVOKE_REPORT, key));
         }
     }
