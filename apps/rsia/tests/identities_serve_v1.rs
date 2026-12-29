@@ -1468,6 +1468,7 @@ async fn mt12_and_mt08_restart_token_rotation_revocation_queued_job_and_zero_lea
         generation: 0,
         diagnostics: Vec::new(),
         created_at: evo_core::now().unwrap(),
+        finished_at: None,
         cancel_arrival: None,
         pending_terminal_state: None,
         optimization: None,
