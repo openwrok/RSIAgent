@@ -622,6 +622,10 @@ def verify_manifest(backup):
             raise IsolationError("manifest/database watermark mismatch")
     return manifest,raw,watermarks
 
+# The restore knows these formats. The revocation cleanup clears their content, so
+# protected_facts does not compare them for equality.
+NOT_PROTECTED_SCHEMAS = ("rsia.management_private_input.v2",)
+
 def protected_facts(con,namespaces):
     # Conservative restore: later consumption requires a new backup; never reset a ledger.
     # The schema list below is mirrored by evo-storage lifecycle.rs (PROTECTED_SCHEMA_VERSIONS
