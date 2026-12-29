@@ -13,8 +13,8 @@ CI and every working environment use the same versions.
 
 Tests run with the profile in the root `Cargo.toml` and nothing else: this workspace's own
 crates without optimization, third-party crates with `opt-level = 2`, line tables as the only
-debug information. Do not set `CARGO_PROFILE_*` or `RUST_MIN_STACK`: a smaller stack frame
-would hide an overflow.
+debug information of Rust code. Do not set `CARGO_PROFILE_*` or `RUST_MIN_STACK`: smaller stack
+frames or a larger stack would hide an overflow.
 
 ## Clones carry full history and tags
 
