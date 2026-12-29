@@ -1827,7 +1827,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                     gate = self.runner.make_guarded_dispatch_gate(
                         ledger,
                         repo_root=repo,
-                        main_ref="refs/remotes/origin/main",
+                        expected_main_commit=_repo_head_sha(repo),
                     )
                     proxy_factory = self.runner.make_bound_proxy_factory(
                         model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
@@ -1934,7 +1934,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                     gate2 = self.runner.make_guarded_dispatch_gate(
                         ledger2,
                         repo_root=repo,
-                        main_ref="refs/remotes/origin/main",
+                        expected_main_commit=_repo_head_sha(repo),
                     )
                     proxy_factory2 = self.runner.make_bound_proxy_factory(
                         model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
