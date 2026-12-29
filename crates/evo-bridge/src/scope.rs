@@ -482,7 +482,11 @@ fn derive_project_scope_from_root(root_path: &Path) -> Result<ScopeId, Error> {
 /// not name an existing directory, cannot be canonicalized, or the resolved
 /// root path is not valid UTF-8.
 pub fn derive_project_scope_from_cwd(cwd: &Path) -> Result<ScopeId, Error> {
-    let root = resolve_project_root_with_git(cwd, OsStr::new("git"), GIT_TOPLEVEL_TIMEOUT)?;
+    let root = resolve_project_root_with_git(
+        cwd,
+        ProgramSpec::bare(OsStr::new("git")),
+        GIT_TOPLEVEL_TIMEOUT,
+    )?;
     derive_project_scope_from_root(&root)
 }
 
@@ -522,8 +526,64 @@ fn clear_git_env_vars(cmd: &mut Command) {
     }
 }
 
-fn build_git_command(cwd: &Path, git_program: &OsStr) -> Command {
-    let mut cmd = Command::new(git_program);
+#[derive(Clone, Copy)]
+struct ProgramSpec<'a> {
+    program: &'a OsStr,
+    prefix_args: &'a [&'a OsStr],
+}
+
+impl<'a> ProgramSpec<'a> {
+    const fn bare(program: &'a OsStr) -> Self {
+        Self {
+            program,
+            prefix_args: &[],
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    fn sh(script: &'a [&'a OsStr; 1]) -> Self {
+        Self {
+            program: OsStr::new("/bin/sh"),
+            prefix_args: script.as_slice(),
+        }
+    }
+
+    fn command(self) -> Command {
+        let mut cmd = Command::new(self.program);
+        cmd.args(self.prefix_args);
+        cmd
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KillConfig<'a> {
+    #[cfg(unix)]
+    primary: ProgramSpec<'a>,
+    #[cfg(unix)]
+    fallback: ProgramSpec<'a>,
+    #[cfg(not(unix))]
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl KillConfig<'static> {
+    #[cfg(unix)]
+    fn default_config() -> Self {
+        Self {
+            primary: ProgramSpec::bare(OsStr::new("/bin/kill")),
+            fallback: ProgramSpec::bare(OsStr::new("kill")),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn default_config() -> Self {
+        Self {
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+fn build_git_command(cwd: &Path, git_program: ProgramSpec<'_>) -> Command {
+    let mut cmd = git_program.command();
     clear_git_env_vars(&mut cmd);
     #[cfg(unix)]
     {
@@ -557,32 +617,101 @@ fn git_stdout_to_path(mut raw: Vec<u8>) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn kill_process_group(pgid: u32) {
-    let target = format!("-{pgid}");
-    let run = |program: &str, args: &[&str]| {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessState {
+    Alive,
+    Zombie,
+    Gone,
+    Unknown,
+}
+
+#[cfg(unix)]
+fn parse_proc_stat_state(stat: &str) -> Option<ProcessState> {
+    // `/proc/<pid>/stat` is `<pid> (<comm>) <state> ...`; locate the final `)`
+    // so spaces or parentheses inside `<comm>` cannot confuse parsing.
+    let after_comm = stat.rsplit_once(')')?.1;
+    let state_char = after_comm.trim_start().chars().next()?;
+    Some(match state_char {
+        'Z' | 'X' | 'x' => ProcessState::Zombie,
+        _ => ProcessState::Alive,
+    })
+}
+
+#[cfg(unix)]
+fn parse_ps_state(stdout: &str) -> ProcessState {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        ProcessState::Gone
+    } else if trimmed.starts_with('Z') || trimmed.starts_with('z') {
+        ProcessState::Zombie
+    } else {
+        ProcessState::Alive
+    }
+}
+
+#[cfg(unix)]
+fn inspect_process_state(pid: u32) -> ProcessState {
+    if Path::new("/proc/self/stat").is_file() {
+        return match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => parse_proc_stat_state(&stat).unwrap_or(ProcessState::Unknown),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => ProcessState::Gone,
+            Err(_) => ProcessState::Unknown,
+        };
+    }
+    let pid_str = pid.to_string();
+    let run_ps = |program: &str| {
         Command::new(program)
+            .args(["-o", "state=", "-p", pid_str.as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+    };
+    let output = match run_ps("/bin/ps") {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match run_ps("ps") {
+            Ok(out) => out,
+            Err(_) => return ProcessState::Unknown,
+        },
+        Err(_) => return ProcessState::Unknown,
+    };
+    if !output.status.success() {
+        return ProcessState::Gone;
+    }
+    parse_ps_state(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(unix)]
+fn kill_process_group_with(pgid: u32, kill_cfg: KillConfig<'_>) {
+    let target = format!("-{pgid}");
+    let args = ["-s", "KILL", "--", target.as_str()];
+    let invoke = |spec: ProgramSpec<'_>| {
+        spec.command()
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
     };
-    let posix_args = ["-s", "KILL", "--", target.as_str()];
-    let primary = run("/bin/kill", &posix_args).or_else(|_| run("kill", &posix_args));
-    if !primary.is_ok_and(|status| status.success()) {
-        let compat_args = ["-9", target.as_str()];
-        let _ = run("/bin/kill", &compat_args).or_else(|_| run("kill", &compat_args));
+    match invoke(kill_cfg.primary) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let _ = invoke(kill_cfg.fallback);
+        }
+        Err(_) => {}
     }
 }
 
 #[cfg(not(unix))]
-fn kill_process_group(_pgid: u32) {}
+fn kill_process_group_with(_pgid: u32, _kill_cfg: KillConfig<'_>) {}
 
-fn cleanup_process_group(child: &mut Child, pgid: u32, reader: thread::JoinHandle<()>) {
-    kill_process_group(pgid);
+/// Terminates the process group and reaps the leader without joining the
+/// stdout reader thread, so a `setsid` descendant that escapes the process
+/// group while keeping stdout open cannot delay timeout return.
+fn cleanup_process_group(child: &mut Child, pgid: u32, kill_cfg: KillConfig<'_>) {
+    kill_process_group_with(pgid, kill_cfg);
     let _ = child.kill();
     let _ = child.wait();
-    let _ = reader.join();
 }
 
 enum GitStdoutRead {
@@ -591,14 +720,17 @@ enum GitStdoutRead {
     IoError,
 }
 
-fn try_git_toplevel(cwd: &Path, git_program: &OsStr, timeout: Duration) -> Option<PathBuf> {
+fn try_git_toplevel_with(
+    cwd: &Path,
+    git_program: ProgramSpec<'_>,
+    timeout: Duration,
+    kill_cfg: KillConfig<'_>,
+) -> Option<PathBuf> {
     let deadline = Instant::now() + timeout;
     let mut child = build_git_command(cwd, git_program).spawn().ok()?;
     let pgid = child.id();
     let Some(stdout) = child.stdout.take() else {
-        kill_process_group(pgid);
-        let _ = child.kill();
-        let _ = child.wait();
+        cleanup_process_group(&mut child, pgid, kill_cfg);
         return None;
     };
 
@@ -617,16 +749,44 @@ fn try_git_toplevel(cwd: &Path, git_program: &OsStr, timeout: Duration) -> Optio
     let bytes = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(GitStdoutRead::Ok(bytes)) => bytes,
         Ok(GitStdoutRead::TooLarge | GitStdoutRead::IoError) | Err(_) => {
-            cleanup_process_group(&mut child, pgid, reader);
+            cleanup_process_group(&mut child, pgid, kill_cfg);
+            drop(reader);
             return None;
         }
     };
 
     let poll_interval = Duration::from_millis(5);
     loop {
+        #[cfg(unix)]
+        match inspect_process_state(pgid) {
+            ProcessState::Zombie | ProcessState::Gone => {
+                // Signal the process group BEFORE reaping the group leader so
+                // the OS cannot reuse `pgid` before the signal is delivered.
+                kill_process_group_with(pgid, kill_cfg);
+                let status = child.wait().ok()?;
+                let _ = reader.join();
+                if !status.success() {
+                    return None;
+                }
+                let toplevel = git_stdout_to_path(bytes)?;
+                return fs::canonicalize(toplevel).ok();
+            }
+            ProcessState::Alive => {
+                if Instant::now() >= deadline {
+                    cleanup_process_group(&mut child, pgid, kill_cfg);
+                    drop(reader);
+                    return None;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(poll_interval.min(remaining));
+                continue;
+            }
+            ProcessState::Unknown => {}
+        }
+
         match child.try_wait() {
             Ok(Some(status)) => {
-                kill_process_group(pgid);
+                kill_process_group_with(pgid, kill_cfg);
                 let _ = reader.join();
                 if !status.success() {
                     return None;
@@ -636,24 +796,27 @@ fn try_git_toplevel(cwd: &Path, git_program: &OsStr, timeout: Duration) -> Optio
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    cleanup_process_group(&mut child, pgid, reader);
+                    cleanup_process_group(&mut child, pgid, kill_cfg);
+                    drop(reader);
                     return None;
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 thread::sleep(poll_interval.min(remaining));
             }
             Err(_) => {
-                cleanup_process_group(&mut child, pgid, reader);
+                cleanup_process_group(&mut child, pgid, kill_cfg);
+                drop(reader);
                 return None;
             }
         }
     }
 }
 
-fn resolve_project_root_with_git(
+fn resolve_project_root_with_git_and_kill(
     cwd: &Path,
-    git_program: &OsStr,
+    git_program: ProgramSpec<'_>,
     timeout: Duration,
+    kill_cfg: KillConfig<'_>,
 ) -> Result<PathBuf, Error> {
     if cwd.as_os_str().is_empty() || !cwd.is_absolute() {
         return Err(Error::ProjectScopeUnavailable);
@@ -662,10 +825,18 @@ fn resolve_project_root_with_git(
     if !canonical_cwd.is_dir() {
         return Err(Error::ProjectScopeUnavailable);
     }
-    if let Some(toplevel) = try_git_toplevel(&canonical_cwd, git_program, timeout) {
+    if let Some(toplevel) = try_git_toplevel_with(&canonical_cwd, git_program, timeout, kill_cfg) {
         return Ok(toplevel);
     }
     Ok(canonical_cwd)
+}
+
+fn resolve_project_root_with_git(
+    cwd: &Path,
+    git_program: ProgramSpec<'_>,
+    timeout: Duration,
+) -> Result<PathBuf, Error> {
+    resolve_project_root_with_git_and_kill(cwd, git_program, timeout, KillConfig::default_config())
 }
 
 #[cfg(test)]
@@ -675,8 +846,6 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
     const SESSION_ID_VECTORS: &str =
@@ -1040,7 +1209,7 @@ mod tests {
         fs::create_dir_all(&plain).expect("create plain");
         let canonical_plain = fs::canonicalize(&plain).expect("canonicalize plain");
 
-        let cmd = build_git_command(&plain, OsStr::new("git"));
+        let cmd = build_git_command(&plain, ProgramSpec::bare(OsStr::new("git")));
         let removed: HashSet<&OsStr> = cmd
             .get_envs()
             .filter_map(|(k, v)| if v.is_none() { Some(k) } else { None })
@@ -1091,7 +1260,7 @@ mod tests {
         // Missing git binary falls back cleanly to canonicalized cwd.
         let missing_fallback = resolve_project_root_with_git(
             &plain,
-            OsStr::new("/nonexistent/rsia-missing-git-bin"),
+            ProgramSpec::bare(OsStr::new("/nonexistent/rsia-missing-git-bin")),
             GIT_TOPLEVEL_TIMEOUT,
         )
         .expect("missing git must fall back");
@@ -1106,14 +1275,13 @@ mod tests {
             run_git(&repo, &["init", "-b", "main"]);
 
             let fake_git = base.path().join("slow-git.sh");
-            fs::write(&fake_git, "#!/bin/sh\nsleep 5\n").expect("write fake git");
-            fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755))
-                .expect("chmod fake git");
+            fs::write(&fake_git, "sleep 5\n").expect("write fake git");
+            let script_arg = [fake_git.as_os_str()];
 
             let start = Instant::now();
             let timed_out = resolve_project_root_with_git(
                 &sub,
-                fake_git.as_os_str(),
+                ProgramSpec::sh(&script_arg),
                 Duration::from_millis(150),
             )
             .expect("timeout must fall back to canonicalized cwd");
@@ -1206,16 +1374,15 @@ mod tests {
             let fake_git = base.path().join("sentinel-git.sh");
             fs::write(
                 &fake_git,
-                format!("#!/bin/sh\necho invoked > '{}'\n", marker.display()),
+                format!("echo invoked > '{}'\n", marker.display()),
             )
             .expect("write sentinel git");
-            fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755))
-                .expect("chmod sentinel git");
+            let script_arg = [fake_git.as_os_str()];
             for bad_cwd in [Path::new(""), Path::new("."), file.as_path()] {
                 assert_eq!(
                     resolve_project_root_with_git(
                         bad_cwd,
-                        fake_git.as_os_str(),
+                        ProgramSpec::sh(&script_arg),
                         GIT_TOPLEVEL_TIMEOUT
                     ),
                     Err(Error::ProjectScopeUnavailable)
@@ -1252,22 +1419,9 @@ mod tests {
 
     #[cfg(unix)]
     fn pid_is_alive(pid: u32) -> bool {
-        let status = Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .or_else(|_| {
-                Command::new("kill")
-                    .args(["-0", &pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-            })
-            .expect("invoke kill -0");
-        status.success()
+        // Zombies are already terminated processes waiting to be reaped and
+        // must count as dead even in PID namespaces that do not reap orphans.
+        matches!(inspect_process_state(pid), ProcessState::Alive)
     }
 
     #[cfg(unix)]
@@ -1280,6 +1434,13 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         !pid_is_alive(pid)
+    }
+
+    #[cfg(unix)]
+    fn write_test_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, body).expect("write test shell script");
+        path
     }
 
     #[cfg(unix)]
@@ -1298,15 +1459,14 @@ mod tests {
         let canonical_sub = fs::canonicalize(&sub).expect("canonical sub");
 
         // 1. Returned toplevel symlink must be canonicalized.
-        let sym_git = base.path().join("sym-git.sh");
-        fs::write(
-            &sym_git,
-            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", repo_link.display()),
-        )
-        .expect("write sym-git");
-        fs::set_permissions(&sym_git, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let sym_git = write_test_script(
+            base.path(),
+            "sym-git.sh",
+            &format!("printf '%s\\n' '{}'\n", repo_link.display()),
+        );
+        let sym_arg = [sym_git.as_os_str()];
         let got_sym =
-            resolve_project_root_with_git(&sub, sym_git.as_os_str(), GIT_TOPLEVEL_TIMEOUT)
+            resolve_project_root_with_git(&sub, ProgramSpec::sh(&sym_arg), GIT_TOPLEVEL_TIMEOUT)
                 .expect("sym-git");
         assert_eq!(
             got_sym, canonical_repo,
@@ -1315,19 +1475,18 @@ mod tests {
         assert_ne!(got_sym, repo_link, "symlink must be resolved");
 
         // 2. Non-zero git exit must be ignored even if stdout printed a valid directory.
-        let nonzero_git = base.path().join("nonzero-git.sh");
-        fs::write(
-            &nonzero_git,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' '{}'\nexit 1\n",
-                other_dir.display()
-            ),
+        let nonzero_git = write_test_script(
+            base.path(),
+            "nonzero-git.sh",
+            &format!("printf '%s\\n' '{}'\nexit 1\n", other_dir.display()),
+        );
+        let nonzero_arg = [nonzero_git.as_os_str()];
+        let got_nonzero = resolve_project_root_with_git(
+            &sub,
+            ProgramSpec::sh(&nonzero_arg),
+            GIT_TOPLEVEL_TIMEOUT,
         )
-        .expect("write nonzero-git");
-        fs::set_permissions(&nonzero_git, fs::Permissions::from_mode(0o755)).expect("chmod");
-        let got_nonzero =
-            resolve_project_root_with_git(&sub, nonzero_git.as_os_str(), GIT_TOPLEVEL_TIMEOUT)
-                .expect("nonzero-git fallback");
+        .expect("nonzero-git fallback");
         assert_eq!(
             got_nonzero, canonical_sub,
             "non-zero git exit must fall back to canonicalized cwd"
@@ -1335,19 +1494,19 @@ mod tests {
 
         // 3. git stderr must point to /dev/null (never inherited).
         let stderr_marker = base.path().join("stderr-check.txt");
-        let stderr_git = base.path().join("stderr-git.sh");
-        fs::write(
-            &stderr_git,
-            format!(
-                "#!/bin/sh\npython3 -c 'import os,sys; s2=os.fstat(2); sn=os.stat(\"/dev/null\"); open(sys.argv[1],\"w\").write(\"DEVNULL\" if (s2.st_dev,s2.st_ino)==(sn.st_dev,sn.st_ino) else \"INHERITED\")' '{}'\nprintf '%s\\n' '{}'\n",
+        let stderr_git = write_test_script(
+            base.path(),
+            "stderr-git.sh",
+            &format!(
+                "python3 -c 'import os,sys; s2=os.fstat(2); sn=os.stat(\"/dev/null\"); open(sys.argv[1],\"w\").write(\"DEVNULL\" if (s2.st_dev,s2.st_ino)==(sn.st_dev,sn.st_ino) else \"INHERITED\")' '{}'\nprintf '%s\\n' '{}'\n",
                 stderr_marker.display(),
                 real_repo.display()
             ),
-        )
-        .expect("write stderr-git");
-        fs::set_permissions(&stderr_git, fs::Permissions::from_mode(0o755)).expect("chmod");
-        let _ = resolve_project_root_with_git(&sub, stderr_git.as_os_str(), GIT_TOPLEVEL_TIMEOUT)
-            .expect("stderr-git");
+        );
+        let stderr_arg = [stderr_git.as_os_str()];
+        let _ =
+            resolve_project_root_with_git(&sub, ProgramSpec::sh(&stderr_arg), GIT_TOPLEVEL_TIMEOUT)
+                .expect("stderr-git");
         assert_eq!(
             fs::read_to_string(&stderr_marker).expect("read stderr marker"),
             "DEVNULL",
@@ -1357,21 +1516,20 @@ mod tests {
         // 4. Parent exits fast while grandchild holds stdout open for 6s:
         //    must honor shared deadline (< 2s), fall back to cwd, and kill grandchild.
         let gc_stdout_pid = base.path().join("gc-stdout.pid");
-        let gc_stdout_git = base.path().join("gc-stdout-git.sh");
-        fs::write(
-            &gc_stdout_git,
-            format!(
-                "#!/bin/sh\n(sleep 6) &\nprintf '%s\\n' \"$!\" > '{}'\nprintf '%s\\n' '{}'\nexit 0\n",
+        let gc_stdout_git = write_test_script(
+            base.path(),
+            "gc-stdout-git.sh",
+            &format!(
+                "(sleep 6) &\nprintf '%s\\n' \"$!\" > '{}'\nprintf '%s\\n' '{}'\nexit 0\n",
                 gc_stdout_pid.display(),
                 real_repo.display()
             ),
-        )
-        .expect("write gc-stdout-git");
-        fs::set_permissions(&gc_stdout_git, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
+        let gc_stdout_arg = [gc_stdout_git.as_os_str()];
         let start = Instant::now();
         let got_gc_stdout = resolve_project_root_with_git(
             &sub,
-            gc_stdout_git.as_os_str(),
+            ProgramSpec::sh(&gc_stdout_arg),
             Duration::from_millis(400),
         )
         .expect("grandchild stdout timeout fallback");
@@ -1393,20 +1551,22 @@ mod tests {
 
         // 5. Parent and grandchild both hang: both must be killed on timeout.
         let hang_pids = base.path().join("hang.pids");
-        let hang_git = base.path().join("hang-git.sh");
-        fs::write(
-            &hang_git,
-            format!(
-                "#!/bin/sh\n(sleep 8) &\nprintf '%s %s\\n' \"$$\" \"$!\" > '{}'\nexec sleep 8\n",
+        let hang_git = write_test_script(
+            base.path(),
+            "hang-git.sh",
+            &format!(
+                "(sleep 8) &\nprintf '%s %s\\n' \"$$\" \"$!\" > '{}'\nexec sleep 8\n",
                 hang_pids.display()
             ),
-        )
-        .expect("write hang-git");
-        fs::set_permissions(&hang_git, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
+        let hang_arg = [hang_git.as_os_str()];
         let start = Instant::now();
-        let got_hang =
-            resolve_project_root_with_git(&sub, hang_git.as_os_str(), Duration::from_millis(400))
-                .expect("hang timeout fallback");
+        let got_hang = resolve_project_root_with_git(
+            &sub,
+            ProgramSpec::sh(&hang_arg),
+            Duration::from_millis(400),
+        )
+        .expect("hang timeout fallback");
         assert_eq!(got_hang, canonical_sub);
         assert!(start.elapsed() < Duration::from_secs(2));
         let pids: Vec<u32> = fs::read_to_string(&hang_pids)
@@ -1425,19 +1585,19 @@ mod tests {
         // 6. Normal fast exit with detached background grandchild closing stdout:
         //    succeeds AND still terminates the process group.
         let bg_pid_file = base.path().join("bg.pid");
-        let bg_git = base.path().join("bg-git.sh");
-        fs::write(
-            &bg_git,
-            format!(
-                "#!/bin/sh\n(exec >/dev/null 2>&1; sleep 8) &\nprintf '%s\\n' \"$!\" > '{}'\nprintf '%s\\n' '{}'\nexit 0\n",
+        let bg_git = write_test_script(
+            base.path(),
+            "bg-git.sh",
+            &format!(
+                "(exec >/dev/null 2>&1; sleep 8) &\nprintf '%s\\n' \"$!\" > '{}'\nprintf '%s\\n' '{}'\nexit 0\n",
                 bg_pid_file.display(),
                 real_repo.display()
             ),
-        )
-        .expect("write bg-git");
-        fs::set_permissions(&bg_git, fs::Permissions::from_mode(0o755)).expect("chmod");
-        let got_bg = resolve_project_root_with_git(&sub, bg_git.as_os_str(), GIT_TOPLEVEL_TIMEOUT)
-            .expect("normal exit with bg grandchild");
+        );
+        let bg_arg = [bg_git.as_os_str()];
+        let got_bg =
+            resolve_project_root_with_git(&sub, ProgramSpec::sh(&bg_arg), GIT_TOPLEVEL_TIMEOUT)
+                .expect("normal exit with bg grandchild");
         assert_eq!(got_bg, canonical_repo);
         let bg_pid: u32 = fs::read_to_string(&bg_pid_file)
             .expect("read bg pid")
@@ -1453,19 +1613,18 @@ mod tests {
         //    and kills the process group.
         assert_eq!(MAX_GIT_STDOUT_BYTES, 64 * 1024);
         let big_pid_file = base.path().join("big.pid");
-        let big_git = base.path().join("big-git.sh");
-        fs::write(
-            &big_git,
-            format!(
-                "#!/bin/sh\n(sleep 8) &\nprintf '%s\\n' \"$!\" > '{}'\ndd if=/dev/zero bs=1024 count=70 2>/dev/null | tr '\\0' 'a'\nsleep 8\n",
+        let big_git = write_test_script(
+            base.path(),
+            "big-git.sh",
+            &format!(
+                "(sleep 8) &\nprintf '%s\\n' \"$!\" > '{}'\ndd if=/dev/zero bs=1024 count=70 2>/dev/null | tr '\\0' 'a'\nsleep 8\n",
                 big_pid_file.display()
             ),
-        )
-        .expect("write big-git");
-        fs::set_permissions(&big_git, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
+        let big_arg = [big_git.as_os_str()];
         let start = Instant::now();
         let got_big =
-            resolve_project_root_with_git(&sub, big_git.as_os_str(), Duration::from_secs(4))
+            resolve_project_root_with_git(&sub, ProgramSpec::sh(&big_arg), Duration::from_secs(4))
                 .expect("oversized stdout fallback");
         let elapsed = start.elapsed();
         assert_eq!(got_big, canonical_sub);
@@ -1482,5 +1641,397 @@ mod tests {
             wait_until_pid_dead(big_pid),
             "grandchild (pid {big_pid}) must be killed when stdout exceeds 64 KiB"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_process_group_passes_posix_double_dash_once_and_signals_before_reap() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let real_repo = base.path().join("real-repo");
+        let sub = real_repo.join("sub");
+        fs::create_dir_all(&sub).expect("create sub");
+        let canonical_repo = fs::canonicalize(&real_repo).expect("canonical repo");
+        let canonical_sub = fs::canonicalize(&sub).expect("canonical sub");
+
+        // Helper that builds a fake kill script logging `<args>|<leader_state_at_kill_time>`
+        // and returning `exit_code` (never falling back to any second invocation).
+        let make_fake_kill = |name: &str, log: &Path, exit_code: u8| {
+            write_test_script(
+                base.path(),
+                name,
+                &format!(
+                    "argc=\"$#\"\n\
+                     a1=\"$1\"\n\
+                     a2=\"$2\"\n\
+                     a3=\"$3\"\n\
+                     a4=\"$4\"\n\
+                     pid=\"${{a4#-}}\"\n\
+                     state=\"MISSING\"\n\
+                     if [ -r \"/proc/$pid/stat\" ]; then\n\
+                       raw=$(cat \"/proc/$pid/stat\" 2>/dev/null || true)\n\
+                       after=\"${{raw##*)}}\"\n\
+                       set -- $after\n\
+                       state=\"${{1:-MISSING}}\"\n\
+                     elif [ -x /bin/ps ]; then\n\
+                       st=$(/bin/ps -o state= -p \"$pid\" 2>/dev/null | tr -d '[:space:]')\n\
+                       if [ -n \"$st\" ]; then state=\"$st\"; fi\n\
+                     fi\n\
+                     printf '%s|%s %s %s %s|%s\\n' \"$argc\" \"$a1\" \"$a2\" \"$a3\" \"$a4\" \"$state\" >> '{}'\n\
+                     exit {exit_code}\n",
+                    log.display()
+                ),
+            )
+        };
+
+        // 1. Direct call with failing kill (exit 1): must invoke at most once with `-s KILL -- -<pgid>`.
+        let direct_log = base.path().join("direct-kill.log");
+        let direct_fake = make_fake_kill("direct-kill.sh", &direct_log, 1);
+        let fallback_log = base.path().join("unused-fallback.log");
+        let fallback_fake = make_fake_kill("unused-fallback.sh", &fallback_log, 0);
+        let direct_arg = [direct_fake.as_os_str()];
+        let fallback_arg = [fallback_fake.as_os_str()];
+        kill_process_group_with(
+            123_456,
+            KillConfig {
+                primary: ProgramSpec::sh(&direct_arg),
+                fallback: ProgramSpec::sh(&fallback_arg),
+            },
+        );
+        let direct_lines: Vec<String> = fs::read_to_string(&direct_log)
+            .expect("read direct kill log")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            direct_lines.len(),
+            1,
+            "kill_process_group_with must execute at most once even on non-zero exit: {direct_lines:?}"
+        );
+        assert!(
+            direct_lines[0].starts_with("4|-s KILL -- -123456|"),
+            "unexpected kill args: {}",
+            direct_lines[0]
+        );
+        assert!(
+            !fallback_log.exists(),
+            "fallback kill must not run when primary exists and exits non-zero"
+        );
+
+        // 2. Normal exiting git (with fake kill returning exit 0 or 1):
+        //    - must invoke kill exactly once with `-s KILL -- -<pgid>`;
+        //    - leader must still be an unreaped zombie (not MISSING) when kill runs.
+        for (idx, exit_code) in [(0usize, 0u8), (1usize, 1u8)] {
+            let pid_file = base.path().join(format!("normal-git-{idx}.pid"));
+            let normal_git = write_test_script(
+                base.path(),
+                &format!("normal-git-{idx}.sh"),
+                &format!(
+                    "printf '%s\\n' \"$$\" > '{}'\nprintf '%s\\n' '{}'\nexit 0\n",
+                    pid_file.display(),
+                    real_repo.display()
+                ),
+            );
+            let kill_log = base.path().join(format!("normal-kill-{idx}.log"));
+            let kill_fake = make_fake_kill(&format!("normal-kill-{idx}.sh"), &kill_log, exit_code);
+            let git_arg = [normal_git.as_os_str()];
+            let kill_arg = [kill_fake.as_os_str()];
+            let got = resolve_project_root_with_git_and_kill(
+                &sub,
+                ProgramSpec::sh(&git_arg),
+                GIT_TOPLEVEL_TIMEOUT,
+                KillConfig {
+                    primary: ProgramSpec::sh(&kill_arg),
+                    fallback: ProgramSpec::sh(&fallback_arg),
+                },
+            )
+            .expect("normal git must succeed");
+            assert_eq!(got, canonical_repo);
+
+            let pgid: u32 = fs::read_to_string(&pid_file)
+                .expect("read normal git pid")
+                .trim()
+                .parse()
+                .expect("parse normal git pid");
+            let lines: Vec<String> = fs::read_to_string(&kill_log)
+                .expect("read normal kill log")
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(
+                lines.len(),
+                1,
+                "normal exiting git must invoke kill exactly once (exit_code={exit_code}): {lines:?}"
+            );
+            let expected_prefix = format!("4|-s KILL -- -{pgid}|");
+            assert!(
+                lines[0].starts_with(&expected_prefix),
+                "expected `{expected_prefix}...`, got `{}`",
+                lines[0]
+            );
+            let observed_state = lines[0].rsplit_once('|').map(|(_, s)| s).unwrap_or("");
+            assert!(
+                observed_state.starts_with('Z') || observed_state.starts_with('z'),
+                "process group must be signaled BEFORE leader is reaped (expected zombie state, got {observed_state:?})"
+            );
+        }
+
+        // 3. Timed-out git with fake kill exiting 1:
+        //    must invoke kill exactly once with `-s KILL -- -<pgid>` while leader is still unreaped.
+        let to_pid_file = base.path().join("timeout-git.pid");
+        let to_git = write_test_script(
+            base.path(),
+            "timeout-git.sh",
+            &format!(
+                "printf '%s\\n' \"$$\" > '{}'\nexec sleep 8\n",
+                to_pid_file.display()
+            ),
+        );
+        let to_kill_log = base.path().join("timeout-kill.log");
+        let to_kill_fake = make_fake_kill("timeout-kill.sh", &to_kill_log, 1);
+        let to_git_arg = [to_git.as_os_str()];
+        let to_kill_arg = [to_kill_fake.as_os_str()];
+        let got_to = resolve_project_root_with_git_and_kill(
+            &sub,
+            ProgramSpec::sh(&to_git_arg),
+            Duration::from_millis(350),
+            KillConfig {
+                primary: ProgramSpec::sh(&to_kill_arg),
+                fallback: ProgramSpec::sh(&fallback_arg),
+            },
+        )
+        .expect("timeout must fall back");
+        assert_eq!(got_to, canonical_sub);
+        let to_pgid: u32 = fs::read_to_string(&to_pid_file)
+            .expect("read timeout pid")
+            .trim()
+            .parse()
+            .expect("parse timeout pid");
+        let to_lines: Vec<String> = fs::read_to_string(&to_kill_log)
+            .expect("read timeout kill log")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            to_lines.len(),
+            1,
+            "timed-out git must invoke kill at most once: {to_lines:?}"
+        );
+        assert!(
+            to_lines[0].starts_with(&format!("4|-s KILL -- -{to_pgid}|")),
+            "unexpected timeout kill line: {}",
+            to_lines[0]
+        );
+        let to_state = to_lines[0].rsplit_once('|').map(|(_, s)| s).unwrap_or("");
+        assert_ne!(
+            to_state, "MISSING",
+            "timed-out group leader must not be reaped before signaling pgid"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_process_group_falls_back_to_path_kill_when_bin_kill_missing() {
+        let default_cfg = KillConfig::default_config();
+        assert_eq!(default_cfg.primary.program, OsStr::new("/bin/kill"));
+        assert_eq!(default_cfg.fallback.program, OsStr::new("kill"));
+
+        let base = tempfile::tempdir().expect("tempdir");
+        let fallback_log = base.path().join("fallback-kill.log");
+        let fallback_kill = write_test_script(
+            base.path(),
+            "fallback-kill.sh",
+            &format!(
+                "printf '%s %s %s %s\\n' \"$1\" \"$2\" \"$3\" \"$4\" >> '{}'\nexit 0\n",
+                fallback_log.display()
+            ),
+        );
+        let fallback_arg = [fallback_kill.as_os_str()];
+        kill_process_group_with(
+            654_321,
+            KillConfig {
+                primary: ProgramSpec::bare(OsStr::new("/nonexistent/rsia-missing-bin-kill")),
+                fallback: ProgramSpec::sh(&fallback_arg),
+            },
+        );
+        let lines: Vec<String> = fs::read_to_string(&fallback_log)
+            .expect("read fallback kill log")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            lines,
+            vec!["-s KILL -- -654321".to_owned()],
+            "missing /bin/kill must invoke fallback with identical POSIX args once"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_timeout_with_setsid_descendant_holding_stdout_returns_within_1_5s() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let sub = base.path().join("sub");
+        fs::create_dir_all(&sub).expect("create sub");
+        let canonical_sub = fs::canonicalize(&sub).expect("canonical sub");
+        let sleeper_pid_file = base.path().join("setsid-sleeper.pid");
+
+        // Matches `setsid sleep 8 & sleep 0.1; echo /tmp` on Linux, and uses
+        // POSIX `setsid()` via perl on platforms without a `setsid` CLI (macOS),
+        // while keeping stdout open in a separate session and process group.
+        let setsid_git = write_test_script(
+            base.path(),
+            "setsid-git.sh",
+            &format!(
+                "if command -v setsid >/dev/null 2>&1; then\n\
+                   setsid sh -c 'printf \"%s\\n\" \"$$\" > \"$1\"; exec sleep 8' _ '{}' &\n\
+                 else\n\
+                   perl -MPOSIX=setsid -e 'setsid() or die; open my $fh, \">\", shift or die; print $fh \"$$\\n\"; close $fh; exec \"sleep\", \"8\"' '{}' &\n\
+                 fi\n\
+                 sleep 0.1\n\
+                 echo /tmp\n",
+                sleeper_pid_file.display(),
+                sleeper_pid_file.display()
+            ),
+        );
+        let script_arg = [setsid_git.as_os_str()];
+
+        let start = Instant::now();
+        let got =
+            resolve_project_root_with_git(&sub, ProgramSpec::sh(&script_arg), GIT_TOPLEVEL_TIMEOUT)
+                .expect("setsid timeout must fall back to canonicalized cwd");
+        let elapsed = start.elapsed();
+
+        // Clean up the detached 8-second sleeper after timing measurement.
+        if let Ok(raw) = fs::read_to_string(&sleeper_pid_file)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+        {
+            let pid_str = pid.to_string();
+            let args = ["-s", "KILL", "--", pid_str.as_str()];
+            let status = Command::new("/bin/kill")
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if let Err(err) = status
+                && err.kind() == std::io::ErrorKind::NotFound
+            {
+                let _ = Command::new("kill")
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+
+        assert_eq!(got, canonical_sub, "must fall back to cwd, not /tmp");
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "cleanup must not wait on reader thread held open by setsid descendant: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_wait_loop_enforces_deadline_after_stdout_eof() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let real_repo = base.path().join("real-repo");
+        let sub = real_repo.join("sub");
+        fs::create_dir_all(&sub).expect("create sub");
+        let canonical_sub = fs::canonicalize(&sub).expect("canonical sub");
+        let pid_file = base.path().join("post-eof.pid");
+
+        // Prints a valid directory, immediately closes stdout so `rx.recv_timeout`
+        // succeeds, and then hangs in the wait-for-exit loop past the deadline.
+        let post_eof_git = write_test_script(
+            base.path(),
+            "post-eof-hang.sh",
+            &format!(
+                "printf '%s\\n' \"$$\" > '{}'\nprintf '%s\\n' '{}'\nexec >/dev/null\nexec sleep 8\n",
+                pid_file.display(),
+                real_repo.display()
+            ),
+        );
+        let script_arg = [post_eof_git.as_os_str()];
+
+        let start = Instant::now();
+        let got = resolve_project_root_with_git(
+            &sub,
+            ProgramSpec::sh(&script_arg),
+            Duration::from_millis(250),
+        )
+        .expect("post-EOF wait-loop timeout must fall back to canonicalized cwd");
+        let elapsed = start.elapsed();
+
+        assert_eq!(
+            got, canonical_sub,
+            "wait-loop timeout must reject output and fall back to cwd"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(1_500),
+            "wait-loop deadline did not fire on schedule: {elapsed:?}"
+        );
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .expect("read post-eof pid")
+            .trim()
+            .parse()
+            .expect("parse post-eof pid");
+        assert!(
+            wait_until_pid_dead(pid),
+            "hung post-EOF git process (pid {pid}) must be killed at wait-loop deadline"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_state_parsers_and_live_zombie_are_treated_as_dead() {
+        assert_eq!(
+            parse_proc_stat_state("1234 (sleep) Z 1 1234 1234 0 -1"),
+            Some(ProcessState::Zombie)
+        );
+        assert_eq!(
+            parse_proc_stat_state("1234 (weird (comm) name) Z 1 1234"),
+            Some(ProcessState::Zombie)
+        );
+        assert_eq!(
+            parse_proc_stat_state("1234 (git) X 1 1234"),
+            Some(ProcessState::Zombie)
+        );
+        assert_eq!(
+            parse_proc_stat_state("1234 (git) S 1 1234"),
+            Some(ProcessState::Alive)
+        );
+        assert_eq!(parse_ps_state("Z\n"), ProcessState::Zombie);
+        assert_eq!(parse_ps_state("Z+\n"), ProcessState::Zombie);
+        assert_eq!(parse_ps_state("ZN\n"), ProcessState::Zombie);
+        assert_eq!(parse_ps_state("Ss\n"), ProcessState::Alive);
+        assert_eq!(parse_ps_state("   \n"), ProcessState::Gone);
+
+        // Live unreaped zombie child must report Zombie and `!pid_is_alive`.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn short child");
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && inspect_process_state(pid) == ProcessState::Alive {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            inspect_process_state(pid),
+            ProcessState::Zombie,
+            "exited unreaped child must be detected as Zombie"
+        );
+        assert!(
+            !pid_is_alive(pid),
+            "zombie child must be treated as dead by pid_is_alive"
+        );
+        let status = child.wait().expect("reap zombie child");
+        assert!(status.success());
+        assert_eq!(inspect_process_state(pid), ProcessState::Gone);
+        assert!(!pid_is_alive(pid));
     }
 }
