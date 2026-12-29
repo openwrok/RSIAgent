@@ -7,8 +7,11 @@
 //! development report) and `tests/development_receipts.rs` (driving a cleanup
 //! job to `Complete`), because test crates cannot import one another.
 
+#[path = "support/model_answer.rs"]
+mod model_answer;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
+
 use async_trait::async_trait;
 use evo_core::contract::{
     CapabilityLevel, HostCapabilities, HostSurfaceManifest, ImproverPatch, Profile, SkillSnapshot,
@@ -647,7 +650,7 @@ impl ModelPort for EditingModelPort {
                 },
             },
         };
-        let output = serde_json::to_string(&vec![suggestion]).unwrap();
+        let output = crate::model_answer::model_answer(&request, &[suggestion]);
         Ok(ModelResponse::Completed {
             request_id: request.request_id,
             response_id: format!("fixture-response-{id}"),

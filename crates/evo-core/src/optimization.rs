@@ -1,9 +1,11 @@
 //! Pure G1 skill-optimization contracts. These records never approve or activate a skill.
 
-use crate::contract::{AppliedReceipt, CapabilityLevel};
+use crate::contract::{AppliedReceipt, CapabilityLevel, SkillSnapshot};
 use crate::evidence::{EvidenceSet, ExecutionAttestation, Purpose, TaskOrigin};
-use crate::skill_edit::{EvidenceClosure, EvidenceRef, SkillTextEdit};
-use crate::{Error, Result, fingerprint, identifier, text};
+use crate::skill_edit::{
+    EvidenceClosure, EvidenceRef, ExactAnchor, SkillTextEdit, SkillTextField, TextEditOperation,
+};
+use crate::{Error, Result, fingerprint, hash, identifier, text};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,6 +13,22 @@ pub const MAX_REFLECTION_BATCHES: usize = 2;
 pub const MAX_TRACES_PER_BATCH: usize = 8;
 pub const MAX_SUGGESTIONS: usize = 8;
 pub const MAX_FINAL_EDITS: usize = 4;
+
+pub const FAILURE_BATCH_ID: &str = "reflection-failure";
+pub const SUCCESS_BATCH_ID: &str = "reflection-success";
+
+/// What the model may use of an identifier's 128 bytes: the engine prefixes
+/// each suggestion id with its batch id and a `:`.
+pub const MAX_MODEL_SUGGESTION_ID_BYTES: usize = {
+    let longest = if FAILURE_BATCH_ID.len() > SUCCESS_BATCH_ID.len() {
+        FAILURE_BATCH_ID.len()
+    } else {
+        SUCCESS_BATCH_ID.len()
+    };
+    128 - longest - 1
+};
+// The output contract sent to the model states this number.
+const _: () = assert!(MAX_MODEL_SUGGESTION_ID_BYTES == 109);
 
 fn validate_digest(value: &str, name: &str) -> Result<()> {
     if value.len() != 64
@@ -341,14 +359,14 @@ pub fn build_reflection_batches(
     let mut batches = Vec::new();
     if !failures.is_empty() {
         batches.push(reflection_batch(
-            "reflection-failure",
+            FAILURE_BATCH_ID,
             ReflectionBatchKind::Failure,
             failures,
         ));
     }
     if !successes.is_empty() {
         batches.push(reflection_batch(
-            "reflection-success",
+            SUCCESS_BATCH_ID,
             ReflectionBatchKind::Success,
             successes,
         ));
@@ -397,6 +415,167 @@ pub struct EditSuggestion {
     pub counterexamples: Vec<EvidenceRef>,
     pub dependencies: Vec<EvidenceRef>,
     pub edit: SkillTextEdit,
+}
+
+/// One suggestion as the model writes it (plan2:D-120). [`Self::into_edit_suggestion`]
+/// turns it into the engine's [`EditSuggestion`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelEditSuggestion {
+    pub id: String,
+    pub hypothesis: String,
+    pub batch_ids: Vec<String>,
+    pub support: Vec<EvidenceRef>,
+    pub counterexamples: Vec<EvidenceRef>,
+    pub dependencies: Vec<EvidenceRef>,
+    pub edit: ModelTextEdit,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelTextEdit {
+    pub field: SkillTextField,
+    pub operation: ModelEditOperation,
+}
+
+// Every variant has named fields: a unit variant would let extra keys through.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ModelEditOperation {
+    Replace { find: String, text: String },
+    Delete { find: String },
+    Insert { at: ModelInsertAt, text: String },
+    InsertBefore { find: String, text: String },
+    InsertAfter { find: String, text: String },
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelInsertAt {
+    Start,
+    End,
+}
+
+/// Parses a candidate-generation answer. Every object must be written as an
+/// object: the derived readers alone would also take an array of its values.
+pub fn parse_model_suggestions(output: &str) -> Result<Vec<ModelEditSuggestion>> {
+    let refused = || Error::Invalid("not a model suggestion list".into());
+    // The typed reading comes first: it is the one that refuses duplicate keys.
+    let parsed: Vec<ModelEditSuggestion> = serde_json::from_str(output).map_err(|_| refused())?;
+    let value: serde_json::Value = serde_json::from_str(output).map_err(|_| refused())?;
+    let objects = value.as_array().is_some_and(|items| {
+        items.iter().all(|item| {
+            item.is_object()
+                && item["edit"].is_object()
+                && item["edit"]["operation"].is_object()
+                && ["support", "counterexamples", "dependencies"]
+                    .iter()
+                    .all(|key| {
+                        item[*key]
+                            .as_array()
+                            .is_some_and(|refs| refs.iter().all(serde_json::Value::is_object))
+                    })
+        })
+    });
+    if objects { Ok(parsed) } else { Err(refused()) }
+}
+
+impl ModelEditSuggestion {
+    /// Converts against the text of the parent skill. Only what one suggestion
+    /// shows by itself is refused here; conflicts and byte limits are the
+    /// compiler's.
+    pub fn into_edit_suggestion(
+        self,
+        batch_id: &str,
+        parent: &SkillSnapshot,
+    ) -> Result<EditSuggestion> {
+        identifier(&self.id)?;
+        if self.id.len() > MAX_MODEL_SUGGESTION_ID_BYTES {
+            return Err(Error::Invalid("suggestion id is too long".into()));
+        }
+        let id = format!("{batch_id}:{}", self.id);
+        identifier(&id)?;
+        Ok(EditSuggestion {
+            id,
+            hypothesis: self.hypothesis,
+            batch_ids: self.batch_ids,
+            support: self.support,
+            counterexamples: self.counterexamples,
+            dependencies: self.dependencies,
+            edit: self.edit.into_skill_edit(parent)?,
+        })
+    }
+}
+
+impl ModelTextEdit {
+    pub fn into_skill_edit(self, parent: &SkillSnapshot) -> Result<SkillTextEdit> {
+        let source = match self.field {
+            SkillTextField::Content => &parent.content,
+            SkillTextField::Applicability => &parent.applicability,
+            SkillTextField::Counterexample => &parent.counterexample,
+        };
+        let inserted = |text: String| {
+            if text.is_empty() || text.contains('\0') {
+                Err(Error::Invalid("invalid edit text".into()))
+            } else {
+                Ok(text)
+            }
+        };
+        let (start, end, find, operation) = match self.operation {
+            ModelEditOperation::Replace { find, text } => {
+                let start = only_occurrence(source, &find)?;
+                let text = inserted(text)?;
+                let end = start + find.len();
+                (start, end, Some(find), TextEditOperation::Replace { text })
+            }
+            ModelEditOperation::Delete { find } => {
+                let start = only_occurrence(source, &find)?;
+                let end = start + find.len();
+                (start, end, Some(find), TextEditOperation::Delete)
+            }
+            ModelEditOperation::Insert { at, text } => {
+                let position = match at {
+                    ModelInsertAt::Start => 0,
+                    ModelInsertAt::End => source.len(),
+                };
+                let text = inserted(text)?;
+                (position, position, None, TextEditOperation::Insert { text })
+            }
+            ModelEditOperation::InsertBefore { find, text } => {
+                let start = only_occurrence(source, &find)?;
+                let text = inserted(text)?;
+                (start, start, Some(find), TextEditOperation::Insert { text })
+            }
+            ModelEditOperation::InsertAfter { find, text } => {
+                let end = only_occurrence(source, &find)? + find.len();
+                let text = inserted(text)?;
+                (end, end, Some(find), TextEditOperation::Insert { text })
+            }
+        };
+        Ok(SkillTextEdit {
+            field: self.field,
+            start,
+            end,
+            expected_text_digest: hash(&source.as_bytes()[start..end]),
+            exact_anchor: find.map(|text| ExactAnchor { text }),
+            operation,
+        })
+    }
+}
+
+/// Byte position of the single occurrence; overlapping occurrences count.
+fn only_occurrence(source: &str, find: &str) -> Result<usize> {
+    if !find.is_empty() {
+        let mut found = source
+            .as_bytes()
+            .windows(find.len())
+            .enumerate()
+            .filter(|(_, window)| *window == find.as_bytes());
+        if let (Some((position, _)), None) = (found.next(), found.next()) {
+            return Ok(position);
+        }
+    }
+    Err(Error::Invalid("find must occur exactly once".into()))
 }
 
 /// Closed per-edit hypothesis annotation from probe execution observation
@@ -626,7 +805,7 @@ pub fn validate_suggestion_pool(
 /// label is part of the request's `cache_key_digest`, so a variant's label is
 /// frozen once issued; a new variant only adds a label and never changes an
 /// existing request's digest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelStage {
     ReflectFailure,
