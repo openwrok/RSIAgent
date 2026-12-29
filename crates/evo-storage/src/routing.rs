@@ -84,6 +84,14 @@ pub struct ServiceRegistration {
     pub retired: bool,
 }
 
+/// Where a service id stands in one namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceState {
+    Unregistered,
+    Active,
+    Retired,
+}
+
 /// The latest binding of a namespace with the services its policy references.
 #[derive(Debug, Clone)]
 pub struct RoutingBinding {
@@ -457,6 +465,18 @@ impl Session {
         policy_digest: &str,
     ) -> Result<Option<RoutingPolicy>> {
         load_policy(&mut self.tx, ctx.namespace(), policy_digest).await
+    }
+
+    /// The state of a service of the caller's namespace. In the transaction of
+    /// a later write it cannot go stale unnoticed: that write fails once
+    /// another connection has committed since this read (WAL).
+    pub async fn service_state(&mut self, ctx: &Context, service_id: &str) -> Result<ServiceState> {
+        let service = load_service(&mut self.tx, ctx.namespace(), service_id).await?;
+        Ok(match service {
+            None => ServiceState::Unregistered,
+            Some(service) if service.record.retired => ServiceState::Retired,
+            Some(_) => ServiceState::Active,
+        })
     }
 
     /// Writes revision 1 of a service. The caller has validated the request
