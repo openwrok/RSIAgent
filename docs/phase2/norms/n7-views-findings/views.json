@@ -154,8 +154,7 @@
       "cursor_max_bytes": 512,
       "item_max_bytes": null,
       "request_schema": "schemas/view.candidate.diff.request.schema.json",
-      "response_schema": null,
-      "response_pending": "N7-P1",
+      "response_schema": "schemas/view.candidate.diff.response.schema.json",
       "body_max_bytes": 262144,
       "over_limit_flag": "truncated",
       "scope": "extra",
@@ -363,8 +362,7 @@
       "cursor_max_bytes": 512,
       "item_max_bytes": 456704,
       "request_schema": "schemas/view.skills.search.request.schema.json",
-      "response_schema": null,
-      "response_pending": "N7-P2",
+      "response_schema": "schemas/view.skills.search.response.schema.json",
       "scope": "extra",
       "read": {
         "start": "profile_id 的指针（无 run 快照）",
@@ -429,8 +427,6 @@
       "item_max_bytes": 456704,
       "request_schema": "schemas/view.jobs.list.request.schema.json",
       "response_schema": "schemas/view.jobs.list.response.schema.json",
-      "response_partial": "N7-P3",
-      "response_status": "pending",
       "scope": "extra"
     },
     {

@@ -1,0 +1,82 @@
+{
+  "note": "输入为示例",
+  "schema": "rsia.norms.derivation_vectors.v1",
+  "canonicalization": "RFC 8785",
+  "groups": [
+    {
+      "id": "sampling_digest",
+      "algorithm": "sha256(JCS(sampling projection)); vendor_default_v1 names the profile, temperature_zero_v1 keeps its existing form",
+      "anchors": [
+        "plan2:AM-29"
+      ],
+      "cases": [
+        {
+          "name": "vendor_default_v1",
+          "input": {
+            "sampling_profile": "vendor_default_v1"
+          },
+          "jcs": "{\"algorithm_version\":\"rsia.chat_sampling.sha256.cjson.v1\",\"protocol_id\":\"chat_completions_nonstream_v1\",\"sampling\":{\"profile\":\"vendor_default_v1\"},\"schema_version\":\"rsia.chat_sampling_projection.v1\"}",
+          "jcs_hex": "7b22616c676f726974686d5f76657273696f6e223a22727369612e636861745f73616d706c696e672e7368613235362e636a736f6e2e7631222c2270726f746f636f6c5f6964223a22636861745f636f6d706c6574696f6e735f6e6f6e73747265616d5f7631222c2273616d706c696e67223a7b2270726f66696c65223a2276656e646f725f64656661756c745f7631227d2c22736368656d615f76657273696f6e223a22727369612e636861745f73616d706c696e675f70726f6a656374696f6e2e7631227d",
+          "sha256": "84aae8fb14a5fd9dfc461aaad07513f1c0fa6778ed011a907ea51ba0fce68f8a"
+        },
+        {
+          "name": "temperature_zero_v1",
+          "input": {
+            "sampling_profile": "temperature_zero_v1"
+          },
+          "jcs": "{\"algorithm_version\":\"rsia.chat_sampling.sha256.cjson.v1\",\"protocol_id\":\"chat_completions_nonstream_v1\",\"sampling\":{\"temperature\":0},\"schema_version\":\"rsia.chat_sampling_projection.v1\"}",
+          "jcs_hex": "7b22616c676f726974686d5f76657273696f6e223a22727369612e636861745f73616d706c696e672e7368613235362e636a736f6e2e7631222c2270726f746f636f6c5f6964223a22636861745f636f6d706c6574696f6e735f6e6f6e73747265616d5f7631222c2273616d706c696e67223a7b2274656d7065726174757265223a307d2c22736368656d615f76657273696f6e223a22727369612e636861745f73616d706c696e675f70726f6a656374696f6e2e7631227d",
+          "sha256": "9589cea8cc1270c521a78981748294c017cd46b2459bc4446dbcaa4a431bb188"
+        }
+      ]
+    },
+    {
+      "id": "payload_digest",
+      "algorithm": "sha256(JCS(payload projection)); the vendor_default_v1 body carries no temperature key",
+      "anchors": [
+        "plan2:AM-29"
+      ],
+      "cases": [
+        {
+          "name": "vendor_default_v1",
+          "input": {
+            "sampling_profile": "vendor_default_v1",
+            "body": {
+              "model": "registered-model",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "U"
+                }
+              ],
+              "max_tokens": 128
+            }
+          },
+          "jcs": "{\"algorithm_version\":\"rsia.chat_payload.sha256.cjson.v1\",\"payload\":{\"max_tokens\":128,\"messages\":[{\"content\":\"U\",\"role\":\"user\"}],\"model\":\"registered-model\"},\"protocol_id\":\"chat_completions_nonstream_v1\",\"schema_version\":\"rsia.chat_payload_projection.v1\"}",
+          "jcs_hex": "7b22616c676f726974686d5f76657273696f6e223a22727369612e636861745f7061796c6f61642e7368613235362e636a736f6e2e7631222c227061796c6f6164223a7b226d61785f746f6b656e73223a3132382c226d65737361676573223a5b7b22636f6e74656e74223a2255222c22726f6c65223a2275736572227d5d2c226d6f64656c223a22726567697374657265642d6d6f64656c227d2c2270726f746f636f6c5f6964223a22636861745f636f6d706c6574696f6e735f6e6f6e73747265616d5f7631222c22736368656d615f76657273696f6e223a22727369612e636861745f7061796c6f61645f70726f6a656374696f6e2e7631227d",
+          "sha256": "fb1db736f541afb21ac726d618dd4f71872e86d975d78d93a53aba69fd32641a"
+        },
+        {
+          "name": "temperature_zero_v1",
+          "input": {
+            "sampling_profile": "temperature_zero_v1",
+            "body": {
+              "model": "registered-model",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "U"
+                }
+              ],
+              "max_tokens": 128,
+              "temperature": 0
+            }
+          },
+          "jcs": "{\"algorithm_version\":\"rsia.chat_payload.sha256.cjson.v1\",\"payload\":{\"max_tokens\":128,\"messages\":[{\"content\":\"U\",\"role\":\"user\"}],\"model\":\"registered-model\",\"temperature\":0},\"protocol_id\":\"chat_completions_nonstream_v1\",\"schema_version\":\"rsia.chat_payload_projection.v1\"}",
+          "jcs_hex": "7b22616c676f726974686d5f76657273696f6e223a22727369612e636861745f7061796c6f61642e7368613235362e636a736f6e2e7631222c227061796c6f6164223a7b226d61785f746f6b656e73223a3132382c226d65737361676573223a5b7b22636f6e74656e74223a2255222c22726f6c65223a2275736572227d5d2c226d6f64656c223a22726567697374657265642d6d6f64656c222c2274656d7065726174757265223a307d2c2270726f746f636f6c5f6964223a22636861745f636f6d706c6574696f6e735f6e6f6e73747265616d5f7631222c22736368656d615f76657273696f6e223a22727369612e636861745f7061796c6f61645f70726f6a656374696f6e2e7631227d",
+          "sha256": "d8c657ebebab8aabfb52578a93950984e8cfdbf3bcc9bd6189282036c60e1629"
+        }
+      ]
+    }
+  ]
+}

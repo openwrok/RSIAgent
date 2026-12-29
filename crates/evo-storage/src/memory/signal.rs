@@ -80,6 +80,12 @@ impl MemorySignal {
     }
 }
 
+/// NFKC, then case folding, one character at a time on demand. Lowercasing
+/// stands in for folding: they differ for no character of an ASCII wrapper name.
+pub fn nfkc_folded(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.nfkc().flat_map(char::to_lowercase)
+}
+
 /// A command as a signal subject; `None` when nothing is left.
 pub fn normalize_command(raw: &str) -> Option<String> {
     let text = clean(raw);

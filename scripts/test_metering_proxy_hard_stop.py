@@ -399,6 +399,7 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
         self,
         *,
         budget_line: str = "B-01",
+        registration_id: str | None = None,
         authorization_seq: int = 1,
         limit_total: int = 10_000_000,
         part_limits: dict[str, int] | None = None,
@@ -406,11 +407,17 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
         golden_trace_unit_ceiling: int = 1_200_000,
         dispatches_path: Path | None = None,
         inflight_path: Path | None = None,
+        ledger_root: Path | None = None,
         prior_authorizations: tuple[Any, ...] = (),
         sub_dir: str = "run1",
     ) -> Any:
-        d_path = dispatches_path or (self.root / sub_dir / "dispatches.jsonl")
-        i_path = inflight_path or (self.root / sub_dir / "inflight.jsonl")
+        if registration_id is None and budget_line in self.dl.BUDGET_LINES_REQUIRING_REGISTRATION_ID:
+            registration_id = "reg-g0-01"
+        base_root = ledger_root if ledger_root is not None else (self.root / sub_dir)
+        rel_dir = self.dl.expected_dispatch_relative_dir(budget_line, registration_id)
+        default_dir = base_root / rel_dir
+        d_path = dispatches_path or (default_dir / "dispatches.jsonl")
+        i_path = inflight_path or (default_dir / "inflight.jsonl")
         if part_limits is None:
             resolved_parts = (
                 {"smoke": 0, "pilot": 0, "canary": 0, "main": limit_total}
@@ -421,11 +428,13 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
             resolved_parts = part_limits
         return self.dl.HardStopConfig(
             budget_line=budget_line,
+            registration_id=registration_id,
             authorization_seq=authorization_seq,
             limit_total_usd_micros=limit_total,
             part_limits_usd_micros=resolved_parts,
             dispatches_path=d_path,
             inflight_log_path=i_path,
+            ledger_root=base_root,
             smoke_per_call_ceiling_usd_micros=smoke_per_call_ceiling,
             golden_trace_unit_ceiling_usd_micros=golden_trace_unit_ceiling,
             prior_authorizations=prior_authorizations,
@@ -452,6 +461,8 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
             bound_context=bound_context,
             dispatch_gate=ledger,
             expected_model_version="syn-model-v1",
+            allowed_request_body_keys=("model", "max_tokens", "prompt", "messages", "stream"),
+            allowed_request_headers=("content-type", "accept", "user-agent"),
             margin_bytes=margin_bytes,
         )
         proxy = self.mp.MeteringProxyServer(cfg)
@@ -628,6 +639,8 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
         release.set()
         t.join(timeout=5)
         self.assertEqual(res_a, [200])
+        proxy_a.close()
+        proxy_b.close()
         self.assertEqual(
             ledger.prior_sum(),
             {"prior_settled_usd_micros": 20, "prior_open_reserve_usd_micros": 0},
@@ -644,10 +657,11 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
             "sys.modules['dl'] = dl\n"
             "spec.loader.exec_module(dl)\n"
             "cfg = dl.HardStopConfig(\n"
-            "  budget_line='B-01', authorization_seq=1, limit_total_usd_micros=1000,\n"
+            "  budget_line='B-01', registration_id='reg-g0-01', authorization_seq=1, limit_total_usd_micros=1000,\n"
             "  part_limits_usd_micros={'main': 1000},\n"
             f"  dispatches_path=pathlib.Path({str(cfg.dispatches_path)!r}),\n"
             f"  inflight_log_path=pathlib.Path({str(cfg.inflight_log_path)!r}),\n"
+            f"  ledger_root=pathlib.Path({str(cfg.ledger_root)!r}),\n"
             ")\n"
             "try:\n"
             "  l = dl.HardStopDispatchLedger(cfg)\n"
@@ -897,7 +911,7 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
         )
         for idx, kill_stage in enumerate(stages):
             with self.subTest(kill_stage=kill_stage):
-                sub = self.root / f"crash-{idx}"
+                sub = self.root / f"crash-{idx}" / "reports" / "gate0" / "reg-g0-01"
                 d_path = sub / "dispatches.jsonl"
                 i_path = sub / "inflight.jsonl"
                 cfg = self._make_config(
@@ -905,6 +919,7 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
                     part_limits={"main": 20_000},
                     dispatches_path=d_path,
                     inflight_path=i_path,
+                    ledger_root=self.root / f"crash-{idx}",
                 )
                 init_l = self._init_ledger(cfg)
                 init_l.close()
@@ -920,10 +935,11 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
                     "  if st == kill_stage:\n"
                     "    os._exit(137)\n"
                     "cfg = dl.HardStopConfig(\n"
-                    "  budget_line='B-01', authorization_seq=1, limit_total_usd_micros=20000,\n"
+                    "  budget_line='B-01', registration_id='reg-g0-01', authorization_seq=1, limit_total_usd_micros=20000,\n"
                     "  part_limits_usd_micros={'main': 20000},\n"
                     f"  dispatches_path=pathlib.Path({str(d_path)!r}),\n"
                     f"  inflight_log_path=pathlib.Path({str(i_path)!r}),\n"
+                    f"  ledger_root=pathlib.Path({str(cfg.ledger_root)!r}),\n"
                     ")\n"
                     "l = dl.HardStopDispatchLedger(cfg, _write_hook=hook)\n"
                     "l.recover()\n"
@@ -981,14 +997,17 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
             self.dl.HardStopDispatchLedger(missing_prior_cfg)
 
         # Seq 1 in reg-1 dir (parts: smoke, pilot, canary, main); seq 2 in NEW reg-2 dir (parts: main only).
-        d1 = self.root / "reg1" / "dispatches.jsonl"
-        i1 = self.root / "reg1" / "inflight.jsonl"
+        series_root = self.root / "series"
+        d1 = series_root / "reports" / "gate0" / "reg-1" / "dispatches.jsonl"
+        i1 = series_root / "reports" / "gate0" / "reg-1" / "inflight.jsonl"
         cfg1 = self._make_config(
+            registration_id="reg-1",
             authorization_seq=1,
             limit_total=20_000,
             part_limits={"smoke": 5_000, "pilot": 5_000, "canary": 5_000, "main": 5_000},
             dispatches_path=d1,
             inflight_path=i1,
+            ledger_root=series_root,
         )
         l1 = self._init_ledger(cfg1)
         c_pilot = _arm_ctx(self.mp, registration_id="reg-1", part="pilot", c_cap_usd_micros=None)
@@ -1007,19 +1026,22 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
         l1.close()
 
         # Seq 2 starts in reg-2 dir referencing reg-1's dispatches.jsonl & exact part names.
-        d2 = self.root / "reg2" / "dispatches.jsonl"
-        i2 = self.root / "reg2" / "inflight.jsonl"
+        d2 = series_root / "reports" / "gate0" / "reg-2" / "dispatches.jsonl"
+        i2 = series_root / "reports" / "gate0" / "reg-2" / "inflight.jsonl"
         prior_spec = self.dl.PriorAuthorizationSpec(
             authorization_seq=1,
             dispatches_path=d1,
             part_names=("smoke", "pilot", "canary", "main"),
+            registration_id="reg-1",
         )
         cfg2 = self._make_config(
+            registration_id="reg-2",
             authorization_seq=2,
             limit_total=10_000,
             part_limits={"main": 10_000},
             dispatches_path=d2,
             inflight_path=i2,
+            ledger_root=series_root,
             prior_authorizations=(prior_spec,),
         )
         l2 = self._init_ledger(cfg2)
@@ -1057,19 +1079,22 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
         self.assertEqual(vba_failures, [])
 
         # Missing prior file for seq=2 MUST fail recover()!
-        d3 = self.root / "reg3" / "dispatches.jsonl"
-        i3 = self.root / "reg3" / "inflight.jsonl"
+        d3 = series_root / "reports" / "gate0" / "reg-3" / "dispatches.jsonl"
+        i3 = series_root / "reports" / "gate0" / "reg-3" / "inflight.jsonl"
         bad_prior = self.dl.PriorAuthorizationSpec(
             authorization_seq=1,
-            dispatches_path=self.root / "nonexistent" / "dispatches.jsonl",
+            dispatches_path=series_root / "reports" / "gate0" / "reg-missing" / "dispatches.jsonl",
             part_names=("main",),
+            registration_id="reg-missing",
         )
         cfg3 = self._make_config(
+            registration_id="reg-3",
             authorization_seq=2,
             limit_total=5_000,
             part_limits={"main": 5_000},
             dispatches_path=d3,
             inflight_path=i3,
+            ledger_root=series_root,
             prior_authorizations=(bad_prior,),
         )
         with self.assertRaises(self.dl.LedgerDamagedError):
@@ -1181,14 +1206,17 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
             "rsia_budget_validator_ro",
             ROOT / "scripts" / "validate_budget_authorization.py",
         )
-        d_path = self.root / "renew" / "dispatches.jsonl"
-        i_path = self.root / "renew" / "inflight.jsonl"
+        renew_root = self.root / "renew"
+        d_path = renew_root / "reports" / "gate0" / "reg-g0-01" / "dispatches.jsonl"
+        i_path = renew_root / "reports" / "gate0" / "reg-g0-01" / "inflight.jsonl"
         cfg1 = self._make_config(
+            registration_id="reg-g0-01",
             authorization_seq=1,
             limit_total=1_000,
             part_limits={"main": 1_000},
             dispatches_path=d_path,
             inflight_path=i_path,
+            ledger_root=renew_root,
         )
         l1 = self._init_ledger(cfg1)
         ctx = _arm_ctx(self.mp, cluster_id="c-ren", part="main", c_cap_usd_micros=600)
@@ -1205,14 +1233,19 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
 
         # Seq 2 renews in the SAME directory (limit 400, c_cap 600).
         cfg2 = self._make_config(
+            registration_id="reg-g0-01",
             authorization_seq=2,
             limit_total=400,
             part_limits={"main": 400},
             dispatches_path=d_path,
             inflight_path=i_path,
+            ledger_root=renew_root,
             prior_authorizations=(
                 self.dl.PriorAuthorizationSpec(
-                    authorization_seq=1, dispatches_path=d_path, part_names=("main",)
+                    authorization_seq=1,
+                    dispatches_path=d_path,
+                    part_names=("main",),
+                    registration_id="reg-g0-01",
                 ),
             ),
         )
@@ -1276,20 +1309,26 @@ class Round2HardStopAdversarialTests(unittest.TestCase):
         self,
         sub: str,
         *,
+        registration_id: str | None = None,
         authorization_seq: int = 1,
         limit_total: int = 10_000,
         part_limits: dict[str, int] | None = None,
         prior_authorizations: tuple[Any, ...] = (),
         budget_line: str = "B-01",
     ) -> Any:
-        d = self.root / sub
+        if registration_id is None and budget_line in self.dl.BUDGET_LINES_REQUIRING_REGISTRATION_ID:
+            registration_id = "reg-g0-01"
+        base_root = self.root / sub
+        d = base_root / self.dl.expected_dispatch_relative_dir(budget_line, registration_id)
         return self.dl.HardStopConfig(
             budget_line=budget_line,
+            registration_id=registration_id,
             authorization_seq=authorization_seq,
             limit_total_usd_micros=limit_total,
             part_limits_usd_micros={"main": limit_total} if part_limits is None else part_limits,
             dispatches_path=d / "dispatches.jsonl",
             inflight_log_path=d / "inflight.jsonl",
+            ledger_root=base_root,
             prior_authorizations=prior_authorizations,
         )
 
@@ -1297,19 +1336,23 @@ class Round2HardStopAdversarialTests(unittest.TestCase):
         self,
     ) -> None:
         # 1) Prior crashed with 900 inflight (unsettled WAL, no stop marker) -> seq 2 MUST refuse!
-        cfg1 = self._cfg("handoff-s1", authorization_seq=1, limit_total=5_000)
+        cfg1 = self._cfg("handoff", registration_id="reg-g0-01", authorization_seq=1, limit_total=5_000)
         l1 = self.dl.HardStopDispatchLedger.initialize_new(cfg1)
         ctx = _arm_ctx(self.mp, cluster_id="c-h1", part="main", c_cap_usd_micros=5_000)
         pctx = self.mp.PreForwardContext(ctx, 900)
         self.assertTrue(l1.before_forward(pctx).allowed)
 
         prior_spec = self.dl.PriorAuthorizationSpec(
-            authorization_seq=1, dispatches_path=cfg1.dispatches_path, part_names=("main",)
+            authorization_seq=1,
+            dispatches_path=cfg1.dispatches_path,
+            part_names=("main",),
+            registration_id="reg-g0-01",
         )
 
         # 1a) Prior still running (holding dir lock) -> multi-dir seq 2 MUST refuse with LedgerLockError!
         cfg2_running = self._cfg(
-            "handoff-s2-running",
+            "handoff",
+            registration_id="reg-g0-02",
             authorization_seq=2,
             limit_total=5_000,
             prior_authorizations=(prior_spec,),
@@ -1322,7 +1365,8 @@ class Round2HardStopAdversarialTests(unittest.TestCase):
 
         # 1b) Prior has unsettled inflight (900) and no stop marker -> seq 2 MUST refuse!
         cfg2_unsettled = self._cfg(
-            "handoff-s2-unsettled",
+            "handoff",
+            registration_id="reg-g0-02b",
             authorization_seq=2,
             limit_total=5_000,
             prior_authorizations=(prior_spec,),
@@ -1335,7 +1379,8 @@ class Round2HardStopAdversarialTests(unittest.TestCase):
         self.assertEqual(len(l1_rec.recover()), 1)
         l1_rec.close()
         cfg2_nostop = self._cfg(
-            "handoff-s2-nostop",
+            "handoff",
+            registration_id="reg-g0-02c",
             authorization_seq=2,
             limit_total=5_000,
             prior_authorizations=(prior_spec,),
@@ -1352,7 +1397,8 @@ class Round2HardStopAdversarialTests(unittest.TestCase):
         torn_prior_bytes = orig_prior_bytes + b'{"torn":'
         cfg1.dispatches_path.write_bytes(torn_prior_bytes)
         cfg2_torn = self._cfg(
-            "handoff-s2-torn",
+            "handoff",
+            registration_id="reg-g0-02d",
             authorization_seq=2,
             limit_total=5_000,
             prior_authorizations=(prior_spec,),
@@ -1374,14 +1420,25 @@ class Round2HardStopAdversarialTests(unittest.TestCase):
         l2.close()
 
         # 1e2) Same-dir handoff when prior left a torn tail in inflight.jsonl -> refuses WITHOUT mutating!
-        orig_wal_bytes = cfg1.inflight_log_path.read_bytes()
+        cfg_sd1 = self._cfg("handoff-samedir", registration_id="reg-g0-sd", authorization_seq=1, limit_total=5_000)
+        l_sd1 = self.dl.HardStopDispatchLedger.initialize_new(cfg_sd1)
+        l_sd1.stop_dispatch(reason="handoff")
+        l_sd1.close()
+        prior_sd1 = self.dl.PriorAuthorizationSpec(
+            authorization_seq=1,
+            dispatches_path=cfg_sd1.dispatches_path,
+            part_names=("main",),
+            registration_id="reg-g0-sd",
+        )
+        orig_wal_bytes = cfg_sd1.inflight_log_path.read_bytes()
         torn_wal_bytes = orig_wal_bytes + b'{"op":"begin","half'
-        cfg1.inflight_log_path.write_bytes(torn_wal_bytes)
+        cfg_sd1.inflight_log_path.write_bytes(torn_wal_bytes)
         cfg_same_s2 = self._cfg(
-            "handoff-s1",
+            "handoff-samedir",
+            registration_id="reg-g0-sd",
             authorization_seq=2,
             limit_total=5_000,
-            prior_authorizations=(prior_spec,),
+            prior_authorizations=(prior_sd1,),
         )
         l_same_torn = self.dl.HardStopDispatchLedger(cfg_same_s2)
         try:
@@ -1389,15 +1446,15 @@ class Round2HardStopAdversarialTests(unittest.TestCase):
                 l_same_torn.recover()
         finally:
             l_same_torn.close()
-        self.assertEqual(cfg1.inflight_log_path.read_bytes(), torn_wal_bytes)
-        cfg1.inflight_log_path.write_bytes(orig_wal_bytes)
+        self.assertEqual(cfg_sd1.inflight_log_path.read_bytes(), torn_wal_bytes)
+        cfg_sd1.inflight_log_path.write_bytes(orig_wal_bytes)
 
         # 1f) Same-dir renewal: once seq 2 has started in dir, older seq 1 CANNOT recover() again!
         l_same_2 = self.dl.HardStopDispatchLedger(cfg_same_s2)
         l_same_2.recover()
         l_same_2.close()
 
-        l_old_1 = self.dl.HardStopDispatchLedger(cfg1)
+        l_old_1 = self.dl.HardStopDispatchLedger(cfg_sd1)
         self.addCleanup(l_old_1.close)
         with self.assertRaises(self.dl.LedgerError):
             l_old_1.recover()
@@ -1515,8 +1572,14 @@ class Round2HardStopAdversarialTests(unittest.TestCase):
             prior_authorizations=(
                 self.dl.PriorAuthorizationSpec(
                     authorization_seq=1,
-                    dispatches_path=self.root / "reinit-same-dir" / "dispatches.jsonl",
+                    dispatches_path=self.root
+                    / "reinit-same-dir"
+                    / "reports"
+                    / "gate0"
+                    / "reg-g0-01"
+                    / "dispatches.jsonl",
                     part_names=("main",),
+                    registration_id="reg-g0-01",
                 ),
             ),
         )
@@ -1617,10 +1680,11 @@ class Round2HardStopAdversarialTests(unittest.TestCase):
             "sys.modules['dl'] = dl\n"
             "spec.loader.exec_module(dl)\n"
             "cfg = dl.HardStopConfig(\n"
-            "  budget_line='B-01', authorization_seq=1, limit_total_usd_micros=10000,\n"
+            "  budget_line='B-01', registration_id='reg-g0-01', authorization_seq=1, limit_total_usd_micros=10000,\n"
             "  part_limits_usd_micros={'main': 10000},\n"
             f"  dispatches_path=pathlib.Path({str(cfg.dispatches_path)!r}),\n"
             f"  inflight_log_path=pathlib.Path({str(cfg.inflight_log_path)!r}),\n"
+            f"  ledger_root=pathlib.Path({str(cfg.ledger_root)!r}),\n"
             ")\n"
             "try:\n"
             "  l = dl.HardStopDispatchLedger(cfg)\n"
@@ -1902,6 +1966,1744 @@ class Round2HardStopAdversarialTests(unittest.TestCase):
                 )
         self.assertTrue(l_as.damaged)
         self.assertEqual(len(l_as._inflight), 1)
+
+
+class FollowUpHardeningLedgerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mp = _load_module("rsia_metering_proxy", PROXY_PATH)
+        cls.dl = _load_module("rsia_dispatch_ledger", LEDGER_PATH)
+        cls.prices = _default_prices(cls.mp)
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def _cfg(
+        self,
+        *,
+        root_sub: str = "r",
+        budget_line: str = "B-01",
+        registration_id: str | None = "reg-g0-01",
+        authorization_seq: int = 1,
+        limit_total: int = 10_000,
+        part_limits: dict[str, int] | None = None,
+        prior_authorizations: tuple[Any, ...] = (),
+        override_dir: Path | None = None,
+    ) -> Any:
+        base_root = self.root / root_sub
+        if override_dir is not None:
+            d = override_dir
+        else:
+            d = base_root / self.dl.expected_dispatch_relative_dir(budget_line, registration_id)
+        if part_limits is None:
+            part_limits = {"main": limit_total} if budget_line in self.mp.BUDGET_LINE_PARTS else {}
+        return self.dl.HardStopConfig(
+            budget_line=budget_line,
+            registration_id=registration_id,
+            authorization_seq=authorization_seq,
+            limit_total_usd_micros=limit_total,
+            part_limits_usd_micros=part_limits,
+            dispatches_path=d / "dispatches.jsonl",
+            inflight_log_path=d / "inflight.jsonl",
+            ledger_root=base_root,
+            prior_authorizations=prior_authorizations,
+        )
+
+    def test_h_item1_complete_no_nl_row_with_already_settled_wal_refuses_without_mutating(
+        self,
+    ) -> None:
+        cfg = self._cfg(root_sub="item1")
+        l1 = self.dl.HardStopDispatchLedger.initialize_new(cfg)
+        ctx = _arm_ctx(self.mp, cluster_id="c-i1", part="main", c_cap_usd_micros=10_000)
+        pctx = self.mp.PreForwardContext(ctx, 1_000)
+        dec = l1.before_forward(pctx)
+        self.assertTrue(dec.allowed)
+        # Actual settled > reserve u (2_000 > 1_000), WAL now has BOTH begin AND settled!
+        l1.after_settle(
+            pctx, dec.token, settled_usd_micros=2_000, settled_by="usage", terminal_reason="completed"
+        )
+        l1.close()
+
+        # Strip ONLY the trailing newline from dispatches.jsonl!
+        orig = cfg.dispatches_path.read_bytes()
+        self.assertTrue(orig.endswith(b"\n"))
+        stripped = orig[:-1]
+        cfg.dispatches_path.write_bytes(stripped)
+
+        # Two consecutive recovers MUST BOTH refuse without mutating dispatches.jsonl or making .bak!
+        for _ in range(2):
+            rec = self.dl.HardStopDispatchLedger(cfg)
+            try:
+                with self.assertRaises(self.dl.LedgerDamagedError):
+                    rec.recover()
+            finally:
+                rec.close()
+            self.assertEqual(cfg.dispatches_path.read_bytes(), stripped)
+            self.assertEqual(list(cfg.dispatches_path.parent.glob("*.bak")), [])
+
+    def test_h_item2_stop_dispatch_before_recover_refused_and_never_writes_orphan_marker(
+        self,
+    ) -> None:
+        cfg = self._cfg(root_sub="item2")
+        l1 = self.dl.HardStopDispatchLedger.initialize_new(cfg)
+        l1.close()
+
+        l2 = self.dl.HardStopDispatchLedger(cfg)
+        self.addCleanup(l2.close)
+        with self.assertRaises(self.dl.LedgerStateError):
+            l2.stop_dispatch(reason="before_recover")
+        marker = cfg.dispatches_path.parent / ".dispatch-stopped-s1.json"
+        self.assertFalse(marker.exists())
+
+    def test_h_item3_crash_between_wal_correction_and_dispatch_correction_recovered_on_restart(
+        self,
+    ) -> None:
+        cfg = self._cfg(root_sub="item3")
+        l1 = self.dl.HardStopDispatchLedger.initialize_new(cfg)
+        l1.close()
+
+        # Real child process crashes right AFTER WAL correction fsync and BEFORE dispatch correction write!
+        child_script = (
+            "import importlib.util, os, pathlib, sys\n"
+            f"s1 = importlib.util.spec_from_file_location('rsia_metering_proxy', {str(PROXY_PATH)!r})\n"
+            "mp = importlib.util.module_from_spec(s1); sys.modules['rsia_metering_proxy'] = mp; s1.loader.exec_module(mp)\n"
+            f"s2 = importlib.util.spec_from_file_location('dl', {str(LEDGER_PATH)!r})\n"
+            "dl = importlib.util.module_from_spec(s2); sys.modules['dl'] = dl; s2.loader.exec_module(dl)\n"
+            "def hook(st):\n"
+            "  if st == 'after_fsync:wal_correction':\n"
+            "    os._exit(137)\n"
+            "cfg = dl.HardStopConfig(\n"
+            "  budget_line='B-01', registration_id='reg-g0-01', authorization_seq=1,\n"
+            "  limit_total_usd_micros=10000, part_limits_usd_micros={'main': 10000},\n"
+            f"  dispatches_path=pathlib.Path({str(cfg.dispatches_path)!r}),\n"
+            f"  inflight_log_path=pathlib.Path({str(cfg.inflight_log_path)!r}),\n"
+            f"  ledger_root=pathlib.Path({str(cfg.ledger_root)!r}),\n"
+            ")\n"
+            "l = dl.HardStopDispatchLedger(cfg, _write_hook=hook)\n"
+            "l.recover()\n"
+            "ctx = mp.BoundDispatchContext(\n"
+            "  budget_line='B-01', registration_id='reg-g0-01',\n"
+            "  preimage=mp.ArmRunPreimage('reg-g0-01', 'c-corr-crash', 'Mem-Min', None, 0, 0),\n"
+            "  part='main', attempt_no=0, c_cap_usd_micros=10000,\n"
+            ")\n"
+            "pctx = mp.PreForwardContext(ctx, 1000)\n"
+            "dec = l.before_forward(pctx)\n"
+            "l.stop_dispatch(reason='cutoff')\n"
+            "l.after_settle(pctx, dec.token, settled_usd_micros=1650, settled_by='usage', terminal_reason='completed')\n"
+            "l.close()\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", child_script], check=False, timeout=15)
+        self.assertEqual(proc.returncode, 137)
+
+        # Before recover: only the 1_000 reserve row hit dispatches.jsonl; WAL has the 650 correction!
+        rows_before = self.dl.load_dispatch_rows(cfg.dispatches_path)
+        self.assertEqual(len(rows_before), 1)
+
+        # After recover: missing 650 correction row is backfilled cleanly!
+        rec = self.dl.HardStopDispatchLedger(cfg)
+        self.addCleanup(rec.close)
+        backfilled = rec.recover()
+        self.assertEqual(len(backfilled), 1)
+        self.assertEqual(backfilled[0]["settled_usd_micros"], 650)
+        self.assertEqual(backfilled[0]["corrects_request_seq"], 0)
+        self.assertEqual(
+            rec.prior_sum(),
+            {"prior_settled_usd_micros": 0, "prior_open_reserve_usd_micros": 1_650},
+        )
+        rows_after = self.dl.load_dispatch_rows(cfg.dispatches_path)
+        self.assertEqual(len(rows_after), 2)
+        vba = _load_module("rsia_vba_corr_crash", ROOT / "scripts" / "validate_budget_authorization.py")
+        self.assertEqual(
+            vba.prior_dispatch_failures(
+                target_seq=2,
+                declared_settled=0,
+                declared_open_reserve=1_650,
+                previous_file_settled=None,
+                parts_by_seq={1: ("main",)},
+                rows=rows_after,
+                same_series=True,
+            ),
+            [],
+        )
+
+    def test_h_item5_interrupted_initialize_new_provable_zero_spend_vs_unprovable(self) -> None:
+        # 1) Kill initialize_new at each init stage -> both initialize_new and recover refuse;
+        #    resume_interrupted_init proves zero spend and finishes cleanly!
+        for idx, stage in enumerate(
+            ("after_fsync_dir:init_sentinel", "after_fsync:init_dispatches", "after_fsync:init_inflight")
+        ):
+            with self.subTest(stage=stage):
+                cfg = self._cfg(root_sub=f"item5-{idx}")
+                child = (
+                    "import importlib.util, os, pathlib, sys\n"
+                    f"s1 = importlib.util.spec_from_file_location('rsia_metering_proxy', {str(PROXY_PATH)!r})\n"
+                    "mp = importlib.util.module_from_spec(s1); sys.modules['rsia_metering_proxy'] = mp; s1.loader.exec_module(mp)\n"
+                    f"s2 = importlib.util.spec_from_file_location('dl', {str(LEDGER_PATH)!r})\n"
+                    "dl = importlib.util.module_from_spec(s2); sys.modules['dl'] = dl; s2.loader.exec_module(dl)\n"
+                    f"stage = {stage!r}\n"
+                    "def hook(st):\n"
+                    "  if st == stage:\n"
+                    "    os._exit(137)\n"
+                    "cfg = dl.HardStopConfig(\n"
+                    "  budget_line='B-01', registration_id='reg-g0-01', authorization_seq=1,\n"
+                    "  limit_total_usd_micros=10000, part_limits_usd_micros={'main': 10000},\n"
+                    f"  dispatches_path=pathlib.Path({str(cfg.dispatches_path)!r}),\n"
+                    f"  inflight_log_path=pathlib.Path({str(cfg.inflight_log_path)!r}),\n"
+                    f"  ledger_root=pathlib.Path({str(cfg.ledger_root)!r}),\n"
+                    ")\n"
+                    "dl.HardStopDispatchLedger.initialize_new(cfg, _write_hook=hook)\n"
+                )
+                proc = subprocess.run([sys.executable, "-c", child], check=False, timeout=15)
+                self.assertEqual(proc.returncode, 137)
+
+                # Both initialize_new and recover refuse while sentinel exists.
+                with self.assertRaises(self.dl.LedgerStateError) as cm:
+                    self.dl.HardStopDispatchLedger.initialize_new(cfg)
+                self.assertIn("resume_interrupted_init", str(cm.exception))
+
+                l_rec = self.dl.HardStopDispatchLedger(cfg)
+                try:
+                    with self.assertRaises(self.dl.LedgerError):
+                        l_rec.recover()
+                finally:
+                    l_rec.close()
+
+                # resume_interrupted_init proves zero spend and activates cleanly!
+                resumed = self.dl.HardStopDispatchLedger.resume_interrupted_init(cfg)
+                self.addCleanup(resumed.close)
+                ctx = _arm_ctx(self.mp, cluster_id=f"c-res-{idx}", part="main", c_cap_usd_micros=5_000)
+                self.assertTrue(resumed.before_forward(self.mp.PreForwardContext(ctx, 100)).allowed)
+                resumed.close()
+
+        # 2) Lock-only directory (and lock + atomic-publish .tmp trash file!) ARE provably zero-spend ->
+        #    initialize_new points to resume_interrupted_init, and resume_interrupted_init cleans .tmp and SUCCEEDS!
+        for case_name, write_tmp_trash in (("lock_only", False), ("lock_and_tmp_trash", True)):
+            with self.subTest(case_name=case_name):
+                cfg_lo = self._cfg(root_sub=f"item5-{case_name}")
+                cfg_lo.dispatches_path.parent.mkdir(parents=True, exist_ok=True)
+                (cfg_lo.dispatches_path.parent / ".dispatch-ledger.lock").write_bytes(b"")
+                if write_tmp_trash:
+                    (
+                        cfg_lo.dispatches_path.parent / ".dispatch-init-in-progress.json.deadbeef.tmp"
+                    ).write_bytes(b'{"schema":"rsia.dispatch_init.v1","bud')
+                with self.assertRaises(self.dl.LedgerStateError) as cm_lo:
+                    self.dl.HardStopDispatchLedger.initialize_new(cfg_lo)
+                self.assertIn("resume_interrupted_init", str(cm_lo.exception))
+                resumed_lo = self.dl.HardStopDispatchLedger.resume_interrupted_init(cfg_lo)
+                self.addCleanup(resumed_lo.close)
+                self.assertFalse(
+                    (cfg_lo.dispatches_path.parent / ".dispatch-init-in-progress.json.deadbeef.tmp").exists()
+                )
+                resumed_lo.close()
+
+        # 3) Lock + ANY extra file (even empty stray file, or stop marker, or successor marker) ->
+        #    cannot prove zero spend, ALL entrypoints refuse with manual remediation guidance!
+        cfg_extra = self._cfg(root_sub="item5-extra-file")
+        cfg_extra.dispatches_path.parent.mkdir(parents=True, exist_ok=True)
+        (cfg_extra.dispatches_path.parent / ".dispatch-ledger.lock").write_bytes(b"")
+        (cfg_extra.dispatches_path.parent / "unexpected.dat").write_bytes(b"x")
+        with self.assertRaises(self.dl.LedgerDamagedError) as cm_ex:
+            self.dl.HardStopDispatchLedger.resume_interrupted_init(cfg_extra)
+        self.assertIn("manual", str(cm_ex.exception).lower())
+
+        # 4) Budget line WITHOUT registration_id (B-02): manual remediation message MUST NOT
+        #    instruct operator to re-register under a new registration_id!
+        cfg_b02 = self._cfg(
+            root_sub="item5-b02-noreg",
+            budget_line="B-02",
+            registration_id=None,
+            part_limits={"a0b": 5_000, "m2": 5_000},
+        )
+        cfg_b02.dispatches_path.parent.mkdir(parents=True, exist_ok=True)
+        (cfg_b02.dispatches_path.parent / ".dispatch-ledger.lock").write_bytes(b"")
+        (cfg_b02.dispatches_path.parent / ".dispatch-stopped-s1.json").write_text("{}", encoding="utf-8")
+        with self.assertRaises(self.dl.LedgerStateError) as cm_b02_init:
+            self.dl.HardStopDispatchLedger.initialize_new(cfg_b02)
+        self.assertNotIn("re-register under a new registration_id", str(cm_b02_init.exception))
+        self.assertIn("no registration_id", str(cm_b02_init.exception))
+        with self.assertRaises(self.dl.LedgerDamagedError) as cm_b02_res:
+            self.dl.HardStopDispatchLedger.resume_interrupted_init(cfg_b02)
+        self.assertNotIn("re-register under a new registration_id", str(cm_b02_res.exception))
+        self.assertIn("no registration_id", str(cm_b02_res.exception))
+
+        # 5) Explicit refusal tests for all 4 resume_interrupted_init refusal conditions + before_forward sentinel check!
+        def _make_sentinel_bytes(c: Any, **overrides: Any) -> bytes:
+            obj = json.loads(self.dl.HardStopDispatchLedger._build_init_sentinel_bytes(c).decode("utf-8"))
+            obj.update(overrides)
+            return (json.dumps(obj, sort_keys=True) + "\n").encode("utf-8")
+
+        # 5a) Non-empty dispatches.jsonl -> refused BEFORE removing init sentinel or overwriting inflight!
+        c_5a = self._cfg(root_sub="item5-refuse-d")
+        c_5a.dispatches_path.parent.mkdir(parents=True, exist_ok=True)
+        (c_5a.dispatches_path.parent / self.dl.INIT_SENTINEL_NAME).write_bytes(_make_sentinel_bytes(c_5a))
+        c_5a.dispatches_path.write_bytes(b'{"x":1}\n')
+        with self.assertRaises(self.dl.LedgerDamagedError):
+            self.dl.HardStopDispatchLedger.resume_interrupted_init(c_5a)
+        self.assertTrue((c_5a.dispatches_path.parent / self.dl.INIT_SENTINEL_NAME).exists())
+
+        # 5b) inflight.jsonl with >1 line
+        c_5b = self._cfg(root_sub="item5-refuse-i")
+        c_5b.dispatches_path.parent.mkdir(parents=True, exist_ok=True)
+        (c_5b.dispatches_path.parent / self.dl.INIT_SENTINEL_NAME).write_bytes(_make_sentinel_bytes(c_5b))
+        c_5b.dispatches_path.write_bytes(b"")
+        c_5b.inflight_log_path.write_bytes(
+            self.dl.HardStopDispatchLedger._wal_header_bytes(c_5b)
+            + b'{"op":"open_seq","budget_line":"B-01","authorization_seq":1}\n'
+        )
+        with self.assertRaises(self.dl.LedgerDamagedError):
+            self.dl.HardStopDispatchLedger.resume_interrupted_init(c_5b)
+
+        # 5c) Sentinel metadata mismatch (wrong registration_id / authorization_seq)
+        c_5c = self._cfg(root_sub="item5-refuse-meta")
+        c_5c.dispatches_path.parent.mkdir(parents=True, exist_ok=True)
+        (c_5c.dispatches_path.parent / self.dl.INIT_SENTINEL_NAME).write_bytes(
+            _make_sentinel_bytes(c_5c, registration_id="reg-g0-WRONG")
+        )
+        with self.assertRaises(self.dl.LedgerDamagedError):
+            self.dl.HardStopDispatchLedger.resume_interrupted_init(c_5c)
+
+        # 5d) Residual trace (.dispatch-stopped-s1.json / .bak) present alongside valid sentinel
+        c_5d = self._cfg(root_sub="item5-refuse-trace")
+        c_5d.dispatches_path.parent.mkdir(parents=True, exist_ok=True)
+        (c_5d.dispatches_path.parent / self.dl.INIT_SENTINEL_NAME).write_bytes(_make_sentinel_bytes(c_5d))
+        (c_5d.dispatches_path.parent / "dispatches.jsonl.torn.1.bak").write_bytes(b"")
+        with self.assertRaises(self.dl.LedgerDamagedError):
+            self.dl.HardStopDispatchLedger.resume_interrupted_init(c_5d)
+
+        # 5e) before_forward refuses if init sentinel appears on disk!
+        c_bf = self._cfg(root_sub="item5-bf-sentinel")
+        l_bf = self.dl.HardStopDispatchLedger.initialize_new(c_bf)
+        self.addCleanup(l_bf.close)
+        (c_bf.dispatches_path.parent / self.dl.INIT_SENTINEL_NAME).write_bytes(_make_sentinel_bytes(c_bf))
+        ctx_bf = _arm_ctx(self.mp, cluster_id="c-bf-s", part="main", c_cap_usd_micros=5_000)
+        dec_bf = l_bf.before_forward(self.mp.PreForwardContext(ctx_bf, 100))
+        self.assertFalse(dec_bf.allowed)
+        self.assertEqual(dec_bf.reason, "initialization_incomplete")
+
+    def test_h_item6_directory_derived_from_budget_line_and_registration_id_blocks_split_renewal(
+        self,
+    ) -> None:
+        # Canonical path derivation matches validate_budget_authorization.py!
+        vba = _load_module("rsia_vba_dirs", ROOT / "scripts" / "validate_budget_authorization.py")
+        for line, reg in (
+            ("B-01", "reg-g0-01"),
+            ("B-12", "reg-g0-retry"),
+            ("B-06", "reg-a2-l1"),
+            ("B-07", "reg-a2-l2"),
+            ("B-08", "reg-a3-l1"),
+            ("B-09", "reg-a3-l2"),
+            ("B-02", None),
+            ("B-05", None),
+        ):
+            self.assertEqual(
+                self.dl.expected_dispatch_relative_dir(line, reg).as_posix(),
+                vba.dispatch_directory(line, reg),
+            )
+
+        # Wrong directory for (B-01, reg-g0-01) -> ValueError!
+        cfg_wrong = self._cfg(
+            root_sub="item6-wrong",
+            budget_line="B-01",
+            registration_id="reg-g0-01",
+            override_dir=self.root / "item6-wrong" / "reports" / "gate0" / "other-dir",
+        )
+        with self.assertRaises(ValueError):
+            self.dl.HardStopDispatchLedger(cfg_wrong)
+
+        # Same registration_id renewal seq=2 forced into canonical dir; placing in another dir refuses!
+        cfg1 = self._cfg(root_sub="item6-split", budget_line="B-01", registration_id="reg-g0-01", authorization_seq=1)
+        l1 = self.dl.HardStopDispatchLedger.initialize_new(cfg1)
+        l1.stop_dispatch(reason="handoff")
+        l1.close()
+
+        prior_spec = self.dl.PriorAuthorizationSpec(
+            authorization_seq=1,
+            dispatches_path=cfg1.dispatches_path,
+            part_names=("main",),
+            registration_id="reg-g0-01",
+        )
+        cfg2_split = self._cfg(
+            root_sub="item6-split-other",
+            budget_line="B-01",
+            registration_id="reg-g0-01",
+            authorization_seq=2,
+            prior_authorizations=(prior_spec,),
+        )
+        with self.assertRaises(ValueError):
+            self.dl.HardStopDispatchLedger.initialize_new(cfg2_split)
+
+        # Bound context with wrong registration_id refused in before_forward!
+        cfg_b = self._cfg(root_sub="item6-bound", budget_line="B-01", registration_id="reg-g0-01")
+        lb = self.dl.HardStopDispatchLedger.initialize_new(cfg_b)
+        self.addCleanup(lb.close)
+        bad_ctx = _arm_ctx(self.mp, registration_id="reg-g0-OTHER", cluster_id="c-1", part="main", c_cap_usd_micros=5_000)
+        self.assertFalse(lb.before_forward(self.mp.PreForwardContext(bad_ctx, 100)).allowed)
+
+    def test_h_item7_prior_sum_requires_proxy_closed_and_late_delta_after_prior_sum_escalated_separately(
+        self,
+    ) -> None:
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": "syn-model-v1", "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+        cfg = self._cfg(root_sub="item7")
+        ledger = self.dl.HardStopDispatchLedger.initialize_new(cfg)
+        self.addCleanup(ledger.close)
+        ctx = _arm_ctx(self.mp, cluster_id="c-i7", part="main", c_cap_usd_micros=5_000)
+        proxy = self.mp.MeteringProxyServer(
+            self.mp.MeteringProxyConfig(
+                model_endpoint=f"http://{up.host}:{up.port}/v1/messages",
+                network_allowlist=(f"{up.host}:{up.port}",),
+                prices=self.prices,
+                profile_max_output_tokens=32_000,
+                bound_context=ctx,
+                dispatch_gate=ledger,
+                expected_model_version="syn-model-v1",
+                allowed_request_body_keys=("model", "max_tokens"),
+                allowed_request_headers=("content-type", "accept"),
+                bind_host="127.0.0.1",
+                bind_port=0,
+            )
+        )
+        proxy.start()
+        self.addCleanup(proxy.close)
+
+        pctx = self.mp.PreForwardContext(ctx, 1_000)
+        dec = ledger.before_forward(pctx)
+        self.assertTrue(dec.allowed)
+        ledger.stop_dispatch(reason="cutoff")
+
+        # Proxy STILL open -> prior_sum MUST refuse!
+        with self.assertRaises(self.dl.LedgerStateError):
+            ledger.prior_sum()
+
+        # Close proxy -> prior_sum succeeds and returns 1_000!
+        proxy.close()
+        ps1 = ledger.prior_sum()
+        self.assertEqual(ps1, {"prior_settled_usd_micros": 0, "prior_open_reserve_usd_micros": 1_000})
+
+        # Late delta arriving AFTER prior_sum MUST persist & fsync to disk BEFORE escalating,
+        # MUST NOT mutate prior_sum(), and after restart MUST appear in ledger total AND escalations!
+        ledger.after_settle(
+            pctx, dec.token, settled_usd_micros=1_900, settled_by="usage", terminal_reason="completed"
+        )
+        self.assertEqual(ledger.prior_sum(), ps1)
+        self.assertEqual(ledger.settled_total_current, 1_900)
+        self.assertTrue(
+            any(e.get("reason") == "late_delta_after_prior_sum" for e in ledger.escalations)
+        )
+        rows_after_late = self.dl.load_dispatch_rows(cfg.dispatches_path)
+        self.assertEqual(len(rows_after_late), 2)
+        self.assertEqual(rows_after_late[1]["settled_usd_micros"], 900)
+        self.assertEqual(rows_after_late[1]["corrects_request_seq"], 0)
+        ledger.close()
+
+        # Reopen after restart: _prior_sum_taken restored, ledger total includes late delta,
+        # AND late_delta_after_prior_sum escalation is still visible!
+        reopened = self.dl.HardStopDispatchLedger(cfg)
+        self.addCleanup(reopened.close)
+        reopened.recover()
+        self.assertTrue(reopened._prior_sum_taken)
+        self.assertEqual(reopened.settled_total_current, 1_900)
+        self.assertEqual(reopened.prior_sum(), ps1)
+        self.assertTrue(
+            any(e.get("reason") == "late_delta_after_prior_sum" for e in reopened.escalations)
+        )
+        # Calling prior_sum() again after restart does not append duplicate WAL prior_sum_taken records!
+        wal_lines = [
+            json.loads(ln)
+            for ln in cfg.inflight_log_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        self.assertEqual(sum(1 for e in wal_lines if e.get("op") == "prior_sum_taken"), 1)
+
+    def test_h_item9_forked_child_cannot_use_ledger_methods(self) -> None:
+        cfg = self._cfg(root_sub="item9")
+        ledger = self.dl.HardStopDispatchLedger.initialize_new(cfg)
+        self.addCleanup(ledger.close)
+        ctx = _arm_ctx(self.mp, cluster_id="c-fork-use", part="main", c_cap_usd_micros=5_000)
+        pctx = self.mp.PreForwardContext(ctx, 100)
+
+        pid = os.fork()
+        if pid == 0:
+            code = 0
+            try:
+                for fn in (
+                    lambda: ledger.before_forward(pctx),
+                    lambda: ledger.after_settle(pctx, "t", settled_usd_micros=10, settled_by="usage", terminal_reason="completed"),
+                    lambda: ledger.recover(),
+                    lambda: ledger.stop_dispatch(),
+                    lambda: ledger.prior_sum(),
+                ):
+                    try:
+                        fn()
+                        code = 1
+                    except self.dl.LedgerLockError:
+                        pass
+                    except Exception:
+                        code = 2
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        # Parent still works normally!
+        self.assertTrue(ledger.before_forward(pctx).allowed)
+
+    def test_h_ledger_7_missing_mutation_killers(self) -> None:
+        ctx = _arm_ctx(self.mp, cluster_id="c-m7", part="main", c_cap_usd_micros=5_000)
+
+        # 1) Same-byte-length inode replacement (same st_size, different st_ino) MUST be caught!
+        cfg_ino = self._cfg(root_sub="m7-ino")
+        l_ino = self.dl.HardStopDispatchLedger.initialize_new(cfg_ino)
+        self.addCleanup(l_ino.close)
+        pctx = self.mp.PreForwardContext(ctx, 100)
+        dec = l_ino.before_forward(pctx)
+        l_ino.after_settle(pctx, dec.token, settled_usd_micros=50, settled_by="usage", terminal_reason="completed")
+        orig_d = cfg_ino.dispatches_path.read_bytes()
+        tmp_same_len = cfg_ino.dispatches_path.with_name("swap_d.tmp")
+        tmp_same_len.write_bytes(orig_d)
+        os.replace(tmp_same_len, cfg_ino.dispatches_path)
+        self.assertFalse(l_ino.before_forward(pctx).allowed)
+        self.assertTrue(l_ino.damaged)
+
+        # 2) recover() MUST NOT treat a complete trailing no-NL row as clean!
+        cfg_nl = self._cfg(root_sub="m7-nonl-rec")
+        l_nl = self.dl.HardStopDispatchLedger.initialize_new(cfg_nl)
+        dec_nl = l_nl.before_forward(self.mp.PreForwardContext(ctx, 400))
+        self.assertTrue(dec_nl.allowed)
+        l_nl.close()
+        # Write a complete valid usage row (50 micros) WITHOUT trailing newline while WAL is unsettled!
+        no_nl_row = json.dumps(
+            {
+                "arm_run_id": ctx.unit_id,
+                "attempt_no": 0,
+                "request_seq": 0,
+                "authorization_seq": 1,
+                "part": "main",
+                "settled_usd_micros": 50,
+                "settled_by": "usage",
+                "terminal_reason": "completed",
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        cfg_nl.dispatches_path.write_bytes(no_nl_row)
+        l_nl2 = self.dl.HardStopDispatchLedger(cfg_nl)
+        self.addCleanup(l_nl2.close)
+        bf = l_nl2.recover()
+        # Must repair + backfill at reserve u=400 (NOT accept the no-NL 50 usage row as clean!).
+        self.assertEqual(len(bf), 1)
+        self.assertEqual(bf[0]["settled_usd_micros"], 400)
+        self.assertEqual(bf[0]["settled_by"], "reserve")
+        l_nl2.close()
+
+        # 3) Stop marker with matching authorization_seq=1 but WRONG budget_line -> LedgerDamagedError!
+        cfg_bl = self._cfg(root_sub="m7-marker-bl")
+        l_bl = self.dl.HardStopDispatchLedger.initialize_new(cfg_bl)
+        l_bl.close()
+        (cfg_bl.dispatches_path.parent / ".dispatch-stopped-s1.json").write_text(
+            json.dumps(
+                {
+                    "schema": self.dl.STOP_MARKER_SCHEMA,
+                    "budget_line": "B-06",
+                    "authorization_seq": 1,
+                    "reason": "wrong_line",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        l_bl2 = self.dl.HardStopDispatchLedger(cfg_bl)
+        self.addCleanup(l_bl2.close)
+        with self.assertRaises(self.dl.LedgerDamagedError):
+            l_bl2.recover()
+
+        # 4) Prior dir has VALID stop marker AND still has an unsettled WAL begin -> seq 2 refuses!
+        cfg_p1 = self._cfg(root_sub="m7-prior", registration_id="reg-g0-p1", authorization_seq=1)
+        l_p1 = self.dl.HardStopDispatchLedger.initialize_new(cfg_p1)
+        ctx_p1 = _arm_ctx(self.mp, registration_id="reg-g0-p1", cluster_id="c-p1", part="main", c_cap_usd_micros=5_000)
+        self.assertTrue(l_p1.before_forward(self.mp.PreForwardContext(ctx_p1, 500)).allowed)
+        l_p1.close()
+        (cfg_p1.dispatches_path.parent / ".dispatch-stopped-s1.json").write_text(
+            json.dumps(
+                {
+                    "schema": self.dl.STOP_MARKER_SCHEMA,
+                    "budget_line": "B-01",
+                    "authorization_seq": 1,
+                    "reason": "manual_stop",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        cfg_p2 = self._cfg(
+            root_sub="m7-prior",
+            registration_id="reg-g0-p2",
+            authorization_seq=2,
+            prior_authorizations=(
+                self.dl.PriorAuthorizationSpec(
+                    authorization_seq=1,
+                    dispatches_path=cfg_p1.dispatches_path,
+                    part_names=("main",),
+                    registration_id="reg-g0-p1",
+                ),
+            ),
+        )
+        with self.assertRaises(self.dl.LedgerDamagedError):
+            self.dl.HardStopDispatchLedger.initialize_new(cfg_p2)
+
+        # 5a) Newer-seq trace sub-check A: ONLY .dispatch-stopped-s2.json exists -> seq 1 recover refuses!
+        cfg_ns1 = self._cfg(root_sub="m7-ns-marker", authorization_seq=1)
+        l_ns1 = self.dl.HardStopDispatchLedger.initialize_new(cfg_ns1)
+        l_ns1.close()
+        (cfg_ns1.dispatches_path.parent / ".dispatch-stopped-s2.json").write_text(
+            json.dumps(
+                {
+                    "schema": self.dl.STOP_MARKER_SCHEMA,
+                    "budget_line": "B-01",
+                    "authorization_seq": 2,
+                    "reason": "newer_marker",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        l_ns1_b = self.dl.HardStopDispatchLedger(cfg_ns1)
+        self.addCleanup(l_ns1_b.close)
+        with self.assertRaises(self.dl.LedgerStateError):
+            l_ns1_b.recover()
+
+        # 5b) Newer-seq trace sub-check B: NO s2 marker, ONLY WAL open_seq:2 -> seq 1 recover refuses!
+        cfg_ns2 = self._cfg(root_sub="m7-ns-wal", authorization_seq=1)
+        l_ns2 = self.dl.HardStopDispatchLedger.initialize_new(cfg_ns2)
+        l_ns2.close()
+        with cfg_ns2.inflight_log_path.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({"op": "open_seq", "budget_line": "B-01", "authorization_seq": 2}) + "\n"
+            )
+        l_ns2_b = self.dl.HardStopDispatchLedger(cfg_ns2)
+        self.addCleanup(l_ns2_b.close)
+        with self.assertRaises(self.dl.LedgerStateError):
+            l_ns2_b.recover()
+
+        # 5c) Newer-seq trace sub-check C: NO s2 marker, NO WAL seq 2, ONLY dispatches.jsonl row seq 2 -> LedgerStateError!
+        cfg_ns3 = self._cfg(root_sub="m7-ns-disp", authorization_seq=1)
+        l_ns3 = self.dl.HardStopDispatchLedger.initialize_new(cfg_ns3)
+        dec_ns3 = l_ns3.before_forward(self.mp.PreForwardContext(ctx, 200))
+        l_ns3.after_settle(
+            self.mp.PreForwardContext(ctx, 200),
+            dec_ns3.token,
+            settled_usd_micros=100,
+            settled_by="usage",
+            terminal_reason="completed",
+        )
+        l_ns3.close()
+        ns3_row = self.dl.load_dispatch_rows(cfg_ns3.dispatches_path)[0]
+        ns3_row["authorization_seq"] = 2
+        cfg_ns3.dispatches_path.write_text(json.dumps(ns3_row, sort_keys=True) + "\n", encoding="utf-8")
+        l_ns3_b = self.dl.HardStopDispatchLedger(cfg_ns3)
+        self.addCleanup(l_ns3_b.close)
+        with self.assertRaises(self.dl.LedgerStateError):
+            l_ns3_b.recover()
+
+        # 6) prior_sum() re-reads stop marker from disk (deleting marker after stop_dispatch breaks prior_sum)!
+        cfg_reread = self._cfg(root_sub="m7-reread")
+        l_rr = self.dl.HardStopDispatchLedger.initialize_new(cfg_reread)
+        self.addCleanup(l_rr.close)
+        l_rr.stop_dispatch(reason="done")
+        (cfg_reread.dispatches_path.parent / ".dispatch-stopped-s1.json").unlink()
+        with self.assertRaises(self.dl.LedgerStateError):
+            l_rr.prior_sum()
+
+        # 7) Dispatch row metadata (part/attempt_no/authorization_seq) disagrees with WAL begin -> LedgerDamagedError!
+        # Authorize BOTH "main" and "smoke" so ONLY WAL-vs-row metadata comparison catches the swap!
+        cfg_meta = self._cfg(root_sub="m7-meta", part_limits={"main": 5_000, "smoke": 5_000})
+        l_meta = self.dl.HardStopDispatchLedger.initialize_new(cfg_meta)
+        dec_m = l_meta.before_forward(self.mp.PreForwardContext(ctx, 200))
+        l_meta.after_settle(
+            self.mp.PreForwardContext(ctx, 200),
+            dec_m.token,
+            settled_usd_micros=100,
+            settled_by="usage",
+            terminal_reason="completed",
+        )
+        l_meta.close()
+        orig_row = self.dl.load_dispatch_rows(cfg_meta.dispatches_path)[0]
+        for field_name, bad_val in (("part", "smoke"), ("attempt_no", 1)):
+            tampered = dict(orig_row)
+            tampered[field_name] = bad_val
+            cfg_meta.dispatches_path.write_text(
+                json.dumps(tampered, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            l_meta2 = self.dl.HardStopDispatchLedger(cfg_meta)
+            try:
+                with self.assertRaises(self.dl.LedgerDamagedError):
+                    l_meta2.recover()
+            finally:
+                l_meta2.close()
+
+    def test_h_r1_2_3_ledger_root_required_exclusive_successor_and_three_step_chain(
+        self,
+    ) -> None:
+        # 1) HardStopConfig MUST require ledger_root (no None default), and reject None or wrong root!
+        d_req = self.root / "r1-req" / "reports" / "gate0" / "reg-g0-01"
+        with self.assertRaises(TypeError):
+            self.dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="reg-g0-01",
+                authorization_seq=1,
+                limit_total_usd_micros=1_000,
+                part_limits_usd_micros={"main": 1_000},
+                dispatches_path=d_req / "dispatches.jsonl",
+                inflight_log_path=d_req / "inflight.jsonl",
+            )
+        with self.assertRaises(ValueError):
+            self.dl.HardStopDispatchLedger(
+                self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    registration_id="reg-g0-01",
+                    authorization_seq=1,
+                    limit_total_usd_micros=1_000,
+                    part_limits_usd_micros={"main": 1_000},
+                    dispatches_path=d_req / "dispatches.jsonl",
+                    inflight_log_path=d_req / "inflight.jsonl",
+                    ledger_root=None,
+                )
+            )
+        with self.assertRaises(ValueError):
+            self.dl.HardStopDispatchLedger(
+                self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    registration_id="reg-g0-01",
+                    authorization_seq=1,
+                    limit_total_usd_micros=1_000,
+                    part_limits_usd_micros={"main": 1_000},
+                    dispatches_path=d_req / "dispatches.jsonl",
+                    inflight_log_path=d_req / "inflight.jsonl",
+                    ledger_root=self.root / "different-root",
+                )
+            )
+
+        # 2) Exclusive successor marker: reg-a stops -> reg-b claims reg-a -> reg-c MUST be refused!
+        cfg_a = self._cfg(root_sub="r1-chain", registration_id="reg-a", authorization_seq=1, limit_total=1_000)
+        la = self.dl.HardStopDispatchLedger.initialize_new(cfg_a)
+        ctx_a = _arm_ctx(self.mp, registration_id="reg-a", cluster_id="c-a", part="main", c_cap_usd_micros=1_000)
+        da = la.before_forward(self.mp.PreForwardContext(ctx_a, 900))
+        self.assertTrue(da.allowed)
+        la.after_settle(
+            self.mp.PreForwardContext(ctx_a, 900),
+            da.token,
+            settled_usd_micros=900,
+            settled_by="usage",
+            terminal_reason="completed",
+        )
+        la.stop_dispatch(reason="handoff_a")
+        la.close()
+
+        prior_a = self.dl.PriorAuthorizationSpec(
+            authorization_seq=1,
+            dispatches_path=cfg_a.dispatches_path,
+            part_names=("main",),
+            registration_id="reg-a",
+        )
+        cfg_b = self._cfg(
+            root_sub="r1-chain",
+            registration_id="reg-b",
+            authorization_seq=2,
+            limit_total=1_000,
+            prior_authorizations=(prior_a,),
+        )
+        lb = self.dl.HardStopDispatchLedger.initialize_new(cfg_b)
+        self.assertTrue((cfg_a.dispatches_path.parent / ".dispatch-successor-s1.json").is_file())
+        ctx_b = _arm_ctx(self.mp, registration_id="reg-b", cluster_id="c-b", part="main", c_cap_usd_micros=1_000)
+        db = lb.before_forward(self.mp.PreForwardContext(ctx_b, 900))
+        self.assertTrue(db.allowed)
+        lb.after_settle(
+            self.mp.PreForwardContext(ctx_b, 900),
+            db.token,
+            settled_usd_micros=900,
+            settled_by="usage",
+            terminal_reason="completed",
+        )
+        lb.stop_dispatch(reason="handoff_b")
+        lb.close()
+
+        # Second competing successor reg-c trying to attach to reg-a -> REFUSED!
+        cfg_c = self._cfg(
+            root_sub="r1-chain",
+            registration_id="reg-c",
+            authorization_seq=2,
+            limit_total=1_000,
+            prior_authorizations=(prior_a,),
+        )
+        with self.assertRaises(self.dl.LedgerStateError):
+            self.dl.HardStopDispatchLedger.initialize_new(cfg_c)
+
+        # 3) Normal 3rd authorization reg-d listing BOTH reg-a (seq 1) and reg-b (seq 2) -> ALLOWED!
+        prior_b = self.dl.PriorAuthorizationSpec(
+            authorization_seq=2,
+            dispatches_path=cfg_b.dispatches_path,
+            part_names=("main",),
+            registration_id="reg-b",
+        )
+        cfg_d = self._cfg(
+            root_sub="r1-chain",
+            registration_id="reg-d",
+            authorization_seq=3,
+            limit_total=1_000,
+            prior_authorizations=(prior_a, prior_b),
+        )
+        ld = self.dl.HardStopDispatchLedger.initialize_new(cfg_d)
+        self.addCleanup(ld.close)
+        self.assertTrue((cfg_b.dispatches_path.parent / ".dispatch-successor-s2.json").is_file())
+        ctx_d = _arm_ctx(self.mp, registration_id="reg-d", cluster_id="c-d", part="main", c_cap_usd_micros=1_000)
+        self.assertTrue(ld.before_forward(self.mp.PreForwardContext(ctx_d, 500)).allowed)
+        ld.close()
+
+        # Competing 3rd successor reg-e listing [reg-a, reg-b] -> REFUSED (reg-b already claimed by reg-d)!
+        cfg_e = self._cfg(
+            root_sub="r1-chain",
+            registration_id="reg-e",
+            authorization_seq=3,
+            limit_total=1_000,
+            prior_authorizations=(prior_a, prior_b),
+        )
+        with self.assertRaises(self.dl.LedgerStateError):
+            self.dl.HardStopDispatchLedger.initialize_new(cfg_e)
+
+        # 4) Atomic marker crash (after_link before unlink tmp) -> reg-s2 refused, reg-s1 resumes and cleans .tmp!
+        cfg_p = self._cfg(root_sub="r1-half", registration_id="reg-p", authorization_seq=1, limit_total=1_000)
+        lp = self.dl.HardStopDispatchLedger.initialize_new(cfg_p)
+        lp.stop_dispatch(reason="done")
+        lp.close()
+        prior_p = self.dl.PriorAuthorizationSpec(
+            authorization_seq=1,
+            dispatches_path=cfg_p.dispatches_path,
+            part_names=("main",),
+            registration_id="reg-p",
+        )
+        cfg_s1 = self._cfg(
+            root_sub="r1-half",
+            registration_id="reg-s1",
+            authorization_seq=2,
+            limit_total=1_000,
+            prior_authorizations=(prior_p,),
+        )
+        child_half = (
+            "import importlib.util, os, pathlib, sys\n"
+            f"s1 = importlib.util.spec_from_file_location('rsia_metering_proxy', {str(PROXY_PATH)!r})\n"
+            "mp = importlib.util.module_from_spec(s1); sys.modules['rsia_metering_proxy'] = mp; s1.loader.exec_module(mp)\n"
+            f"s2 = importlib.util.spec_from_file_location('dl', {str(LEDGER_PATH)!r})\n"
+            "dl = importlib.util.module_from_spec(s2); sys.modules['dl'] = dl; s2.loader.exec_module(dl)\n"
+            "def hook(st):\n"
+            "  if st == 'after_link:successor_marker:s1':\n"
+            "    os._exit(137)\n"
+            "prior = dl.PriorAuthorizationSpec(\n"
+            f"  authorization_seq=1, dispatches_path=pathlib.Path({str(cfg_p.dispatches_path)!r}),\n"
+            "  part_names=('main',), registration_id='reg-p',\n"
+            ")\n"
+            "cfg = dl.HardStopConfig(\n"
+            "  budget_line='B-01', registration_id='reg-s1', authorization_seq=2,\n"
+            "  limit_total_usd_micros=1000, part_limits_usd_micros={'main': 1000},\n"
+            f"  dispatches_path=pathlib.Path({str(cfg_s1.dispatches_path)!r}),\n"
+            f"  inflight_log_path=pathlib.Path({str(cfg_s1.inflight_log_path)!r}),\n"
+            f"  ledger_root=pathlib.Path({str(cfg_s1.ledger_root)!r}),\n"
+            "  prior_authorizations=(prior,),\n"
+            ")\n"
+            "dl.HardStopDispatchLedger.initialize_new(cfg, _write_hook=hook)\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", child_half], check=False, timeout=15)
+        self.assertEqual(proc.returncode, 137)
+
+        # Competing successor reg-s2 MUST be refused because formal successor marker is already atomically linked!
+        cfg_s2 = self._cfg(
+            root_sub="r1-half",
+            registration_id="reg-s2",
+            authorization_seq=2,
+            limit_total=1_000,
+            prior_authorizations=(prior_p,),
+        )
+        with self.assertRaises(self.dl.LedgerStateError):
+            self.dl.HardStopDispatchLedger.initialize_new(cfg_s2)
+        with self.assertRaises(self.dl.LedgerStateError):
+            self.dl.HardStopDispatchLedger.resume_interrupted_init(cfg_s2)
+
+        # Same successor reg-s1 CAN resume via resume_interrupted_init and cleans up leftover .tmp!
+        resumed_s1 = self.dl.HardStopDispatchLedger.resume_interrupted_init(cfg_s1)
+        self.addCleanup(resumed_s1.close)
+        ctx_s1 = _arm_ctx(self.mp, registration_id="reg-s1", cluster_id="c-s1", part="main", c_cap_usd_micros=1_000)
+        self.assertTrue(resumed_s1.before_forward(self.mp.PreForwardContext(ctx_s1, 200)).allowed)
+        resumed_s1.close()
+
+    def test_h_r1_unflushed_prior_corrections_and_correction_row_field_by_field_wal_check(
+        self,
+    ) -> None:
+        # 1a) External prior dir has un-flushed WAL correction (not in dispatches.jsonl) -> seq 2 refuses!
+        cfg_ep1 = self._cfg(root_sub="r1-ep-corr", registration_id="reg-ep1", authorization_seq=1)
+        lep1 = self.dl.HardStopDispatchLedger.initialize_new(cfg_ep1)
+        ctx_ep1 = _arm_ctx(self.mp, registration_id="reg-ep1", cluster_id="c-ep1", part="main", c_cap_usd_micros=5_000)
+        pctx_ep1 = self.mp.PreForwardContext(ctx_ep1, 400)
+        dec_ep1 = lep1.before_forward(pctx_ep1)
+        lep1.stop_dispatch(reason="done")
+        lep1.close()
+        with cfg_ep1.inflight_log_path.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "op": "correction",
+                        "arm_run_id": ctx_ep1.unit_id,
+                        "attempt_no": 0,
+                        "request_seq": 1,
+                        "corrects_request_seq": 0,
+                        "authorization_seq": 1,
+                        "part": "main",
+                        "settled_usd_micros": 250,
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+        cfg_ep2 = self._cfg(
+            root_sub="r1-ep-corr",
+            registration_id="reg-ep2",
+            authorization_seq=2,
+            prior_authorizations=(
+                self.dl.PriorAuthorizationSpec(
+                    authorization_seq=1,
+                    dispatches_path=cfg_ep1.dispatches_path,
+                    part_names=("main",),
+                    registration_id="reg-ep1",
+                ),
+            ),
+        )
+        with self.assertRaises(self.dl.LedgerDamagedError):
+            self.dl.HardStopDispatchLedger.initialize_new(cfg_ep2)
+
+        # 1b) Same-dir prior (B-02 seq 1 -> seq 2) has un-flushed WAL correction -> seq 2 recover refuses!
+        cfg_sd1 = self._cfg(
+            root_sub="r1-sd-corr",
+            budget_line="B-02",
+            registration_id=None,
+            authorization_seq=1,
+            part_limits={"a0b": 5_000, "m2": 5_000},
+        )
+        lsd1 = self.dl.HardStopDispatchLedger.initialize_new(cfg_sd1)
+        ctx_sd1 = self.mp.BoundDispatchContext(
+            budget_line="B-02",
+            registration_id=None,
+            preimage=self.mp.CallUnitPreimage("B-02", None, "smoke", "s-sd1", 0),
+            part="a0b",
+            attempt_no=0,
+        )
+        lsd1.before_forward(self.mp.PreForwardContext(ctx_sd1, 400))
+        lsd1.stop_dispatch(reason="done")
+        lsd1.close()
+        with cfg_sd1.inflight_log_path.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "op": "correction",
+                        "arm_run_id": ctx_sd1.unit_id,
+                        "attempt_no": 0,
+                        "request_seq": 1,
+                        "corrects_request_seq": 0,
+                        "authorization_seq": 1,
+                        "part": "a0b",
+                        "settled_usd_micros": 250,
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+        cfg_sd2 = self._cfg(
+            root_sub="r1-sd-corr",
+            budget_line="B-02",
+            registration_id=None,
+            authorization_seq=2,
+            part_limits={"a0b": 5_000, "m2": 5_000},
+            prior_authorizations=(
+                self.dl.PriorAuthorizationSpec(
+                    authorization_seq=1,
+                    dispatches_path=cfg_sd1.dispatches_path,
+                    part_names=("a0b", "m2"),
+                    registration_id=None,
+                ),
+            ),
+        )
+        lsd2 = self.dl.HardStopDispatchLedger(cfg_sd2)
+        self.addCleanup(lsd2.close)
+        with self.assertRaises(self.dl.LedgerDamagedError):
+            lsd2.recover()
+        lsd2.close()
+
+        # 2) Correction row EVERY field compared against WAL correction (part, settled_usd_micros,
+        #    attempt_no, corrects_request_seq, authorization_seq)!
+        cfg_cf = self._cfg(root_sub="r1-corr-fields", part_limits={"main": 5_000, "smoke": 5_000})
+        lcf = self.dl.HardStopDispatchLedger.initialize_new(cfg_cf)
+        ctx_cf = _arm_ctx(self.mp, cluster_id="c-cf", part="main", c_cap_usd_micros=5_000)
+        pctx_cf = self.mp.PreForwardContext(ctx_cf, 500)
+        dec_cf = lcf.before_forward(pctx_cf)
+        # Add a second begin/row so corrects_request_seq can point to a different real begin if tampered!
+        pctx_cf2 = self.mp.PreForwardContext(ctx_cf, 500)
+        lcf.after_settle(pctx_cf, dec_cf.token, settled_usd_micros=200, settled_by="usage", terminal_reason="completed")
+        dec_cf2 = lcf.before_forward(pctx_cf2)
+        lcf.stop_dispatch(reason="done")
+        lcf.after_settle(pctx_cf2, dec_cf2.token, settled_usd_micros=900, settled_by="usage", terminal_reason="completed")
+        lcf.close()
+
+        orig_rows = self.dl.load_dispatch_rows(cfg_cf.dispatches_path)
+        self.assertEqual(len(orig_rows), 3)
+        self.assertEqual(orig_rows[2]["corrects_request_seq"], 1)
+        self.assertEqual(orig_rows[2]["settled_usd_micros"], 400)
+
+        for field_name, bad_val in (
+            ("part", "smoke"),
+            ("settled_usd_micros", 1),
+            ("attempt_no", 1),
+            ("corrects_request_seq", 0),
+        ):
+            with self.subTest(tampered_correction_field=field_name):
+                tampered_rows = [dict(r) for r in orig_rows]
+                tampered_rows[2][field_name] = bad_val
+                cfg_cf.dispatches_path.write_text(
+                    "".join(json.dumps(r, sort_keys=True) + "\n" for r in tampered_rows),
+                    encoding="utf-8",
+                )
+                lcf2 = self.dl.HardStopDispatchLedger(cfg_cf)
+                try:
+                    with self.assertRaises(self.dl.LedgerDamagedError) as cm_cf:
+                        lcf2.recover()
+                    self.assertIn("fields disagree with WAL correction", str(cm_cf.exception))
+                finally:
+                    lcf2.close()
+
+    def test_h_r2_5_recover_claims_prior_successor_both_directions(self) -> None:
+        # Direction A: same-dir renewal (reg-a, 2) recovers FIRST -> claims .dispatch-successor-s1.json ->
+        # new-dir (reg-b, 2) referencing (reg-a, 1) MUST be refused!
+        cfg_a1 = self._cfg(root_sub="r2-5a", registration_id="reg-a", authorization_seq=1, limit_total=1_000)
+        la1 = self.dl.HardStopDispatchLedger.initialize_new(cfg_a1)
+        la1.stop_dispatch(reason="handoff")
+        la1.close()
+
+        prior_a1 = self.dl.PriorAuthorizationSpec(
+            authorization_seq=1,
+            dispatches_path=cfg_a1.dispatches_path,
+            part_names=("main",),
+            registration_id="reg-a",
+        )
+        cfg_a2 = self._cfg(
+            root_sub="r2-5a",
+            registration_id="reg-a",
+            authorization_seq=2,
+            limit_total=1_000,
+            prior_authorizations=(prior_a1,),
+        )
+        la2 = self.dl.HardStopDispatchLedger(cfg_a2)
+        la2.recover()
+        self.assertTrue((cfg_a1.dispatches_path.parent / ".dispatch-successor-s1.json").is_file())
+        la2.close()
+
+        cfg_b2 = self._cfg(
+            root_sub="r2-5a",
+            registration_id="reg-b",
+            authorization_seq=2,
+            limit_total=1_000,
+            prior_authorizations=(prior_a1,),
+        )
+        with self.assertRaises(self.dl.LedgerStateError):
+            self.dl.HardStopDispatchLedger.initialize_new(cfg_b2)
+
+        # Direction B: new-dir (reg-b, 2) claims (reg-a, 1) FIRST -> same-dir (reg-a, 2) recover()
+        # MUST be refused AND inflight.jsonl bytes MUST remain 100% unchanged (no open_seq written)!
+        cfg_x1 = self._cfg(root_sub="r2-5b", registration_id="reg-a", authorization_seq=1, limit_total=1_000)
+        lx1 = self.dl.HardStopDispatchLedger.initialize_new(cfg_x1)
+        lx1.stop_dispatch(reason="handoff")
+        lx1.close()
+
+        prior_x1 = self.dl.PriorAuthorizationSpec(
+            authorization_seq=1,
+            dispatches_path=cfg_x1.dispatches_path,
+            part_names=("main",),
+            registration_id="reg-a",
+        )
+        cfg_xb2 = self._cfg(
+            root_sub="r2-5b",
+            registration_id="reg-b",
+            authorization_seq=2,
+            limit_total=1_000,
+            prior_authorizations=(prior_x1,),
+        )
+        lxb2 = self.dl.HardStopDispatchLedger.initialize_new(cfg_xb2)
+        lxb2.close()
+
+        wal_bytes_before = cfg_x1.inflight_log_path.read_bytes()
+        cfg_xa2 = self._cfg(
+            root_sub="r2-5b",
+            registration_id="reg-a",
+            authorization_seq=2,
+            limit_total=1_000,
+            prior_authorizations=(prior_x1,),
+        )
+        lxa2 = self.dl.HardStopDispatchLedger(cfg_xa2)
+        try:
+            with self.assertRaises(self.dl.LedgerStateError):
+                lxa2.recover()
+        finally:
+            lxa2.close()
+        self.assertEqual(cfg_x1.inflight_log_path.read_bytes(), wal_bytes_before)
+
+    def test_h_r2_6_m1_crash_matrix_kill_and_oserror_every_hook_stage(self) -> None:
+        import shutil
+
+        def _snapshot_tree(src_root: Path) -> dict[str, bytes]:
+            snap: dict[str, bytes] = {}
+            if src_root.exists():
+                for p in sorted(src_root.rglob("*")):
+                    if p.is_file():
+                        snap[p.relative_to(src_root).as_posix()] = p.read_bytes()
+            return snap
+
+        def _restore_tree(dst_root: Path, snap: dict[str, bytes]) -> None:
+            if dst_root.exists():
+                shutil.rmtree(dst_root)
+            dst_root.mkdir(parents=True, exist_ok=True)
+            for rel, raw in snap.items():
+                target = dst_root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(raw)
+
+        def _setup_flow(flow_name: str, sub: str) -> tuple[Any, str, Any | None]:
+            """Return (cfg, entrypoint_name, rival_cfg_or_None) for each of the 4 flows."""
+            if flow_name == "init_seq1":
+                cfg = self._cfg(root_sub=sub, registration_id="reg-a", authorization_seq=1, limit_total=1_000)
+                return cfg, "initialize_new", None
+
+            # Prepare stopped prior seq=1 for flows with a prior!
+            cfg_p = self._cfg(root_sub=sub, registration_id="reg-a", authorization_seq=1, limit_total=1_000)
+            lp = self.dl.HardStopDispatchLedger.initialize_new(cfg_p)
+            ctx_p = _arm_ctx(self.mp, registration_id="reg-a", cluster_id="c-p", part="main", c_cap_usd_micros=1_000)
+            dp = lp.before_forward(self.mp.PreForwardContext(ctx_p, 300))
+            self.assertTrue(dp.allowed)
+            lp.after_settle(
+                self.mp.PreForwardContext(ctx_p, 300),
+                dp.token,
+                settled_usd_micros=300,
+                settled_by="usage",
+                terminal_reason="completed",
+            )
+            lp.stop_dispatch(reason="handoff")
+            lp.close()
+            prior_spec = self.dl.PriorAuthorizationSpec(
+                authorization_seq=1,
+                dispatches_path=cfg_p.dispatches_path,
+                part_names=("main",),
+                registration_id="reg-a",
+            )
+            rival_cfg = self._cfg(
+                root_sub=sub,
+                registration_id="reg-rival",
+                authorization_seq=2,
+                limit_total=1_000,
+                prior_authorizations=(prior_spec,),
+            )
+            if flow_name == "same_dir_recover":
+                cfg_sd = self._cfg(
+                    root_sub=sub,
+                    registration_id="reg-a",
+                    authorization_seq=2,
+                    limit_total=1_000,
+                    prior_authorizations=(prior_spec,),
+                )
+                return cfg_sd, "recover", rival_cfg
+
+            cfg_succ = self._cfg(
+                root_sub=sub,
+                registration_id="reg-b",
+                authorization_seq=2,
+                limit_total=1_000,
+                prior_authorizations=(prior_spec,),
+            )
+            if flow_name == "resume_from_lock":
+                cfg_succ.dispatches_path.parent.mkdir(parents=True, exist_ok=True)
+                (cfg_succ.dispatches_path.parent / ".dispatch-ledger.lock").write_bytes(b"")
+                return cfg_succ, "resume_interrupted_init", rival_cfg
+
+            assert flow_name == "new_dir_successor"
+            return cfg_succ, "initialize_new", rival_cfg
+
+        def _invoke_entry(cfg: Any, entry: str, hook: Any = None) -> Any:
+            if entry == "initialize_new":
+                return self.dl.HardStopDispatchLedger.initialize_new(cfg, _write_hook=hook)
+            if entry == "resume_interrupted_init":
+                return self.dl.HardStopDispatchLedger.resume_interrupted_init(cfg, _write_hook=hook)
+            assert entry == "recover"
+            inst = self.dl.HardStopDispatchLedger(cfg, _write_hook=hook)
+            try:
+                inst.recover()
+                return inst
+            except BaseException:
+                inst.close()
+                raise
+
+        def _run_kill_subprocess(cfg: Any, entry: str, target_stage: str) -> None:
+            prior_code = ""
+            prior_tuple = "()"
+            if cfg.prior_authorizations:
+                sp = cfg.prior_authorizations[0]
+                prior_code = (
+                    "prior = dl.PriorAuthorizationSpec(\n"
+                    f"  authorization_seq={sp.authorization_seq},\n"
+                    f"  dispatches_path=pathlib.Path({str(sp.dispatches_path)!r}),\n"
+                    f"  part_names={tuple(sp.part_names)!r},\n"
+                    f"  registration_id={sp.registration_id!r},\n"
+                    ")\n"
+                )
+                prior_tuple = "(prior,)"
+            if entry == "initialize_new":
+                call_stmt = "dl.HardStopDispatchLedger.initialize_new(cfg, _write_hook=hook)\n"
+            elif entry == "resume_interrupted_init":
+                call_stmt = "dl.HardStopDispatchLedger.resume_interrupted_init(cfg, _write_hook=hook)\n"
+            else:
+                call_stmt = "l = dl.HardStopDispatchLedger(cfg, _write_hook=hook); l.recover()\n"
+            child_src = (
+                "import importlib.util, os, pathlib, sys\n"
+                f"s1 = importlib.util.spec_from_file_location('rsia_metering_proxy', {str(PROXY_PATH)!r})\n"
+                "mp = importlib.util.module_from_spec(s1); sys.modules['rsia_metering_proxy'] = mp; s1.loader.exec_module(mp)\n"
+                f"s2 = importlib.util.spec_from_file_location('dl', {str(LEDGER_PATH)!r})\n"
+                "dl = importlib.util.module_from_spec(s2); sys.modules['dl'] = dl; s2.loader.exec_module(dl)\n"
+                f"target = {target_stage!r}\n"
+                "def hook(st):\n"
+                "  if st == target:\n"
+                "    os._exit(137)\n"
+                + prior_code
+                + "cfg = dl.HardStopConfig(\n"
+                f"  budget_line={cfg.budget_line!r}, registration_id={cfg.registration_id!r},\n"
+                f"  authorization_seq={cfg.authorization_seq}, limit_total_usd_micros={cfg.limit_total_usd_micros},\n"
+                f"  part_limits_usd_micros={dict(cfg.part_limits_usd_micros)!r},\n"
+                f"  dispatches_path=pathlib.Path({str(cfg.dispatches_path)!r}),\n"
+                f"  inflight_log_path=pathlib.Path({str(cfg.inflight_log_path)!r}),\n"
+                f"  ledger_root=pathlib.Path({str(cfg.ledger_root)!r}),\n"
+                f"  prior_authorizations={prior_tuple},\n"
+                ")\n"
+                + call_stmt
+            )
+            proc = subprocess.run([sys.executable, "-c", child_src], check=False, timeout=15)
+            self.assertEqual(proc.returncode, 137, f"expected child kill at {target_stage!r}")
+
+        saw_same_dir_partial_succ_kill = False
+        saw_resume_init_sentinel_tmp_kill = False
+
+        for flow_name in ("init_seq1", "resume_from_lock", "same_dir_recover", "new_dir_successor"):
+            # Discover EVERY write hook stage reached by this flow!
+            probe_cfg, entry_name, _ = _setup_flow(flow_name, f"r2-6-probe-{flow_name}")
+            stages: list[str] = []
+            l_probe = _invoke_entry(probe_cfg, entry_name, hook=stages.append)
+            l_probe.close()
+            self.assertTrue(stages, f"flow {flow_name} recorded zero hook stages")
+
+            for s_idx, stage in enumerate(stages):
+                for mode in ("kill", "oserror"):
+                    with self.subTest(flow=flow_name, stage=stage, mode=mode):
+                        sub = f"r2-6-{flow_name}-{s_idx}-{mode}"
+                        cfg, entry, rival_cfg = _setup_flow(flow_name, sub)
+                        if mode == "kill":
+                            _run_kill_subprocess(cfg, entry, stage)
+                        else:
+                            def _fail_hook(st: str, _target: str = stage) -> None:
+                                if st == _target:
+                                    raise OSError(f"injected io error at {_target}")
+
+                            with self.assertRaises(BaseException):
+                                _invoke_entry(cfg, entry, hook=_fail_hook)
+
+                        # Explicitly confirm the two mandatory scenarios happened with expected .tmp artifacts!
+                        if flow_name == "same_dir_recover" and stage == "partial_write:successor_marker:s1" and mode == "kill":
+                            tmp_hits = [
+                                p.name
+                                for p in cfg.dispatches_path.parent.iterdir()
+                                if self.dl._DISPATCH_TMP_NAME_RE.fullmatch(p.name)
+                            ]
+                            self.assertTrue(tmp_hits, "expected leftover .tmp on kill at partial_write:successor_marker:s1")
+                            self.assertFalse((cfg.dispatches_path.parent / ".dispatch-successor-s1.json").exists())
+                            saw_same_dir_partial_succ_kill = True
+                        if flow_name == "resume_from_lock" and stage == "partial_write:init_sentinel" and mode == "kill":
+                            tmp_hits = [
+                                p.name
+                                for p in cfg.dispatches_path.parent.iterdir()
+                                if self.dl._DISPATCH_TMP_NAME_RE.fullmatch(p.name)
+                            ]
+                            self.assertTrue(tmp_hits, "expected leftover .tmp on kill at partial_write:init_sentinel")
+                            self.assertFalse((cfg.dispatches_path.parent / self.dl.INIT_SENTINEL_NAME).exists())
+                            saw_resume_init_sentinel_tmp_kill = True
+
+                        # Probe ALL THREE entrypoints on the exact byte-for-byte crashed tree -> EXACTLY ONE succeeds!
+                        crashed_snap = _snapshot_tree(cfg.ledger_root)
+                        winners: list[str] = []
+                        for cand in ("initialize_new", "resume_interrupted_init", "recover"):
+                            _restore_tree(cfg.ledger_root, crashed_snap)
+                            try:
+                                inst = _invoke_entry(cfg, cand)
+                                inst.close()
+                                winners.append(cand)
+                            except (self.dl.LedgerError, OSError):
+                                pass
+                        self.assertEqual(
+                            len(winners),
+                            1,
+                            f"{flow_name}@{stage}({mode}): expected exactly 1 succeeding entrypoint, got {winners}",
+                        )
+
+                        # Restore crashed state, run the single winning entrypoint, verify spend limit + rival refused!
+                        _restore_tree(cfg.ledger_root, crashed_snap)
+                        win_ledger = _invoke_entry(cfg, winners[0])
+                        try:
+                            ctx_w = _arm_ctx(
+                                self.mp,
+                                registration_id=cfg.registration_id,
+                                cluster_id="c-win",
+                                part="main",
+                                c_cap_usd_micros=1_000,
+                            )
+                            d1 = win_ledger.before_forward(self.mp.PreForwardContext(ctx_w, 600))
+                            self.assertTrue(d1.allowed)
+                            win_ledger.after_settle(
+                                self.mp.PreForwardContext(ctx_w, 600),
+                                d1.token,
+                                settled_usd_micros=600,
+                                settled_by="usage",
+                                terminal_reason="completed",
+                            )
+                            # Exceeding limit_total=1000 MUST be refused!
+                            d2 = win_ledger.before_forward(self.mp.PreForwardContext(ctx_w, 401))
+                            self.assertFalse(d2.allowed)
+                            self.assertEqual(d2.http_status, 429)
+                        finally:
+                            win_ledger.close()
+
+                        if rival_cfg is not None:
+                            with self.assertRaises(self.dl.LedgerStateError):
+                                self.dl.HardStopDispatchLedger.initialize_new(rival_cfg)
+
+        self.assertTrue(saw_same_dir_partial_succ_kill)
+        self.assertTrue(saw_resume_init_sentinel_tmp_kill)
+
+    def test_h_r2_7_two_successors_race_between_verify_and_publish(self) -> None:
+        cfg_p = self._cfg(root_sub="r2-7", registration_id="reg-p", authorization_seq=1, limit_total=1_000)
+        lp = self.dl.HardStopDispatchLedger.initialize_new(cfg_p)
+        lp.stop_dispatch(reason="handoff")
+        lp.close()
+        prior_p = self.dl.PriorAuthorizationSpec(
+            authorization_seq=1,
+            dispatches_path=cfg_p.dispatches_path,
+            part_names=("main",),
+            registration_id="reg-p",
+        )
+        cfg_late = self._cfg(
+            root_sub="r2-7",
+            registration_id="reg-late",
+            authorization_seq=2,
+            limit_total=1_000,
+            prior_authorizations=(prior_p,),
+        )
+        rival_marker = cfg_p.dispatches_path.parent / ".dispatch-successor-s1.json"
+        rival_payload = (
+            json.dumps(
+                {
+                    "schema": self.dl.SUCCESSOR_MARKER_SCHEMA,
+                    "budget_line": "B-01",
+                    "registration_id": "reg-winner",
+                    "authorization_seq": 2,
+                    "prior_authorization_seq": 1,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+
+        # Hook fires AFTER read-only _verify_priors_claimable_locked passed and RIGHT BEFORE os.link!
+        def _race_hook(stage: str) -> None:
+            if stage == "after_fsync_tmp:successor_marker:s1":
+                rival_marker.write_bytes(rival_payload)
+
+        with self.assertRaises(self.dl.LedgerStateError):
+            self.dl.HardStopDispatchLedger.initialize_new(cfg_late, _write_hook=_race_hook)
+        # Latecomer MUST NOT have created dispatches.jsonl or inflight.jsonl in its own directory!
+        self.assertFalse(cfg_late.dispatches_path.exists())
+        self.assertFalse(cfg_late.inflight_log_path.exists())
+        # Subsequent resume_interrupted_init on latecomer MUST also be refused!
+        with self.assertRaises(self.dl.LedgerStateError):
+            self.dl.HardStopDispatchLedger.resume_interrupted_init(cfg_late)
+        self.assertFalse(cfg_late.dispatches_path.exists())
+        self.assertFalse(cfg_late.inflight_log_path.exists())
+
+    def test_h_r2_8_corrupt_formal_init_or_successor_marker_refused_bytes_unchanged(self) -> None:
+        # 1) Corrupt formal .dispatch-init-in-progress.json -> all 3 entrypoints refuse, disk bytes unchanged!
+        cfg_ci = self._cfg(root_sub="r2-8-init", registration_id="reg-ci", authorization_seq=1)
+        cfg_ci.dispatches_path.parent.mkdir(parents=True, exist_ok=True)
+        (cfg_ci.dispatches_path.parent / ".dispatch-ledger.lock").write_bytes(b"")
+        corrupt_init_bytes = b'{"schema":"rsia.dispatch_init.v1","truncated'
+        sentinel_p = cfg_ci.dispatches_path.parent / self.dl.INIT_SENTINEL_NAME
+        sentinel_p.write_bytes(corrupt_init_bytes)
+
+        with self.assertRaises(self.dl.LedgerStateError):
+            self.dl.HardStopDispatchLedger.initialize_new(cfg_ci)
+        with self.assertRaises(self.dl.LedgerDamagedError):
+            self.dl.HardStopDispatchLedger.resume_interrupted_init(cfg_ci)
+        l_ci = self.dl.HardStopDispatchLedger(cfg_ci)
+        try:
+            with self.assertRaises(self.dl.LedgerDamagedError):
+                l_ci.recover()
+        finally:
+            l_ci.close()
+        self.assertEqual(sentinel_p.read_bytes(), corrupt_init_bytes)
+        self.assertEqual(
+            sorted(p.name for p in cfg_ci.dispatches_path.parent.iterdir()),
+            [self.dl.INIT_SENTINEL_NAME, ".dispatch-ledger.lock"],
+        )
+
+        # 2) Corrupt formal .dispatch-successor-s1.json -> all 3 entrypoints refuse, disk bytes unchanged!
+        cfg_p = self._cfg(root_sub="r2-8-succ", registration_id="reg-p", authorization_seq=1)
+        lp = self.dl.HardStopDispatchLedger.initialize_new(cfg_p)
+        lp.stop_dispatch(reason="done")
+        lp.close()
+        corrupt_succ_bytes = b'{"schema":"rsia.dispatch_successor.v1","half'
+        succ_p = cfg_p.dispatches_path.parent / ".dispatch-successor-s1.json"
+        succ_p.write_bytes(corrupt_succ_bytes)
+
+        prior_d_before = cfg_p.dispatches_path.read_bytes()
+        prior_i_before = cfg_p.inflight_log_path.read_bytes()
+        prior_spec = self.dl.PriorAuthorizationSpec(
+            authorization_seq=1,
+            dispatches_path=cfg_p.dispatches_path,
+            part_names=("main",),
+            registration_id="reg-p",
+        )
+
+        # (a) initialize_new for new-dir reg-b
+        cfg_b = self._cfg(
+            root_sub="r2-8-succ",
+            registration_id="reg-b",
+            authorization_seq=2,
+            prior_authorizations=(prior_spec,),
+        )
+        with self.assertRaises(self.dl.LedgerDamagedError):
+            self.dl.HardStopDispatchLedger.initialize_new(cfg_b)
+        # (b) resume_interrupted_init for lock-only reg-b
+        cfg_b.dispatches_path.parent.mkdir(parents=True, exist_ok=True)
+        (cfg_b.dispatches_path.parent / ".dispatch-ledger.lock").write_bytes(b"")
+        with self.assertRaises(self.dl.LedgerDamagedError):
+            self.dl.HardStopDispatchLedger.resume_interrupted_init(cfg_b)
+        # (c) recover() for same-dir renewal (reg-p, 2)
+        cfg_p2 = self._cfg(
+            root_sub="r2-8-succ",
+            registration_id="reg-p",
+            authorization_seq=2,
+            prior_authorizations=(prior_spec,),
+        )
+        lp2 = self.dl.HardStopDispatchLedger(cfg_p2)
+        try:
+            with self.assertRaises(self.dl.LedgerDamagedError):
+                lp2.recover()
+        finally:
+            lp2.close()
+
+        self.assertEqual(succ_p.read_bytes(), corrupt_succ_bytes)
+        self.assertEqual(cfg_p.dispatches_path.read_bytes(), prior_d_before)
+        self.assertEqual(cfg_p.inflight_log_path.read_bytes(), prior_i_before)
+
+    def test_h_r2_9_m2_prior_sum_rejects_non_next_seq_without_wal_write(self) -> None:
+        cfg = self._cfg(root_sub="r2-9", authorization_seq=1, limit_total=10_000)
+        ledger = self.dl.HardStopDispatchLedger.initialize_new(cfg)
+        self.addCleanup(ledger.close)
+        ctx = _arm_ctx(self.mp, cluster_id="c-m2", part="main", c_cap_usd_micros=5_000)
+        pctx = self.mp.PreForwardContext(ctx, 700)
+        dec = ledger.before_forward(pctx)
+        self.assertTrue(dec.allowed)
+        ledger.after_settle(
+            pctx, dec.token, settled_usd_micros=700, settled_by="usage", terminal_reason="completed"
+        )
+        ledger.stop_dispatch(reason="done")
+
+        wal_before = cfg.inflight_log_path.read_bytes()
+        for bad_cutoff in (1, 99, 0, -1, True):
+            with self.subTest(bad_cutoff=bad_cutoff):
+                with self.assertRaises(ValueError):
+                    ledger.prior_sum(bad_cutoff)
+                self.assertEqual(cfg.inflight_log_path.read_bytes(), wal_before)
+
+        # Default prior_sum() and explicit prior_sum(authorization_seq + 1) return exact row sum (700).
+        rows = self.dl.load_dispatch_rows(cfg.dispatches_path)
+        expected_settled = sum(r["settled_usd_micros"] for r in rows if r["settled_by"] == "usage")
+        self.assertEqual(expected_settled, 700)
+        ps = ledger.prior_sum()
+        self.assertEqual(ps, {"prior_settled_usd_micros": 700, "prior_open_reserve_usd_micros": 0})
+        self.assertEqual(ledger.prior_sum(2), ps)
+        ledger.close()
+
+        # Reopen after restart -> identical snapshot!
+        reopened = self.dl.HardStopDispatchLedger(cfg)
+        self.addCleanup(reopened.close)
+        reopened.recover()
+        self.assertEqual(reopened.prior_sum(), ps)
+        reopened.close()
+
+    def test_h_r2_10_m3_recover_refused_with_pending_late_settle_and_unknown_token_escalated(
+        self,
+    ) -> None:
+        cfg = self._cfg(root_sub="r2-10", authorization_seq=1, limit_total=10_000)
+        ledger = self.dl.HardStopDispatchLedger.initialize_new(cfg)
+        self.addCleanup(ledger.close)
+        ctx = _arm_ctx(self.mp, cluster_id="c-m3", part="main", c_cap_usd_micros=5_000)
+        pctx = self.mp.PreForwardContext(ctx, 100)
+        dec = ledger.before_forward(pctx)
+        self.assertTrue(dec.allowed)
+        ledger.stop_dispatch(reason="cutoff")
+
+        # N2: calling recover() while late settlements are still pending MUST raise LedgerStateError
+        # WITHOUT reading disk or clearing _stopped_settled_entries!
+        with self.assertRaises(self.dl.LedgerStateError):
+            ledger.recover()
+
+        # Late actual=400 arrives -> correction (+300) written to disk, total becomes 400, escalated!
+        ledger.after_settle(
+            pctx, dec.token, settled_usd_micros=400, settled_by="usage", terminal_reason="completed"
+        )
+        self.assertEqual(ledger.settled_total_current, 400)
+        rows = self.dl.load_dispatch_rows(cfg.dispatches_path)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1]["settled_usd_micros"], 300)
+        self.assertTrue(
+            any(e.get("reason") == "late_actual_gt_reserve" for e in ledger.escalations)
+        )
+
+        # N4 (unknown token + duplicate settlement of already-settled token):
+        # MUST NOT change total, MUST record settle_unknown_token escalation and return normally!
+        esc_before = len(ledger.escalations)
+        ledger.after_settle(
+            pctx,
+            "completely-unknown-token",
+            settled_usd_micros=5_000,
+            settled_by="usage",
+            terminal_reason="completed",
+        )
+        self.assertEqual(ledger.settled_total_current, 400)
+        self.assertEqual(len(ledger.escalations), esc_before + 1)
+        self.assertEqual(
+            ledger.escalations[-1],
+            {
+                "reason": "settle_unknown_token",
+                "settled_usd_micros": 5_000,
+                "settled_by": "usage",
+            },
+        )
+
+        # Duplicate settlement of dec.token (already popped!) -> same escalation, total unchanged!
+        ledger.after_settle(
+            pctx,
+            dec.token,
+            settled_usd_micros=5_000,
+            settled_by="reserve",
+            terminal_reason="no_response",
+        )
+        self.assertEqual(ledger.settled_total_current, 400)
+        self.assertEqual(len(ledger.escalations), esc_before + 2)
+        self.assertEqual(
+            ledger.escalations[-1],
+            {
+                "reason": "settle_unknown_token",
+                "settled_usd_micros": 5_000,
+                "settled_by": "reserve",
+            },
+        )
+
+    def test_h_r2_11_m4_m5_absolute_paths_and_zero_symlinks_below_root(self) -> None:
+        # 1) Relative ledger_root whose .resolve() matches the absolute dispatches_path ->
+        #    ONLY ledger_root.is_absolute() catches it; zero files created!
+        rel_root_target = self.root / "r2-11-rel-root"
+        rel_root = Path(os.path.relpath(rel_root_target, Path.cwd()))
+        self.assertFalse(rel_root.is_absolute())
+        abs_matching_dir = (rel_root_target / "reports" / "gate0" / "reg-a").resolve()
+        with self.assertRaises(ValueError):
+            self.dl.HardStopDispatchLedger(
+                self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    registration_id="reg-a",
+                    authorization_seq=1,
+                    limit_total_usd_micros=1_000,
+                    part_limits_usd_micros={"main": 1_000},
+                    dispatches_path=abs_matching_dir / "dispatches.jsonl",
+                    inflight_log_path=abs_matching_dir / "inflight.jsonl",
+                    ledger_root=rel_root,
+                )
+            )
+        self.assertFalse(rel_root_target.exists())
+
+        # 2) Relative dispatches_path whose .resolve() matches absolute ledger_root ->
+        #    ONLY dispatches_path.is_absolute() catches it; zero files created!
+        base_rel = self.root / "r2-11-rel-path"
+        base_rel.mkdir(parents=True)
+        rel_d = Path(
+            os.path.relpath(base_rel / "reports" / "gate0" / "reg-a" / "dispatches.jsonl", Path.cwd())
+        )
+        self.assertFalse(rel_d.is_absolute())
+        abs_i = (base_rel / "reports" / "gate0" / "reg-a" / "inflight.jsonl").resolve()
+        with self.assertRaises(ValueError):
+            self.dl.HardStopDispatchLedger(
+                self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    registration_id="reg-a",
+                    authorization_seq=1,
+                    limit_total_usd_micros=1_000,
+                    part_limits_usd_micros={"main": 1_000},
+                    dispatches_path=rel_d,
+                    inflight_log_path=abs_i,
+                    ledger_root=base_rel,
+                )
+            )
+        self.assertFalse((base_rel / "reports").exists())
+
+        # 3) Ledger directory itself is a symlink -> ValueError, zero files created in target!
+        base_sym_d = self.root / "r2-11-sym-dir"
+        outside_d = self.root / "r2-11-outside-d"
+        outside_d.mkdir(parents=True)
+        (base_sym_d / "reports" / "gate0").mkdir(parents=True)
+        sym_d = base_sym_d / "reports" / "gate0" / "reg-a"
+        sym_d.symlink_to(outside_d)
+        with self.assertRaises(ValueError):
+            self.dl.HardStopDispatchLedger.initialize_new(
+                self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    registration_id="reg-a",
+                    authorization_seq=1,
+                    limit_total_usd_micros=1_000,
+                    part_limits_usd_micros={"main": 1_000},
+                    dispatches_path=sym_d / "dispatches.jsonl",
+                    inflight_log_path=sym_d / "inflight.jsonl",
+                    ledger_root=base_sym_d,
+                )
+            )
+        self.assertEqual(list(outside_d.iterdir()), [])
+
+        # 4) Intermediate directory below ledger_root is a symlink -> ValueError, zero files created!
+        base_sym_mid = self.root / "r2-11-sym-mid"
+        outside_mid = self.root / "r2-11-outside-mid"
+        outside_mid.mkdir(parents=True)
+        (base_sym_mid / "reports").mkdir(parents=True)
+        (base_sym_mid / "reports" / "gate0").symlink_to(outside_mid)
+        mid_target = base_sym_mid / "reports" / "gate0" / "reg-a"
+        with self.assertRaises(ValueError):
+            self.dl.HardStopDispatchLedger.initialize_new(
+                self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    registration_id="reg-a",
+                    authorization_seq=1,
+                    limit_total_usd_micros=1_000,
+                    part_limits_usd_micros={"main": 1_000},
+                    dispatches_path=mid_target / "dispatches.jsonl",
+                    inflight_log_path=mid_target / "inflight.jsonl",
+                    ledger_root=base_sym_mid,
+                )
+            )
+        self.assertEqual(list(outside_mid.iterdir()), [])
+
+        # 5a) Prior ledger directory itself is a symlink -> ValueError, zero files created!
+        base_sym_p = self.root / "r2-11-sym-prior"
+        outside_p = self.root / "r2-11-outside-p"
+        outside_p.mkdir(parents=True)
+        (base_sym_p / "reports" / "gate0").mkdir(parents=True)
+        sym_p = base_sym_p / "reports" / "gate0" / "reg-p"
+        sym_p.symlink_to(outside_p)
+        succ_dir = base_sym_p / "reports" / "gate0" / "reg-b"
+        with self.assertRaises(ValueError):
+            self.dl.HardStopDispatchLedger.initialize_new(
+                self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    registration_id="reg-b",
+                    authorization_seq=2,
+                    limit_total_usd_micros=1_000,
+                    part_limits_usd_micros={"main": 1_000},
+                    dispatches_path=succ_dir / "dispatches.jsonl",
+                    inflight_log_path=succ_dir / "inflight.jsonl",
+                    ledger_root=base_sym_p,
+                    prior_authorizations=(
+                        self.dl.PriorAuthorizationSpec(
+                            authorization_seq=1,
+                            dispatches_path=sym_p / "dispatches.jsonl",
+                            part_names=("main",),
+                            registration_id="reg-p",
+                        ),
+                    ),
+                )
+            )
+        self.assertFalse(succ_dir.exists())
+
+        # 5b) Prior directory has a real leaf under a symlinked intermediate dir (while current is clean)!
+        #     Use B-06 (reports/experiments/<reg>) for current? No, same budget_line: make prior dir
+        #     valid-looking via resolved target, testing expected_prior_dir.resolve() != expected_prior_dir
+        #     when spec.dispatches_path uses a symlinked parent segment not at the leaf!
+        base_sym_p2 = self.root / "r2-11-sym-prior-real-leaf"
+        outside_p2 = self.root / "r2-11-outside-p2"
+        (outside_p2 / "reg-p").mkdir(parents=True)
+        (base_sym_p2 / "reports" / "gate0").mkdir(parents=True)
+        (base_sym_p2 / "reports" / "gate0" / "reg-p").symlink_to(outside_p2 / "reg-p")
+        succ_dir2 = base_sym_p2 / "reports" / "gate0" / "reg-b"
+        with self.assertRaises(ValueError):
+            self.dl.HardStopDispatchLedger.initialize_new(
+                self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    registration_id="reg-b",
+                    authorization_seq=2,
+                    limit_total_usd_micros=1_000,
+                    part_limits_usd_micros={"main": 1_000},
+                    dispatches_path=succ_dir2 / "dispatches.jsonl",
+                    inflight_log_path=succ_dir2 / "inflight.jsonl",
+                    ledger_root=base_sym_p2,
+                    prior_authorizations=(
+                        self.dl.PriorAuthorizationSpec(
+                            authorization_seq=1,
+                            # Pass the RESOLVED non-symlink target path so ONLY expected_prior_dir.resolve() != expected_prior_dir catches it!
+                            dispatches_path=(outside_p2 / "reg-p" / "dispatches.jsonl").resolve(),
+                            part_names=("main",),
+                            registration_id="reg-p",
+                        ),
+                    ),
+                )
+            )
+        self.assertFalse(succ_dir2.exists())
+
+        # 6) Positive case: ledger_root ITSELF is a symlink (resolved once), no symlinks below it -> PASSES!
+        real_root = self.root / "r2-11-real-root"
+        real_root.mkdir(parents=True)
+        link_root = self.root / "r2-11-link-root"
+        link_root.symlink_to(real_root)
+        ok_dir = link_root / "reports" / "gate0" / "reg-ok"
+        cfg_ok = self.dl.HardStopConfig(
+            budget_line="B-01",
+            registration_id="reg-ok",
+            authorization_seq=1,
+            limit_total_usd_micros=1_000,
+            part_limits_usd_micros={"main": 1_000},
+            dispatches_path=ok_dir / "dispatches.jsonl",
+            inflight_log_path=ok_dir / "inflight.jsonl",
+            ledger_root=link_root,
+        )
+        lok = self.dl.HardStopDispatchLedger.initialize_new(cfg_ok)
+        self.addCleanup(lok.close)
+        ctx_ok = _arm_ctx(self.mp, registration_id="reg-ok", cluster_id="c-ok", part="main", c_cap_usd_micros=1_000)
+        self.assertTrue(lok.before_forward(self.mp.PreForwardContext(ctx_ok, 250)).allowed)
+        lok.close()
+        lok2 = self.dl.HardStopDispatchLedger(cfg_ok)
+        self.addCleanup(lok2.close)
+        lok2.recover()
+        self.assertEqual(lok2.settled_total_current, 250)
+        lok2.close()
 
 
 if __name__ == "__main__":

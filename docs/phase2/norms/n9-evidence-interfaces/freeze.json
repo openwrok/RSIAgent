@@ -26,7 +26,7 @@
     {
       "id": "N9-gate0-registration-delta",
       "path": "gate0-registration.delta.json",
-      "sha256": "5ff2f36281384bc4de49d2c96644419aef961836078a762a19ef563e0f80106a",
+      "sha256": "acfa1c16fe6de5bd3296c4f1b41a2c6aedda08dd1f1ebd1754c60a5e4eee7b0b",
       "anchors": [
         "plan2:D-105",
         "plan2:D-116",
