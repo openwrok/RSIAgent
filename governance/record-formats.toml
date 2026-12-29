@@ -478,7 +478,7 @@ class = "stored"
 capacity = "management_job_records"
 counted_as = "rsia.management_job.v2"
 cleanup = "redact"
-occurrence_time = ""
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.development_step_control.v1"
