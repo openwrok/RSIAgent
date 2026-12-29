@@ -146,23 +146,22 @@ fn reroute(table: &mut RoutingTable, slot: &str, endpoint: &str) {
     registration.model_digest = record.model_digest;
 }
 
-/// Runs one step with `reflect` behind the reflection service, lets `during`
-/// act while it runs, and checks that it ran to its end with one ranking call.
-async fn ranked_step<F: std::future::Future<Output = ()>>(
-    reflect: impl Fn(&Value) -> String + Send + 'static,
-    during: impl FnOnce(Store) -> F,
-) -> PaidWorld {
+/// A step ready to be submitted to routed services, and what its reflection and
+/// ranking fixtures have received.
+struct Routed {
+    world: PaidWorld,
+    dispatcher: ManagementDispatcher,
+    reflected: Arc<Mutex<Vec<Value>>>,
+    ranked: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn routed(cap: i64, reflect: impl Fn(&Value) -> String + Send + 'static) -> Routed {
     let mut table = RoutingTable::named("n", "ranked", "ranked", &ROUTED_SLOTS, 200, 1_500_000);
     let (reflection, reflected) = serve("ranked-reflection", reflect);
     let (ranking, ranked) = serve("ranked-ranking", one_of_each_batch);
     reroute(&mut table, "reflection", &reflection);
     reroute(&mut table, "ranking", &ranking);
-    let world = paid_world(
-        &table.price_version(),
-        ROUTED_CAP,
-        &["run-failure", "run-success"],
-    )
-    .await;
+    let world = paid_world(&table.price_version(), cap, &["run-failure", "run-success"]).await;
     let mut session = world.store.session().await.unwrap();
     for (id, registration) in &table.registrations {
         session
@@ -196,16 +195,22 @@ async fn ranked_step<F: std::future::Future<Output = ()>>(
         Some(runtime),
     )
     .unwrap();
-    let submitted = dispatcher
-        .submit(&world.admin, "optimization.step", world.request.clone())
-        .await
-        .unwrap();
-    let id = submitted.identity().id.to_owned();
-    during(world.store.clone()).await;
+    Routed {
+        world,
+        dispatcher,
+        reflected,
+        ranked,
+    }
+}
+
+async fn ended(
+    dispatcher: &ManagementDispatcher,
+    admin: &Context,
+    id: &str,
+) -> evo_storage::ManagementJobV2 {
     let start = Instant::now();
-    let job = loop {
-        let VersionedManagementJob::V2(job) = dispatcher.status(&world.admin, &id).await.unwrap()
-        else {
+    loop {
+        let VersionedManagementJob::V2(job) = dispatcher.status(admin, id).await.unwrap() else {
             panic!("expected a current job")
         };
         if !matches!(
@@ -216,7 +221,28 @@ async fn ranked_step<F: std::future::Future<Output = ()>>(
         }
         assert!(start.elapsed() < Duration::from_secs(60), "{job:?}");
         tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    }
+}
+
+/// Runs one step with `reflect` behind the reflection service, lets `during`
+/// act while it runs, and checks that it ran to its end with one ranking call.
+async fn ranked_step<F: std::future::Future<Output = ()>>(
+    reflect: impl Fn(&Value) -> String + Send + 'static,
+    during: impl FnOnce(Store) -> F,
+) -> PaidWorld {
+    let Routed {
+        world,
+        dispatcher,
+        reflected,
+        ranked,
+    } = routed(ROUTED_CAP, reflect).await;
+    let submitted = dispatcher
+        .submit(&world.admin, "optimization.step", world.request.clone())
+        .await
+        .unwrap();
+    let id = submitted.identity().id.to_owned();
+    during(world.store.clone()).await;
+    let job = ended(&dispatcher, &world.admin, &id).await;
     // The step ran to its end: the fixture's candidate does not beat the incumbent.
     assert_eq!(
         (job.state, job.step.as_str(), job.error_code.as_deref()),
@@ -298,4 +324,43 @@ async fn a_cap_tightened_during_reflection_bounds_the_ranking_reservation() {
             ("reflection".to_string(), ROUTED_CAP),
         ]
     );
+}
+
+/// A cap that does not cover the worst case of the first reflection ends the job
+/// there, with nothing reserved or sent.
+#[tokio::test]
+async fn a_cap_under_the_worst_case_blocks_the_job_before_any_request() {
+    let Routed {
+        world,
+        dispatcher,
+        reflected,
+        ranked,
+    } = routed(1, three_suggestions).await;
+    let submitted = dispatcher
+        .submit(&world.admin, "optimization.step", world.request.clone())
+        .await
+        .unwrap();
+    let job = ended(&dispatcher, &world.admin, submitted.identity().id).await;
+    assert_eq!(
+        (job.state, job.step.as_str(), job.error_code.as_deref()),
+        (
+            ManagementJobState::Blocked,
+            "optimization_completed",
+            Some("model_rejected_unauthorized")
+        )
+    );
+    assert!(reflected.lock().unwrap().is_empty());
+    assert!(ranked.lock().unwrap().is_empty());
+    let mut sql = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&world.path),
+    )
+    .await
+    .unwrap();
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM root_budget_calls WHERE stage IN ('reflection','ranking')",
+    )
+    .fetch_one(&mut sql)
+    .await
+    .unwrap();
+    assert_eq!(rows, 0);
 }

@@ -244,6 +244,12 @@ pub trait ModelTransport: Send + Sync {
     fn service_id(&self) -> Option<&str> {
         None
     }
+    /// The most a send of `request` can cost here, in micros. `None`: this
+    /// transport prices nothing ahead of a send. An error: there is no bound,
+    /// and no amount covers it.
+    fn worst_case_micros(&self, _request: &ModelRequest) -> Option<Result<i64>> {
+        None
+    }
     /// Whether the unbound [`ModelPort::dispatch`] may reach this transport.
     /// That entry re-resolves no source authorization and claims no job.
     fn serves_unbound_dispatch(&self) -> bool {
@@ -1014,14 +1020,28 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         if self.unserved_model_refusal(request).is_some() {
             return Ok(Some("configuration_mismatch"));
         }
-        let Some(service_id) = self.transport.service_id() else {
-            return Ok(None);
+        let registration = match self.transport.service_id() {
+            None => None,
+            Some(service_id) => match session.service_state(ctx, service_id).await? {
+                ServiceState::Active => None,
+                ServiceState::Retired => Some("routing_service_retired"),
+                ServiceState::Unregistered => Some("configuration_mismatch"),
+            },
         };
-        Ok(match session.service_state(ctx, service_id).await? {
-            ServiceState::Active => None,
-            ServiceState::Retired => Some("routing_service_retired"),
-            ServiceState::Unregistered => Some("configuration_mismatch"),
-        })
+        Ok(registration.or_else(|| {
+            self.below_worst_case(request, call.reserved_micros)
+                .then_some("configuration_mismatch")
+        }))
+    }
+
+    /// Whether `micros` does not cover the most this request can cost. Judged
+    /// under a live cap only: a fixed amount is the one its owner configured.
+    fn below_worst_case(&self, request: &ModelRequest, micros: i64) -> bool {
+        matches!(self.config.cap, PerCallCap::Live)
+            && self
+                .transport
+                .worst_case_micros(request)
+                .is_some_and(|bound| !bound.is_ok_and(|bound| bound <= micros))
     }
 
     /// The amount a reservation of this call asks for (plan2:AM-49). Under a live
@@ -1278,6 +1298,11 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
                 return Ok(pre_dispatch_refusal(&request, &refusal));
             }
         };
+        // Judged once the reservation was admitted, so that the ledger's own
+        // refusals come first. Dropping the Session leaves no row.
+        if on_ledger.is_none() && self.below_worst_case(&request, max_cost_micros) {
+            return Ok(configuration_mismatch_refusal(request.request_id));
+        }
         if call.state == BudgetCallState::Reserved && now > call.lease_until {
             let roots = source_ids
                 .iter()
@@ -1620,6 +1645,11 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                 return Ok(pre_dispatch_refusal(&request, &refusal));
             }
         };
+        // As in `dispatch`: only a reservation that was admitted and would be
+        // committed is judged, and dropping the Session leaves no row.
+        if unrecorded && self.below_worst_case(&request, max_cost_micros) {
+            return Ok(configuration_mismatch_refusal(request.request_id.clone()));
+        }
         if call.state == BudgetCallState::Reserved && now > call.lease_until {
             call = session
                 .refence_reserved_budget_call(
@@ -2571,6 +2601,56 @@ mod pre_dispatch_tests {
             }
             other => panic!("expected pre-dispatch refusal, got {other:?}"),
         }
+    }
+
+    struct NoBoundTransport;
+
+    #[async_trait::async_trait]
+    impl ModelTransport for NoBoundTransport {
+        fn provenance(&self) -> Option<ModelExecutionProvenance> {
+            Some(ModelExecutionProvenance::Fixture)
+        }
+
+        fn worst_case_micros(&self, _: &ModelRequest) -> Option<Result<i64>> {
+            Some(Err(Error::Budget))
+        }
+
+        async fn execute(&self, _: &ModelRequest, _: &str) -> Result<TransportCompletion> {
+            panic!("nothing may be sent without a bound")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_cost_bound_is_neither_reserved_nor_sent() {
+        let fixture = GateFixture::new().await;
+        let broker = PersistentModelBroker::with_live_cap(
+            fixture.broker.store.clone(),
+            NoBoundTransport,
+            LiveCapConfig {
+                billing_scope: "scope".into(),
+                actor: "broker".into(),
+                currency: "USD".into(),
+                pricing_version: "price".into(),
+                lease_seconds: 60,
+            },
+        )
+        .unwrap();
+        let mut unreserved = fixture.request.clone();
+        unreserved.request_id = "unbounded".into();
+        for request in [unreserved, fixture.request.clone()] {
+            let response = broker.dispatch(request).await.unwrap();
+            assert_refusal(
+                &response,
+                ModelRejectionKind::Unauthorized,
+                "configuration_mismatch",
+            );
+        }
+        let held = |id: &'static str| broker.store.budget_call(&fixture.ctx, "scope", id);
+        assert!(held("unbounded").await.unwrap().is_none());
+        assert_eq!(
+            held("request").await.unwrap().unwrap().state,
+            BudgetCallState::Released
+        );
     }
 
     struct Q03ClockTransport;

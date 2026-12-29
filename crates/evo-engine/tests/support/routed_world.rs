@@ -449,7 +449,7 @@ fn loopback_answer(request: &Value) -> String {
 }
 
 pub const ROUTED_SLOTS: [&str; 4] = ["reflection", "merge", "ranking", "consolidation"];
-pub const ROUTED_CAP: i64 = 1_000;
+pub const ROUTED_CAP: i64 = 100_000;
 
 /// A routing policy over `slots`; `model` names the models behind them.
 pub struct RoutingTable {
