@@ -903,9 +903,217 @@ impl ReadOnlyTx {
         Ok(plans)
     }
 
+    /// Page candidate projection rows from `view_candidate_index` in descending
+    /// `(created_at_ms, seq)` order using row-value keyset pagination
+    /// (`plan2:AM-27`, `plan2:D-69`, `plan2:D-75`, `plan2:H1-04`, `plan2:H1-06`).
+    pub async fn list_candidates(
+        &mut self,
+        state: Option<&str>,
+        after: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<Vec<ViewCandidateRow>> {
+        if let Some(state_val) = state {
+            validate_candidate_state_filter(state_val)?;
+        }
+        if limit > 101 {
+            return Err(Error::Invalid("view_bound_exceeded".into()));
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = match (state, after) {
+            (None, None) => sqlx::query(CANDIDATES_FIRST_SQL)
+                .bind(&self.namespace)
+                .bind(limit as i64)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+            (None, Some((after_ms, after_seq))) => sqlx::query(CANDIDATES_AFTER_SQL)
+                .bind(&self.namespace)
+                .bind(after_ms)
+                .bind(after_seq)
+                .bind(limit as i64)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+            (Some(state_val), None) => sqlx::query(CANDIDATES_STATE_FIRST_SQL)
+                .bind(&self.namespace)
+                .bind(state_val)
+                .bind(limit as i64)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+            (Some(state_val), Some((after_ms, after_seq))) => {
+                sqlx::query(CANDIDATES_STATE_AFTER_SQL)
+                    .bind(&self.namespace)
+                    .bind(state_val)
+                    .bind(after_ms)
+                    .bind(after_seq)
+                    .bind(limit as i64)
+                    .fetch_all(&mut *self.tx)
+                    .await
+                    .map_err(internal)?
+            }
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(ViewCandidateRow {
+                seq: row.try_get("seq").map_err(internal)?,
+                candidate_id: row.try_get("candidate_id").map_err(internal)?,
+                parent_digest: row.try_get("parent_digest").map_err(internal)?,
+                bundle_digest: row.try_get("bundle_digest").map_err(internal)?,
+                edit_manifest_digest: row.try_get("edit_manifest_digest").map_err(internal)?,
+                report_id: row.try_get("report_id").map_err(internal)?,
+                report_digest: row.try_get("report_digest").map_err(internal)?,
+                profile_id: row.try_get("profile_id").map_err(internal)?,
+                proposer_actor: row.try_get("proposer_actor").map_err(internal)?,
+                state: row.try_get("state").map_err(internal)?,
+                created_at_ms: row.try_get("created_at_ms").map_err(internal)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Returns whether this namespace holds at least one revocation tombstone,
+    /// using the primary key index on `objects(namespace, kind, id)` (`plan2:H1-05`).
+    pub async fn has_any_tombstone(&mut self) -> Result<bool> {
+        let hit: Option<i64> = sqlx::query_scalar(CANDIDATES_HAS_TOMBSTONE_SQL)
+            .bind(&self.namespace)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(internal)?;
+        Ok(hit.is_some())
+    }
+
+    /// Inspect `EXPLAIN QUERY PLAN` for every SQL statement used by
+    /// `view.candidates.list` and `view.candidates.pending` (`plan2:H1-06`).
+    pub async fn explain_candidates_plans(&mut self) -> Result<Vec<(&'static str, String)>> {
+        let mut plans = Vec::with_capacity(5);
+        plans.push((
+            "candidates_first",
+            explain_sql(
+                &mut self.tx,
+                CANDIDATES_FIRST_SQL,
+                &[BindVal::Text(&self.namespace), BindVal::Int(26)],
+            )
+            .await?,
+        ));
+        plans.push((
+            "candidates_after",
+            explain_sql(
+                &mut self.tx,
+                CANDIDATES_AFTER_SQL,
+                &[
+                    BindVal::Text(&self.namespace),
+                    BindVal::Int(1_700_000_000_000),
+                    BindVal::Int(500),
+                    BindVal::Int(26),
+                ],
+            )
+            .await?,
+        ));
+        plans.push((
+            "candidates_state_first",
+            explain_sql(
+                &mut self.tx,
+                CANDIDATES_STATE_FIRST_SQL,
+                &[
+                    BindVal::Text(&self.namespace),
+                    BindVal::Text("pending"),
+                    BindVal::Int(26),
+                ],
+            )
+            .await?,
+        ));
+        plans.push((
+            "candidates_state_after",
+            explain_sql(
+                &mut self.tx,
+                CANDIDATES_STATE_AFTER_SQL,
+                &[
+                    BindVal::Text(&self.namespace),
+                    BindVal::Text("pending"),
+                    BindVal::Int(1_700_000_000_000),
+                    BindVal::Int(500),
+                    BindVal::Int(26),
+                ],
+            )
+            .await?,
+        ));
+        plans.push((
+            "candidates_has_tombstone",
+            explain_sql(
+                &mut self.tx,
+                CANDIDATES_HAS_TOMBSTONE_SQL,
+                &[BindVal::Text(&self.namespace)],
+            )
+            .await?,
+        ));
+        Ok(plans)
+    }
+
     /// Explicitly roll back and close the read-only transaction without ever committing.
     pub async fn close(self) -> Result<()> {
         self.tx.rollback().await.map_err(internal)
+    }
+}
+
+/// One candidate projection row from `view_candidate_index` (`plan2:AM-27`,
+/// `plan2:D-69`, `plan2:H1-04`, `plan2:H1-06`, `plan2:H1-11`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewCandidateRow {
+    pub seq: i64,
+    pub candidate_id: String,
+    pub parent_digest: String,
+    pub bundle_digest: String,
+    pub edit_manifest_digest: String,
+    pub report_id: Option<String>,
+    pub report_digest: Option<String>,
+    pub profile_id: String,
+    pub proposer_actor: String,
+    pub state: String,
+    pub created_at_ms: i64,
+}
+
+const CANDIDATES_FIRST_SQL: &str = concat!(
+    "SELECT seq, candidate_id, parent_digest, bundle_digest, edit_manifest_digest, ",
+    "report_id, report_digest, profile_id, proposer_actor, state, created_at_ms ",
+    "FROM view_candidate_index ",
+    "WHERE namespace = ?1 ",
+    "ORDER BY created_at_ms DESC, seq DESC ",
+    "LIMIT ?2"
+);
+const CANDIDATES_AFTER_SQL: &str = concat!(
+    "SELECT seq, candidate_id, parent_digest, bundle_digest, edit_manifest_digest, ",
+    "report_id, report_digest, profile_id, proposer_actor, state, created_at_ms ",
+    "FROM view_candidate_index ",
+    "WHERE namespace = ?1 AND (created_at_ms, seq) < (?2, ?3) ",
+    "ORDER BY created_at_ms DESC, seq DESC ",
+    "LIMIT ?4"
+);
+const CANDIDATES_STATE_FIRST_SQL: &str = concat!(
+    "SELECT seq, candidate_id, parent_digest, bundle_digest, edit_manifest_digest, ",
+    "report_id, report_digest, profile_id, proposer_actor, state, created_at_ms ",
+    "FROM view_candidate_index ",
+    "WHERE namespace = ?1 AND state = ?2 ",
+    "ORDER BY created_at_ms DESC, seq DESC ",
+    "LIMIT ?3"
+);
+const CANDIDATES_STATE_AFTER_SQL: &str = concat!(
+    "SELECT seq, candidate_id, parent_digest, bundle_digest, edit_manifest_digest, ",
+    "report_id, report_digest, profile_id, proposer_actor, state, created_at_ms ",
+    "FROM view_candidate_index ",
+    "WHERE namespace = ?1 AND state = ?2 AND (created_at_ms, seq) < (?3, ?4) ",
+    "ORDER BY created_at_ms DESC, seq DESC ",
+    "LIMIT ?5"
+);
+const CANDIDATES_HAS_TOMBSTONE_SQL: &str =
+    "SELECT 1 FROM objects WHERE namespace = ?1 AND kind = 'tombstone' LIMIT 1";
+
+fn validate_candidate_state_filter(state: &str) -> Result<()> {
+    match state {
+        "pending" | "approved" | "rejected" | "superseded" | "revoked" => Ok(()),
+        _ => Err(Error::Invalid("invalid_input".into())),
     }
 }
 
