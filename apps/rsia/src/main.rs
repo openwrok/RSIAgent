@@ -262,6 +262,8 @@ async fn async_main() -> Result<()> {
                 gate.admit()?;
                 // The lock proves the previous process and its executions ended; only
                 // here, before anything dispatches, may its calls be closed as such.
+                // Formal task executions run in the Host process, so those still
+                // inside their lease are left alone.
                 let interrupted = service
                     .store()
                     .recover_interrupted_dispatches(evo_core::now()?)
