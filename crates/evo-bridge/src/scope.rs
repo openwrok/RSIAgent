@@ -684,7 +684,7 @@ fn inspect_process_state(pid: u32) -> ProcessState {
 #[cfg(unix)]
 fn kill_process_group_with(pgid: u32, kill_cfg: KillConfig<'_>) {
     let target = format!("-{pgid}");
-    let args = ["-s", "KILL", "--", target.as_str()];
+    let args = ["-KILL", "--", target.as_str()];
     let invoke = |spec: ProgramSpec<'_>| {
         spec.command()
             .args(args)
@@ -1664,8 +1664,7 @@ mod tests {
                      a1=\"$1\"\n\
                      a2=\"$2\"\n\
                      a3=\"$3\"\n\
-                     a4=\"$4\"\n\
-                     pid=\"${{a4#-}}\"\n\
+                     pid=\"${{a3#-}}\"\n\
                      state=\"MISSING\"\n\
                      if [ -r \"/proc/$pid/stat\" ]; then\n\
                        raw=$(cat \"/proc/$pid/stat\" 2>/dev/null || true)\n\
@@ -1676,14 +1675,15 @@ mod tests {
                        st=$(/bin/ps -o state= -p \"$pid\" 2>/dev/null | tr -d '[:space:]')\n\
                        if [ -n \"$st\" ]; then state=\"$st\"; fi\n\
                      fi\n\
-                     printf '%s|%s %s %s %s|%s\\n' \"$argc\" \"$a1\" \"$a2\" \"$a3\" \"$a4\" \"$state\" >> '{}'\n\
+                     printf '%s|%s %s %s|%s\\n' \"$argc\" \"$a1\" \"$a2\" \"$a3\" \"$state\" >> '{}'\n\
                      exit {exit_code}\n",
                     log.display()
                 ),
             )
         };
 
-        // 1. Direct call with failing kill (exit 1): must invoke at most once with `-s KILL -- -<pgid>`.
+        // 1. Direct call with failing kill (exit 1): must invoke at most once with `-KILL -- -<pgid>`
+        //    (covering both small pgids <= 64 and large pgids).
         let direct_log = base.path().join("direct-kill.log");
         let direct_fake = make_fake_kill("direct-kill.sh", &direct_log, 1);
         let fallback_log = base.path().join("unused-fallback.log");
@@ -1697,6 +1697,13 @@ mod tests {
                 fallback: ProgramSpec::sh(&fallback_arg),
             },
         );
+        kill_process_group_with(
+            42,
+            KillConfig {
+                primary: ProgramSpec::sh(&direct_arg),
+                fallback: ProgramSpec::sh(&fallback_arg),
+            },
+        );
         let direct_lines: Vec<String> = fs::read_to_string(&direct_log)
             .expect("read direct kill log")
             .lines()
@@ -1704,13 +1711,18 @@ mod tests {
             .collect();
         assert_eq!(
             direct_lines.len(),
-            1,
-            "kill_process_group_with must execute at most once even on non-zero exit: {direct_lines:?}"
+            2,
+            "kill_process_group_with must execute at most once per call even on non-zero exit: {direct_lines:?}"
         );
         assert!(
-            direct_lines[0].starts_with("4|-s KILL -- -123456|"),
+            direct_lines[0].starts_with("3|-KILL -- -123456|"),
             "unexpected kill args: {}",
             direct_lines[0]
+        );
+        assert!(
+            direct_lines[1].starts_with("3|-KILL -- -42|"),
+            "unexpected small-pgid kill args: {}",
+            direct_lines[1]
         );
         assert!(
             !fallback_log.exists(),
@@ -1718,7 +1730,7 @@ mod tests {
         );
 
         // 2. Normal exiting git (with fake kill returning exit 0 or 1):
-        //    - must invoke kill exactly once with `-s KILL -- -<pgid>`;
+        //    - must invoke kill exactly once with `-KILL -- -<pgid>`;
         //    - leader must still be an unreaped zombie (not MISSING) when kill runs.
         for (idx, exit_code) in [(0usize, 0u8), (1usize, 1u8)] {
             let pid_file = base.path().join(format!("normal-git-{idx}.pid"));
@@ -1762,7 +1774,7 @@ mod tests {
                 1,
                 "normal exiting git must invoke kill exactly once (exit_code={exit_code}): {lines:?}"
             );
-            let expected_prefix = format!("4|-s KILL -- -{pgid}|");
+            let expected_prefix = format!("3|-KILL -- -{pgid}|");
             assert!(
                 lines[0].starts_with(&expected_prefix),
                 "expected `{expected_prefix}...`, got `{}`",
@@ -1776,7 +1788,7 @@ mod tests {
         }
 
         // 3. Timed-out git with fake kill exiting 1:
-        //    must invoke kill exactly once with `-s KILL -- -<pgid>` while leader is still unreaped.
+        //    must invoke kill exactly once with `-KILL -- -<pgid>` while leader is still unreaped.
         let to_pid_file = base.path().join("timeout-git.pid");
         let to_git = write_test_script(
             base.path(),
@@ -1817,7 +1829,7 @@ mod tests {
             "timed-out git must invoke kill at most once: {to_lines:?}"
         );
         assert!(
-            to_lines[0].starts_with(&format!("4|-s KILL -- -{to_pgid}|")),
+            to_lines[0].starts_with(&format!("3|-KILL -- -{to_pgid}|")),
             "unexpected timeout kill line: {}",
             to_lines[0]
         );
@@ -1841,7 +1853,7 @@ mod tests {
             base.path(),
             "fallback-kill.sh",
             &format!(
-                "printf '%s %s %s %s\\n' \"$1\" \"$2\" \"$3\" \"$4\" >> '{}'\nexit 0\n",
+                "printf '%s|%s %s %s\\n' \"$#\" \"$1\" \"$2\" \"$3\" >> '{}'\nexit 0\n",
                 fallback_log.display()
             ),
         );
@@ -1860,7 +1872,7 @@ mod tests {
             .collect();
         assert_eq!(
             lines,
-            vec!["-s KILL -- -654321".to_owned()],
+            vec!["3|-KILL -- -654321".to_owned()],
             "missing /bin/kill must invoke fallback with identical POSIX args once"
         );
     }
@@ -1905,7 +1917,7 @@ mod tests {
             && let Ok(pid) = raw.trim().parse::<u32>()
         {
             let pid_str = pid.to_string();
-            let args = ["-s", "KILL", "--", pid_str.as_str()];
+            let args = ["-KILL", "--", pid_str.as_str()];
             let status = Command::new("/bin/kill")
                 .args(args)
                 .stdin(Stdio::null())
