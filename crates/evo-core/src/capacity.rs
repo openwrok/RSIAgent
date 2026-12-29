@@ -78,10 +78,12 @@ pub enum CapacityItem {
     TraceExport,
     #[serde(rename = "improver_releases")]
     ImproverRelease,
+    #[serde(rename = "formal_registration_versions")]
+    FormalRegistrationVersion,
 }
 
 impl CapacityItem {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::Run,
         Self::Event,
         Self::Skill,
@@ -114,6 +116,7 @@ impl CapacityItem {
         Self::DirectionHint,
         Self::TraceExport,
         Self::ImproverRelease,
+        Self::FormalRegistrationVersion,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -150,6 +153,7 @@ impl CapacityItem {
             Self::DirectionHint => "direction_hints",
             Self::TraceExport => "trace_exports",
             Self::ImproverRelease => "improver_releases",
+            Self::FormalRegistrationVersion => "formal_registration_versions",
         }
     }
 
@@ -187,6 +191,7 @@ impl CapacityItem {
             Self::DirectionHint => 100,
             Self::TraceExport => 1000,
             Self::ImproverRelease => 100,
+            Self::FormalRegistrationVersion => 1000,
         }
     }
 
@@ -224,6 +229,7 @@ impl CapacityItem {
             Self::DirectionHint => CapacityScope::Instance,
             Self::TraceExport => CapacityScope::Instance,
             Self::ImproverRelease => CapacityScope::Instance,
+            Self::FormalRegistrationVersion => CapacityScope::Instance,
         }
     }
 

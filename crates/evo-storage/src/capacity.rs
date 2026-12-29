@@ -567,6 +567,7 @@ fn row_class(item: CapacityItem) -> Option<String> {
             "kind IN ('release','artifact') AND {SCHEMA}='{}'",
             evo_core::improver::IMPROVER_RELEASE_SCHEMA
         ),
+        FormalRegistrationVersion => artifact("'rsia.formal_registration_version.v1'"),
         _ => return None,
     })
 }

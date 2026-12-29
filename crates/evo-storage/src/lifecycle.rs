@@ -4354,7 +4354,9 @@ async fn cleanup_node_content(
         ("job", "rsia.management_job.v1" | "rsia.management_job.v2", _) => true,
         (
             "artifact",
-            "rsia.registered_formal_host.v3" | "rsia.formal_principal_set_observation.v2",
+            "rsia.registered_formal_host.v3"
+            | "rsia.formal_principal_set_observation.v2"
+            | "rsia.formal_registration_version.v1",
             _,
         ) => true,
         _ => false,

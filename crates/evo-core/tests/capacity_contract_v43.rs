@@ -36,6 +36,7 @@ fn registered_limits_pin_all_32_items_and_owner_scopes() {
         (I::DirectionHint, 100, S::Instance),
         (I::TraceExport, 1000, S::Instance),
         (I::ImproverRelease, 100, S::Instance),
+        (I::FormalRegistrationVersion, 1000, S::Instance),
     ];
     assert_eq!(I::ALL, expected.map(|(item, _, _)| item));
     for (item, limit, scope) in expected {

@@ -692,11 +692,11 @@ occurrence_time = ""
 
 [[format]]
 schema = "rsia.formal_registration_version.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
 capacity = "formal_registration_versions"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.candidate_edit_manifest.v1"
