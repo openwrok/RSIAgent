@@ -400,6 +400,11 @@ reason = "description file of one code task in a pool; not a stored record"
 anchor = "plan2:D-80"
 
 [[not_a_format_added]]
+name = "rsia.development_step_control_id.v1"
+reason = "digest input of the step control record id (rsia.development_step_control.v1); not a stored record"
+anchor = "plan2:D-123"
+
+[[not_a_format_added]]
 name = "rsia.funnel_registration.v1"
 reason = "registration file committed to the repository; not a stored record"
 anchor = "plan2:P2-1"
@@ -508,6 +513,16 @@ capacity = "management_job_records"
 counted_as = "rsia.management_job.v2"
 cleanup = "keep_metadata"
 occurrence_time = ""
+[format.named_only]
+reason = "the record type and its checks exist; nothing writes or reads it yet"
+anchor = "plan2:D-123"
+pattern = 'rsia\.development_step_control\.v1|\bSTEP_CONTROL_SCHEMA\b|\bDevelopmentStepControlV1\b'
+[format.named_only.sites]
+"crates/evo-engine/src/step_control.rs::build" = 1
+"crates/evo-engine/src/step_control.rs::const STEP_CONTROL_SCHEMA" = 1
+"crates/evo-engine/src/step_control.rs::impl DevelopmentStepControlV1" = 1
+"crates/evo-engine/src/step_control.rs::struct DevelopmentStepControlV1" = 1
+"crates/evo-engine/src/step_control.rs::validate" = 1
 
 [[format]]
 schema = "rsia.model_projection_control.v1"
@@ -975,6 +990,10 @@ pattern = '''ResolvedBundleV3\b|AuthenticatedBundleRecordV3\b|BUNDLE_COMPILER_VE
 "crates/evo-storage/src/lib.rs::struct PersistentContractVersion" = 2
 "crates/evo-storage/src/lifecycle.rs::cleanup_node_content" = 4
 "crates/evo-storage/src/lifecycle.rs::redact_candidate_bundle" = 2
+"crates/evo-storage/src/projection.rs::classify" = 1
+"crates/evo-storage/src/projection.rs::const CANDIDATE_V2" = 1
+"crates/evo-storage/src/projection.rs::parts" = 1
+"crates/evo-storage/src/projection.rs::top" = 1
 
 # Counts of registered names written into the catalog and its tests (plan2:D-90).
 [[inventory]]

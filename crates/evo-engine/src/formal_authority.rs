@@ -20769,6 +20769,255 @@ mod peer_identity_serving_uid_tests {
         v2_store.close().await;
         println!("{DONE}");
     }
+
+    #[tokio::test]
+    async fn v3_registered_authority_branches_and_principal_action_id_pin() {
+        // Pin exact principal_action_id formula across roles (plan2:D-113).
+        assert_eq!(
+            principal_action_id("artifact", "subject-1", Role::Admin).unwrap(),
+            "principal-action-d1386694a3c92d02efcdd4d39de5ef87288750041f74f854b10273d6ff134391"
+        );
+        assert_eq!(
+            principal_action_id("artifact", "subject-1", Role::Worker).unwrap(),
+            "principal-action-648a525f9cf1e3bab61798a60c5f31097321d009c541effa41eeba8e5dc28849"
+        );
+        assert_eq!(
+            principal_action_id("artifact", "subject-1", Role::Evaluator).unwrap(),
+            "principal-action-2814a6e9de684283e25697da519a974e59c865f55a093607cfe4d8d1f7774d80"
+        );
+
+        // Compiler dependency schema accepts V3 host & v2 observation only under kind="artifact".
+        assert!(compiler_dependency_schema("artifact", HOST_SCHEMA_V3));
+        assert!(compiler_dependency_schema(
+            "artifact",
+            PRINCIPAL_SET_OBSERVATION_SCHEMA_V2
+        ));
+        assert!(!compiler_dependency_schema("release", HOST_SCHEMA_V3));
+        assert!(!compiler_dependency_schema(
+            "release",
+            PRINCIPAL_SET_OBSERVATION_SCHEMA_V2
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (v3_host, v3_set) = valid_v3_host_and_set(
+            1000,
+            hash(b"v3-branch-serving-exe"),
+            "/opt/rsia/serving-branches".into(),
+            "RSIA_TEST_V3_BRANCH_KEY",
+            "serving-branch-fixture-secret-32b!!",
+        );
+        let loaded_v3: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&v3_host).unwrap()).unwrap();
+        let admin =
+            Context::new(&v3_host.namespace, &v3_set.administrator.actor, Role::Admin).unwrap();
+        let wrong_ns = Context::new("other-ns", &v3_set.administrator.actor, Role::Admin).unwrap();
+        assert!(matches!(
+            loaded_v3.validate(&wrong_ns),
+            Err(Error::Conflict(msg)) if msg == "host registration scope mismatch"
+        ));
+        loaded_v3.validate(&admin).unwrap();
+
+        let provider = fixture_provider_v3(&loaded_v3, admin.actor());
+        let provider_val = serde_json::to_value(&provider).unwrap();
+        let host_val = serde_json::to_value(&v3_host).unwrap();
+
+        // Store A: V3 host WITHOUT formal-principals-<host.id> observation.
+        let store_no_set = Store::open(&dir.path().join("v3_no_set.sqlite3"))
+            .await
+            .unwrap();
+        {
+            let mut s = store_no_set.session().await.unwrap();
+            s.put(&admin, "artifact", &v3_host.id, admin.actor(), &host_val)
+                .await
+                .unwrap();
+            write_content_witness(&mut s, &admin, "artifact", &v3_host.id, &host_val)
+                .await
+                .unwrap();
+            s.put(
+                &admin,
+                "artifact",
+                &provider.id,
+                admin.actor(),
+                &provider_val,
+            )
+            .await
+            .unwrap();
+            write_content_witness(&mut s, &admin, "artifact", &provider.id, &provider_val)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        {
+            let mut s = store_no_set.session().await.unwrap();
+            // registered_subject_host must resolve HOST_SCHEMA_V3 records.
+            let resolved_host = registered_subject_host(&mut s, &admin, "artifact", &host_val)
+                .await
+                .unwrap()
+                .expect("HOST_SCHEMA_V3 must resolve in registered_subject_host");
+            assert_eq!(resolved_host.id, v3_host.id);
+            assert!(resolved_host.serving().is_some());
+
+            // attest_registered_content on V3 host without principal set must NOT silently succeed.
+            assert!(
+                attest_registered_content(&mut s, &admin, "artifact", &provider.id, &provider)
+                    .await
+                    .is_err(),
+                "attest_registered_content must require V3 operator action even when principal set is absent"
+            );
+            // require_registered_body_authority on V3 host (non-PROVIDER_SOURCE_SCHEMA) without principal set must NOT silently succeed.
+            assert!(
+                require_registered_body_authority(
+                    &mut s,
+                    &admin,
+                    "artifact",
+                    &v3_host.id,
+                    &host_val,
+                )
+                .await
+                .is_err(),
+                "require_registered_body_authority must require V3 principal action even when principal set is absent"
+            );
+            // require_registered_admin on V3 host without principal set must return Forbidden.
+            assert!(matches!(
+                require_registered_admin(&mut s, &admin, &loaded_v3).await,
+                Err(Error::Forbidden)
+            ));
+            drop(s);
+        }
+        // Control: legacy V1 host without principal set still succeeds in require_registered_admin.
+        {
+            let v1_host = RegisteredFormalHost {
+                id: "v1-branch-control-host".into(),
+                schema_version: HOST_SCHEMA.into(),
+                namespace: v3_host.namespace.clone(),
+                host_id: "v1-branch-control".into(),
+                host_version: "1.0.0".into(),
+                code_digest: hash(b"v1-code"),
+                grader_code_digest: hash(b"v1-grader-code"),
+                host_uid: 1001,
+                grader_uid: 1002,
+                administrator_uid: 1003,
+                host_workspace: "/opt/rsia/v1-host".into(),
+                grader_workspace: "/opt/rsia/v1-grader".into(),
+                grader_credential_environment_key: "RSIA_V1_GRADER_KEY".into(),
+                host_principal: hash(b"v1-host-principal"),
+                grader_principal: hash(b"v1-grader-principal"),
+                administrator_principal: hash(b"v1-admin-principal"),
+                worker_principal: hash(b"v1-worker-principal"),
+                credential_binding_digest: hash(b"v1-cred-binding"),
+                isolated_workspace_digest: hash(b"v1-iso-ws"),
+                grader_workspace_digest: hash(b"v1-grader-ws"),
+                snapshot: SystemSnapshot {
+                    schema_version: "rsia.system_snapshot.v1".into(),
+                    profile_id: "profile-v1".into(),
+                    host_id: "v1-branch-control".into(),
+                    host_version: "1.0.0".into(),
+                    model_id: "model-v1".into(),
+                    tools: vec![],
+                    mandatory_context_digest: hash(b"v1-ctx"),
+                },
+                capabilities: v3_host.capabilities.clone(),
+                host_surface_digest: hash(b"v1-surface"),
+                adapter_digest: hash(b"v1-adapter"),
+                authorized_by: admin.actor().into(),
+            };
+            let loaded_v1: LoadedRegisteredFormalHost = v1_host.into();
+            let mut s = store_no_set.session().await.unwrap();
+            require_registered_admin(&mut s, &admin, &loaded_v1)
+                .await
+                .expect(
+                    "V1 host without principal set must stay allowed in require_registered_admin",
+                );
+            drop(s);
+        }
+        store_no_set.close().await;
+
+        // Store B: V3 host + dual-witnessed observation v2 WITHOUT host Admin PrincipalAction.
+        let store_no_action = Store::open(&dir.path().join("v3_no_action.sqlite3"))
+            .await
+            .unwrap();
+        {
+            let serving = Context::new(
+                &v3_host.namespace,
+                &v3_host.serving_principal.actor,
+                Role::Worker,
+            )
+            .unwrap();
+            let obs = observation_v2_json(&v3_host, &v3_set, 7777);
+            let mut s = store_no_action.session().await.unwrap();
+            s.put(&admin, "artifact", &v3_host.id, admin.actor(), &host_val)
+                .await
+                .unwrap();
+            write_content_witness(&mut s, &admin, "artifact", &v3_host.id, &host_val)
+                .await
+                .unwrap();
+            s.put(&serving, "artifact", &v3_set.id, serving.actor(), &obs)
+                .await
+                .unwrap();
+            write_content_witness(&mut s, &admin, "artifact", &v3_set.id, &obs)
+                .await
+                .unwrap();
+            put_serving_audit(
+                &mut s,
+                &v3_host.namespace,
+                serving.actor(),
+                "artifact",
+                &v3_set.id,
+                &obs,
+            )
+            .await;
+            s.commit().await.unwrap();
+        }
+        {
+            let mut s = store_no_action.session().await.unwrap();
+            assert!(
+                require_registered_body_authority(
+                    &mut s,
+                    &admin,
+                    "artifact",
+                    &v3_host.id,
+                    &host_val,
+                )
+                .await
+                .is_err(),
+                "require_registered_body_authority must refuse HOST_SCHEMA_V3 missing its Admin PrincipalAction"
+            );
+            drop(s);
+        }
+        store_no_action.close().await;
+
+        // Store C: fully seeded V3 host (with observation v2 + host Admin PrincipalAction).
+        let store_full = Store::open(&dir.path().join("v3_full.sqlite3"))
+            .await
+            .unwrap();
+        seed_v3_host_and_observation(&store_full, &v3_host, &v3_set, 8888).await;
+        {
+            let mut s = store_full.session().await.unwrap();
+            require_registered_body_authority(&mut s, &admin, "artifact", &v3_host.id, &host_val)
+                .await
+                .expect("seeded V3 host must pass require_registered_body_authority");
+
+            // require_complete_profile_adapter must accept V3 host when snapshot & capabilities match.
+            let prof_v2 = fixture_profile_v2(&loaded_v3, admin.actor(), "profile-v3-adapter-ok");
+            let loaded_prof: LoadedFrozenCompilerProfile =
+                serde_json::from_value(serde_json::to_value(&prof_v2).unwrap()).unwrap();
+            require_complete_profile_adapter(&mut s, &admin, &loaded_prof)
+                .await
+                .expect("require_complete_profile_adapter must accept matching V3 host");
+
+            // Mismatched snapshot must be refused.
+            let mut bad_prof = prof_v2;
+            bad_prof.system_snapshot.host_version = "9.9.9-mismatched".into();
+            let loaded_bad: LoadedFrozenCompilerProfile =
+                serde_json::from_value(serde_json::to_value(&bad_prof).unwrap()).unwrap();
+            assert!(matches!(
+                require_complete_profile_adapter(&mut s, &admin, &loaded_bad).await,
+                Err(Error::Conflict(msg)) if msg == "complete profile differs from actual adapter host"
+            ));
+            drop(s);
+        }
+        store_full.close().await;
+    }
 }
 
 #[cfg(test)]

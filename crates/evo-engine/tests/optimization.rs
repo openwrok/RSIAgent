@@ -1,5 +1,8 @@
+#[path = "support/model_answer.rs"]
+mod model_answer;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
+
 use async_trait::async_trait;
 use evo_core::evidence::{
     EvidenceMember, EvidenceSet, ExecutionAttestation, Purpose, SourceCoverage, SourceSelection,
@@ -352,7 +355,7 @@ impl ModelPort for EditingFixtureModelPort {
                 },
             },
         };
-        let output = serde_json::to_string(&vec![suggestion]).unwrap();
+        let output = crate::model_answer::model_answer(&request, &[suggestion]);
         Ok(ModelResponse::Completed {
             request_id: request.request_id,
             response_id: format!("fixture-response-{id}"),
@@ -1339,7 +1342,7 @@ impl ModelPort for RankingFixture {
             let output = if self.invalid {
                 "[\"invented-id\"]"
             } else {
-                "[\"fix-rule-0\",\"preserve-rule-0\"]"
+                "[\"reflection-failure:fix-rule-0\",\"reflection-success:preserve-rule-0\"]"
             }
             .to_string();
             return Ok(ModelResponse::Completed {
@@ -1367,11 +1370,11 @@ impl ModelPort for RankingFixture {
             ..
         } = &mut response
         {
-            let original: Vec<EditSuggestion> = serde_json::from_str(output).unwrap();
+            let original: Vec<serde_json::Value> = serde_json::from_str(output).unwrap();
             let items = (0..3)
                 .map(|i| {
                     let mut item = original[0].clone();
-                    item.id = format!("{}-{i}", item.id);
+                    item["id"] = format!("{}-{i}", item["id"].as_str().unwrap()).into();
                     item
                 })
                 .collect::<Vec<_>>();
