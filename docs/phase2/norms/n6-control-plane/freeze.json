@@ -304,6 +304,18 @@
       "blocked_by": "plan2:D-103"
     },
     {
+      "id": "n6-sampling-projection-vectors",
+      "path": "vectors/sampling-projection.json",
+      "sha256": "97533f3c7544f4a075028c06a324f50ea62fbaed89851ba4001fe23ecf5ccf3d",
+      "anchors": [
+        "plan2:AM-29"
+      ],
+      "target_path": "conformance-vectors/control-plane/vectors/sampling-projection.json",
+      "status": "pending",
+      "scope": "extra",
+      "blocked_by": "plan2:D-103"
+    },
+    {
       "id": "n6-delivery-surface.v1",
       "path": "schemas/delivery-surface.v1.schema.json",
       "sha256": "9ca584fdd833da2491aa43d8fb41dd865cc1ee2e2d72e293ebf93def5342ef8e",
@@ -710,6 +722,20 @@
       ],
       "handled_as": "提交返回 409 source_revoked；作业落点照旧",
       "resolution": "determined"
+    },
+    {
+      "id": "n6-q19",
+      "anchors": [
+        "plan2:AM-29"
+      ],
+      "question": "vendor_default_v1 的请求体与采样摘要的写法未写明",
+      "readings": [
+        "请求体带默认温度",
+        "请求体不带 temperature"
+      ],
+      "handled_as": "请求体不带 temperature；采样摘要写明档名；temperature_zero_v1 的写法与摘要不变",
+      "resolution": "ruled",
+      "scope": "extra"
     }
   ]
 }

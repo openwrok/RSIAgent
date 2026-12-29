@@ -459,6 +459,11 @@ name = "rsia.memory_policy_patch.v1"
 reason = "compile-time input held in memory; never stored and not part of any record"
 anchor = "plan2:AM-48"
 
+[[not_a_format_added]]
+name = "rsia.host_capability_surface.v1"
+reason = "the digest input of the host capability surface projection; never stored"
+anchor = "plan2:AM-41"
+
 [[format]]
 schema = "rsia.release_candidate.v3"
 kind = "artifact"
@@ -535,11 +540,36 @@ pattern = 'rsia\.registered_formal_host\.v3|\bHOST_SCHEMA_V3\b|\bRegisteredForma
 
 [[format]]
 schema = "rsia.host_certification.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
 capacity = ""
 cleanup = "keep_metadata"
 occurrence_time = ""
+[format.named_only]
+reason = "the record type and its admission checks exist; nothing writes or reads a stored record"
+anchor = "plan2:AM-41"
+pattern = 'rsia\.host_certification\.v1|\bHOST_CERTIFICATION_SCHEMA\b|\bHostCertificationV1\b'
+[format.named_only.sites]
+"crates/evo-engine/src/host_certification.rs::const HOST_CERTIFICATION_SCHEMA" = 1
+"crates/evo-engine/src/host_certification.rs::digests" = 1
+"crates/evo-engine/src/host_certification.rs::exact_version" = 1
+"crates/evo-engine/src/host_certification.rs::first_hand_terms" = 1
+"crates/evo-engine/src/host_certification.rs::host_keys" = 1
+"crates/evo-engine/src/host_certification.rs::impl HostCertificationV1" = 1
+"crates/evo-engine/src/host_certification.rs::manifest_digest" = 1
+"crates/evo-engine/src/host_certification.rs::next_certification_id" = 1
+"crates/evo-engine/src/host_certification.rs::ninety_days" = 1
+"crates/evo-engine/src/host_certification.rs::parse" = 1
+"crates/evo-engine/src/host_certification.rs::renews_same_minor" = 1
+"crates/evo-engine/src/host_certification.rs::same_surface_and_terms" = 1
+"crates/evo-engine/src/host_certification.rs::select_certification" = 2
+"crates/evo-engine/src/host_certification.rs::struct CertificationInput" = 1
+"crates/evo-engine/src/host_certification.rs::struct HostCertificationV1" = 1
+"crates/evo-engine/src/host_certification.rs::struct PriorCertification" = 1
+"crates/evo-engine/src/host_certification.rs::surface_digest" = 1
+"crates/evo-engine/src/host_certification.rs::top" = 1
+"crates/evo-engine/src/host_certification.rs::within_grace" = 1
+"crates/evo-engine/src/host_certification.rs::within_validity" = 1
 
 [[format]]
 schema = "rsia.service_run_archive.v1"
