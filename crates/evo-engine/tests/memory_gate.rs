@@ -146,7 +146,7 @@ fn other_commands_pass_including_a_later_read_only_stage() {
 #[test]
 fn a_command_without_a_program_or_nested_too_deep_is_refused() {
     let mut command = String::from("make");
-    for _ in 0..6 {
+    for _ in 0..10 {
         command = format!(
             "sh -c {}",
             command.replace('\\', "\\\\").replace(' ', "\\ ")
@@ -316,7 +316,7 @@ fn the_string_env_splits_is_judged_as_a_command_line() {
         "env -S '${A} x'",
         "env -S",
         "env -S ''",
-        "env -S -i -S -i -S -i -S -i -S -i make",
+        "env -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S -i make",
     ] {
         assert!(!passes(command), "{command:?}");
     }
@@ -672,7 +672,6 @@ fn a_here_document_of_another_command_is_read_as_commands() {
 #[test]
 fn a_very_long_command_line_is_judged_in_near_linear_time() {
     let fill = |unit: &str| unit.repeat((2 << 20) / unit.len());
-    let start = std::time::Instant::now();
     for command in [
         fill("cat>f<<A\n"),
         format!("{}\n{}", fill("cat>f<<A "), fill("A\n")),
@@ -685,7 +684,81 @@ fn a_very_long_command_line_is_judged_in_near_linear_time() {
         format!("env -S {}", fill("-S ")),
         format!("{} make", fill("sh -c ")),
     ] {
-        exec(&command);
+        bounded(&command);
     }
-    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}
+
+/// `unit` repeated to 2 MiB, inside four layers of `bash -c "…"` with `tail`.
+fn layered(unit: &str, tail: &str) -> String {
+    let mut command = unit.repeat((2 << 20) / unit.len());
+    for _ in 0..4 {
+        let inner = command.replace('\\', "\\\\").replace('"', "\\\"");
+        command = format!("bash -c \"{inner}\" {tail}");
+    }
+    command
+}
+
+const UNITS: [&str; 4] = ["a ", "a;", "a&>f;", "a&>f; "];
+
+/// One command is read at most four times over, whatever it nests.
+fn bounded(command: &str) -> Gated {
+    let got = exec(command);
+    let limit = 4 * command.len() as u64 + 1024;
+    assert!(got.bytes_read <= limit, "{} > {limit}", got.bytes_read);
+    got
+}
+
+#[test]
+fn nested_shells_are_read_within_the_budget() {
+    for unit in UNITS {
+        assert!(
+            bounded(&layered(unit, "<<E &>x"))
+                .passed_event_indexes
+                .is_empty()
+        );
+        let got = bounded(&layered(unit, "&>x"));
+        assert!(got.passed_event_indexes.is_empty(), "{unit:?}");
+        assert_eq!(got.limited_event_indexes, [1], "{unit:?}");
+    }
+}
+
+/// `make` inside `layers` of `sh -c "…"`.
+fn nested(layers: usize) -> String {
+    let mut command = String::from("make");
+    for _ in 0..layers {
+        let inner = command.replace('\\', "\\\\").replace('"', "\\\"");
+        command = format!("sh -c \"{inner}\"");
+    }
+    command
+}
+
+#[test]
+fn an_ordinary_nested_command_stays_within_the_limits() {
+    for command in [
+        nested(8),
+        "bash -c \"sh -c 'zsh -c \\\"dash -c make\\\"' &> log\"".into(),
+        "env -S 'sh -c' 'bash -c \"make; make check\"' && make &> log".into(),
+    ] {
+        let got = exec(&command);
+        assert_eq!(got.passed_event_indexes, [1], "{command:?}");
+        assert!(got.limited_event_indexes.is_empty(), "{command:?}");
+    }
+}
+
+#[test]
+fn a_limit_that_is_met_is_told() {
+    let got = exec(&nested(9));
+    assert!(got.passed_event_indexes.is_empty());
+    assert_eq!(got.limited_event_indexes, [1]);
+    // Refused for its program: no limit was met.
+    assert!(exec("sh -c 'cat x'").limited_event_indexes.is_empty());
+}
+
+#[test]
+fn the_reading_of_a_flat_command_is_counted() {
+    for unit in ["cat>f;", ";", "`", "a&>f;", "sudo -", "cat <<<a;"] {
+        bounded(&unit.repeat((2 << 20) / unit.len()));
+    }
+    bounded(&format!("env -S {}", "-S ".repeat(1 << 19)));
+    bounded(&format!("{} make", "sh -c ".repeat(1 << 18)));
 }

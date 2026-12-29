@@ -12,13 +12,33 @@ const READ_ONLY: [&str; 10] = [
 ];
 const READ_ONLY_GIT: [&str; 3] = ["log", "show", "diff"];
 /// How deep `sh -c` and `env -S` may nest before the command is refused.
-const SHELL_DEPTH: usize = 4;
+const SHELL_DEPTH: usize = 8;
+/// What may be read to judge one command: this many times its length, plus the
+/// spare, shared by every nested command line and both readings.
+const BUDGET_FACTOR: usize = 4;
+const BUDGET_SPARE: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gated {
     /// `event_index` of each event that passed, ascending.
     pub passed_event_indexes: Vec<u64>,
     pub gap_reasons: Vec<String>,
+    /// Results refused because judging the command met the depth or the budget.
+    pub limited_event_indexes: Vec<u64>,
+    /// Bytes of command lines read, nested ones included.
+    pub bytes_read: u64,
+}
+
+struct Budget {
+    left: usize,
+    read: u64,
+    exceeded: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Reading {
+    verbatim: bool,
+    limited: bool,
 }
 
 pub fn gate(events: &[TraceEvent]) -> Gated {
@@ -26,10 +46,12 @@ pub fn gate(events: &[TraceEvent]) -> Gated {
     ordered.sort_by_key(|event| event.event_index);
     // The latest call of each id seen so far, and whether its command reads
     // verbatim: judged once, however many results it has.
-    let mut calls: BTreeMap<&str, (&TraceEvent, OnceCell<bool>)> = BTreeMap::new();
+    let mut calls: BTreeMap<&str, (&TraceEvent, OnceCell<Reading>)> = BTreeMap::new();
     let mut out = Gated {
         passed_event_indexes: Vec::new(),
         gap_reasons: Vec::new(),
+        limited_event_indexes: Vec::new(),
+        bytes_read: 0,
     };
     for event in ordered {
         let edit_or_exec = matches!(event.tool_class, Some(ToolClass::Exec | ToolClass::Edit));
@@ -54,7 +76,9 @@ pub fn gate(events: &[TraceEvent]) -> Gated {
                             .push(format!("orphan_tool_result:{}", event.event_index));
                         false
                     }
-                    Some((call, verbatim)) => edit_or_exec && result_passes(event, call, verbatim),
+                    Some((call, verbatim)) => {
+                        edit_or_exec && result_passes(event, call, verbatim, &mut out)
+                    }
                 }
             }
         };
@@ -65,18 +89,46 @@ pub fn gate(events: &[TraceEvent]) -> Gated {
     out
 }
 
-fn result_passes(result: &TraceEvent, call: &TraceEvent, verbatim: &OnceCell<bool>) -> bool {
+fn result_passes(
+    result: &TraceEvent,
+    call: &TraceEvent,
+    of_call: &OnceCell<Reading>,
+    out: &mut Gated,
+) -> bool {
     let exec = |event: &TraceEvent| event.tool_class == Some(ToolClass::Exec);
     if !exec(result) && !exec(call) {
         return true;
     }
     // An exec whose program is unknown cannot be shown to be outside the list.
-    let of_call = |command| *verbatim.get_or_init(|| reads_verbatim(command, 0));
-    (call.command.is_some() || result.command.is_some())
-        && !call.command.as_deref().is_some_and(of_call)
-        && !(result.command.as_deref()).is_some_and(|command| reads_verbatim(command, 0))
-        && result.outcome.is_some()
-        && !only_questions(result.content.as_deref().unwrap_or(""))
+    if call.command.is_none() && result.command.is_none() {
+        return false;
+    }
+    let mut read = |command: &str| {
+        let mut budget = Budget {
+            left: BUDGET_FACTOR * command.len() + BUDGET_SPARE,
+            read: 0,
+            exceeded: false,
+        };
+        let verbatim = unread(command, 0, &mut budget).is_none();
+        out.bytes_read += budget.read;
+        Reading {
+            verbatim,
+            limited: budget.exceeded,
+        }
+    };
+    let call = (call.command.as_deref()).map(|command| *of_call.get_or_init(|| read(command)));
+    let refused = call.filter(|reading| reading.verbatim).or_else(|| {
+        (result.command.as_deref())
+            .map(read)
+            .filter(|reading| reading.verbatim)
+    });
+    if let Some(reading) = refused {
+        if reading.limited {
+            out.limited_event_indexes.push(result.event_index);
+        }
+        return false;
+    }
+    result.outcome.is_some() && !only_questions(result.content.as_deref().unwrap_or(""))
 }
 
 fn only_questions(content: &str) -> bool {
@@ -85,23 +137,25 @@ fn only_questions(content: &str) -> bool {
     lines.next().is_some_and(asks) && lines.all(asks)
 }
 
-/// Whether a command line runs a read-only program, so that its output is refused
-/// whole. Each command between `;`, `&`, `&&`, `||`, newlines, backticks and
-/// parentheses is judged by the first stage of its pipeline; `sudo`, `env`,
-/// `time`, `nohup` and `sh -c` are looked through. A read-only program other than
-/// `curl` and `wget` does not count when its command has no pipe and sends stdout
-/// to an ordinary file by `>`, `>>` or `1>`, and nowhere else. An unclosed quote, no
-/// command at all or a here-document whose end is in doubt counts as read-only.
-fn reads_verbatim(command: &str, depth: usize) -> bool {
-    let reads = |line: &str| {
-        parse(line, depth).is_none_or(|commands| {
-            let read_only = |command| judge(command, depth) == Verdict::ReadOnly;
-            commands.is_empty() || commands.iter().any(read_only)
-        })
-    };
+/// The commands of a command line that runs no read-only program. `None` when
+/// it runs one, so that its output is refused whole. Each command between `;`,
+/// `&`, `&&`, `||`, newlines, backticks and parentheses is judged by the first
+/// stage of its pipeline; `sudo`, `env`, `time`, `nohup` and `sh -c` are looked
+/// through. A read-only program other than `curl` and `wget` does not count when
+/// its command has no pipe and sends stdout to an ordinary file by `>`, `>>` or
+/// `1>`, and nowhere else. An unclosed quote, no command at all, a
+/// here-document whose end is in doubt or a limit that is met counts as
+/// read-only.
+fn unread(command: &str, depth: usize, budget: &mut Budget) -> Option<Vec<Command>> {
+    let mut reading =
+        |line: &str| parse(line, depth, budget).filter(|commands| !commands.is_empty());
+    let commands = reading(command)?;
     // A POSIX shell takes `a &> f` for `a &` and then `> f`. Which shell runs the
     // line is not known, so both readings must pass.
-    reads(command) || command.contains("&>") && reads(&command.replace("&>", "& >"))
+    if command.contains("&>") {
+        reading(&command.replace("&>", "& >"))?;
+    }
+    Some(commands)
 }
 
 #[derive(Default)]
@@ -144,7 +198,7 @@ fn is_ordinary_file(target: &str) -> bool {
 }
 
 /// The verdict on one command.
-fn judge(command: &Command, mut depth: usize) -> Verdict {
+fn judge(command: &Command, mut depth: usize, budget: &mut Budget) -> Verdict {
     let listed = || {
         // An argument such as `-o /dev/stderr` writes past the redirection.
         let past = (command.words.iter()).any(|w| w.contains('/') && is_device(w));
@@ -178,14 +232,17 @@ fn judge(command: &Command, mut depth: usize) -> Verdict {
                 let Some(line) = value else {
                     return Verdict::ReadOnly;
                 };
-                if line.contains(['\\', '$'])
-                    || depth >= SHELL_DEPTH
-                    || reads_verbatim(&line, depth + 1)
-                {
+                if line.contains(['\\', '$']) {
+                    return Verdict::ReadOnly;
+                }
+                if depth >= SHELL_DEPTH {
+                    budget.exceeded = true;
                     return Verdict::ReadOnly;
                 }
                 depth += 1;
-                let split = parse(&line, depth).unwrap_or_default();
+                let Some(split) = unread(&line, depth, budget) else {
+                    return Verdict::ReadOnly;
+                };
                 for word in split.into_iter().flat_map(|c| c.words).rev() {
                     words.push_front(word);
                 }
@@ -202,7 +259,8 @@ fn judge(command: &Command, mut depth: usize) -> Verdict {
                 // A redirection of the shell's own does not cover what its
                 // command line sends elsewhere, so it is never `ToFile`.
                 let reads = shell_script(words).is_some_and(|script| {
-                    depth >= SHELL_DEPTH || reads_verbatim(&script, depth + 1)
+                    budget.exceeded |= depth >= SHELL_DEPTH;
+                    depth >= SHELL_DEPTH || unread(&script, depth + 1, budget).is_none()
                 });
                 return if reads {
                     Verdict::ReadOnly
@@ -413,10 +471,15 @@ impl Parser {
         }
     }
 
-    fn end_command(&mut self) {
+    /// `None` when the command reads verbatim.
+    fn end_command(&mut self, budget: &mut Budget) -> Option<()> {
         let command = std::mem::take(&mut self.command);
         if !command.words.is_empty() || command.redirected && !self.piped {
-            if self.own < self.opened.len() && judge(&command, self.depth) == Verdict::ToFile {
+            let verdict = judge(&command, self.depth, budget);
+            if verdict == Verdict::ReadOnly {
+                return None;
+            }
+            if verdict == Verdict::ToFile {
                 for document in &mut self.opened[self.own..] {
                     document.accepted = true;
                 }
@@ -425,6 +488,7 @@ impl Parser {
         }
         self.own = self.opened.len();
         self.piped = false;
+        Some(())
     }
 
     /// Takes the bodies that follow a line. `None` when one has to be skipped
@@ -483,9 +547,15 @@ fn skip_body(chars: &mut Peekable<Chars>, document: &HereDocument) -> Option<()>
     (!(substitutes && escapes)).then_some(())
 }
 
-/// The commands of a command line. `None` when a quote is left open or the end of
-/// a here-document is in doubt.
-fn parse(command: &str, depth: usize) -> Option<Vec<Command>> {
+/// The commands of a command line. `None` when one reads verbatim, a quote is
+/// left open, the end of a here-document is in doubt or the budget is spent.
+fn parse(command: &str, depth: usize, budget: &mut Budget) -> Option<Vec<Command>> {
+    let Some(left) = budget.left.checked_sub(command.len()) else {
+        budget.exceeded = true;
+        return None;
+    };
+    budget.left = left;
+    budget.read += command.len() as u64;
     let mut parser = Parser {
         depth,
         // A carriage return is part of a word to a shell, not a blank.
@@ -632,7 +702,7 @@ fn parse(command: &str, depth: usize) -> Option<Vec<Command>> {
                 if c == Some('(') || c == Some('`') && !parser.backtick {
                     parser.command.stdout = Stdout::Elsewhere;
                 }
-                parser.end_command();
+                parser.end_command(budget)?;
                 match c {
                     Some('(') => parser.parens += 1,
                     Some(')') => parser.parens = parser.parens.saturating_sub(1),
