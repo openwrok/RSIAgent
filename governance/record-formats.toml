@@ -991,6 +991,8 @@ pattern = '''ResolvedBundleV3\b|AuthenticatedBundleRecordV3\b|BUNDLE_COMPILER_VE
 "crates/evo-storage/src/projection.rs::const CANDIDATE_V2" = 1
 "crates/evo-storage/src/projection.rs::parts" = 1
 "crates/evo-storage/src/projection.rs::top" = 1
+"crates/evo-storage/src/upgrade_scan.rs::const AUTHENTICATED_BUNDLE_V3_SCHEMA" = 1
+"crates/evo-storage/src/upgrade_scan.rs::const RELEASE_CANDIDATE_V2_SCHEMA" = 1
 
 # Counts of registered names written into the catalog and its tests (plan2:D-90).
 [[inventory]]
