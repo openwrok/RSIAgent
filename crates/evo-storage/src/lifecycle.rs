@@ -4367,6 +4367,11 @@ async fn cleanup_node_content(
         ("artifact", SERVICE_RUN_ARCHIVE_SCHEMA, _) => {
             service_run_archive_body(&value).is_some_and(|run| run.id == node.id)
         }
+        (
+            "artifact",
+            "rsia.registered_formal_host.v3" | "rsia.formal_principal_set_observation.v2",
+            _,
+        ) => true,
         _ => false,
     };
     let redact = match schema {

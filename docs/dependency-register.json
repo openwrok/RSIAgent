@@ -731,6 +731,18 @@
           "default_features": true,
           "features": [],
           "kind": "regular",
+          "manifest": "apps/rsia-bench/Cargo.toml",
+          "target": null,
+          "workspace_declaration": "1"
+        },
+        {
+          "alias": "serde_json",
+          "declaration": {
+            "workspace": true
+          },
+          "default_features": true,
+          "features": [],
+          "kind": "regular",
           "manifest": "apps/rsia/Cargo.toml",
           "target": null,
           "workspace_declaration": "1"
@@ -959,6 +971,18 @@
           },
           "default_features": true,
           "features": [],
+          "kind": "regular",
+          "manifest": "apps/rsia-bench/Cargo.toml",
+          "target": null,
+          "workspace_declaration": "3"
+        },
+        {
+          "alias": "tempfile",
+          "declaration": {
+            "workspace": true
+          },
+          "default_features": true,
+          "features": [],
           "kind": "dev",
           "manifest": "crates/evo-bridge/Cargo.toml",
           "target": null,
@@ -1046,6 +1070,25 @@
       "alternative": "Use bounded std threads/channels plus reviewed I/O adapters after a separate behavior audit.",
       "checksum": "202caea871b69668250d242070849eb495be178ed697a3e98aebce5bc81a0bed",
       "consumers": [
+        {
+          "alias": "tokio",
+          "declaration": {
+            "workspace": true
+          },
+          "default_features": true,
+          "features": [
+            "full"
+          ],
+          "kind": "regular",
+          "manifest": "apps/rsia-bench/Cargo.toml",
+          "target": null,
+          "workspace_declaration": {
+            "features": [
+              "full"
+            ],
+            "version": "1"
+          }
+        },
         {
           "alias": "tokio",
           "declaration": {
@@ -1498,17 +1541,17 @@
     }
   ],
   "inputs": {
-    "cargo_lock_sha256": "e3e1bc462380663b81eda8a733e1a89e808b4d2f245632f188f6188671fe7f27",
+    "cargo_lock_sha256": "768a1711bcceb306a1d28bea60f77b781a94dd61fa3c9e64852dc31abc85c458",
     "manifests": {
       "Cargo.toml": "8f8ad1fafb93be0a211f1ee74a2e2fbec674dbbf4f1de3b89d3432dfcc4fd063",
-      "apps/rsia-bench/Cargo.toml": "0f0ff9fc6c7f04520412f21621f518e9fe1a2826c076c91a04800e1d35a8124d",
+      "apps/rsia-bench/Cargo.toml": "cdbe6d5a83c9db70671cf446f65779cb400792900aeb9a04415e3bdafe8c4196",
       "apps/rsia/Cargo.toml": "709d1d9fdd4355b78f61428ee05aa9c154e2ee1549e297fe186dc96a9d9a5912",
       "crates/evo-bridge/Cargo.toml": "86fa8a96f293d7f5a265a6567e600fff8db87203b0150915f3267b2ba4fad775",
       "crates/evo-core/Cargo.toml": "8590eff19bfdfb84533c5ba625f6878cbea53658ebcac06f78a6370ca6890dbd",
       "crates/evo-engine/Cargo.toml": "7173dd2707a8326e0cd3149250bdde1e78108fa45ed9e2f57ecd5d771abf56c2",
       "crates/evo-http/Cargo.toml": "d75104c7dc6eb959f820df2c40e5d470166fe003fc2d4cdd3086bf90f463dc68",
       "crates/evo-mcp-schema/Cargo.toml": "3d410d4f3b0a2c01fa65f3cb5172de9f83612ff3d4a0e78e90588b2fdcc08821",
-      "crates/evo-mcp/Cargo.toml": "733aa65f247ea23431aa5da8accf0f7cd02144d4dd3be7d5282b0caf9614d0bf",
+      "crates/evo-mcp/Cargo.toml": "c2b9950af91ececea3a9ccdc5f051c2308552f7cdc208f5f192a7ed9a7c4c680",
       "crates/evo-storage/Cargo.toml": "40d39fdfa37b24990e2f2a21b872ae19b19c9e1fc0d2651dbe97ba26a44dee7d",
       "crates/rsia-checkpoint/Cargo.toml": "81af9cafeb6d0b521821b3b33d6d9d9e2800c72125b198f8f40fe10cbdf6357a"
     }
@@ -1535,6 +1578,18 @@
     },
     {
       "consumers": [
+        {
+          "alias": "evo-core",
+          "declaration": {
+            "path": "../../crates/evo-core"
+          },
+          "default_features": true,
+          "features": [],
+          "kind": "regular",
+          "manifest": "apps/rsia-bench/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
+        },
         {
           "alias": "evo-core",
           "declaration": {
@@ -1730,6 +1785,18 @@
           "manifest": "crates/evo-bridge/Cargo.toml",
           "target": null,
           "workspace_declaration": null
+        },
+        {
+          "alias": "evo-mcp-schema",
+          "declaration": {
+            "path": "../evo-mcp-schema"
+          },
+          "default_features": true,
+          "features": [],
+          "kind": "regular",
+          "manifest": "crates/evo-mcp/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
         }
       ],
       "name": "evo-mcp-schema",
@@ -1738,6 +1805,18 @@
     },
     {
       "consumers": [
+        {
+          "alias": "evo-storage",
+          "declaration": {
+            "path": "../../crates/evo-storage"
+          },
+          "default_features": true,
+          "features": [],
+          "kind": "regular",
+          "manifest": "apps/rsia-bench/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
+        },
         {
           "alias": "evo-storage",
           "declaration": {
@@ -1809,7 +1888,7 @@
       "version": "0.2.0"
     }
   ],
-  "inventory_sha256": "6fe1ed39a87b18e5eaaf65a2bbcea9117ac2d8dc5ffd4b29ca1f08aa0328471e",
+  "inventory_sha256": "9f0a20322599f7afd4dcb6ab2f17251ead71b3de4d8ec6ce41efc80322e58742",
   "legacy_license_exceptions": {
     "Apache-2.0/MIT": [
       {
