@@ -840,17 +840,16 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::bind_control_principals" = 1
 "crates/evo-engine/src/formal_authority.rs::bind_release_principal" = 1
 "crates/evo-engine/src/formal_authority.rs::bootstrap_complete" = 10
+"crates/evo-engine/src/formal_authority.rs::build_independent_grade_capture" = 29
 "crates/evo-engine/src/formal_authority.rs::capture_episode_cost" = 2
-"crates/evo-engine/src/formal_authority.rs::capture_independent_grade" = 12
-"crates/evo-engine/src/formal_authority.rs::check_provider_source_scope" = 5
-"crates/evo-engine/src/formal_authority.rs::complete_authority_material_in_session" = 5
+"crates/evo-engine/src/formal_authority.rs::check_provider_source_scope" = 7
+"crates/evo-engine/src/formal_authority.rs::complete_authority_material_in_session" = 6
 "crates/evo-engine/src/formal_authority.rs::credential_binding_digest_v2" = 1
 "crates/evo-engine/src/formal_authority.rs::execute" = 5
 "crates/evo-engine/src/formal_authority.rs::from_original" = 6
-"crates/evo-engine/src/formal_authority.rs::issue_complete_authority_in_session" = 2
 "crates/evo-engine/src/formal_authority.rs::new" = 3
 "crates/evo-engine/src/formal_authority.rs::persist_principal_action" = 3
-"crates/evo-engine/src/formal_authority.rs::preflight_current_candidate_principal" = 3
+"crates/evo-engine/src/formal_authority.rs::preflight_current_candidate_principal" = 9
 "crates/evo-engine/src/formal_authority.rs::principal" = 1
 "crates/evo-engine/src/formal_authority.rs::principal_set" = 4
 "crates/evo-engine/src/formal_authority.rs::process_principal" = 4
@@ -874,6 +873,8 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::validate_pairing" = 3
 "crates/evo-engine/src/formal_authority.rs::validate_serving_host" = 1
 "crates/evo-engine/src/formal_authority.rs::validate_shape" = 1
+"crates/evo-engine/src/formal_authority.rs::verify_issue_authority_principal_and_pids" = 3
+"crates/evo-engine/src/formal_authority.rs::verify_per_target_grader_pid_independence" = 4
 
 # Code that lists which kinds of source can be revoked (plan2:D-90).
 [[inventory]]
