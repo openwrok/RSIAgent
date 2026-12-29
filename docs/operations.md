@@ -64,13 +64,17 @@ whose draft has changed refuses it too. Only `rsia serve` warns about this, on s
 
 Stop `rsia serve` with SIGTERM or Ctrl-C. It takes no new connections, finishes the
 requests it has begun, and exits with code 0. There is no time limit of its own: a client
-that has sent only part of a request body and then stays silent keeps the process waiting
-until that client disconnects. Whoever stops the service has to set the limit:
+that has sent only part of a request (its headers or its body) and then stays silent keeps
+the process waiting until that client disconnects. Code 0 says that the requests are
+finished, not that every background management job is; the next start takes up what is left.
+Whoever stops the service has to set the limit:
 
 1. Send SIGTERM and wait up to 30 seconds.
 2. If the process is still there, send SIGKILL.
 3. After a SIGKILL, `rsia.sqlite3-wal` still holds the latest data. Do not delete it. Start
-   the service once on the same data directory and stop it normally; the file is then gone.
+   the service once on the same data directory, with the same version of the program, wait
+   until `GET /v1/health` answers, and stop it normally; the file is then gone. A signal sent
+   before the service answers can end it at once and leave the file there.
 
 Before a copy of the data directory or an upgrade, the last stop must have been a normal
 one: exit code 0, and no `rsia.sqlite3-wal`, or an empty one.

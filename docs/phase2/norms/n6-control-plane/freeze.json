@@ -360,7 +360,7 @@
     {
       "id": "n6-output-contract-text",
       "path": "vectors/output-contract.json",
-      "sha256": "df25f1e962c4b8896f9b6a37f62262ff2ddcea2c511222268270331bdff75099",
+      "sha256": "c0c67b7cad071599de4201fc817a6ebf1e27b1ff6aa25e8869a132bc7ce57fa3",
       "anchors": [
         "plan2:D-97",
         "plan2:RV-36",
@@ -647,8 +647,8 @@
         "实现时写成常量",
         "冻结包给出"
       ],
-      "handled_as": "不收",
-      "resolution": "not_frozen"
+      "handled_as": "实现已给出常量，按其字节收入 vectors/output-contract.json",
+      "resolution": "determined"
     },
     {
       "id": "n6-q13",

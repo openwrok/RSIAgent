@@ -1,5 +1,5 @@
 {
-  "note": "text 逐字节为第 5 条系统消息的内容，末尾没有换行；改动任何一个字节都要改常量名",
+  "note": "text 逐字节为请求第 5 段（三条系统消息里的最后一条）的内容，末尾没有换行；改动任何一个字节都要改常量名",
   "constant": "OUTPUT_CONTRACT_V1",
   "message_label": "output-contract",
   "role": "system",
