@@ -189,6 +189,27 @@ impl HealthControl {
     }
 }
 
+/// Expected build and migration identity reported by `GET /v1/health` and
+/// `GET /v2/health`, exported so `apps/rsia` can pass it into `evo-bridge`
+/// without `evo-bridge` depending on `evo-storage` (plan2:RV-88, plan2:MT-16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedHealthIdentity {
+    pub version: String,
+    pub git_sha: String,
+    pub schema_digests: BTreeMap<String, String>,
+}
+
+/// Returns the build version, Git SHA, and migration schema digests used by
+/// `GET /v1/health` and `GET /v2/health` (plan2:RV-88).
+#[must_use]
+pub fn expected_health_identity() -> ExpectedHealthIdentity {
+    ExpectedHealthIdentity {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        git_sha: env!("RSIA_BUILD_GIT_SHA").to_string(),
+        schema_digests: evo_storage::schema_digests(),
+    }
+}
+
 /// Authenticated `GET /v1/health` response payload (plan2:D-78).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -486,10 +507,11 @@ async fn health_v1(
         capabilities.insert("probe_compose".to_string());
     }
 
+    let identity = expected_health_identity();
     Ok(HealthResponseV1 {
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        git_sha: env!("RSIA_BUILD_GIT_SHA").to_string(),
-        schema_digests: evo_storage::schema_digests(),
+        version: identity.version,
+        git_sha: identity.git_sha,
+        schema_digests: identity.schema_digests,
         guarantee_tier: GUARANTEE_TIER.to_string(),
         capability_level: state.prepare_config.capability_level,
         host_claims: HOST_CLAIMS.to_string(),
