@@ -1,0 +1,718 @@
+//! The storage pages of the memory cleanup job (plan2:A1-13, plan2:A1-17,
+//! plan2:AM-07, plan2:D-84).
+use evo_core::capacity::{CapacityLimits, MAX_MEMORY_DIFF_EVENTS};
+use evo_core::clock::Clock;
+use evo_core::{Context, Error, Role};
+use evo_storage::Store;
+use evo_storage::memory::banks::{
+    ArchiveBankRequest, ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind,
+};
+use evo_storage::memory::cleanup::{DeletedReceipt, MAX_CLEANUP_PAGE};
+use evo_storage::memory::error::MemoryError;
+use evo_storage::memory::ingest::{IngestCandidate, IngestInput};
+use evo_storage::sqlx::{self, Connection, SqliteConnection};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, UNIX_EPOCH};
+
+const NOW: i64 = 2_000_000_000_000;
+const DAY: i64 = 86_400_000;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    store: Store,
+    bank: String,
+    epoch: String,
+}
+
+fn admin(namespace: &str) -> Context {
+    Context::new(namespace, "admin", Role::Admin).unwrap()
+}
+
+fn host() -> Context {
+    Context::new("n", "host-1", Role::Host).unwrap()
+}
+
+async fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rsia.sqlite3");
+    let clock = Clock::injected(|| UNIX_EPOCH + Duration::from_millis(NOW as u64));
+    let store = Store::open_with_seams(&path, clock, CapacityLimits::default())
+        .await
+        .unwrap();
+    let mut session = store.session().await.unwrap();
+    let request = CreateBankRequest {
+        request_key: "create".into(),
+        repo_id: "repo".into(),
+        bank_label: "main".into(),
+        data_use: DataUse::Development,
+    };
+    let created = session
+        .create_memory_bank(&admin("n"), InstanceKind::PersistentDev, &request)
+        .await
+        .unwrap();
+    let configure = ConfigureBankRequest {
+        request_key: "on".into(),
+        bank_id: created.bank_id.clone(),
+        allow_host_scope_promotion: None,
+        extraction_enabled: Some(true),
+    };
+    session
+        .configure_memory_bank(&admin("n"), &configure)
+        .await
+        .unwrap();
+    let body = json!({"host_class": "claude"});
+    session
+        .put(&admin("n"), "artifact", "run1", "admin", &body)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    Fixture {
+        _dir: dir,
+        path,
+        store,
+        bank: created.bank_id,
+        epoch: created.bank_epoch_id,
+    }
+}
+
+async fn raw(f: &Fixture) -> SqliteConnection {
+    SqliteConnection::connect(&format!("sqlite://{}", f.path.display()))
+        .await
+        .unwrap()
+}
+
+async fn execute(f: &Fixture, sql: &str) {
+    let mut conn = raw(f).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+async fn texts(f: &Fixture, sql: &str) -> Vec<String> {
+    let mut conn = raw(f).await;
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_string()))
+        .fetch_all(&mut conn)
+        .await
+        .unwrap()
+}
+
+async fn count(f: &Fixture, from: &str) -> i64 {
+    let mut conn = raw(f).await;
+    let sql = format!("SELECT COUNT(*) FROM {from}");
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+}
+
+fn numbers(last: usize) -> String {
+    format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{last})")
+}
+
+fn digest() -> String {
+    "a".repeat(64)
+}
+
+/// Snapshots `{prefix}1..=count`, live for one day before their expiry.
+async fn snapshots(f: &Fixture, prefix: &str, count: usize, watermark: u64, expires: i64) {
+    let (bank, epoch, d) = (&f.bank, &f.epoch, digest());
+    let created = expires - DAY;
+    execute(f, &format!(
+        "{} INSERT INTO memory_snapshots(snapshot_id,bank_id,bank_epoch_id,freeze_request_id,allowed_scopes_json,read_watermark_seq,ns_revoke_seq,ns_revoke_digest,index_version,initial_lease_secs,request_digest,first_response_digest,created_at_ms,expires_at_ms) SELECT '{prefix}'||i,'{bank}','{epoch}','{prefix}'||i,'[\"project\"]',{watermark},0,'x','v',60,'{d}','{d}',{created},{expires} FROM n",
+        numbers(count)
+    ))
+    .await;
+}
+
+/// A receipt with the given `(role, rank, record_id)` items.
+async fn receipt(f: &Fixture, id: &str, recorded: i64, items: &[(&str, u32, &str)]) {
+    let (bank, epoch, d) = (&f.bank, &f.epoch, digest());
+    let delivered = items.iter().filter(|item| item.0 == "delivered").count();
+    let offered = items.len().max(delivered);
+    let context = if delivered == 0 {
+        "NULL".into()
+    } else {
+        format!("'{d}'")
+    };
+    let mut sql = format!(
+        "INSERT INTO memory_recall_receipts(receipt_id,bank_id,bank_epoch_id,snapshot_id,actor,actor_host_class,request_key,request_payload_sha256,run_id,read_watermark_seq,ns_revoke_seq,ns_revoke_digest,memory_context_sha256,policy_digest,offered_count,delivered_count,recorded_at_ms) VALUES('{id}','{bank}','{epoch}','snap1','h','claude','{id}','{d}','run1',0,0,'x',{context},'p',{offered},{delivered},{recorded});"
+    );
+    for (role, rank, record) in items {
+        sql.push_str(&format!(
+            "INSERT INTO memory_recall_receipt_items(receipt_id,bank_id,role,rank,record_id) VALUES('{id}','{bank}','{role}',{rank},'{record}');"
+        ));
+    }
+    execute(f, &sql).await;
+}
+
+/// Active records `{prefix}1..=count` with their events and counters.
+async fn records(f: &Fixture, prefix: &str, count: usize, scope: &str, created: i64) {
+    let (bank, d) = (&f.bank, digest());
+    let session = if scope.starts_with("sess:") { count } else { 0 };
+    let n = numbers(count);
+    let base = format!("(SELECT current_seq FROM memory_banks WHERE bank_id='{bank}')");
+    execute(f, &format!(
+        "{n} INSERT INTO memory_records(record_id,bank_id,lineage_id,signal_sha256,scope_id,kind,state,narrative_summary,content_sha256,run_id,commit_seq,created_at_ms) SELECT '{prefix}'||i,'{bank}','{prefix}'||i,'{d}','{scope}','working_fact','active','s','{d}','run1',{base}+i,{created} FROM n;
+         {n} INSERT INTO memory_diff_events(bank_id,commit_seq,op,record_id,actor,payload_sha256,occurred_at_ms) SELECT '{bank}',{base}+i,'add','{prefix}'||i,'h','{d}',0 FROM n;
+         UPDATE memory_banks SET current_seq=current_seq+{count}, record_count=record_count+{count}, active_count=active_count+{count}, session_active_count=session_active_count+{session} WHERE bank_id='{bank}'"
+    ))
+    .await;
+}
+
+async fn ingest(f: &Fixture, ingest_id: &str, summary: &str) -> (String, String, Option<String>) {
+    let input = IngestInput {
+        bank_id: f.bank.clone(),
+        bank_epoch_id: f.epoch.clone(),
+        ingest_id: ingest_id.into(),
+        run_id: "run1".into(),
+        scope_id: "project".into(),
+        role_tag: "coder".into(),
+        payload_sha256: digest(),
+        actor_host: "host-1".into(),
+        actor_host_class: "claude".into(),
+        echo_spans_json: "[]".into(),
+        echo_spans_truncated: false,
+        redactions: BTreeMap::new(),
+        gap_reasons: Vec::new(),
+        candidates: vec![IngestCandidate {
+            signal_sha256: format!("{:064x}", 1),
+            narrative_summary: summary.into(),
+            own_details: None,
+        }],
+        code_round: None,
+    };
+    let mut session = f.store.session().await.unwrap();
+    let out = session.ingest_memory_trace(&host(), &input).await.unwrap();
+    session.commit().await.unwrap();
+    let record = out.records[0].clone();
+    (record.record_id, record.lineage_id, record.supersedes)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Snapshots,
+    Postings,
+    Receipts(u64),
+    Session(u64),
+    Idle(u64),
+}
+
+/// One page in its own transaction, committed after a refusal too.
+async fn page_as(
+    f: &Fixture,
+    who: &Context,
+    bank: &str,
+    step: Step,
+) -> Result<(u64, Vec<DeletedReceipt>), MemoryError> {
+    let mut session = f.store.session().await.unwrap();
+    let out = match step {
+        Step::Snapshots => session.cleanup_expired_snapshots(who, bank).await,
+        Step::Postings => session.cleanup_token_postings(who, bank).await,
+        Step::Session(days) => session.archive_session_memory(who, bank, days).await,
+        Step::Idle(days) => session.archive_idle_memory(who, bank, days).await,
+        Step::Receipts(days) => {
+            let out = session.cleanup_recall_receipts(who, bank, days).await;
+            let out = out.map(|receipts| (receipts.len() as u64, receipts));
+            session.commit().await.unwrap();
+            return out;
+        }
+    };
+    session.commit().await.unwrap();
+    out.map(|changed| (changed, Vec::new()))
+}
+
+async fn page(f: &Fixture, step: Step) -> u64 {
+    page_as(f, &admin("n"), &f.bank, step).await.unwrap().0
+}
+
+/// Pages until one changes nothing.
+async fn drain(f: &Fixture, step: Step) -> Vec<u64> {
+    let mut pages = Vec::new();
+    loop {
+        match page(f, step).await {
+            0 => return pages,
+            changed => pages.push(changed),
+        }
+    }
+}
+
+/// Everything a page could write.
+async fn state(f: &Fixture) -> Vec<String> {
+    let mut out = Vec::new();
+    for table in [
+        "memory_snapshots",
+        "memory_recall_receipts",
+        "memory_recall_receipt_items",
+        "memory_token_postings",
+        "memory_diff_events",
+    ] {
+        out.push(format!("{table}:{}", count(f, table).await));
+    }
+    out.extend(texts(f, "SELECT json_array(current_seq,record_count,active_count,session_active_count,updated_at_ms) FROM memory_banks").await);
+    out.extend(
+        texts(
+            f,
+            "SELECT json_array(record_id,state,ended_seq) FROM memory_records ORDER BY record_id",
+        )
+        .await,
+    );
+    out
+}
+
+async fn counters_match(f: &Fixture) {
+    let stored = texts(
+        f,
+        "SELECT json_array(current_seq,record_count,active_count,session_active_count) FROM memory_banks",
+    )
+    .await;
+    let counted = texts(
+        f,
+        "SELECT json_array(
+           (SELECT COUNT(*) FROM memory_diff_events),
+           (SELECT COUNT(*) FROM memory_records),
+           (SELECT COUNT(*) FROM memory_records WHERE state='active'),
+           (SELECT COUNT(*) FROM memory_records WHERE state='active' AND scope_id GLOB 'sess:*'))",
+    )
+    .await;
+    assert_eq!(stored, counted);
+    assert_eq!(
+        count(f, "memory_records WHERE ended_seq<=commit_seq").await,
+        0
+    );
+}
+
+async fn active_ids(f: &Fixture) -> Vec<String> {
+    texts(
+        f,
+        "SELECT record_id FROM memory_records WHERE state='active' ORDER BY record_id",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn ten_thousand_expired_snapshots_named_by_receipts_are_deleted_in_pages() {
+    let f = fixture().await;
+    snapshots(&f, "snap", 9_999, 0, NOW - 1).await;
+    snapshots(&f, "due", 1, 0, NOW).await;
+    snapshots(&f, "live", 1, 0, NOW + 1).await;
+    let (bank, epoch, d) = (&f.bank, &f.epoch, digest());
+    execute(&f, &format!(
+        "{} INSERT INTO memory_recall_receipts(receipt_id,bank_id,bank_epoch_id,snapshot_id,actor,actor_host_class,request_key,request_payload_sha256,run_id,read_watermark_seq,ns_revoke_seq,ns_revoke_digest,policy_digest,offered_count,delivered_count,recorded_at_ms) SELECT 'r'||i,'{bank}','{epoch}','snap'||i,'h','claude','r'||i,'{d}','run1',0,0,'x','p',0,0,{NOW} FROM n",
+        numbers(9_999)
+    ))
+    .await;
+
+    let pages = drain(&f, Step::Snapshots).await;
+    assert_eq!(pages, [MAX_CLEANUP_PAGE as u64; 20]);
+    assert_eq!(
+        texts(&f, "SELECT snapshot_id FROM memory_snapshots").await,
+        ["live1"]
+    );
+    assert_eq!(count(&f, "pragma_foreign_key_check").await, 0);
+    assert_eq!(count(&f, "memory_recall_receipts").await, 9_999);
+    // One event per page that changed something, none for the last page.
+    assert_eq!(
+        count(
+            &f,
+            "memory_diff_events WHERE op='cleanup' AND record_id IS NULL AND actor='admin'"
+        )
+        .await,
+        20
+    );
+    snapshots(&f, "new", 1, 0, NOW + DAY).await;
+    counters_match(&f).await;
+}
+
+#[tokio::test]
+async fn receipts_past_the_retention_are_deleted_with_their_items_and_returned() {
+    let f = fixture().await;
+    records(&f, "rec", 2, "project", NOW).await;
+    let items = [
+        ("offered", 2, "rec2"),
+        ("offered", 1, "rec1"),
+        ("delivered", 1, "rec1"),
+    ];
+    receipt(&f, "due", NOW - 30 * DAY, &items).await;
+    receipt(&f, "older", NOW - 31 * DAY, &[]).await;
+    receipt(&f, "ms", NOW - 30 * DAY + 1, &items).await;
+    receipt(&f, "day", NOW - 29 * DAY, &[]).await;
+
+    let before = state(&f).await;
+    for days in [0, 29] {
+        let error = page_as(&f, &admin("n"), &f.bank, Step::Receipts(days)).await;
+        assert!(matches!(error, Err(MemoryError::Store(Error::Invalid(_)))));
+    }
+    assert_eq!(page(&f, Step::Receipts(u64::MAX)).await, 0);
+    assert_eq!(state(&f).await, before);
+
+    let (changed, receipts) = page_as(&f, &admin("n"), &f.bank, Step::Receipts(30))
+        .await
+        .unwrap();
+    assert_eq!(changed, 2);
+    let out = serde_json::to_value(&receipts).unwrap();
+    assert_eq!(out[0]["receipt_id"], "older");
+    assert_eq!(out[0]["items"], json!([]));
+    assert_eq!(
+        out[1],
+        json!({"receipt_id": "due", "bank_id": f.bank, "bank_epoch_id": f.epoch,
+            "snapshot_id": "snap1", "actor": "h", "actor_host_class": "claude",
+            "source_ingress": null, "request_key": "due",
+            "request_payload_sha256": digest(), "run_id": "run1", "read_watermark_seq": 0,
+            "ns_revoke_seq": 0, "ns_revoke_digest": "x", "memory_context_sha256": digest(),
+            "policy_digest": "p", "offered_count": 3, "delivered_count": 1,
+            "attached_status": "not_claimed", "recorded_at_ms": NOW - 30 * DAY,
+            "items": [
+                {"role": "delivered", "rank": 1, "record_id": "rec1"},
+                {"role": "offered", "rank": 1, "record_id": "rec1"},
+                {"role": "offered", "rank": 2, "record_id": "rec2"}]})
+    );
+    assert_eq!(
+        texts(
+            &f,
+            "SELECT receipt_id FROM memory_recall_receipts ORDER BY receipt_id"
+        )
+        .await,
+        ["day", "ms"]
+    );
+    assert_eq!(count(&f, "memory_recall_receipt_items").await, 3);
+    assert_eq!(page(&f, Step::Receipts(30)).await, 0);
+    counters_match(&f).await;
+}
+
+#[tokio::test]
+async fn a_page_the_caller_drops_keeps_its_receipts() {
+    let f = fixture().await;
+    receipt(&f, "old", NOW - 31 * DAY, &[]).await;
+    let before = state(&f).await;
+    let mut session = f.store.session().await.unwrap();
+    let out = session
+        .cleanup_recall_receipts(&admin("n"), &f.bank, 30)
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    drop(session);
+    assert_eq!(state(&f).await, before);
+}
+
+#[tokio::test]
+async fn postings_stay_while_an_unexpired_snapshot_sees_their_record() {
+    let f = fixture().await;
+    let (old, ..) = ingest(&f, "i1", "first fact").await;
+    ingest(&f, "i2", "second fact").await;
+    let of = |id: &str| format!("memory_token_postings WHERE record_id='{id}'");
+    // The old version has commit_seq 1 and ended_seq 2.
+    snapshots(&f, "sees", 1, 1, NOW + 1).await;
+    snapshots(&f, "after", 1, 2, NOW + 1).await;
+    let all = count(&f, "memory_token_postings").await;
+    assert_eq!(page(&f, Step::Postings).await, 0);
+    assert_eq!(count(&f, "memory_token_postings").await, all);
+    assert_eq!(count(&f, "memory_diff_events WHERE op='cleanup'").await, 0);
+
+    execute(
+        &f,
+        &format!(
+            "UPDATE memory_snapshots SET expires_at_ms={NOW}, created_at_ms={NOW}-1 WHERE snapshot_id='sees1'"
+        ),
+    )
+    .await;
+    let old_rows = count(&f, &of(&old)).await;
+    assert!(old_rows > 0);
+    assert_eq!(page(&f, Step::Postings).await, old_rows as u64);
+    assert_eq!(count(&f, &of(&old)).await, 0);
+    assert_eq!(
+        count(&f, "memory_token_postings").await,
+        all - old_rows,
+        "the active record keeps its postings"
+    );
+    assert_eq!(page(&f, Step::Postings).await, 0);
+    assert_eq!(count(&f, "memory_diff_events WHERE op='cleanup'").await, 1);
+    counters_match(&f).await;
+}
+
+#[tokio::test]
+async fn session_records_are_archived_after_a_full_n_days_unless_human() {
+    let f = fixture().await;
+    records(&f, "due", 1, "sess:a", NOW - 7 * DAY).await;
+    records(&f, "short", 1, "sess:a", NOW - 6 * DAY).await;
+    records(&f, "ms", 1, "sess:b", NOW - 7 * DAY + 1).await;
+    records(&f, "human", 1, "sess:a", NOW - 70 * DAY).await;
+    records(&f, "shared", 1, "project", NOW - 70 * DAY).await;
+    records(&f, "upper", 1, "SESS:a", NOW - 70 * DAY).await;
+    execute(
+        &f,
+        "UPDATE memory_records SET origin='human' WHERE record_id='human1'",
+    )
+    .await;
+
+    let before = state(&f).await;
+    let error = page_as(&f, &admin("n"), &f.bank, Step::Session(0)).await;
+    assert!(matches!(error, Err(MemoryError::Store(Error::Invalid(_)))));
+    assert_eq!(page(&f, Step::Session(u64::MAX)).await, 0);
+    assert_eq!(state(&f).await, before);
+
+    assert_eq!(drain(&f, Step::Session(7)).await, [1]);
+    assert_eq!(
+        active_ids(&f).await,
+        ["human1", "ms1", "shared1", "short1", "upper1"]
+    );
+    assert_eq!(
+        texts(
+            &f,
+            "SELECT json_array(state,ended_seq) FROM memory_records WHERE record_id='due1'"
+        )
+        .await,
+        [json!(["archived", 7]).to_string()]
+    );
+    assert_eq!(
+        texts(&f, "SELECT json_array(commit_seq,record_id,actor) FROM memory_diff_events WHERE op='archive'").await,
+        [json!([7, "due1", "admin"]).to_string()]
+    );
+    counters_match(&f).await;
+}
+
+#[tokio::test]
+async fn idle_records_are_archived_unless_young_delivered_recently_or_human() {
+    let f = fixture().await;
+    let old = NOW - 100 * DAY;
+    records(&f, "due", 1, "project", NOW - 30 * DAY).await;
+    records(&f, "short", 1, "project", NOW - 29 * DAY).await;
+    records(&f, "recent", 1, "project", old).await;
+    records(&f, "long_ago", 1, "project", old).await;
+    records(&f, "offered", 1, "project", old).await;
+    records(&f, "human", 1, "project", old).await;
+    records(&f, "sessioned", 1, "sess:a", old).await;
+    execute(
+        &f,
+        "UPDATE memory_records SET origin='human' WHERE record_id='human1'",
+    )
+    .await;
+    receipt(&f, "a", NOW - 30 * DAY + 1, &[("delivered", 1, "recent1")]).await;
+    receipt(&f, "b", NOW - 30 * DAY, &[("delivered", 1, "long_ago1")]).await;
+    receipt(&f, "c", NOW, &[("offered", 1, "offered1")]).await;
+
+    let before = state(&f).await;
+    let error = page_as(&f, &admin("n"), &f.bank, Step::Idle(0)).await;
+    assert!(matches!(error, Err(MemoryError::Store(Error::Invalid(_)))));
+    assert_eq!(page(&f, Step::Idle(u64::MAX)).await, 0);
+    assert_eq!(state(&f).await, before);
+
+    assert_eq!(drain(&f, Step::Idle(30)).await, [3]);
+    assert_eq!(
+        active_ids(&f).await,
+        ["human1", "recent1", "sessioned1", "short1"]
+    );
+    counters_match(&f).await;
+}
+
+#[tokio::test]
+async fn an_archived_signal_is_written_again_as_a_new_version() {
+    let f = fixture().await;
+    let (old, lineage, _) = ingest(&f, "i1", "a fact").await;
+    execute(
+        &f,
+        &format!("UPDATE memory_records SET created_at_ms={}", NOW - 30 * DAY),
+    )
+    .await;
+    assert_eq!(page(&f, Step::Idle(30)).await, 1);
+    assert!(active_ids(&f).await.is_empty());
+
+    let (new, same_lineage, supersedes) = ingest(&f, "i2", "a fact").await;
+    assert_ne!(new, old);
+    assert_eq!(same_lineage, lineage);
+    assert_eq!(supersedes, None);
+    assert_eq!(active_ids(&f).await, [new]);
+    counters_match(&f).await;
+}
+
+#[tokio::test]
+async fn one_record_over_a_page_takes_two_pages() {
+    let f = fixture().await;
+    records(&f, "rec", MAX_CLEANUP_PAGE + 1, "sess:a", NOW - DAY).await;
+    assert_eq!(drain(&f, Step::Session(1)).await, [500, 1]);
+    counters_match(&f).await;
+    // Every record is now inactive, so its postings go too.
+    let bank = &f.bank;
+    execute(&f, &format!(
+        "INSERT INTO memory_token_postings(bank_id,token,record_id,term_freq,doc_len,tokenizer_version) SELECT bank_id,'t',record_id,1,1,'v' FROM memory_records WHERE bank_id='{bank}'"
+    ))
+    .await;
+    assert_eq!(drain(&f, Step::Postings).await, [500, 1]);
+    for i in 0..=MAX_CLEANUP_PAGE {
+        receipt(&f, &format!("r{i:03}"), NOW - 30 * DAY, &[]).await;
+    }
+    assert_eq!(drain(&f, Step::Receipts(30)).await, [500, 1]);
+    counters_match(&f).await;
+}
+
+#[tokio::test]
+async fn the_event_limit_stops_neither_cleanup_nor_archiving() {
+    let f = fixture().await;
+    records(&f, "s", 1, "sess:a", NOW - 40 * DAY).await;
+    records(&f, "p", 1, "project", NOW - 40 * DAY).await;
+    snapshots(&f, "old", 1, 0, NOW).await;
+    receipt(&f, "old", NOW - 30 * DAY, &[]).await;
+    execute(
+        &f,
+        &format!("UPDATE memory_banks SET current_seq={MAX_MEMORY_DIFF_EVENTS}"),
+    )
+    .await;
+    for step in [
+        Step::Snapshots,
+        Step::Receipts(30),
+        Step::Session(1),
+        Step::Idle(30),
+    ] {
+        assert_eq!(page(&f, step).await, 1, "{step:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_archived_bank_is_cleaned_but_its_records_are_not_archived() {
+    let f = fixture().await;
+    ingest(&f, "i1", "first fact").await;
+    ingest(&f, "i2", "second fact").await;
+    records(&f, "s", 1, "sess:a", NOW - 40 * DAY).await;
+    records(&f, "p", 1, "project", NOW - 40 * DAY).await;
+    snapshots(&f, "old", 1, 0, NOW).await;
+    receipt(&f, "old", NOW - 30 * DAY, &[]).await;
+    let mut session = f.store.session().await.unwrap();
+    let request = ArchiveBankRequest {
+        request_key: "archive".into(),
+        bank_id: f.bank.clone(),
+    };
+    session
+        .archive_memory_bank(&admin("n"), &request)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+
+    assert_eq!(page(&f, Step::Snapshots).await, 1);
+    assert_eq!(page(&f, Step::Receipts(30)).await, 1);
+    assert!(page(&f, Step::Postings).await > 0);
+    let before = state(&f).await;
+    for step in [Step::Session(1), Step::Idle(30)] {
+        match page_as(&f, &admin("n"), &f.bank, step).await {
+            Err(MemoryError::Refused(refusal)) => assert_eq!(refusal.code, "bank_archived"),
+            other => panic!("{step:?}: {other:?}"),
+        }
+    }
+    assert_eq!(state(&f).await, before);
+}
+
+#[tokio::test]
+async fn only_an_admin_of_the_bank_namespace_cleans_it() {
+    let f = fixture().await;
+    records(&f, "s", 1, "sess:a", NOW - 40 * DAY).await;
+    records(&f, "p", 1, "project", NOW - 40 * DAY).await;
+    snapshots(&f, "old", 1, 0, NOW).await;
+    receipt(&f, "old", NOW - 30 * DAY, &[]).await;
+    let before = state(&f).await;
+    for step in [
+        Step::Snapshots,
+        Step::Receipts(30),
+        Step::Postings,
+        Step::Session(1),
+        Step::Idle(30),
+    ] {
+        let other = page_as(&f, &admin("other"), &f.bank, step).await;
+        assert!(
+            matches!(other, Err(MemoryError::Store(Error::NotFound))),
+            "{step:?}: {other:?}"
+        );
+        let host = page_as(&f, &host(), &f.bank, step).await;
+        assert!(
+            matches!(host, Err(MemoryError::Store(Error::Forbidden))),
+            "{step:?}: {host:?}"
+        );
+    }
+    assert_eq!(state(&f).await, before);
+}
+
+/// The write lock must not be held while memory tables are counted.
+#[test]
+fn cleanup_storage_counts_no_table() {
+    let source = include_str!("../src/memory/cleanup.rs").to_uppercase();
+    assert!(!source.contains("COUNT("));
+}
+
+/// Prints the time of full pages, commit included, on a large bank.
+#[tokio::test]
+#[ignore = "timing probe"]
+async fn page_time_probe() {
+    const PAGES: usize = 20;
+    const RECORDS: usize = 100_000;
+    const RECEIPTS: usize = 20_000;
+    let f = fixture().await;
+    let (bank, d) = (f.bank.clone(), digest());
+    let old = NOW - 100 * DAY;
+    // The newest of the records are active; the rest are superseded.
+    records(&f, "gone", RECORDS, "project", old).await;
+    execute(&f, "UPDATE memory_records SET state='superseded', ended_seq=commit_seq+1; UPDATE memory_banks SET active_count=0").await;
+    records(&f, "sessioned", MAX_CLEANUP_PAGE * 2, "sess:a", old).await;
+    records(&f, "idle", MAX_CLEANUP_PAGE * 4, "project", old).await;
+    // Postings on the last superseded records, behind all the clean ones.
+    let first = RECORDS - MAX_CLEANUP_PAGE * PAGES / 40;
+    execute(&f, &format!(
+        "WITH RECURSIVE t(j) AS (SELECT 1 UNION ALL SELECT j+1 FROM t WHERE j<40) INSERT INTO memory_token_postings(bank_id,token,record_id,term_freq,doc_len,tokenizer_version) SELECT '{bank}','token'||j,record_id,1,40,'v' FROM memory_records,t WHERE commit_seq>{first} AND commit_seq<={RECORDS}"
+    ))
+    .await;
+    snapshots(&f, "snap", MAX_CLEANUP_PAGE * PAGES, 0, NOW).await;
+    snapshots(&f, "live", 100, 1, NOW + DAY).await;
+    let epoch = &f.epoch;
+    execute(&f, &format!(
+        "{} INSERT INTO memory_recall_receipts(receipt_id,bank_id,bank_epoch_id,actor,actor_host_class,request_key,request_payload_sha256,run_id,read_watermark_seq,ns_revoke_seq,ns_revoke_digest,memory_context_sha256,policy_digest,offered_count,delivered_count,recorded_at_ms) SELECT printf('r%06d',i),'{bank}','{epoch}','h','claude','r'||i,'{d}','run1',0,0,'x','{d}','p',50,5,{old} FROM n",
+        numbers(RECEIPTS)
+    ))
+    .await;
+    execute(&f, &format!(
+        "WITH RECURSIVE t(j) AS (SELECT 0 UNION ALL SELECT j+1 FROM t WHERE j<54) INSERT INTO memory_recall_receipt_items(receipt_id,bank_id,role,rank,record_id) SELECT receipt_id,bank_id,iif(j<50,'offered','delivered'),iif(j<50,j+1,j-49),'gone'||(1+(CAST(substr(receipt_id,2) AS INTEGER)*55+j)%{RECORDS}) FROM memory_recall_receipts,t"
+    ))
+    .await;
+    // Idle first, so that its pages read the receipts as well.
+    for (step, pages) in [
+        (Step::Idle(30), 4),
+        (Step::Session(1), 2),
+        (Step::Snapshots, PAGES),
+        (Step::Postings, PAGES),
+    ] {
+        time_pages(&f, step, pages, "as migrated").await;
+    }
+    // Deleting a receipt searches its items by (receipt_id, bank_id), for which
+    // the schema has no index, so it reads every item of the bank. One page as
+    // migrated takes too long to repeat: it is timed last, on the half that the
+    // indexed pages leave.
+    execute(
+        &f,
+        "CREATE INDEX probe_items ON memory_recall_receipt_items(receipt_id,bank_id)",
+    )
+    .await;
+    time_pages(&f, Step::Receipts(30), PAGES, "with an item index").await;
+    execute(&f, "DROP INDEX probe_items").await;
+    time_pages(
+        &f,
+        Step::Receipts(30),
+        1,
+        "as migrated, 10,000 receipts left",
+    )
+    .await;
+}
+
+async fn time_pages(f: &Fixture, step: Step, pages: usize, schema: &str) {
+    let mut times = Vec::new();
+    for _ in 0..pages {
+        let started = std::time::Instant::now();
+        let changed = page(f, step).await;
+        times.push(started.elapsed());
+        assert_eq!(changed, MAX_CLEANUP_PAGE as u64, "{step:?}");
+    }
+    times.sort();
+    println!(
+        "{step:?}, {schema}: {pages} pages of {MAX_CLEANUP_PAGE}: median {:?}, max {:?}",
+        times[pages / 2],
+        times[pages - 1]
+    );
+}
