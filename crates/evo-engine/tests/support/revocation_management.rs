@@ -336,6 +336,7 @@ pub fn seeded_job(
         generation: u64::from(claimed),
         diagnostics: Vec::new(),
         created_at: now().unwrap(),
+        finished_at: None,
         cancel_arrival: None,
         pending_terminal_state: None,
         optimization: None,

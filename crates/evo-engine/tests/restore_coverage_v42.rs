@@ -638,6 +638,7 @@ fn every_class() -> Vec<Fact> {
                 generation: 0,
                 diagnostics: vec![],
                 created_at: 1,
+                finished_at: None,
                 cancel_arrival: None,
                 pending_terminal_state: None,
                 optimization: None,

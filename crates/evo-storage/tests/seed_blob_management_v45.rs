@@ -75,6 +75,7 @@ fn seed_results_are_tied_to_their_own_management_operation() {
             generation: 1,
             diagnostics: Vec::new(),
             created_at: 1,
+            finished_at: None,
             cancel_arrival: None,
             pending_terminal_state: None,
             optimization: None,

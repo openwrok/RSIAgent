@@ -183,6 +183,7 @@ async fn accepted_register_job(store: &Store, ctx: &Context, key: &str) -> Strin
         generation: 0,
         diagnostics: Vec::new(),
         created_at: now().unwrap(),
+        finished_at: None,
         cancel_arrival: None,
         pending_terminal_state: None,
         optimization: None,

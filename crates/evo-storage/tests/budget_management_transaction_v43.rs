@@ -911,6 +911,7 @@ fn budget_job(operation: &str, result: ManagementBudgetResultV2) -> ManagementJo
         generation: 1,
         diagnostics: vec![],
         created_at: 1,
+        finished_at: None,
         cancel_arrival: None,
         pending_terminal_state: None,
         optimization: None,

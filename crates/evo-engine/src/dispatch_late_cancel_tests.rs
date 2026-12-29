@@ -1444,6 +1444,7 @@ fn running_job(id: &str) -> ManagementJobV2 {
             recorded_at: 2,
         }],
         created_at: 1,
+        finished_at: None,
         cancel_arrival: None,
         pending_terminal_state: None,
         optimization: None,
