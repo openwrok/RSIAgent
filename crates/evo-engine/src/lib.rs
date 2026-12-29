@@ -19,6 +19,7 @@ pub mod executor;
 pub mod exploration;
 pub mod formal_authority;
 pub mod groups;
+pub mod host_certification;
 pub mod hosts;
 pub mod import;
 pub mod lifecycle;
