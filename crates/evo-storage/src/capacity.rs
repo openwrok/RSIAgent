@@ -4,8 +4,8 @@
 //! lawful cleanup frees one: a forged tag, a malformed record or a body that
 //! does not parse keeps occupying it, and never fails the whole instance.
 use crate::{Session, internal};
-use evo_core::Result;
 use evo_core::capacity::CapacityItem;
+use evo_core::{ArtifactKind, CandidateState, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{Row, Sqlite, Transaction, sqlite::SqliteRow};
@@ -57,6 +57,25 @@ fn redaction_shape(kind: &str, id: &str, value: &Value) -> bool {
         && value["metadata"].is_object()
         && (kind == "replay_world" || value["id"].as_str() == Some(id))
         && (kind != "replay_world" || value["historical_transitions"].is_array())
+}
+
+/// Whether `value` is the whole of what a cleanup leaves of a proposal that is
+/// not a skill: it took no skill place before either. Anything less keeps one.
+fn non_skill_proposal_placeholder(id: &str, value: &Value) -> bool {
+    let metadata = &value["metadata"];
+    value.as_object().is_some_and(|object| object.len() == 7)
+        && value["id"].as_str() == Some(id)
+        && value["schema_version"] == "rsia.redacted.v1"
+        && value["state"] == "source_revoked"
+        && value["original_kind"] == "candidate"
+        && value.get("original_schema").is_some_and(Value::is_null)
+        && digest(&value["original_digest"])
+        && metadata.as_object().is_some_and(|object| object.len() == 2)
+        && metadata["state"].is_string()
+        && CandidateState::deserialize(&metadata["state"]).is_ok()
+        && metadata["kind"].is_string()
+        && ArtifactKind::deserialize(&metadata["kind"])
+            .is_ok_and(|kind| kind != ArtifactKind::Skill)
 }
 
 /// A tombstone that is well formed on its own.
@@ -647,6 +666,12 @@ async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
             let Some(occupant) = judged.remove(&node).flatten() else {
                 continue;
             };
+            if kind == "candidate"
+                && (occupant.value.as_ref())
+                    .is_some_and(|value| non_skill_proposal_placeholder(&id, value))
+            {
+                continue;
+            }
             Some(occupant)
         } else {
             None

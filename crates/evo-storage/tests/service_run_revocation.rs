@@ -539,8 +539,16 @@ async fn feedback_and_a_proposal_of_a_service_run_are_cleared() {
     decided["approved_by"] = json!("admin");
     let rows = [
         ("feedback", &feedback, json!({})),
-        ("candidate", &proposal, json!({"state": "proposed"})),
-        ("candidate", &decided, json!({"state": "proposed"})),
+        (
+            "candidate",
+            &proposal,
+            json!({"state": "proposed", "kind": "skill"}),
+        ),
+        (
+            "candidate",
+            &decided,
+            json!({"state": "proposed", "kind": "skill"}),
+        ),
     ];
     for (kind, body, _) in &rows {
         let id = body["id"].as_str().unwrap();

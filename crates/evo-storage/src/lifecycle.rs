@@ -4709,8 +4709,11 @@ pub fn redacted_object_body(
     // `minimal_metadata` would keep the digest of a proposal's own text.
     if kind == "feedback" && service_feedback_body(id, value) {
         metadata = json!({});
-    } else if kind == "candidate" && service_proposal_body(id, value) {
-        metadata = json!({"state": value["state"]});
+    } else if kind == "candidate"
+        && let Some(proposal_kind) = service_proposal_kind(id, value)
+    {
+        // Only a skill proposal keeps a skill place; the count reads this.
+        metadata = json!({"state": value["state"], "kind": proposal_kind});
     }
     if schema == crate::TRACE_EXPORT_SCHEMA {
         // Ids, digests, sizes, the delivery receipt with its scope and
@@ -4820,9 +4823,17 @@ fn service_feedback_body(id: &str, value: &serde_json::Value) -> bool {
 }
 
 fn service_proposal_body(id: &str, value: &serde_json::Value) -> bool {
-    value.is_object()
-        && value["proposal"].is_object()
-        && StoredProposalStrict::deserialize(value).is_ok_and(|record| record.id == id)
+    service_proposal_kind(id, value).is_some()
+}
+
+fn service_proposal_kind(id: &str, value: &serde_json::Value) -> Option<evo_core::ArtifactKind> {
+    if !value.is_object() || !value["proposal"].is_object() {
+        return None;
+    }
+    StoredProposalStrict::deserialize(value)
+        .ok()
+        .filter(|record| record.id == id)
+        .map(|record| record.proposal.kind)
 }
 
 fn historical_stage_facts(value: &serde_json::Value) -> serde_json::Value {

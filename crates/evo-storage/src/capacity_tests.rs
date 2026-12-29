@@ -151,7 +151,13 @@ enum Written {
     Release,
     Staged(Option<String>),
     Import(u64),
-    Candidate { skill: bool },
+    Candidate {
+        skill: bool,
+    },
+    /// A proposal in the stored form that a cleanup clears.
+    Proposal {
+        skill: bool,
+    },
     Event,
 }
 
@@ -208,6 +214,7 @@ impl Model {
         let mut proven = Vec::new();
         for ((n, kind, id), (written, state)) in &self.rows {
             let (run, declared, skill) = match (*state, written) {
+                (State::Cleaned, Written::Proposal { skill }) => (false, 0, *skill),
                 (State::Cleaned, _) => (false, 0, false),
                 (State::Genuine, written) => match written {
                     Written::Source | Written::PlainRun | Written::Service => (true, 0, false),
@@ -220,7 +227,9 @@ impl Model {
                         (false, 0, true)
                     }
                     Written::Import(total) => (false, *total, false),
-                    Written::Candidate { skill } => (false, 0, *skill),
+                    Written::Candidate { skill } | Written::Proposal { skill } => {
+                        (false, 0, *skill)
+                    }
                     Written::Event => (false, 1, false),
                 },
                 (State::Forged(complete, schema), _) => {
@@ -316,6 +325,9 @@ async fn row_by_row(tx: &mut Transaction<'_, Sqlite>, item: I) -> u64 {
                 .await
                 .unwrap()
         {
+            continue;
+        }
+        if marked && kind == "candidate" && value["metadata"]["kind"] == "improver" {
             continue;
         }
         if item == I::Run {
@@ -445,7 +457,7 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
                         "created_at":1,"updated_at":1,"source_refs":[],"revoke_watermark":0,
                         "payload":payload})
                 };
-                let (kind, written, body) = match random.below(6) {
+                let (kind, written, body) = match random.below(7) {
                     0 => ("artifact", Written::Service, service_body(&id)),
                     1 => (
                         "artifact",
@@ -470,6 +482,12 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
                         Written::Selection,
                         json!({"roots":[],"run_ids":[name],"purpose":"development","allow_model_excerpts":true}),
                     ),
+                    5 => {
+                        let skill = random.below(2) == 0;
+                        let body =
+                            proposal_body(&id, &name, if skill { "skill" } else { "improver" });
+                        ("candidate", Written::Proposal { skill }, body)
+                    }
                     _ => (
                         "candidate",
                         Written::Candidate { skill: true },
@@ -591,6 +609,9 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
                 (Written::Import(_), State::Cleaned) => seen.insert("cleaned events"),
                 (Written::Candidate { .. }, State::Cleaned) => seen.insert("cleaned candidate"),
                 (Written::Selection, State::Cleaned) => seen.insert("cleaned selection"),
+                (Written::Proposal { skill: false }, State::Cleaned) => {
+                    seen.insert("cleaned improver proposal")
+                }
                 _ => false,
             };
             if *kind != "run" && model.rows.contains_key(&(*n, "run", id.clone())) {
@@ -647,7 +668,7 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
         revocations > 50 && freed_something > 50,
         "{revocations} {freed_something}"
     );
-    assert_eq!(seen.len(), 6, "{seen:?}");
+    assert_eq!(seen.len(), 7, "{seen:?}");
     assert!(
         answered.iter().flatten().all(|&times| times > 0),
         "{answered:?}"
@@ -689,6 +710,134 @@ async fn admission_takes_the_bound_only_when_it_fits_and_refuses_only_on_the_cou
             let got = answer(&mut session, item, limit, 1).await;
             assert_eq!(got, expected, "{item} limit {limit}");
         }
+    }
+}
+
+/// A proposal of a service run, as `propose` stores it.
+fn proposal_body(id: &str, run: &str, kind: &str) -> Value {
+    json!({"id":id,"owner":"admin","digest":hash(b"content-marker"),"state":"proposed",
+        "improver_version":"unavailable","evaluation_id":null,"approved_by":null,"created_at":1,
+        "proposal":{"request_key":id,"run_id":run,"kind":kind,"parent_snapshot":"snapshot",
+            "hypothesis":"h","applicability":"a","counterexample":"c","content":"content-marker",
+            "evidence_refs":[],"required_capabilities":[],"dependencies":[]}})
+}
+
+#[tokio::test]
+async fn cleaning_leaves_the_skill_places_of_proposals_as_they_were() {
+    use Answer::*;
+    let (_dir, store) = database().await;
+    let ctx = admin("a");
+    let rows = [
+        ("skill-1", "skill"),
+        ("improver-1", "improver"),
+        ("improver-2", "improver"),
+        ("improver-3", "improver"),
+    ];
+    for (id, kind) in rows {
+        let run = format!("source-of-{id}");
+        put(&store, &ctx, "run", &run, &source_body(&run)).await;
+        put(
+            &store,
+            &ctx,
+            "candidate",
+            id,
+            &proposal_body(id, &run, kind),
+        )
+        .await;
+        let mut session = store.session().await.unwrap();
+        session
+            .put_edge(&ctx, "candidate", id, "run", &run)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let used = async || {
+        let mut session = store.session().await.unwrap();
+        session.capacity_used(I::Skill).await.unwrap()
+    };
+    assert_eq!(used().await, 1);
+    for (id, kind) in rows {
+        revoke(&store, &ctx, &format!("source-of-{id}")).await;
+        assert_eq!(used().await, 1, "{id}");
+        let mut session = store.session().await.unwrap();
+        let body: String = sqlx::query_scalar("SELECT body FROM objects WHERE id=?")
+            .bind(id)
+            .fetch_one(&mut *session.tx)
+            .await
+            .unwrap();
+        assert!(!body.contains("content-marker"), "{body}");
+        assert!(!body.contains(&hash(b"content-marker")), "{body}");
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["schema_version"], "rsia.redacted.v1");
+        assert_eq!(value["metadata"], json!({"state":"proposed","kind":kind}));
+    }
+    // The index still holds all four, so a full bound is decided on the count.
+    let mut session = store.session().await.unwrap();
+    assert_eq!(bound_of(&mut session.tx, I::Skill).await, 4);
+    let changes = async |session: &mut Session| -> i64 {
+        sqlx::query_scalar("SELECT total_changes()")
+            .fetch_one(&mut *session.tx)
+            .await
+            .unwrap()
+    };
+    let before = changes(&mut session).await;
+    for (limit, expected) in [(5, ByBound), (4, ByCount), (2, ByCount), (1, Refused(1))] {
+        let got = answer(&mut session, I::Skill, limit, 1).await;
+        assert_eq!(got, expected, "limit {limit}");
+    }
+    assert_eq!(changes(&mut session).await, before);
+}
+
+#[tokio::test]
+async fn only_the_full_placeholder_of_another_kind_takes_no_skill_place() {
+    let (_dir, store) = database().await;
+    let ctx = admin("a");
+    let exact = json!({"id":"proposal","schema_version":"rsia.redacted.v1","state":"source_revoked",
+        "original_kind":"candidate","original_schema":null,"original_digest":hash(b"x"),
+        "metadata":{"state":"proposed","kind":"improver"}});
+    let used = async |body: &Value| {
+        put(&store, &ctx, "candidate", "proposal", body).await;
+        let mut session = store.session().await.unwrap();
+        session.capacity_used(I::Skill).await.unwrap()
+    };
+    assert_eq!(used(&exact).await, 0);
+
+    let mut counted = Vec::new();
+    // As an earlier build wrote it.
+    let mut older = exact.clone();
+    older["metadata"] = json!({"state":"proposed"});
+    counted.push(older);
+    for kind in [
+        json!("skill"),
+        json!("other"),
+        json!({"improver":null}),
+        Value::Null,
+    ] {
+        let mut body = exact.clone();
+        body["metadata"]["kind"] = kind;
+        counted.push(body);
+    }
+    for (key, value) in [
+        ("state", json!("revoked")),
+        ("original_kind", json!("artifact")),
+        ("original_schema", json!("rsia.other.v1")),
+        ("original_digest", json!("x")),
+        ("extra", json!(1)),
+    ] {
+        let mut body = exact.clone();
+        body[key] = value;
+        counted.push(body);
+    }
+    for (key, value) in [("state", json!("other")), ("extra", json!(1))] {
+        let mut body = exact.clone();
+        body["metadata"][key] = value;
+        counted.push(body);
+    }
+    let mut short = exact.clone();
+    short.as_object_mut().unwrap().remove("original_schema");
+    counted.push(short);
+    for body in counted {
+        assert_eq!(used(&body).await, 1, "{body}");
     }
 }
 
