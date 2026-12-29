@@ -523,6 +523,30 @@ fn curl_and_wget_are_read_even_when_their_output_goes_to_a_file() {
 }
 
 #[test]
+fn a_posix_shell_takes_both_streams_for_a_background_command() {
+    for command in [
+        "sh -c 'cat x &> f'",
+        "sh -c 'cat x&>f'",
+        "sh -ec 'cat x &> f; make'",
+        "/bin/sh -c 'cat x &> f'",
+        "dash -c 'cat x &> f'",
+        "sudo env sh -c 'cat x &> f'",
+        "bash -c \"sh -c 'cat x &> f'\"",
+    ] {
+        assert!(!passes(command), "{command:?}");
+    }
+    for command in [
+        "bash -c 'cat x &> f'",
+        "zsh -c 'cat x &> f'",
+        "sh -c 'cat x > f 2>&1'",
+        "sh -c 'make &> f'",
+        "sh -c 'make > f 2>&1'",
+    ] {
+        assert!(passes(command), "{command:?}");
+    }
+}
+
+#[test]
 fn every_other_listed_program_passes_into_a_file() {
     let rules: Value = serde_json::from_str(RULES).unwrap();
     for program in rules["gate"]["readonly_programs"].as_array().unwrap() {

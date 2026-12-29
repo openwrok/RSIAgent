@@ -200,7 +200,14 @@ fn judge(command: &Command, mut depth: usize) -> Verdict {
             "sh" | "bash" | "zsh" | "dash" => {
                 // A redirection of the shell's own does not cover what its
                 // command line sends elsewhere, so it is never `ToFile`.
+                let posix = matches!(program, "sh" | "dash");
                 let reads = shell_script(words).is_some_and(|script| {
+                    // A POSIX shell takes `a &> f` for `a &` and then `> f`.
+                    let script = if posix {
+                        script.replace("&>", "& >")
+                    } else {
+                        script
+                    };
                     depth >= SHELL_DEPTH || reads_verbatim(&script, depth + 1)
                 });
                 return if reads {
