@@ -8,7 +8,7 @@
 
 use evo_core::{Context, Role, hash};
 use evo_engine::dispatch::{ManagementJobState, ManagementJobV2};
-use evo_http::{IDENTITIES_SCHEMA_V1, MAX_IDENTITIES_FILE_BYTES};
+use evo_http::{IDENTITIES_SCHEMA_V1, MAX_IDENTITIES_FILE_BYTES, current_effective_uid};
 use evo_storage::Store;
 use serde_json::{Value, json};
 use std::{
@@ -253,12 +253,152 @@ fn mt01_all_14_identity_error_classes_fail_before_binding_port_without_leaking_t
         0o600,
     );
 
-    // 2. identity_file_owner_mismatch (real root-owned non-symlink regular file)
-    let root_owned_file = fs::canonicalize("/etc/hosts").expect("canonical /etc/hosts");
-    let id_for_root_tok = scratch.0.join("id-root-tok.json");
+    // 2. identity_file_owner_mismatch (works as both non-root and root without skipping)
+    let euid = current_effective_uid().expect("resolve current euid");
+    let foreign_owned_file = if euid == 0 {
+        let p = scratch.0.join("foreign-owner-0600.dat");
+        write_mode_file(&p, b"FOREIGN-OWNER-TOKEN-0123456789\n", 0o600);
+        if std::os::unix::fs::chown(&p, Some(65534), None).is_err() {
+            std::os::unix::fs::chown(&p, Some(1), None)
+                .expect("root must chown foreign-owner fixture");
+        }
+        p
+    } else {
+        use std::os::unix::fs::MetadataExt;
+        ["/etc/master.passwd", "/etc/shadow"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| {
+                fs::symlink_metadata(p)
+                    .map(|m| m.file_type().is_file() && m.uid() != euid)
+                    .unwrap_or(false)
+            })
+            .unwrap_or_else(|| {
+                let p = fs::canonicalize("/etc/hosts").expect("canonical /etc/hosts");
+                let meta = fs::symlink_metadata(&p).expect("lstat /etc/hosts");
+                assert_ne!(
+                    meta.uid(),
+                    euid,
+                    "fallback foreign fixture must be owned by a different UID"
+                );
+                p
+            })
+    };
+    let id_for_foreign_tok = scratch.0.join("id-foreign-tok.json");
     write_mode_file(
-        &id_for_root_tok,
-        single_agent_doc(&root_owned_file, "default", "claude-code", "claude-code").as_bytes(),
+        &id_for_foreign_tok,
+        single_agent_doc(&foreign_owned_file, "default", "claude-code", "claude-code").as_bytes(),
+        0o600,
+    );
+
+    // 2b. Missing identities file & missing token file (must report invalid_permissions, not symlink)
+    let missing_id_file = scratch.0.join("missing-identities.json");
+    let missing_tok_file = scratch.0.join("missing.tok");
+    let id_for_missing_tok = scratch.0.join("id-missing-tok.json");
+    write_mode_file(
+        &id_for_missing_tok,
+        single_agent_doc(&missing_tok_file, "default", "claude-code", "claude-code").as_bytes(),
+        0o600,
+    );
+
+    // 2c. Empty token_file, invalid host_class on host, 9th agent, duplicate host host_class
+    let empty_tok_field_id = scratch.0.join("empty-tok-field.json");
+    write_mode_file(
+        &empty_tok_field_id,
+        json!({
+            "schema": IDENTITIES_SCHEMA_V1,
+            "namespace": "default",
+            "identities": [{
+                "role": "agent",
+                "actor": "claude-code",
+                "token_file": "",
+                "host_class": "claude-code",
+                "ingress": "mcp_bridge"
+            }]
+        })
+        .to_string()
+        .as_bytes(),
+        0o600,
+    );
+    let bad_host_hc_id = scratch.0.join("bad-host-hc.json");
+    write_mode_file(
+        &bad_host_hc_id,
+        json!({
+            "schema": IDENTITIES_SCHEMA_V1,
+            "namespace": "default",
+            "identities": [
+                {
+                    "role": "agent",
+                    "actor": "claude-code",
+                    "token_file": tok_a_file.to_str().unwrap(),
+                    "host_class": "claude-code",
+                    "ingress": "mcp_bridge"
+                },
+                {
+                    "role": "host",
+                    "actor": "bad-host",
+                    "token_file": tok_b_file.to_str().unwrap(),
+                    "host_class": "Bad_Host"
+                }
+            ]
+        })
+        .to_string()
+        .as_bytes(),
+        0o600,
+    );
+    let nine_agents: Vec<Value> = (0..9)
+        .map(|i| {
+            json!({
+                "role": "agent",
+                "actor": format!("agent-{i}"),
+                "token_file": tok_a_file.to_str().unwrap(),
+                "host_class": "claude-code",
+                "ingress": "http"
+            })
+        })
+        .collect();
+    let nine_agents_id = scratch.0.join("nine-agents.json");
+    write_mode_file(
+        &nine_agents_id,
+        json!({
+            "schema": IDENTITIES_SCHEMA_V1,
+            "namespace": "default",
+            "identities": nine_agents
+        })
+        .to_string()
+        .as_bytes(),
+        0o600,
+    );
+    let dup_host_hc_id = scratch.0.join("dup-host-hc.json");
+    write_mode_file(
+        &dup_host_hc_id,
+        json!({
+            "schema": IDENTITIES_SCHEMA_V1,
+            "namespace": "default",
+            "identities": [
+                {
+                    "role": "agent",
+                    "actor": "claude-code",
+                    "token_file": tok_a_file.to_str().unwrap(),
+                    "host_class": "claude-code",
+                    "ingress": "mcp_bridge"
+                },
+                {
+                    "role": "host",
+                    "actor": "host-one",
+                    "token_file": tok_b_file.to_str().unwrap(),
+                    "host_class": "claude-code"
+                },
+                {
+                    "role": "host",
+                    "actor": "host-two",
+                    "token_file": tok_b_file.to_str().unwrap(),
+                    "host_class": "claude-code"
+                }
+            ]
+        })
+        .to_string()
+        .as_bytes(),
         0o600,
     );
 
@@ -481,7 +621,7 @@ fn mt01_all_14_identity_error_classes_fail_before_binding_port_without_leaking_t
             "owner_identities",
             vec![(
                 "RSIA_AGENT_IDENTITIES_FILE",
-                root_owned_file.to_str().unwrap().to_owned(),
+                foreign_owned_file.to_str().unwrap().to_owned(),
             )],
             "identity_file_owner_mismatch",
         ),
@@ -489,9 +629,92 @@ fn mt01_all_14_identity_error_classes_fail_before_binding_port_without_leaking_t
             "owner_token",
             vec![(
                 "RSIA_AGENT_IDENTITIES_FILE",
-                id_for_root_tok.to_str().unwrap().to_owned(),
+                id_for_foreign_tok.to_str().unwrap().to_owned(),
             )],
             "identity_file_owner_mismatch entry=0",
+        ),
+        (
+            "missing_identities",
+            vec![(
+                "RSIA_AGENT_IDENTITIES_FILE",
+                missing_id_file.to_str().unwrap().to_owned(),
+            )],
+            "identity_file_invalid_permissions",
+        ),
+        (
+            "missing_token",
+            vec![(
+                "RSIA_AGENT_IDENTITIES_FILE",
+                id_for_missing_tok.to_str().unwrap().to_owned(),
+            )],
+            "identity_file_invalid_permissions entry=0",
+        ),
+        (
+            "empty_token_file_field",
+            vec![(
+                "RSIA_AGENT_IDENTITIES_FILE",
+                empty_tok_field_id.to_str().unwrap().to_owned(),
+            )],
+            "identity_schema_invalid entry=0",
+        ),
+        (
+            "host_class_invalid_on_host",
+            vec![(
+                "RSIA_AGENT_IDENTITIES_FILE",
+                bad_host_hc_id.to_str().unwrap().to_owned(),
+            )],
+            "identity_host_class_invalid entry=1",
+        ),
+        (
+            "count_ninth_agent_entry_index",
+            vec![(
+                "RSIA_AGENT_IDENTITIES_FILE",
+                nine_agents_id.to_str().unwrap().to_owned(),
+            )],
+            "identity_count_out_of_range entry=8",
+        ),
+        (
+            "count_duplicate_host_class_entry_index",
+            vec![(
+                "RSIA_AGENT_IDENTITIES_FILE",
+                dup_host_hc_id.to_str().unwrap().to_owned(),
+            )],
+            "identity_count_out_of_range entry=2",
+        ),
+        (
+            "bad_admin_env_token_short",
+            vec![
+                (
+                    "RSIA_AGENT_IDENTITIES_FILE",
+                    valid_id_file.to_str().unwrap().to_owned(),
+                ),
+                ("RSIA_ADMIN_TOKEN", "short".to_owned()),
+            ],
+            "identity_token_invalid",
+        ),
+        (
+            "bad_evaluator_env_token_ctrl",
+            vec![
+                (
+                    "RSIA_AGENT_IDENTITIES_FILE",
+                    valid_id_file.to_str().unwrap().to_owned(),
+                ),
+                ("RSIA_EVALUATOR_TOKEN", tok_bad_tab.to_owned()),
+            ],
+            "identity_token_invalid",
+        ),
+        (
+            "empty_identities_with_http_conflict",
+            vec![
+                ("RSIA_AGENT_IDENTITIES_FILE", String::new()),
+                ("RSIA_HTTP_TOKEN", tok_http.to_owned()),
+            ],
+            "identity_source_conflict",
+        ),
+        (
+            "empty_admin_digest_invalid",
+            vec![("RSIA_ADMIN_TOKEN_SHA256", String::new())],
+            "admin_token_digest_invalid",
         ),
         (
             "symlink_identities",
@@ -767,41 +990,271 @@ async fn single_identity_mode_without_identities_file_is_byte_for_byte_unchanged
     );
     assert_no_secrets(&dup_out.stderr, &[dup_secret], "single-identity dup");
 
-    // 4. Valid single-identity serve starts and reports null host_class/ingress on /v2/health.
+    // 4. Valid legacy single-identity serve starts and maps agent, host, admin, and evaluator roles accurately.
     let agent_tok = "SINGLE-PIN-VALID-AGENT-0123456789";
+    let host_tok = "SINGLE-PIN-VALID-HOST--0123456789";
+    let admin_tok = "SINGLE-PIN-VALID-ADMIN-0123456789";
+    let eval_tok = "SINGLE-PIN-VALID-EVAL--0123456789";
+    let legacy_secrets = [agent_tok, host_tok, admin_tok, eval_tok];
     let logs = scratch.0.join("single.stderr");
     let stdout = scratch.0.join("single.stdout");
     let mut serve = base_rsia_command(&scratch.0);
     serve
-        .args(["serve", "--bind", "127.0.0.1:0", "--data"])
+        .args([
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--actor",
+            "custom-legacy-agent",
+            "--evaluator-actor",
+            "custom-legacy-eval",
+            "--data",
+        ])
         .arg(&db_path)
         .env("RSIA_HTTP_TOKEN", agent_tok)
+        .env("RSIA_HOST_TOKEN", host_tok)
+        .env("RSIA_ADMIN_TOKEN", admin_tok)
+        .env("RSIA_EVALUATOR_TOKEN", eval_tok)
         .stdout(File::create(&stdout).unwrap())
         .stderr(File::create(&logs).unwrap());
     let mut server = ServerChild(serve.spawn().unwrap());
-    let base = wait_for_listening_addr(&mut server, &logs, &[agent_tok]).await;
+    let base = wait_for_listening_addr(&mut server, &logs, &legacy_secrets).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    let resp = client
-        .get(format!("{base}/v2/health"))
-        .bearer_auth(agent_tok)
+    for (tok, expected_caller) in [
+        (
+            agent_tok,
+            json!({
+                "actor": "custom-legacy-agent",
+                "role": "agent",
+                "host_class": null,
+                "ingress": null
+            }),
+        ),
+        (
+            host_tok,
+            json!({
+                "actor": "reference-host-gateway",
+                "role": "host",
+                "host_class": null,
+                "ingress": null
+            }),
+        ),
+        (
+            admin_tok,
+            json!({
+                "actor": "service-admin",
+                "role": "admin",
+                "host_class": null,
+                "ingress": null
+            }),
+        ),
+        (
+            eval_tok,
+            json!({
+                "actor": "custom-legacy-eval",
+                "role": "evaluator",
+                "host_class": null,
+                "ingress": null
+            }),
+        ),
+    ] {
+        let resp = client
+            .get(format!("{base}/v2/health"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["caller"], expected_caller);
+    }
+    // Legacy evaluator must NOT gain admin privileges.
+    let eval_backup = client
+        .post(format!("{base}/v1/manage/backup.create"))
+        .bearer_auth(eval_tok)
+        .json(&json!({
+            "schema_version": "rsia.management.backup_create.v1",
+            "request_key": "legacy-eval-denied",
+            "relative_name": "should-deny"
+        }))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status().as_u16(), 200);
-    let body: Value = resp.json().await.unwrap();
+    assert_eq!(eval_backup.status().as_u16(), 403);
+}
+
+#[tokio::test]
+async fn single_identity_with_admin_token_sha256_maps_every_role_and_actor_over_real_serve() {
+    let scratch = Scratch::new("single-sha256");
+    let data_dir = scratch.0.join("data");
+    fs::DirBuilder::new().mode(0o700).create(&data_dir).unwrap();
+    let db_path = data_dir.join("rsia.sqlite3");
+
+    let tok_http = "SHA256-MODE-HTTP-SECRET-0123456789";
+    let tok_host = "SHA256-MODE-HOST-SECRET-0123456789";
+    let tok_admin = "SHA256-MODE-ADMIN-SECRET-123456789";
+    let tok_eval = "SHA256-MODE-EVAL-SECRET-0123456789";
+    let admin_digest = hash(tok_admin.as_bytes());
+    let all_secrets = [tok_http, tok_host, tok_admin, tok_eval];
+
+    let logs = scratch.0.join("serve.stderr");
+    let stdout = scratch.0.join("serve.stdout");
+    let mut cmd = base_rsia_command(&scratch.0);
+    cmd.args([
+        "serve",
+        "--bind",
+        "127.0.0.1:0",
+        "--namespace",
+        "single-sha-ns",
+        "--actor",
+        "custom-sha-agent",
+        "--evaluator-actor",
+        "custom-sha-eval",
+        "--data",
+    ])
+    .arg(&db_path)
+    .env("RSIA_HTTP_TOKEN", tok_http)
+    .env("RSIA_HOST_TOKEN", tok_host)
+    .env("RSIA_ADMIN_TOKEN_SHA256", &admin_digest)
+    .env("RSIA_EVALUATOR_TOKEN", tok_eval)
+    .stdout(File::create(&stdout).unwrap())
+    .stderr(File::create(&logs).unwrap());
+
+    let mut server = ServerChild(cmd.spawn().unwrap());
+    let base = wait_for_listening_addr(&mut server, &logs, &all_secrets).await;
+    let cmdline = read_process_cmdline(server.0.id());
+    assert_no_secrets(&cmdline, &all_secrets, "single-sha256 cmdline");
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // Every configured token resolves to its exact actor and role.
+    for (token, expected_caller) in [
+        (
+            tok_http,
+            json!({
+                "actor": "custom-sha-agent",
+                "role": "agent",
+                "host_class": null,
+                "ingress": null
+            }),
+        ),
+        (
+            tok_host,
+            json!({
+                "actor": "reference-host-gateway",
+                "role": "host",
+                "host_class": null,
+                "ingress": null
+            }),
+        ),
+        (
+            tok_admin,
+            json!({
+                "actor": "service-admin",
+                "role": "admin",
+                "host_class": null,
+                "ingress": null
+            }),
+        ),
+        (
+            tok_eval,
+            json!({
+                "actor": "custom-sha-eval",
+                "role": "evaluator",
+                "host_class": null,
+                "ingress": null
+            }),
+        ),
+    ] {
+        let resp = client
+            .get(format!("{base}/v2/health"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "caller={expected_caller}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["caller"], expected_caller);
+    }
+
+    // Presenting the raw SHA-256 hex digest as bearer token must return 401.
+    let raw_digest_resp = client
+        .get(format!("{base}/v2/health"))
+        .bearer_auth(&admin_digest)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw_digest_resp.status().as_u16(), 401);
+    let raw_digest_body: Value = raw_digest_resp.json().await.unwrap();
     assert_eq!(
-        body["caller"],
-        json!({
-            "actor": "http-agent",
-            "role": "agent",
-            "host_class": null,
-            "ingress": null
-        })
+        raw_digest_body,
+        json!({"error": {"code": "invalid_bearer_token"}})
     );
+
+    // Verify route enforcement across all four roles on the live binary.
+    let prep = client
+        .post(format!("{base}/v1/tools/prepare"))
+        .bearer_auth(tok_http)
+        .json(&json!({"request_key": "sha-serve-prep", "goal": "actor check", "capabilities": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prep.status().as_u16(), 200);
+    let prep_body: Value = prep.json().await.unwrap();
+    assert_eq!(prep_body["run"]["owner"], "custom-sha-agent");
+    let run_id = prep_body["run"]["id"].as_str().unwrap();
+
+    let snap = client
+        .post(format!("{base}/v1/host/snapshot"))
+        .bearer_auth(tok_host)
+        .json(&json!({"run_id": run_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(snap.status().as_u16(), 200);
+
+    let agent_manage = client
+        .get(format!("{base}/v1/manage/jobs/nonexistent"))
+        .bearer_auth(tok_http)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agent_manage.status().as_u16(), 403);
+
+    let admin_manage = client
+        .get(format!("{base}/v1/manage/jobs/nonexistent"))
+        .bearer_auth(tok_admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_manage.status().as_u16(), 404);
+
+    let eval_backup = client
+        .post(format!("{base}/v1/manage/backup.create"))
+        .bearer_auth(tok_eval)
+        .json(&json!({
+            "schema_version": "rsia.management.backup_create.v1",
+            "request_key": "sha-eval-denied",
+            "relative_name": "should-deny"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(eval_backup.status().as_u16(), 403);
+
+    let _ = server.0.kill();
+    let _ = server.0.wait();
+    drop(server);
+    assert_no_secrets(&fs::read(&logs).unwrap(), &all_secrets, "serve stderr");
+    assert_no_secrets(&fs::read(&stdout).unwrap(), &all_secrets, "serve stdout");
 }
 
 #[tokio::test]
@@ -824,7 +1277,7 @@ async fn mt12_and_mt08_restart_token_rotation_revocation_queued_job_and_zero_lea
     let tok_obs = "MT12-SECRET-OBSERVER-HUB--0006";
     let tok_admin_old = "MT12-SECRET-ADMIN-OLD-----0007";
     let tok_admin_new = "MT12-SECRET-ADMIN-NEW-----0008";
-    let tok_eval = "MT12-SECRET-EVALUATOR-----0009";
+    let tok_eval = "MT12-SECRET-EVALUATOR-----9901";
     let all_secrets = [
         tok_remove,
         tok_rotate_old,
