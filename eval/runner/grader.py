@@ -52,6 +52,19 @@ MAX_ANSWER_LINES = 8
 MAX_ANSWER_LINE_BYTES = 256
 DEFAULT_MAX_COPY_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_MAX_COPY_ENTRIES = 500_000
+DEFAULT_MAX_COPY_DEPTH = 1_000
+SUBMISSION_SPAWN_ERRNOS = frozenset(
+    {
+        errno.ENOENT,
+        errno.ENOTDIR,
+        errno.EACCES,
+        errno.ENOEXEC,
+        errno.ELOOP,
+        errno.EISDIR,
+        errno.ETXTBSY,
+        errno.ENAMETOOLONG,
+    }
+)
 _COPY_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 SUPERVISOR_CLEANUP_DEADLINE_SECS = 10.0
 _OUTER_GRACE_SECS = 15.0
@@ -712,8 +725,9 @@ def _copy_submission_into_work(
     ancestors_to_p: set[PurePosixPath],
     max_copy_bytes: int,
     max_copy_entries: int,
+    max_copy_depth: int = DEFAULT_MAX_COPY_DEPTH,
 ) -> tuple[str, int]:
-    """Iteratively copy submission files into work/ via O(1) dir_fd cursor.
+    """Iteratively copy submission files into work/ via O(1) dir_fd cursor and O(depth) path stack.
 
     Returns ``(rejected_reason, skipped_entries)`` where ``rejected_reason`` is
     ``""``, ``"submission_not_a_directory"``, or ``"submission_too_large"``.
@@ -728,6 +742,10 @@ def _copy_submission_into_work(
 
     orig_raw_norm = os.path.normpath(os.path.abspath(str(worktree_dir)))
     orig_real_norm = os.path.normpath(str(worktree_dir.resolve()))
+    max_protected_depth = max(
+        (len(p.parts) for p in protected_dirs | ancestors_to_p),
+        default=0,
+    )
 
     try:
         src_fd = os.open(
@@ -755,14 +773,16 @@ def _copy_submission_into_work(
         except OSError:
             return "", 1
 
-        # Stack of (rel_dir, pending_entry_names) corresponding to current (src_fd, dst_fd).
-        frames: list[tuple[PurePosixPath, list[str]]] = [(PurePosixPath("."), root_names)]
+        # O(depth) segment stack + pending child name stacks corresponding to current (src_fd, dst_fd).
+        path_parts: list[str] = []
+        frames: list[list[str]] = [root_names]
 
         while frames:
-            rel_dir, pending = frames[-1]
+            pending = frames[-1]
             if not pending:
                 frames.pop()
                 if frames:
+                    path_parts.pop()
                     try:
                         parent_src = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=src_fd)
                     except OSError as exc:
@@ -778,14 +798,17 @@ def _copy_submission_into_work(
                 continue
 
             name = pending.pop()
-            rel = PurePosixPath(name) if rel_dir == PurePosixPath(".") else rel_dir / name
 
             # Never copy or descend into submission root .git (dir, file, or symlink).
-            if rel_dir == PurePosixPath(".") and name == ".git":
+            if not path_parts and name == ".git":
                 continue
-            # Never copy or descend into protected hidden-test parent directories.
-            if rel in protected_dirs:
-                continue
+
+            rel: PurePosixPath | None = None
+            if len(path_parts) + 1 <= max_protected_depth:
+                rel = PurePosixPath(*path_parts, name) if path_parts else PurePosixPath(name)
+                # Never copy or descend into protected hidden-test parent directories.
+                if rel in protected_dirs:
+                    continue
 
             try:
                 st = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
@@ -796,9 +819,11 @@ def _copy_submission_into_work(
             mode = st.st_mode
 
             # Ancestor path leading to a protected dir: reuse real dir, ignore non-dir.
-            if rel in ancestors_to_p:
+            if rel is not None and rel in ancestors_to_p:
                 if not stat.S_ISDIR(mode):
                     continue
+                if len(path_parts) + 1 > max_copy_depth:
+                    return "submission_too_large", skipped_entries
                 total_entries += 1
                 if total_entries > max_copy_entries:
                     return "submission_too_large", skipped_entries
@@ -826,7 +851,8 @@ def _copy_submission_into_work(
                 os.close(dst_fd)
                 src_fd = child_src
                 dst_fd = child_dst
-                frames.append((rel, child_names))
+                path_parts.append(name)
+                frames.append(child_names)
                 continue
 
             total_entries += 1
@@ -834,6 +860,8 @@ def _copy_submission_into_work(
                 return "submission_too_large", skipped_entries
 
             if stat.S_ISDIR(mode):
+                if len(path_parts) + 1 > max_copy_depth:
+                    return "submission_too_large", skipped_entries
                 child_src = -1
                 try:
                     child_src = os.open(
@@ -855,12 +883,14 @@ def _copy_submission_into_work(
                     )
                 except OSError as exc:
                     os.close(child_src)
-                    raise GraderError(f"cannot create grading directory {rel}: {exc}") from exc
+                    rel_str = "/".join((*path_parts, name))
+                    raise GraderError(f"cannot create grading directory {rel_str}: {exc}") from exc
                 os.close(src_fd)
                 os.close(dst_fd)
                 src_fd = child_src
                 dst_fd = child_dst
-                frames.append((rel, child_names))
+                path_parts.append(name)
+                frames.append(child_names)
             elif stat.S_ISREG(mode):
                 in_fd = -1
                 out_fd = -1
@@ -891,7 +921,8 @@ def _copy_submission_into_work(
                     )
                 except OSError as exc:
                     os.close(in_fd)
-                    raise GraderError(f"cannot create grading file {rel}: {exc}") from exc
+                    rel_str = "/".join((*path_parts, name))
+                    raise GraderError(f"cannot create grading file {rel_str}: {exc}") from exc
 
                 try:
                     src_read_failed = False
@@ -911,9 +942,11 @@ def _copy_submission_into_work(
                             try:
                                 written = os.write(out_fd, view)
                             except OSError as exc:
-                                raise GraderError(f"failed writing grading file {rel}: {exc}") from exc
+                                rel_str = "/".join((*path_parts, name))
+                                raise GraderError(f"failed writing grading file {rel_str}: {exc}") from exc
                             if written <= 0:
-                                raise GraderError(f"short write copying grading file {rel}")
+                                rel_str = "/".join((*path_parts, name))
+                                raise GraderError(f"short write copying grading file {rel_str}")
                             view = view[written:]
                     if src_read_failed:
                         os.close(out_fd)
@@ -927,7 +960,8 @@ def _copy_submission_into_work(
                     try:
                         os.fchmod(out_fd, dst_mode)
                     except OSError as exc:
-                        raise GraderError(f"failed setting mode on grading file {rel}: {exc}") from exc
+                        rel_str = "/".join((*path_parts, name))
+                        raise GraderError(f"failed setting mode on grading file {rel_str}: {exc}") from exc
                 finally:
                     if in_fd >= 0:
                         os.close(in_fd)
@@ -939,9 +973,10 @@ def _copy_submission_into_work(
                 except OSError:
                     skipped_entries += 1
                     continue
+                rel_parent = PurePosixPath(*path_parts) if path_parts else PurePosixPath(".")
                 rel_target = _resolve_in_tree_symlink_target(
                     raw_target,
-                    rel_parent=rel_dir,
+                    rel_parent=rel_parent,
                     orig_raw_norm=orig_raw_norm,
                     orig_real_norm=orig_real_norm,
                 )
@@ -954,7 +989,8 @@ def _copy_submission_into_work(
                     if exc.errno == errno.ENAMETOOLONG:
                         skipped_entries += 1
                         continue
-                    raise GraderError(f"cannot create grading symlink {rel}: {exc}") from exc
+                    rel_str = "/".join((*path_parts, name))
+                    raise GraderError(f"cannot create grading symlink {rel_str}: {exc}") from exc
             else:
                 # FIFO, socket, device node, etc.
                 skipped_entries += 1
@@ -1094,6 +1130,7 @@ def grade_worktree_copy(
     extra_env: Mapping[str, str] | None = None,
     max_copy_bytes: int = DEFAULT_MAX_COPY_BYTES,
     max_copy_entries: int = DEFAULT_MAX_COPY_ENTRIES,
+    max_copy_depth: int = DEFAULT_MAX_COPY_DEPTH,
 ) -> GradeOutcome:
     """Build a fresh baseline work/ tree, safely overlay submission and hidden tests, and run grader."""
     if (
@@ -1107,6 +1144,8 @@ def grade_worktree_copy(
         raise ValueError("max_copy_bytes must be a positive integer")
     if type(max_copy_entries) is not int or max_copy_entries <= 0:
         raise ValueError("max_copy_entries must be a positive integer")
+    if type(max_copy_depth) is not int or max_copy_depth <= 0:
+        raise ValueError("max_copy_depth must be a positive integer")
     if isinstance(test_command, str):
         argv = shlex.split(test_command)
     else:
@@ -1152,6 +1191,7 @@ def grade_worktree_copy(
             ancestors_to_p=ancestors_to_p,
             max_copy_bytes=max_copy_bytes,
             max_copy_entries=max_copy_entries,
+            max_copy_depth=max_copy_depth,
         )
         if rejected_reason:
             return GradeOutcome(
@@ -1215,8 +1255,8 @@ def grade_worktree_copy(
 
         res = _parse_supervisor_result(sup_rc, sup_stdout)
         if "spawn_error" in res:
-            if _is_in_tree_relative_command(argv[0]):
-                spawn_errno = int(res["spawn_errno"])
+            spawn_errno = int(res["spawn_errno"])
+            if _is_in_tree_relative_command(argv[0]) and spawn_errno in SUBMISSION_SPAWN_ERRNOS:
                 rc = 127 if spawn_errno in (errno.ENOENT, errno.ENOTDIR) else 126
                 return GradeOutcome(
                     passed=False,
