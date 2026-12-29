@@ -142,6 +142,7 @@
         "scripts/test_conformance_vectors.py",
         "scripts/test_credential_scan.py",
         "scripts/test_error_codes.py",
+        "scripts/test_gate0_report.py",
         "scripts/test_gate0_validate.py",
         "scripts/test_gen_anchor_index.py",
         "scripts/test_gen_ledger.py",
