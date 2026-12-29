@@ -226,10 +226,15 @@
 //! ```
 
 use crate::budget::BudgetStage;
+use crate::lifecycle::parse_strict_json;
+use crate::revocation::{
+    RevocationFinding, revocation_dependency as revocation_dependency_in_tx,
+    revocation_upstream_in_tx,
+};
 use crate::routing::check_registration;
 use crate::{
-    ManagementJobState, ObjectRowSnapshot, Store, VersionedManagementJob, internal,
-    management_job_from_value,
+    AuditChainCache, ManagementJobState, ObjectRowSnapshot, Store, VersionedManagementJob,
+    has_role_audit_witness_in_tx, internal, management_job_from_value,
 };
 use evo_core::evaluation::{OptimizationStage, RootStageBudgetPlanV1, money_micros};
 use evo_core::routing::{RoutingPolicy, RoutingStage, ServicePrice, StageRoute, price_set_version};
@@ -257,6 +262,7 @@ use std::fmt;
 #[derive(Clone)]
 pub struct ReadOnlyStore {
     pool: SqlitePool,
+    audit_chain: AuditChainCache,
 }
 
 impl fmt::Debug for ReadOnlyStore {
@@ -272,6 +278,7 @@ impl ReadOnlyStore {
     pub fn from_store(store: &Store) -> Self {
         Self {
             pool: store.pool.clone(),
+            audit_chain: store.audit_chain.clone(),
         }
     }
 
@@ -299,6 +306,7 @@ impl ReadOnlyStore {
         Ok(ReadOnlyTx {
             tx,
             namespace: namespace.to_owned(),
+            audit_chain: self.audit_chain.clone(),
         })
     }
 }
@@ -313,6 +321,7 @@ impl ReadOnlyStore {
 pub struct ReadOnlyTx {
     tx: Transaction<'static, Sqlite>,
     namespace: String,
+    audit_chain: AuditChainCache,
 }
 
 impl fmt::Debug for ReadOnlyTx {
@@ -362,6 +371,71 @@ impl ReadOnlyTx {
             .fetch_one(&mut *self.tx)
             .await
             .map_err(internal)
+    }
+
+    /// Fetch and strictly parse one object's JSON body (rejecting duplicate
+    /// keys or trailing tokens) by primary key `(namespace, kind, id)`.
+    pub async fn strict_object_json(&mut self, kind: &str, id: &str) -> Result<Option<Value>> {
+        let Some(row) = self.object_row(kind, id).await? else {
+            return Ok(None);
+        };
+        let value = parse_strict_json(&row.body)
+            .map_err(|_| Error::Conflict("stored object body is not strict JSON".into()))?;
+        Ok(Some(value))
+    }
+
+    /// Verify a role-scoped audit content witness inside this read-only
+    /// snapshot (`plan2:H1-10`).
+    pub async fn has_role_audit_witness(
+        &mut self,
+        role: evo_core::Role,
+        operation: &str,
+        entity: &str,
+    ) -> Result<bool> {
+        has_role_audit_witness_in_tx(
+            &mut self.tx,
+            &self.audit_chain,
+            &self.namespace,
+            role,
+            operation,
+            entity,
+        )
+        .await
+    }
+
+    /// First-stage revocation check on `(kind, id)` itself (`plan2:H1-05`, `plan2:H1-10`).
+    pub async fn revocation_dependency(
+        &mut self,
+        kind: &str,
+        id: &str,
+    ) -> Result<Option<RevocationFinding>> {
+        revocation_dependency_in_tx(&mut self.tx, &self.namespace, kind, id).await
+    }
+
+    /// Second-stage revocation check across the upstream dependency closure
+    /// (`plan2:H1-05`, `plan2:H1-10`).
+    pub async fn revocation_upstream(
+        &mut self,
+        roots: &[(String, String)],
+        limit: usize,
+    ) -> Result<Option<RevocationFinding>> {
+        revocation_upstream_in_tx(&mut self.tx, &self.namespace, roots, limit).await
+    }
+
+    /// Read the namespace's current source-revocation watermark (`plan2:H1-10`).
+    pub async fn watermark(&mut self) -> Result<Option<(i64, String)>> {
+        let row = sqlx::query("SELECT seq, digest FROM revoke_watermark WHERE namespace = ?1")
+            .bind(&self.namespace)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(internal)?;
+        match row {
+            Some(r) => Ok(Some((
+                r.try_get("seq").map_err(internal)?,
+                r.try_get("digest").map_err(internal)?,
+            ))),
+            None => Ok(None),
+        }
     }
 
     /// Page management jobs (`rsia.management_job.v1` / `.v2`) in descending
