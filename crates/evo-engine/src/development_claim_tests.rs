@@ -13,6 +13,7 @@ use crate::streaming_evaluator::{FixedGraderMethod, FixedGraderSpec};
 use evo_core::evidence::{ExecutionAttestation, TaskOrigin};
 use evo_core::optimization::{ModelRequestContext, ModelStage, OptimizationTrace, TraceOutcome};
 use evo_storage::budget::RootBudgetAuthorization;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 const NS: &str = "n";
 const SCOPE: &str = "claim-scope";
@@ -351,6 +352,14 @@ impl World {
     }
 
     fn runner(&self, claimed: bool) -> Box<dyn DevRunner> {
+        self.runner_at(claimed, Arc::new(|| 100))
+    }
+
+    fn runner_at(
+        &self,
+        claimed: bool,
+        clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Box<dyn DevRunner> {
         let claim = self.job.claim.clone();
         match self.evaluator {
             Evaluator::ConfigProjection => {
@@ -360,7 +369,7 @@ impl World {
                     self.grader.clone(),
                     "claim-control",
                     600,
-                    Arc::new(|| 100),
+                    clock,
                 )
                 .unwrap();
                 if claimed {
@@ -376,7 +385,7 @@ impl World {
                     self.grader.clone(),
                     "claim-control",
                     600,
-                    Arc::new(|| 100),
+                    clock,
                 )
                 .unwrap();
                 if claimed {
@@ -415,6 +424,19 @@ impl World {
         meanwhile.await;
         pause.resume.notify_one();
         run.await
+    }
+
+    /// Runs the claimed evaluator until its first reservation commits and
+    /// drops it there, leaving the row Reserved in the job's account.
+    async fn abandoned_after_reserving(&self) {
+        let pause = self.job.pause();
+        let runner = self.runner(true);
+        let run = runner.run(self.request.clone());
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("ran past its reservation: {result:?}"),
+            () = pause.reached.notified() => {}
+        }
     }
 
     async fn release_reserved(&self) {
@@ -748,6 +770,114 @@ async fn a_candidate_is_withheld_from_a_ledger_that_is_not_the_jobs() {
     );
     session.commit().await.unwrap();
     assert_eq!(withheld(&world).await, 1);
+}
+
+#[tokio::test]
+async fn a_retry_under_a_lost_claim_releases_the_jobs_reserved_row() {
+    if !in_own_process("a_retry_under_a_lost_claim_releases_the_jobs_reserved_row") {
+        return;
+    }
+    for evaluator in EVALUATORS {
+        let world = World::new(evaluator).await;
+        world.abandoned_after_reserving().await;
+        assert_eq!(world.rows().await[0].state, BudgetCallState::Reserved);
+        assert_eq!(world.job.account(&world.store).await.len(), 1);
+        world.job.expire_lease(&world.store).await;
+        conflict(
+            world.runner(true).run(world.request.clone()).await,
+            "management job lease fence changed",
+        );
+        let rows = world.rows().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, BudgetCallState::Released);
+        assert_eq!(
+            rows[0].terminal_reason.as_deref(),
+            Some("management_pre_dispatch_v1.job_stopped")
+        );
+        assert!(rows[0].dispatch_id.is_none());
+    }
+}
+
+/// The call lease is judged when the dispatch is written, not at the earlier
+/// samples of the same run.
+#[tokio::test]
+async fn a_call_lease_that_runs_out_before_the_dispatch_releases_the_row() {
+    if !in_own_process("a_call_lease_that_runs_out_before_the_dispatch_releases_the_row") {
+        return;
+    }
+    for evaluator in EVALUATORS {
+        let world = World::new(evaluator).await;
+        // How many more samples read the reservation's time.
+        let early = Arc::new(AtomicI64::new(i64::MAX));
+        let clock = {
+            let early = early.clone();
+            Arc::new(move || {
+                if early.fetch_sub(1, Ordering::SeqCst) > 0 {
+                    100
+                } else {
+                    701
+                }
+            })
+        };
+        let pause = world.job.pause();
+        let runner = world.runner_at(true, clock);
+        let run = runner.run(world.request.clone());
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("ran past its reservation: {result:?}"),
+            () = pause.reached.notified() => {}
+        }
+        assert_eq!(world.rows().await[0].lease_until, 700);
+        // The registered evaluator samples once more before it opens the
+        // dispatch transaction; that sample still reads the earlier time.
+        early.store(
+            i64::from(evaluator == Evaluator::Registered),
+            Ordering::SeqCst,
+        );
+        pause.resume.notify_one();
+        let result = run.await;
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        let rows = world.rows().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, BudgetCallState::Released);
+        assert!(rows[0].dispatch_id.is_none());
+    }
+}
+
+/// Only an authorized empty root makes an empty parent the zero-skill baseline;
+/// any other parent authority leaves the projection refused.
+#[tokio::test]
+async fn an_empty_parent_is_the_baseline_only_under_an_empty_root() {
+    let world = World::new(Evaluator::Registered).await;
+    let mut session = world.store.session().await.unwrap();
+    let mut records = Vec::new();
+    for digest in [
+        &world.request.parent_bundle_digest,
+        &world.request.candidate_bundle_digest,
+    ] {
+        records.push(
+            crate::compiler::verify_current_bundle_in_session(
+                &mut session,
+                &world.executor,
+                digest,
+                &world.request.environment_digest,
+                1,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    session.commit().await.unwrap();
+    assert!(records[0].bundle.skill.content.is_empty());
+    assert!(is_zero_skill_baseline(&records[0], &records[1]));
+    let mut wire = serde_json::to_value(&records[0]).unwrap();
+    wire["original_parent"] = serde_json::json!({
+        "authority": "approved_release",
+        "release_id": "claim-release",
+        "bundle": wire["bundle"],
+    });
+    let released = serde_json::from_value(wire).unwrap();
+    assert!(!is_zero_skill_baseline(&released, &records[1]));
 }
 
 /// The journal is where a candidate reaches the ledger check, in the
