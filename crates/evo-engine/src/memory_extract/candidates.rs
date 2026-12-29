@@ -380,7 +380,8 @@ fn fix<'a>(
         return Ok(());
     };
     let command = failed.command.signal.as_ref();
-    let Some(signal) = command.and_then(|command| command.fix_of(&line.text)) else {
+    let text = output.fix_text.as_deref().unwrap_or("");
+    let Some(signal) = command.and_then(|command| command.fix_of(text)) else {
         return Ok(());
     };
     let shown: Vec<&str> = paths.take(CHANGED_PATHS_MAX).collect();

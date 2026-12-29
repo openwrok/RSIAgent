@@ -1169,3 +1169,35 @@ fn a_hidden_path_in_the_text_of_a_file_or_a_secret_in_a_path_does_not_hide_it() 
     );
     assert_eq!(summaries(&got).len(), 3);
 }
+
+#[test]
+fn the_qualifier_is_normalized_from_the_whole_line() {
+    let fix = |line: &str| {
+        let mut trace = Trace::default();
+        trace.run_at(1, "make", "error", json!(1), line);
+        trace.change(2, "a.c");
+        trace.run_at(3, "make", "ok", Value::Null, "");
+        let mut got = trace.extract();
+        assert_eq!(got.candidates[0].family, SignalFamily::Fix);
+        got.candidates.remove(0)
+    };
+    // As a diagnostic and, without one, as the last structured line. The hex
+    // value starts before byte 240 and ends after it.
+    for head in ["error: ", "✕ adds "] {
+        let filler = "y".repeat(231 - head.len());
+        let line = |hex: &str| format!("{head}{filler} {hex}");
+        let first = fix(&line("0123456789abcdef"));
+        let second = fix(&line("fedcba9876543210"));
+        assert_eq!(first.signal_sha256, second.signal_sha256, "{head}");
+        let want = format!("{head}{filler} <hex>");
+        assert_eq!(first.signal.qualifier(), Some(want.as_str()));
+        // The stored line is still cut at 240 bytes.
+        let details = first.own_details.unwrap();
+        assert_eq!(details.lines().next().unwrap().len(), 240, "{head}");
+    }
+    // The first diagnostic is used even when other lines follow.
+    let got = fix("error: at 0xab:12\ntest a ... FAILED");
+    assert_eq!(got.signal.qualifier(), Some("error: at <hex>:<n>"));
+    let long = fix(&format!("error: {}", "z".repeat(400)));
+    assert_eq!(long.signal.qualifier().unwrap().len(), 256);
+}
