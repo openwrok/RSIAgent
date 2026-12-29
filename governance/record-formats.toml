@@ -478,7 +478,7 @@ class = "stored"
 capacity = "management_job_records"
 counted_as = "rsia.management_job.v2"
 cleanup = "redact"
-occurrence_time = ""
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.development_step_control.v1"
@@ -855,13 +855,14 @@ pattern = '''RevocableSourceKind::|ManagementRevocationSourceKind|\bvalidate_sou
 "crates/evo-engine/src/optimization.rs::compiler_source_revoked" = 1
 "crates/evo-engine/src/optimization.rs::put_stage_content_edges" = 1
 "crates/evo-engine/src/review.rs::read_stage" = 1
+"crates/evo-engine/src/service.rs::refuse_trusted_run_id" = 1
 "crates/evo-engine/src/seeds.rs::revalidate" = 1
 "crates/evo-engine/src/streaming_evaluator.rs::validate_node_shape" = 1
 "crates/evo-storage/src/capacity.rs::tombstone" = 1
 "crates/evo-storage/src/lib.rs::enum ManagementRevocationResultV2" = 2
 "crates/evo-storage/src/lib.rs::enum ManagementRevocationSourceKind" = 1
 "crates/evo-storage/src/lib.rs::upstream_rows_in_tx" = 3
-"crates/evo-storage/src/lifecycle.rs::begin_revoke_in_session" = 2
+"crates/evo-storage/src/lifecycle.rs::begin_revoke_in_session" = 3
 "crates/evo-storage/src/lifecycle.rs::validate_source" = 1
 "crates/evo-storage/src/revocation.rs::namespace_collision_in_tx" = 2
 "crates/evo-storage/src/revocation.rs::registered_source_in_tx" = 2
