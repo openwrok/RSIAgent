@@ -1,12 +1,25 @@
-"""Pre-first-dispatch verification of prior dispatch records against Git main.
+"""Pre-first-dispatch verification of dispatch records against Git origin/main.
 
 Before the first paid dispatch under an authorization (authorization_seq = k),
-all records with authorization_seq < k in both the local dispatches.jsonl and
-the proxy-persisted dispatches.jsonl MUST match the corresponding file(s) on
-`main` line-for-line (exact order and exact bytes per line). Any missing line,
-modified line, reordered line, extra prior line, future authorization_seq row,
-already-committed seq>=k row on `main`, symlink/FIFO/corrupt file, or unreadable
-`main` reference refuses dispatch fail-closed with zero upstream calls.
+every canonical dispatch file derived from HardStopDispatchLedger.config is
+verified against `refs/remotes/origin/main` (pinned to a mandatory
+`expected_main_commit` obtained from GitHub):
+
+  - The full bytes on `refs/remotes/origin/main` MUST be an exact byte-for-byte
+    prefix of both the local working-tree file and the proxy-persisted file.
+  - Rows with `authorization_seq == k` are permitted ONLY in the current
+    authorization's dispatch file (allowing safe resume after interruption).
+  - Rows with `authorization_seq > k` are refused everywhere (main, local, or
+    proxy), preventing superseded authorizations from ever dispatching again.
+  - Rows with `authorization_seq < k` MUST match identically in count, order,
+    and raw bytes across `refs/remotes/origin/main`, local, and proxy.
+  - The verified proxy rows on disk MUST match the inner HardStopDispatchLedger
+    in-memory rows loaded at open/recover time.
+
+Git queries run read-only with scrubbed `GIT_*` environment, disabled global
+and system configs, `GIT_NO_REPLACE_OBJECTS=1`, `core.fsmonitor=false`,
+`core.hooksPath=/dev/null`, and fail-closed refusal of repositories with
+`info/grafts` or `objects/info/alternates`.
 
 Python 3.12 standard library only. Covers plan2:P0-5, plan2:D-79, plan2:D-117,
 and plan2:D-121.
@@ -22,14 +35,25 @@ import stat
 import subprocess
 import sys
 import threading
-from typing import Any, Callable, Sequence
+from typing import Any, Sequence
+
+MAIN_REF = "refs/remotes/origin/main"
 
 
 def _load_sibling(module_name: str, filename: str) -> Any:
     existing = sys.modules.get(module_name)
     if existing is not None:
         return existing
-    path = Path(__file__).resolve().parent / filename
+    path = (Path(__file__).resolve().parent / filename).resolve()
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if mod_file is not None:
+            try:
+                if Path(mod_file).resolve() == path:
+                    sys.modules[module_name] = mod
+                    return mod
+            except OSError:
+                continue
     spec = importlib.util.spec_from_file_location(module_name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -51,11 +75,11 @@ class MainDispatchVerifyError(Exception):
 
 
 class MainDispatchUnreadableError(MainDispatchVerifyError):
-    """Raised fail-closed when Git main or a required prior dispatch file cannot be read."""
+    """Raised fail-closed when Git origin/main or a required dispatch file cannot be read safely."""
 
 
 class MainDispatchMismatchError(MainDispatchVerifyError):
-    """Raised when local or proxy prior dispatch lines diverge from Git main."""
+    """Raised when local, proxy, or in-memory dispatch records diverge from Git origin/main."""
 
 
 @dataclass(frozen=True)
@@ -89,6 +113,7 @@ def _safe_git_env() -> dict[str, str]:
         GIT_TERMINAL_PROMPT="0",
         GIT_NO_LAZY_FETCH="1",
         GIT_ALLOW_PROTOCOL="none",
+        GIT_NO_REPLACE_OBJECTS="1",
     )
     return env
 
@@ -109,7 +134,9 @@ def _validate_rel_path(rel_path: str) -> str:
         or any(part in ("", ".", "..") for part in p.parts)
         or p.as_posix() != rel_path
     ):
-        raise MainDispatchUnreadableError(f"unsafe or non-canonical repository-relative path: {rel_path!r}")
+        raise MainDispatchUnreadableError(
+            f"unsafe or non-canonical repository-relative path: {rel_path!r}"
+        )
     return rel_path
 
 
@@ -163,14 +190,72 @@ def _run_git_readonly(
         raise MainDispatchUnreadableError(f"git command failed: {exc}") from exc
 
 
-def _resolve_main_commit(repo_root: Path, main_ref: str) -> str:
-    if type(main_ref) is not str or not main_ref or "\x00" in main_ref or main_ref.startswith("-"):
-        raise MainDispatchUnreadableError(f"invalid main_ref: {main_ref!r}")
+def _check_git_metadata_dir(git_dir: Path) -> None:
+    if git_dir.is_symlink() or not git_dir.is_dir():
+        raise MainDispatchUnreadableError(f"git metadata directory is invalid or symlink: {git_dir}")
+    for sub in (git_dir / "info", git_dir / "objects", git_dir / "objects" / "info"):
+        if sub.is_symlink():
+            raise MainDispatchUnreadableError(f"git metadata subdirectory is a symlink: {sub}")
+    for forbidden in (
+        git_dir / "info" / "grafts",
+        git_dir / "objects" / "info" / "alternates",
+        git_dir / "objects" / "info" / "http-alternates",
+    ):
+        try:
+            os.lstat(forbidden)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise MainDispatchUnreadableError(
+                f"cannot inspect git metadata path {forbidden}: {exc}"
+            ) from exc
+        raise MainDispatchUnreadableError(
+            f"repository contains forbidden git override file: {forbidden}"
+        )
+
+
+def _verify_git_repo_integrity(repo_root: Path) -> None:
     if not repo_root.is_dir():
-        raise MainDispatchUnreadableError(f"repo_root does not exist or is not a directory: {repo_root}")
-    res = _run_git_readonly(repo_root, ("rev-parse", "--verify", f"{main_ref}^{{commit}}"), text=True)
+        raise MainDispatchUnreadableError(
+            f"repo_root does not exist or is not a directory: {repo_root}"
+        )
+    res = _run_git_readonly(
+        repo_root,
+        ("rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"),
+        text=True,
+    )
+    lines = res.stdout.splitlines() if res.returncode == 0 else []
+    if res.returncode != 0 or len(lines) != 3 or any(not ln.strip() for ln in lines):
+        raise MainDispatchUnreadableError(f"cannot inspect git repository metadata at {repo_root}")
+    toplevel_raw, git_dir_raw, common_dir_raw = lines
+    try:
+        if Path(toplevel_raw).resolve() != repo_root.resolve():
+            raise MainDispatchUnreadableError(
+                f"repo_root {repo_root} is not the git repository toplevel ({toplevel_raw})"
+            )
+    except OSError as exc:
+        raise MainDispatchUnreadableError(f"cannot resolve repo_root {repo_root}: {exc}") from exc
+
+    checked: set[Path] = set()
+    for raw_dir in (git_dir_raw, common_dir_raw):
+        d = Path(raw_dir)
+        if not d.is_absolute():
+            d = repo_root / d
+        if d in checked:
+            continue
+        checked.add(d)
+        _check_git_metadata_dir(d)
+
+
+def _resolve_main_commit(repo_root: Path) -> str:
+    _verify_git_repo_integrity(repo_root)
+    res = _run_git_readonly(
+        repo_root,
+        ("rev-parse", "--verify", f"{MAIN_REF}^{{commit}}"),
+        text=True,
+    )
     if res.returncode != 0 or not res.stdout.strip():
-        raise MainDispatchUnreadableError(f"cannot resolve main_ref {main_ref!r}")
+        raise MainDispatchUnreadableError(f"cannot resolve {MAIN_REF!r}")
     commit = res.stdout.strip()
     if len(commit) != 40 or any(ch not in "0123456789abcdef" for ch in commit):
         raise MainDispatchUnreadableError(f"unexpected commit SHA from git rev-parse: {commit!r}")
@@ -215,20 +300,21 @@ def _read_blob_from_main(
     return show_res.stdout
 
 
-def _extract_prior_lines(
+def _parse_dispatch_lines(
     raw: bytes,
     *,
     authorization_seq: int,
     label: str,
-    allow_current_seq_rows: bool = True,
-) -> list[bytes]:
-    """Validate every JSONL dispatch line strictly and return raw lines with seq < authorization_seq."""
+    allow_current_seq_rows: bool,
+) -> tuple[list[bytes], list[dict[str, Any]]]:
+    """Validate every JSONL dispatch line strictly and return (prior_raw_lines, all_rows)."""
     if not raw:
-        return []
+        return [], []
     if not raw.endswith(b"\n"):
         raise MainDispatchMismatchError(f"{label}: truncated trailing line without newline")
     raw_lines = raw.split(b"\n")[:-1]
     prior_lines: list[bytes] = []
+    all_rows: list[dict[str, Any]] = []
     seen_current = False
 
     for line_no, raw_line in enumerate(raw_lines, 1):
@@ -267,8 +353,9 @@ def _extract_prior_lines(
                     f"{label}:{line_no}: prior authorization_seq={row_seq} appears after seq={authorization_seq}"
                 )
             prior_lines.append(raw_line)
+        all_rows.append(obj)
 
-    return prior_lines
+    return prior_lines, all_rows
 
 
 def _compare_lines_strict(
@@ -298,7 +385,7 @@ def _validate_verify_args(
     repo_root: Path,
     authorization_seq: int,
     targets: Sequence[DispatchVerificationTarget],
-    expected_main_commit: str | None,
+    expected_main_commit: str,
 ) -> None:
     if not isinstance(repo_root, Path) or not repo_root.is_absolute():
         raise ValueError(f"repo_root must be an absolute Path: {repo_root!r}")
@@ -313,34 +400,28 @@ def _validate_verify_args(
         raise ValueError(
             "authorization_seq >= 2 requires at least one target with required_on_main=True"
         )
-    if expected_main_commit is not None:
-        if (
-            type(expected_main_commit) is not str
-            or len(expected_main_commit) != 40
-            or any(ch not in "0123456789abcdef" for ch in expected_main_commit)
-        ):
-            raise ValueError("expected_main_commit must be a 40-char lowercase hex SHA")
+    if (
+        type(expected_main_commit) is not str
+        or len(expected_main_commit) != 40
+        or any(ch not in "0123456789abcdef" for ch in expected_main_commit)
+    ):
+        raise ValueError("expected_main_commit must be a 40-char lowercase hex SHA")
 
 
 def targets_from_ledger_config(
     config: Any,
     *,
     repo_root: Path,
-    local_mirror_root: Path | None = None,
 ) -> tuple[DispatchVerificationTarget, ...]:
     """Derive canonical DispatchVerificationTarget entries from a HardStopConfig.
 
-    Validates all canonical paths and prior authorization sequence coverage so
-    callers cannot omit a prior directory or supply a non-canonical path.
+    Validates canonical paths, zero symlinks, and complete 1..k-1 prior sequence
+    coverage so callers cannot omit a prior directory or substitute non-canonical paths.
     """
     if not isinstance(config, dispatch_ledger.HardStopConfig):
         raise ValueError("config must be a dispatch_ledger.HardStopConfig instance")
     if not isinstance(repo_root, Path) or not repo_root.is_absolute():
         raise ValueError(f"repo_root must be an absolute Path: {repo_root!r}")
-    if local_mirror_root is not None and (
-        not isinstance(local_mirror_root, Path) or not local_mirror_root.is_absolute()
-    ):
-        raise ValueError(f"local_mirror_root must be an absolute Path: {local_mirror_root!r}")
     if type(config.authorization_seq) is not int or config.authorization_seq < 1:
         raise ValueError("config.authorization_seq must be an integer >= 1")
 
@@ -361,12 +442,17 @@ def targets_from_ledger_config(
         raise ValueError(f"missing prior authorization specs for authorization_seq {missing}")
 
     dispatch_ledger._validate_config_ledger_paths(config)
+    if config.dispatches_path.is_symlink():
+        raise ValueError(f"dispatches_path must not be a symlink: {config.dispatches_path}")
 
-    local_base = repo_root if local_mirror_root is None else local_mirror_root
     # main_rel_path -> [proxy_path, is_prior, is_current]
     entries: dict[str, list[Any]] = {}
 
     for spec in sorted(config.prior_authorizations, key=lambda s: s.authorization_seq):
+        if spec.dispatches_path.is_symlink():
+            raise ValueError(
+                f"prior authorization_seq {spec.authorization_seq} dispatches_path must not be a symlink"
+            )
         prior_reg = (
             spec.registration_id
             if spec.registration_id is not None
@@ -380,13 +466,7 @@ def targets_from_ledger_config(
             dispatch_ledger.expected_dispatch_relative_dir(config.budget_line, prior_reg)
             / "dispatches.jsonl"
         ).as_posix()
-        if prior_rel in entries:
-            if entries[prior_rel][0].resolve() != spec.dispatches_path.resolve():
-                raise ValueError(
-                    f"conflicting proxy_path for prior target {prior_rel!r}: "
-                    f"{entries[prior_rel][0]} vs {spec.dispatches_path}"
-                )
-        else:
+        if prior_rel not in entries:
             entries[prior_rel] = [spec.dispatches_path, True, False]
 
     cur_rel = (
@@ -394,11 +474,6 @@ def targets_from_ledger_config(
         / "dispatches.jsonl"
     ).as_posix()
     if cur_rel in entries:
-        if entries[cur_rel][0].resolve() != config.dispatches_path.resolve():
-            raise ValueError(
-                f"conflicting proxy_path for renewal target {cur_rel!r}: "
-                f"{entries[cur_rel][0]} vs {config.dispatches_path}"
-            )
         entries[cur_rel][2] = True
     else:
         entries[cur_rel] = [config.dispatches_path, False, True]
@@ -409,7 +484,7 @@ def targets_from_ledger_config(
         result.append(
             DispatchVerificationTarget(
                 main_rel_path=rel_path,
-                local_path=local_base / rel_path,
+                local_path=repo_root / rel_path,
                 proxy_path=proxy_path,
                 required_on_main=bool(is_prior),
                 allow_current_seq_rows=bool(is_current),
@@ -418,15 +493,13 @@ def targets_from_ledger_config(
     return tuple(result)
 
 
-def verify_prior_dispatches_against_main(
+def _verify_targets_against_main(
     *,
     repo_root: Path,
     authorization_seq: int,
     targets: Sequence[DispatchVerificationTarget],
-    main_ref: str = "refs/remotes/origin/main",
-    expected_main_commit: str | None = None,
-) -> dict[str, Any]:
-    """Verify local and proxy dispatches.jsonl prior rows (< authorization_seq) match main line-for-line."""
+    expected_main_commit: str,
+) -> tuple[dict[str, Any], dict[Path, list[dict[str, Any]]]]:
     _validate_verify_args(
         repo_root=repo_root,
         authorization_seq=authorization_seq,
@@ -434,52 +507,60 @@ def verify_prior_dispatches_against_main(
         expected_main_commit=expected_main_commit,
     )
 
-    main_commit = _resolve_main_commit(repo_root, main_ref)
-    if expected_main_commit is not None and main_commit != expected_main_commit:
+    main_commit = _resolve_main_commit(repo_root)
+    if main_commit != expected_main_commit:
         raise MainDispatchMismatchError(
-            f"main_ref {main_ref!r} resolved to {main_commit}, expected {expected_main_commit}"
+            f"{MAIN_REF!r} resolved to {main_commit}, expected {expected_main_commit}"
         )
     total_checked = 0
     file_results: list[dict[str, Any]] = []
     seen_rel_paths: set[str] = set()
+    proxy_rows_by_resolved: dict[Path, list[dict[str, Any]]] = {}
 
     for target in targets:
         rel_path = _validate_rel_path(target.main_rel_path)
         if rel_path in seen_rel_paths:
             raise ValueError(f"duplicate verification target main_rel_path: {rel_path!r}")
         seen_rel_paths.add(rel_path)
+
         main_blob = _read_blob_from_main(
             repo_root,
             main_commit,
             rel_path,
             required=(authorization_seq >= 2 and target.required_on_main),
         )
-        main_prior = (
-            _extract_prior_lines(
-                main_blob,
-                authorization_seq=authorization_seq,
-                label=f"main:{rel_path}",
-                allow_current_seq_rows=False,
-            )
-            if main_blob is not None
-            else []
+        main_bytes = b"" if main_blob is None else main_blob
+        main_prior, _main_rows = _parse_dispatch_lines(
+            main_bytes,
+            authorization_seq=authorization_seq,
+            label=f"main:{rel_path}",
+            allow_current_seq_rows=target.allow_current_seq_rows,
         )
 
         local_bytes = _read_regular_file_bytes(target.local_path, label="local dispatches")
         proxy_bytes = _read_regular_file_bytes(target.proxy_path, label="proxy dispatches")
 
-        local_prior = _extract_prior_lines(
+        local_prior, _local_rows = _parse_dispatch_lines(
             local_bytes,
             authorization_seq=authorization_seq,
             label=f"local:{target.local_path.name}",
             allow_current_seq_rows=target.allow_current_seq_rows,
         )
-        proxy_prior = _extract_prior_lines(
+        proxy_prior, proxy_rows = _parse_dispatch_lines(
             proxy_bytes,
             authorization_seq=authorization_seq,
             label=f"proxy:{target.proxy_path.name}",
             allow_current_seq_rows=target.allow_current_seq_rows,
         )
+
+        if not local_bytes.startswith(main_bytes):
+            raise MainDispatchMismatchError(
+                f"{rel_path}: local dispatches does not start with exact {MAIN_REF} bytes"
+            )
+        if not proxy_bytes.startswith(main_bytes):
+            raise MainDispatchMismatchError(
+                f"{rel_path}: proxy dispatches does not start with exact {MAIN_REF} bytes"
+            )
 
         _compare_lines_strict(
             main_prior, local_prior, source_label="local dispatches", rel_path=rel_path
@@ -488,6 +569,7 @@ def verify_prior_dispatches_against_main(
             main_prior, proxy_prior, source_label="proxy dispatches", rel_path=rel_path
         )
 
+        proxy_rows_by_resolved[target.proxy_path.resolve()] = proxy_rows
         total_checked += len(main_prior)
         file_results.append(
             {
@@ -496,51 +578,55 @@ def verify_prior_dispatches_against_main(
             }
         )
 
-    return {
+    report = {
         "ok": True,
         "main_commit": main_commit,
         "authorization_seq": authorization_seq,
         "checked_prior_lines": total_checked,
         "files": file_results,
     }
+    return report, proxy_rows_by_resolved
 
 
-def make_pre_first_dispatch_guard(
+def verify_prior_dispatches_against_main(
     *,
     repo_root: Path,
     authorization_seq: int,
     targets: Sequence[DispatchVerificationTarget],
-    main_ref: str = "refs/remotes/origin/main",
-    expected_main_commit: str | None = None,
-) -> Callable[[], dict[str, Any]]:
-    """Build a zero-argument pre-first-dispatch verification hook."""
-    _validate_verify_args(
+    expected_main_commit: str,
+) -> dict[str, Any]:
+    """Low-level comparator verifying explicit targets against refs/remotes/origin/main.
+
+    NOTE: This function is NOT a dispatch gate because it accepts caller-supplied
+    `targets` and `authorization_seq`. Production dispatch enforcement MUST use
+    `GuardedDispatchGate` wrapping a `HardStopDispatchLedger`, which derives
+    canonical targets and `authorization_seq` solely from `inner.config` and
+    cross-checks the ledger's in-memory rows against disk.
+    """
+    report, _ = _verify_targets_against_main(
         repo_root=repo_root,
         authorization_seq=authorization_seq,
         targets=targets,
         expected_main_commit=expected_main_commit,
     )
-    frozen_targets = tuple(targets)
-
-    def _guard() -> dict[str, Any]:
-        return verify_prior_dispatches_against_main(
-            repo_root=repo_root,
-            authorization_seq=authorization_seq,
-            targets=frozen_targets,
-            main_ref=main_ref,
-            expected_main_commit=expected_main_commit,
-        )
-
-    return _guard
+    return report
 
 
 class GuardedDispatchGate:
-    """Thread-safe DispatchGate wrapper enforcing main dispatch verification before the first call.
+    """Thread-safe DispatchGate enforcing origin/main verification before the first call.
 
-    Wraps a HardStopDispatchLedger (or compatible DispatchGate) inside MeteringProxyServer.
-    Before forwarding the first request under authorization_seq, verifies all prior dispatch
-    lines in both local and proxy files match Git `main` line-for-line. Any failure latches
-    this gate permanently closed so zero upstream calls or ledger writes occur.
+    Accepts ONLY a `dispatch_ledger.HardStopDispatchLedger` instance and derives
+    `authorization_seq` and all canonical verification targets exclusively from
+    `inner_gate.config`. Before forwarding the first request, verifies that:
+
+      1. `refs/remotes/origin/main` in `repo_root` equals `expected_main_commit`
+         (with `GIT_NO_REPLACE_OBJECTS=1` and zero `grafts`/`alternates`),
+      2. every canonical target obeys the byte-prefix and `authorization_seq`
+         rules across `refs/remotes/origin/main`, local working tree, and proxy,
+      3. the verified proxy files on disk match `inner_gate`'s in-memory rows.
+
+    Any failure latches the gate permanently closed with zero upstream calls or
+    ledger writes.
     """
 
     def __init__(
@@ -548,37 +634,23 @@ class GuardedDispatchGate:
         inner_gate: Any,
         *,
         repo_root: Path,
-        authorization_seq: int,
-        targets: Sequence[DispatchVerificationTarget],
-        main_ref: str = "refs/remotes/origin/main",
-        expected_main_commit: str | None = None,
+        expected_main_commit: str,
     ) -> None:
-        if (
-            inner_gate is None
-            or not callable(getattr(inner_gate, "before_forward", None))
-            or not callable(getattr(inner_gate, "after_settle", None))
-            or type(getattr(inner_gate, "budget_line", None)) is not str
-        ):
-            raise ValueError("inner_gate must implement DispatchGate")
+        if not isinstance(inner_gate, dispatch_ledger.HardStopDispatchLedger):
+            raise TypeError(
+                "inner_gate must be a dispatch_ledger.HardStopDispatchLedger instance"
+            )
+        targets = targets_from_ledger_config(inner_gate.config, repo_root=repo_root)
         _validate_verify_args(
             repo_root=repo_root,
-            authorization_seq=authorization_seq,
+            authorization_seq=inner_gate.config.authorization_seq,
             targets=targets,
             expected_main_commit=expected_main_commit,
         )
-        inner_cfg = getattr(inner_gate, "config", None)
-        if isinstance(inner_cfg, dispatch_ledger.HardStopConfig):
-            if inner_cfg.authorization_seq != authorization_seq:
-                raise ValueError(
-                    f"authorization_seq ({authorization_seq}) does not match inner ledger "
-                    f"authorization_seq ({inner_cfg.authorization_seq})"
-                )
 
         self._inner_gate = inner_gate
         self._repo_root = repo_root
-        self._authorization_seq = authorization_seq
-        self._targets = tuple(targets)
-        self._main_ref = main_ref
+        self._authorization_seq = inner_gate.config.authorization_seq
         self._expected_main_commit = expected_main_commit
         self._guard_lock = threading.Lock()
         self._verified = False
@@ -607,14 +679,68 @@ class GuardedDispatchGate:
             return self._verification_report
 
     def register_proxy(self, proxy_id: str) -> None:
-        reg_fn = getattr(self._inner_gate, "register_proxy", None)
-        if callable(reg_fn):
-            reg_fn(proxy_id)
+        self._inner_gate.register_proxy(proxy_id)
 
     def unregister_proxy(self, proxy_id: str) -> None:
-        unreg_fn = getattr(self._inner_gate, "unregister_proxy", None)
-        if callable(unreg_fn):
-            unreg_fn(proxy_id)
+        self._inner_gate.unregister_proxy(proxy_id)
+
+    def _verify_inner_ledger_matches_disk(
+        self, proxy_rows_by_resolved: dict[Path, list[dict[str, Any]]]
+    ) -> None:
+        inner = self._inner_gate
+        with inner._lock:
+            if inner.damaged or not inner.backfill_done:
+                raise MainDispatchUnreadableError(
+                    "inner HardStopDispatchLedger is damaged or has not completed recover()"
+                )
+            try:
+                inner._verify_pinned_locked(inner._pinned_dispatches, "dispatches.jsonl")
+            except dispatch_ledger.LedgerError as exc:
+                raise MainDispatchMismatchError(
+                    f"inner ledger pinned dispatches.jsonl changed on disk: {exc}"
+                ) from exc
+
+            current_resolved = inner.config.dispatches_path.resolve()
+            disk_current_rows = proxy_rows_by_resolved.get(current_resolved)
+            if disk_current_rows is None:
+                raise MainDispatchUnreadableError(
+                    "verified target set missing current ledger dispatches.jsonl"
+                )
+            disk_external_rows: list[dict[str, Any]] = []
+            for resolved_path in sorted(
+                p for p in proxy_rows_by_resolved if p != current_resolved
+            ):
+                disk_external_rows.extend(proxy_rows_by_resolved[resolved_path])
+
+            disk_cur_canon = [
+                dispatch_ledger.canonical_jcs_bytes(r) for r in disk_current_rows
+            ]
+            mem_cur_canon = [dispatch_ledger.canonical_jcs_bytes(r) for r in inner._rows]
+            if disk_cur_canon != mem_cur_canon:
+                raise MainDispatchMismatchError(
+                    "current dispatches.jsonl on disk diverges from inner ledger in-memory rows"
+                )
+
+            disk_ext_canon = [
+                dispatch_ledger.canonical_jcs_bytes(r) for r in disk_external_rows
+            ]
+            mem_ext_canon = [
+                dispatch_ledger.canonical_jcs_bytes(r) for r in inner._prior_external_rows
+            ]
+            if disk_ext_canon != mem_ext_canon:
+                raise MainDispatchMismatchError(
+                    "prior dispatches.jsonl on disk diverges from inner ledger in-memory prior rows"
+                )
+
+            expected_cur_total = sum(
+                r["settled_usd_micros"]
+                for r in disk_current_rows
+                if r["authorization_seq"] == self._authorization_seq
+            )
+            if inner._settled_total_current != expected_cur_total:
+                raise MainDispatchMismatchError(
+                    "inner ledger in-memory current total diverges from verified disk rows"
+                )
 
     def before_forward(self, ctx: Any) -> Any:
         with self._guard_lock:
@@ -626,13 +752,16 @@ class GuardedDispatchGate:
                         reason=self._refusal_reason,
                     )
                 try:
-                    report = verify_prior_dispatches_against_main(
+                    targets = targets_from_ledger_config(
+                        self._inner_gate.config, repo_root=self._repo_root
+                    )
+                    report, proxy_rows_by_resolved = _verify_targets_against_main(
                         repo_root=self._repo_root,
                         authorization_seq=self._authorization_seq,
-                        targets=self._targets,
-                        main_ref=self._main_ref,
+                        targets=targets,
                         expected_main_commit=self._expected_main_commit,
                     )
+                    self._verify_inner_ledger_matches_disk(proxy_rows_by_resolved)
                 except MainDispatchUnreadableError as exc:
                     self._refusal_error = exc
                     self._refusal_reason = "main_dispatch_unreadable"
