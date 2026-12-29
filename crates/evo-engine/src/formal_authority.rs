@@ -455,6 +455,7 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
                 | "rsia.authenticated_bundle.v1"
                 | "rsia.authenticated_bundle.v2"
                 | "rsia.authenticated_bundle.v3"
+                | "rsia.management_private_input.v2"
                 | "rsia.host_execution_receipt.v1"
         ),
         _ => false,

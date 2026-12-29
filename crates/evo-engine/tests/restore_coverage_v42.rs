@@ -104,6 +104,7 @@ const REDACTED: &str = "rsia.redacted.v1";
 /// `curriculum.rs` keeps this constant private; the literal is the persisted value.
 const CURRICULUM_ENVELOPE_SCHEMA: &str = "rsia.curriculum_artifact_envelope.v1";
 const PRIVATE_INPUT_SCHEMA: &str = "rsia.management_private_input.v1";
+const PRIVATE_INPUT_SCHEMA_V2: &str = "rsia.management_private_input.v2";
 /// AG-051 added the replay-economic envelope to the same list; its own cases are in
 /// `restore_economic_v42.rs`. This file covers twelve action schemas.
 const ECONOMIC_ENVELOPE_SCHEMA: &str = "rsia.replay_economic_artifact_envelope.v1";
@@ -971,6 +972,7 @@ async fn read_object(database: &Path, kind: &str, id: &str) -> Option<Value> {
 
 /// A revocation of `source` on the anchor, as the delta must report it.
 struct Revocation {
+    job_id: String,
     source: String,
     seq: i64,
     digest: String,
@@ -1177,6 +1179,7 @@ impl Scenario {
         session.commit().await.unwrap();
         store.close().await;
         Revocation {
+            job_id: status.job_id.clone(),
             source: source.into(),
             seq: i64::try_from(tombstone.watermark_seq).unwrap(),
             digest: tombstone.watermark_digest.clone(),
@@ -1889,4 +1892,115 @@ async fn an_environment_drift_recorded_after_the_restore_quarantines_the_directo
     // The scope index changed on the anchor too, but it is not a compared fact:
     // the drift record is the one that is named.
     assert!(!reason.contains("consolidation-scope-"), "{reason}");
+}
+
+// ---------------------------------------------------------------------------
+// 6. the second private input format (plan2:D-81, plan2:D-122)
+// ---------------------------------------------------------------------------
+
+const PAYLOAD_TEXT: &str = "payload text derived from the source";
+const DERIVED_TEXT: &str = "compiler input derived from the source";
+
+/// The strict seven-key body. No product code writes it yet.
+fn private_input_v2_fact() -> Fact {
+    Fact::new(
+        "management private input v2",
+        "artifact",
+        "management-input-2".into(),
+        &json!({
+            "id": "management-input-2",
+            "schema_version": PRIVATE_INPUT_SCHEMA_V2,
+            "operation": "optimization.step",
+            "payload_digest": d("payload-v2"),
+            "payload": {"operation": "optimization_step", "note": PAYLOAD_TEXT},
+            "step_control_id": "step-control-1",
+            "derived": {"compiler": {"note": DERIVED_TEXT}},
+        }),
+    )
+}
+
+#[test]
+fn the_formats_the_restore_knows_but_does_not_compare_are_in_no_protected_list() {
+    let script = std::fs::read_to_string(RESTORE_SCRIPT).unwrap();
+    let not_protected = python_tuple(&script, "NOT_PROTECTED_SCHEMAS = (");
+    assert_eq!(not_protected, [PRIVATE_INPUT_SCHEMA_V2]);
+    let protected = &script[script.find("def protected_facts").unwrap()..];
+    let protected = &protected[..protected.find("def verify_delta").unwrap()];
+    let in_script = python_tuple(protected, "schema in (");
+    for schema in &not_protected {
+        assert!(!in_script.contains(schema), "{schema}");
+        assert!(
+            !PROTECTED_SCHEMA_VERSIONS.contains(&schema.as_str()),
+            "{schema}"
+        );
+        assert!(
+            !PROTECTED_ACTION_SCHEMA_VERSIONS.contains(&schema.as_str()),
+            "{schema}"
+        );
+    }
+}
+
+/// Nothing of the payload or the derived input is left; the id and the digest of
+/// the original stay.
+async fn assert_input_cleared(database: &Path, fact: &Fact) {
+    assert_redacted(database, fact).await;
+    let stored = read_object(database, fact.kind, &fact.id).await.unwrap();
+    assert_eq!(stored["id"], json!(fact.id));
+    assert_eq!(
+        stored["original_digest"],
+        json!(hash(&serde_json::to_vec(&fact.body).unwrap()))
+    );
+    assert!(stored.get("payload").is_none() && stored.get("derived").is_none());
+    let text = stored.to_string();
+    assert!(
+        !text.contains(PAYLOAD_TEXT) && !text.contains(DERIVED_TEXT),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn an_older_backup_with_a_private_input_v2_restores_and_the_revocation_clears_it_again() {
+    let fact = private_input_v2_fact().depends_on("run", SOURCE_RUN);
+    let scenario = Scenario::with_backup(std::slice::from_ref(&fact)).await;
+    let revocation = scenario.revoke_and_clean(SOURCE_RUN).await;
+    assert_input_cleared(&scenario.live, &fact).await;
+
+    let job_id = revocation.job_id.clone();
+    let delta = scenario.delta("delta.json", &[revocation]);
+    let restored = scenario.restore("restored", &delta);
+    restored.assert_restored("private input v2 cleared after the backup", 1);
+
+    // The backup predates the revocation, so the row is back, with the source
+    // revoked and its cleanup still to run.
+    assert_eq!(
+        read_object(&restored.data(), fact.kind, &fact.id).await,
+        Some(fact.body.clone())
+    );
+    assert!(
+        read_object(&restored.data(), "tombstone", SOURCE_RUN)
+            .await
+            .is_some()
+    );
+    let store = Store::open(&restored.data()).await.unwrap();
+    let admin = admin();
+    let mut status = LifecycleStore::cleanup_status(&admin, &store, &job_id)
+        .await
+        .unwrap();
+    assert_ne!(status.state, CleanupState::Complete, "{status:?}");
+    for _ in 0..64 {
+        if matches!(status.state, CleanupState::Complete | CleanupState::Failed) {
+            break;
+        }
+        status = LifecycleStore::cleanup_step(&admin, &store, &job_id, 100, 10)
+            .await
+            .unwrap();
+    }
+    assert_eq!(status.state, CleanupState::Complete, "{status:?}");
+    store.close().await;
+    assert_input_cleared(&restored.data(), &fact).await;
+    assert!(
+        read_object(&restored.data(), "tombstone", SOURCE_RUN)
+            .await
+            .is_some()
+    );
 }
