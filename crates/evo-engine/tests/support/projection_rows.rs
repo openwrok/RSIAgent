@@ -36,6 +36,15 @@ pub async fn rows_match_views(
             .await
             .unwrap();
         assert_eq!(digest, view.report_digest, "{report_id}");
+        // The engine writes no audit row that names such a report.
+        if view.variant != VerifiedReportVariant::CompleteBatch {
+            assert!(
+                done.untimed
+                    .iter()
+                    .any(|row| (row.class, row.id.as_str()) == ("report", report_id.as_str())),
+                "{done:?}"
+            );
+        }
         seen.push((report_id, view.variant, view.evidence_scope));
     }
     seen
