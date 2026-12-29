@@ -683,6 +683,9 @@ fn inspect_process_state(pid: u32) -> ProcessState {
 
 #[cfg(unix)]
 fn kill_process_group_with(pgid: u32, kill_cfg: KillConfig<'_>) {
+    if pgid <= 1 {
+        return;
+    }
     let target = format!("-{pgid}");
     let args = ["-KILL", "--", target.as_str()];
     let invoke = |spec: ProgramSpec<'_>| {
@@ -2045,5 +2048,57 @@ mod tests {
         assert!(status.success());
         assert_eq!(inspect_process_state(pid), ProcessState::Gone);
         assert!(!pid_is_alive(pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_process_group_refuses_zero_and_one() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let log_path = base.path().join("guarded-kill.log");
+        let fallback_log = base.path().join("guarded-kill-fallback.log");
+        let fake_kill = write_test_script(
+            base.path(),
+            "fake-kill-guard.sh",
+            &format!(
+                "printf '%s|%s\\n' \"$#\" \"$*\" >> '{}'\n",
+                log_path.display()
+            ),
+        );
+        let fallback_kill = write_test_script(
+            base.path(),
+            "fake-kill-fallback.sh",
+            &format!(
+                "printf '%s|%s\\n' \"$#\" \"$*\" >> '{}'\n",
+                fallback_log.display()
+            ),
+        );
+        let primary_arg = [fake_kill.as_os_str()];
+        let fallback_arg = [fallback_kill.as_os_str()];
+        let cfg = KillConfig {
+            primary: ProgramSpec::sh(&primary_arg),
+            fallback: ProgramSpec::sh(&fallback_arg),
+        };
+
+        // pgid 0 (caller's own process group) and pgid 1 (all user processes
+        // as `-1`) must return immediately without invoking kill at all.
+        kill_process_group_with(0, cfg);
+        kill_process_group_with(1, cfg);
+        assert!(
+            !log_path.exists(),
+            "kill must not be invoked for pgid 0 or 1: {:?}",
+            fs::read_to_string(&log_path)
+        );
+        assert!(!fallback_log.exists(), "fallback kill must not be invoked");
+
+        // pgid >= 2 still invokes kill with exact `-KILL -- -<pgid>`.
+        kill_process_group_with(2, cfg);
+        kill_process_group_with(123_456, cfg);
+        let lines: Vec<String> = fs::read_to_string(&log_path)
+            .expect("read guarded kill log")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines, vec!["3|-KILL -- -2", "3|-KILL -- -123456"]);
+        assert!(!fallback_log.exists());
     }
 }
