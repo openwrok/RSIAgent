@@ -98,7 +98,8 @@ crates/evo-storage/tests/memory_schema.rs	include_str!("../migrations/0009_memor
 crates/evo-storage/tests/memory_schema.rs	include_str!("../migrations/0010_model_routing.sql"),	0010
 crates/evo-storage/tests/memory_schema.rs	use evo_storage::{PLAN2_MIGRATIONS_FROZEN, Store};	PLAN2_MIGRATIONS_FROZEN
 crates/evo-storage/tests/memory_schema_snapshot.rs	//! The memory and view index schema of migration 0009 against the checked-in	0009
-crates/evo-storage/tests/memory_schema_snapshot.rs	/// The tables 0009 creates, and the indexes it adds to earlier tables.	0009
+crates/evo-storage/tests/memory_schema_snapshot.rs	/// The tables and triggers 0009 creates, and the indexes it adds to earlier tables.	0009
+crates/evo-storage/tests/memory_schema_snapshot.rs	/// migration shows here; what 0009 adds is in the snapshot.	0009
 crates/evo-storage/tests/occurrence_register.rs	/// The thirteenth entry that came with 0009: an object body, in seconds.	0009
 crates/evo-storage/tests/occurrence_register.rs	/// The three millisecond columns of migration 0010.	0010
 crates/evo-storage/tests/occurrence_register.rs	/// The twelve millisecond columns of migration 0009.	0009
