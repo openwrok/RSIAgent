@@ -22,8 +22,11 @@
 //! another; the provider is a scripted transport behind the real
 //! `PersistentModelBroker`, so the model calls reach the real ledger.
 
+#[path = "support/model_answer.rs"]
+mod model_answer;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
+
 use async_trait::async_trait;
 use evo_core::contract::{
     CapabilityLevel, HostCapabilities, HostSurfaceManifest, ImproverPatch, Profile, SkillSnapshot,
@@ -931,7 +934,7 @@ impl ScriptedTransport {
                 },
             },
         };
-        serde_json::to_string(&vec![suggestion]).map_err(|_| Error::Internal)
+        Ok(crate::model_answer::model_answer(request, &[suggestion]))
     }
 }
 

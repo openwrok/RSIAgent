@@ -5,7 +5,7 @@
 use evo_core::routing::RoutingStage;
 use evo_core::{Context, Error, Result, Role, canonical_fingerprint, hash};
 use evo_storage::Store;
-use evo_storage::routing::{RoutingBindResponse, parse_routing_bind_request};
+use evo_storage::routing::{RoutingBindResponse, ServiceState, parse_routing_bind_request};
 use serde_json::{Value, json};
 use sqlx::{Connection, SqliteConnection};
 use std::path::PathBuf;
@@ -884,4 +884,72 @@ async fn a_used_request_key_does_not_retire() {
     );
     session.commit().await.unwrap();
     assert_eq!(rows(&fixture).await, before);
+}
+
+async fn state_of(store: &Store, ctx: &Context, id: &str) -> ServiceState {
+    let mut session = store.session().await.unwrap();
+    let state = session.service_state(ctx, id).await.unwrap();
+    session.commit().await.unwrap();
+    state
+}
+
+#[tokio::test]
+async fn the_state_of_a_service_is_read_per_namespace() {
+    let fixture = fixture().await;
+    let store = &fixture.store;
+    let other = ctx("other", "admin-1", Role::Admin);
+    assert_eq!(
+        state_of(store, &admin(), "svc-a").await,
+        ServiceState::Unregistered
+    );
+    register(store, &admin(), "svc-a", 1).await.unwrap();
+    assert_eq!(
+        state_of(store, &admin(), "svc-a").await,
+        ServiceState::Active
+    );
+    assert_eq!(
+        state_of(store, &other, "svc-a").await,
+        ServiceState::Unregistered
+    );
+    retire(store, &admin(), "svc-a").await.unwrap();
+    assert_eq!(
+        state_of(store, &admin(), "svc-a").await,
+        ServiceState::Retired
+    );
+    assert_eq!(
+        state_of(store, &other, "svc-a").await,
+        ServiceState::Unregistered
+    );
+    // The broker reads as the Host.
+    let host = ctx(NS, "trusted-broker", Role::Host);
+    assert_eq!(state_of(store, &host, "svc-a").await, ServiceState::Retired);
+}
+
+// A reservation is made by a Session that has read the state first. A retirement
+// committed in between, by another process, must not leave that reservation.
+#[tokio::test]
+async fn a_write_after_a_read_that_a_retirement_overtook_fails() {
+    let fixture = fixture().await;
+    register(&fixture.store, &admin(), "svc-a", 1)
+        .await
+        .unwrap();
+    register(&fixture.store, &admin(), "svc-b", 1)
+        .await
+        .unwrap();
+    let mut session = fixture.store.session().await.unwrap();
+    assert_eq!(
+        session.service_state(&admin(), "svc-a").await.unwrap(),
+        ServiceState::Active
+    );
+    let other = Store::open(&fixture.path).await.unwrap();
+    retire(&other, &admin(), "svc-a").await.unwrap();
+    let written = session
+        .retire_service_registration(&admin(), "svc-b", "late-write", &hash(b"late-write"), NOW)
+        .await;
+    assert!(written.is_err(), "{written:?}");
+    drop(session);
+    assert_eq!(
+        state_of(&fixture.store, &admin(), "svc-b").await,
+        ServiceState::Active
+    );
 }

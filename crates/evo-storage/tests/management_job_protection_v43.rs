@@ -251,3 +251,43 @@ async fn running_and_draining_capacity_preserves_existing_limits() {
         "unreadable history cannot count as zero"
     );
 }
+
+/// A current job written before the routing and control keys existed.
+const UNROUTED_JOB: &str = r#"{"id":"management-job-unrouted","schema_version":"rsia.management_job.v2","operation":"optimization.step","request_key":"unrouted","payload_digest":"digest","owner_actor":"admin","owner_role":"admin","state":"queued","step":"accepted","private_input_ref":"management-input-unrouted","result":null,"error_code":null,"cancel_requested":false,"lease_token":null,"lease_until":0,"generation":0,"diagnostics":[],"created_at":1}"#;
+
+fn with_member(member: &str) -> String {
+    format!("{},{member}}}", &UNROUTED_JOB[..UNROUTED_JOB.len() - 1])
+}
+
+fn read_and_write_back(raw: &str) -> evo_core::Result<String> {
+    Ok(serde_json::to_string(&evo_storage::decode_management_job(raw)?).unwrap())
+}
+
+#[test]
+fn routing_and_control_keys_are_optional_strict_members_of_a_current_job() {
+    assert_eq!(read_and_write_back(UNROUTED_JOB).unwrap(), UNROUTED_JOB);
+
+    let digest = hash(b"routing");
+    let all = with_member(&format!(
+        r#""routing_policy_digest":"{digest}","routing_model_digest":"{digest}","development_control_id":"control-1.a:b_c""#
+    ));
+    assert_eq!(read_and_write_back(&all).unwrap(), all);
+
+    for key in ["routing_policy_digest", "routing_model_digest"] {
+        for bad in [
+            "null".to_owned(),
+            "1".to_owned(),
+            format!("\"{}\"", digest.to_uppercase()),
+            format!("\"{}\"", &digest[..63]),
+            format!("\"{digest}0\""),
+            format!("\"g{}\"", &digest[1..]),
+        ] {
+            let raw = with_member(&format!("\"{key}\":{bad}"));
+            assert!(read_and_write_back(&raw).is_err(), "{key}: {bad}");
+        }
+    }
+    for bad in ["null", "1", "\"\"", "\"has space\"", "\"a/b\""] {
+        let raw = with_member(&format!("\"development_control_id\":{bad}"));
+        assert!(read_and_write_back(&raw).is_err(), "{bad}");
+    }
+}
