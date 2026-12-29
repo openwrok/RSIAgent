@@ -44,7 +44,7 @@ SIGNFLIP_GOLDEN_PATH = (
 GATE0_VERDICT_PRIORITY = {"invalid": 0, "fail": 1, "pass": 2}
 L2_STATUS_PRIORITY = {"invalid": 0, "not_rejected": 1, "rejected": 2}
 A3_SIX_STEP_HYPOTHESES: tuple[tuple[str, str, str, bool], ...] = (
-    ("H1", "B0", "A", False),
+    ("H1", "B0+C", "A", False),
     ("H2", "B0+C", "B0", False),
     ("H3", "B0+C", "C", False),
     ("H4", "B0+C", "B1", True),
@@ -360,6 +360,17 @@ def evaluate_a2_l2_outcomes(
     p_primary = _exact_fraction(primary["signflip"]["p"])
     primary_rejected = p_primary < alpha
 
+    b0_vs_b0x = sf.recompute_from_outcomes(
+        outcomes,
+        treatment_arm="B0",
+        control_arm="B0x",
+        seed=seed,
+        mc_replicates=mc_replicates,
+        bootstrap_replicates=bootstrap_replicates,
+    )
+    secondary_tested = primary_rejected
+    secondary_rejected = secondary_tested and (_exact_fraction(b0_vs_b0x["signflip"]["p"]) < alpha)
+
     # B0 vs Mem-Min is strictly descriptive (NO p-value, NO non-inferiority gate, NO LCB/UCB).
     raw_desc = sf.recompute_from_outcomes(
         outcomes,
@@ -381,6 +392,9 @@ def evaluate_a2_l2_outcomes(
         "ok": True,
         "primary_b0_vs_a": primary,
         "primary_rejected": primary_rejected,
+        "secondary_b0_vs_b0x": b0_vs_b0x,
+        "secondary_tested": secondary_tested,
+        "secondary_rejected": secondary_rejected,
         "descriptive_b0_vs_mem_min": descriptive_only,
     }
 
@@ -474,7 +488,7 @@ def evaluate_a3_six_step_sequence(
             }
         )
 
-    # A-3 effect eligibility requires steps 1..3 (B0>A, B0+C>B0, B0+C>C) all rejected!
+    # A-3 effect eligibility requires steps 1..3 (B0+C>A, B0+C>B0, B0+C>C) all rejected!
     effect_eligible = all(steps[i]["rejected"] for i in range(3))
     return {
         "ok": True,

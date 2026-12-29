@@ -104,6 +104,8 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
         self.assertTrue(a2_eval["ok"])
         self.assertEqual(a2_eval["primary_b0_vs_a"]["valid_clusters"], 75)
         self.assertTrue(a2_eval["primary_rejected"])
+        self.assertTrue(a2_eval["secondary_tested"])
+        self.assertTrue(a2_eval["secondary_rejected"])
         # Pure descriptive B0 vs Mem-Min MUST NOT contain non-inferiority p-value or LCB/UCB!
         desc = a2_eval["descriptive_b0_vs_mem_min"]
         self.assertNotIn("p_value", desc)
@@ -127,14 +129,16 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
         self.assertTrue(a3_eval["effect_eligible"])
 
     def test_a3_five_arm_six_step_stopping_order_and_b1_premise_guard(self) -> None:
-        # 1) Stop at step 1 (B0 <= A) -> steps 2..6 MUST NOT be tested; effect_eligible=False!
+        # 1) Stop at step 1 (B0+C <= A) -> steps 2..6 MUST NOT be tested; effect_eligible=False!
         rows_stop1 = self.mod.build_synthetic_l2_outcomes(
             stage="a3",
-            arm_pass_rates={"A": 0.60, "B0": 0.50, "B1": 0.65, "C": 0.90, "B0+C": 0.95},
+            arm_pass_rates={"A": 0.70, "B0": 0.40, "B1": 0.50, "C": 0.45, "B0+C": 0.65},
         )
         s1 = self.mod.evaluate_a3_six_step_sequence(
             rows_stop1, seed=303, mc_replicates=400, bootstrap_replicates=400
         )
+        self.assertEqual(s1["steps"][0]["treatment_arm"], "B0+C")
+        self.assertEqual(s1["steps"][0]["control_arm"], "A")
         self.assertTrue(s1["steps"][0]["tested"])
         self.assertFalse(s1["steps"][0]["rejected"])
         self.assertEqual(s1["stopped_at_step"], 1)
@@ -144,7 +148,7 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
             self.assertFalse(later["rejected"])
             self.assertEqual(later["status"], "not_tested_stopped_earlier")
 
-        # 2) Pass step 1 (B0 > A), fail step 2 (B0+C <= B0) -> stops at step 2; steps 3..6 not tested; effect_eligible=False!
+        # 2) Pass step 1 (B0+C > A), fail step 2 (B0+C <= B0) -> stops at step 2; steps 3..6 not tested; effect_eligible=False!
         rows_stop2 = self.mod.build_synthetic_l2_outcomes(
             stage="a3",
             arm_pass_rates={"A": 0.20, "B0": 0.70, "B1": 0.30, "C": 0.40, "B0+C": 0.65},
