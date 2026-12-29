@@ -4191,3 +4191,147 @@ async fn a_missing_call_stops_its_root_only_once_every_other_row_is_closed() {
     };
     tokio::join!(Box::pin(run(None)), Box::pin(run(Some(1))));
 }
+
+/// Revokes a source and finishes the cleanup, so that the step's private input
+/// is redacted and its account can only be read historically.
+async fn redact_private_input(fx: &PaidFixture, job: &ManagementJobV2) {
+    let mut cleanup = LifecycleStore::begin_revoke(
+        &fx.admin,
+        &fx.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "run-failure".into(),
+        },
+        "after real paid dispatch",
+        now().unwrap(),
+    )
+    .await
+    .unwrap();
+    while cleanup.state != CleanupState::Complete {
+        cleanup =
+            LifecycleStore::cleanup_step(&fx.admin, &fx.store, &cleanup.job_id, 8, now().unwrap())
+                .await
+                .unwrap();
+    }
+    let body: String =
+        sqlx::query_scalar("SELECT body FROM objects WHERE kind='artifact' AND id=?")
+            .bind(&job.private_input_ref)
+            .fetch_one(&sql(fx).await)
+            .await
+            .unwrap();
+    assert!(!body.contains("paid-management"), "{body}");
+}
+
+async fn differs_after_redaction(name: &'static str) {
+    let fx = paid_fixture(1).await;
+    let (waiting, call) = drained(&fx).await;
+    redact_private_input(&fx, &waiting).await;
+    let pool = sql(&fx).await;
+    let done =
+        match name {
+            "root_budget_id" => sqlx::query(
+                "UPDATE objects SET body=json_set(body,'$.optimization.calls[0].root_budget_id',
+                 'another-root') WHERE kind='job' AND id=?",
+            )
+            .bind(&waiting.id)
+            .execute(&pool)
+            .await,
+            // Either change also takes the row out of its group's listing, so it
+            // is found by its key.
+            "namespace" => {
+                sqlx::query("UPDATE root_budget_calls SET namespace='elsewhere' WHERE call_id=?")
+                    .bind(&call.call_id)
+                    .execute(&pool)
+                    .await
+            }
+            "dispatch_group_id" => {
+                add_group(&fx, "another-group").await;
+                sqlx::query(
+                "UPDATE root_budget_calls SET dispatch_group_id='another-group' WHERE call_id=?",
+            )
+            .bind(&call.call_id)
+            .execute(&pool)
+            .await
+            }
+            _ => unreachable!(),
+        }
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1, "{name}");
+    reconcile(&fx).await;
+    listed_twice_under(&fx, &waiting.id, &call.call_id, name).await;
+}
+
+#[tokio::test]
+async fn a_redacted_step_still_lists_how_its_registered_call_differs() {
+    tokio::join!(
+        Box::pin(differs_after_redaction("root_budget_id")),
+        Box::pin(differs_after_redaction("namespace")),
+        Box::pin(differs_after_redaction("dispatch_group_id")),
+    );
+}
+
+/// The same closing is redone from the same draining row, once with a bound of
+/// exactly the terminal record's size and once with one byte less.
+#[tokio::test]
+async fn a_terminal_of_exactly_the_record_limit_is_written_and_one_byte_less_is_not() {
+    let fx = paid_fixture(4).await;
+    let queued = accepted(&fx).await;
+    let group = job_group(&fx.admin, &queued.id);
+    foreign_row(
+        &fx,
+        &group,
+        "foreign-call",
+        Foreign::Reserved { lease_seconds: 4 },
+    )
+    .await;
+    end(&fx, &queued.id, Ending::Cancel).await;
+    paid_state(&fx, &queued.id, ManagementJobState::Draining).await;
+    let draining = raw_record(&fx.store, &fx.admin, &queued.id).await;
+    ledger_terminal(&fx, &queued.id, "foreign_ledger_call").await;
+    let exact = raw_record(&fx.store, &fx.admin, &queued.id).await.len();
+    for limit in [exact, exact - 1] {
+        let done = sqlx::query("UPDATE objects SET body=? WHERE kind='job' AND id=?")
+            .bind(&draining)
+            .bind(&queued.id)
+            .execute(&sql(&fx).await)
+            .await
+            .unwrap();
+        assert_eq!(done.rows_affected(), 1);
+        let restarted = ManagementDispatcher::new(fx.store.clone(), vec![fx.admin.clone()])
+            .unwrap()
+            .with_management_record_limit(limit);
+        assert_eq!(restarted.recover_pending().await.unwrap(), 1);
+        let closed = held_when(&fx, &queued.id, |job| {
+            job.state == ManagementJobState::Blocked || !overflow(job).is_empty()
+        })
+        .await;
+        if limit == exact {
+            assert_eq!(closed.state, ManagementJobState::Blocked);
+            assert_eq!(
+                raw_record(&fx.store, &fx.admin, &queued.id).await.len(),
+                exact
+            );
+        } else {
+            assert_eq!(closed.state, ManagementJobState::Draining);
+            assert!(closed.result.is_none());
+            assert_eq!(overflow(&closed)[0].limit_bytes, limit as u64);
+        }
+    }
+}
+
+/// The audit of a missing call is written when it is first seen, also when the
+/// lists only fit later.
+#[tokio::test]
+async fn a_missing_call_audited_while_oversized_is_not_audited_again_when_it_fits() {
+    let mut fx = paid_fixture(1).await;
+    fx.dispatcher = fx.dispatcher.clone().with_management_record_limit(1);
+    let (waiting, call) = drained(&fx).await;
+    delete_row(&fx, &call.call_id).await;
+    held_when(&fx, &waiting.id, |job| !overflow(job).is_empty()).await;
+    let audit = "management.optimization.ledger_call_missing";
+    assert_eq!(audits(&fx, audit).await, 1);
+    restart(&fx).await;
+    let (_, missing) = ledger_terminal(&fx, &waiting.id, "ledger_call_missing").await;
+    assert_eq!(missing.len(), 1);
+    assert_eq!(audits(&fx, audit).await, 1);
+}

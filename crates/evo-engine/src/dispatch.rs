@@ -5703,6 +5703,14 @@ struct OptimizationAccounting {
     known_none: bool,
 }
 
+/// A reservation that never left and whose lease has run out. The lease still
+/// covers its last instant.
+fn expired_undispatched_reservation(call: &evo_storage::budget::BudgetCallRecord, at: i64) -> bool {
+    call.state == evo_storage::budget::BudgetCallState::Reserved
+        && call.dispatch_id.is_none()
+        && at > call.lease_until
+}
+
 fn ledger_row_open(call: &evo_storage::budget::BudgetCallRecord) -> bool {
     matches!(
         call.state,
@@ -8391,10 +8399,7 @@ impl ManagementDispatcher {
         // Reconciliation takes no Reserved row, so one that was never
         // dispatched is released once its lease has run out.
         for (call, _) in &mut facts.foreign {
-            if call.state != evo_storage::budget::BudgetCallState::Reserved
-                || call.dispatch_id.is_some()
-                || at <= call.lease_until
-            {
+            if !expired_undispatched_reservation(call, at) {
                 continue;
             }
             let fence = evo_storage::budget::BudgetCallFence {
@@ -10487,6 +10492,124 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_reservation_is_releasable_only_once_its_lease_is_over() {
+        use evo_storage::budget::{BudgetCallRecord, BudgetCallState, BudgetStage};
+        let reserved = BudgetCallRecord {
+            billing_scope: "scope".into(),
+            call_id: "call".into(),
+            dispatch_group_id: "group".into(),
+            namespace: "n".into(),
+            stage: BudgetStage::Reflection,
+            actual_input_digest: "a".repeat(64),
+            request_artifact: None,
+            reserved_micros: 1,
+            state: BudgetCallState::Reserved,
+            lease_token: "lease".into(),
+            lease_epoch: 1,
+            lease_until: 700,
+            dispatch_id: None,
+            provider_request_id: None,
+            usage_record_id: None,
+            output_digest: None,
+            actual_cost_micros: None,
+            actual_currency: None,
+            actual_pricing_version: None,
+            execution_provenance: None,
+            actual_model_digest: None,
+            transport_artifact: None,
+            response_artifact: None,
+            response_usable: None,
+            response_block_reason: None,
+            execution_closed: false,
+            execution_closed_at: None,
+            execution_close_reason: None,
+            terminal_reason: None,
+            created_at: 100,
+            dispatched_at: None,
+            finalized_at: None,
+        };
+        assert!(!expired_undispatched_reservation(&reserved, 699));
+        assert!(!expired_undispatched_reservation(&reserved, 700));
+        assert!(expired_undispatched_reservation(&reserved, 701));
+        let mut sent = reserved.clone();
+        sent.dispatch_id = Some("dispatch".into());
+        assert!(!expired_undispatched_reservation(&sent, 701));
+        let mut closed = reserved;
+        closed.state = BudgetCallState::Released;
+        assert!(!expired_undispatched_reservation(&closed, 701));
+    }
+
+    #[test]
+    fn every_protected_code_outlives_a_flood_of_other_diagnostics() {
+        // Written out so that a code dropped from the list is noticed here.
+        const JOB_CODES: [&str; 15] = [
+            "invalid_input",
+            "forbidden",
+            "not_found",
+            "conflict",
+            "budget_unavailable",
+            "cancelled",
+            "clock_regressed",
+            "occurrence_time_column_invalid",
+            "internal_error",
+            "blocked_partial_commit",
+            "management_worker_exited",
+            "optimization_backend_unconfigured",
+            "source_revoked",
+            "management_record_too_large",
+            "ledger_call_missing",
+        ];
+        let step_codes = crate::optimization::STEP_TERMINAL_CODES;
+        assert!(!step_codes.is_empty());
+        for code in JOB_CODES.iter().chain(step_codes) {
+            let mut job = diagnostic_job("optimization.step");
+            push_diagnostic(&mut job, code, 1);
+            for at in 0..40 {
+                push_diagnostic(&mut job, &format!("other_{at}"), 2 + at);
+            }
+            assert_eq!(job.diagnostics.len(), 32, "{code}");
+            assert!(
+                job.diagnostics.iter().any(|one| one.code == *code),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_code_displaces_its_own_entry_before_any_other() {
+        let count = |job: &ManagementJobV2, code: &str| {
+            job.diagnostics
+                .iter()
+                .filter(|one| one.code == code)
+                .count()
+        };
+        let mut job = diagnostic_job("optimization.step");
+        for (at, code) in ["not_found", "forbidden", "invalid_input"]
+            .into_iter()
+            .enumerate()
+        {
+            push_diagnostic(&mut job, code, at as i64);
+        }
+        for at in 0..40 {
+            push_diagnostic(&mut job, "conflict", 10 + at);
+        }
+        assert_eq!(job.diagnostics.len(), 32);
+        for code in ["not_found", "forbidden", "invalid_input"] {
+            assert_eq!(count(&job, code), 1, "{code}");
+        }
+
+        // The only older entry of the incoming code goes, not another one.
+        let mut job = diagnostic_job("optimization.step");
+        push_diagnostic(&mut job, "conflict", 1);
+        for at in 0..31 {
+            push_diagnostic(&mut job, "noise", 2 + at);
+        }
+        push_diagnostic(&mut job, "conflict", 100);
+        assert_eq!(count(&job, "conflict"), 1);
+        assert_eq!(count(&job, "noise"), 31);
+    }
+
     #[tokio::test]
     async fn diagnostics_of_other_operations_carry_no_ledger_field() {
         let dir = tempfile::tempdir().unwrap();
@@ -10495,7 +10618,11 @@ mod tests {
             .unwrap();
         let admin = Context::new("n", "admin", Role::Admin).unwrap();
         let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
-        for operation in ["experiment.register", "evaluation.start"] {
+        for operation in [
+            "experiment.register",
+            "evaluation.start",
+            "release.activate",
+        ] {
             let mut job = diagnostic_job(operation);
             job.request_key = "plain".into();
             job.id = stable_id("management-job", &admin, operation, "plain");
