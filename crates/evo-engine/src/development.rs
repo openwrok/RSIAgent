@@ -2786,10 +2786,13 @@ impl RegisteredDevelopmentRunner {
         &self,
         control_id: &str,
     ) -> Result<std::result::Result<JobEvaluator, &'static str>> {
-        use crate::development_evaluator::select_evaluator;
+        use crate::development_evaluator::{process_uid_is_refused, select_evaluator};
         let selected = select_evaluator(&self.store, &self.executor, control_id).await?;
         if let Some(code) = selected.terminal_code() {
             return Ok(Err(code));
+        }
+        if process_uid_is_refused() {
+            return Ok(Err("optimization_backend_unconfigured"));
         }
         let mut session = self.store.session().await?;
         let control =

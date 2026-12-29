@@ -234,6 +234,23 @@ async fn a_later_revoke_watermark_leaves_the_zero_skill_parent_readable() {
 }
 
 #[tokio::test]
+async fn a_candidate_without_a_body_is_not_compiled_or_evaluated() {
+    let (world, table) = world("bodyless").await;
+    let job = run(&world, &table).await;
+    assert_eq!(
+        outcome(&job),
+        (
+            ManagementJobState::Blocked,
+            "optimization_completed",
+            Some("edit_compile_failed")
+        )
+    );
+    let stages = &job.optimization.as_ref().unwrap().stages;
+    assert!(stages.iter().all(|stage| stage.kind != "edit_compiled"));
+    assert_eq!(count(&world, DEVELOPMENT_ROWS).await, 0);
+}
+
+#[tokio::test]
 async fn an_identity_only_control_is_blocked_before_any_reservation() {
     let (mut world, table) = world("scoring").await;
     let environment = world.request["compiler"]["environment_digest"]
@@ -302,4 +319,22 @@ async fn an_empty_root_without_its_credential_is_blocked_and_nothing_is_written_
     )
     .await;
     assert_eq!(credentials, 0);
+}
+
+/// Run as root this is the refusal; run otherwise, the same world evaluates.
+#[tokio::test]
+async fn a_root_process_is_unconfigured_before_any_reservation() {
+    let (world, table) = world("losing").await;
+    let job = run(&world, &table).await;
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let root = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .is_some_and(|ids| ids.split_whitespace().take(2).any(|id| id == "0"));
+    if root {
+        assert_eq!(outcome(&job), blocked("optimization_backend_unconfigured"));
+        assert_unspent(&world, &table, &job).await;
+    } else {
+        assert_evaluated(&world, &job).await;
+    }
 }
