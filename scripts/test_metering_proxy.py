@@ -2225,19 +2225,15 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
         proxy = self._start_h_proxy(up, gate=gate)
         req_body = json.dumps({"model": self.reg_model, "max_tokens": 100}).encode("utf-8")
 
-        # Call 1 MUST handle 5,000-digit Content-Length cleanly without post_gate_dispatch_exception,
-        # settling via gate.after_settle as reserve/usage_incomplete and never wedging!
+        # Call 1 MUST handle 5,000-digit Content-Length safely across Python 3.12.x security
+        # patch levels (200 usage_incomplete or 502 no_response): settled exactly once at full
+        # reserve_u, arm never wedged in 409, and subsequent requests succeed!
         st1, _ = self._raw_post(proxy, req_body)
-        self.assertEqual(st1, 200)
+        self.assertIn(st1, (200, 502))
         self.assertEqual(len(gate.after_calls), 1)
         self.assertEqual(gate.after_calls[0]["settled_by"], "reserve")
-        self.assertEqual(gate.after_calls[0]["terminal_reason"], "usage_incomplete")
-        self.assertFalse(
-            any(
-                e.get("reason") == "post_gate_dispatch_exception"
-                for e in proxy.arm_state().escalations
-            )
-        )
+        self.assertEqual(gate.after_calls[0]["settled_usd_micros"], gate.before_calls[0].reserve_u)
+        self.assertIn(gate.after_calls[0]["terminal_reason"], ("usage_incomplete", "no_response"))
 
         # Call 2 succeeds normally (arm is NOT wedged in 409)!
         st2, _ = self._raw_post(proxy, req_body)
@@ -2417,6 +2413,22 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
     def test_h_r1_1_close_blocks_post_close_body_and_drains_inflight_dispatch(self) -> None:
         import socket
 
+        class _ObservableLock:
+            """Synchronization helper detecting when a waiter queues on _dispatch_serial_lock."""
+
+            def __init__(self) -> None:
+                self._inner = threading.Lock()
+                self.waiter_queued = threading.Event()
+
+            def __enter__(self) -> _ObservableLock:
+                if not self._inner.acquire(blocking=False):
+                    self.waiter_queued.set()
+                    self._inner.acquire()
+                return self
+
+            def __exit__(self, *_exc: Any) -> None:
+                self._inner.release()
+
         up = _FakeUpstream(
             lambda h, r: _send_json_response(
                 h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
@@ -2424,8 +2436,8 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
         )
         self.addCleanup(up.close)
 
-        # 1) Normal AND canary paths: send ONLY headers before close(), then send body after close() ->
-        #    MUST return 503 proxy_closing, 0 outbound, 0 gate calls!
+        # 1) Normal AND canary paths: send ONLY headers, synchronize via _read_request_body event
+        #    (no fixed sleep!), close(), then send body -> 503 proxy_closing, 0 outbound, 0 gate calls!
         for is_canary in (False, True):
             with self.subTest(is_canary=is_canary):
                 gate = self._make_gate()
@@ -2441,6 +2453,14 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
                     else None
                 )
                 proxy = self._start_h_proxy(up, gate=gate, bound_ctx=ctx)
+                reading_body = threading.Event()
+                orig_read = proxy._read_request_body
+
+                def _obs_read(*args: Any, _orig: Any = orig_read, _ev: Any = reading_body, **kwargs: Any) -> bytes:
+                    _ev.set()
+                    return _orig(*args, **kwargs)
+
+                proxy._read_request_body = _obs_read  # type: ignore[method-assign]
                 body = json.dumps(
                     {"model": self.reg_model, "max_tokens": 2000 if is_canary else 50}
                 ).encode("utf-8")
@@ -2454,7 +2474,7 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
                         f"Connection: close\r\n\r\n"
                     ).encode("ascii")
                     sock.sendall(hdrs)
-                    time.sleep(0.05)
+                    self.assertTrue(reading_body.wait(timeout=5))
                     proxy.close()
                     sock.sendall(body)
                     raw_resp = b""
@@ -2470,7 +2490,8 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
                 self.assertEqual(len(up.requests), 0)
                 self.assertEqual(len(gate.before_calls), 0)
 
-        # 2) close() MUST drain an already in-flight dispatch BEFORE unregistering from gate!
+        # 2) close() MUST drain an already in-flight dispatch BEFORE unregistering from gate
+        #    (event-synchronized via _ObservableLock, zero fixed sleep!).
         entered = threading.Event()
         release = threading.Event()
 
@@ -2504,6 +2525,8 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
         tgate = _TrackingGate()
         tgate.mp = self.mp
         p_drain = self._start_h_proxy(slow_up, gate=tgate)
+        obs_drain = _ObservableLock()
+        p_drain._dispatch_serial_lock = obs_drain  # type: ignore[assignment]
         req_body = json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8")
         req_status: list[int] = []
 
@@ -2523,8 +2546,9 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
 
         t_close = threading.Thread(target=_do_close, daemon=True)
         t_close.start()
-        # While upstream is still blocked, close() MUST NOT have completed or unregistered!
-        self.assertFalse(close_done.wait(timeout=0.15))
+        # Wait until close() actually blocks on _dispatch_serial_lock behind in-flight request 1!
+        self.assertTrue(obs_drain.waiter_queued.wait(timeout=5))
+        self.assertFalse(close_done.is_set())
         self.assertFalse(any(e.startswith("unregister:") for e in events))
 
         release.set()
@@ -2532,6 +2556,155 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
         t_req.join(timeout=5)
         self.assertEqual(req_status, [200])
         self.assertLess(events.index("after"), next(i for i, e in enumerate(events) if e.startswith("unregister:")))
+
+    def test_h_r2_closing_check_inside_serial_lock_and_flag_set_at_start_of_close(self) -> None:
+        import socket
+
+        class _ObservableLock:
+            def __init__(self) -> None:
+                self._inner = threading.Lock()
+                self.waiter_queued = threading.Event()
+
+            def __enter__(self) -> _ObservableLock:
+                if not self._inner.acquire(blocking=False):
+                    self.waiter_queued.set()
+                    self._inner.acquire()
+                return self
+
+            def __exit__(self, *_exc: Any) -> None:
+                self._inner.release()
+
+        # 1) Closing check MUST be INSIDE _dispatch_serial_lock:
+        #    req 1 holds lock in upstream; req 2 arrives and queues on _dispatch_serial_lock;
+        #    another thread calls close(); release req 1 -> req 2 MUST get 503 proxy_closing,
+        #    upstream receives only 1 call, gate.before_forward called only 1 time!
+        req1_in_up = threading.Event()
+        release_req1 = threading.Event()
+
+        def _up_fn(h: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+            if not req1_in_up.is_set():
+                req1_in_up.set()
+                release_req1.wait(timeout=5)
+            _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+
+        up1 = _FakeUpstream(_up_fn)
+        self.addCleanup(up1.close)
+        gate1 = self._make_gate()
+        p1 = self._start_h_proxy(up1, gate=gate1)
+        obs_lock = _ObservableLock()
+        p1._dispatch_serial_lock = obs_lock  # type: ignore[assignment]
+        req_body = json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8")
+
+        res1: list[tuple[int, bytes]] = []
+        res2: list[tuple[int, bytes]] = []
+        t1 = threading.Thread(target=lambda: res1.append(self._raw_post(p1, req_body)), daemon=True)
+        t1.start()
+        self.assertTrue(req1_in_up.wait(timeout=5))
+
+        t2 = threading.Thread(target=lambda: res2.append(self._raw_post(p1, req_body)), daemon=True)
+        t2.start()
+        # Wait deterministically until req 2 is parked waiting on _dispatch_serial_lock!
+        self.assertTrue(obs_lock.waiter_queued.wait(timeout=5))
+
+        close_done = threading.Event()
+        t_close = threading.Thread(target=lambda: (p1.close(), close_done.set()), daemon=True)
+        t_close.start()
+        # Deadline poll until close() sets _closing = True (and shuts down server accept loop).
+        deadline = time.monotonic() + 5.0
+        while not p1._closing and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(p1._closing)
+
+        release_req1.set()
+        self.assertTrue(close_done.wait(timeout=5))
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        self.assertEqual(res1[0][0], 200)
+        self.assertEqual(res2[0][0], 503)
+        self.assertIn(b"proxy_closing", res2[0][1])
+        self.assertEqual(len(up1.requests), 1)
+        self.assertEqual(len(gate1.before_calls), 1)
+
+        # 2) _closing flag MUST be set at the START of close() (BEFORE unregister_proxy returns!):
+        #    Gate stub blocks inside unregister_proxy with an event; client that already sent
+        #    headers sends its body while close() is blocked in unregister_proxy -> MUST get
+        #    503 proxy_closing, 0 outbound, 0 before_forward calls!
+        up2 = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up2.close)
+        in_unreg = threading.Event()
+        release_unreg = threading.Event()
+        before_calls_2: list[Any] = []
+
+        class _BlockingUnregGate:
+            budget_line = "B-01"
+
+            def register_proxy(self, _pid: str) -> None:
+                return
+
+            def unregister_proxy(self, _pid: str) -> None:
+                in_unreg.set()
+                release_unreg.wait(timeout=5)
+
+            def before_forward(self, ctx: Any) -> Any:
+                before_calls_2.append(ctx)
+                return self.mp.PreForwardDecision(allowed=True, token="t-unreg")
+
+            def after_settle(self, _ctx: Any, _tok: Any, **_kw: Any) -> None:
+                return
+
+        g2 = _BlockingUnregGate()
+        g2.mp = self.mp
+        p2 = self._start_h_proxy(up2, gate=g2)
+        reading_body_2 = threading.Event()
+        orig_read_2 = p2._read_request_body
+
+        def _obs_read_2(*args: Any, **kwargs: Any) -> bytes:
+            reading_body_2.set()
+            return orig_read_2(*args, **kwargs)
+
+        p2._read_request_body = _obs_read_2  # type: ignore[method-assign]
+
+        sock = socket.create_connection(("127.0.0.1", p2.port), timeout=5)
+        try:
+            hdrs = (
+                f"POST http://{up2.host}:{up2.port}/v1/messages HTTP/1.1\r\n"
+                f"Host: {up2.host}:{up2.port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(req_body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(hdrs)
+            self.assertTrue(reading_body_2.wait(timeout=5))
+
+            close2_done = threading.Event()
+            t_close2 = threading.Thread(target=lambda: (p2.close(), close2_done.set()), daemon=True)
+            t_close2.start()
+            # Wait deterministically until close() is blocked inside unregister_proxy!
+            self.assertTrue(in_unreg.wait(timeout=5))
+
+            # Now deliver the request body BEFORE close() finishes unregister_proxy!
+            sock.sendall(req_body)
+            raw_resp_2 = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw_resp_2 += chunk
+        finally:
+            sock.close()
+            release_unreg.set()
+            t_close2.join(timeout=5)
+
+        self.assertIn(b" 503 ", raw_resp_2)
+        self.assertIn(b"proxy_closing", raw_resp_2)
+        self.assertEqual(len(up2.requests), 0)
+        self.assertEqual(len(before_calls_2), 0)
 
     def test_h_r1_5_6_lone_surrogate_model_folded_headers_and_malformed_tools(self) -> None:
         import socket
