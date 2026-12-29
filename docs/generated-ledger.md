@@ -48,7 +48,7 @@
 | `0006_revoke_cleanup.sql` | `2cb41c47cc872cbd5438e0d351f022966a150de879818bd8ac7df5967d3e0610` |
 | `0007_formal_parent_kind.sql` | `edb992c10210f3a86fea9ca3f26f1ba90b552b94083f84a2b87dca011ddc6d51` |
 | `0008_root_stage_plan.sql` | `6c343799beefa45f504a01d399b656624986ce01a97c36507f45175c44c09422` |
-| `0009_memory_substrate.sql` | `8d7c7e278fdc03ff65e522d8b763ce3113815be237afb51658530f382227d262` |
+| `0009_memory_substrate.sql` | `ed7bbc389182220c027ee2753c779fd3d13b9e50d0a67f45da644d708a96e15f` |
 | `0010_model_routing.sql` | `5e4a69a44547ba7575a609a9abd48434361d42bb3c599173404d1888f74a8d3b` |
 
 ## 5. Human Adjudications (`governance/decisions.toml`)

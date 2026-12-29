@@ -217,7 +217,7 @@ CREATE TABLE memory_recall_receipt_items (
  role TEXT NOT NULL CHECK(role IN ('offered','delivered')),
  rank INTEGER NOT NULL CHECK(rank BETWEEN 1 AND 50),
  record_id TEXT NOT NULL,
- PRIMARY KEY(receipt_id, role, rank),
+ PRIMARY KEY(receipt_id, bank_id, role, rank),
  UNIQUE(receipt_id, role, record_id),
  FOREIGN KEY(receipt_id, bank_id) REFERENCES memory_recall_receipts(receipt_id, bank_id),
  FOREIGN KEY(bank_id, record_id) REFERENCES memory_records(bank_id, record_id),
