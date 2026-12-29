@@ -5,3 +5,4 @@
 pub mod mcp_config;
 pub mod quote;
 pub mod recall_gate;
+pub mod scope;
