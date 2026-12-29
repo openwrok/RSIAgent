@@ -40,6 +40,19 @@ pub struct HostService {
 /// Store-owned RAII slot shared by all services of this deployment instance.
 pub use evo_storage::capacity::InflightPrepareGuard;
 
+/// Optional phase-2 metadata recorded on a prepared [`Run`] (plan2:ER-12,
+/// plan2:D-59, plan2:MT-20, plan2:MT-21). All fields default to `None` so
+/// single-identity v1 prepares emit the exact 9-key baseline `Run` object.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceRunMeta {
+    pub host_class: Option<String>,
+    pub ingress: Option<evo_core::ServiceRunIngress>,
+    pub host_registration: Option<evo_core::HostRegistration>,
+    pub session_id: Option<String>,
+    pub host_model: Option<String>,
+    pub eval_arm_sha256: Option<String>,
+}
+
 impl HostService {
     pub fn new(store: Store, trusted_host: Context) -> Result<Self> {
         trusted_host.require(&[Role::Host])?;
@@ -124,7 +137,13 @@ impl HostService {
         request: evo_core::Prepare,
         config: &HostPrepareConfig,
     ) -> Result<Prepared> {
-        Box::pin(self.prepare_inner(caller, request, PrepareConfiguration::legacy(config))).await
+        Box::pin(self.prepare_inner(
+            caller,
+            request,
+            PrepareConfiguration::legacy(config),
+            ServiceRunMeta::default(),
+        ))
+        .await
     }
     pub async fn prepare_complete(
         &self,
@@ -132,13 +151,38 @@ impl HostService {
         request: evo_core::Prepare,
         config: &CompleteHostPrepareConfig,
     ) -> Result<Prepared> {
-        Box::pin(self.prepare_inner(caller, request, PrepareConfiguration::complete(config))).await
+        Box::pin(self.prepare_inner(
+            caller,
+            request,
+            PrepareConfiguration::complete(config),
+            ServiceRunMeta::default(),
+        ))
+        .await
+    }
+    /// Prepares a run using a complete host configuration together with optional
+    /// phase-2 run metadata (`host_class`, `ingress`, `host_registration`,
+    /// `session_id`, `host_model`, `eval_arm_sha256`, plan2:ER-12, plan2:MT-21).
+    pub async fn prepare_complete_with_meta(
+        &self,
+        caller: &Context,
+        request: evo_core::Prepare,
+        config: &CompleteHostPrepareConfig,
+        run_meta: ServiceRunMeta,
+    ) -> Result<Prepared> {
+        Box::pin(self.prepare_inner(
+            caller,
+            request,
+            PrepareConfiguration::complete(config),
+            run_meta,
+        ))
+        .await
     }
     async fn prepare_inner(
         &self,
         caller: &Context,
         request: evo_core::Prepare,
         config: PrepareConfiguration<'_>,
+        run_meta: ServiceRunMeta,
     ) -> Result<Prepared> {
         self.authorize_model_caller(caller)?;
         request.validate()?;
@@ -242,6 +286,12 @@ impl HostService {
             status: "prepared".into(),
             source: "trusted_host_snapshot".into(),
             created_at: self.store.now()?,
+            host_class: run_meta.host_class,
+            ingress: run_meta.ingress,
+            host_registration: run_meta.host_registration,
+            session_id: run_meta.session_id,
+            host_model: run_meta.host_model,
+            eval_arm_sha256: run_meta.eval_arm_sha256,
         };
         let skills = self.projection_skills(&snapshot).await?;
         let mut limitations = vec!["model_transport_disabled".into()];
@@ -1305,6 +1355,12 @@ mod tool_only_service_controls {
                 status: "prepared".into(),
                 source: "software_component_precondition".into(),
                 created_at: now().unwrap(),
+                host_class: None,
+                ingress: None,
+                host_registration: None,
+                session_id: None,
+                host_model: None,
+                eval_arm_sha256: None,
             };
             let mut session = store.session().await.unwrap();
             session

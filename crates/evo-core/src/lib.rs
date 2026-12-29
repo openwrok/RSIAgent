@@ -318,6 +318,25 @@ pub enum CandidateState {
     Rejected,
     Revoked,
 }
+/// Ingress surface through which a multi-identity service run was prepared
+/// (plan2:ER-12, plan2:D-59).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceRunIngress {
+    Http,
+    McpBridge,
+}
+
+/// Whether the host surface selected for a multi-identity service run was a
+/// registered host surface or an unregistered structural gateway (plan2:ER-12,
+/// plan2:D-59).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HostRegistration {
+    Registered,
+    Unregistered,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
     pub id: String,
@@ -329,6 +348,18 @@ pub struct Run {
     pub status: String,
     pub source: String,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress: Option<ServiceRunIngress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_registration: Option<HostRegistration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_arm_sha256: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedbackRecord {
@@ -358,6 +389,8 @@ pub struct Release {
     pub candidate_id: String,
     pub members: Vec<String>,
     pub state: String,
+    /// Deprecated (plan2:ER-06): carries no runtime semantics.
+    #[serde(default)]
     pub canary_actors: Vec<String>,
     pub created_at: i64,
 }
