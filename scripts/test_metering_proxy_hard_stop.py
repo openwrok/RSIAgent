@@ -4614,6 +4614,510 @@ class FollowUpHardeningLedgerTests(unittest.TestCase):
             )
         self.assertFalse(dir_b.exists())
 
+    @staticmethod
+    def _snapshot_tree(root: Path) -> dict[str, bytes]:
+        snap: dict[str, bytes] = {}
+        if not root.exists():
+            return snap
+        for p in sorted(root.rglob("*")):
+            if p.is_symlink():
+                snap[str(p.relative_to(root))] = f"SYMLINK:{os.readlink(p)}".encode("utf-8")
+            elif p.is_file():
+                snap[str(p.relative_to(root))] = p.read_bytes()
+        return snap
+
+    def test_same_dir_renewal_torn_open_seq_all_prefixes_recover_and_half_begin_refused(self) -> None:
+        """Same-dir renewal recovers from every byte prefix (and missing-newline) of pending open_seq, but refuses non-open_seq torn tails unchanged."""
+        import shutil
+
+        template_cfg1 = self._cfg(
+            root_sub="torn-open-seq-template",
+            authorization_seq=1,
+            limit_total=1_000,
+            part_limits={"main": 1_000},
+        )
+        l1 = self.dl.HardStopDispatchLedger.initialize_new(template_cfg1)
+        ctx1 = _arm_ctx(self.mp, cluster_id="c-tos-1", part="main", c_cap_usd_micros=5_000)
+        dec1 = l1.before_forward(self.mp.PreForwardContext(ctx1, 100))
+        self.assertTrue(dec1.allowed)
+        l1.after_settle(
+            self.mp.PreForwardContext(ctx1, 100),
+            dec1.token,
+            settled_usd_micros=100,
+            settled_by="usage",
+            terminal_reason="completed",
+        )
+        l1.stop_dispatch(reason="renewal_handoff")
+        l1.close()
+
+        template_dir = template_cfg1.dispatches_path.parent
+        sample_cfg2 = dataclasses.replace(
+            template_cfg1,
+            authorization_seq=2,
+            limit_total_usd_micros=900,
+            part_limits_usd_micros={"main": 900},
+            prior_authorizations=(
+                self.dl.PriorAuthorizationSpec(
+                    authorization_seq=1,
+                    dispatches_path=template_cfg1.dispatches_path,
+                    inflight_log_path=template_cfg1.inflight_log_path,
+                    part_names=("main",),
+                    registration_id=template_cfg1.registration_id,
+                ),
+            ),
+        )
+        expected_open_seq_body = json.dumps(
+            {
+                "op": "open_seq",
+                "budget_line": sample_cfg2.budget_line,
+                "authorization_seq": 2,
+                "limit_sha256": self.dl._compute_limit_digest(sample_cfg2),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+        # 1) Every proper byte prefix (1..len-1) AND full line missing trailing newline (len):
+        #    recover() succeeds, inflight.jsonl ends with exactly 1 complete open_seq, .torn. backup exists,
+        #    can spend 900 and refuses the 901st micro!
+        for cut in range(1, len(expected_open_seq_body) + 1):
+            with self.subTest(prefix_len=cut):
+                cfg_case1 = self._cfg(
+                    root_sub=f"torn-open-seq-k{cut}",
+                    authorization_seq=1,
+                    limit_total=1_000,
+                    part_limits={"main": 1_000},
+                )
+                case_dir = cfg_case1.dispatches_path.parent
+                shutil.copytree(template_dir, case_dir)
+                orig_wal = cfg_case1.inflight_log_path.read_bytes()
+                cfg_case1.inflight_log_path.write_bytes(orig_wal + expected_open_seq_body[:cut])
+
+                cfg_case2 = dataclasses.replace(
+                    cfg_case1,
+                    authorization_seq=2,
+                    limit_total_usd_micros=900,
+                    part_limits_usd_micros={"main": 900},
+                    prior_authorizations=(
+                        self.dl.PriorAuthorizationSpec(
+                            authorization_seq=1,
+                            dispatches_path=cfg_case1.dispatches_path,
+                            inflight_log_path=cfg_case1.inflight_log_path,
+                            part_names=("main",),
+                            registration_id=cfg_case1.registration_id,
+                        ),
+                    ),
+                )
+                l2 = self.dl.HardStopDispatchLedger(cfg_case2)
+                try:
+                    l2.recover()
+                    wal_after = cfg_case2.inflight_log_path.read_bytes()
+                    self.assertTrue(wal_after.endswith(expected_open_seq_body + b"\n"))
+                    wal_objs = [json.loads(ln) for ln in wal_after.decode("utf-8").splitlines()]
+                    seq2_opens = [
+                        o for o in wal_objs if o.get("op") == "open_seq" and o.get("authorization_seq") == 2
+                    ]
+                    self.assertEqual(len(seq2_opens), 1)
+                    torn_baks = list(case_dir.glob("inflight.jsonl.torn.*.bak"))
+                    self.assertEqual(len(torn_baks), 1)
+
+                    ctx2 = _arm_ctx(self.mp, cluster_id=f"c-tos2-{cut}", part="main", c_cap_usd_micros=5_000)
+                    d_ok = l2.before_forward(self.mp.PreForwardContext(ctx2, 900))
+                    self.assertTrue(d_ok.allowed)
+                    l2.after_settle(
+                        self.mp.PreForwardContext(ctx2, 900),
+                        d_ok.token,
+                        settled_usd_micros=900,
+                        settled_by="usage",
+                        terminal_reason="completed",
+                    )
+                    d_ref = l2.before_forward(self.mp.PreForwardContext(ctx2, 1))
+                    self.assertFalse(d_ref.allowed)
+                    self.assertEqual(d_ref.reason, "budget_stopped")
+                finally:
+                    l2.close()
+
+        # 2) Non-open_seq torn tails (half begin, wrong-digest open_seq prefix, newline-terminated partial)
+        #    MUST still raise LedgerDamagedError and leave file bytes untouched (zero .torn. backups).
+        bad_tails = [
+            ("half_begin", b'{"arm_run_id":"' + (b"a" * 32) + b'","attempt_no":0,"op":"beg'),
+            ("newline_terminated_partial", expected_open_seq_body[:24] + b"\n"),
+            (
+                "wrong_digest_open_seq",
+                expected_open_seq_body.replace(
+                    self.dl._compute_limit_digest(sample_cfg2).encode("ascii"), b"f" * 64
+                )[:90],
+            ),
+        ]
+        for label, bad_tail in bad_tails:
+            with self.subTest(bad_tail=label):
+                cfg_bad1 = self._cfg(
+                    root_sub=f"torn-open-seq-bad-{label}",
+                    authorization_seq=1,
+                    limit_total=1_000,
+                    part_limits={"main": 1_000},
+                )
+                bad_dir = cfg_bad1.dispatches_path.parent
+                shutil.copytree(template_dir, bad_dir)
+                planted_wal = cfg_bad1.inflight_log_path.read_bytes() + bad_tail
+                cfg_bad1.inflight_log_path.write_bytes(planted_wal)
+                snap_before = self._snapshot_tree(cfg_bad1.ledger_root)
+
+                cfg_bad2 = dataclasses.replace(
+                    cfg_bad1,
+                    authorization_seq=2,
+                    limit_total_usd_micros=900,
+                    part_limits_usd_micros={"main": 900},
+                    prior_authorizations=(
+                        self.dl.PriorAuthorizationSpec(
+                            authorization_seq=1,
+                            dispatches_path=cfg_bad1.dispatches_path,
+                            inflight_log_path=cfg_bad1.inflight_log_path,
+                            part_names=("main",),
+                            registration_id=cfg_bad1.registration_id,
+                        ),
+                    ),
+                )
+                lb = self.dl.HardStopDispatchLedger(cfg_bad2)
+                try:
+                    with self.assertRaises(self.dl.LedgerDamagedError):
+                        lb.recover()
+                finally:
+                    lb.close()
+                self.assertEqual(self._snapshot_tree(cfg_bad1.ledger_root), snap_before)
+                self.assertEqual(list(bad_dir.glob("*.torn.*")), [])
+
+    def test_limit_mismatch_root_unchanged_conflicting_open_seq_bad_header_digest_and_missing_seq_header(
+        self,
+    ) -> None:
+        """Limit mismatch leaves entire ledger_root unchanged; conflicting open_seq, malformed header digest, and dispatch-row-only traces all fail closed."""
+        # 1) Three limit-mismatch cases (seq 1 raised, seq 1 lowered, seq 2 raised) -> refused & entire ledger_root unchanged!
+        cfg1 = self._cfg(
+            root_sub="limit-immutable-root",
+            authorization_seq=1,
+            limit_total=1_000,
+            part_limits={"main": 1_000},
+        )
+        l1 = self.dl.HardStopDispatchLedger.initialize_new(cfg1)
+        l1.close()
+
+        for label, bad_total, bad_part in (
+            ("seq1_raised", 2_000, {"main": 2_000}),
+            ("seq1_lowered", 500, {"main": 500}),
+        ):
+            with self.subTest(case=label):
+                snap_before = self._snapshot_tree(cfg1.ledger_root)
+                bad_cfg = dataclasses.replace(
+                    cfg1, limit_total_usd_micros=bad_total, part_limits_usd_micros=bad_part
+                )
+                lg = self.dl.HardStopDispatchLedger(bad_cfg)
+                try:
+                    with self.assertRaises(self.dl.LedgerDamagedError):
+                        lg.recover()
+                finally:
+                    lg.close()
+                self.assertEqual(self._snapshot_tree(cfg1.ledger_root), snap_before)
+
+        # Open seq 2 cleanly in same dir, then try raising (and lowering) seq 2 limit -> refused & entire ledger_root unchanged!
+        l1_s = self.dl.HardStopDispatchLedger(cfg1)
+        l1_s.recover()
+        l1_s.stop_dispatch(reason="seq1_done")
+        l1_s.close()
+
+        cfg2 = dataclasses.replace(
+            cfg1,
+            authorization_seq=2,
+            limit_total_usd_micros=1_000,
+            part_limits_usd_micros={"main": 1_000},
+            prior_authorizations=(
+                self.dl.PriorAuthorizationSpec(
+                    authorization_seq=1,
+                    dispatches_path=cfg1.dispatches_path,
+                    inflight_log_path=cfg1.inflight_log_path,
+                    part_names=("main",),
+                    registration_id=cfg1.registration_id,
+                ),
+            ),
+        )
+        l2 = self.dl.HardStopDispatchLedger(cfg2)
+        l2.recover()
+        l2.close()
+
+        for label, bad_total, bad_part in (
+            ("seq2_raised", 2_500, {"main": 2_500}),
+            ("seq2_lowered", 400, {"main": 400}),
+        ):
+            with self.subTest(case=label):
+                snap_before = self._snapshot_tree(cfg2.ledger_root)
+                bad_cfg2 = dataclasses.replace(
+                    cfg2, limit_total_usd_micros=bad_total, part_limits_usd_micros=bad_part
+                )
+                lg2 = self.dl.HardStopDispatchLedger(bad_cfg2)
+                try:
+                    with self.assertRaises(self.dl.LedgerDamagedError):
+                        lg2.recover()
+                finally:
+                    lg2.close()
+                self.assertEqual(self._snapshot_tree(cfg2.ledger_root), snap_before)
+
+        # 2) Two open_seq lines for the same seq with different digests, where the SECOND matches config!
+        #    If duplicate-conflict check is dropped, the second would overwrite the first and recover() would pass.
+        cfg_dup1 = self._cfg(root_sub="dup-open-seq", authorization_seq=1, limit_total=1_000)
+        ld1 = self.dl.HardStopDispatchLedger.initialize_new(cfg_dup1)
+        ld1.stop_dispatch(reason="done")
+        ld1.close()
+        cfg_dup2 = dataclasses.replace(
+            cfg_dup1,
+            authorization_seq=2,
+            limit_total_usd_micros=1_000,
+            part_limits_usd_micros={"main": 1_000},
+            prior_authorizations=(
+                self.dl.PriorAuthorizationSpec(
+                    authorization_seq=1,
+                    dispatches_path=cfg_dup1.dispatches_path,
+                    inflight_log_path=cfg_dup1.inflight_log_path,
+                    part_names=("main",),
+                    registration_id=cfg_dup1.registration_id,
+                ),
+            ),
+        )
+        open_wrong = json.dumps(
+            {"op": "open_seq", "budget_line": "B-01", "authorization_seq": 2, "limit_sha256": "f" * 64},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        open_right = json.dumps(
+            {
+                "op": "open_seq",
+                "budget_line": "B-01",
+                "authorization_seq": 2,
+                "limit_sha256": self.dl._compute_limit_digest(cfg_dup2),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        cfg_dup2.inflight_log_path.write_text(
+            cfg_dup2.inflight_log_path.read_text(encoding="utf-8") + open_wrong + "\n" + open_right + "\n",
+            encoding="utf-8",
+        )
+        snap_dup = self._snapshot_tree(cfg_dup2.ledger_root)
+        ld2 = self.dl.HardStopDispatchLedger(cfg_dup2)
+        try:
+            with self.assertRaisesRegex(self.dl.LedgerDamagedError, r"conflicting WAL limit_sha256"):
+                ld2.recover()
+        finally:
+            ld2.close()
+        self.assertEqual(self._snapshot_tree(cfg_dup2.ledger_root), snap_dup)
+
+        # 3) Malformed header limit_sha256 (63-char hex, uppercase hex, non-hex) refused BOTH on direct recover
+        #    AND on external prior seq 1 verified by seq 2 (where _validate_wal_entry is the sole check!).
+        for label, bad_digest in (
+            ("len63", "a" * 63),
+            ("uppercase", "A" * 64),
+            ("non_hex", "g" * 64),
+        ):
+            with self.subTest(bad_header_digest=label):
+                cfg_p = self._cfg(
+                    root_sub=f"bad-hdr-{label}",
+                    registration_id="reg-p1",
+                    authorization_seq=1,
+                    limit_total=1_000,
+                )
+                lp = self.dl.HardStopDispatchLedger.initialize_new(cfg_p)
+                lp.stop_dispatch(reason="done")
+                lp.close()
+
+                # Rewrite line 1 header with malformed limit_sha256.
+                w_lines = cfg_p.inflight_log_path.read_text(encoding="utf-8").splitlines()
+                hdr = json.loads(w_lines[0])
+                hdr["limit_sha256"] = bad_digest
+                w_lines[0] = json.dumps(hdr, sort_keys=True, separators=(",", ":"))
+                cfg_p.inflight_log_path.write_text("\n".join(w_lines) + "\n", encoding="utf-8")
+
+                # Direct recover on seq 1 refuses (and NOT with the legacy message!).
+                lp_bad = self.dl.HardStopDispatchLedger(cfg_p)
+                try:
+                    with self.assertRaises(self.dl.LedgerDamagedError) as cm_dir:
+                        lp_bad.recover()
+                    self.assertNotIn("older version", str(cm_dir.exception).lower())
+                finally:
+                    lp_bad.close()
+
+                # External prior seq 1 read by seq 2 in a fresh reg-p2 dir MUST also refuse via _validate_wal_entry!
+                cfg_s2 = self._cfg(
+                    root_sub=f"bad-hdr-{label}",
+                    registration_id="reg-p2",
+                    authorization_seq=2,
+                    limit_total=2_000,
+                    prior_authorizations=(
+                        self.dl.PriorAuthorizationSpec(
+                            authorization_seq=1,
+                            dispatches_path=cfg_p.dispatches_path,
+                            inflight_log_path=cfg_p.inflight_log_path,
+                            part_names=("main",),
+                            registration_id="reg-p1",
+                        ),
+                    ),
+                )
+                with self.assertRaisesRegex(self.dl.LedgerDamagedError, r"invalid limit_sha256 in WAL header"):
+                    self.dl.HardStopDispatchLedger.initialize_new(cfg_s2)
+
+        # 4) Dispatch row exists for authorization_seq=2 with NO header and NO open_seq (and NO WAL begin for seq 2):
+        #    MUST refuse specifically via the dispatch-row branch of seq_has_traces ("without a recorded WAL limit_sha256")!
+        cfg_donly1 = self._cfg(root_sub="dispatch-only-seq2", authorization_seq=1, limit_total=1_000)
+        ldo1 = self.dl.HardStopDispatchLedger.initialize_new(cfg_donly1)
+        ldo1.stop_dispatch(reason="done")
+        ldo1.close()
+        cfg_donly2 = dataclasses.replace(
+            cfg_donly1,
+            authorization_seq=2,
+            limit_total_usd_micros=1_000,
+            part_limits_usd_micros={"main": 1_000},
+            prior_authorizations=(
+                self.dl.PriorAuthorizationSpec(
+                    authorization_seq=1,
+                    dispatches_path=cfg_donly1.dispatches_path,
+                    inflight_log_path=cfg_donly1.inflight_log_path,
+                    part_names=("main",),
+                    registration_id=cfg_donly1.registration_id,
+                ),
+            ),
+        )
+        forged_row = {
+            "arm_run_id": "a" * 32,
+            "attempt_no": 0,
+            "request_seq": 0,
+            "authorization_seq": 2,
+            "part": "main",
+            "settled_usd_micros": 100,
+            "settled_by": "usage",
+            "terminal_reason": "completed",
+        }
+        cfg_donly2.dispatches_path.write_text(
+            json.dumps(forged_row, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        snap_donly = self._snapshot_tree(cfg_donly2.ledger_root)
+        ldo2 = self.dl.HardStopDispatchLedger(cfg_donly2)
+        try:
+            with self.assertRaisesRegex(self.dl.LedgerDamagedError, r"without a recorded WAL limit_sha256"):
+                ldo2.recover()
+        finally:
+            ldo2.close()
+        self.assertEqual(self._snapshot_tree(cfg_donly2.ledger_root), snap_donly)
+
+    def test_legacy_ledger_without_limit_sha256_clear_non_corruption_message_and_bytes_unchanged(
+        self,
+    ) -> None:
+        """Pre-digest ledgers are rejected across all entrypoints with clear older-version/non-corruption/no-migration/new-dir message and zero byte changes."""
+
+        def _assert_legacy_message(msg: str) -> None:
+            low = msg.lower()
+            self.assertIn("older version", low)
+            self.assertIn("not corrupted", low)
+            self.assertIn("no in-place migration", low)
+            self.assertIn("new registration directory", low)
+            self.assertNotIn("mid-file corruption", low)
+
+        # 1) Single-line header-only legacy ledger (no limit_sha256 on header): recover, resume_interrupted_init, initialize_new.
+        cfg_single = self._cfg(root_sub="legacy-single-hdr", authorization_seq=1, limit_total=1_000)
+        ls = self.dl.HardStopDispatchLedger.initialize_new(cfg_single)
+        ls.close()
+        hdr_s = json.loads(cfg_single.inflight_log_path.read_text(encoding="utf-8").strip())
+        del hdr_s["limit_sha256"]
+        cfg_single.inflight_log_path.write_text(
+            json.dumps(hdr_s, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8"
+        )
+        snap_single = self._snapshot_tree(cfg_single.ledger_root)
+
+        lg_rec = self.dl.HardStopDispatchLedger(cfg_single)
+        try:
+            with self.assertRaises(self.dl.LedgerDamagedError) as cm_rec:
+                lg_rec.recover()
+            _assert_legacy_message(str(cm_rec.exception))
+        finally:
+            lg_rec.close()
+        self.assertEqual(self._snapshot_tree(cfg_single.ledger_root), snap_single)
+
+        with self.assertRaises(self.dl.LedgerDamagedError) as cm_res:
+            self.dl.HardStopDispatchLedger.resume_interrupted_init(cfg_single)
+        _assert_legacy_message(str(cm_res.exception))
+        self.assertEqual(self._snapshot_tree(cfg_single.ledger_root), snap_single)
+
+        with self.assertRaises(self.dl.LedgerStateError) as cm_init:
+            self.dl.HardStopDispatchLedger.initialize_new(cfg_single)
+        _assert_legacy_message(str(cm_init.exception))
+        self.assertEqual(self._snapshot_tree(cfg_single.ledger_root), snap_single)
+
+        # 2) Multi-line legacy ledger (header without limit_sha256 + begin + settled + dispatch row).
+        cfg_multi = self._cfg(root_sub="legacy-multi-line", authorization_seq=1, limit_total=1_000)
+        lm = self.dl.HardStopDispatchLedger.initialize_new(cfg_multi)
+        ctx_m = _arm_ctx(self.mp, cluster_id="c-leg-m", part="main", c_cap_usd_micros=5_000)
+        dm = lm.before_forward(self.mp.PreForwardContext(ctx_m, 100))
+        lm.after_settle(
+            self.mp.PreForwardContext(ctx_m, 100),
+            dm.token,
+            settled_usd_micros=100,
+            settled_by="usage",
+            terminal_reason="completed",
+        )
+        lm.close()
+        m_lines = cfg_multi.inflight_log_path.read_text(encoding="utf-8").splitlines()
+        hdr_m = json.loads(m_lines[0])
+        del hdr_m["limit_sha256"]
+        m_lines[0] = json.dumps(hdr_m, sort_keys=True, separators=(",", ":"))
+        cfg_multi.inflight_log_path.write_text("\n".join(m_lines) + "\n", encoding="utf-8")
+        snap_multi = self._snapshot_tree(cfg_multi.ledger_root)
+
+        lg_m = self.dl.HardStopDispatchLedger(cfg_multi)
+        try:
+            with self.assertRaises(self.dl.LedgerDamagedError) as cm_m:
+                lg_m.recover()
+            _assert_legacy_message(str(cm_m.exception))
+        finally:
+            lg_m.close()
+        self.assertEqual(self._snapshot_tree(cfg_multi.ledger_root), snap_multi)
+
+        # 3) Legacy seq-2 open_seq missing limit_sha256 (even when seq-1 header has limit_sha256).
+        cfg_o1 = self._cfg(root_sub="legacy-open-seq", authorization_seq=1, limit_total=1_000)
+        lo1 = self.dl.HardStopDispatchLedger.initialize_new(cfg_o1)
+        lo1.stop_dispatch(reason="done")
+        lo1.close()
+        cfg_o2 = dataclasses.replace(
+            cfg_o1,
+            authorization_seq=2,
+            limit_total_usd_micros=1_000,
+            part_limits_usd_micros={"main": 1_000},
+            prior_authorizations=(
+                self.dl.PriorAuthorizationSpec(
+                    authorization_seq=1,
+                    dispatches_path=cfg_o1.dispatches_path,
+                    inflight_log_path=cfg_o1.inflight_log_path,
+                    part_names=("main",),
+                    registration_id=cfg_o1.registration_id,
+                ),
+            ),
+        )
+        lo2 = self.dl.HardStopDispatchLedger(cfg_o2)
+        lo2.recover()
+        lo2.close()
+        o_lines = cfg_o2.inflight_log_path.read_text(encoding="utf-8").splitlines()
+        open_obj = json.loads(o_lines[-1])
+        del open_obj["limit_sha256"]
+        o_lines[-1] = json.dumps(open_obj, sort_keys=True, separators=(",", ":"))
+        cfg_o2.inflight_log_path.write_text("\n".join(o_lines) + "\n", encoding="utf-8")
+        snap_o = self._snapshot_tree(cfg_o2.ledger_root)
+
+        lo2_bad = self.dl.HardStopDispatchLedger(cfg_o2)
+        try:
+            with self.assertRaises(self.dl.LedgerDamagedError) as cm_o:
+                lo2_bad.recover()
+            _assert_legacy_message(str(cm_o.exception))
+        finally:
+            lo2_bad.close()
+        self.assertEqual(self._snapshot_tree(cfg_o2.ledger_root), snap_o)
+
 
 if __name__ == "__main__":
     unittest.main()
