@@ -99,6 +99,7 @@ PYTHON_PATHS = (
     'scripts/test_gen_ledger.py',
     'scripts/test_kernel_fixture.py',
     'scripts/test_lc02b_sampling.py',
+    'scripts/test_lc02b_statistics.py',
     'scripts/test_list_migration_guards.py',
     'scripts/test_main_dispatch_verify.py',
     'scripts/test_mcp_stdio.py',
