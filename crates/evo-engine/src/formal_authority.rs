@@ -11298,6 +11298,11 @@ impl PrincipalAuthorityService {
                     "authority connection count outside finite bound".into(),
                 ));
             }
+            if host.serving().is_some() {
+                return Err(Error::Conflict(
+                    "v3 serving authority is not enabled yet".into(),
+                ));
+            }
             let service = Self::new(host.clone(), principals)?;
             let parent = socket.parent().ok_or(Error::Forbidden)?;
             let metadata = std::fs::metadata(parent).map_err(|_| Error::Forbidden)?;
@@ -12806,26 +12811,12 @@ mod serving_witness_observation_tests {
             serde_json::from_value(packaged_valid.clone()).unwrap();
         parsed.validate_shape().unwrap();
         let serialized = serde_json::to_string(&parsed).unwrap();
-        let expected_keys = [
-            "\"id\":",
-            "\"schema_version\":\"rsia.formal_principal_set_observation.v2\"",
-            "\"namespace\":",
-            "\"host_digest\":",
-            "\"principals\":",
-            "\"serving_pid\":",
-            "\"serving_uid\":",
-            "\"serving_executable_digest\":",
-            "\"serving_workspace\":",
-        ];
-        let mut last = 0usize;
-        for needle in expected_keys {
-            let pos = serialized[last..]
-                .find(needle)
-                .unwrap_or_else(|| panic!("missing key {needle} in {serialized}"));
-            last += pos + needle.len();
-        }
-        assert!(!serialized.contains("grader_pid"));
-        assert!(!serialized.contains("serving_principal"));
+        const EXPECTED_V2_WIRE: &str = r#"{"id":"formal-principals-h1","schema_version":"rsia.formal_principal_set_observation.v2","namespace":"ns_a","host_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","principals":{"id":"formal-principals-h1","schema_version":"rsia.registered_formal_principals.v1","namespace":"ns_a","host_registration_id":"h1","version":1,"host":{"uid":0,"actor":"host","principal":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","credential_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"grader":{"uid":1,"actor":"grader","principal":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","credential_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"administrator":{"uid":2,"actor":"administrator","principal":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","credential_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"worker":{"uid":3,"actor":"worker","principal":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","credential_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},"serving_pid":9,"serving_uid":1,"serving_executable_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","serving_workspace":"/srv/s"}"#;
+        assert_eq!(serialized, EXPECTED_V2_WIRE);
+        let canonical_roundtrip =
+            serde_json::to_vec(&serde_json::to_value(&parsed).unwrap()).unwrap();
+        let canonical_packaged = serde_json::to_vec(&packaged_valid).unwrap();
+        assert_eq!(canonical_roundtrip, canonical_packaged);
         assert_eq!(
             supported_node_schema("artifact", &parsed.id, &packaged_valid).unwrap(),
             PRINCIPAL_SET_OBSERVATION_SCHEMA_V2
@@ -14335,5 +14326,562 @@ mod serving_witness_observation_tests {
         s.commit().await.unwrap();
         v1_store.close().await;
         println!("{DONE}");
+    }
+
+    #[tokio::test]
+    async fn serve_owned_refuses_v3_before_service_init_and_filesystem_touch() {
+        const CHILD: &str = "RSIA_V3_SERVE_OWNED_REFUSE_CHILD";
+        const SERVING_KEY: &str = "RSIA_TEST_V3_SERVE_OWNED_SERVING_KEY";
+        const SERVING_SECRET: &str = "v3-serve-owned-serving-secret-32-bytes!";
+        const DONE: &str = "SERVE-OWNED-V3-REFUSED-OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::serving_witness_observation_tests::serve_owned_refuses_v3_before_service_init_and_filesystem_touch",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let (left, _right) = tokio::net::UnixStream::pair().unwrap();
+        let self_peer = crate::executor::observe_kernel_peer(&left).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let exe_digest = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+        let (v3_host, v3_set) = valid_v3_host_and_set(
+            self_peer.uid(),
+            exe_digest,
+            cwd.to_string_lossy().into_owned(),
+            SERVING_KEY,
+            SERVING_SECRET,
+        );
+        let loaded_v3: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&v3_host).unwrap()).unwrap();
+
+        let data_dir = cwd.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db_path = data_dir.join("formal.sqlite3");
+        let sock_dir = cwd.join("sock");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let socket_path = sock_dir.join("authority.sock");
+
+        let err = PrincipalAuthorityService::serve_owned(
+            db_path.clone(),
+            loaded_v3,
+            v3_set,
+            socket_path.clone(),
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::Conflict(msg) if msg == "v3 serving authority is not enabled yet"),
+            "unexpected error: {err:?}"
+        );
+        assert!(!db_path.exists(), "database must not be created");
+        assert_eq!(
+            std::fs::read_dir(&data_dir).unwrap().count(),
+            0,
+            "data directory must contain no new files (including lock files)"
+        );
+        assert!(!socket_path.exists(), "socket path must not be created");
+        println!("{DONE}");
+    }
+
+    #[tokio::test]
+    async fn serving_credential_missing_short_and_wrong_digest_refused_by_service_and_action_write()
+    {
+        const CHILD: &str = "RSIA_V3_CRED_REFUSE_CHILD";
+        const KEY_MISSING: &str = "RSIA_TEST_V3_CRED_ABSENT";
+        const KEY_SHORT: &str = "RSIA_TEST_V3_CRED_SHORT";
+        const KEY_WRONG: &str = "RSIA_TEST_V3_CRED_WRONG";
+        const KEY_VALID: &str = "RSIA_TEST_V3_CRED_VALID";
+        const SHORT_SECRET: &str = "short-under-32-bytes";
+        const WRONG_SECRET: &str = "wrong-secret-at-least-32-bytes-long!";
+        const EXPECTED_SECRET: &str = "expected-valid-secret-32-bytes-min!!";
+        const DONE: &str = "SERVING-CRED-REFUSALS-OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::serving_witness_observation_tests::serving_credential_missing_short_and_wrong_digest_refused_by_service_and_action_write",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env_remove(KEY_MISSING)
+                .env(KEY_SHORT, SHORT_SECRET)
+                .env(KEY_WRONG, WRONG_SECRET)
+                .env(KEY_VALID, EXPECTED_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let (left, _right) = tokio::net::UnixStream::pair().unwrap();
+        let self_peer = crate::executor::observe_kernel_peer(&left).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let exe_digest = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+        let store = Store::open(&cwd.join("cred.sqlite3")).await.unwrap();
+
+        let cases: [(&str, &str, &str); 3] = [
+            ("missing", KEY_MISSING, EXPECTED_SECRET),
+            // Short secret matches principal digest so only the `< 32` length guard catches it.
+            ("short", KEY_SHORT, SHORT_SECRET),
+            ("wrong_digest", KEY_WRONG, EXPECTED_SECRET),
+        ];
+        for (label, env_key, principal_secret) in cases {
+            let (v3_host, v3_set) = valid_v3_host_and_set(
+                self_peer.uid(),
+                exe_digest.clone(),
+                cwd.to_string_lossy().into_owned(),
+                env_key,
+                principal_secret,
+            );
+            let loaded: LoadedRegisteredFormalHost =
+                serde_json::from_value(serde_json::to_value(&v3_host).unwrap()).unwrap();
+            let err = PrincipalAuthorityService::new(loaded.clone(), v3_set.clone())
+                .err()
+                .unwrap_or_else(|| panic!("{label}: PrincipalAuthorityService::new must refuse"));
+            assert!(
+                matches!(err, Error::Forbidden),
+                "{label}: expected Forbidden from new, got {err:?}"
+            );
+
+            let admin =
+                Context::new(&v3_host.namespace, &v3_set.administrator.actor, Role::Admin).unwrap();
+            let action = PrincipalAction {
+                id: principal_action_id("artifact", &format!("subj-{label}"), Role::Admin).unwrap(),
+                schema_version: PRINCIPAL_ACTION_SCHEMA.into(),
+                namespace: v3_host.namespace.clone(),
+                host_registration_id: loaded.id.clone(),
+                host_digest: fingerprint(&loaded).unwrap(),
+                principal_set_digest: v3_set.binding_digest().unwrap(),
+                role: Role::Admin,
+                actor: v3_set.administrator.actor.clone(),
+                uid: v3_set.administrator.uid,
+                principal: v3_set.administrator.principal.clone(),
+                credential_digest: v3_set.administrator.credential_digest.clone(),
+                subject_kind: "artifact".into(),
+                subject_id: format!("subj-{label}"),
+                subject_content_digest: hash(label.as_bytes()),
+                operation: "bootstrap".into(),
+                authenticated_request_digest: hash(label.as_bytes()),
+                peer_uid: v3_set.administrator.uid,
+                peer_gid: Some(100),
+                peer_pid: Some(std::process::id().wrapping_add(1)),
+                authority_pid: std::process::id(),
+                authority_uid: self_peer.uid(),
+                authority_executable_digest: exe_digest.clone(),
+            };
+            let before = store.verify_audit(&admin).await.unwrap();
+            let mut s = store.session().await.unwrap();
+            let write_err = persist_principal_action(&mut s, &admin, &loaded, &v3_set, action)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(write_err, Error::Forbidden),
+                "{label}: expected Forbidden from persist_principal_action, got {write_err:?}"
+            );
+            drop(s);
+            assert_eq!(store.verify_audit(&admin).await.unwrap(), before);
+        }
+
+        // Positive control: valid >= 32 byte secret matching principal succeeds for both.
+        let (ok_host, ok_set) = valid_v3_host_and_set(
+            self_peer.uid(),
+            exe_digest.clone(),
+            cwd.to_string_lossy().into_owned(),
+            KEY_VALID,
+            EXPECTED_SECRET,
+        );
+        let loaded_ok: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&ok_host).unwrap()).unwrap();
+        let _svc = PrincipalAuthorityService::new(loaded_ok.clone(), ok_set.clone()).unwrap();
+        let admin =
+            Context::new(&ok_host.namespace, &ok_set.administrator.actor, Role::Admin).unwrap();
+        let mut s = store.session().await.unwrap();
+        s.put(
+            &admin,
+            "artifact",
+            &ok_set.id,
+            admin.actor(),
+            &json!({"k":"v"}),
+        )
+        .await
+        .unwrap();
+        s.put(
+            &admin,
+            "artifact",
+            "subj-ok",
+            admin.actor(),
+            &json!({"k":"v"}),
+        )
+        .await
+        .unwrap();
+        let ok_action = PrincipalAction {
+            id: principal_action_id("artifact", "subj-ok", Role::Admin).unwrap(),
+            schema_version: PRINCIPAL_ACTION_SCHEMA.into(),
+            namespace: ok_host.namespace.clone(),
+            host_registration_id: loaded_ok.id.clone(),
+            host_digest: fingerprint(&loaded_ok).unwrap(),
+            principal_set_digest: ok_set.binding_digest().unwrap(),
+            role: Role::Admin,
+            actor: ok_set.administrator.actor.clone(),
+            uid: ok_set.administrator.uid,
+            principal: ok_set.administrator.principal.clone(),
+            credential_digest: ok_set.administrator.credential_digest.clone(),
+            subject_kind: "artifact".into(),
+            subject_id: "subj-ok".into(),
+            subject_content_digest: hash(b"ok"),
+            operation: "bootstrap".into(),
+            authenticated_request_digest: hash(b"ok"),
+            peer_uid: ok_set.administrator.uid,
+            peer_gid: Some(100),
+            peer_pid: Some(std::process::id().wrapping_add(2)),
+            authority_pid: std::process::id(),
+            authority_uid: self_peer.uid(),
+            authority_executable_digest: exe_digest,
+        };
+        persist_principal_action(&mut s, &admin, &loaded_ok, &ok_set, ok_action)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        store.close().await;
+        println!("{DONE}");
+    }
+
+    #[tokio::test]
+    async fn record_grader_action_v3_refuses_role_actor_and_capability_digest_mismatches_zero_writes()
+     {
+        const CHILD: &str = "RSIA_V3_GRADER_ACT_REFUSE_CHILD";
+        const SERVING_KEY: &str = "RSIA_TEST_V3_GRADER_ACT_KEY";
+        const SERVING_SECRET: &str = "v3-grader-action-serving-secret-32b!!";
+        const DONE: &str = "GRADER-ACTION-REFUSALS-OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::serving_witness_observation_tests::record_grader_action_v3_refuses_role_actor_and_capability_digest_mismatches_zero_writes",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let (left, _right) = tokio::net::UnixStream::pair().unwrap();
+        let self_peer = crate::executor::observe_kernel_peer(&left).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let exe_digest = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+        let (v3_host, v3_set) = valid_v3_host_and_set(
+            self_peer.uid(),
+            exe_digest.clone(),
+            cwd.to_string_lossy().into_owned(),
+            SERVING_KEY,
+            SERVING_SECRET,
+        );
+        let loaded_v3: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&v3_host).unwrap()).unwrap();
+        let svc = PrincipalAuthorityService::new(loaded_v3.clone(), v3_set.clone()).unwrap();
+
+        let store = Store::open(&cwd.join("grader_act.sqlite3")).await.unwrap();
+        let admin =
+            Context::new(&v3_host.namespace, &v3_set.administrator.actor, Role::Admin).unwrap();
+        let serving_ctx = Context::new(
+            &v3_host.namespace,
+            &v3_host.serving_principal.actor,
+            Role::Worker,
+        )
+        .unwrap();
+        let obs = PrincipalSetObservationV2 {
+            id: v3_set.id.clone(),
+            schema_version: PRINCIPAL_SET_OBSERVATION_SCHEMA_V2.into(),
+            namespace: v3_host.namespace.clone(),
+            host_digest: fingerprint(&loaded_v3).unwrap(),
+            principals: v3_set.clone(),
+            serving_pid: std::process::id(),
+            serving_uid: self_peer.uid(),
+            serving_executable_digest: exe_digest,
+            serving_workspace: cwd.to_string_lossy().into_owned(),
+        };
+        let subject_body = json!({"schema_version":"rsia.test_report.v1","id":"rep-1"});
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(&serving_ctx, "artifact", &obs.id, serving_ctx.actor(), &obs)
+                .await
+                .unwrap();
+            write_content_witness(&mut s, &admin, "artifact", &obs.id, &obs)
+                .await
+                .unwrap();
+            write_serving_content_witness(
+                &mut s,
+                &serving_ctx,
+                &v3_host.serving_principal,
+                "artifact",
+                &obs.id,
+                &obs,
+            )
+            .await
+            .unwrap();
+            s.put(&admin, "artifact", "rep-1", admin.actor(), &subject_body)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+
+        let make_cap = || OperatorCredential {
+            namespace: v3_host.namespace.clone(),
+            actor: v3_set.grader.actor.clone(),
+            role: Role::Evaluator,
+            host_digest: fingerprint(&loaded_v3).unwrap(),
+            principals: v3_set.clone(),
+            peer: crate::executor::ObservedPeerIdentity::for_test(
+                v3_set.grader.uid,
+                100,
+                Some(std::process::id().wrapping_add(55)),
+            ),
+            authority: svc.observed.clone(),
+            operation: "issue_report".into(),
+            request_digest: content_digest(&subject_body).unwrap(),
+        };
+        let grader_ctx =
+            Context::new(&v3_host.namespace, &v3_set.grader.actor, Role::Evaluator).unwrap();
+        let wrong_role_ctx =
+            Context::new(&v3_host.namespace, &v3_set.grader.actor, Role::Admin).unwrap();
+        let wrong_actor_ctx =
+            Context::new(&v3_host.namespace, "other-grader-actor", Role::Evaluator).unwrap();
+
+        let mut wrong_host_cap = make_cap();
+        wrong_host_cap.host_digest = hash(b"wrong-cap-host-digest");
+
+        let mut wrong_set_cap = make_cap();
+        wrong_set_cap.principals.worker.actor = "other-worker-actor".into();
+
+        let audit_before = store.verify_audit(&admin).await.unwrap();
+        let refusal_cases: [(&str, Context, OperatorCredential); 4] = [
+            ("wrong_role", wrong_role_ctx, make_cap()),
+            ("wrong_actor", wrong_actor_ctx, make_cap()),
+            ("wrong_host_digest", grader_ctx.clone(), wrong_host_cap),
+            ("wrong_binding_digest", grader_ctx.clone(), wrong_set_cap),
+        ];
+        for (label, ctx_case, cap_case) in refusal_cases {
+            let mut s = store.session().await.unwrap();
+            let err = OPERATOR_CREDENTIAL
+                .scope(
+                    cap_case,
+                    record_grader_action(
+                        &mut s,
+                        &ctx_case,
+                        &loaded_v3,
+                        "artifact",
+                        "rep-1",
+                        &subject_body,
+                        "issue_report",
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Forbidden),
+                "{label}: expected Forbidden, got {err:?}"
+            );
+            drop(s);
+            assert_eq!(
+                store.verify_audit(&admin).await.unwrap(),
+                audit_before,
+                "{label}: refusal must perform zero writes"
+            );
+        }
+
+        // Positive control: valid role, actor, host_digest, and binding_digest succeeds.
+        let mut s = store.session().await.unwrap();
+        OPERATOR_CREDENTIAL
+            .scope(
+                make_cap(),
+                record_grader_action(
+                    &mut s,
+                    &grader_ctx,
+                    &loaded_v3,
+                    "artifact",
+                    "rep-1",
+                    &subject_body,
+                    "issue_report",
+                ),
+            )
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        store.close().await;
+        println!("{DONE}");
+    }
+
+    #[tokio::test]
+    async fn principal_set_v3_refuses_unpaired_principals_with_valid_dual_witnesses() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("unpaired.sqlite3"))
+            .await
+            .unwrap();
+        let (v3_host, v3_set) = valid_v3_host_and_set(
+            3100,
+            hash(b"v3-bin-unpaired"),
+            "/srv/unpaired".into(),
+            "SERVING_KEY",
+            "serving-unpaired-secret-32-bytes-min!",
+        );
+        let loaded_v3: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&v3_host).unwrap()).unwrap();
+        let admin =
+            Context::new(&v3_host.namespace, &v3_set.administrator.actor, Role::Admin).unwrap();
+        let serving_ctx = Context::new(
+            &v3_host.namespace,
+            &v3_host.serving_principal.actor,
+            Role::Worker,
+        )
+        .unwrap();
+
+        // Build an observation whose witnesses and serving_* fields are completely valid,
+        // but whose `principals` does NOT pair with `v3_host` (mismatched host UID).
+        let mut unpaired_set = v3_set.clone();
+        unpaired_set.host.uid = v3_host.host_uid.wrapping_add(77);
+        let obs = PrincipalSetObservationV2 {
+            id: v3_set.id.clone(),
+            schema_version: PRINCIPAL_SET_OBSERVATION_SCHEMA_V2.into(),
+            namespace: v3_host.namespace.clone(),
+            host_digest: fingerprint(&loaded_v3).unwrap(),
+            principals: unpaired_set,
+            serving_pid: 4321,
+            serving_uid: v3_host.serving_principal.uid,
+            serving_executable_digest: v3_host.serving_principal.code_digest.clone(),
+            serving_workspace: v3_host.serving_principal.workspace.clone(),
+        };
+        let mut s = store.session().await.unwrap();
+        s.put(&serving_ctx, "artifact", &obs.id, serving_ctx.actor(), &obs)
+            .await
+            .unwrap();
+        write_content_witness(&mut s, &admin, "artifact", &obs.id, &obs)
+            .await
+            .unwrap();
+        write_serving_content_witness(
+            &mut s,
+            &serving_ctx,
+            &v3_host.serving_principal,
+            "artifact",
+            &obs.id,
+            &obs,
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+
+        let mut s = store.session().await.unwrap();
+        assert!(
+            principal_set(&mut s, &admin, &loaded_v3).await.is_err(),
+            "principal_set must refuse V3 observation whose principals do not pair with the V3 host"
+        );
+        drop(s);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn observation_v1_and_v2_pinned_wire_bytes_and_store_roundtrip() {
+        let rp = |uid: u32, actor: &str| RegisteredPrincipal {
+            uid,
+            actor: actor.into(),
+            principal: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            credential_digest: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                .into(),
+        };
+        let v1_obs = PrincipalSetObservation {
+            id: "formal-principals-v1-pin".into(),
+            schema_version: "rsia.formal_principal_set_observation.v1".into(),
+            namespace: "ns_a".into(),
+            host_digest: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into(),
+            principals: RegisteredPrincipalSet {
+                id: "formal-principals-v1-pin".into(),
+                schema_version: PRINCIPALS_SCHEMA.into(),
+                namespace: "ns_a".into(),
+                host_registration_id: "v1-pin".into(),
+                version: 1,
+                host: rp(1001, "host-a"),
+                grader: rp(1002, "grader-a"),
+                administrator: rp(1003, "admin-a"),
+                worker: rp(1004, "worker-a"),
+            },
+            grader_pid: 4242,
+            grader_uid: 1002,
+            grader_executable_digest:
+                "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into(),
+            grader_workspace: "/srv/grader-pin".into(),
+        };
+        const EXPECTED_V1_WIRE: &str = r#"{"id":"formal-principals-v1-pin","schema_version":"rsia.formal_principal_set_observation.v1","namespace":"ns_a","host_digest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","principals":{"id":"formal-principals-v1-pin","schema_version":"rsia.registered_formal_principals.v1","namespace":"ns_a","host_registration_id":"v1-pin","version":1,"host":{"uid":1001,"actor":"host-a","principal":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","credential_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"grader":{"uid":1002,"actor":"grader-a","principal":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","credential_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"administrator":{"uid":1003,"actor":"admin-a","principal":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","credential_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"worker":{"uid":1004,"actor":"worker-a","principal":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","credential_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"grader_pid":4242,"grader_uid":1002,"grader_executable_digest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","grader_workspace":"/srv/grader-pin"}"#;
+        assert_eq!(serde_json::to_string(&v1_obs).unwrap(), EXPECTED_V1_WIRE);
+
+        // V2: persist the packaged valid vector into Store, read back, and verify exact canonical bytes.
+        let valid_cases = instances("valid", "formal-principal-set-observation.v2");
+        assert_eq!(valid_cases.len(), 1);
+        let packaged_valid = valid_cases[0].1.clone();
+        let parsed: PrincipalSetObservationV2 =
+            serde_json::from_value(packaged_valid.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("obs_v2_pin.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new(&parsed.namespace, "admin-a", Role::Admin).unwrap();
+        let mut s = store.session().await.unwrap();
+        s.put(&admin, "artifact", &parsed.id, admin.actor(), &parsed)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        let mut s = store.session().await.unwrap();
+        let loaded: PrincipalSetObservationV2 =
+            s.need(&admin, "artifact", &parsed.id).await.unwrap();
+        drop(s);
+        let roundtrip_canonical =
+            serde_json::to_vec(&serde_json::to_value(&loaded).unwrap()).unwrap();
+        let expected_canonical = serde_json::to_vec(&packaged_valid).unwrap();
+        assert_eq!(roundtrip_canonical, expected_canonical);
+        store.close().await;
     }
 }
