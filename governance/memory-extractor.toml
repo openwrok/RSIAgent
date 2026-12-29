@@ -91,3 +91,174 @@ replacement = ":<n>"
 [normalization.path]
 strip = '^(?:\./)+'
 reject = ['^/', '\\', '(?:^|/)\.\.(?:/|$)']
+
+# The lines of tool output that memory keeps (plan2:AM-11, plan2:D-121). This
+# part is last in the file: it is read from the first table below to the end,
+# and takes only single-quoted strings. class is "diagnostic",
+# "file_line_location", "test_case_result" or "summary". A line is cleaned as
+# above (ANSI sequences, control characters, single spaces, trimmed) before it
+# is matched. Every pattern starts with `^`; where several match, the first in
+# this file names the class.
+
+# Summaries: cargo test, pytest, unittest, jest, vitest, go test, compilers,
+# tsc, eslint.
+[[structured_line]]
+class = 'summary'
+pattern = '^test result: (?:ok|FAILED)\. [0-9]+ passed; [0-9]+ failed;'
+
+[[structured_line]]
+class = 'summary'
+pattern = '^(?:=+ )?[0-9]+ (?:passed|failed|errors?|skipped|warnings?|deselected|xfailed|xpassed)(?:, [0-9]+ [a-z]+)* in [0-9.]+s(?: \([0-9:]+\))?(?: =+)?$'
+
+[[structured_line]]
+class = 'summary'
+pattern = '^Ran [0-9]+ tests? in [0-9.]+s$'
+
+[[structured_line]]
+class = 'summary'
+pattern = '^(?:OK|FAILED)(?: \((?:[a-z]+(?: [a-z]+)?=[0-9]+(?:, )?)+\))?$'
+
+[[structured_line]]
+class = 'summary'
+pattern = '^(?:Tests|Test Suites): (?:[0-9]+ [a-z]+, )*[0-9]+ total$'
+
+[[structured_line]]
+class = 'summary'
+pattern = '^(?:Test Files|Tests) [0-9]+ (?:passed|failed|skipped|todo)(?: \| [0-9]+ (?:passed|failed|skipped|todo))* \([0-9]+\)$'
+
+[[structured_line]]
+class = 'summary'
+pattern = '^(?:ok|FAIL) [^ ]+ (?:[0-9.]+s|\(cached\)|\[(?:build|setup) failed\])(?: coverage: [0-9.]+% of statements)?$'
+
+[[structured_line]]
+class = 'summary'
+pattern = '^(?:PASS|FAIL)$'
+
+[[structured_line]]
+class = 'summary'
+pattern = '^[0-9]+ (?:errors?|warnings?)(?: and [0-9]+ errors?)? generated\.$'
+
+[[structured_line]]
+class = 'summary'
+pattern = '^Found [0-9]+ errors?(?: in (?:[0-9]+ files?|the same file, starting at: [^ ]+|[^ ]+))?\.?$'
+
+[[structured_line]]
+class = 'summary'
+pattern = '^(?:✖|×) [0-9]+ problems? \([0-9]+ errors?, [0-9]+ warnings?\)$'
+
+# Diagnostics: rustc, cargo, Rust panics.
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^(?:error|warning)(?:\[[A-Za-z0-9_:]+\])?: '
+
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^thread \x27[^\x27]*\x27(?: \([0-9]+\))? panicked at '
+
+# gcc, clang and their linkers.
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^[^ :]+:[0-9]+:(?:[0-9]+:)? (?:fatal error|error|warning|note): '
+
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^(?:gcc|g\+\+|cc|cc1|cc1plus|clang|clang\+\+|ld|collect2): (?:fatal )?(?:error|warning): '
+
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^[^ :]+:[0-9]+: undefined reference to '
+
+# tsc, plain and pretty.
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^(?:[^ ]+\([0-9]+,[0-9]+\): |[^ :]+:[0-9]+:[0-9]+ - )?(?:error|warning) TS[0-9]+: '
+
+# eslint, under its file heading.
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^[0-9]+:[0-9]+ (?:error|warning) '
+
+# pytest, unittest, Python and JavaScript exceptions.
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^E (?:assert |[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Failed)\b)'
+
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^(?:[A-Za-z_][A-Za-z0-9_.]*)?(?:Error|Exception|Warning): '
+
+# go.
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^panic: '
+
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^[^ :]+\.go:[0-9]+:[0-9]+: '
+
+# make.
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^make(?:\[[0-9]+\])?: \*\*\* '
+
+# Test cases: cargo test.
+[[structured_line]]
+class = 'test_case_result'
+pattern = '^test [^ ]+(?: - [^.]+)? \.\.\. (?:ok|FAILED|ignored(?:, .*)?)$'
+
+[[structured_line]]
+class = 'test_case_result'
+pattern = '^---- [^ ]+ stdout ----$'
+
+# pytest.
+[[structured_line]]
+class = 'test_case_result'
+pattern = '^[^ ]+::[^ ]+ (?:PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?: +\[ *[0-9]+%\])?$'
+
+[[structured_line]]
+class = 'test_case_result'
+pattern = '^(?:FAILED|ERROR) [^ ]+(?:\.py|::[^ ]+)(?: - .*)?$'
+
+# unittest.
+[[structured_line]]
+class = 'test_case_result'
+pattern = '^[A-Za-z0-9_]+ \([A-Za-z0-9_.]+\) \.\.\. (?:ok|FAIL|ERROR|skipped .*|expected failure|unexpected success)$'
+
+[[structured_line]]
+class = 'test_case_result'
+pattern = '^(?:FAIL|ERROR): [A-Za-z0-9_]+ \([A-Za-z0-9_.]+\)$'
+
+# jest and vitest.
+[[structured_line]]
+class = 'test_case_result'
+pattern = '^(?:✓|✔|✕|✖|√|×) '
+
+[[structured_line]]
+class = 'test_case_result'
+pattern = '^● .+ › '
+
+[[structured_line]]
+class = 'test_case_result'
+pattern = '^(?:PASS|FAIL) [^ ]+\.[cm]?[jt]sx?(?: > .+| \([0-9.]+ ?m?s\))?$'
+
+# go test.
+[[structured_line]]
+class = 'test_case_result'
+pattern = '^--- (?:PASS|FAIL|SKIP): [^ ]+ \([0-9.]+s\)$'
+
+# Locations: rustc, Python, JavaScript, then `file:line` of any tool.
+[[structured_line]]
+class = 'file_line_location'
+pattern = '^--> [^ ]+:[0-9]+:[0-9]+$'
+
+[[structured_line]]
+class = 'file_line_location'
+pattern = '^File "[^"]+", line [0-9]+'
+
+[[structured_line]]
+class = 'file_line_location'
+pattern = '^at (?:[^()]+ \([^ ()]+:[0-9]+:[0-9]+\)|[^ ()]+:[0-9]+:[0-9]+)$'
+
+[[structured_line]]
+class = 'file_line_location'
+pattern = '^[^ :]+\.[A-Za-z0-9]{1,8}:[0-9]+(?::[0-9]+)?(?::(?: |$)|$)'

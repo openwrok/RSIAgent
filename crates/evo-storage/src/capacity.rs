@@ -64,7 +64,10 @@ fn tombstone(raw: &str) -> Option<crate::lifecycle::RevokeTombstone> {
     let parsed = crate::lifecycle::parse_strict_json(raw).ok()?;
     let tombstone: crate::lifecycle::RevokeTombstone = serde_json::from_value(parsed).ok()?;
     (tombstone.schema_version == crate::lifecycle::REVOKE_TOMBSTONE_SCHEMA
-        && matches!(tombstone.source_kind.as_str(), "run" | "artifact")
+        && matches!(
+            tombstone.source_kind.as_str(),
+            "run" | "artifact" | "memory_record"
+        )
         && !tombstone.reason.trim().is_empty()
         && tombstone.reason.len() <= 512
         && tombstone.created_at >= 0

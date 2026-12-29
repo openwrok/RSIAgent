@@ -5327,7 +5327,8 @@ async fn run_step_unboxed(
 async fn put_stage_content_edges(s: &mut Session, ctx: &Context, fact: &StageFact) -> Result<()> {
     for d in &fact.dependencies {
         match d.kind.as_str() {
-            "artifact" | "run" | "release" | "formal_parent" | "pointer" | "receipt" => {
+            "artifact" | "run" | "memory_record" | "release" | "formal_parent" | "pointer"
+            | "receipt" => {
                 // Late observations retain accounting truth after revocation;
                 // the caller redacts answers and ordinary consumers still gate.
                 s.put_edge(ctx, "artifact", &fact.artifact_id, &d.kind, &d.id)
@@ -5544,8 +5545,10 @@ async fn compiler_source_revoked(
         let tombstone = serde_json::from_value::<RevokeTombstone>(body).ok();
         match tombstone {
             Some(tombstone)
-                if matches!(tombstone.source_kind.as_str(), "run" | "artifact")
-                    && tombstone.source_kind != node.kind => {}
+                if matches!(
+                    tombstone.source_kind.as_str(),
+                    "run" | "artifact" | "memory_record"
+                ) && tombstone.source_kind != node.kind => {}
             _ => return Ok(true),
         }
     }
@@ -6122,7 +6125,7 @@ mod current_use_late_revocation_tests {
     // Deliberately untrusted data, not an issued Current input or an OS/role
     // fixture. The actual resolver must reject it. Its claimed source names a
     // real local run only so the late-revocation bookkeeping path is exercised.
-    fn untrusted_use(namespace: &str) -> CurrentCompilerInputUse {
+    pub(super) fn untrusted_use(namespace: &str) -> CurrentCompilerInputUse {
         let digest = evo_core::hash(b"unregistered compiler claim");
         let mut skill = SkillSnapshot::empty();
         skill.content = RAW_CLAIM.into();
@@ -6303,5 +6306,143 @@ mod current_use_late_revocation_tests {
         session.commit().await.unwrap();
         assert_eq!(store.verify_audit(&admin).await.unwrap(), before_audit);
         store.close().await;
+    }
+}
+
+#[cfg(test)]
+mod memory_record_kind_tests {
+    use super::*;
+    use crate::formal_authority::{CompilerInputRequest, CurrentFormalCompilerInputBinding};
+    use evo_storage::sqlx::{self, Connection, SqliteConnection};
+    use serde_json::json;
+
+    async fn store() -> (tempfile::TempDir, evo_storage::Store, Context) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = evo_storage::Store::open(&dir.path().join("memory-kind.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        (dir, store, admin)
+    }
+
+    fn depending_on(kind: &str) -> StageFact {
+        StageFact {
+            schema_version: OPTIMIZATION_STAGE_FACT_SCHEMA.into(),
+            artifact_id: String::new(),
+            namespace: "n".into(),
+            episode_id: "episode".into(),
+            step: 0,
+            attempt: 0,
+            stage: OptimizationJournalStage::Consolidate,
+            kind: StageFactKind::ResponseObserved,
+            request_id: "request".into(),
+            input_digest: evo_core::hash(b"input"),
+            output_digest: None,
+            dependencies: vec![dependency(kind, "source".into())],
+            payload: json!({}),
+        }
+        .seal()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_stage_fact_keeps_an_edge_to_a_memory_record() {
+        let (_dir, store, admin) = store().await;
+        let mut session = store.session().await.unwrap();
+        let fact = depending_on("memory_record");
+        put_stage_content_edges(&mut session, &admin, &fact)
+            .await
+            .unwrap();
+        assert_eq!(
+            session
+                .dependency_edges(&admin, "artifact", &fact.artifact_id)
+                .await
+                .unwrap(),
+            vec![("memory_record".to_string(), "source".to_string())]
+        );
+        let unknown = depending_on("memory_bank");
+        assert!(matches!(
+            put_stage_content_edges(&mut session, &admin, &unknown).await,
+            Err(Error::Conflict(_))
+        ));
+    }
+
+    /// The journal has no revocation rule for a record yet, so it takes no fact
+    /// that depends on one.
+    #[tokio::test]
+    async fn the_journal_refuses_a_fact_that_depends_on_a_memory_record() {
+        let (dir, store, admin) = store().await;
+        let record = crate::memory_record_fixture::memory_record(&store, "n").await;
+        let mut fact = depending_on("memory_record");
+        fact.dependencies[0].id = record;
+        fact.artifact_id.clear();
+        let fact = fact.seal().unwrap();
+        let journal = StoreOptimizationJournal::new(store.clone(), admin, "admin").unwrap();
+        let written = "SELECT (SELECT COUNT(*) FROM objects)||'|'||(SELECT COUNT(*) FROM dependencies)||'|'||(SELECT COUNT(*) FROM idempotency)||'|'||(SELECT COUNT(*) FROM audit)";
+        let mut conn = SqliteConnection::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("memory-kind.sqlite3").display()
+        ))
+        .await
+        .unwrap();
+        let before: String = sqlx::query_scalar(written)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        let refused = journal.commit(fact).await;
+        assert!(
+            matches!(&refused, Err(Error::Conflict(reason)) if reason == "unsupported stage dependency kind"),
+            "{refused:?}"
+        );
+        let after: String = sqlx::query_scalar(written)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(after, before);
+        // The same fact over a run is taken: the kind is what is refused.
+        journal.commit(depending_on("run")).await.unwrap();
+        let taken: String = sqlx::query_scalar(written)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_ne!(taken, before);
+    }
+
+    #[tokio::test]
+    async fn a_record_tombstone_revokes_the_record_and_no_other_kind_of_its_id() {
+        let (_dir, store, admin) = store().await;
+        let mut session = store.session().await.unwrap();
+        session
+            .put(
+                &admin,
+                "tombstone",
+                "source",
+                "admin",
+                &RevokeTombstone {
+                    id: "source".into(),
+                    schema_version: evo_storage::lifecycle::REVOKE_TOMBSTONE_SCHEMA.into(),
+                    source_kind: "memory_record".into(),
+                    reason: "revoked".into(),
+                    watermark_seq: 1,
+                    watermark_digest: evo_core::hash(b"watermark"),
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        for (kind, revoked) in [("memory_record", true), ("run", false), ("artifact", false)] {
+            let inputs = current_use_late_revocation_tests::untrusted_use("n");
+            let mut binding: CurrentFormalCompilerInputBinding = inputs.binding.clone();
+            binding.closure.nodes[0].kind = kind.into();
+            let request: CompilerInputRequest = inputs.request.clone();
+            let inputs = crate::model::CurrentCompilerInputUse::new(request, binding);
+            assert_eq!(
+                compiler_source_revoked(&mut session, &admin, &inputs)
+                    .await
+                    .unwrap(),
+                revoked,
+                "{kind}"
+            );
+        }
     }
 }

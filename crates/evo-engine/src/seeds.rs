@@ -754,7 +754,7 @@ impl SeedAccess {
             .dependency_edges(ctx, "artifact", &record.id)
             .await?;
         if !record.source_refs.iter().all(|source| {
-            matches!(source.kind.as_str(), "artifact" | "run")
+            matches!(source.kind.as_str(), "artifact" | "run" | "memory_record")
                 && edges
                     .binary_search_by(|(kind, id)| (kind, id).cmp(&(&source.kind, &source.id)))
                     .is_ok()
@@ -1797,6 +1797,65 @@ impl PersistentSeedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory_record_fixture::{memory_record, revoke_record};
+
+    #[tokio::test]
+    async fn a_current_reset_reads_a_memory_record_source_from_its_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("seed-memory.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let live = memory_record(&store, "n").await;
+        let missing = format!("memrec_{}", "0".repeat(32));
+        let stage = |id: &str, source: &str| E16Envelope {
+            schema_version: "test".into(),
+            id: id.into(),
+            namespace: "n".into(),
+            owner_actor: "admin".into(),
+            request_key: id.into(),
+            input_digest: hash(b"input"),
+            created_at: 1,
+            updated_at: 1,
+            source_refs: vec![E16SourceRef {
+                kind: "memory_record".into(),
+                id: source.into(),
+                digest: hash(b"source"),
+            }],
+            revoke_watermark: 1,
+            payload: (),
+        };
+        let mut session = store.session().await.unwrap();
+        session
+            .bump_watermark(&admin, &hash(b"watermark"))
+            .await
+            .unwrap();
+        for (id, source) in [("on-live", &live), ("on-missing", &missing)] {
+            session
+                .put(&admin, "artifact", id, "admin", &serde_json::json!({}))
+                .await
+                .unwrap();
+            session
+                .put_edge(&admin, "artifact", id, "memory_record", source)
+                .await
+                .unwrap();
+        }
+        for (id, source, accepted) in [("on-live", &live, true), ("on-missing", &missing, false)] {
+            let allowed = SeedAccess::CurrentReset
+                .revalidate(&admin, &mut session, &stage(id, source), 1)
+                .await
+                .unwrap();
+            assert_eq!(allowed, accepted, "{id}");
+        }
+        session.commit().await.unwrap();
+        revoke_record(&store, "n", &live).await;
+        let mut session = store.session().await.unwrap();
+        let revoked = SeedAccess::CurrentReset
+            .revalidate(&admin, &mut session, &stage("on-live", &live), 2)
+            .await
+            .unwrap();
+        assert!(!revoked);
+    }
 
     #[test]
     fn branches_and_no_silent_activate() {

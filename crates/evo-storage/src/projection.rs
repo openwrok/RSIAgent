@@ -199,6 +199,71 @@ pub async fn projections_complete(store: &Store) -> Result<bool> {
     Ok(missing == 0)
 }
 
+/// Sets the rows whose source is revoked to `revoked`, 500 to a transaction,
+/// and returns how many there were; with `write` false it only counts them. A
+/// revoked source is what the backfill takes for one, and also, since a
+/// cleared record no longer names its own sources, its redaction.
+pub(crate) async fn revoke_projections(store: &Store, write: bool) -> Result<u64> {
+    let mut tx = store.pool.begin().await.map_err(internal)?;
+    let sources = collect(&mut tx).await?;
+    let mut stale = Vec::new();
+    let rows: Vec<Key> = sqlx::query_as(
+        "SELECT namespace,candidate_id FROM view_candidate_index WHERE state<>'revoked'",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(internal)?;
+    for key in rows {
+        let roots = [
+            ("artifact".into(), key.1.clone()),
+            ("candidate".into(), key.1.clone()),
+        ];
+        if sources.candidates.get(&key).is_some_and(|c| c.revoked)
+            || upstream_revoked(&mut tx, &key.0, &roots).await?
+        {
+            stale.push((REVOKE_CANDIDATE, key));
+        }
+    }
+    let rows: Vec<Key> =
+        sqlx::query_as("SELECT namespace,report_id FROM view_report_index WHERE state<>'revoked'")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(internal)?;
+    for key in rows {
+        let physical = format!("e05-{}", fingerprint(&(FORMAL_KIND, &key.1))?);
+        if sources.reports.get(&key).is_some_and(|r| r.revoked)
+            || upstream_revoked(&mut tx, &key.0, &[("artifact".into(), physical)]).await?
+        {
+            stale.push((REVOKE_REPORT, key));
+        }
+    }
+    tx.rollback().await.map_err(internal)?;
+    if write {
+        for page in stale.chunks(500) {
+            let mut tx = store
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(internal)?;
+            for (update, (namespace, id)) in page {
+                sqlx::query(*update)
+                    .bind(namespace)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(internal)?;
+            }
+            tx.commit().await.map_err(internal)?;
+        }
+    }
+    Ok(stale.len() as u64)
+}
+
+const REVOKE_CANDIDATE: &str =
+    "UPDATE view_candidate_index SET state='revoked' WHERE namespace=? AND candidate_id=?";
+const REVOKE_REPORT: &str =
+    "UPDATE view_report_index SET state='revoked' WHERE namespace=? AND report_id=?";
+
 /// (namespace, candidate id or report id)
 type Key = (String, String);
 type Refs = Vec<(String, String)>;

@@ -121,6 +121,7 @@ Read this section before you rely on any backup. `restore_backup.py` accepts a b
 - **Do not issue tickets you cannot run (shipped programs too).** Issuing an evaluation ticket uses up protected test tasks and one of the limited evaluation attempts, and nothing gives them back. Start an evaluation only when you have a custom host that can run it.
 - **Only `EmptyRoot` parents (shipped programs too).** An `EmptyRoot` candidate is one that starts from no earlier release. A candidate compiled from an approved release can be staged, but no evaluation ticket is issued for it. A custom host gets `unsupported formal dependency record kind`; `rsia manage` shows only `invalid_input`. Nothing is written and the active release is unaffected. The same applies when a dependency reaches a release through a run snapshot (custom hosts). Compile later candidates from `EmptyRoot`.
 - **Monitoring diagnoses (custom hosts).** A candidate that depends on a tool-only monitoring diagnosis cannot be staged for evaluation.
+- **Memory records (custom hosts).** A candidate that uses memory records cannot pass a formal evaluation yet; the ticket is refused.
 - **Old provider registrations.** Provider registrations of the old `v1` or `v2` schema cannot run evaluations on any host; register a `v3` provider.
 
 ### Delivering a release

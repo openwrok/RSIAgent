@@ -1,0 +1,219 @@
+# Tripwire rules (plan2:AM-11, plan2:D-64). Text that matches is replaced by
+# `[REDACTED:<rule_id>]` before anything is extracted from it. Any change here
+# means rerunning the plan2:A1-07 check.
+#
+# Each `[[rule]]` has rule_id ([a-z0-9_]+, unique), class ("secret"|"rubric") and
+# pattern: Rust `regex` syntax, ASCII semantics. A group named `value` is the
+# part replaced; without one, the whole match is. `min_entropy` (bits per byte of
+# `value`) is an initial value, as are the lengths in the patterns. Where hits
+# overlap, the earliest start wins, then the earliest rule in this file.
+# `value_needs` is a pattern the value must also match; a match that `unless`
+# matches is no hit.
+# Only the TOML used here is read: single-quoted strings and plain numbers.
+
+# Through the END line when there is one, else to the end of the base64 block:
+# header lines, then lines of 16 or more characters or padded, and a shorter
+# last line that holds a digit, a mark or a capital after a letter. Lines may
+# end in CR alone and may be quoted with `>`.
+[[rule]]
+rule_id = 'private_key'
+class = 'secret'
+pattern = '-----BEGIN[ A-Z0-9]*PRIVATE KEY[ A-Z0-9]*-----(?:(?:[^-]|-{1,4}[^-])*-*-----END[ A-Z0-9]*PRIVATE KEY[ A-Z0-9]*-----|(?:(?:[ \t]*(?:\r?\n|\r|\\r|\\n))+[-+> \t]*(?:[A-Za-z-]+: [^\r\n\\]*|[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]+={1,2}))*(?:(?:[ \t]*(?:\r?\n|\r|\\r|\\n))+[-+> \t]*[A-Za-z0-9+/]*(?:[0-9+/]|[A-Za-z][A-Z])[A-Za-z0-9+/]*[ \t]*(?mR:$))?)'
+
+[[rule]]
+rule_id = 'aws_access_key'
+class = 'secret'
+pattern = '(?:AKIA|ASIA)[0-9A-Z]{16}'
+
+[[rule]]
+rule_id = 'google_api_key'
+class = 'secret'
+pattern = 'AIza[0-9A-Za-z_-]{35,}'
+
+[[rule]]
+rule_id = 'azure_account_key'
+class = 'secret'
+pattern = '(?i:AccountKey)=(?P<value>[A-Za-z0-9+/]{20,}={0,2})'
+
+[[rule]]
+rule_id = 'github_token'
+class = 'secret'
+pattern = 'gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,}'
+
+[[rule]]
+rule_id = 'gitlab_token'
+class = 'secret'
+pattern = 'gl(?:pat|dt|rt|cbt|ptt|ft|imt|agent|oas|soat)-[A-Za-z0-9_-]{20,}(?:\.[0-9a-z]{2}\.[0-9a-z]{9})?'
+
+# Keys that start `sk-`. The dashed forms need a run of 16 letters and digits,
+# which names made of words do not have.
+[[rule]]
+rule_id = 'model_api_key'
+class = 'secret'
+pattern = '(?:\b|\\[nrt])(?P<value>sk-(?:ant-[A-Za-z0-9_-]{32,}|(?:proj|svcacct|admin)-[A-Za-z0-9_-]*?[A-Za-z0-9]{16}[A-Za-z0-9_-]*|[A-Za-z0-9]{32,}))'
+min_entropy = 3.0
+
+[[rule]]
+rule_id = 'slack_token'
+class = 'secret'
+pattern = '(?:xoxe\.)?(?:xox[abeprs]-(?:[0-9]+-)+[A-Za-z0-9][A-Za-z0-9-]{5,}|xapp-[0-9]-[A-Z0-9]+-[0-9]+-[A-Za-z0-9-]{8,})'
+min_entropy = 2.0
+
+[[rule]]
+rule_id = 'slack_webhook'
+class = 'secret'
+pattern = 'hooks\.slack\.com/(?:services|workflows|triggers)/(?P<value>T[A-Z0-9]{6,}/[A-Za-z0-9/]{30,})'
+min_entropy = 2.5
+
+[[rule]]
+rule_id = 'npm_token'
+class = 'secret'
+pattern = 'npm_[A-Za-z0-9]{36}'
+min_entropy = 3.0
+
+# The value of a command line option, after a space or `=`. Variables,
+# placeholders, paths and further options are not values. Unquoted, a value
+# needs a digit or a mark, so that a plain name passes. After `--secret` alone,
+# `projects/...` or two `/` make a resource name; other options may hold base64.
+[[rule]]
+rule_id = 'secret_option_double_quoted'
+class = 'secret'
+pattern = '--(?:password|passwd|token|secret(?:[_-]key)?|api[_-]?(?:key|secret|token)|client[_-]?secret|(?:access|auth|refresh)[_-]?token)(?:=|[ \t]+)\\?\x22(?P<value>[^\x22\\\r\n\t $<\[{%.,;)+/~-][^\x22\\\r\n]{5,})'
+min_entropy = 2.0
+unless = '^--secret(?:=|[ \t]+)\\?[\x22\x27]?(?:projects/|[^/]*/[^/]*/)'
+
+[[rule]]
+rule_id = 'secret_option_single_quoted'
+class = 'secret'
+pattern = '--(?:password|passwd|token|secret(?:[_-]key)?|api[_-]?(?:key|secret|token)|client[_-]?secret|(?:access|auth|refresh)[_-]?token)(?:=|[ \t]+)\\?\x27(?P<value>[^\x27\\\r\n\t $<\[{%.,;)+/~-][^\x27\\\r\n]{5,})'
+min_entropy = 2.0
+unless = '^--secret(?:=|[ \t]+)\\?[\x22\x27]?(?:projects/|[^/]*/[^/]*/)'
+
+[[rule]]
+rule_id = 'secret_option_unquoted'
+class = 'secret'
+pattern = '--(?:password|passwd|token|secret(?:[_-]key)?|api[_-]?(?:key|secret|token)|client[_-]?secret|(?:access|auth|refresh)[_-]?token)(?:=|[ \t]+)(?P<value>[0-9!#^*+?][^\s\x22\x27`\\;|&<>()]{3,}|[^\s\x22\x27`\\;|&<>()0-9!@#^*+?$\[\]{}%./~-][^\s\x22\x27`\\;|&<>()0-9!@#^*+~?]*[0-9!@#^*+~?][^\s\x22\x27`\\;|&<>()]*)'
+min_entropy = 2.0
+unless = '^--secret(?:=|[ \t]+)\\?[\x22\x27]?(?:projects/|[^/]*/[^/]*/)'
+
+[[rule]]
+rule_id = 'jwt'
+class = 'secret'
+pattern = 'eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*'
+
+# A comma separates only after a quoted name, as in a call that sets a header.
+[[rule]]
+rule_id = 'authorization_header'
+class = 'secret'
+pattern = '(?i:authorization)(?:\\{0,3}[\x22\x27]\]?[ \t]*(?:=>|[:=,])|[ \t]*[:=])[ \t]*(?:\\{0,3}[\x22\x27])?(?i:bearer|basic|token|api-?key)[ \t]+(?:\\{0,3}[\x22\x27])?(?P<value>[A-Za-z0-9._~+/=-]{8,})'
+
+# A value without a scheme name: a whole token of 16 or more with a lower case
+# letter and a digit, or upper case and digits only, so that a constant name
+# passes. `AWS4-HMAC-...` names a scheme.
+[[rule]]
+rule_id = 'authorization_value'
+class = 'secret'
+pattern = '(?i:authorization)(?:\\{0,3}[\x22\x27]\]?[ \t]*(?:=>|[:=,])|[ \t]*[:=])[ \t]*(?:\\{0,3}[\x22\x27])?(?P<value>[A-Za-z0-9._~+/=-]{16,})(?:\z|\s|[\x22\x27\x60,;)}\]]|\\[nrt\x22\x27])'
+value_needs = '[a-z].*[0-9]|[0-9].*[a-z]|^(?:[A-Z]+[0-9]|[0-9]+[A-Z])[A-Z0-9]*$'
+unless = 'AWS4-HMAC-'
+min_entropy = 3.0
+
+[[rule]]
+rule_id = 'url_password'
+class = 'secret'
+pattern = '://[^\s/?#:\x22\x27]*:(?P<value>(?:[^\s/?#\x22\x27\[]|\[[^R\s/?#\x22\x27])[^\s/?#\x22\x27]*)@'
+
+# A password holding `/` or `#`: letters and digits, and not only digits before
+# the first of them, which would be a port.
+[[rule]]
+rule_id = 'url_password_delimited'
+class = 'secret'
+pattern = '://[^\s/?#:@\x22\x27]*:(?P<value>[0-9]*[A-Za-z_.~!%^&*+=-][A-Za-z0-9_.~!%^&*+=-]*[/#][A-Za-z0-9_.~!%^&*+=/#-]*)@[A-Za-z0-9\[]'
+value_needs = '[A-Za-z].*[0-9]|[0-9].*[A-Za-z]'
+min_entropy = 2.5
+
+# The assignment rules never start a value with `[R`, so that a marker is not
+# taken for one. A quoted value may follow a type annotation.
+[[rule]]
+rule_id = 'assignment_double_quoted'
+class = 'secret'
+pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*\\{0,3}\x22(?P<value>(?:[^\x22\\\r\n\[]|\\[^\r\n]|\[[^R\x22\\\r\n])(?:[^\x22\\\r\n]|\\[^\r\n]){7,})'
+min_entropy = 2.5
+
+[[rule]]
+rule_id = 'assignment_single_quoted'
+class = 'secret'
+pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*\\{0,3}\x27(?P<value>(?:[^\x27\\\r\n\[]|\\[^\r\n]|\[[^R\x27\\\r\n])(?:[^\x27\\\r\n]|\\[^\r\n]){7,})'
+min_entropy = 2.5
+
+# `b"..."`, `Some("...")` and `String::from("...")`. Labels and fixtures are
+# often written so: the value needs a letter and a digit.
+[[rule]]
+rule_id = 'assignment_wrapped_quoted'
+class = 'secret'
+pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*(?:(?:(?:Some|String::from)\([ \t]*){1,2}b?|b)\\{0,3}\x22(?P<value>(?:[^\x22\\\r\n\[]|\\[^\r\n]|\[[^R\x22\\\r\n])(?:[^\x22\\\r\n]|\\[^\r\n]){7,})'
+value_needs = '[A-Za-z].*[0-9]|[0-9].*[A-Za-z]'
+min_entropy = 2.5
+
+# A backtick value holds no white space, a letter and a digit, and no `${`.
+[[rule]]
+rule_id = 'assignment_backtick_quoted'
+class = 'secret'
+pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*\x60(?P<value>[^\x60\s\\\[$<{][^\x60\s\\]{7,})\x60'
+value_needs = '[A-Za-z].*[0-9]|[0-9].*[A-Za-z]'
+unless = '\$\{'
+min_entropy = 2.5
+
+# The default given for a secret environment variable.
+[[rule]]
+rule_id = 'assignment_env_default'
+class = 'secret'
+pattern = '(?:\benviron\.(?:get|setdefault)|\bgetenv)\([ \t]*\\?[\x22\x27][A-Za-z0-9_]*(?i:key|token|secret|password)[A-Za-z0-9_]*\\?[\x22\x27][ \t]*,[ \t]*\\?[\x22\x27](?P<value>[^\x22\x27\\\r\n$<{\[][^\x22\x27\\\r\n]{7,})'
+value_needs = '[A-Za-z].*[0-9]|[0-9].*[A-Za-z]'
+min_entropy = 2.5
+
+# The environment form, `NAME=value`: an upper case name, no space around `=`.
+# A value starting `$`, `<` or `(` refers to one. Before the unquoted rule, so
+# that it names the hits both make.
+[[rule]]
+rule_id = 'assignment_env'
+class = 'secret'
+pattern = '(?:(?m:^)[+-]?|[ \t\r\n;\x22\x27\x60]|&&|\\n)[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*=(?P<value>(?:[^\s\x22\x27\x60=$<(\[]|\[[^R\s\x22\x27\x60])[^\s\x22\x27\x60]{7,})'
+min_entropy = 2.5
+
+# Any other unquoted form: a whole token with a letter and a digit. It ends the
+# text or stands before white space, a quote, closing punctuation, an escape or
+# the next `name=` of a list; before anything else it is code, or only the front
+# of something longer.
+[[rule]]
+rule_id = 'assignment_unquoted'
+class = 'secret'
+pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\\?[\x22\x27]\]?)?[ \t]*(?:=>|:=|=|:)[ \t]*(?P<value>[A-Za-z0-9+/~!@#%^*][A-Za-z0-9+/=_.~!@#$%^*&-]{7,})(?:\z|\s|(?:[\x22\x27\x60]|[,;)}\]]+)\.?(?:[^A-Za-z0-9+/=_.~!@#$%^*&-]|\z)|\\(?:[nrt\x22\x27\r\n]|\z)|[;,][ \t]*[A-Za-z_][A-Za-z0-9_ .-]{0,40}=)'
+unless = '^(?i:secret)=projects/'
+value_needs = '[A-Za-z].*[0-9]|[0-9].*[A-Za-z]'
+min_entropy = 2.5
+
+[[rule]]
+rule_id = 'rubric_f2p'
+class = 'rubric'
+pattern = '(?i:fail_to_pass)'
+
+[[rule]]
+rule_id = 'rubric_p2p'
+class = 'rubric'
+pattern = '(?i:pass_to_pass)'
+
+[[rule]]
+rule_id = 'rubric_grader_field'
+class = 'rubric'
+pattern = '(?:grader|oracle|scorer)_(?:receipt_ids?|receipt_digest|payload_digest|code_digest|digest|answer_json|answer)|hidden_tests_sha256|solution_sha256|expected_text_digest'
+
+[[rule]]
+rule_id = 'rubric_hidden_test_path'
+class = 'rubric'
+pattern = '(?:eval/grader|eval/tasks/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:hidden|solution))[A-Za-z0-9_./-]*|hidden[_-]tests?/[A-Za-z0-9_./-]*'
+
+[[rule]]
+rule_id = 'rubric_gold_marker'
+class = 'rubric'
+pattern = '(?:HIDDEN_EVAL|GROUND_TRUTH|oracle_eval|oracle_solution):|\bANSWER:|(?i:\bgold[_ -](?:patch|solution))'

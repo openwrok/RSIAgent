@@ -491,3 +491,94 @@ async fn cancelling_a_running_revocation_drains_until_recovery_cancels_it() {
         "no tombstone, watermark or cleanup row"
     );
 }
+
+/// A memory record with a chosen id, in a bank of this namespace.
+async fn put_memory_record(store: &evo_storage::Store, database: &std::path::Path, id: &str) {
+    use evo_storage::memory::banks::{CreateBankRequest, DataUse, InstanceKind};
+    use evo_storage::sqlx::{self, Connection};
+    let mut session = store.session().await.unwrap();
+    let request = CreateBankRequest {
+        request_key: "memory-bank".into(),
+        repo_id: "repo".into(),
+        bank_label: "main".into(),
+        data_use: DataUse::Development,
+    };
+    let admin =
+        evo_core::Context::new(revocation_management::NS, "admin", evo_core::Role::Admin).unwrap();
+    let bank = session
+        .create_memory_bank(&admin, InstanceKind::PersistentDev, &request)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    let mut connection =
+        sqlx::SqliteConnection::connect(&format!("sqlite://{}", database.display()))
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO memory_records(record_id,bank_id,lineage_id,signal_sha256,scope_id,kind,state,narrative_summary,content_sha256,run_id,commit_seq,created_at_ms) VALUES(?,?,'lineage',?,'project','working_fact','active','summary',?,'run',1,0)",
+    )
+    .bind(id)
+    .bind(bank.bank_id)
+    .bind("a".repeat(64))
+    .bind("b".repeat(64))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE memory_banks SET current_seq=1,record_count=1,active_count=1")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_memory_record_is_revoked_and_its_text_is_cleared() {
+    use evo_storage::sqlx::{self, Connection};
+    let fixture = Fixture::new().await;
+    let record = format!("rec_{}", "a".repeat(32));
+    put_memory_record(&fixture.store, &fixture.database, &record).await;
+    let status = fixture
+        .run_job(
+            OPERATION,
+            revoke_payload("revoke-record", "memory_record", &record),
+        )
+        .await;
+    let (kind, id, cleanup_job_id, _, _) = revoked(&status);
+    assert_eq!(
+        (kind, id.as_str()),
+        (
+            ManagementRevocationSourceKind::MemoryRecord,
+            record.as_str()
+        )
+    );
+    let mut last = Value::Null;
+    for key in 0..20 {
+        last = fixture
+            .run_job(
+                "cleanup.continue",
+                continue_payload(&format!("record-page-{key}"), &cleanup_job_id, 16),
+            )
+            .await;
+        assert_eq!(
+            last["result"]["source_kind"],
+            json!("memory_record"),
+            "{last}"
+        );
+        if last["result"]["cleanup_state"] == json!("complete") {
+            break;
+        }
+    }
+    assert_eq!(last["result"]["cleanup_state"], json!("complete"), "{last}");
+    let mut connection =
+        sqlx::SqliteConnection::connect(&format!("sqlite://{}", fixture.database.display()))
+            .await
+            .unwrap();
+    let (state, summary): (String, Option<String>) =
+        sqlx::query_as("SELECT state,narrative_summary FROM memory_records WHERE record_id=?")
+            .bind(&record)
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
+    assert_eq!(state, "revoked");
+    assert_ne!(summary.as_deref(), Some("summary"));
+}
