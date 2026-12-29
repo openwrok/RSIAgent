@@ -2,6 +2,8 @@
 //! No external provider, OS isolation or real payment is claimed.
 #[path = "support/model_answer.rs"]
 mod model_answer;
+#[path = "support/small_stack.rs"]
+mod small_stack;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
@@ -3731,4 +3733,50 @@ async fn a_retirement_refusal_lands_the_same_after_a_restart() {
     );
     assert_eq!(fx.counts(), [0; 4]);
     assert!(ledger(&fx).await.0.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// A routed optimization step fits the stack of a worker thread
+// ---------------------------------------------------------------------------
+
+/// A routed step from its submission to its end, with its requests and ledger.
+async fn run_a_whole_routed_step() {
+    let fx = Routed::new(&ROUTED_SLOTS, &["run-failure", "run-success"], 200, 8).await;
+    let job = fx.completed().await;
+    assert_eq!(fx.counts(), [2, 0, 0, 0]);
+    assert_eq!(fx.model_requests(&job).await.0.len(), 2);
+}
+
+/// The dispatcher spawns the job on the runtime it was called in, so the whole
+/// step runs on this thread's stack.
+fn a_routed_step_fits(kib: usize) {
+    std::thread::Builder::new()
+        .stack_size(kib * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_a_whole_routed_step());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn a_routed_step_fits_a_two_mib_stack() {
+    a_routed_step_fits(small_stack::WORKER_DEFAULT_KIB);
+}
+
+#[test]
+fn a_routed_step_fits_a_one_and_a_half_mib_stack() {
+    a_routed_step_fits(small_stack::HALF_AGAIN_UNDER_KIB);
+}
+
+/// As `rsia serve` runs it: the job is polled by a worker of a multi-threaded
+/// runtime, on the default stack.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_step_fits_a_runtime_worker() {
+    run_a_whole_routed_step().await;
 }

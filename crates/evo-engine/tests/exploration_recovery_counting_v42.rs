@@ -60,6 +60,8 @@ fn current_management_job(record: evo_storage::VersionedManagementJob) -> Manage
 mod model_answer;
 #[path = "support/repair_fixture_v47.rs"]
 mod repair_fixture_v47;
+#[path = "support/small_stack.rs"]
+mod small_stack;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
@@ -3510,4 +3512,90 @@ async fn v106_tampered_episode_provenance_revocation_and_env_drift_block_recover
         session.commit().await.unwrap();
         assert_offered(&env, id, &[]).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// 9. A Recover and a Deepen fit the stack of a worker thread
+// ---------------------------------------------------------------------------
+
+/// The Recover of a repairable root, then the Deepen of its node, each one whole
+/// `run_next` on a thread of `kib` KiB. The repair runs the config projection
+/// runner and the compiler checks, the longest chain of the two.
+async fn a_recover_and_a_deepen_fit(kib: usize) {
+    let env = Env::new().await;
+    let id = "world-stack";
+    let mut registered = world(id, &[1], HALF);
+    let config = env.config_world(&mut registered).await;
+    env.start("stack-start", &registered).await;
+    env.config_step(id, &config, &NoChangeModel, &env.config_runner(&config))
+        .await
+        .unwrap();
+    make_repairable(&env, id, 1, "compile", EPISODE, true).await;
+
+    let runner = env.config_runner(&config);
+    let repaired = small_stack::on_stack(kib, || {
+        env.config_step(id, &config, &ConfigEditingModel, &runner)
+    })
+    .unwrap();
+    assert_eq!(repaired.node_id, Some(node_id(id, 2)));
+    assert_eq!(
+        env.node(id, 2).await["node"]["status"],
+        Repair::Valid.status()
+    );
+    assert_offered(&env, id, &[deepen(2, 1, 2)]).await;
+
+    // The Deepen starts from the repair's own candidate.
+    let node = env.node(id, 2).await;
+    let bundle = node["candidate_bundle_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut request = config.request(&env.fixture, id, 3);
+    let mut session = env.store.session().await.unwrap();
+    let record = evo_engine::compiler::verify_current_bundle_in_session(
+        &mut session,
+        &Context::new(NAMESPACE, "optimizer", Role::Worker).unwrap(),
+        &bundle,
+        &request.development_request.environment_digest,
+        1,
+    )
+    .await
+    .unwrap();
+    session.commit().await.unwrap();
+    let parent = env.fixture.parent(record.bundle.skill.clone(), bundle);
+    let manifest = request.development_request.manifest.clone();
+    let grader = request.development_request.grader_digest.clone();
+    request = env.fixture.request(&parent, id, 3, &format!("{id}-3"));
+    request.development_request.manifest = manifest;
+    request.development_request.grader_digest = grader;
+    let deepened = small_stack::on_stack(kib, || {
+        env.coordinator.run_next(
+            Some(&ConfigEditingModel),
+            Some(&runner),
+            Some(&env.journal),
+            request,
+        )
+    })
+    .unwrap();
+    assert_eq!(deepened.outcome, "keep_incumbent_not_improved");
+    assert_eq!(deepened.node_id, Some(node_id(id, 3)));
+    assert_eq!(env.node(id, 3).await["node"]["depth"], 3);
+    let fact = payload(
+        &env.store,
+        DISPATCH,
+        deepened.dispatch_id.as_deref().unwrap(),
+    )
+    .await;
+    assert_eq!(fact["selected_action"]["kind"]["action"], "deepen");
+    assert_eq!(env.world(id).await["decision_round"], 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recover_and_a_deepen_fit_a_two_mib_stack() {
+    a_recover_and_a_deepen_fit(small_stack::WORKER_DEFAULT_KIB).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recover_and_a_deepen_fit_a_one_and_a_half_mib_stack() {
+    a_recover_and_a_deepen_fit(small_stack::HALF_AGAIN_UNDER_KIB).await;
 }

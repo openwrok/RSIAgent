@@ -2,6 +2,8 @@
 //! loopback fixture, on one root budget. No external provider and no paid
 //! dispatch. The trusted sources and compiler inputs are copied from
 //! `broker_bound_recovery_close_v42.rs`.
+#[path = "support/small_stack.rs"]
+mod small_stack;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
@@ -1523,4 +1525,50 @@ async fn no_provider_answer_reads_as_a_retirement() {
             ),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// A routed dispatch fits the stack of a worker thread, with room to spare
+// ---------------------------------------------------------------------------
+
+/// Every bound entry point of the router, sent from a thread of `kib` KiB.
+async fn a_routed_dispatch_fits(kib: usize) {
+    let services = Services::new(None);
+    let (_dir, _path, store) = seeded_store().await;
+    let router = router(&store, &services, &SLOTS).await;
+    authorize_root(&store, router.pricing_version()).await;
+    let stages = [
+        (ModelStage::Merge, services.model_digest("merge")),
+        (ModelStage::Rank, services.model_digest("ranking")),
+        (
+            ModelStage::Consolidate,
+            services.model_digest("consolidation"),
+        ),
+    ];
+    let bound = bound_requests(&store, stages).await;
+    let responses = small_stack::on_stack(kib, || dispatch_all(&router, bound));
+    for (response, tag) in responses[1..].iter().zip(["current", "controlled"]) {
+        assert_completed(response.as_ref().unwrap(), &format!("optimizer-{tag}"));
+    }
+    assert_eq!(
+        services.counts(),
+        services.expected(&[("ranking", 1), ("consolidation", 1)])
+    );
+    let calls = calls(&store).await;
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.state == BudgetCallState::Finalized)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_dispatch_fits_a_two_mib_stack() {
+    a_routed_dispatch_fits(small_stack::WORKER_DEFAULT_KIB).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_dispatch_fits_a_one_and_a_half_mib_stack() {
+    a_routed_dispatch_fits(small_stack::HALF_AGAIN_UNDER_KIB).await;
 }
