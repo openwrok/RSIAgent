@@ -6434,6 +6434,19 @@ mod tests {
         (d, s)
     }
 
+    /// Some rules of the schema are only references, such as one bank for the
+    /// items of a recall receipt.
+    #[tokio::test]
+    async fn a_session_checks_references() {
+        let (_directory, store) = db().await;
+        let mut session = store.session().await.unwrap();
+        let on: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&mut *session.tx)
+            .await
+            .unwrap();
+        assert_eq!(on, 1);
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::os::unix::fs::PermissionsExt as _;
 

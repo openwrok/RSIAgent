@@ -62,6 +62,8 @@ The request file must set the page size, `edge_page_limit`, from 1 to 1000; ther
 - **After formal evaluations (custom hosts).** The job error is `blocked_unknown_scope`, because this version does not classify four of the records that an evaluation and its approval produce. Text derived from the source stays in the database, and later steps of the job may never be reached. Retrying does not help on this version. Treat the database and its backups as still holding the text.
 - **A compiled bundle record that cannot be used (shipped programs too).** A record that cannot be read or has an unknown schema also makes the job fail, and its text stays in the database. `rsia manage` shows `blocked_unknown_scope`; the `last_error` column of `revoke_cleanup_jobs` in the database holds `blocked_unknown_scope:candidate_bundle_schema`. Retrying does not help. Treat the database and its backups as still holding the text.
 
+- **Feedback or a skill proposal on a run (custom hosts).** If the source reaches a service run through a release, and that run has feedback or a proposal, the job stops with `blocked_unknown_scope:feedback::` or `blocked_unknown_scope:candidate::` in `last_error`. This version does not recognise these two records. The text of the feedback and of the proposal stays in the database, and retrying does not help. Treat the database and its backups as still holding the text.
+
 ### The job reports `complete`, but derived text remains
 
 The broker is the library component that sends model calls and records them against the budget.
