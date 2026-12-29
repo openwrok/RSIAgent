@@ -3220,15 +3220,15 @@ impl Session {
         budget_call_in_tx(&mut self.tx, ctx, billing_scope, call_id).await
     }
 
-    /// The newest ledger event of one call. It stays when the call's row is
-    /// gone, so it is read by the root's membership and not by the row's.
+    /// The newest ledger event of one call, for Admin. It stays when the call's
+    /// row is gone, so it is read by the root's membership and not by the row's.
     pub async fn last_budget_call_event(
         &mut self,
         ctx: &Context,
         billing_scope: &str,
         call_id: &str,
     ) -> Result<Option<RootBudgetLedgerEvent>> {
-        require_budget_reader(ctx)?;
+        ctx.require(&[Role::Admin])?;
         identifier(billing_scope)?;
         identifier(call_id)?;
         require_namespace(&mut self.tx, billing_scope, ctx.namespace()).await?;
