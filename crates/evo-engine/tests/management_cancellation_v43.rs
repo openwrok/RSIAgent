@@ -1,7 +1,12 @@
 //! Actual management consumers, scoped program fixtures and real persistent costs.
 //! No external provider, OS isolation or real payment is claimed.
+#[path = "support/model_answer.rs"]
+mod model_answer;
+#[path = "support/small_stack.rs"]
+mod small_stack;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
+
 use async_trait::async_trait;
 use evo_core::contract::{HostCapabilities, ImproverPatch, SkillSnapshot};
 use evo_core::evidence::{ExecutionAttestation, Purpose, SourceSelection, TaskOrigin};
@@ -9,6 +14,7 @@ use evo_core::optimization::{
     EditSuggestion, ModelRequest, ModelStage, OptimizationTrace, SkillFailureDiagnosis,
     SkillFailureKind, TraceOutcome,
 };
+use evo_core::routing::{RoutingPolicy, ServicePrice, price_set_version};
 use evo_core::skill_edit::{
     EvidenceClosure, EvidenceRef, SKILL_EDIT_COMPILER_VERSION, SKILL_EDIT_SCHEMA, SkillEditBatch,
     SkillTextEdit, SkillTextField, TextEditOperation, skill_snapshot_digest,
@@ -32,7 +38,14 @@ use evo_engine::evidence::{
 };
 use evo_engine::formal_authority::CompilerInputRequest;
 use evo_engine::model::{ModelExecutionProvenance, ModelPort};
-use evo_engine::optimization::{ManagementOptimizationRuntime, ManagementOptimizationSettings};
+use evo_engine::optimization::{
+    ManagementOptimizationRuntime, ManagementOptimizationSettings, RoutedOptimizationSettings,
+};
+use evo_engine::service_registration::{
+    ServiceRegisterRequest, parse_service_register_request, registration_record,
+    transport_code_digest,
+};
+use evo_engine::stage_router::{StageBrokerAccount, StageBrokerRouter};
 use evo_engine::streaming_evaluator::{
     FixedGraderMethod, FixedGraderSpec, IndependentEvaluationControl, ProtectedHoldoutRecordV2,
     RegisteredEvaluationControlV3,
@@ -42,13 +55,16 @@ use evo_storage::budget::{
     RootBudgetAuthorization, RootStagePlanBindRequest, UsageCharge,
 };
 use evo_storage::lifecycle::{CleanupState, LifecycleStore, TypedObjectRef};
+use evo_storage::routing::ServiceRegistration;
 use evo_storage::{
     ManagementDiagnosticLedger, ManagementForeignLedgerCall, ManagementLedgerAmount,
     ManagementLedgerCallEvent, ManagementMissingLedgerCall, ManagementOptimizationResultV2,
     ManagementResultV2, Store, decode_management_job, sqlx,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
@@ -994,7 +1010,7 @@ fn fixture_suggestion(request: &ModelRequest) -> Result<String> {
         ),
         _ => return Err(Error::Invalid("unexpected fixture stage".into())),
     };
-    serde_json::to_string(&vec![EditSuggestion {
+    let suggestion = EditSuggestion {
         id: id.into(),
         hypothesis: "bounded fixture hypothesis".into(),
         batch_ids: vec![batch.into()],
@@ -1015,8 +1031,8 @@ fn fixture_suggestion(request: &ModelRequest) -> Result<String> {
                 text: " [fixture]".into(),
             },
         },
-    }])
-    .map_err(|_| Error::Internal)
+    };
+    Ok(crate::model_answer::model_answer(request, &[suggestion]))
 }
 struct PaidFixture {
     _dir: tempfile::TempDir,
@@ -1027,7 +1043,20 @@ struct PaidFixture {
     dispatcher: ManagementDispatcher,
     request: Value,
 }
-async fn paid_fixture(mode: u8) -> PaidFixture {
+struct PaidWorld {
+    dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+    store: Store,
+    admin: Context,
+    journal: Context,
+    request: Value,
+}
+/// Everything `optimization.step` needs but the model backend and the runner.
+async fn paid_world(
+    pricing_version: &str,
+    per_call_cap_micros: i64,
+    run_ids: &[&str],
+) -> PaidWorld {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("paid.sqlite3");
     let store = Store::open(&path).await.unwrap();
@@ -1117,7 +1146,7 @@ async fn paid_fixture(mode: u8) -> PaidFixture {
     }
     let selection = SourceSelection {
         roots: vec![],
-        run_ids: vec!["run-failure".into(), "run-success".into()],
+        run_ids: run_ids.iter().map(|id| (*id).into()).collect(),
         purpose: Purpose::Development,
         allow_model_excerpts: true,
     };
@@ -1172,11 +1201,11 @@ async fn paid_fixture(mode: u8) -> PaidFixture {
                 billing_scope: "management-scope".into(),
                 allowed_namespaces: vec!["n".into()],
                 currency: "USD".into(),
-                pricing_version: "price-v1".into(),
+                pricing_version: pricing_version.into(),
                 payment_subject: "fixture-only".into(),
                 authorization_receipt_digest: hash(b"real-admin-software-authorization"),
-                per_call_cap_micros: 20,
-                total_limit_micros: 1000,
+                per_call_cap_micros,
+                total_limit_micros: 50 * per_call_cap_micros,
                 created_at: 1,
             },
         )
@@ -1227,6 +1256,46 @@ async fn paid_fixture(mode: u8) -> PaidFixture {
     register_development_control(&admin, &store, control)
         .await
         .unwrap();
+    let request = serde_json::to_value(OptimizationStepManagementRequest {
+        schema_version: "rsia.management.optimization_step.v1".into(),
+        request_key: "paid-management".into(),
+        compiler,
+        source_selection_ref: format!("optgrant-{}", fingerprint(&selection).unwrap()),
+        edit_template_ref: "management-edit-template".into(),
+        improver_patch_ref: "management-improver-patch".into(),
+        development_control_id: "management-development".into(),
+    })
+    .unwrap();
+    PaidWorld {
+        dir,
+        path,
+        store,
+        admin,
+        journal,
+        request,
+    }
+}
+fn paid_runner(store: &Store) -> Arc<RegisteredDevelopmentRunner> {
+    Arc::new(
+        RegisteredDevelopmentRunner::new(
+            store.clone(),
+            Context::new("n", "dev-executor", Role::Worker).unwrap(),
+            Context::new("n", "dev-grader", Role::Evaluator).unwrap(),
+            "management-development",
+            180,
+        )
+        .unwrap(),
+    )
+}
+async fn paid_fixture(mode: u8) -> PaidFixture {
+    let PaidWorld {
+        dir,
+        path,
+        store,
+        admin,
+        journal,
+        request,
+    } = paid_world("price-v1", 20, &["run-failure", "run-success"]).await;
     let gate = Gate::new(mode);
     let broker = Arc::new(
         PersistentModelBroker::new(
@@ -1246,16 +1315,7 @@ async fn paid_fixture(mode: u8) -> PaidFixture {
         )
         .unwrap(),
     );
-    let runner = Arc::new(
-        RegisteredDevelopmentRunner::new(
-            store.clone(),
-            Context::new("n", "dev-executor", Role::Worker).unwrap(),
-            Context::new("n", "dev-grader", Role::Evaluator).unwrap(),
-            "management-development",
-            180,
-        )
-        .unwrap(),
-    );
+    let runner = paid_runner(&store);
     let runtime = ManagementOptimizationRuntime::new(
         broker,
         runner,
@@ -1274,16 +1334,6 @@ async fn paid_fixture(mode: u8) -> PaidFixture {
         vec![admin.clone()],
         Some(runtime),
     )
-    .unwrap();
-    let request = serde_json::to_value(OptimizationStepManagementRequest {
-        schema_version: "rsia.management.optimization_step.v1".into(),
-        request_key: "paid-management".into(),
-        compiler,
-        source_selection_ref: format!("optgrant-{}", fingerprint(&selection).unwrap()),
-        edit_template_ref: "management-edit-template".into(),
-        improver_patch_ref: "management-improver-patch".into(),
-        development_control_id: "management-development".into(),
-    })
     .unwrap();
     PaidFixture {
         _dir: dir,
@@ -4411,4 +4461,1047 @@ async fn an_unreadable_request_still_ends_a_step_that_lost_its_outcome() {
     assert!(missing.iter().all(|call| call.mismatch == listed));
     // Listed by the recovery's first closing: nothing had to drain first.
     assert_eq!(audits(&fx, "management.job.draining").await, 0);
+}
+
+// ---------------------------------------------------------------------------
+// The routed runtime: one registered service per stage, over loopback HTTP
+// ---------------------------------------------------------------------------
+
+/// A loopback endpoint that answers reflection requests as one model, or refuses
+/// with `status`, and records every request body.
+struct LoopbackService {
+    endpoint: String,
+    bodies: Arc<Mutex<Vec<Value>>>,
+    hold: Arc<Mutex<Option<Hold>>>,
+}
+
+/// Holds the answer of the next request between the two signals.
+struct Hold {
+    received: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl LoopbackService {
+    fn new(model: &str, status: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let hold = Arc::new(Mutex::new(None::<Hold>));
+        let paused = hold.clone();
+        let model = model.to_owned();
+        std::thread::spawn(move || {
+            // Status 0: the request is taken and never answered.
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 4096];
+                let request = loop {
+                    let n = stream.read(&mut buffer).unwrap_or(0);
+                    bytes.extend_from_slice(&buffer[..n]);
+                    let text = String::from_utf8_lossy(&bytes);
+                    let body = text.split_once("\r\n\r\n").and_then(|(head, body)| {
+                        let length = head
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, value)| value.trim().parse::<usize>().ok())?;
+                        (body.len() >= length).then(|| serde_json::from_str(body).unwrap())
+                    });
+                    if let Some(body) = body {
+                        break body;
+                    }
+                    assert!(n > 0, "request ended early");
+                };
+                let request: Value = request;
+                let count = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(request.clone());
+                    seen.len()
+                };
+                if status == 0 {
+                    held.push(stream);
+                    continue;
+                }
+                let body = if status == 200 {
+                    json!({
+                        "id": format!("chatcmpl-{model}-{count}"),
+                        "model": model,
+                        "choices": [{"message": {"content": loopback_answer(&request)},
+                                     "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 5},
+                    })
+                    .to_string()
+                } else {
+                    String::new()
+                };
+                if let Some(hold) = paused.lock().unwrap().take() {
+                    hold.received.send(()).unwrap();
+                    hold.release.recv().unwrap();
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self {
+            endpoint,
+            bodies,
+            hold,
+        }
+    }
+
+    fn hold_next(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (received, arrived) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *self.hold.lock().unwrap() = Some(Hold {
+            received,
+            release: released,
+        });
+        (arrived, release)
+    }
+
+    fn count(&self) -> usize {
+        self.bodies.lock().unwrap().len()
+    }
+}
+
+/// The edit `fixture_suggestion` makes, in the words of the output contract.
+/// A model named `wide-…` answers every batch with three edits, so that two
+/// batches leave more than the final selection and the step asks for a ranking.
+fn loopback_answer(request: &Value) -> String {
+    let batch: Value =
+        serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+    // A ranking request has the parent Skill there; the pool follows it.
+    if batch.get("source_closure").is_none() {
+        let pool: Value =
+            serde_json::from_str(request["messages"][2]["content"].as_str().unwrap()).unwrap();
+        return json!([pool[0]["id"]]).to_string();
+    }
+    let count = match request["model"].as_str() {
+        Some(model) if model.starts_with("wide-") => 3,
+        _ => 1,
+    };
+    let source = batch["source_closure"][0].clone();
+    let (id, field, counterexamples) = match batch["id"].as_str().unwrap() {
+        "reflection-failure" => ("fix-rule", "content", json!([])),
+        "reflection-success" => ("preserve-rule", "applicability", json!([source])),
+        other => panic!("unexpected batch {other}"),
+    };
+    let edits: Vec<_> = (0..count)
+        .map(|n| {
+            json!({
+                "id": if n == 0 { id.to_owned() } else { format!("{id}-{n}") },
+                "hypothesis": "bounded fixture hypothesis",
+                "batch_ids": [batch["id"]],
+                "support": [source],
+                "counterexamples": counterexamples,
+                "dependencies": [source],
+                "edit": {"field": field,
+                         "operation": {"op": "insert", "at": "end", "text": " [fixture]"}},
+            })
+        })
+        .collect();
+    json!(edits).to_string()
+}
+
+const ROUTED_SLOTS: [&str; 4] = ["reflection", "merge", "ranking", "consolidation"];
+const ROUTED_CAP: i64 = 1_000;
+
+/// Service ids take no underscore.
+fn service_id(slot: &str) -> String {
+    format!("svc-{}", slot.replace('_', "-"))
+}
+
+/// A routing policy over `slots`; `model` names the models behind them.
+struct RoutingTable {
+    services: BTreeMap<&'static str, LoopbackService>,
+    registrations: BTreeMap<String, ServiceRegistration>,
+    prices: BTreeMap<String, ServicePrice>,
+    policy: RoutingPolicy,
+}
+
+impl RoutingTable {
+    fn new(model: &str, slots: &[&'static str], status: u16) -> Self {
+        let development = slots.contains(&"development_execution");
+        let services: BTreeMap<_, _> = ROUTED_SLOTS
+            .into_iter()
+            .chain(development.then_some("development_execution"))
+            .map(|slot| {
+                (
+                    slot,
+                    LoopbackService::new(&format!("{model}-{slot}"), status),
+                )
+            })
+            .collect();
+        let mut registrations = BTreeMap::new();
+        let mut prices = BTreeMap::new();
+        for (slot, service) in &services {
+            let id = service_id(slot);
+            let ServiceRegisterRequest::Register(description) =
+                parse_service_register_request(&json!({
+                    "request_key": format!("register-{id}"),
+                    "service_id": id,
+                    "protocol": "chat_completions_nonstream_v1",
+                    "endpoint": service.endpoint,
+                    "model": format!("{model}-{slot}"),
+                    "credential_kind": "local_loopback",
+                    "credential_environment_key": null,
+                    "credential_principal": "fixture-account",
+                    "max_output_tokens": 64,
+                    "timeout_ms": 5_000,
+                    "price": {"currency": "USD", "input_micros_per_mtok": 1_500_000,
+                              "output_micros_per_mtok": 2_000_000},
+                    "sampling_support": ["temperature_zero_v1"],
+                    "declared_default_effort": null,
+                }))
+                .unwrap()
+            else {
+                panic!("registration expected")
+            };
+            let record = registration_record("n", &description, &transport_code_digest()).unwrap();
+            registrations.insert(
+                id.clone(),
+                ServiceRegistration {
+                    registration_json: record.registration_json,
+                    registration_digest: record.registration_digest,
+                    model_digest: record.model_digest,
+                    retired: false,
+                },
+            );
+            prices.insert(
+                id,
+                ServicePrice {
+                    input_micros_per_mtok: 1_500_000,
+                    output_micros_per_mtok: 2_000_000,
+                },
+            );
+        }
+        let stages: BTreeMap<&str, Value> = [
+            "history_collection",
+            "reflection",
+            "merge",
+            "ranking",
+            "development_execution",
+            "development_scoring",
+            "practice",
+            "consolidation",
+            "guidance",
+            "curriculum",
+            "candidate_generation",
+        ]
+        .into_iter()
+        .map(|stage| {
+            let route = if slots.contains(&stage) {
+                json!({"mode": "service", "service_id": service_id(stage)})
+            } else {
+                json!({"mode": "none"})
+            };
+            (stage, route)
+        })
+        .collect();
+        let policy = RoutingPolicy::parse(
+            &json!({
+                "schema": "rsia.model_routing_policy.v1",
+                "namespace": "n",
+                "sampling_profile": "temperature_zero_v1",
+                "stages": stages,
+            }),
+            "n",
+        )
+        .unwrap();
+        Self {
+            services,
+            registrations,
+            prices,
+            policy,
+        }
+    }
+
+    fn price_version(&self) -> String {
+        price_set_version(&self.policy, &self.prices).unwrap()
+    }
+
+    fn router(&self, store: &Store) -> Arc<StageBrokerRouter> {
+        Arc::new(
+            StageBrokerRouter::new(
+                store.clone(),
+                "n",
+                &self.policy,
+                &self.registrations,
+                StageBrokerAccount {
+                    billing_scope: "management-scope".into(),
+                    actor: "optimizer".into(),
+                    max_cost_micros: ROUTED_CAP,
+                    lease_seconds: 180,
+                },
+            )
+            .unwrap(),
+        )
+    }
+}
+
+struct Routed {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    journal: Context,
+    store: Store,
+    admin: Context,
+    request: Value,
+    services: BTreeMap<&'static str, LoopbackService>,
+    router: Arc<StageBrokerRouter>,
+    runtime: Result<ManagementOptimizationRuntime>,
+}
+
+impl Routed {
+    /// A router over `slots`, each a service of its own behind its own fixture.
+    async fn new(
+        slots: &[&'static str],
+        run_ids: &[&str],
+        status: u16,
+        max_suggestions: usize,
+    ) -> Self {
+        let table = RoutingTable::new("model", slots, status);
+        Self::of(table, run_ids, max_suggestions, &[], true).await
+    }
+
+    /// `table` with every service registered and those of `retired` retired
+    /// before the router is built.
+    async fn of(
+        mut table: RoutingTable,
+        run_ids: &[&str],
+        max_suggestions: usize,
+        retired: &[&str],
+        allow_rank_call: bool,
+    ) -> Self {
+        let world = paid_world(&table.price_version(), ROUTED_CAP, run_ids).await;
+        let mut session = world.store.session().await.unwrap();
+        for (id, registration) in &table.registrations {
+            let key = format!("register-{id}");
+            session
+                .insert_service_registration(
+                    &world.admin,
+                    id,
+                    &registration.registration_json,
+                    &registration.registration_digest,
+                    &key,
+                    &hash(key.as_bytes()),
+                    1,
+                )
+                .await
+                .unwrap();
+        }
+        session.commit().await.unwrap();
+        for slot in retired {
+            retire(&world.store, &world.admin, slot).await;
+            table
+                .registrations
+                .get_mut(&service_id(slot))
+                .unwrap()
+                .retired = true;
+        }
+        let router = table.router(&world.store);
+        let runtime = ManagementOptimizationRuntime::routed(
+            router.clone(),
+            paid_runner(&world.store),
+            world.journal.clone(),
+            RoutedOptimizationSettings {
+                max_suggestions,
+                protected_ranges: vec![],
+                allow_rank_call,
+            },
+        );
+        Self {
+            _dir: world.dir,
+            path: world.path,
+            journal: world.journal,
+            store: world.store,
+            admin: world.admin,
+            request: world.request,
+            services: table.services,
+            router,
+            runtime,
+        }
+    }
+
+    fn counts(&self) -> [usize; 4] {
+        ROUTED_SLOTS.map(|slot| self.services[slot].count())
+    }
+
+    fn dispatcher(&self) -> ManagementDispatcher {
+        ManagementDispatcher::with_optimization_runtime(
+            self.store.clone(),
+            vec![self.admin.clone()],
+            Some(self.runtime.as_ref().unwrap().clone()),
+        )
+        .unwrap()
+    }
+
+    /// Submits the step and waits until its job reaches `state`.
+    async fn run(
+        &self,
+        dispatcher: &ManagementDispatcher,
+        state: ManagementJobState,
+    ) -> ManagementJobV2 {
+        let record = dispatcher
+            .submit(&self.admin, "optimization.step", self.request.clone())
+            .await
+            .unwrap();
+        let id = record.identity().id.to_owned();
+        let start = Instant::now();
+        loop {
+            let job = current(dispatcher.status(&self.admin, &id).await.unwrap());
+            if job.state == state {
+                return job;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "{job:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The step ran to its end: the fixture's candidate does not beat the
+    /// incumbent, so the job is blocked with that class.
+    async fn completed(&self) -> ManagementJobV2 {
+        let job = self
+            .run(&self.dispatcher(), ManagementJobState::Blocked)
+            .await;
+        assert_eq!(job.step, "optimization_completed", "{job:?}");
+        assert_eq!(
+            job.error_code.as_deref(),
+            Some("keep_incumbent_not_improved"),
+            "{job:?}"
+        );
+        job
+    }
+
+    /// Every ledger row of the job is one engine request that has its own
+    /// prepared stage fact; returns the model requests of those facts.
+    async fn model_requests(&self, job: &ManagementJobV2) -> (Vec<ModelRequest>, usize) {
+        let progress = job.optimization.as_ref().unwrap();
+        let mut session = self.store.session().await.unwrap();
+        let mut prepared = BTreeMap::new();
+        let mut episode = String::new();
+        for reference in &progress.stages {
+            let fact: evo_engine::optimization::StageFact = session
+                .need(&self.admin, "artifact", &reference.artifact_id)
+                .await
+                .unwrap();
+            if fact.kind == evo_engine::optimization::StageFactKind::DispatchPrepared {
+                episode = fact.episode_id.clone();
+                prepared.insert(fact.request_id.clone(), fact);
+            }
+        }
+        let rows = session
+            .budget_calls_for_group(&self.admin, "management-scope", &episode)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        let mut requests = Vec::new();
+        // The development runner accounts for its own executions.
+        for row in rows
+            .iter()
+            .filter(|row| row.stage != BudgetStage::DevelopmentExecution)
+        {
+            assert_eq!(row.stage, BudgetStage::Reflection);
+            let fact = prepared
+                .get(&row.call_id)
+                .unwrap_or_else(|| panic!("no prepared fact for {}", row.call_id));
+            assert!(row.call_id.starts_with("optrequest-"), "{}", row.call_id);
+            let bound: evo_engine::model::ReadBoundModelRequest =
+                serde_json::from_value(fact.payload.clone()).unwrap();
+            assert_eq!(bound.request.request_id, row.call_id);
+            assert_eq!(fact.input_digest, fingerprint(&bound).unwrap());
+            requests.push(bound.request.clone());
+        }
+        (requests, rows.len())
+    }
+}
+
+fn settings_line(body: &Value) -> &str {
+    body["messages"][3]["content"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn a_routed_step_spends_only_on_the_reflection_service() {
+    // Ranking is bound and allowed, and two suggestions need no ranking.
+    let fx = Routed::new(&ROUTED_SLOTS, &["run-failure", "run-success"], 200, 8).await;
+    let job = fx.completed().await;
+    assert_eq!(fx.counts(), [2, 0, 0, 0]);
+    assert_eq!(
+        job.routing_model_digest.as_deref(),
+        Some(fx.router.routing_model_digest())
+    );
+    assert_eq!(
+        job.routing_policy_digest.as_deref(),
+        Some(fx.router.routing_policy_digest())
+    );
+    assert_eq!(
+        job.development_control_id.as_deref(),
+        Some("management-development")
+    );
+    let (requests, _) = fx.model_requests(&job).await;
+    assert_eq!(requests.len(), 2);
+    let stages = fx.router.stage_models();
+    for request in &requests {
+        assert_eq!(
+            (&request.model_digest, &request.sampling_digest),
+            (&stages[&request.stage].0, &stages[&request.stage].1)
+        );
+    }
+    for body in fx.services["reflection"].bodies.lock().unwrap().iter() {
+        assert_eq!(body["model"], "model-reflection");
+        assert!(settings_line(body).starts_with("max_suggestions=4;"));
+    }
+}
+
+#[tokio::test]
+async fn without_a_ranking_service_the_step_runs_with_ranking_off() {
+    let fx = Routed::new(&["reflection"], &["run-failure"], 200, 8).await;
+    let job = fx.completed().await;
+    assert_eq!(fx.counts(), [1, 0, 0, 0]);
+    assert_eq!(fx.model_requests(&job).await.0.len(), 1);
+    // The settings ask for ranking; without a service the pool is cut to the
+    // final selection instead of to what a rank call could take.
+    let bodies = fx.services["reflection"].bodies.lock().unwrap();
+    assert!(
+        settings_line(&bodies[0]).starts_with("max_suggestions=4;"),
+        "{}",
+        settings_line(&bodies[0])
+    );
+}
+
+#[tokio::test]
+async fn a_router_without_a_reflection_service_builds_no_runtime() {
+    let fx = Routed::new(
+        &["merge", "ranking", "consolidation"],
+        &["run-failure"],
+        200,
+        1,
+    )
+    .await;
+    assert!(
+        matches!(
+            &fx.runtime,
+            Err(Error::Conflict(reason)) if reason == "optimization_backend_unconfigured"
+        ),
+        "{:?}",
+        fx.runtime.as_ref().err()
+    );
+}
+
+#[tokio::test]
+async fn a_routed_503_is_uncertain_after_one_request() {
+    let fx = Routed::new(&ROUTED_SLOTS, &["run-failure", "run-success"], 503, 1).await;
+    let dispatcher = fx.dispatcher();
+    // An unknown charge keeps the job draining until it is reconciled.
+    let job = fx.run(&dispatcher, ManagementJobState::Draining).await;
+    assert_eq!(fx.counts(), [1, 0, 0, 0]);
+    assert_eq!(
+        job.error_code.as_deref(),
+        Some("model_usage_unknown"),
+        "{job:?}"
+    );
+    let (requests, rows) = fx.model_requests(&job).await;
+    assert_eq!((requests.len(), rows), (1, 1));
+    let replay = fx.run(&dispatcher, ManagementJobState::Draining).await;
+    assert_eq!(replay.id, job.id);
+    assert_eq!(fx.counts(), [1, 0, 0, 0]);
+    assert_eq!(fx.model_requests(&replay).await.1, 1);
+}
+
+#[tokio::test]
+async fn a_job_without_a_routing_digest_keeps_its_bytes() {
+    // The single-broker runtime writes none.
+    let fx = paid_fixture(0).await;
+    let submitted = fx
+        .dispatcher
+        .submit(&fx.admin, "optimization.step", fx.request.clone())
+        .await
+        .unwrap();
+    let id = submitted.identity().id.to_owned();
+    let done = paid_state(&fx, &id, ManagementJobState::Blocked).await;
+    assert!(done.routing_model_digest.is_none());
+    let mut session = fx.store.session().await.unwrap();
+    let row = session
+        .object_row(&fx.admin, "job", &id)
+        .await
+        .unwrap()
+        .unwrap();
+    session.commit().await.unwrap();
+    assert!(!row.body.contains("routing_model_digest"));
+    assert!(!row.body.contains("routing_policy_digest"));
+    assert_eq!(
+        done.development_control_id.as_deref(),
+        Some("management-development")
+    );
+    let job: ManagementJobV2 = serde_json::from_str(&row.body).unwrap();
+    assert_eq!(serde_json::to_string(&job).unwrap(), row.body);
+    // Present is a string; an explicit null is not "absent".
+    let mut value: Value = serde_json::from_str(&row.body).unwrap();
+    let digest = "d".repeat(64);
+    value["routing_model_digest"] = json!(digest);
+    assert_eq!(
+        serde_json::from_value::<ManagementJobV2>(value.clone())
+            .unwrap()
+            .routing_model_digest
+            .as_deref(),
+        Some(digest.as_str())
+    );
+    value["routing_model_digest"] = Value::Null;
+    assert!(serde_json::from_value::<ManagementJobV2>(value).is_err());
+}
+
+/// Runs the job on a runtime of its own and ends that runtime, as a process
+/// exit would, after the first committed transaction that leaves `stop` true.
+/// The store hands out its one connection in the order it was asked for, so
+/// every transaction of the worker is followed by a look from here.
+async fn interrupted_job(fx: &Routed, stop: &'static str) -> String {
+    let old = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fx.path.display()))
+        .await
+        .unwrap();
+    let dispatcher = fx.dispatcher();
+    let (admin, request) = (fx.admin.clone(), fx.request.clone());
+    let submitted = old.spawn(async move {
+        let record = dispatcher
+            .submit(&admin, "optimization.step", request)
+            .await
+            .unwrap();
+        record.identity().id.to_owned()
+    });
+    let id = submitted.await.unwrap();
+    let start = Instant::now();
+    let held = loop {
+        let session = fx.store.session().await.unwrap();
+        let reached: i64 = sqlx::query_scalar(stop).fetch_one(&pool).await.unwrap();
+        if reached != 0 {
+            break session;
+        }
+        session.commit().await.unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "never reached: {stop}"
+        );
+    };
+    tokio::task::spawn_blocking(move || old.shutdown_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    drop(held);
+    pool.close().await;
+    id
+}
+
+/// What `rsia serve` does before it serves, in the same order, on a runtime
+/// with another routing table.
+async fn restart_with(fx: &Routed, table: &RoutingTable) -> ManagementDispatcher {
+    let runtime = ManagementOptimizationRuntime::routed(
+        table.router(&fx.store),
+        paid_runner(&fx.store),
+        fx.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    fx.store
+        .recover_interrupted_dispatches(now().unwrap())
+        .await
+        .unwrap();
+    let dispatcher = ManagementDispatcher::with_optimization_runtime(
+        fx.store.clone(),
+        vec![fx.admin.clone()],
+        Some(runtime),
+    )
+    .unwrap();
+    assert_eq!(dispatcher.recover_pending().await.unwrap(), 1);
+    // As in serve, this follows `recover_pending`: a job whose reconciliation
+    // ran first sees the close on its next round.
+    fx.store
+        .recover_settled_open_executions(&fx.admin, now().unwrap())
+        .await
+        .unwrap();
+    dispatcher
+}
+
+async fn ledger(fx: &Routed) -> (Vec<(String, i64, Option<i64>)>, i64, i64) {
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fx.path.display()))
+        .await
+        .unwrap();
+    let calls = sqlx::query_as(
+        "SELECT state,execution_closed,actual_cost_micros FROM root_budget_calls ORDER BY call_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let root = fx
+        .store
+        .root_budget(&fx.admin, "management-scope")
+        .await
+        .unwrap()
+        .unwrap();
+    (calls, root.reserved_micros, root.spent_micros)
+}
+
+/// Lands the job after a restart under `table` and checks that it stays there.
+async fn settles_once(fx: &Routed, id: &str, table: &RoutingTable) -> ManagementJobV2 {
+    let first = restart_with(fx, table).await;
+    let start = Instant::now();
+    let job = loop {
+        let job = current(first.status(&fx.admin, id).await.unwrap());
+        if !matches!(
+            job.state,
+            ManagementJobState::Running | ManagementJobState::Draining
+        ) {
+            break job;
+        }
+        assert!(start.elapsed() < Duration::from_secs(90), "{job:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    // The recorded route is the one the job ran with, not the restarted one.
+    assert_eq!(
+        job.routing_model_digest.as_deref(),
+        Some(fx.router.routing_model_digest())
+    );
+    assert_eq!(
+        job.routing_policy_digest.as_deref(),
+        Some(fx.router.routing_policy_digest())
+    );
+    let again = ManagementDispatcher::with_optimization_runtime(
+        fx.store.clone(),
+        vec![fx.admin.clone()],
+        Some(fx.runtime.as_ref().unwrap().clone()),
+    )
+    .unwrap();
+    assert_eq!(again.recover_pending().await.unwrap(), 0);
+    let after = current(again.status(&fx.admin, id).await.unwrap());
+    assert_eq!(
+        (after.state, after.generation, after.error_code.clone()),
+        (job.state, job.generation, job.error_code.clone())
+    );
+    assert!(table.services.values().all(|service| service.count() == 0));
+    job
+}
+
+// Model calls are reserved and dispatched in one transaction, so the call a
+// restart can find still reserved is a development execution.
+#[tokio::test]
+async fn a_reserved_call_is_released_when_restarted_under_other_models() {
+    let fx = Routed::new(&ROUTED_SLOTS, &["run-failure"], 200, 8).await;
+    let other = RoutingTable::new("other", &ROUTED_SLOTS, 200);
+    assert_ne!(
+        other.router(&fx.store).routing_model_digest(),
+        fx.router.routing_model_digest()
+    );
+    let id = interrupted_job(
+        &fx,
+        "SELECT COUNT(*) FROM root_budget_calls WHERE state='reserved'",
+    )
+    .await;
+    let (before, reserved, spent) = ledger(&fx).await;
+    assert!(reserved > 0, "{before:?}");
+    let sent = fx.counts();
+    let job = settles_once(&fx, &id, &other).await;
+    assert_eq!(fx.counts(), sent);
+    let (after, reserved, spent_after) = ledger(&fx).await;
+    assert_eq!((reserved, spent_after), (0, spent));
+    assert_eq!(after.len(), before.len());
+    assert!(
+        after
+            .iter()
+            .all(|call| matches!(call.0.as_str(), "cancelled" | "finalized") && call.1 == 1),
+        "{after:?}"
+    );
+    // A candidate had already been compiled, so the job is a partial commit.
+    assert_eq!(
+        (job.state, job.error_code.as_deref()),
+        (ManagementJobState::Blocked, Some("blocked_partial_commit"))
+    );
+}
+
+/// A call settled under the old table stays settled at its charge, whether or
+/// not the exit came before the close of its execution was written. Returns the
+/// reason that close was recorded with.
+async fn settled_call_keeps_its_charge(stop: &'static str, closed: i64) -> Option<String> {
+    let fx = Routed::new(&ROUTED_SLOTS, &["run-failure", "run-success"], 200, 8).await;
+    let other = RoutingTable::new("other", &ROUTED_SLOTS, 200);
+    let id = interrupted_job(&fx, stop).await;
+    let (before, reserved, spent) = ledger(&fx).await;
+    assert_eq!(before.len(), 1);
+    assert_eq!(
+        (before[0].0.as_str(), before[0].1, reserved),
+        ("finalized", closed, 0)
+    );
+    let sent = fx.counts();
+    assert_eq!(sent, [1, 0, 0, 0]);
+    let job = settles_once(&fx, &id, &other).await;
+    assert_eq!(fx.counts(), sent);
+    let (after, reserved, spent_after) = ledger(&fx).await;
+    assert_eq!(after, [("finalized".to_owned(), 1, before[0].2)]);
+    assert_eq!((reserved, spent_after), (0, spent));
+    assert_eq!(
+        (job.state, job.error_code.as_deref()),
+        (ManagementJobState::Failed, Some("management_worker_exited"))
+    );
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fx.path.display()))
+        .await
+        .unwrap();
+    let reason = sqlx::query_scalar("SELECT execution_close_reason FROM root_budget_calls")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    reason
+}
+
+#[tokio::test]
+async fn a_settled_open_call_is_closed_when_restarted_under_other_models() {
+    let reason = settled_call_keeps_its_charge(
+        "SELECT COUNT(*) FROM root_budget_calls WHERE state='finalized'",
+        0,
+    )
+    .await;
+    assert_eq!(
+        reason.as_deref(),
+        Some("recovered_persisted_response_at_startup")
+    );
+}
+
+#[tokio::test]
+async fn a_settled_closed_call_keeps_its_charge_when_restarted_under_other_models() {
+    settled_call_keeps_its_charge(
+        "SELECT COUNT(*) FROM root_budget_calls WHERE state='finalized' AND execution_closed=1",
+        1,
+    )
+    .await;
+}
+
+async fn retire(store: &Store, admin: &Context, slot: &str) {
+    let id = service_id(slot);
+    let key = format!("retire-{id}");
+    let mut session = store.session().await.unwrap();
+    session
+        .retire_service_registration(admin, &id, &key, &hash(key.as_bytes()), 2)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+}
+
+fn assert_refused_at_start(fx: &Routed) {
+    assert!(
+        matches!(
+            &fx.runtime,
+            Err(Error::Conflict(reason)) if reason == "routing_service_retired"
+        ),
+        "{:?}",
+        fx.runtime.as_ref().err()
+    );
+}
+
+#[tokio::test]
+async fn a_retired_service_of_a_stage_the_step_does_not_surely_call_lets_it_complete() {
+    for slot in ["merge", "consolidation", "development_execution"] {
+        let mut slots = ROUTED_SLOTS.to_vec();
+        slots.push("development_execution");
+        let table = RoutingTable::new("model", &slots, 200);
+        let fx = Routed::of(table, &["run-failure"], 8, &[slot], true).await;
+        fx.completed().await;
+        assert_eq!(fx.counts(), [1, 0, 0, 0], "{slot}");
+    }
+}
+
+#[tokio::test]
+async fn a_retired_service_of_a_sure_stage_refuses_the_job_at_its_start() {
+    for (slot, allow_rank_call) in [
+        ("reflection", true),
+        ("reflection", false),
+        ("ranking", true),
+    ] {
+        let table = RoutingTable::new("model", &ROUTED_SLOTS, 200);
+        let fx = Routed::of(table, &["run-failure"], 8, &[slot], allow_rank_call).await;
+        assert_refused_at_start(&fx);
+        assert_eq!(fx.counts(), [0; 4]);
+        assert!(ledger(&fx).await.0.is_empty());
+    }
+    let table = RoutingTable::new("model", &ROUTED_SLOTS, 200);
+    let fx = Routed::of(table, &["run-failure"], 8, &["ranking"], false).await;
+    fx.completed().await;
+    assert_eq!(fx.counts(), [1, 0, 0, 0]);
+}
+
+/// How often the job reached a terminal state and its step a terminal record.
+async fn terminals(fx: &Routed, job: &ManagementJobV2) -> (i64, usize) {
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fx.path.display()))
+        .await
+        .unwrap();
+    let finished: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit
+          WHERE json_extract(payload,'$.operation')='management.job.finish'
+            AND json_extract(payload,'$.entity')=?",
+    )
+    .bind(&job.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let steps = job
+        .optimization
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .filter(|stage| stage.kind == "step_completed")
+        .count();
+    (finished, steps)
+}
+
+/// Runs the job, retiring the service of `slot` while the reflection service
+/// still holds its first answer.
+async fn retired_during_reflection(fx: &Routed, slot: &str) -> ManagementJobV2 {
+    let (arrived, release) = fx.services["reflection"].hold_next();
+    let dispatcher = fx.dispatcher();
+    let record = dispatcher
+        .submit(&fx.admin, "optimization.step", fx.request.clone())
+        .await
+        .unwrap();
+    let id = record.identity().id.to_owned();
+    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
+        .await
+        .unwrap();
+    retire(&fx.store, &fx.admin, slot).await;
+    release.send(()).unwrap();
+    let job = fx.run(&dispatcher, ManagementJobState::Failed).await;
+    assert_eq!(job.id, id);
+    job
+}
+
+/// The reflection calls stay paid and closed, and nothing else was reserved.
+async fn assert_only_paid_reflections(fx: &Routed, calls: usize) {
+    let (rows, reserved, spent) = ledger(fx).await;
+    assert_eq!(rows.len(), calls, "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|row| row.0 == "finalized" && row.1 == 1 && row.2.is_some()),
+        "{rows:?}"
+    );
+    assert_eq!(reserved, 0);
+    assert_eq!(spent, rows.iter().filter_map(|row| row.2).sum::<i64>());
+}
+
+#[tokio::test]
+async fn a_ranking_service_retired_after_reflection_gets_no_request() {
+    let runs = ["run-failure", "run-success"];
+    // Without the retirement this step does ask the ranking service.
+    let table = RoutingTable::new("wide", &ROUTED_SLOTS, 200);
+    let fx = Routed::of(table, &runs, 8, &[], true).await;
+    fx.run(&fx.dispatcher(), ManagementJobState::Blocked).await;
+    assert_eq!(fx.counts(), [2, 0, 1, 0]);
+
+    let table = RoutingTable::new("wide", &ROUTED_SLOTS, 200);
+    let fx = Routed::of(table, &runs, 8, &[], true).await;
+    let job = retired_during_reflection(&fx, "ranking").await;
+    assert_eq!(
+        job.error_code.as_deref(),
+        Some("routing_service_retired"),
+        "{job:?}"
+    );
+    assert_eq!(fx.counts(), [2, 0, 0, 0]);
+    assert_only_paid_reflections(&fx, 2).await;
+    assert_eq!(terminals(&fx, &job).await, (1, 1));
+}
+
+#[tokio::test]
+async fn a_reflection_service_retired_between_two_batches_gets_no_second_reservation() {
+    let table = RoutingTable::new("model", &ROUTED_SLOTS, 200);
+    let fx = Routed::of(table, &["run-failure", "run-success"], 8, &[], true).await;
+    let job = retired_during_reflection(&fx, "reflection").await;
+    assert_eq!(
+        job.error_code.as_deref(),
+        Some("routing_service_retired"),
+        "{job:?}"
+    );
+    assert_eq!(fx.counts(), [1, 0, 0, 0]);
+    assert_only_paid_reflections(&fx, 1).await;
+    assert_eq!(terminals(&fx, &job).await, (1, 1));
+}
+
+#[tokio::test]
+async fn a_retirement_refusal_lands_the_same_after_a_restart() {
+    let table = RoutingTable::new("model", &ROUTED_SLOTS, 200);
+    let fx = Routed::of(table, &["run-failure"], 8, &[], true).await;
+    // The router predates the retirement, so the job starts and its first
+    // reservation is refused.
+    retire(&fx.store, &fx.admin, "reflection").await;
+    let id = interrupted_job(
+        &fx,
+        "SELECT COUNT(*) FROM objects
+          WHERE kind='job' AND json_extract(body,'$.pending_terminal_state')='failed'",
+    )
+    .await;
+    let other = RoutingTable::new("other", &ROUTED_SLOTS, 200);
+    let job = settles_once(&fx, &id, &other).await;
+    assert_eq!(
+        (job.state, job.error_code.as_deref()),
+        (ManagementJobState::Failed, Some("routing_service_retired"))
+    );
+    assert_eq!(fx.counts(), [0; 4]);
+    assert!(ledger(&fx).await.0.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// A routed optimization step fits the stack of a worker thread
+// ---------------------------------------------------------------------------
+
+/// A routed step from its submission to its end, with its requests and ledger.
+async fn run_a_whole_routed_step() {
+    let fx = Routed::new(&ROUTED_SLOTS, &["run-failure", "run-success"], 200, 8).await;
+    let job = fx.completed().await;
+    assert_eq!(fx.counts(), [2, 0, 0, 0]);
+    assert_eq!(fx.model_requests(&job).await.0.len(), 2);
+}
+
+/// The dispatcher spawns the job on the runtime it was called in, so the whole
+/// step runs on this thread's stack.
+fn a_routed_step_fits(kib: usize) {
+    std::thread::Builder::new()
+        .stack_size(kib * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_a_whole_routed_step());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn a_routed_step_fits_a_two_mib_stack() {
+    a_routed_step_fits(small_stack::WORKER_DEFAULT_KIB);
+}
+
+#[test]
+fn a_routed_step_fits_a_one_and_a_half_mib_stack() {
+    a_routed_step_fits(small_stack::HALF_AGAIN_UNDER_KIB);
+}
+
+/// As `rsia serve` runs it: the job is polled by a worker of a multi-threaded
+/// runtime, on the default stack.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_step_fits_a_runtime_worker() {
+    run_a_whole_routed_step().await;
 }

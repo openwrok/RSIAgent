@@ -1109,6 +1109,51 @@ pub struct ManagementJobV2 {
         deserialize_with = "management_backup_present"
     )]
     pub backup: Option<Box<lifecycle::BackupProgressV2>>,
+    /// Digest of the routing policy behind a routed `optimization.step` job; a
+    /// single-backend job has none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "management_routing_digest_present"
+    )]
+    pub routing_policy_digest: Option<String>,
+    /// Digest of the models behind the routed stages of that job.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "management_routing_digest_present"
+    )]
+    pub routing_model_digest: Option<String>,
+    /// The development control an `optimization.step` request named. A record
+    /// only: it does not show that the control is registered.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "management_development_control_present"
+    )]
+    pub development_control_id: Option<String>,
+}
+
+fn management_routing_digest_present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let digest = String::deserialize(deserializer)?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(serde::de::Error::custom("invalid routing digest"));
+    }
+    Ok(Some(digest))
+}
+
+fn management_development_control_present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let id = String::deserialize(deserializer)?;
+    identifier(&id).map_err(serde::de::Error::custom)?;
+    Ok(Some(id))
 }
 
 fn management_backup_present<'de, D: serde::Deserializer<'de>>(
@@ -1206,6 +1251,9 @@ impl VersionedManagementJob {
                     pending_terminal_state: None,
                     optimization: None,
                     backup: None,
+                    routing_policy_digest: None,
+                    routing_model_digest: None,
+                    development_control_id: None,
                 }
             }
         })

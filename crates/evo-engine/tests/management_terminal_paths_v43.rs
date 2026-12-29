@@ -255,8 +255,11 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     (
         "dispatch.rs",
         "optimization_terminal_outcome_with_compiled",
-        2,
-        AfterClosing("builds an outcome for finish_observed_worker"),
+        3,
+        AfterClosing(
+            "builds an outcome for finish_observed_worker; a service retired during a step fails \
+             it, and that failure is closed on the ledger like any other outcome",
+        ),
     ),
     (
         "dispatch.rs",

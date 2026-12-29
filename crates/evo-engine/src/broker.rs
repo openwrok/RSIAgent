@@ -18,6 +18,7 @@ use evo_storage::budget::{
     BudgetStage, E05TicketWitness, ModelCallSettlementEvidence, RootBudgetRecord,
     StagePlanAttribution, StagePlanControlSelector, StagePlanRefusal, UsageCharge,
 };
+use evo_storage::routing::ServiceState;
 use evo_storage::{Session, Store};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -26,6 +27,10 @@ const MODEL_REQUEST_ARTIFACT_SCHEMA: &str = "rsia.model_request.artifact.v1";
 const MODEL_TRANSPORT_ARTIFACT_SCHEMA: &str = "rsia.model_transport.artifact.v1";
 const MODEL_RESPONSE_ARTIFACT_SCHEMA: &str = "rsia.model_response.artifact.v1";
 const PRE_DISPATCH_REASON_PREFIX: &str = "broker_pre_dispatch_v1.";
+/// The reason of the refusal of a new reservation for a retired service: the
+/// prefix above and `routing_service_retired`. The engine's own words, which the
+/// optimization step matches exactly and its journal keeps.
+const RETIRED_SERVICE_REASON: &str = "broker_pre_dispatch_v1.routing_service_retired";
 /// The close a bound replay records for a settled call whose execution close was
 /// lost between its settlement commit and its close commit.
 const BOUND_RECOVERY_CLOSE_REASON: &str = "recovered_bound_response";
@@ -182,6 +187,21 @@ pub trait ModelTransport: Send + Sync {
     }
     /// `None` means no external or fixture dispatch is authorized.
     fn provenance(&self) -> Option<ModelExecutionProvenance>;
+    /// The digest of the only model this transport serves (plan2:AM-49).
+    /// `None` leaves the model of a request unjudged before the reservation.
+    fn served_model_digest(&self) -> Option<&str> {
+        None
+    }
+    /// The registered service this transport sends to (plan2:AM-49). `None`
+    /// names no registration, and none is judged.
+    fn service_id(&self) -> Option<&str> {
+        None
+    }
+    /// Whether the unbound [`ModelPort::dispatch`] may reach this transport.
+    /// That entry re-resolves no source authorization and claims no job.
+    fn serves_unbound_dispatch(&self) -> bool {
+        true
+    }
 
     async fn execute(
         &self,
@@ -875,6 +895,36 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         }
     }
 
+    /// The refusal of a request frozen for a model the transport does not serve,
+    /// answered as a released `configuration_mismatch` would be, before anything
+    /// is reserved.
+    fn unserved_model_refusal(&self, request: &ModelRequest) -> Option<ModelResponse> {
+        let served = self.transport.served_model_digest()?;
+        (served != request.model_digest)
+            .then(|| configuration_mismatch_refusal(request.request_id.clone()))
+    }
+
+    /// The refusal of a new reservation whose service is not registered and
+    /// active. Read in the Session that reserves, so a retirement committed
+    /// after this read makes the reservation's write fail.
+    async fn registration_refusal(
+        &self,
+        session: &mut Session,
+        ctx: &Context,
+        request: &ModelRequest,
+    ) -> Result<Option<ModelResponse>> {
+        let Some(service_id) = self.transport.service_id() else {
+            return Ok(None);
+        };
+        Ok(match session.service_state(ctx, service_id).await? {
+            ServiceState::Active => None,
+            ServiceState::Retired => Some(retired_service_refusal(request.request_id.clone())),
+            ServiceState::Unregistered => {
+                Some(configuration_mismatch_refusal(request.request_id.clone()))
+            }
+        })
+    }
+
     async fn release_pre_dispatch(
         &self,
         mut session: Session,
@@ -942,8 +992,10 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
 impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
     async fn dispatch(&self, request: ModelRequest) -> Result<ModelResponse> {
         // The legacy API is a diagnostic/fixture API. A registered external
-        // capability must enter through dispatch_bound or dispatch_formal_task.
-        if self.transport.formal_capability().is_some() {
+        // capability must enter through dispatch_bound or dispatch_formal_task,
+        // and so must a registered service outside this machine (plan2:AM-49).
+        if self.transport.formal_capability().is_some() || !self.transport.serves_unbound_dispatch()
+        {
             return Err(Error::Forbidden);
         }
         crate::optimization::refuse_job_group(&request.episode_id)?;
@@ -964,6 +1016,7 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
             Ok(existing) => existing,
             Err(refusal) => return Ok(pre_dispatch_refusal(&request, &refusal)),
         };
+        let recorded = existing.is_some();
         if let Some(existing) = existing {
             if existing.request_artifact.as_ref().is_some_and(|artifact| {
                 matches!(
@@ -1003,6 +1056,10 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
                 dispatch: RejectedDispatch::NotDispatched,
             });
         };
+        // A call already on the ledger is not judged again: it may be paid for.
+        if !recorded && let Some(refusal) = self.unserved_model_refusal(&request) {
+            return Ok(refusal);
+        }
         let now = self.now()?;
         let lease_until = now
             .checked_add(self.config.lease_seconds)
@@ -1038,6 +1095,18 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
             .map(|source| source.id.clone())
             .collect::<Vec<_>>();
         let mut session = self.store.session().await?;
+        // Asked again here: the call may have been reserved since the read above.
+        if !recorded
+            && session
+                .budget_call(&ctx, &self.config.billing_scope, &request.request_id)
+                .await?
+                .is_none()
+            && let Some(refusal) = self
+                .registration_refusal(&mut session, &ctx, &request)
+                .await?
+        {
+            return Ok(refusal);
+        }
         let mut call = match session
             .reserve_budget_call_with_sources_typed(&ctx, &reservation, &source_ids)
             .await?
@@ -1219,16 +1288,16 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         // Accounting before content (plan §11, §6.6, E04): a same-key replay of a
         // settled call records its lost close before the checks below, which may
         // refuse it; their refusal and its return value are unchanged.
-        self.close_settled_bound_execution(&ctx, &request, &artifact, now)
-            .await?;
+        crate::boxed(|| self.close_settled_bound_execution(&ctx, &request, &artifact, now)).await?;
         // A malformed redaction has no qualified request identity. Refuse that
         // read before content authority; a valid same-key paid replay was
         // already closed above. Typed access refusals retain their original
         // later priority, while database errors still propagate.
-        if let Ok(Some(call)) = self
-            .store
-            .budget_call_typed(&ctx, &self.config.billing_scope, &request.request_id)
-            .await?
+        if let Ok(Some(call)) = crate::boxed(|| {
+            self.store
+                .budget_call_typed(&ctx, &self.config.billing_scope, &request.request_id)
+        })
+        .await?
             && call.request_artifact.as_ref().is_some_and(|stored| {
                 stored.schema_version == REDACTED_ARTIFACT_SCHEMA
                     && redacted_request_identity(stored).is_none()
@@ -1239,32 +1308,34 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                 &BudgetPreDispatchRefusal::CallIdReused,
             ));
         }
-        let mut session = self.store.session().await?;
-        bound.verify_current(&mut session, &ctx).await?;
+        let mut session = crate::boxed(|| self.store.session()).await?;
+        crate::boxed(|| bound.verify_current(&mut session, &ctx)).await?;
         if let Some(cap) = self.transport.formal_capability() {
-            cap.validate_optimizer_in_session(&mut session, &ctx, &bound)
-                .await?;
+            crate::boxed(|| cap.validate_optimizer_in_session(&mut session, &ctx, &bound)).await?;
         }
         let source_ids: Vec<_> = request
             .source_closure
             .iter()
             .map(|s| s.id.clone())
             .collect();
-        crate::evidence::validate_stored_sources(
-            &mut session,
-            &ctx,
-            &source_ids,
-            request.revoke_watermark,
-        )
+        crate::boxed(|| {
+            crate::evidence::validate_stored_sources(
+                &mut session,
+                &ctx,
+                &source_ids,
+                request.revoke_watermark,
+            )
+        })
         .await?;
-        let root = session
-            .root_budget(&ctx, &self.config.billing_scope)
+        let root = crate::boxed(|| session.root_budget(&ctx, &self.config.billing_scope))
             .await?
             .ok_or(Error::Budget)?;
-        if let Some(call) = session
-            .budget_call(&ctx, &self.config.billing_scope, &request.request_id)
-            .await?
-        {
+        let recorded = crate::boxed(|| {
+            session.budget_call(&ctx, &self.config.billing_scope, &request.request_id)
+        })
+        .await?;
+        let unrecorded = recorded.is_none();
+        if let Some(call) = recorded {
             if call.actual_input_digest != request.cache_key_digest
                 || call
                     .request_artifact
@@ -1279,7 +1350,7 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                 ));
             }
             if let Some(claim) = management {
-                claim.require_call(&mut session, &call, &artifact).await?;
+                crate::boxed(|| claim.require_call(&mut session, &call, &artifact)).await?;
             }
             if call.state != BudgetCallState::Reserved {
                 let response = bound_existing_response(&request, &root, &call)?;
@@ -1331,12 +1402,21 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             now,
         };
         if let Some(claim) = management
-            && let Err(error) = claim.admit_new(&mut session).await
+            && let Err(error) = crate::boxed(|| claim.admit_new(&mut session)).await
         {
             if let Some(response) = management_pre_commit_refusal(&request, &error) {
                 return Ok(response);
             }
             return Err(error);
+        }
+        if unrecorded && let Some(refusal) = self.unserved_model_refusal(&request) {
+            return Ok(refusal);
+        }
+        if unrecorded
+            && let Some(refusal) =
+                crate::boxed(|| self.registration_refusal(&mut session, &ctx, &request)).await?
+        {
+            return Ok(refusal);
         }
         let attribution = match development_control {
             Some(selector) => StagePlanAttribution::Control(StagePlanControlSelector {
@@ -1346,25 +1426,28 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             }),
             None => StagePlanAttribution::Unattributed,
         };
-        let mut call = match session
-            .reserve_budget_call_with_stage_plan_typed(
+        let mut call = match crate::boxed(|| {
+            session.reserve_budget_call_with_stage_plan_typed(
                 &ctx,
                 &reservation,
                 &source_ids,
                 &attribution,
             )
-            .await?
+        })
+        .await?
         {
             Ok(call) => call,
             Err(refusal) => {
                 if refusal.is_stage_plan() {
                     drop(session);
-                    self.append_stage_plan_refusal(
-                        &ctx,
-                        &reservation.billing_scope,
-                        reservation.stage,
-                        &refusal,
-                    )
+                    crate::boxed(|| {
+                        self.append_stage_plan_refusal(
+                            &ctx,
+                            &reservation.billing_scope,
+                            reservation.stage,
+                            &refusal,
+                        )
+                    })
                     .await?;
                 }
                 return Ok(pre_dispatch_refusal(&request, &refusal));
@@ -1410,8 +1493,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                 )
                 .await?;
             if let Some(claim) = management
-                && let Err(error) = claim
-                    .record_call(
+                && let Err(error) = crate::boxed(|| {
+                    claim.record_call(
                         &mut session,
                         ctx.actor(),
                         crate::dispatch::ManagementOptimizationCallSource::Model(&bound),
@@ -1419,7 +1502,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                         &root,
                         &artifact,
                     )
-                    .await
+                })
+                .await
             {
                 if let Some(response) = management_pre_commit_refusal(&request, &error) {
                     return Ok(response);
@@ -1429,7 +1513,7 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             session.commit().await?;
             return Ok(undispatched_terminal_response(&request, &released));
         } else {
-            match session.begin_budget_dispatch_typed(&ctx, &fence).await? {
+            match crate::boxed(|| session.begin_budget_dispatch_typed(&ctx, &fence)).await? {
                 Ok(decision) => decision,
                 Err(BudgetPreDispatchRefusal::SourceRevoked) => {
                     // Drop this session, including a reservation/refence made in
@@ -1446,13 +1530,15 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                     // both are released here, with exactly one refusal event, in
                     // this same commit. A dispatched or uncertain call never
                     // reaches this branch and is never refunded.
-                    self.release_stage_plan_refusal_in_session(
-                        &mut session,
-                        &ctx,
-                        &fence,
-                        call.stage,
-                        &refusal,
-                    )
+                    crate::boxed(|| {
+                        self.release_stage_plan_refusal_in_session(
+                            &mut session,
+                            &ctx,
+                            &fence,
+                            call.stage,
+                            &refusal,
+                        )
+                    })
                     .await?;
                     session.commit().await?;
                     return Ok(pre_dispatch_refusal(&request, &refusal));
@@ -1466,8 +1552,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                         )
                         .await?;
                     if let Some(claim) = management
-                        && let Err(error) = claim
-                            .record_call(
+                        && let Err(error) = crate::boxed(|| {
+                            claim.record_call(
                                 &mut session,
                                 ctx.actor(),
                                 crate::dispatch::ManagementOptimizationCallSource::Model(&bound),
@@ -1475,7 +1561,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                                 &root,
                                 &artifact,
                             )
-                            .await
+                        })
+                        .await
                     {
                         if let Some(response) = management_pre_commit_refusal(&request, &error) {
                             return Ok(response);
@@ -1488,8 +1575,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             }
         };
         if let Some(claim) = management
-            && let Err(error) = claim
-                .record_call(
+            && let Err(error) = crate::boxed(|| {
+                claim.record_call(
                     &mut session,
                     ctx.actor(),
                     crate::dispatch::ManagementOptimizationCallSource::Model(&bound),
@@ -1497,7 +1584,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                     &root,
                     &artifact,
                 )
-                .await
+            })
+            .await
         {
             if let Some(response) = management_pre_commit_refusal(&request, &error) {
                 return Ok(response);
@@ -1510,8 +1598,8 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         if !decision.new_dispatch {
             return bound_existing_response(&request, &root, &decision.call);
         }
-        let response = self
-            .execute_committed_model(
+        let response = crate::boxed(|| {
+            self.execute_committed_model(
                 ctx.clone(),
                 request.clone(),
                 root,
@@ -1519,9 +1607,13 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
                 fence,
                 provenance,
             )
-            .await?;
-        let mut current = self.store.session().await?;
-        if bound.verify_current(&mut current, &ctx).await.is_err() {
+        })
+        .await?;
+        let mut current = crate::boxed(|| self.store.session()).await?;
+        if crate::boxed(|| bound.verify_current(&mut current, &ctx))
+            .await
+            .is_err()
+        {
             if let ModelResponse::Completed {
                 execution_receipt, ..
             } = response
@@ -1541,6 +1633,39 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         current.commit().await?;
         Ok(response)
     }
+}
+
+/// The request does not fit what the transport may serve; nothing was sent.
+fn configuration_mismatch_refusal(request_id: String) -> ModelResponse {
+    ModelResponse::Rejected {
+        request_id,
+        kind: ModelRejectionKind::Unauthorized,
+        reason: format!("{PRE_DISPATCH_REASON_PREFIX}configuration_mismatch"),
+        dispatch: RejectedDispatch::NotDispatched,
+    }
+}
+
+pub(crate) fn retired_service_refusal(request_id: String) -> ModelResponse {
+    ModelResponse::Rejected {
+        request_id,
+        kind: ModelRejectionKind::Unauthorized,
+        reason: RETIRED_SERVICE_REASON.into(),
+        dispatch: RejectedDispatch::NotDispatched,
+    }
+}
+
+/// Only [`retired_service_refusal`] makes this combination: a provider's answer
+/// is either uncertain, completed or a rejection after dispatch.
+pub(crate) fn is_retired_service_refusal(response: &ModelResponse) -> bool {
+    matches!(
+        response,
+        ModelResponse::Rejected {
+            kind: ModelRejectionKind::Unauthorized,
+            reason,
+            dispatch: RejectedDispatch::NotDispatched,
+            ..
+        } if reason == RETIRED_SERVICE_REASON
+    )
 }
 
 // Only before the authorization commit and transport I/O. This actual phase

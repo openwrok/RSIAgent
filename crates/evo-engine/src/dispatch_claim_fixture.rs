@@ -43,6 +43,8 @@ pub(crate) async fn claimed_job(
     let job = dispatcher.claim(&job_id).await.unwrap().1.unwrap();
     ClaimedJob {
         claim: Arc::new(ManagementOptimizationClaim {
+            routing_policy_digest: None,
+            routing_model_digest: None,
             caller: admin.clone(),
             job,
             model_context,
