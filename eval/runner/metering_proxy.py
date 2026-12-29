@@ -1565,6 +1565,10 @@ class MeteringProxyServer:
             )
         if type(config.expected_model_version) is not str or not config.expected_model_version:
             raise ValueError("expected_model_version must be a non-empty string")
+        try:
+            expected_model_bytes = config.expected_model_version.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("expected_model_version must be valid UTF-8") from exc
         if (
             isinstance(config.allowed_request_body_keys, (str, bytes))
             or not isinstance(config.allowed_request_body_keys, (list, tuple, set, frozenset))
@@ -1609,12 +1613,13 @@ class MeteringProxyServer:
         self.config = config
         self._bound_context = config.bound_context
         self._bound_unit_id = config.bound_context.unit_id
-        self._expected_model_bytes = config.expected_model_version.encode("utf-8")
+        self._expected_model_bytes = expected_model_bytes
         self._allowed_body_keys = allowed_body_keys
         self._allowed_request_headers = frozenset(allowed_req_headers)
         self._allowed_tool_types = frozenset(config.allowed_tool_types)
         self._proxy_id = uuid.uuid4().hex
         self._registered_with_gate = False
+        self._closing = False
         self.bind_host = _validate_loopback_bind(config.bind_host)
         if not _is_nonneg_int(config.profile_max_output_tokens):
             raise ValueError("profile_max_output_tokens must be a non-negative integer")
@@ -1848,6 +1853,7 @@ class MeteringProxyServer:
             do_HEAD = _handle_any
 
         server = _QuietThreadingHTTPServer((self.bind_host, self.config.bind_port), _ProxyHandler)
+        self._closing = False
         self._server = server
         self.port = int(server.server_address[1])
         reg_fn = getattr(self.config.dispatch_gate, "register_proxy", None)
@@ -1860,6 +1866,9 @@ class MeteringProxyServer:
         self._thread.start()
 
     def close(self) -> None:
+        # Mark closing FIRST so any handler acquiring _dispatch_serial_lock after this point
+        # refuses immediately (503, zero outbound, zero gate calls).
+        self._closing = True
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -2147,10 +2156,7 @@ class MeteringProxyServer:
                         )
                         return None
         req_model = parsed_req.get("model")
-        if (
-            type(req_model) is not str
-            or req_model.encode("utf-8") != self._expected_model_bytes
-        ):
+        if type(req_model) is not str or req_model != self.config.expected_model_version:
             with self._lock:
                 arm = self._get_or_create_arm_locked(arm_run_id)
                 arm.request_model_mismatch_requests += 1
@@ -2179,7 +2185,32 @@ class MeteringProxyServer:
             host, port, timeout=self.config.upstream_timeout_secs
         )
 
+    @staticmethod
+    def _has_header_control_char(text: str) -> bool:
+        return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
     def _handle_request(self, handler: BaseHTTPRequestHandler) -> None:
+        # Reject folded headers or any control characters (CR/LF/NUL/CTL) in header names or values.
+        for key, value in handler.headers.items():
+            if self._has_header_control_char(key) or self._has_header_control_char(value):
+                with self._lock:
+                    arm = self._get_or_create_arm_locked(self._bound_unit_id)
+                    arm.disallowed_request_header_requests += 1
+                    arm.escalations.append(
+                        {
+                            "reason": "request_disallowed_header",
+                            "headers": [key.lower()],
+                            "detail": "control_character_in_header",
+                        }
+                    )
+                self._write_json(
+                    handler,
+                    400,
+                    {"error": "request_disallowed_header", "detail": "control_character_in_header"},
+                    close_conn=True,
+                )
+                return
+
         # Reject any client-supplied X-RSIA-* header outright (bound context is runner-only).
         for key in handler.headers.keys():
             if key.lower().startswith("x-rsia-"):
@@ -2241,6 +2272,9 @@ class MeteringProxyServer:
         path: str,
         raw_body: bytes,
     ) -> None:
+        if self._closing:
+            self._write_json(handler, 503, {"error": "proxy_closing"}, close_conn=True)
+            return
         with self._lock:
             self._egress_log.append(EgressEvent(host, port, True, False, False))
         out_headers = self._forward_headers(handler, inject_credential=False)
@@ -2287,6 +2321,9 @@ class MeteringProxyServer:
         # Serialize every dispatch within this bound arm run / call unit so two
         # concurrent requests cannot simultaneously bypass truncation checks.
         with self._dispatch_serial_lock:
+            if self._closing:
+                self._write_json(handler, 503, {"error": "proxy_closing"}, close_conn=True)
+                return
             with self._lock:
                 arm = self._get_or_create_arm_locked(arm_run_id)
                 self._check_live_wall_clock_locked(arm)
@@ -2607,6 +2644,18 @@ class MeteringProxyServer:
     ) -> None:
         with self._lock:
             arm = self._get_or_create_arm_locked(arm_run_id)
+            # Record usage and cost settlement FIRST so model-name checks can never
+            # drop or downgrade usage-based accounting (even on lone surrogate strings).
+            if settlement.usage_incomplete:
+                arm.usage_incomplete_requests += 1
+                arm.reserve_settled_usd_micros += settlement.settled
+            elif settlement.terminal_reason == "completed":
+                arm.cost_usd_micros += settlement.settled
+                arm.input_tokens += settlement.input_tokens
+                arm.output_tokens += settlement.output_tokens
+                for cat, val in settlement.usage_by_category.items():
+                    arm.usage_by_category[cat] = arm.usage_by_category.get(cat, 0) + val
+
             all_models: list[Any] = list(models_seen)
             if model_seen is not None and not all_models:
                 all_models.append(model_seen)
@@ -2614,7 +2663,7 @@ class MeteringProxyServer:
             for seen in all_models:
                 if isinstance(seen, str):
                     arm.models_seen.append(seen)
-                    if seen.encode("utf-8") != self._expected_model_bytes:
+                    if seen != self.config.expected_model_version:
                         mismatched_models.append(seen)
                 else:
                     mismatched_models.append(seen)
@@ -2628,15 +2677,6 @@ class MeteringProxyServer:
                             "expected": self.config.expected_model_version,
                         }
                     )
-            if settlement.usage_incomplete:
-                arm.usage_incomplete_requests += 1
-                arm.reserve_settled_usd_micros += settlement.settled
-            elif settlement.terminal_reason == "completed":
-                arm.cost_usd_micros += settlement.settled
-                arm.input_tokens += settlement.input_tokens
-                arm.output_tokens += settlement.output_tokens
-                for cat, val in settlement.usage_by_category.items():
-                    arm.usage_by_category[cat] = arm.usage_by_category.get(cat, 0) + val
 
             if response_compressed:
                 arm.compressed_response_requests += 1
