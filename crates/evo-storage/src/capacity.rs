@@ -493,8 +493,21 @@ fn skill_bound_query() -> String {
     )
 }
 
+/// Exact SQL statements used by [`runs`], [`events`], and [`skills`] so
+/// `EXPLAIN QUERY PLAN` tests verify every capacity count uses its index
+/// (`plan2:H3-03`).
+pub(crate) fn instance_capacity_explain_sqls() -> [(&'static str, String); 5] {
+    [
+        ("capacity_runs_count", run_count_query()),
+        ("capacity_runs_marked", run_marked_query()),
+        ("capacity_events_count", event_count_query()),
+        ("capacity_events_read", event_read_query()),
+        ("capacity_skills", skill_query()),
+    ]
+}
+
 /// Service and source runs, one per identity.
-async fn runs(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+pub(crate) async fn runs(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
     let mut used = count(tx, run_count_query()).await?;
     let marked: BTreeSet<_> = read_indexed(tx, run_marked_query())
         .await?
@@ -573,7 +586,7 @@ fn row_class(item: CapacityItem) -> Option<String> {
 
 /// Event objects plus the events every import result version declares. A
 /// result whose count is unreadable occupies one event.
-async fn events(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+pub(crate) async fn events(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
     let mut used = count(tx, event_count_query()).await?;
     for (kind, row) in read_indexed(tx, event_read_query()).await? {
         let declared = if kind == "event" {
@@ -609,7 +622,7 @@ async fn stored(
 /// Skill births: Skill candidates (never Improver ones), release candidates
 /// and staged Skill packages. A staged projection proven by its edge from a
 /// Current release candidate is the same Skill.
-async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+pub(crate) async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
     // Audited: the query is built in this module from constants alone.
     let rows = sqlx::query(sqlx::AssertSqlSafe(skill_query()))
         .fetch_all(&mut **tx)
