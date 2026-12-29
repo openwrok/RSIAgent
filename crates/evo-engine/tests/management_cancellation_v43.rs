@@ -3792,6 +3792,10 @@ async fn differs_in(name: &'static str) {
         }
         "budget_ref_owner" => registered("producer_actor", "another-producer").await,
         "budget_ref_digest" => registered("budget_ref_digest", &other).await,
+        "dispatch_group_id" => {
+            add_group(&fx, "another-group").await;
+            row("dispatch_group_id", "another-group").await;
+        }
         _ => unreachable!(),
     }
     // Only now can the step close: until here its own row was open.
@@ -3818,6 +3822,109 @@ async fn each_difference_of_a_registered_call_is_listed_under_its_own_name() {
         Box::pin(differs_in("prepared_stage")),
         Box::pin(differs_in("budget_ref_owner")),
         Box::pin(differs_in("budget_ref_digest")),
+        Box::pin(differs_in("dispatch_group_id")),
+    );
+}
+
+async fn add_group(fx: &PaidFixture, group: &str) {
+    sqlx::query(
+        "INSERT INTO root_budget_dispatch_groups(billing_scope,dispatch_group_id,
+         owner_namespace,created_at) VALUES('management-scope',?,'n',1)",
+    )
+    .bind(group)
+    .execute(&sql(fx).await)
+    .await
+    .unwrap();
+}
+
+/// The job's only row under its root is changed so that reading the group no
+/// longer finds it. It is still the registered call, so it is waited for and
+/// listed as one that differs, not as one that is gone.
+async fn leaves_the_group_listing(column: &'static str, value: &'static str, name: &'static str) {
+    let fx = paid_fixture(1).await;
+    let (waiting, call) = drained(&fx).await;
+    // The groups a row can be moved to must exist.
+    for group in ["a-different-group", "another-group"] {
+        add_group(&fx, group).await;
+    }
+    let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE root_budget_calls SET {column}=? WHERE billing_scope='management-scope'
+         AND call_id=?"
+    )))
+    .bind(value)
+    .bind(&call.call_id)
+    .execute(&sql(&fx).await)
+    .await
+    .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    // Past the closing's period, with the row still uncertain.
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert_eq!(
+        raw_job(&fx, &waiting.id).await.state,
+        ManagementJobState::Draining,
+        "{name}"
+    );
+    assert_eq!(root_stop(&fx, "management-scope").await, None, "{name}");
+    reconcile(&fx).await;
+    listed_twice_under(&fx, &waiting.id, &call.call_id, name).await;
+}
+
+async fn listed_twice_under(fx: &PaidFixture, id: &str, call_id: &str, name: &str) {
+    let (foreign, missing) = ledger_terminal(fx, id, "ledger_call_missing").await;
+    assert_eq!(foreign.len(), 1, "{name} {foreign:?}");
+    assert_eq!(missing.len(), 1, "{name} {missing:?}");
+    assert_eq!(foreign[0].call_id, call_id);
+    assert_eq!(missing[0].call_id, call_id);
+    assert_eq!(foreign[0].mismatch, Some(vec![name.to_owned()]));
+    assert_eq!(missing[0].mismatch, foreign[0].mismatch);
+    assert_eq!(
+        root_stop(fx, "management-scope").await.as_deref(),
+        Some("ledger_call_missing")
+    );
+}
+
+#[tokio::test]
+async fn a_registered_row_that_left_its_namespace_or_group_is_found_by_its_key() {
+    tokio::join!(
+        Box::pin(leaves_the_group_listing(
+            "namespace",
+            "elsewhere",
+            "namespace"
+        )),
+        Box::pin(leaves_the_group_listing(
+            "dispatch_group_id",
+            "a-different-group",
+            "dispatch_group_id"
+        )),
+    );
+}
+
+/// What is left of a row or its reference cannot be read at all.
+async fn cannot_be_read(statement: &'static str, name: &'static str) {
+    let fx = paid_fixture(1).await;
+    let (waiting, call) = drained(&fx).await;
+    let done = sqlx::query(statement)
+        .execute(&sql(&fx).await)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1, "{name}");
+    reconcile(&fx).await;
+    listed_twice_under(&fx, &waiting.id, &call.call_id, name).await;
+}
+
+#[tokio::test]
+async fn ledger_content_that_cannot_be_read_counts_as_different() {
+    tokio::join!(
+        Box::pin(cannot_be_read(
+            "UPDATE root_budget_calls SET request_artifact_schema=NULL,
+             request_artifact_digest=NULL,request_artifact_body=NULL
+             WHERE billing_scope='management-scope'",
+            "request_digest"
+        )),
+        Box::pin(cannot_be_read(
+            "DELETE FROM objects WHERE kind='artifact' AND id LIKE 'budget-ref-%'",
+            "budget_ref_digest"
+        )),
     );
 }
 

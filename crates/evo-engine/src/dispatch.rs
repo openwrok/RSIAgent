@@ -766,6 +766,7 @@ const JOB_RECORD_LIMIT: usize = 4 * 1024 * 1024;
 mod ledger_mismatch {
     pub(super) const ROOT_BUDGET_ID: &str = "root_budget_id";
     pub(super) const NAMESPACE: &str = "namespace";
+    pub(super) const DISPATCH_GROUP_ID: &str = "dispatch_group_id";
     pub(super) const REQUEST_SCHEMA: &str = "request_schema";
     pub(super) const REQUEST_DIGEST: &str = "request_digest";
     pub(super) const ACTUAL_INPUT_DIGEST: &str = "actual_input_digest";
@@ -5732,6 +5733,24 @@ async fn optimization_group_rows(
     Ok(rows)
 }
 
+/// The row of a registered call: from the group, else by its own key. A row
+/// that left the group or the namespace is still that call, with different
+/// content, and not a missing one.
+async fn registered_row(
+    ctx: &Context,
+    session: &mut Session,
+    rows: &mut LedgerRows,
+    reference: &ManagementOptimizationCallRef,
+) -> Result<Option<evo_storage::budget::BudgetCallRecord>> {
+    let key = (reference.billing_scope.clone(), reference.call_id.clone());
+    if let Some(call) = rows.remove(&key) {
+        return Ok(Some(call));
+    }
+    session
+        .budget_call(ctx, &reference.billing_scope, &reference.call_id)
+        .await
+}
+
 /// A job that registered nothing owns no row of its group.
 fn unregistered_accounting(rows: LedgerRows) -> OptimizationAccounting {
     OptimizationAccounting {
@@ -5923,14 +5942,16 @@ async fn optimization_live_accounting_in_session(
         {
             return Ok(None);
         }
-        let Some(call) = rows.remove(&(reference.billing_scope.clone(), reference.call_id.clone()))
-        else {
+        let Some(call) = registered_row(ctx, session, &mut rows, reference).await? else {
             missing.push((reference.clone(), None));
             continue;
         };
-        let artifact = call.request_artifact.as_ref().ok_or(Error::NotFound)?;
         // A redacted request is judged by its original digest, historically.
-        if artifact.schema_version == REDACTED_SCHEMA {
+        if call
+            .request_artifact
+            .as_ref()
+            .is_some_and(|artifact| artifact.schema_version == REDACTED_SCHEMA)
+        {
             return Ok(None);
         }
         let mut differs = BTreeSet::new();
@@ -5943,20 +5964,33 @@ async fn optimization_live_accounting_in_session(
         if call.namespace != ctx.namespace() {
             differs.insert(ledger_mismatch::NAMESPACE);
         }
+        if call.dispatch_group_id != episode {
+            differs.insert(ledger_mismatch::DISPATCH_GROUP_ID);
+        }
         if call.actual_input_digest != reference.actual_input_digest {
             differs.insert(ledger_mismatch::ACTUAL_INPUT_DIGEST);
         }
-        if artifact.schema_version != reference.request_schema {
-            differs.insert(ledger_mismatch::REQUEST_SCHEMA);
-        }
-        if artifact.digest != reference.request_digest
-            || hash(artifact.body.as_bytes()) != artifact.digest
-        {
-            differs.insert(ledger_mismatch::REQUEST_DIGEST);
+        // A row that keeps no request cannot be shown to carry this one.
+        match &call.request_artifact {
+            None => {
+                differs.insert(ledger_mismatch::REQUEST_DIGEST);
+            }
+            Some(artifact) => {
+                if artifact.schema_version != reference.request_schema {
+                    differs.insert(ledger_mismatch::REQUEST_SCHEMA);
+                }
+                if artifact.digest != reference.request_digest
+                    || hash(artifact.body.as_bytes()) != artifact.digest
+                {
+                    differs.insert(ledger_mismatch::REQUEST_DIGEST);
+                }
+            }
         }
         // The prepared fact is compared only with a row that is otherwise the
         // registered one; another row would differ from it for those reasons.
-        if differs.is_empty() {
+        if differs.is_empty()
+            && let Some(artifact) = &call.request_artifact
+        {
             match reference.producer {
                 ManagementOptimizationCallProducer::Model => {
                     let bound: crate::model::ReadBoundModelRequest = serde_json::from_value(
@@ -6232,10 +6266,10 @@ async fn compare_optimization_budget_ref(
         &reference.billing_scope,
         &reference.call_id,
     )?;
-    let row = session
-        .object_row(ctx, "artifact", &id)
-        .await?
-        .ok_or(Error::NotFound)?;
+    let Some(row) = session.object_row(ctx, "artifact", &id).await? else {
+        differs.insert(ledger_mismatch::BUDGET_REF_DIGEST);
+        return Ok(true);
+    };
     let owner = row.owner != reference.producer_actor;
     let digest = hash(row.body.as_bytes()) != reference.budget_ref_digest;
     if owner || digest {
@@ -6500,12 +6534,10 @@ async fn optimization_historical_accounting_in_session(
             .root_budget(ctx, &reference.billing_scope)
             .await?
             .ok_or(Error::Budget)?;
-        let Some(call) = rows.remove(&(reference.billing_scope.clone(), reference.call_id.clone()))
-        else {
+        let Some(call) = registered_row(ctx, session, &mut rows, reference).await? else {
             missing.push((reference.clone(), None));
             continue;
         };
-        let artifact = call.request_artifact.as_ref().ok_or(Error::NotFound)?;
         let mut differs = BTreeSet::new();
         if root.root_budget_id != reference.root_budget_id
             || root.billing_scope != reference.billing_scope
@@ -6520,19 +6552,28 @@ async fn optimization_historical_accounting_in_session(
         if call.namespace != ctx.namespace() {
             differs.insert(ledger_mismatch::NAMESPACE);
         }
+        if call.dispatch_group_id != episode {
+            differs.insert(ledger_mismatch::DISPATCH_GROUP_ID);
+        }
         if call.actual_input_digest != reference.actual_input_digest {
             differs.insert(ledger_mismatch::ACTUAL_INPUT_DIGEST);
         }
-        if !optimization_request_history_matches(artifact, reference)? {
-            differs.insert(
-                if artifact.schema_version != reference.request_schema
-                    && artifact.schema_version != REDACTED_SCHEMA
-                {
-                    ledger_mismatch::REQUEST_SCHEMA
-                } else {
-                    ledger_mismatch::REQUEST_DIGEST
-                },
-            );
+        match &call.request_artifact {
+            None => {
+                differs.insert(ledger_mismatch::REQUEST_DIGEST);
+            }
+            Some(artifact) if !optimization_request_history_matches(artifact, reference)? => {
+                differs.insert(
+                    if artifact.schema_version != reference.request_schema
+                        && artifact.schema_version != REDACTED_SCHEMA
+                    {
+                        ledger_mismatch::REQUEST_SCHEMA
+                    } else {
+                        ledger_mismatch::REQUEST_DIGEST
+                    },
+                );
+            }
+            Some(_) => {}
         }
         if !compare_optimization_budget_ref(ctx, session, reference, &mut differs).await? {
             return Ok(None);
