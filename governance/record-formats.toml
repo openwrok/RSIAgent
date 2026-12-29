@@ -1032,3 +1032,8 @@ anchor = "plan2:AM-11"
 name = "rsia.hook_recall_state.v1"
 reason = "client-local recall gate state file stored under --state-dir/<tool>/<session_id>.<part>.json; never stored in RSIA server storage"
 anchor = "plan2:RV-81"
+
+[[not_a_format_added]]
+name = "rsia.hook_compact_count.v1"
+reason = "client-local compaction counter stored under --state-dir/<tool>/<session_id>.compact.json; never stored in RSIA server storage"
+anchor = "plan2:RV-76"
