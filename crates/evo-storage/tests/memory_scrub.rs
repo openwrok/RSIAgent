@@ -14,11 +14,8 @@ use evo_storage::sqlx::{self, Connection, SqliteConnection, sqlite::SqliteConnec
 use evo_storage::{Session, Store};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
-use std::pin::pin;
 use std::process::Command;
-use std::task::Poll;
 
 const SCRIPT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -586,19 +583,28 @@ async fn projection_rows_of_a_revoked_source_become_revoked() {
     assert_eq!(texts(&copy, IMMUTABLE).await, immutable);
 }
 
-/// Runs `future` for `polls` pending polls and then drops it.
-async fn stopped_after<F: Future>(polls: usize, future: F) -> Option<F::Output> {
-    let mut future = pin!(future);
-    let mut left = polls;
-    poll_fn(|cx| match future.as_mut().poll(cx) {
-        Poll::Ready(out) => Poll::Ready(Some(out)),
-        Poll::Pending if left == 0 => Poll::Ready(None),
-        Poll::Pending => {
-            left -= 1;
-            Poll::Pending
-        }
-    })
-    .await
+/// How far a scrub got.
+#[derive(Debug, PartialEq)]
+struct Progress {
+    postings: usize,
+    job: String,
+    rounds_cleared: usize,
+    candidate: String,
+    recounted: bool,
+    rotated: bool,
+}
+
+async fn progress(path: &Path, counters: &[String], epochs: &[String]) -> Progress {
+    Progress {
+        postings: texts(path, POSTINGS).await.len(),
+        job: texts(path, JOBS).await.remove(0),
+        rounds_cleared: texts(path, "SELECT 'x' FROM code_rounds WHERE patch_blob IS NULL")
+            .await
+            .len(),
+        candidate: texts(path, PROJECTIONS).await.remove(0),
+        recounted: texts(path, COUNTERS).await == counters,
+        rotated: texts(path, EPOCHS).await != epochs,
+    }
 }
 
 #[tokio::test]
@@ -613,7 +619,7 @@ async fn a_run_stopped_anywhere_is_finished_by_the_next() {
     traced(&f, &f.bank, "run1", "i1", "a", MARKER, "s1").await;
     // More rounds than one cleanup page, more postings than one page to build.
     execute(&f.path, "INSERT INTO code_rounds(thread_id,bank_id,round_seq,pre_tree_sha,post_tree_sha,patch_blob,original_patch_sha256,exact_replayable,gap_reasons_json,recorded_at_ms) WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<601) SELECT thread_id,bank_id,i,pre_tree_sha,post_tree_sha,patch_blob,original_patch_sha256,exact_replayable,gap_reasons_json,recorded_at_ms FROM code_rounds,n").await;
-    for i in 0..4 {
+    for i in 0..5 {
         let (id, signal) = (format!("i{}", i + 2), format!("b{i}"));
         let mut request = input(&f.bank, "run2", &id, &signal, "kept");
         request.candidates[0].own_details = Some(words(i * 1000));
@@ -621,46 +627,90 @@ async fn a_run_stopped_anywhere_is_finished_by_the_next() {
     }
     let copy = backup(&f, "copy.sqlite3").await;
     restore_revocation(&f, &copy, "n", "artifact", "run1").await;
+    // Something for the recount to repair.
+    execute(&copy, "UPDATE memory_banks SET record_count=record_count+1").await;
     let epochs = texts(&copy, EPOCHS).await;
 
     let restored = f.dir.path().join("restored.sqlite3");
     execute(&copy, &format!("VACUUM INTO '{}'", restored.display())).await;
     scrub(&restored).await.unwrap();
     let expected = outcome(&restored).await;
+    let counters = texts(&restored, COUNTERS).await;
 
-    // Where the stopped runs got to.
-    let mut reached = std::collections::BTreeSet::new();
-    for polls in std::iter::successors(Some(0), |polls| Some(polls + 1 + polls / 64)) {
-        let attempt = f.dir.path().join(format!("stop-{polls}.sqlite3"));
+    let before = progress(&copy, &counters, &epochs).await;
+    let (all, built, rounds) = (before.postings, expected[1].len(), 601);
+    // A page of removal, of cleanup and of building is 500 rows.
+    assert!(all > 500 && built > 500);
+    let at = |postings, job: &str, rounds_cleared, row: &str, recounted| Progress {
+        postings,
+        job: job.into(),
+        rounds_cleared,
+        candidate: format!("c-1 {row}"),
+        recounted,
+        rotated: false,
+    };
+    let removal = "BEFORE DELETE ON memory_token_postings";
+    let cleanup = "BEFORE UPDATE OF patch_blob ON code_rounds";
+    let building = "BEFORE INSERT ON memory_token_postings";
+    // The write that fails, and what the runs before it have done.
+    let stops = [
+        (removal.to_owned(), at(all, "pending", 0, "pending", false)),
+        (
+            format!(
+                "{removal} WHEN (SELECT COUNT(*) FROM memory_token_postings)<={}",
+                all - 500
+            ),
+            at(all - 500, "pending", 0, "pending", false),
+        ),
+        (cleanup.to_owned(), at(0, "pending", 0, "pending", false)),
+        (
+            format!(
+                "{cleanup} WHEN (SELECT COUNT(*) FROM code_rounds WHERE patch_blob IS NULL)>=500"
+            ),
+            at(0, "running", 500, "pending", false),
+        ),
+        (
+            "BEFORE UPDATE ON view_candidate_index".to_owned(),
+            at(0, "complete", rounds, "pending", false),
+        ),
+        (
+            "BEFORE UPDATE ON memory_banks WHEN NEW.record_count<>OLD.record_count".to_owned(),
+            at(0, "complete", rounds, "revoked", false),
+        ),
+        (
+            building.to_owned(),
+            at(0, "complete", rounds, "revoked", true),
+        ),
+        (
+            format!(
+                "{building} WHEN NEW.record_id=(SELECT record_id FROM memory_records ORDER BY commit_seq DESC LIMIT 1)"
+            ),
+            // Four records of 151 tokens fill the first page.
+            at(604, "complete", rounds, "revoked", true),
+        ),
+        (
+            "BEFORE UPDATE OF bank_epoch_id ON memory_banks".to_owned(),
+            at(built, "complete", rounds, "revoked", true),
+        ),
+    ];
+    for (index, (write, reached)) in stops.into_iter().enumerate() {
+        let attempt = f.dir.path().join(format!("stop-{index}.sqlite3"));
         execute(&copy, &format!("VACUUM INTO '{}'", attempt.display())).await;
-        let store = Store::open(&attempt).await.unwrap();
-        let done = stopped_after(polls, restore_scrub(&store)).await;
-        store.close().await;
-        if let Some(done) = done {
-            done.unwrap();
-            break;
-        }
-        reached.insert((
-            texts(&attempt, JOBS).await.remove(0),
-            texts(&attempt, POSTINGS).await.is_empty(),
-            texts(&attempt, PROJECTIONS).await[0].clone(),
-            texts(&attempt, EPOCHS).await != epochs,
-        ));
+        execute(
+            &attempt,
+            &format!("CREATE TRIGGER stop {write} BEGIN SELECT RAISE(ABORT,'stop'); END"),
+        )
+        .await;
+        assert!(scrub(&attempt).await.is_err(), "{write}");
+        assert_eq!(
+            progress(&attempt, &counters, &epochs).await,
+            reached,
+            "{write}"
+        );
+        execute(&attempt, "DROP TRIGGER stop").await;
         scrub(&attempt).await.unwrap();
-        assert_eq!(outcome(&attempt).await, expected, "stopped at {polls}");
-        std::fs::remove_file(&attempt).unwrap();
-    }
-    let state = |job: &str, empty, row: &str, rotated| (job.into(), empty, row.into(), rotated);
-    for wanted in [
-        state("pending", false, "c-1 pending", false),
-        state("pending", true, "c-1 pending", false),
-        state("running", true, "c-1 pending", false),
-        state("complete", true, "c-1 pending", false),
-        state("complete", true, "c-1 revoked", false),
-        state("complete", false, "c-1 revoked", false),
-        state("complete", false, "c-1 revoked", true),
-    ] {
-        assert!(reached.contains(&wanted), "{wanted:?} not in {reached:?}");
+        assert_eq!(outcome(&attempt).await, expected, "{write}");
+        assert_ne!(texts(&attempt, EPOCHS).await, epochs, "{write}");
     }
 }
 
