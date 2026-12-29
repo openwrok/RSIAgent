@@ -2,8 +2,9 @@
 //! plan2:RV-50).
 
 use evo_storage::occurrence::{
-    OCCURRENCE_TIME_COLUMNS, OccurrenceFormat, OccurrencePath, OccurrenceSelector,
-    OccurrenceTimeColumn, occurrence_floor_millis,
+    OCCURRENCE_TIME_COLUMNS,
+    OccurrenceFormat::{self, SqliteUtcText, UnixSeconds},
+    OccurrencePath, OccurrenceSelector, OccurrenceTimeColumn, occurrence_floor_millis,
 };
 use evo_storage::{MANAGEMENT_JOB_V2_SCHEMA, Store};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
@@ -14,29 +15,80 @@ use std::path::{Path, PathBuf};
 const FUTURE_MILLIS: i64 = 4_000_000_000_123;
 const FUTURE_SECONDS: i64 = 4_000_000_000;
 
-/// Table, then the column or `column$.path`, then the schema of an object body.
-const BEFORE_0009: [&str; 21] = [
-    "_sqlx_migrations installed_on",
-    "audit payload$.timestamp",
-    "root_budgets created_at",
-    "root_budgets stop_committed_at",
-    "root_budget_dispatch_groups created_at",
-    "root_budget_dispatch_groups stop_committed_at",
-    "root_budget_calls created_at",
-    "root_budget_calls dispatched_at",
-    "root_budget_calls finalized_at",
-    "root_budget_calls execution_closed_at",
-    "root_budget_events event_at",
-    "root_budget_events details$.sealed_at",
-    "revoke_cleanup_jobs created_at",
-    "revoke_cleanup_jobs updated_at",
-    "revoke_cleanup_events event_at",
-    "root_budget_stage_plan_bindings created_at",
-    "root_budget_stage_plan_controls created_at",
-    "root_budget_stage_plan_calls created_at",
-    "objects body$.created_at rsia.revoke_tombstone.v1",
-    "objects body$.created_at rsia.management_job.v1",
-    "objects body$.created_at rsia.management_job.v2",
+/// Table, then the column or `column$.path`, then the schema of an object body;
+/// the kind of that object; the format; whether it may be null.
+const BEFORE_0009: [(&str, Option<&str>, OccurrenceFormat, bool); 21] = [
+    ("_sqlx_migrations installed_on", None, SqliteUtcText, false),
+    ("audit payload$.timestamp", None, UnixSeconds, false),
+    ("root_budgets created_at", None, UnixSeconds, false),
+    ("root_budgets stop_committed_at", None, UnixSeconds, true),
+    (
+        "root_budget_dispatch_groups created_at",
+        None,
+        UnixSeconds,
+        false,
+    ),
+    (
+        "root_budget_dispatch_groups stop_committed_at",
+        None,
+        UnixSeconds,
+        true,
+    ),
+    ("root_budget_calls created_at", None, UnixSeconds, false),
+    ("root_budget_calls dispatched_at", None, UnixSeconds, true),
+    ("root_budget_calls finalized_at", None, UnixSeconds, true),
+    (
+        "root_budget_calls execution_closed_at",
+        None,
+        UnixSeconds,
+        true,
+    ),
+    ("root_budget_events event_at", None, UnixSeconds, false),
+    (
+        "root_budget_events details$.sealed_at",
+        None,
+        UnixSeconds,
+        true,
+    ),
+    ("revoke_cleanup_jobs created_at", None, UnixSeconds, false),
+    ("revoke_cleanup_jobs updated_at", None, UnixSeconds, false),
+    ("revoke_cleanup_events event_at", None, UnixSeconds, false),
+    (
+        "root_budget_stage_plan_bindings created_at",
+        None,
+        UnixSeconds,
+        false,
+    ),
+    (
+        "root_budget_stage_plan_controls created_at",
+        None,
+        UnixSeconds,
+        false,
+    ),
+    (
+        "root_budget_stage_plan_calls created_at",
+        None,
+        UnixSeconds,
+        false,
+    ),
+    (
+        "objects body$.created_at rsia.revoke_tombstone.v1",
+        Some("tombstone"),
+        UnixSeconds,
+        false,
+    ),
+    (
+        "objects body$.created_at rsia.management_job.v1",
+        Some("job"),
+        UnixSeconds,
+        false,
+    ),
+    (
+        "objects body$.created_at rsia.management_job.v2",
+        Some("job"),
+        UnixSeconds,
+        false,
+    ),
 ];
 
 /// The twelve millisecond columns of migration 0009.
@@ -168,7 +220,7 @@ fn declared_body_formats() -> Vec<String> {
 #[test]
 fn the_register_is_exactly_these_entries_plus_one_per_declared_body_format() {
     let formats = declared_body_formats();
-    let mut expected: Vec<String> = BEFORE_0009.map(str::to_owned).to_vec();
+    let mut expected: Vec<String> = BEFORE_0009.map(|(name, ..)| name.to_owned()).to_vec();
     expected.extend(
         COLUMNS_0009
             .iter()
@@ -179,13 +231,41 @@ fn the_register_is_exactly_these_entries_plus_one_per_declared_body_format() {
     assert_eq!(expected.len(), 37);
     expected.sort();
 
-    let (of_formats, mut others): (Vec<_>, Vec<_>) = OCCURRENCE_TIME_COLUMNS.iter().partition(
+    let (of_formats, mut others): (Vec<&OccurrenceTimeColumn>, Vec<_>) = OCCURRENCE_TIME_COLUMNS.iter().partition(
         |entry| matches!(entry.selector, OccurrenceSelector::Kind { schema, .. } if formats.iter().any(|f| f == schema)),
     );
-    assert_eq!(of_formats.len(), formats.len(), "{formats:?}");
+    let mut named: Vec<String> = of_formats
+        .iter()
+        .map(|entry| match entry.selector {
+            OccurrenceSelector::Kind { schema, .. } => schema.to_owned(),
+            OccurrenceSelector::Row => unreachable!(),
+        })
+        .collect();
+    named.sort();
+    let mut declared = formats.clone();
+    declared.sort();
+    assert_eq!(named, declared);
     let mut actual: Vec<String> = others.drain(..).map(key).collect();
     actual.sort();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn the_earlier_entries_have_their_kind_format_and_nullability() {
+    for (name, kind, format, nullable) in BEFORE_0009 {
+        let entry = entry(name);
+        let selected = match entry.selector {
+            OccurrenceSelector::Row => None,
+            OccurrenceSelector::Kind { kind, .. } => Some(kind),
+        };
+        assert_eq!(selected, kind, "{name}");
+        assert_eq!(
+            std::mem::discriminant(&entry.format),
+            std::mem::discriminant(&format),
+            "{name}"
+        );
+        assert_eq!(entry.nullable, nullable, "{name}");
+    }
 }
 
 #[test]
