@@ -7,6 +7,7 @@ use super::*;
 use serde_json::Map;
 
 mod candidate_diff;
+mod findings;
 mod jobs_budget;
 mod skills;
 
@@ -136,7 +137,11 @@ pub const VIEW_REQUEST_MAX_BYTES: usize = REQUEST_MAX_BYTES;
 pub fn is_view_wired(operation: &str) -> bool {
     matches!(
         operation,
-        "view.jobs.list" | "view.budget.summary" | "view.skills.list" | "view.skills.search"
+        "view.jobs.list"
+            | "view.budget.summary"
+            | "view.skills.list"
+            | "view.skills.search"
+            | "view.findings.list"
     )
 }
 
@@ -162,6 +167,9 @@ pub(super) async fn execute_view(
         }
         "view.skills.search" => {
             skills::skills_search(ctx, store, request, request_bytes, as_of_ms).await
+        }
+        "view.findings.list" => {
+            findings::findings_list(ctx, store, request, request_bytes, as_of_ms).await
         }
         op if OPERATIONS.contains(&op) => {
             Err(Error::Invalid("management_operation_not_wired".into()))

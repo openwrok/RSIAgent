@@ -226,6 +226,10 @@
 //! ```
 
 use crate::budget::BudgetStage;
+use crate::capacity::{
+    events as capacity_events_in_tx, instance_capacity_explain_sqls, runs as capacity_runs_in_tx,
+    skills as capacity_skills_in_tx,
+};
 use crate::lifecycle::parse_strict_json;
 use crate::revocation::{
     RevocationFinding, revocation_dependency as revocation_dependency_in_tx,
@@ -236,10 +240,11 @@ use crate::{
     AuditChainCache, ManagementJobState, ObjectRowSnapshot, Store, VersionedManagementJob,
     has_role_audit_witness_in_tx, internal, management_job_from_value,
 };
+use evo_core::capacity::{CapacityLimits, MAX_EVENTS, MAX_MEMORY_RECORDS, MAX_SKILLS};
 use evo_core::evaluation::{OptimizationStage, RootStageBudgetPlanV1, money_micros};
 use evo_core::routing::{RoutingPolicy, RoutingStage, ServicePrice, StageRoute, price_set_version};
 use evo_core::{Error, Result, identifier};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use std::collections::BTreeMap;
@@ -263,6 +268,7 @@ use std::fmt;
 pub struct ReadOnlyStore {
     pool: SqlitePool,
     audit_chain: AuditChainCache,
+    limits: CapacityLimits,
 }
 
 impl fmt::Debug for ReadOnlyStore {
@@ -279,7 +285,13 @@ impl ReadOnlyStore {
         Self {
             pool: store.pool.clone(),
             audit_chain: store.audit_chain.clone(),
+            limits: store.limits(),
         }
+    }
+
+    /// The store's configured capacity bounds.
+    pub fn limits(&self) -> CapacityLimits {
+        self.limits
     }
 
     /// Begin a namespace-scoped read-only transaction pinned immediately to
@@ -307,6 +319,7 @@ impl ReadOnlyStore {
             tx,
             namespace: namespace.to_owned(),
             audit_chain: self.audit_chain.clone(),
+            limits: self.limits,
         })
     }
 }
@@ -322,6 +335,7 @@ pub struct ReadOnlyTx {
     tx: Transaction<'static, Sqlite>,
     namespace: String,
     audit_chain: AuditChainCache,
+    limits: CapacityLimits,
 }
 
 impl fmt::Debug for ReadOnlyTx {
@@ -336,6 +350,11 @@ impl ReadOnlyTx {
     /// The validated namespace this read transaction is bound to.
     pub fn namespace(&self) -> &str {
         &self.namespace
+    }
+
+    /// The store's configured capacity bounds.
+    pub fn limits(&self) -> CapacityLimits {
+        self.limits
     }
 
     /// Fetch one object row in the bound namespace by primary key `(namespace, kind, id)`.
@@ -734,6 +753,153 @@ impl ReadOnlyTx {
                 .await?,
             ));
         }
+        Ok(plans)
+    }
+
+    /// Collect all bounded read-only inputs for `view.findings.list` in this
+    /// single snapshot (`plan2:AM-54`, `plan2:D-95`, `plan2:D-111`,
+    /// `plan2:H3-01`, `plan2:H3-02`, `plan2:H3-03`).
+    pub async fn collect_findings_inputs(
+        &mut self,
+        as_of_ms: i64,
+        operations: &[&str],
+    ) -> Result<FindingsInputs> {
+        collect_findings_inputs_in_tx(
+            &mut self.tx,
+            &self.namespace,
+            self.limits,
+            as_of_ms,
+            operations,
+        )
+        .await
+    }
+
+    /// Read and strictly validate one `rsia.finding_ack.v1` record by primary
+    /// key `("artifact", "fack-<finding_key>")` inside this read-only snapshot
+    /// (`plan2:H3-01`, `plan2:H3-04`, `plan2:D-121`).
+    pub async fn read_finding_ack(
+        &mut self,
+        finding_key: &str,
+        expected_kind: &str,
+    ) -> Result<Option<FindingAckRecord>> {
+        read_finding_ack_in_tx(&mut self.tx, &self.namespace, finding_key, expected_kind).await
+    }
+
+    /// Inspect `EXPLAIN QUERY PLAN` for every SQL statement executed by
+    /// `view.findings.list` (`plan2:H3-03`).
+    pub async fn explain_findings_plans(&mut self) -> Result<Vec<(&'static str, String)>> {
+        let mut plans = Vec::with_capacity(16);
+        plans.push((
+            "findings_budget_scopes",
+            explain_sql(
+                &mut self.tx,
+                FINDING_BUDGET_SCOPES_SQL,
+                &[BindVal::Text(&self.namespace)],
+            )
+            .await?,
+        ));
+        plans.push((
+            "findings_budget_root_pk",
+            explain_sql(
+                &mut self.tx,
+                FINDING_BUDGET_ROOT_PK_SQL,
+                &[BindVal::Text("scope-000")],
+            )
+            .await?,
+        ));
+        plans.push((
+            "findings_budget_unreconciled",
+            explain_sql(
+                &mut self.tx,
+                FINDING_BUDGET_UNCERTAIN_SQL,
+                &[BindVal::Text("scope-000")],
+            )
+            .await?,
+        ));
+        plans.push((
+            "findings_candidate_pending_stale",
+            explain_sql(
+                &mut self.tx,
+                FINDING_CANDIDATE_STALE_SQL,
+                &[
+                    BindVal::Text(&self.namespace),
+                    BindVal::Int(1_700_000_000_000),
+                ],
+            )
+            .await?,
+        ));
+        plans.push((
+            "findings_rollback_releases_page",
+            explain_sql(
+                &mut self.tx,
+                FINDING_RELEASES_PAGE_SQL,
+                &[BindVal::Text(&self.namespace)],
+            )
+            .await?,
+        ));
+        plans.push((
+            "findings_rollback_releases_has_more",
+            explain_sql(
+                &mut self.tx,
+                FINDING_RELEASES_HAS_MORE_SQL,
+                &[BindVal::Text(&self.namespace), BindVal::Text("rel-1000")],
+            )
+            .await?,
+        ));
+        plans.push((
+            "findings_job_blocked_latest",
+            explain_sql(
+                &mut self.tx,
+                FINDING_JOB_LATEST_BY_OP_SQL,
+                &[
+                    BindVal::Text(&self.namespace),
+                    BindVal::Text("backup.create"),
+                ],
+            )
+            .await?,
+        ));
+        for (tag, sql) in instance_capacity_explain_sqls() {
+            plans.push((tag, explain_sql(&mut self.tx, &sql, &[]).await?));
+        }
+        plans.push((
+            "findings_capacity_memory_banks",
+            explain_sql(
+                &mut self.tx,
+                FINDING_MEMORY_BANKS_SQL,
+                &[BindVal::Text(&self.namespace)],
+            )
+            .await?,
+        ));
+        plans.push((
+            "findings_revoke_cleanup_pending",
+            explain_sql(
+                &mut self.tx,
+                FINDING_REVOKE_CLEANUP_OPEN_SQL,
+                &[BindVal::Text(&self.namespace), BindVal::Int(1_700_000_000)],
+            )
+            .await?,
+        ));
+        plans.push((
+            "findings_backup_stale_recent",
+            explain_sql(
+                &mut self.tx,
+                FINDING_BACKUP_RECENT_SQL,
+                &[BindVal::Text(&self.namespace)],
+            )
+            .await?,
+        ));
+        plans.push((
+            "findings_ack_pk",
+            explain_sql(
+                &mut self.tx,
+                FINDING_ACK_PK_SQL,
+                &[
+                    BindVal::Text(&self.namespace),
+                    BindVal::Text("fack-00000000000000000000000000000000"),
+                ],
+            )
+            .await?,
+        ));
         Ok(plans)
     }
 
@@ -1435,6 +1601,479 @@ async fn read_budget_summary_row_in_tx(
         stopped,
         limit_amend_count,
         stage_plan,
+    })
+}
+
+/// Schema version for watcher acknowledgement artifacts (`plan2:H3-04`, `plan2:D-121`).
+pub const FINDING_ACK_SCHEMA: &str = "rsia.finding_ack.v1";
+
+const FINDING_CANDIDATE_CAP: usize = 64;
+const FINDING_MAX_OPERATIONS: usize = 109;
+const DAY_MS: i128 = 86_400_000;
+const WEEK_MS: i128 = 7 * DAY_MS;
+
+const FINDING_BUDGET_SCOPES_SQL: &str = "SELECT billing_scope FROM root_budget_namespaces WHERE namespace = ?1 ORDER BY billing_scope ASC";
+const FINDING_BUDGET_ROOT_PK_SQL: &str = "SELECT billing_scope, root_budget_id, total_limit_micros, spent_micros, reserved_micros, stopped, created_at FROM root_budgets WHERE billing_scope = ?1";
+const FINDING_BUDGET_UNCERTAIN_SQL: &str = "SELECT call_id, dispatched_at FROM root_budget_calls INDEXED BY root_budget_calls_active WHERE billing_scope = ?1 AND state = 'uncertain' LIMIT 64";
+const FINDING_CANDIDATE_STALE_SQL: &str = "SELECT candidate_id, created_at_ms FROM view_candidate_index WHERE namespace = ?1 AND state = 'pending' AND created_at_ms <= ?2 ORDER BY created_at_ms ASC, seq ASC LIMIT 64";
+const FINDING_RELEASES_PAGE_SQL: &str = "SELECT id, body FROM objects WHERE namespace = ?1 AND kind = 'release' ORDER BY id ASC LIMIT 1000";
+const FINDING_RELEASES_HAS_MORE_SQL: &str =
+    "SELECT 1 FROM objects WHERE namespace = ?1 AND kind = 'release' AND id > ?2 LIMIT 1";
+const FINDING_JOB_LATEST_BY_OP_SQL: &str = concat!(
+    "SELECT id, body FROM objects WHERE namespace = ?1 AND ",
+    "kind = 'job' AND json_extract(body,'$.schema_version') IN ('rsia.management_job.v1','rsia.management_job.v2') ",
+    "AND json_extract(body,'$.operation') = ?2 ",
+    "ORDER BY json_extract(body,'$.created_at') DESC, id DESC LIMIT 1"
+);
+const FINDING_MEMORY_BANKS_SQL: &str = "SELECT bank_id, record_count, active_count, session_active_count FROM memory_banks WHERE namespace = ?1 ORDER BY bank_id ASC LIMIT 100";
+const FINDING_REVOKE_CLEANUP_OPEN_SQL: &str = "SELECT job_id, source_id, created_at FROM revoke_cleanup_jobs WHERE namespace = ?1 AND state <> 'complete' AND created_at <= ?2 ORDER BY created_at ASC LIMIT 64";
+const FINDING_BACKUP_RECENT_SQL: &str = concat!(
+    "SELECT id, body FROM objects WHERE namespace = ?1 AND ",
+    "kind = 'job' AND json_extract(body,'$.schema_version') IN ('rsia.management_job.v1','rsia.management_job.v2') ",
+    "AND json_extract(body,'$.operation') = 'backup.create' ",
+    "ORDER BY json_extract(body,'$.created_at') DESC, id DESC LIMIT 20"
+);
+const FINDING_ACK_PK_SQL: &str =
+    "SELECT body FROM objects WHERE namespace = ?1 AND kind = 'artifact' AND id = ?2";
+
+/// Stored watcher acknowledgement artifact (`rsia.finding_ack.v1`, `plan2:H3-04`, `plan2:D-121`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FindingAckRecord {
+    pub schema_version: String,
+    pub id: String,
+    pub finding_key: String,
+    pub kind: String,
+    pub actor: String,
+    pub note_sha256: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// Unstopped root budget at or above 80% utilization (`budget_low`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewFindingBudgetRow {
+    pub billing_scope: String,
+    pub root_budget_id: String,
+    pub used_micros: u64,
+    pub limit_micros: u64,
+    pub created_at_s: i64,
+}
+
+/// Uncertain root budget call dispatched at least 24 hours ago (`budget_unreconciled`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewFindingUncertainCall {
+    pub billing_scope: String,
+    pub call_id: String,
+    pub dispatched_at_s: i64,
+}
+
+/// Pending candidate created at least 7 days ago (`candidate_pending_stale`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewFindingStaleCandidate {
+    pub candidate_id: String,
+    pub created_at_ms: i64,
+}
+
+/// Release recorded in `rolled_back` state (`rollback_recorded`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewFindingRolledBackRelease {
+    pub profile_id: String,
+    pub release_id: String,
+    pub expected_pointer_epoch: u64,
+}
+
+/// Management operation whose latest job ended in `blocked` (`job_blocked`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewFindingBlockedJob {
+    pub operation: String,
+    pub job_id: String,
+    pub created_at_s: i64,
+}
+
+/// Instance-level capacity counts matching admission scope (`capacity_near_limit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewFindingInstanceCapacity {
+    pub runs_used: u64,
+    pub runs_limit: u64,
+    pub events_used: u64,
+    pub events_limit: u64,
+    pub skills_used: u64,
+    pub skills_limit: u64,
+}
+
+/// Per-bank memory capacity counts (`capacity_near_limit`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewFindingBankCapacity {
+    pub bank_id: String,
+    pub records_total: u64,
+    pub records_total_limit: u64,
+    pub active_shared: u64,
+    pub active_shared_limit: u64,
+    pub active_session: u64,
+    pub active_session_limit: u64,
+}
+
+/// Unfinished revocation cleanup job created at least 24 hours ago (`revoke_cleanup_pending`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewFindingOpenCleanupJob {
+    pub source_id: String,
+    pub job_id: String,
+    pub created_at_s: i64,
+}
+
+/// Backup recency judgment over the latest 20 `backup.create` jobs (`backup_stale`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewFindingBackupStatus {
+    Fresh,
+    Stale { last_success: Option<(String, i64)> },
+}
+
+/// Complete single-transaction inputs read for `view.findings.list` (`plan2:H3-01`, `plan2:H3-02`, `plan2:H3-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindingsInputs {
+    pub budget_low: Vec<ViewFindingBudgetRow>,
+    pub budget_unreconciled: Vec<ViewFindingUncertainCall>,
+    pub candidate_pending_stale: Vec<ViewFindingStaleCandidate>,
+    pub rollback_recorded: Vec<ViewFindingRolledBackRelease>,
+    pub rollback_source_truncated: bool,
+    pub job_blocked: Vec<ViewFindingBlockedJob>,
+    pub instance_capacity: ViewFindingInstanceCapacity,
+    pub bank_capacities: Vec<ViewFindingBankCapacity>,
+    pub revoke_cleanup_pending: Vec<ViewFindingOpenCleanupJob>,
+    pub backup_status: ViewFindingBackupStatus,
+}
+
+fn is_lower_hex_len(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_ackable_finding_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "host_cert_expiring"
+            | "budget_low"
+            | "budget_unreconciled"
+            | "candidate_pending_stale"
+            | "rollback_recorded"
+            | "job_blocked"
+            | "recall_silent"
+            | "capture_silent"
+            | "capacity_near_limit"
+            | "revoke_cleanup_pending"
+            | "backup_stale"
+    )
+}
+
+pub(crate) async fn read_finding_ack_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    finding_key: &str,
+    expected_kind: &str,
+) -> Result<Option<FindingAckRecord>> {
+    if !is_lower_hex_len(finding_key, 32) {
+        return Err(Error::Invalid("invalid_input".into()));
+    }
+    let expected_id = format!("fack-{finding_key}");
+    let body: Option<String> = sqlx::query_scalar(FINDING_ACK_PK_SQL)
+        .bind(namespace)
+        .bind(&expected_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(internal)?;
+    let Some(body) = body else {
+        return Ok(None);
+    };
+    let parsed = parse_strict_json(&body)
+        .map_err(|_| Error::Conflict("finding_ack_invalid_shape".into()))?;
+    let record: FindingAckRecord = serde_json::from_value(parsed)
+        .map_err(|_| Error::Conflict("finding_ack_invalid_shape".into()))?;
+    let note_ok = record
+        .note_sha256
+        .as_deref()
+        .is_none_or(|digest| is_lower_hex_len(digest, 64));
+    if record.schema_version != FINDING_ACK_SCHEMA
+        || record.id != expected_id
+        || record.finding_key != finding_key
+        || !is_ackable_finding_kind(&record.kind)
+        || record.kind != expected_kind
+        || record.actor.is_empty()
+        || !note_ok
+    {
+        return Err(Error::Conflict("finding_ack_invalid_shape".into()));
+    }
+    Ok(Some(record))
+}
+
+pub(crate) async fn collect_findings_inputs_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    limits: CapacityLimits,
+    as_of_ms: i64,
+    operations: &[&str],
+) -> Result<FindingsInputs> {
+    if operations.len() > FINDING_MAX_OPERATIONS {
+        return Err(Error::Invalid("view_bound_exceeded".into()));
+    }
+    let as_of_i128 = i128::from(as_of_ms);
+
+    // 1. budget_low + budget_unreconciled over all billing_scopes bound to this namespace.
+    let scopes: Vec<String> = sqlx::query_scalar(FINDING_BUDGET_SCOPES_SQL)
+        .bind(namespace)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal)?;
+    let mut budget_low = Vec::new();
+    let mut budget_unreconciled = Vec::new();
+    for scope in &scopes {
+        if budget_low.len() < FINDING_CANDIDATE_CAP
+            && let Some(row) = sqlx::query(FINDING_BUDGET_ROOT_PK_SQL)
+                .bind(scope)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(internal)?
+        {
+            let stopped: i64 = row.try_get("stopped").map_err(internal)?;
+            if stopped == 0 {
+                let total_limit: i64 = row.try_get("total_limit_micros").map_err(internal)?;
+                let spent: i64 = row.try_get("spent_micros").map_err(internal)?;
+                let reserved: i64 = row.try_get("reserved_micros").map_err(internal)?;
+                let created_at_s: i64 = row.try_get("created_at").map_err(internal)?;
+                let limit_u64 = u64::try_from(total_limit).map_err(internal)?;
+                let used_u64 = u64::try_from(spent)
+                    .map_err(internal)?
+                    .saturating_add(u64::try_from(reserved).map_err(internal)?);
+                if limit_u64 > 0 && u128::from(used_u64) * 100 >= u128::from(limit_u64) * 80 {
+                    budget_low.push(ViewFindingBudgetRow {
+                        billing_scope: scope.clone(),
+                        root_budget_id: row.try_get("root_budget_id").map_err(internal)?,
+                        used_micros: used_u64,
+                        limit_micros: limit_u64,
+                        created_at_s,
+                    });
+                }
+            }
+        }
+        if budget_unreconciled.len() < FINDING_CANDIDATE_CAP {
+            let calls = sqlx::query(FINDING_BUDGET_UNCERTAIN_SQL)
+                .bind(scope)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(internal)?;
+            for row in calls {
+                if budget_unreconciled.len() >= FINDING_CANDIDATE_CAP {
+                    break;
+                }
+                let dispatched_at: Option<i64> = row.try_get("dispatched_at").map_err(internal)?;
+                if let Some(ts) = dispatched_at
+                    && as_of_i128 - i128::from(ts) * 1_000 >= DAY_MS
+                {
+                    budget_unreconciled.push(ViewFindingUncertainCall {
+                        billing_scope: scope.clone(),
+                        call_id: row.try_get("call_id").map_err(internal)?,
+                        dispatched_at_s: ts,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. candidate_pending_stale: pending candidates created >= 7 days before as_of_ms.
+    let stale_cutoff_ms = i64::try_from(as_of_i128 - WEEK_MS).unwrap_or(i64::MIN);
+    let stale_rows = sqlx::query(FINDING_CANDIDATE_STALE_SQL)
+        .bind(namespace)
+        .bind(stale_cutoff_ms)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal)?;
+    let mut candidate_pending_stale = Vec::with_capacity(stale_rows.len());
+    for row in stale_rows {
+        candidate_pending_stale.push(ViewFindingStaleCandidate {
+            candidate_id: row.try_get("candidate_id").map_err(internal)?,
+            created_at_ms: row.try_get("created_at_ms").map_err(internal)?,
+        });
+    }
+
+    // 3. rollback_recorded: up to 1,000 release rows by PK, sorted by (epoch DESC, id ASC), top 64.
+    let release_rows = sqlx::query(FINDING_RELEASES_PAGE_SQL)
+        .bind(namespace)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal)?;
+    let mut last_release_id: Option<String> = None;
+    let mut rollback_recorded = Vec::new();
+    for row in &release_rows {
+        let row_id: String = row.try_get("id").map_err(internal)?;
+        let body: String = row.try_get("body").map_err(internal)?;
+        last_release_id = Some(row_id.clone());
+        let Ok(value) = serde_json::from_str::<Value>(&body) else {
+            continue;
+        };
+        if value["schema_version"].as_str() != Some("rsia.persistent_release.v1")
+            || value["state"].as_str() != Some("rolled_back")
+            || value["id"].as_str() != Some(row_id.as_str())
+        {
+            continue;
+        }
+        let (Some(profile_id), Some(epoch)) = (
+            value["profile_id"].as_str(),
+            value["expected_pointer_epoch"].as_u64(),
+        ) else {
+            continue;
+        };
+        rollback_recorded.push(ViewFindingRolledBackRelease {
+            profile_id: profile_id.to_owned(),
+            release_id: row_id,
+            expected_pointer_epoch: epoch,
+        });
+    }
+    let rollback_source_truncated = if release_rows.len() == 1000 {
+        if let Some(last_id) = last_release_id {
+            sqlx::query_scalar::<_, i64>(FINDING_RELEASES_HAS_MORE_SQL)
+                .bind(namespace)
+                .bind(&last_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(internal)?
+                .is_some()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    rollback_recorded.sort_by(|a, b| {
+        (std::cmp::Reverse(a.expected_pointer_epoch), &a.release_id)
+            .cmp(&(std::cmp::Reverse(b.expected_pointer_epoch), &b.release_id))
+    });
+    rollback_recorded.truncate(FINDING_CANDIDATE_CAP);
+
+    // 4. job_blocked: latest management job per registered operation (<= 109 queries).
+    let mut job_blocked = Vec::new();
+    for &op in operations {
+        if job_blocked.len() >= FINDING_CANDIDATE_CAP {
+            break;
+        }
+        let Some(row) = sqlx::query(FINDING_JOB_LATEST_BY_OP_SQL)
+            .bind(namespace)
+            .bind(op)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(internal)?
+        else {
+            continue;
+        };
+        let row_id: String = row.try_get("id").map_err(internal)?;
+        let body: String = row.try_get("body").map_err(internal)?;
+        let value: Value = serde_json::from_str(&body)
+            .map_err(|_| Error::Conflict("management_job_invalid_shape".into()))?;
+        let job = view_job_row_from_versioned(management_job_from_value(value)?, &row_id)?;
+        if job.state == ManagementJobState::Blocked {
+            job_blocked.push(ViewFindingBlockedJob {
+                operation: job.operation,
+                job_id: job.job_id,
+                created_at_s: job.created_at,
+            });
+        }
+    }
+
+    // 5. capacity_near_limit: instance admission counters first, then up to 100 memory banks.
+    let instance_capacity = ViewFindingInstanceCapacity {
+        runs_used: capacity_runs_in_tx(tx).await?,
+        runs_limit: limits.runs,
+        events_used: capacity_events_in_tx(tx).await?,
+        events_limit: MAX_EVENTS,
+        skills_used: capacity_skills_in_tx(tx).await?,
+        skills_limit: MAX_SKILLS,
+    };
+    let bank_rows = sqlx::query(FINDING_MEMORY_BANKS_SQL)
+        .bind(namespace)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal)?;
+    let mut bank_capacities = Vec::with_capacity(bank_rows.len());
+    for row in bank_rows {
+        let record_count = u64::try_from(row.try_get::<i64, _>("record_count").map_err(internal)?)
+            .map_err(internal)?;
+        let active_count = u64::try_from(row.try_get::<i64, _>("active_count").map_err(internal)?)
+            .map_err(internal)?;
+        let session_active_count = u64::try_from(
+            row.try_get::<i64, _>("session_active_count")
+                .map_err(internal)?,
+        )
+        .map_err(internal)?;
+        bank_capacities.push(ViewFindingBankCapacity {
+            bank_id: row.try_get("bank_id").map_err(internal)?,
+            records_total: record_count,
+            records_total_limit: MAX_MEMORY_RECORDS,
+            active_shared: active_count.saturating_sub(session_active_count),
+            active_shared_limit: limits.active_shared_records,
+            active_session: session_active_count,
+            active_session_limit: limits.active_session_records,
+        });
+    }
+
+    // 6. revoke_cleanup_pending: open jobs (state <> 'complete') >= 24h old.
+    let cleanup_cutoff_s =
+        i64::try_from((as_of_i128 - DAY_MS).div_euclid(1_000)).unwrap_or(i64::MIN);
+    let cleanup_rows = sqlx::query(FINDING_REVOKE_CLEANUP_OPEN_SQL)
+        .bind(namespace)
+        .bind(cleanup_cutoff_s)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal)?;
+    let mut revoke_cleanup_pending = Vec::with_capacity(cleanup_rows.len());
+    for row in cleanup_rows {
+        revoke_cleanup_pending.push(ViewFindingOpenCleanupJob {
+            source_id: row.try_get("source_id").map_err(internal)?,
+            job_id: row.try_get("job_id").map_err(internal)?,
+            created_at_s: row.try_get("created_at").map_err(internal)?,
+        });
+    }
+
+    // 7. backup_stale: most recent 20 backup.create jobs in (created_at DESC, id DESC) order.
+    let backup_rows = sqlx::query(FINDING_BACKUP_RECENT_SQL)
+        .bind(namespace)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal)?;
+    let mut latest_success: Option<(String, i64)> = None;
+    for row in backup_rows {
+        let row_id: String = row.try_get("id").map_err(internal)?;
+        let body: String = row.try_get("body").map_err(internal)?;
+        let value: Value = serde_json::from_str(&body)
+            .map_err(|_| Error::Conflict("management_job_invalid_shape".into()))?;
+        let job = view_job_row_from_versioned(management_job_from_value(value)?, &row_id)?;
+        if job.state == ManagementJobState::Succeeded {
+            latest_success = Some((job.job_id, job.created_at));
+            break;
+        }
+    }
+    let backup_status = match latest_success {
+        None => ViewFindingBackupStatus::Stale { last_success: None },
+        Some((job_id, created_at_s))
+            if as_of_i128 - i128::from(created_at_s) * 1_000 >= WEEK_MS =>
+        {
+            ViewFindingBackupStatus::Stale {
+                last_success: Some((job_id, created_at_s)),
+            }
+        }
+        Some(_) => ViewFindingBackupStatus::Fresh,
+    };
+
+    Ok(FindingsInputs {
+        budget_low,
+        budget_unreconciled,
+        candidate_pending_stale,
+        rollback_recorded,
+        rollback_source_truncated,
+        job_blocked,
+        instance_capacity,
+        bank_capacities,
+        revoke_cleanup_pending,
+        backup_status,
     })
 }
 
