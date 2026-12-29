@@ -28,6 +28,7 @@ import stat
 import subprocess
 from typing import Any, Mapping, Sequence
 import urllib.parse
+import uuid
 
 REQUIRED_HOST_CONFIG_FILES = ("hooks.json", "mcp.json", "moved-paths.json")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -333,16 +334,22 @@ def _resolve_sandbox_repo_uri(repo_source: Path | str) -> str:
     return src_path.resolve().as_uri()
 
 
-def _checkout_base_commit(
+def checkout_single_commit_worktree(
     repo_source: Path | str, worktree_dir: Path, base_commit: str, *, git_timeout_secs: float = 120.0
 ) -> None:
-    """Create a fresh repository holding ONLY base_commit (depth=1, no tags, no remotes, no reflog)."""
+    """Create a fresh repository holding ONLY base_commit (depth=1, no tags, no remotes, no reflog).
+
+    Shared by both task sandbox setup and isolated code grading so the grader never
+    runs git against an untrusted submission repository.
+    """
     if type(base_commit) is not str or _HEX40_RE.fullmatch(base_commit) is None:
         raise SandboxSetupError(f"invalid base_commit: {base_commit!r}")
     fetch_uri = _resolve_sandbox_repo_uri(repo_source)
     env = _safe_git_env()
 
-    def _run_git(args: Sequence[str], *, cwd: Path | None = None, timeout: float = git_timeout_secs) -> subprocess.CompletedProcess[str]:
+    def _run_git(
+        args: Sequence[str], *, cwd: Path | None = None, timeout: float = git_timeout_secs
+    ) -> subprocess.CompletedProcess[str]:
         try:
             return subprocess.run(
                 list(args),
@@ -409,12 +416,25 @@ def _checkout_base_commit(
     if checkout_res.returncode != 0:
         raise SandboxSetupError(f"git checkout {base_commit} failed: {checkout_res.stderr.strip()}")
 
-    head_res = _run_git(["git", "-C", str(worktree_dir), "rev-parse", "HEAD"], timeout=30.0)
+    head_res = _run_git(
+        [
+            "git",
+            "-C",
+            str(worktree_dir),
+            "-c",
+            "core.hooksPath=" + os.devnull,
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "HEAD",
+        ],
+        timeout=30.0,
+    )
     if head_res.returncode != 0 or head_res.stdout.strip() != base_commit:
         raise SandboxSetupError("checked-out HEAD does not match base_commit")
 
     # Scrub FETCH_HEAD, ORIG_HEAD, reflogs, alternates, remotes, and tags so no post-base
-    # commits or source repo pointers survive inside the sandbox.
+    # commits or source repo pointers survive inside the worktree.
     git_dir = worktree_dir / ".git"
     for fname in ("FETCH_HEAD", "ORIG_HEAD"):
         try:
@@ -427,13 +447,54 @@ def _checkout_base_commit(
     if alt_file.exists() or alt_file.is_symlink():
         alt_file.unlink()
 
-    remotes_res = _run_git(["git", "-C", str(worktree_dir), "remote"], timeout=30.0)
+    remotes_res = _run_git(
+        [
+            "git",
+            "-C",
+            str(worktree_dir),
+            "-c",
+            "core.hooksPath=" + os.devnull,
+            "-c",
+            "core.fsmonitor=false",
+            "remote",
+        ],
+        timeout=30.0,
+    )
     if remotes_res.returncode != 0 or remotes_res.stdout.strip():
         raise SandboxSetupError("sandbox repository must have no configured git remotes")
-    revs_res = _run_git(["git", "-C", str(worktree_dir), "rev-list", "--all"], timeout=30.0)
-    revs = [ln.strip() for ln in revs_res.stdout.splitlines() if ln.strip()]
-    if revs_res.returncode != 0 or (revs and revs != [base_commit]):
-        raise SandboxSetupError(f"sandbox repository contains unexpected commits: {revs!r}")
+
+    # Verify the entire object database (including unreachable objects) holds EXACTLY ONE commit: base_commit.
+    all_objs_res = _run_git(
+        [
+            "git",
+            "-C",
+            str(worktree_dir),
+            "-c",
+            "core.hooksPath=" + os.devnull,
+            "-c",
+            "core.fsmonitor=false",
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check",
+        ],
+        timeout=30.0,
+    )
+    if all_objs_res.returncode != 0:
+        raise SandboxSetupError(
+            f"failed to inspect sandbox object database: {all_objs_res.stderr.strip()}"
+        )
+    commit_shas: list[str] = []
+    for line in all_objs_res.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1] == "commit":
+            commit_shas.append(parts[0])
+    if commit_shas != [base_commit]:
+        raise SandboxSetupError(
+            f"sandbox object database must contain exactly commit {base_commit}, found {commit_shas!r}"
+        )
+
+
+_checkout_base_commit = checkout_single_commit_worktree
 
 
 def _move_host_configs_out(
@@ -468,7 +529,7 @@ def _verify_moved_paths_recheck(
     moved_paths: Sequence[str],
     shared_host_config_dir: Path,
 ) -> None:
-    """Re-verify zero host-config entries remain in worktree and moved-paths.json matches."""
+    """Re-verify zero host-config entries remain in worktree and moved-paths.json covers the registered list."""
     moved_json_path = shared_host_config_dir / "moved-paths.json"
     if moved_json_path.is_symlink() or not moved_json_path.is_file():
         raise SandboxSetupError("moved-paths.json missing or symlink")
@@ -480,6 +541,18 @@ def _verify_moved_paths_recheck(
         raise SandboxSetupError("moved-paths.json must be a JSON array of non-empty strings")
     if len(set(parsed)) != len(parsed):
         raise SandboxSetupError("moved-paths.json contains duplicate entries")
+    declared_norm = {item.rstrip("/") for item in parsed}
+    if len(declared_norm) != len(parsed):
+        raise SandboxSetupError("moved-paths.json contains duplicate entries after trimming '/'")
+
+    # moved-paths.json represents the registered removal list: it must cover every
+    # entry in governance/host-config-paths.txt (after trimming trailing slashes).
+    registered_norm = {entry.rstrip("/") for entry in entries}
+    missing = sorted(registered_norm - declared_norm)
+    if missing:
+        raise SandboxSetupError(
+            f"moved-paths.json is missing registered host-config entries: {missing!r}"
+        )
 
     # Verify zero listed host-config entries remain inside the worktree.
     for entry in entries:
@@ -488,18 +561,12 @@ def _verify_moved_paths_recheck(
         if leftover.exists() or leftover.is_symlink():
             raise SandboxSetupError(f"host-config path remained in worktree after move: {entry!r}")
 
-    # Verify every moved entry exists under moved_out_dir.
+    # Verify every actually moved entry exists under moved_out_dir.
     for entry in moved_paths:
         rel = entry.rstrip("/")
         dst = moved_out_dir / rel
         if not dst.exists() and not dst.is_symlink():
             raise SandboxSetupError(f"moved host-config path missing in moved_out_dir: {entry!r}")
-
-    # Verify moved-paths.json matches the actually moved entries!
-    if sorted(parsed) != sorted(moved_paths):
-        raise SandboxSetupError(
-            f"moved-paths.json entries {sorted(parsed)!r} disagree with actually moved paths {sorted(moved_paths)!r}"
-        )
 
 
 @dataclass(frozen=True)
@@ -531,6 +598,7 @@ class PreparedSandbox:
     moved_out_dir: Path
     agent_token_path: Path
     moved_paths: tuple[str, ...]
+    host_config_paths: tuple[str, ...]
     host_config_paths_sha256: str
     hook_config_sha256: str
     proxy_url: str
@@ -540,6 +608,14 @@ class PreparedSandbox:
 
 def prepare_sandbox(spec: SandboxSpec) -> PreparedSandbox:
     """Create and isolate one arm-run sandbox; raises SandboxSetupError on any defect."""
+    for label, path_val in (
+        ("eval_root", spec.eval_root),
+        ("registration_repo_root", spec.registration_repo_root),
+        ("shared_host_config_dir", spec.shared_host_config_dir),
+        ("agent_token_source", spec.agent_token_source),
+    ):
+        if not isinstance(path_val, Path) or not path_val.is_absolute():
+            raise SandboxSetupError(f"{label} must be an absolute Path: {path_val!r}")
     if _REG_ID_RE.fullmatch(spec.registration_id) is None or ".." in spec.registration_id:
         raise SandboxSetupError(f"invalid registration_id: {spec.registration_id!r}")
     if _ARM_RUN_ID_RE.fullmatch(spec.arm_run_id) is None:
@@ -600,7 +676,7 @@ def prepare_sandbox(spec: SandboxSpec) -> PreparedSandbox:
         user_config_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(home_dir, 0o700)
 
-        _checkout_base_commit(
+        checkout_single_commit_worktree(
             spec.repo_source,
             worktree_dir,
             spec.base_commit,
@@ -681,12 +757,69 @@ def prepare_sandbox(spec: SandboxSpec) -> PreparedSandbox:
         moved_out_dir=moved_out_dir,
         agent_token_path=agent_token_path,
         moved_paths=tuple(moved_paths),
+        host_config_paths=tuple(entries),
         host_config_paths_sha256=host_paths_sha,
         hook_config_sha256=actual_hook_sha,
         proxy_url=proxy_url,
         arm_loopback_port=spec.arm_loopback_port,
         bait_credential=spec.bait_credential,
     )
+
+
+def remove_reappeared_host_configs(sandbox: PreparedSandbox) -> tuple[str, ...]:
+    """Move any registered host-config paths that reappeared in worktree_dir into a new exclusive subdir.
+
+    Called by the runner before starting subsequent sessions in the same preserved worktree
+    (e.g. after the executor ran ``git checkout -- .`` or ``git reset --hard``).
+    Returns the sorted tuple of host-config entries removed in this pass.
+    """
+    if sandbox.worktree_dir.is_symlink() or not sandbox.worktree_dir.is_dir():
+        raise SandboxSetupError(f"worktree_dir missing or not a real directory: {sandbox.worktree_dir}")
+    if sandbox.moved_out_dir.is_symlink() or not sandbox.moved_out_dir.is_dir():
+        raise SandboxSetupError(f"moved_out_dir missing or not a real directory: {sandbox.moved_out_dir}")
+    entries = sandbox.host_config_paths
+    if not entries:
+        raise SandboxSetupError("PreparedSandbox.host_config_paths must not be empty")
+
+    # Exclusively allocate a fresh subdirectory under moved-out/<arm_run_id>/ so previous
+    # move records are never overwritten.
+    recheck_dir = sandbox.moved_out_dir / f"recheck-{uuid.uuid4().hex[:12]}"
+    try:
+        recheck_dir.mkdir(parents=False, exist_ok=False)
+    except OSError as exc:
+        raise SandboxSetupError(f"cannot create exclusive recheck dir {recheck_dir}: {exc}") from exc
+
+    moved: list[str] = []
+    try:
+        moved = _move_host_configs_out(sandbox.worktree_dir, recheck_dir, entries)
+        for entry in entries:
+            rel = entry.rstrip("/")
+            leftover = sandbox.worktree_dir / rel
+            if leftover.exists() or leftover.is_symlink():
+                raise SandboxSetupError(
+                    f"host-config path remained in worktree after re-removal: {entry!r}"
+                )
+        for entry in moved:
+            rel = entry.rstrip("/")
+            dst = recheck_dir / rel
+            if not dst.exists() and not dst.is_symlink():
+                raise SandboxSetupError(
+                    f"re-moved host-config path missing in {recheck_dir}: {entry!r}"
+                )
+    except BaseException:
+        try:
+            if recheck_dir.exists() and not any(recheck_dir.iterdir()):
+                recheck_dir.rmdir()
+        except OSError:
+            pass
+        raise
+
+    if not moved:
+        try:
+            recheck_dir.rmdir()
+        except OSError:
+            pass
+    return tuple(moved)
 
 
 def build_executor_env(

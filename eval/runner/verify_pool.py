@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Any, Mapping, Sequence
+import urllib.parse
 import uuid
 
 VERIFY_SCHEMA = "rsia.cluster_pool_verify.v1"
@@ -39,6 +40,7 @@ GRADINGS_PER_STATE = 3
 MAX_ANSWER_PROMPT_BYTES = 16_384
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+_POOL_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _SCP_STYLE_RE = re.compile(r"\A[^/\s]+@[^/\s]+:")
 _VERIFY_TOP_KEYS = frozenset({"schema", "pool_id", "qualified", "tasks"})
 _VERIFY_TASK_KEYS = frozenset(
@@ -240,16 +242,25 @@ def _safe_git_env() -> dict[str, str]:
 
 
 def validate_repo_url(repo_url: Any) -> str:
-    """Allow ONLY https://, file://, or local filesystem paths; refuse ssh/git/ext/http/SCP."""
+    """Allow ONLY https://, file://, or local filesystem paths; refuse ssh/git/ext/http/SCP, userinfo, query, fragment."""
     if type(repo_url) is not str or not repo_url or "\x00" in repo_url or any(c.isspace() for c in repo_url):
         raise ValueError(f"invalid repo_url: {repo_url!r}")
-    lower = repo_url.lower()
     if "::" in repo_url:
         raise ValueError(f"forbidden git remote helper protocol in repo_url: {repo_url!r}")
     if "://" in repo_url:
-        if lower.startswith("https://") or lower.startswith("file://"):
-            return repo_url
-        raise ValueError(f"unsupported repo_url protocol (only https and file allowed): {repo_url!r}")
+        parsed = urllib.parse.urlsplit(repo_url)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("https", "file"):
+            raise ValueError(
+                f"unsupported repo_url protocol (only https and file allowed): {repo_url!r}"
+            )
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ValueError(f"repo_url must not contain userinfo: {repo_url!r}")
+        if parsed.query or parsed.fragment or "?" in repo_url or "#" in repo_url:
+            raise ValueError(f"repo_url must not contain query or fragment: {repo_url!r}")
+        if scheme == "https" and not parsed.hostname:
+            raise ValueError(f"https repo_url missing hostname: {repo_url!r}")
+        return repo_url
     if _SCP_STYLE_RE.match(repo_url):
         raise ValueError(f"SCP/SSH repo_url forbidden: {repo_url!r}")
     return repo_url
@@ -336,6 +347,12 @@ def _apply_solution_patch(worktree: Path, patch_path: Path) -> None:
 def _resolve_hidden_test_input(task_grader_dir: Path) -> tuple[Path | None, Path | None, str]:
     single = task_grader_dir / "hidden_test.py"
     subdir = task_grader_dir / "hidden_tests"
+    has_single = single.exists() or single.is_symlink()
+    has_subdir = subdir.exists() or subdir.is_symlink()
+    if has_single and has_subdir:
+        raise ValueError(
+            f"hidden_test.py and hidden_tests/ cannot both exist in {task_grader_dir}"
+        )
     if single.is_symlink():
         raise ValueError(f"symlink forbidden for hidden_test.py: {single}")
     if single.is_file():
@@ -356,6 +373,18 @@ def _resolve_hidden_test_input(task_grader_dir: Path) -> tuple[Path | None, Path
             entries.append({"path": rel, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
         return None, subdir, _jcs_sha256(entries)
     raise ValueError(f"no hidden_test.py or hidden_tests/ found in {task_grader_dir}")
+
+
+def _validate_pool_id(value: Any) -> str:
+    if (
+        type(value) is not str
+        or _POOL_ID_RE.fullmatch(value) is None
+        or ".." in value
+        or value.endswith(".verify")
+        or value.endswith(".digest")
+    ):
+        raise ValueError(f"invalid pool_id: {value!r}")
+    return value
 
 
 def _validate_safe_segment(value: Any, label: str) -> str:
@@ -384,7 +413,7 @@ def validate_and_rebuild_manifest(manifest: Any) -> tuple[str, str, list[dict[st
         )
     if "schema" in manifest and manifest["schema"] != POOL_SCHEMA:
         raise ValueError(f"manifest schema must be {POOL_SCHEMA!r}")
-    pool_id = _validate_safe_segment(manifest["pool_id"], "pool_id")
+    pool_id = _validate_pool_id(manifest["pool_id"])
     kind = manifest["kind"]
     if kind not in ("dev", "holdout"):
         raise ValueError(f"invalid pool kind: {kind!r}")
@@ -449,10 +478,16 @@ def _precheck_tasks(
     tasks_dir: Path,
     grader_dir: Path,
     allow_self_review: bool,
-) -> tuple[str, dict[tuple[str, str], dict[str, Any]], list[str]]:
-    """Validate all task meta.json files, schema uniformity, and author!=reviewer BEFORE grading."""
+) -> tuple[
+    str,
+    dict[tuple[str, str], dict[str, Any]],
+    dict[tuple[str, str], tuple[Path | None, Path | None, str]],
+    list[str],
+]:
+    """Validate all task meta.json files, hidden-test structure, schema uniformity, and author!=reviewer BEFORE grading."""
     pool_task_schema: str | None = None
     metas: dict[tuple[str, str], dict[str, Any]] = {}
+    hidden_inputs: dict[tuple[str, str], tuple[Path | None, Path | None, str]] = {}
     self_reviewed_ids: list[str] = []
 
     for cluster in clusters:
@@ -517,6 +552,8 @@ def _precheck_tasks(
                 raise ValueError(f"{cid}/{sid}: author and reviewer must be non-empty after trimming")
             if author_clean.encode("utf-8") == reviewer_clean.encode("utf-8"):
                 self_reviewed_ids.append(f"{cid}/{sid}")
+            if schema == CLUSTER_TASK_SCHEMA:
+                hidden_inputs[(cid, sid)] = _resolve_hidden_test_input(grader_dir / cid / sid)
             metas[(cid, sid)] = meta
 
     if self_reviewed_ids and not allow_self_review:
@@ -526,7 +563,7 @@ def _precheck_tasks(
         )
 
     assert pool_task_schema is not None
-    return pool_task_schema, metas, self_reviewed_ids
+    return pool_task_schema, metas, hidden_inputs, self_reviewed_ids
 
 
 def verify_pool(
@@ -550,7 +587,7 @@ def verify_pool(
         if existing.exists() or existing.is_symlink():
             raise FileExistsError(f"output file already exists and cannot be overwritten: {existing}")
 
-    pool_task_schema, metas, self_reviewed_ids = _precheck_tasks(
+    pool_task_schema, metas, hidden_inputs, self_reviewed_ids = _precheck_tasks(
         clusters=clusters,
         tasks_dir=tasks_dir,
         grader_dir=grader_dir,
@@ -626,7 +663,7 @@ def verify_pool(
                     if solution_sha != meta["solution_sha256"]:
                         raise ValueError(f"{cid}/{sid}: solution_sha256 mismatch")
 
-                    hidden_file, hidden_dir, hidden_sha = _resolve_hidden_test_input(gdir)
+                    hidden_file, hidden_dir, hidden_sha = hidden_inputs[(cid, sid)]
                     if hidden_sha != meta["hidden_tests_sha256"]:
                         raise ValueError(f"{cid}/{sid}: hidden_tests_sha256 mismatch")
 
@@ -636,12 +673,13 @@ def verify_pool(
                     without_results = []
                     for _ in range(GRADINGS_PER_STATE):
                         outcome = grader.grade_worktree_copy(
+                            repo_source=worktree,
+                            base_commit=base_commit,
                             worktree_dir=worktree,
                             test_command=test_command,
                             timeout_secs=timeout_secs,
                             hidden_test_file=hidden_file,
                             hidden_tests_dir=hidden_dir,
-                            base_commit=base_commit,
                         )
                         without_results.append(outcome.passed)
 
@@ -652,12 +690,13 @@ def verify_pool(
                     with_results = []
                     for _ in range(GRADINGS_PER_STATE):
                         outcome = grader.grade_worktree_copy(
+                            repo_source=worktree,
+                            base_commit=base_commit,
                             worktree_dir=worktree,
                             test_command=test_command,
                             timeout_secs=timeout_secs,
                             hidden_test_file=hidden_file,
                             hidden_tests_dir=hidden_dir,
-                            base_commit=base_commit,
                         )
                         with_results.append(outcome.passed)
 

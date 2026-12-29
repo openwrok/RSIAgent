@@ -3,17 +3,22 @@
 Provides:
   - Strict validation of answer files and rsia.answer_task.v1 task metadata,
     plus exact-byte answer scoring (final_line_exact.v1, plan2:D-80, plan2:D-97).
-  - Isolated worktree-copy code grading that:
-      * rewrites internal absolute symlinks into the copy and never follows or
-        writes through symlinks targeting outside the worktree;
-      * restores every directory containing hidden tests back to base_commit
-        before overlaying hidden tests (unlinking any symlink targets);
-      * runs inside a clean minimal environment with fresh temporary HOME and
-        XDG_* directories (no inherited host environment);
-      * supervises execution with bounded output files (never unbounded pipes)
-        and full descendant termination (PR_SET_CHILD_SUBREAPER on Linux plus
-        process-group/descendant SIGKILL on both timeout and normal exit),
-        raising only GraderTimeoutError on timeout (infra_failure, plan2:D-44).
+  - Isolated worktree-copy code grading built from trusted baseline + submission:
+      * builds the baseline ``work/`` tree from ``(repo_source, base_commit)``
+        via the shared single-commit checkout helper in ``sandbox.py`` and never
+        runs git against or copies ``.git`` from the untrusted submission;
+      * protects hidden-test parent directories ``P`` (baseline + hidden tests
+        only), clears all other baseline entries before copying the submission,
+        copies the submission iteratively via ``dir_fd`` with byte/entry caps,
+        regenerates in-tree symlinks as normalized relative links while skipping
+        out-of-tree links, and overlays trusted hidden tests safely;
+      * runs inside a clean minimal environment with fresh temporary ``HOME``
+        and ``XDG_*`` directories, routes test stdout/stderr to ``os.devnull``,
+        and supervises execution under ``python -I -B -c`` with Linux
+        ``PR_SET_CHILD_SUBREAPER`` + ``ECHILD`` cleanup confirmation reported on
+        the supervisor's stdout pipe;
+      * iteratively removes the entire grading temporary directory on every exit
+        path without hitting Python's recursion limit or ``PATH_MAX``.
 
 Python 3.12 standard library only. Covers plan2:D-44, plan2:D-80, plan2:D-97,
 plan2:AM-44, and plan2:LC-02a.
@@ -22,13 +27,14 @@ plan2:AM-44, and plan2:LC-02a.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib.util
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
-import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -43,9 +49,16 @@ ANSWER_PREFIX = "ANSWER:"
 ASCII_WS = "\t\n\x0c\r "
 MAX_ANSWER_LINES = 8
 MAX_ANSWER_LINE_BYTES = 256
-MAX_OUTPUT_FILE_BYTES = 8 * 1024 * 1024
+DEFAULT_MAX_COPY_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
+DEFAULT_MAX_COPY_ENTRIES = 500_000
+_COPY_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+SUPERVISOR_CLEANUP_DEADLINE_SECS = 10.0
+_OUTER_GRACE_SECS = 15.0
 _HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_SUPERVISOR_RESULT_KEYS = frozenset(
+    {"timed_out", "returncode", "duration_ms", "cleanup_confirmed"}
+)
 _ANSWER_TASK_META_KEYS = frozenset(
     {
         "schema",
@@ -65,132 +78,170 @@ _ANSWER_TASK_META_KEYS = frozenset(
     }
 )
 
-_SUPERVISOR_SCRIPT = r"""
-import ctypes, json, os, pathlib, resource, signal, subprocess, sys, time
 
-spec_path = pathlib.Path(sys.argv[1])
-result_path = pathlib.Path(sys.argv[2])
-spec = json.loads(spec_path.read_text(encoding="utf-8"))
-
-# Become a child subreaper on Linux so setsid() / double-fork orphans reparent to us!
-if sys.platform.startswith("linux"):
+def _load_sandbox() -> Any:
+    path = Path(__file__).resolve().parent / "sandbox.py"
+    module = sys.modules.get("rsia_runner_sandbox")
+    if module is not None:
+        return module
+    spec = importlib.util.spec_from_file_location("rsia_runner_sandbox", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    previous, sys.dont_write_bytecode = sys.dont_write_bytecode, True
     try:
-        libc = ctypes.CDLL(None)
-        libc.prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER = 36
-    except Exception:
-        pass
+        sys.modules["rsia_runner_sandbox"] = module
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
 
-def _list_descendants(root_pids):
-    children = {}
-    if sys.platform.startswith("linux") and os.path.isdir("/proc"):
-        for name in os.listdir("/proc"):
-            if not name.isdigit():
-                continue
-            pid = int(name)
-            try:
-                with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="ignore") as fh:
-                    for ln in fh:
-                        if ln.startswith("PPid:"):
-                            ppid = int(ln.split(":", 1)[1].strip())
-                            children.setdefault(ppid, []).append(pid)
-                            break
-            except OSError:
-                continue
-    else:
-        try:
-            ps_proc = subprocess.Popen(
-                ["ps", "-eo", "pid=,ppid="],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            ps_pid = ps_proc.pid
-            out, _ = ps_proc.communicate(timeout=5)
-            for ln in out.splitlines():
-                parts = ln.split()
-                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                    pid_v, ppid_v = int(parts[0]), int(parts[1])
-                    if pid_v != ps_pid:
-                        children.setdefault(ppid_v, []).append(pid_v)
-        except Exception:
-            pass
+
+_SUPERVISOR_SCRIPT = r"""
+import ctypes, json, os, signal, subprocess, sys, time
+
+spec = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+
+# On Linux, PR_SET_CHILD_SUBREAPER must succeed; never swallow failure.
+if sys.platform.startswith("linux"):
+    libc = ctypes.CDLL(None)
+    libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    libc.prctl.restype = ctypes.c_int
+    rc_prctl = libc.prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER = 36
+    if rc_prctl != 0:
+        sys.exit(2)
+
+_darwin_lib = None
+if sys.platform == "darwin":
+    _darwin_lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    _darwin_lib.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+    _darwin_lib.proc_listpids.restype = ctypes.c_int
+
+
+def _direct_children(parent_pid):
     found = set()
-    stack = list(root_pids)
-    while stack:
-        cur = stack.pop()
-        for ch in children.get(cur, ()):
-            if ch not in found and ch != os.getpid():
-                found.add(ch)
-                stack.append(ch)
+    if sys.platform.startswith("linux") and os.path.isdir("/proc"):
+        task_dir = f"/proc/{parent_pid}/task"
+        try:
+            for tid in os.listdir(task_dir):
+                try:
+                    with open(f"{task_dir}/{tid}/children", "r", encoding="ascii", errors="ignore") as fh:
+                        for tok in fh.read().split():
+                            if tok.isdigit():
+                                found.add(int(tok))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        try:
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                pid = int(name)
+                if pid == parent_pid or pid in found:
+                    continue
+                try:
+                    with open(f"/proc/{pid}/status", "r", encoding="ascii", errors="ignore") as fh:
+                        for ln in fh:
+                            if ln.startswith("PPid:"):
+                                if int(ln.split(":", 1)[1].strip()) == parent_pid:
+                                    found.add(pid)
+                                break
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    elif _darwin_lib is not None:
+        buf_len = 256
+        while True:
+            buf = (ctypes.c_int * buf_len)()
+            nbytes = _darwin_lib.proc_listpids(6, parent_pid, buf, ctypes.sizeof(buf))  # PROC_PPID_ONLY = 6
+            if nbytes <= 0:
+                break
+            count = nbytes // ctypes.sizeof(ctypes.c_int)
+            if count < buf_len or buf_len >= 65536:
+                for i in range(count):
+                    if buf[i] > 0 and buf[i] != parent_pid:
+                        found.add(int(buf[i]))
+                break
+            buf_len *= 2
+    found.discard(os.getpid())
     return found
 
-def _reap_nonblocking():
-    while True:
-        try:
-            pid, _ = os.waitpid(-1, os.WNOHANG)
-            if pid <= 0:
-                break
-        except ChildProcessError:
-            break
-        except OSError:
-            break
 
-def _kill_all_descendants(child_pid):
+def _darwin_tree_descendants(root_pid):
+    desc = set()
+    stack = [root_pid]
+    while stack:
+        cur = stack.pop()
+        for ch in _direct_children(cur):
+            if ch not in desc and ch != os.getpid():
+                desc.add(ch)
+                stack.append(ch)
+    return desc
+
+
+def _kill_pid_and_pgrp(pid, my_pgrp):
+    try:
+        pgrp = os.getpgid(pid)
+        if pgrp > 0 and pgrp != my_pgrp:
+            os.killpg(pgrp, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _cleanup_until_echild(child_pid, deadline_secs):
     my_pid = os.getpid()
-    for _ in range(25):
-        # 1) Enumerate descendants BEFORE killing child_pid so non-subreaper OSes
-        #    cannot reparent grandchildren to pid 1 before we discover them.
-        desc = _list_descendants([my_pid, child_pid])
-        # 2) Freeze parent and descendants so none can fork while we kill.
-        for pid in (child_pid, *desc):
-            try:
-                os.killpg(pid, signal.SIGSTOP)
-            except OSError:
-                pass
-            try:
-                os.kill(pid, signal.SIGSTOP)
-            except OSError:
-                pass
-        desc |= _list_descendants([my_pid, child_pid, *desc])
-        # 3) Kill all descendants (both their pgrp and pid) BEFORE child_pid.
-        for dpid in desc:
-            try:
-                os.killpg(dpid, signal.SIGKILL)
-            except OSError:
-                pass
-            try:
-                os.kill(dpid, signal.SIGKILL)
-            except OSError:
-                pass
+    my_pgrp = os.getpgrp()
+    deadline = time.monotonic() + float(deadline_secs)
+
+    # On non-subreaper macOS, snapshot descendants before killing child_pid so setsid
+    # grandchildren are not reparented away before we signal them.
+    if _darwin_lib is not None:
+        for dpid in _darwin_tree_descendants(child_pid):
+            _kill_pid_and_pgrp(dpid, my_pgrp)
+    # child_pid was started with start_new_session=True, so its pgrp equals child_pid
+    # even after child_pid itself has exited and been reaped.
+    if child_pid > 0 and child_pid != my_pgrp:
         try:
             os.killpg(child_pid, signal.SIGKILL)
         except OSError:
             pass
-        try:
-            os.kill(child_pid, signal.SIGKILL)
-        except OSError:
-            pass
-        _reap_nonblocking()
-        if not desc:
-            break
-        time.sleep(0.02)
+    _kill_pid_and_pgrp(child_pid, my_pgrp)
 
-def _preexec_child():
-    os.setsid()
-    cap = int(spec["max_output_bytes"])
-    try:
-        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
-        if hard == resource.RLIM_INFINITY or hard > cap:
-            resource.setrlimit(resource.RLIMIT_FSIZE, (cap, cap if hard == resource.RLIM_INFINITY else min(cap, hard)))
-    except Exception:
-        pass
+    while True:
+        children = _direct_children(my_pid)
+        for cpid in children:
+            if _darwin_lib is not None:
+                for dpid in _darwin_tree_descendants(cpid):
+                    _kill_pid_and_pgrp(dpid, my_pgrp)
+            _kill_pid_and_pgrp(cpid, my_pgrp)
+
+        reaped_any = False
+        while True:
+            try:
+                wpid, _ = os.waitpid(-1, os.WNOHANG)
+                if wpid == 0:
+                    break
+                reaped_any = True
+            except ChildProcessError:
+                return True
+            except OSError:
+                break
+
+        if time.monotonic() >= deadline:
+            return False
+        if not children and not reaped_any:
+            time.sleep(0.002)
+
 
 start_ns = time.monotonic_ns()
 timed_out = False
 returncode = -1
-cleaned = False
-out_fd = os.open(spec["stdout_path"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-err_fd = os.open(spec["stderr_path"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+cleanup_confirmed = False
 proc = None
 try:
     proc = subprocess.Popen(
@@ -198,36 +249,34 @@ try:
         cwd=spec["cwd"],
         env=spec["env"],
         stdin=subprocess.DEVNULL,
-        stdout=out_fd,
-        stderr=err_fd,
-        preexec_fn=_preexec_child,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
     )
-    os.close(out_fd)
-    os.close(err_fd)
-    out_fd = err_fd = -1
     try:
         returncode = int(proc.wait(timeout=float(spec["timeout_secs"])))
     except subprocess.TimeoutExpired:
         timed_out = True
-    _kill_all_descendants(proc.pid)
-    try:
-        proc.wait(timeout=5)
-    except Exception:
-        pass
-    cleaned = True
+        returncode = -1
+    cleanup_confirmed = _cleanup_until_echild(proc.pid, float(spec["cleanup_deadline_secs"]))
 finally:
-    if out_fd >= 0:
-        os.close(out_fd)
-    if err_fd >= 0:
-        os.close(err_fd)
-    if proc is not None and not cleaned:
-        _kill_all_descendants(proc.pid)
+    if proc is not None and not cleanup_confirmed:
+        cleanup_confirmed = _cleanup_until_echild(proc.pid, 0.2)
 
-elapsed_ms = (time.monotonic_ns() - start_ns) // 1_000_000
-result_path.write_text(
-    json.dumps({"timed_out": timed_out, "returncode": returncode, "duration_ms": int(elapsed_ms)}),
-    encoding="utf-8",
+elapsed_ms = max(0, int((time.monotonic_ns() - start_ns) // 1_000_000))
+line = json.dumps(
+    {
+        "timed_out": bool(timed_out),
+        "returncode": int(returncode),
+        "duration_ms": int(elapsed_ms),
+        "cleanup_confirmed": bool(cleanup_confirmed),
+    },
+    sort_keys=True,
+    separators=(",", ":"),
 )
+sys.stdout.write(line + "\n")
+sys.stdout.flush()
 """
 
 
@@ -237,6 +286,27 @@ class GraderError(Exception):
 
 class GraderTimeoutError(GraderError):
     """Raised when a grading command exceeds timeout_secs (infra_failure, plan2:D-44)."""
+
+
+class GraderCleanupError(GraderError):
+    """Raised when supervisor exit, output, or ECHILD cleanup cannot be confirmed."""
+
+
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _strict_json_loads(text: str) -> Any:
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_json_pairs,
+        parse_constant=lambda tok: (_ for _ in ()).throw(ValueError(f"bad JSON constant: {tok}")),
+    )
 
 
 def validate_answer_file(raw: bytes) -> list[str]:
@@ -336,6 +406,88 @@ class GradeOutcome:
     passed: bool
     returncode: int
     duration_ms: int
+    rejected_reason: str = ""
+    skipped_entries: int = 0
+
+
+def _rmtree_iterative(root: Path) -> None:
+    """Remove any file, symlink, or arbitrarily deep directory tree using O(1) fds and zero recursion."""
+    try:
+        st = os.lstat(root)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        os.unlink(root)
+        return
+
+    try:
+        cur_fd = os.open(
+            os.fsencode(str(root)), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
+    except PermissionError:
+        os.chmod(root, 0o700)
+        cur_fd = os.open(
+            os.fsencode(str(root)), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
+
+    path_stack: list[str] = []
+    try:
+        while True:
+            try:
+                names = os.listdir(cur_fd)
+            except PermissionError:
+                os.fchmod(cur_fd, 0o700)
+                names = os.listdir(cur_fd)
+
+            descended = False
+            for name in names:
+                est = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+                if stat.S_ISDIR(est.st_mode):
+                    try:
+                        child_fd = os.open(
+                            name,
+                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=cur_fd,
+                        )
+                    except PermissionError:
+                        os.chmod(name, 0o700, dir_fd=cur_fd)
+                        child_fd = os.open(
+                            name,
+                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=cur_fd,
+                        )
+                    os.close(cur_fd)
+                    cur_fd = child_fd
+                    path_stack.append(name)
+                    descended = True
+                    break
+                try:
+                    os.unlink(name, dir_fd=cur_fd)
+                except PermissionError:
+                    os.fchmod(cur_fd, 0o700)
+                    os.unlink(name, dir_fd=cur_fd)
+
+            if descended:
+                continue
+
+            if not path_stack:
+                os.close(cur_fd)
+                cur_fd = -1
+                os.rmdir(root)
+                return
+
+            child_name = path_stack.pop()
+            parent_fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = parent_fd
+            try:
+                os.rmdir(child_name, dir_fd=cur_fd)
+            except PermissionError:
+                os.fchmod(cur_fd, 0o700)
+                os.rmdir(child_name, dir_fd=cur_fd)
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
 
 
 def _clean_grader_env(tmp_root: Path, extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -378,273 +530,529 @@ def _clean_grader_env(tmp_root: Path, extra_env: Mapping[str, str] | None = None
     return env
 
 
-def _safe_git_env() -> dict[str, str]:
-    return {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_ALLOW_PROTOCOL": "none",
-        "GIT_NO_LAZY_FETCH": "1",
-    }
-
-
-def _rewrite_symlink_target(
-    raw_target: str, *, orig_raw: Path, orig_resolved: Path, copy_resolved: Path
-) -> str:
-    """Rewrite absolute symlinks pointing inside worktree_dir into copy_resolved; never follow externals."""
-    if not os.path.isabs(raw_target):
-        return raw_target
-    norm_target = Path(os.path.normpath(raw_target))
-    for base in (orig_resolved, orig_raw):
-        base_norm = Path(os.path.normpath(str(base)))
-        try:
-            rel = norm_target.relative_to(base_norm)
-            return str(copy_resolved / rel)
-        except ValueError:
-            continue
-    # Points outside original worktree: preserve verbatim as non-followed symlink (never read/write).
-    return raw_target
-
-
-def _copy_worktree_safely(worktree_dir: Path, grade_dir: Path) -> None:
-    """Copy worktree_dir without following symlinks, rewriting internal absolute symlinks into copy."""
-    orig_raw = worktree_dir
-    orig_resolved = worktree_dir.resolve()
-    grade_dir.mkdir(parents=False, exist_ok=False)
-    copy_resolved = grade_dir.resolve()
-
-    def _walk(src_dir: Path, dst_dir: Path) -> None:
-        with os.scandir(src_dir) as it:
-            for entry in it:
-                src_path = Path(entry.path)
-                dst_path = dst_dir / entry.name
-                if entry.is_symlink():
-                    raw_target = os.readlink(src_path)
-                    new_target = _rewrite_symlink_target(
-                        raw_target,
-                        orig_raw=orig_raw,
-                        orig_resolved=orig_resolved,
-                        copy_resolved=copy_resolved,
-                    )
-                    os.symlink(new_target, dst_path)
-                elif entry.is_dir(follow_symlinks=False):
-                    dst_path.mkdir(parents=False, exist_ok=False)
-                    _walk(src_path, dst_path)
-                elif entry.is_file(follow_symlinks=False):
-                    st = entry.stat(follow_symlinks=False)
-                    in_fd = os.open(
-                        os.fsencode(str(src_path)),
-                        os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
-                    )
-                    try:
-                        with os.fdopen(in_fd, "rb") as src_f:
-                            in_fd = -1
-                            data = src_f.read()
-                    finally:
-                        if in_fd >= 0:
-                            os.close(in_fd)
-                    mode = stat.S_IMODE(st.st_mode) & 0o777
-                    out_fd = os.open(
-                        os.fsencode(str(dst_path)),
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                        mode or 0o600,
-                    )
-                    try:
-                        view = memoryview(data)
-                        while view:
-                            written = os.write(out_fd, view)
-                            if written <= 0:
-                                raise OSError("short write copying worktree file")
-                            view = view[written:]
-                    finally:
-                        os.close(out_fd)
-                    os.chmod(dst_path, mode or 0o600)
-
-    _walk(worktree_dir, grade_dir)
-
-
-def _reset_hidden_test_subdirs_to_base(
-    grade_dir: Path,
+def _collect_trusted_hidden_files(
     *,
+    hidden_test_file: Path | None,
     hidden_tests_dir: Path | None,
-    base_commit: str | None,
-) -> None:
-    """Restore every directory receiving hidden tests back to base_commit (removing planted files)."""
-    if hidden_tests_dir is None:
-        return
-    if hidden_tests_dir.is_symlink() or not hidden_tests_dir.is_dir():
-        raise GraderError(f"hidden_tests_dir missing or not a directory: {hidden_tests_dir}")
+) -> list[tuple[PurePosixPath, Path]]:
+    """Validate and collect trusted hidden test files iteratively; forbid dual forms, symlinks, and .git."""
+    if hidden_test_file is not None and hidden_tests_dir is not None:
+        raise GraderError("hidden_test_file and hidden_tests_dir cannot both be provided")
 
-    # Collect the exact non-root relative directories containing hidden test files (collapsed so
-    # an ancestor dir covers its descendants without touching sibling production code directories).
-    raw_dirs: set[Path] = set()
-    for entry in hidden_tests_dir.rglob("*"):
-        if entry.is_symlink():
-            raise GraderError(f"symlink forbidden inside hidden_tests_dir: {entry}")
-        if entry.is_file():
-            rel_parent = entry.parent.relative_to(hidden_tests_dir)
-            if rel_parent != Path("."):
-                raw_dirs.add(rel_parent)
-    if not raw_dirs:
-        return
-    collapsed_dirs: list[Path] = []
-    for rel_dir in sorted(raw_dirs, key=lambda p: (len(p.parts), p.as_posix())):
-        if not any(anc in rel_dir.parents for anc in collapsed_dirs):
-            collapsed_dirs.append(rel_dir)
-    top_subdirs = [d.as_posix() for d in collapsed_dirs]
-
-    git_present = (grade_dir / ".git").exists()
-    resolved_commit = base_commit
-    if resolved_commit is not None:
-        if type(resolved_commit) is not str or _HEX40_RE.fullmatch(resolved_commit) is None:
-            raise GraderError(f"invalid base_commit for hidden-test directory reset: {resolved_commit!r}")
-        if not git_present:
-            raise GraderError("base_commit provided but worktree_dir has no .git directory")
-    elif git_present:
-        head_res = subprocess.run(
-            ["git", "-C", str(grade_dir), "-c", "core.hooksPath=" + os.devnull, "rev-parse", "HEAD"],
-            env=_safe_git_env(),
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
-        if head_res.returncode == 0 and _HEX40_RE.fullmatch(head_res.stdout.strip()):
-            resolved_commit = head_res.stdout.strip()
-
-    for sub in top_subdirs:
-        target = grade_dir / sub
-        if target.is_symlink() or target.is_file():
-            target.unlink()
-        elif target.is_dir():
-            shutil.rmtree(target)
-        if resolved_commit is not None:
-            ls_res = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(grade_dir),
-                    "-c",
-                    "core.hooksPath=" + os.devnull,
-                    "-c",
-                    "core.fsmonitor=false",
-                    "ls-tree",
-                    "-z",
-                    resolved_commit,
-                    "--",
-                    sub,
-                ],
-                env=_safe_git_env(),
-                capture_output=True,
-                check=False,
-                timeout=30,
-            )
-            if ls_res.returncode != 0:
-                raise GraderError(f"failed to inspect base_commit {resolved_commit} for {sub!r}")
-            if ls_res.stdout.strip(b"\x00"):
-                co_res = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(grade_dir),
-                        "-c",
-                        "core.hooksPath=" + os.devnull,
-                        "-c",
-                        "core.fsmonitor=false",
-                        "checkout",
-                        resolved_commit,
-                        "--",
-                        sub,
-                    ],
-                    env=_safe_git_env(),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=60,
-                )
-                if co_res.returncode != 0:
-                    raise GraderError(
-                        f"failed to restore hidden-test directory {sub!r} to {resolved_commit}: {co_res.stderr.strip()}"
-                    )
-
-
-def _safe_overlay_file(src: Path, dst: Path) -> None:
-    if src.is_symlink() or not src.is_file():
-        raise GraderError(f"hidden test source is not a regular file: {src}")
-    if dst.is_symlink() or dst.is_file():
-        dst.unlink()
-    elif dst.is_dir():
-        shutil.rmtree(dst)
-    data = src.read_bytes()
-    fd = os.open(
-        os.fsencode(str(dst)),
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-        0o600,
-    )
-    try:
-        view = memoryview(data)
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                raise OSError("short write copying hidden test")
-            view = view[written:]
-    finally:
-        os.close(fd)
-
-
-def _safe_overlay_dir(src_dir: Path, dst_dir: Path) -> None:
-    if src_dir.is_symlink() or not src_dir.is_dir():
-        raise GraderError(f"hidden tests directory is not a real directory: {src_dir}")
-    if dst_dir.is_symlink() or dst_dir.is_file():
-        dst_dir.unlink()
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    for entry in src_dir.iterdir():
-        if entry.is_symlink():
-            raise GraderError(f"symlink forbidden inside hidden_tests_dir: {entry}")
-        target = dst_dir / entry.name
-        if entry.is_dir():
-            _safe_overlay_dir(entry, target)
-        elif entry.is_file():
-            _safe_overlay_file(entry, target)
-
-
-def _copy_hidden_tests(
-    dest_dir: Path,
-    *,
-    hidden_test_file: Path | None = None,
-    hidden_tests_dir: Path | None = None,
-) -> None:
+    collected: list[tuple[PurePosixPath, Path]] = []
     if hidden_test_file is not None:
-        if hidden_test_file.is_symlink() or not hidden_test_file.is_file():
-            raise GraderError(f"hidden_test_file missing or not regular: {hidden_test_file}")
-        _safe_overlay_file(hidden_test_file, dest_dir / hidden_test_file.name)
+        try:
+            st = os.lstat(hidden_test_file)
+        except OSError as exc:
+            raise GraderError(f"hidden_test_file unreadable: {hidden_test_file}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise GraderError(f"hidden_test_file must be a regular non-symlink file: {hidden_test_file}")
+        if hidden_test_file.name == ".git":
+            raise GraderError("hidden test path may not target '.git'")
+        collected.append((PurePosixPath(hidden_test_file.name), hidden_test_file))
+        return collected
+
     if hidden_tests_dir is not None:
-        if hidden_tests_dir.is_symlink() or not hidden_tests_dir.is_dir():
-            raise GraderError(f"hidden_tests_dir missing or not a directory: {hidden_tests_dir}")
-        for entry in hidden_tests_dir.iterdir():
-            if entry.is_symlink():
-                raise GraderError(f"symlink forbidden inside hidden_tests_dir: {entry}")
-            target = dest_dir / entry.name
-            if entry.is_dir():
-                _safe_overlay_dir(entry, target)
-            elif entry.is_file():
-                _safe_overlay_file(entry, target)
+        try:
+            st_root = os.lstat(hidden_tests_dir)
+        except OSError as exc:
+            raise GraderError(f"hidden_tests_dir unreadable: {hidden_tests_dir}: {exc}") from exc
+        if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+            raise GraderError(
+                f"hidden_tests_dir must be a real non-symlink directory: {hidden_tests_dir}"
+            )
+        stack: list[tuple[Path, PurePosixPath]] = [(hidden_tests_dir, PurePosixPath("."))]
+        while stack:
+            cur_dir, rel_dir = stack.pop()
+            try:
+                entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
+            except OSError as exc:
+                raise GraderError(f"cannot scan hidden_tests_dir {cur_dir}: {exc}") from exc
+            for entry in entries:
+                name = entry.name
+                rel = PurePosixPath(name) if rel_dir == PurePosixPath(".") else rel_dir / name
+                if rel.parts[0] == ".git":
+                    raise GraderError(f"hidden test path may not target '.git': {rel.as_posix()!r}")
+                entry_path = Path(entry.path)
+                est = os.lstat(entry_path)
+                if stat.S_ISLNK(est.st_mode):
+                    raise GraderError(f"symlink forbidden inside hidden_tests_dir: {entry_path}")
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append((entry_path, rel))
+                elif stat.S_ISREG(est.st_mode):
+                    collected.append((rel, entry_path))
+                else:
+                    raise GraderError(f"non-regular file forbidden inside hidden_tests_dir: {entry_path}")
+    collected.sort(key=lambda item: item[0].as_posix())
+    return collected
+
+
+def _compute_protected_sets(
+    hidden_files: Sequence[tuple[PurePosixPath, Path]],
+) -> tuple[set[PurePosixPath], set[PurePosixPath]]:
+    """Return (P, ancestors_to_P) where P is the set of non-root hidden-test parent dirs."""
+    protected_dirs: set[PurePosixPath] = set()
+    for rel_path, _ in hidden_files:
+        parent = rel_path.parent
+        if parent != PurePosixPath("."):
+            protected_dirs.add(parent)
+    ancestors_to_p: set[PurePosixPath] = set()
+    for p_dir in protected_dirs:
+        cur = p_dir.parent
+        while cur != PurePosixPath("."):
+            if cur not in protected_dirs:
+                ancestors_to_p.add(cur)
+            cur = cur.parent
+    return protected_dirs, ancestors_to_p
+
+
+def _prepare_protected_dirs_in_baseline(
+    grade_dir: Path,
+    protected_dirs: set[PurePosixPath],
+    ancestors_to_p: set[PurePosixPath],
+) -> None:
+    """Ensure every dir in P and its ancestor chain is a real directory in baseline work/."""
+    all_needed = sorted(
+        protected_dirs | ancestors_to_p,
+        key=lambda p: (len(p.parts), p.as_posix()),
+    )
+    for rel_dir in all_needed:
+        target = grade_dir / rel_dir
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            os.mkdir(target, 0o755)
+        else:
+            if not stat.S_ISDIR(st.st_mode):
+                raise GraderError(
+                    f"baseline contains non-directory at protected hidden-test path: {rel_dir.as_posix()!r}"
+                )
+
+
+def _clear_unprotected_baseline(
+    grade_dir: Path,
+    protected_dirs: set[PurePosixPath],
+    ancestors_to_p: set[PurePosixPath],
+) -> None:
+    """Delete everything in work/ except .git, P (and its contents), and ancestor dir shells."""
+    queue: list[PurePosixPath] = [PurePosixPath(".")]
+    while queue:
+        rel_dir = queue.pop()
+        cur_dir = grade_dir if rel_dir == PurePosixPath(".") else grade_dir / rel_dir
+        for entry in list(os.scandir(cur_dir)):
+            name = entry.name
+            rel = PurePosixPath(name) if rel_dir == PurePosixPath(".") else rel_dir / name
+            if rel_dir == PurePosixPath(".") and name == ".git":
+                continue
+            if rel in protected_dirs:
+                continue
+            if rel in ancestors_to_p:
+                queue.append(rel)
+                continue
+            _rmtree_iterative(cur_dir / name)
+
+
+def _resolve_in_tree_symlink_target(
+    raw_target: str,
+    *,
+    rel_parent: PurePosixPath,
+    orig_raw_norm: str,
+    orig_real_norm: str,
+) -> str | None:
+    """Compute a normalized relative symlink target strictly inside the grading tree, or None if escaping."""
+    if not raw_target or "\x00" in raw_target:
+        return None
+    if os.path.isabs(raw_target):
+        norm_target = os.path.normpath(raw_target)
+        rel_from_root: str | None = None
+        for base_norm in (orig_raw_norm, orig_real_norm):
+            if norm_target == base_norm:
+                rel_from_root = "."
+                break
+            prefix = base_norm if base_norm.endswith("/") else base_norm + "/"
+            if norm_target.startswith(prefix):
+                candidate = os.path.relpath(norm_target, base_norm)
+                if candidate != ".." and not candidate.startswith("../"):
+                    rel_from_root = candidate
+                    break
+        if rel_from_root is None:
+            return None
+    else:
+        parent_str = "" if rel_parent == PurePosixPath(".") else rel_parent.as_posix()
+        joined = os.path.normpath(os.path.join(parent_str, raw_target))
+        if joined == ".." or joined.startswith("../") or os.path.isabs(joined):
+            return None
+        rel_from_root = joined
+    start_dir = "." if rel_parent == PurePosixPath(".") else rel_parent.as_posix()
+    return os.path.relpath(rel_from_root, start_dir)
+
+
+def _copy_submission_into_work(
+    *,
+    worktree_dir: Path,
+    grade_dir: Path,
+    protected_dirs: set[PurePosixPath],
+    ancestors_to_p: set[PurePosixPath],
+    max_copy_bytes: int,
+    max_copy_entries: int,
+) -> tuple[str, int]:
+    """Iteratively copy submission files into work/ via O(1) dir_fd cursor.
+
+    Returns ``(rejected_reason, skipped_entries)`` where ``rejected_reason`` is
+    ``""``, ``"submission_not_a_directory"``, or ``"submission_too_large"``.
+    Raises ``GraderError`` only on destination write/system failures.
+    """
+    try:
+        wt_st = os.lstat(worktree_dir)
+    except OSError:
+        return "submission_not_a_directory", 0
+    if not stat.S_ISDIR(wt_st.st_mode):
+        return "submission_not_a_directory", 0
+
+    orig_raw_norm = os.path.normpath(os.path.abspath(str(worktree_dir)))
+    orig_real_norm = os.path.normpath(str(worktree_dir.resolve()))
+
+    try:
+        src_fd = os.open(
+            os.fsencode(str(worktree_dir)),
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+        )
+    except OSError:
+        return "submission_not_a_directory", 0
+
+    dst_fd = -1
+    total_bytes = 0
+    total_entries = 0
+    skipped_entries = 0
+    try:
+        try:
+            dst_fd = os.open(
+                os.fsencode(str(grade_dir)),
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            )
+        except OSError as exc:
+            raise GraderError(f"cannot open grading work directory: {exc}") from exc
+
+        try:
+            root_names = list(reversed(sorted(os.listdir(src_fd))))
+        except OSError:
+            return "", 1
+
+        # Stack of (rel_dir, pending_entry_names) corresponding to current (src_fd, dst_fd).
+        frames: list[tuple[PurePosixPath, list[str]]] = [(PurePosixPath("."), root_names)]
+
+        while frames:
+            rel_dir, pending = frames[-1]
+            if not pending:
+                frames.pop()
+                if frames:
+                    try:
+                        parent_src = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=src_fd)
+                    except OSError as exc:
+                        raise GraderError(f"failed stepping up submission directory: {exc}") from exc
+                    os.close(src_fd)
+                    src_fd = parent_src
+                    try:
+                        parent_dst = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=dst_fd)
+                    except OSError as exc:
+                        raise GraderError(f"failed stepping up grading directory: {exc}") from exc
+                    os.close(dst_fd)
+                    dst_fd = parent_dst
+                continue
+
+            name = pending.pop()
+            rel = PurePosixPath(name) if rel_dir == PurePosixPath(".") else rel_dir / name
+
+            # Never copy or descend into submission root .git (dir, file, or symlink).
+            if rel_dir == PurePosixPath(".") and name == ".git":
+                continue
+            # Never copy or descend into protected hidden-test parent directories.
+            if rel in protected_dirs:
+                continue
+
+            try:
+                st = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+            except OSError:
+                skipped_entries += 1
+                continue
+
+            mode = st.st_mode
+
+            # Ancestor path leading to a protected dir: reuse real dir, ignore non-dir.
+            if rel in ancestors_to_p:
+                if not stat.S_ISDIR(mode):
+                    continue
+                total_entries += 1
+                if total_entries > max_copy_entries:
+                    return "submission_too_large", skipped_entries
+                child_src = -1
+                try:
+                    child_src = os.open(
+                        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=src_fd
+                    )
+                    child_names = list(reversed(sorted(os.listdir(child_src))))
+                except OSError:
+                    if child_src >= 0:
+                        os.close(child_src)
+                    skipped_entries += 1
+                    continue
+                try:
+                    child_dst = os.open(
+                        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dst_fd
+                    )
+                except OSError as exc:
+                    os.close(child_src)
+                    raise GraderError(f"cannot open protected ancestor dir {rel}: {exc}") from exc
+                os.close(src_fd)
+                os.close(dst_fd)
+                src_fd = child_src
+                dst_fd = child_dst
+                frames.append((rel, child_names))
+                continue
+
+            total_entries += 1
+            if total_entries > max_copy_entries:
+                return "submission_too_large", skipped_entries
+
+            if stat.S_ISDIR(mode):
+                child_src = -1
+                try:
+                    child_src = os.open(
+                        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=src_fd
+                    )
+                    child_names = list(reversed(sorted(os.listdir(child_src))))
+                except OSError:
+                    if child_src >= 0:
+                        os.close(child_src)
+                    skipped_entries += 1
+                    continue
+                try:
+                    os.mkdir(name, 0o755, dir_fd=dst_fd)
+                    os.chmod(name, 0o755, dir_fd=dst_fd)
+                    child_dst = os.open(
+                        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dst_fd
+                    )
+                except OSError as exc:
+                    os.close(child_src)
+                    raise GraderError(f"cannot create grading directory {rel}: {exc}") from exc
+                os.close(src_fd)
+                os.close(dst_fd)
+                src_fd = child_src
+                dst_fd = child_dst
+                frames.append((rel, child_names))
+            elif stat.S_ISREG(mode):
+                in_fd = -1
+                out_fd = -1
+                try:
+                    in_fd = os.open(
+                        name,
+                        os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+                        dir_fd=src_fd,
+                    )
+                    fst = os.fstat(in_fd)
+                except OSError:
+                    if in_fd >= 0:
+                        os.close(in_fd)
+                    skipped_entries += 1
+                    continue
+                if not stat.S_ISREG(fst.st_mode):
+                    os.close(in_fd)
+                    skipped_entries += 1
+                    continue
+
+                dst_mode = 0o755 if (stat.S_IMODE(fst.st_mode) & stat.S_IXUSR) else 0o644
+                try:
+                    out_fd = os.open(
+                        name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        dst_mode,
+                        dir_fd=dst_fd,
+                    )
+                except OSError as exc:
+                    os.close(in_fd)
+                    raise GraderError(f"cannot create grading file {rel}: {exc}") from exc
+
+                try:
+                    src_read_failed = False
+                    while True:
+                        try:
+                            chunk = os.read(in_fd, _COPY_CHUNK_BYTES)
+                        except OSError:
+                            src_read_failed = True
+                            break
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > max_copy_bytes:
+                            return "submission_too_large", skipped_entries
+                        view = memoryview(chunk)
+                        while view:
+                            try:
+                                written = os.write(out_fd, view)
+                            except OSError as exc:
+                                raise GraderError(f"failed writing grading file {rel}: {exc}") from exc
+                            if written <= 0:
+                                raise GraderError(f"short write copying grading file {rel}")
+                            view = view[written:]
+                    if src_read_failed:
+                        os.close(out_fd)
+                        out_fd = -1
+                        try:
+                            os.unlink(name, dir_fd=dst_fd)
+                        except OSError:
+                            pass
+                        skipped_entries += 1
+                        continue
+                    try:
+                        os.fchmod(out_fd, dst_mode)
+                    except OSError as exc:
+                        raise GraderError(f"failed setting mode on grading file {rel}: {exc}") from exc
+                finally:
+                    if in_fd >= 0:
+                        os.close(in_fd)
+                    if out_fd >= 0:
+                        os.close(out_fd)
+            elif stat.S_ISLNK(mode):
+                try:
+                    raw_target = os.readlink(name, dir_fd=src_fd)
+                except OSError:
+                    skipped_entries += 1
+                    continue
+                rel_target = _resolve_in_tree_symlink_target(
+                    raw_target,
+                    rel_parent=rel_dir,
+                    orig_raw_norm=orig_raw_norm,
+                    orig_real_norm=orig_real_norm,
+                )
+                if rel_target is None:
+                    skipped_entries += 1
+                    continue
+                try:
+                    os.symlink(rel_target, name, dir_fd=dst_fd)
+                except OSError as exc:
+                    raise GraderError(f"cannot create grading symlink {rel}: {exc}") from exc
+            else:
+                # FIFO, socket, device node, etc.
+                skipped_entries += 1
+    finally:
+        if src_fd >= 0:
+            os.close(src_fd)
+        if dst_fd >= 0:
+            os.close(dst_fd)
+
+    return "", skipped_entries
+
+
+def _overlay_hidden_files(
+    grade_dir: Path, hidden_files: Sequence[tuple[PurePosixPath, Path]]
+) -> None:
+    """Overlay every trusted hidden test file, removing any conflicting non-dir/target first."""
+    for rel_path, src_file in hidden_files:
+        cur = grade_dir
+        for part in rel_path.parts[:-1]:
+            cur = cur / part
+            try:
+                st = os.lstat(cur)
+            except FileNotFoundError:
+                os.mkdir(cur, 0o755)
+            else:
+                if not stat.S_ISDIR(st.st_mode):
+                    os.unlink(cur)
+                    os.mkdir(cur, 0o755)
+
+        dst = cur / rel_path.name
+        try:
+            st_dst = os.lstat(dst)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISDIR(st_dst.st_mode):
+                _rmtree_iterative(dst)
+            else:
+                os.unlink(dst)
+
+        in_fd = -1
+        out_fd = -1
+        try:
+            in_fd = os.open(
+                os.fsencode(str(src_file)),
+                os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+            )
+            fst = os.fstat(in_fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise GraderError(f"hidden test source is not a regular file: {src_file}")
+            dst_mode = 0o755 if (stat.S_IMODE(fst.st_mode) & stat.S_IXUSR) else 0o644
+            out_fd = os.open(
+                os.fsencode(str(dst)),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                dst_mode,
+            )
+            while True:
+                chunk = os.read(in_fd, _COPY_CHUNK_BYTES)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(out_fd, view)
+                    if written <= 0:
+                        raise GraderError(f"short write overlaying hidden test {rel_path}")
+                    view = view[written:]
+            os.fchmod(out_fd, dst_mode)
+        except OSError as exc:
+            raise GraderError(f"failed overlaying hidden test {rel_path}: {exc}") from exc
+        finally:
+            if in_fd >= 0:
+                os.close(in_fd)
+            if out_fd >= 0:
+                os.close(out_fd)
+
+
+def _parse_supervisor_result(returncode: int, stdout_bytes: bytes) -> dict[str, Any]:
+    """Validate supervisor exit code and single-line JSON pipe output strictly."""
+    if returncode != 0:
+        raise GraderCleanupError(f"grader supervisor exited non-zero (rc={returncode})")
+    if not stdout_bytes or b"\r" in stdout_bytes:
+        raise GraderCleanupError("grader supervisor produced empty or CR-containing output")
+    raw_lines = stdout_bytes.split(b"\n")
+    if len(raw_lines) == 1 and raw_lines[0]:
+        line_bytes = raw_lines[0]
+    elif len(raw_lines) == 2 and raw_lines[0] and raw_lines[1] == b"":
+        line_bytes = raw_lines[0]
+    else:
+        raise GraderCleanupError("grader supervisor output must be exactly one line")
+    try:
+        obj = _strict_json_loads(line_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise GraderCleanupError(f"grader supervisor output is not valid JSON: {exc}") from exc
+    if not isinstance(obj, dict) or set(obj) != _SUPERVISOR_RESULT_KEYS:
+        raise GraderCleanupError("grader supervisor output keys do not match expected schema")
+    if (
+        type(obj["timed_out"]) is not bool
+        or type(obj["returncode"]) is not int
+        or type(obj["duration_ms"]) is not int
+        or obj["duration_ms"] < 0
+        or type(obj["cleanup_confirmed"]) is not bool
+    ):
+        raise GraderCleanupError("grader supervisor output field types are invalid")
+    if not obj["cleanup_confirmed"]:
+        raise GraderCleanupError("grader supervisor did not confirm ECHILD descendant cleanup")
+    return obj
 
 
 def grade_worktree_copy(
     *,
+    repo_source: Path | str,
+    base_commit: str,
     worktree_dir: Path,
     test_command: str | Sequence[str],
     timeout_secs: float = 600.0,
     hidden_test_file: Path | None = None,
     hidden_tests_dir: Path | None = None,
-    base_commit: str | None = None,
     extra_env: Mapping[str, str] | None = None,
+    max_copy_bytes: int = DEFAULT_MAX_COPY_BYTES,
+    max_copy_entries: int = DEFAULT_MAX_COPY_ENTRIES,
 ) -> GradeOutcome:
-    """Copy worktree_dir safely, reset hidden-test dirs to base_commit, overlay hidden tests, and run grader."""
-    if not worktree_dir.is_dir():
-        raise GraderError(f"worktree_dir does not exist: {worktree_dir}")
+    """Build a fresh baseline work/ tree, safely overlay submission and hidden tests, and run grader."""
     if (
         not isinstance(timeout_secs, (int, float))
         or isinstance(timeout_secs, bool)
@@ -652,73 +1060,133 @@ def grade_worktree_copy(
         or timeout_secs <= 0
     ):
         raise ValueError("timeout_secs must be a finite positive number")
+    if type(max_copy_bytes) is not int or max_copy_bytes <= 0:
+        raise ValueError("max_copy_bytes must be a positive integer")
+    if type(max_copy_entries) is not int or max_copy_entries <= 0:
+        raise ValueError("max_copy_entries must be a positive integer")
     if isinstance(test_command, str):
         argv = shlex.split(test_command)
     else:
         argv = list(test_command)
-    if not argv:
+    if not argv or not all(type(arg) is str and bool(arg) for arg in argv):
         raise ValueError("test_command must be non-empty")
+    if type(base_commit) is not str or _HEX40_RE.fullmatch(base_commit) is None:
+        raise GraderError(f"invalid base_commit: {base_commit!r}")
 
-    with tempfile.TemporaryDirectory(prefix="rsia-grade-") as tmp:
-        tmp_root = Path(tmp)
+    sb = _load_sandbox()
+    try:
+        sb._resolve_sandbox_repo_uri(repo_source)
+    except sb.SandboxSetupError as exc:
+        raise GraderError(f"invalid repo_source: {exc}") from exc
+
+    hidden_files = _collect_trusted_hidden_files(
+        hidden_test_file=hidden_test_file,
+        hidden_tests_dir=hidden_tests_dir,
+    )
+    protected_dirs, ancestors_to_p = _compute_protected_sets(hidden_files)
+
+    tmp_root = Path(tempfile.mkdtemp(prefix="rsia-grade-"))
+    try:
+        # Build fresh baseline work/ from trusted (repo_source, base_commit) via shared helper.
         grade_dir = tmp_root / "work"
-        _copy_worktree_safely(worktree_dir, grade_dir)
-        _reset_hidden_test_subdirs_to_base(
-            grade_dir,
-            hidden_tests_dir=hidden_tests_dir,
-            base_commit=base_commit,
+        try:
+            sb.checkout_single_commit_worktree(repo_source, grade_dir, base_commit)
+        except sb.SandboxSetupError as exc:
+            raise GraderError(f"failed to build baseline grading tree: {exc}") from exc
+
+        # Ensure protected hidden-test parent dirs and their ancestors are real dirs in baseline.
+        _prepare_protected_dirs_in_baseline(grade_dir, protected_dirs, ancestors_to_p)
+
+        # Clear everything in work/ except .git, protected dirs (and contents), and ancestor dir shells.
+        _clear_unprotected_baseline(grade_dir, protected_dirs, ancestors_to_p)
+
+        # Iteratively copy submission files and regenerate in-tree relative symlinks.
+        rejected_reason, skipped_entries = _copy_submission_into_work(
+            worktree_dir=worktree_dir,
+            grade_dir=grade_dir,
+            protected_dirs=protected_dirs,
+            ancestors_to_p=ancestors_to_p,
+            max_copy_bytes=max_copy_bytes,
+            max_copy_entries=max_copy_entries,
         )
-        _copy_hidden_tests(
-            grade_dir,
-            hidden_test_file=hidden_test_file,
-            hidden_tests_dir=hidden_tests_dir,
-        )
+        if rejected_reason:
+            return GradeOutcome(
+                passed=False,
+                returncode=-1,
+                duration_ms=0,
+                rejected_reason=rejected_reason,
+                skipped_entries=skipped_entries,
+            )
+
+        # Overlay trusted hidden tests (removing conflicting targets, O_EXCL|O_NOFOLLOW).
+        _overlay_hidden_files(grade_dir, hidden_files)
 
         grader_env = _clean_grader_env(tmp_root, extra_env)
-        spec_path = tmp_root / "supervisor-spec.json"
-        result_path = tmp_root / "supervisor-result.json"
-        stdout_path = tmp_root / "grader.stdout"
-        stderr_path = tmp_root / "grader.stderr"
-        spec_path.write_text(
-            json.dumps(
-                {
-                    "argv": argv,
-                    "cwd": str(grade_dir),
-                    "env": grader_env,
-                    "timeout_secs": float(timeout_secs),
-                    "stdout_path": str(stdout_path),
-                    "stderr_path": str(stderr_path),
-                    "max_output_bytes": MAX_OUTPUT_FILE_BYTES,
-                }
-            ),
-            encoding="utf-8",
-        )
-        # Supervisor runs with bounded file outputs (no pipes!) and PR_SET_CHILD_SUBREAPER on Linux.
+        cleanup_deadline = float(SUPERVISOR_CLEANUP_DEADLINE_SECS)
+        outer_deadline = float(timeout_secs) + cleanup_deadline + float(_OUTER_GRACE_SECS)
+
+        spec_bytes = json.dumps(
+            {
+                "argv": argv,
+                "cwd": str(grade_dir),
+                "env": grader_env,
+                "timeout_secs": float(timeout_secs),
+                "cleanup_deadline_secs": cleanup_deadline,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+        # Launch isolated supervisor (python -I -B -c), spec via stdin, single-line JSON via stdout pipe.
         sup_env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "PYTHONDONTWRITEBYTECODE": "1",
         }
-        try:
-            sup = subprocess.run(
-                [sys.executable, "-B", "-c", _SUPERVISOR_SCRIPT, str(spec_path), str(result_path)],
-                env=sup_env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-                timeout=float(timeout_secs) + 15.0,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise GraderTimeoutError(f"grader timed out after {timeout_secs}s") from exc
+        with subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", _SUPERVISOR_SCRIPT],
+            env=sup_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        ) as sup_proc:
+            try:
+                sup_stdout, _ = sup_proc.communicate(input=spec_bytes, timeout=outer_deadline)
+            except subprocess.TimeoutExpired as exc:
+                try:
+                    os.killpg(sup_proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    sup_proc.kill()
+                except OSError:
+                    pass
+                try:
+                    sup_proc.wait(timeout=5.0)
+                except Exception:
+                    pass
+                raise GraderCleanupError(
+                    f"grader supervisor exceeded outer deadline ({outer_deadline:.1f}s); descendants unconfirmed"
+                ) from exc
+            sup_rc = int(sup_proc.returncode)
 
-        if not result_path.is_file():
-            raise GraderError(f"grader supervisor exited without result (rc={sup.returncode})")
-        res = json.loads(result_path.read_text(encoding="utf-8"))
-        if res.get("timed_out"):
+        res = _parse_supervisor_result(sup_rc, sup_stdout)
+        if res["timed_out"]:
             raise GraderTimeoutError(f"grader timed out after {timeout_secs}s")
         rc = int(res["returncode"])
         return GradeOutcome(
             passed=(rc == 0),
             returncode=rc,
             duration_ms=int(res["duration_ms"]),
+            rejected_reason="",
+            skipped_entries=skipped_entries,
         )
+    finally:
+        # Iteratively delete the entire grading temp dir on every exit path.
+        try:
+            _rmtree_iterative(tmp_root)
+        except OSError as cleanup_exc:
+            raise GraderError(
+                f"failed to remove grader temp directory {tmp_root}: {cleanup_exc}"
+            ) from cleanup_exc
+        if tmp_root.exists() or tmp_root.is_symlink():
+            raise GraderError(f"grader temp directory still exists after cleanup: {tmp_root}")

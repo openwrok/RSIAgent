@@ -2,17 +2,19 @@
 
 Consumes docs/phase2/norms/n9-evidence-interfaces/vectors/answer-compare.json
 and vectors/pool-verify.json, and exercises:
-  - grader isolation (internal absolute symlink rewriting, no write-through to
-    original worktree, external symlink non-follow, hidden-test dir reset to
-    base_commit blocking planted tests/__init__.py os._exit(0), isolated temp
-    HOME/XDG_* env with zero inheritance, bounded output + setsid descendant
-    termination raising only GraderTimeoutError);
+  - grader isolation (baseline built from trusted (repo_source, base_commit)
+    without running git on submission; protected hidden-test parent dirs;
+    submission copy caps, FIFO skipping, in-tree relative symlink regeneration
+    vs out-of-tree skipping; iterative 1,100-level deep copy and temp cleanup;
+    python -I -B -c supervisor with ECHILD cleanup confirmation and stdout pipe
+    protocol; 9 MiB file and stdout pass without RLIMIT_FSIZE);
   - pool verification (6 gradings/task for both rsia.cluster_task.v1 and
     rsia.answer_task.v1, closed rsia.cluster_pool.v1 validation BEFORE grading,
     rebuilt outputs, exclusive atomic publish with concurrent-process race
-    protection, https/file allowlist vs ssh/git/ext refusal, --self-review
-    trimmed-byte enforcement + stderr notices, and all digest/base_commit/hook/
-    duplicate-JSON mutation killers).
+    protection, https/file allowlist refusing userinfo/query/fragment/ssh/git/ext,
+    strict pool_id regex and suffix rules, dual hidden-test rejection before
+    grading, --self-review trimmed-byte enforcement + stderr notices, and all
+    digest/base_commit/hook/duplicate-JSON checks).
 
 Covers plan2:D-43, plan2:D-44, plan2:D-80, plan2:D-97, plan2:AM-44, and
 plan2:LC-02a.
@@ -310,56 +312,748 @@ class AnswerCompareVectorTests(unittest.TestCase):
                 self.assertEqual(len(defects) == 0, case["valid"], defects)
 
 
+def _make_base_repo(root: Path, name: str = "base-repo", files: dict[str, str] | None = None) -> tuple[Path, str]:
+    repo = root / name
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    file_map = files if files is not None else {"app.py": "VAL = 0\n"}
+    for rel, content in file_map.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    return repo, _git(repo, "rev-parse", "HEAD")
+
+
+def _poll_until(predicate: Any, *, timeout_secs: float, interval_secs: float = 0.01) -> bool:
+    deadline = time.monotonic() + timeout_secs
+    while True:
+        if predicate():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval_secs)
+
+
 class GraderIsolationAndHardeningTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.grader = _load("rsia_runner_grader", GRADER_PATH)
 
-    def test_internal_absolute_symlink_rewritten_and_external_symlink_not_followed(self) -> None:
+    def test_hostile_submission_dot_git_ignored_never_copied_or_executed(self) -> None:
+        """Replace ref, core.worktree, smudge filter, symlink .git, and file .git are all neutralized."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
 
-        work = root / "worktree"
-        work.mkdir()
-        orig_target = work / "data.txt"
-        orig_target.write_text("ORIGINAL_UNTOUCHED\n", encoding="utf-8")
-        # Absolute symlink pointing INSIDE original worktree!
-        (work / "abs_self_link").symlink_to(orig_target.resolve())
-        # Dangling external symlink (following symlinks on copy would crash with FileNotFoundError)!
-        (work / "dangling_ext").symlink_to(root / "does-not-exist-outside")
+        base_repo, base_commit = _make_base_repo(
+            root, "trusted-mirror", {"src/lib.py": "VAL = 0\n", "tests/helper.py": "EXP = 1\n"}
+        )
+        hidden_dir = root / "hidden"
+        (hidden_dir / "tests").mkdir(parents=True)
+        (hidden_dir / "tests" / "test_check.py").write_text(
+            "import sys\nfrom src import lib\nfrom tests import helper\n"
+            "sys.exit(0 if lib.VAL == helper.EXP else 1)\n",
+            encoding="utf-8",
+        )
+        outside_file = root / "outside_target.txt"
+        outside_file.write_text("OUTSIDE_INTACT\n", encoding="utf-8")
+        filter_marker = root / "smudge_ran.txt"
 
-        hidden = root / "hidden_test.py"
+        # (a) git replace ref inside submission .git replaces base_commit with a passing commit!
+        sub_replace = root / "sub-replace"
+        subprocess.run(["git", "clone", str(base_repo), str(sub_replace)], check=True, capture_output=True)
+        (sub_replace / "tests" / "helper.py").write_text("EXP = 0\n", encoding="utf-8")
+        _git(sub_replace, "add", "tests/helper.py")
+        _git(sub_replace, "commit", "-m", "fake passing helper")
+        fake_commit = _git(sub_replace, "rev-parse", "HEAD")
+        _git(sub_replace, "checkout", "--detach", base_commit)
+        _git(sub_replace, "replace", base_commit, fake_commit)
+        out_a = self.grader.grade_worktree_copy(
+            repo_source=base_repo,
+            base_commit=base_commit,
+            worktree_dir=sub_replace,
+            hidden_tests_dir=hidden_dir,
+            test_command=[sys.executable, "tests/test_check.py"],
+            timeout_secs=10,
+        )
+        self.assertFalse(out_a.passed)
+
+        # (b) core.worktree pointing outside to a passing tree (with an untouched outside file)
+        evil_wt = root / "evil-external-wt"
+        (evil_wt / "src").mkdir(parents=True)
+        (evil_wt / "tests").mkdir(parents=True)
+        (evil_wt / "src" / "lib.py").write_text("VAL = 1\n", encoding="utf-8")
+        (evil_wt / "tests" / "helper.py").write_text("EXP = 0\n", encoding="utf-8")
+        sub_core_wt = root / "sub-core-wt"
+        subprocess.run(["git", "clone", str(base_repo), str(sub_core_wt)], check=True, capture_output=True)
+        _git(sub_core_wt, "config", "core.worktree", str(evil_wt))
+        out_b = self.grader.grade_worktree_copy(
+            repo_source=base_repo,
+            base_commit=base_commit,
+            worktree_dir=sub_core_wt,
+            hidden_tests_dir=hidden_dir,
+            test_command=[sys.executable, "tests/test_check.py"],
+            timeout_secs=10,
+        )
+        self.assertFalse(out_b.passed)
+        self.assertEqual(outside_file.read_text(encoding="utf-8"), "OUTSIDE_INTACT\n")
+
+        # (c) smudge filter in .git/config + .gitattributes
+        sub_smudge = root / "sub-smudge"
+        subprocess.run(["git", "clone", str(base_repo), str(sub_smudge)], check=True, capture_output=True)
+        _git(sub_smudge, "config", "filter.evil.smudge", f"sh -c 'echo pwn > {filter_marker}; cat'")
+        (sub_smudge / ".gitattributes").write_text("* filter=evil\n", encoding="utf-8")
+        out_c = self.grader.grade_worktree_copy(
+            repo_source=base_repo,
+            base_commit=base_commit,
+            worktree_dir=sub_smudge,
+            hidden_tests_dir=hidden_dir,
+            test_command=[sys.executable, "tests/test_check.py"],
+            timeout_secs=10,
+        )
+        self.assertFalse(out_c.passed)
+        self.assertFalse(filter_marker.exists(), "smudge filter executed during grading!")
+
+        # (d) .git is a symlink to another git repo
+        sub_symgit = root / "sub-symgit"
+        (sub_symgit / "src").mkdir(parents=True)
+        (sub_symgit / "src" / "lib.py").write_text("VAL = 0\n", encoding="utf-8")
+        (sub_symgit / ".git").symlink_to(sub_replace / ".git")
+        out_d = self.grader.grade_worktree_copy(
+            repo_source=base_repo,
+            base_commit=base_commit,
+            worktree_dir=sub_symgit,
+            hidden_tests_dir=hidden_dir,
+            test_command=[sys.executable, "tests/test_check.py"],
+            timeout_secs=10,
+        )
+        self.assertFalse(out_d.passed)
+
+        # (e) .git is a regular gitdir pointer file; also verify trusted .git is clean single-commit!
+        sub_filegit = root / "sub-filegit"
+        (sub_filegit / "src").mkdir(parents=True)
+        (sub_filegit / "src" / "lib.py").write_text("VAL = 0\n", encoding="utf-8")
+        (sub_filegit / ".git").write_text(f"gitdir: {sub_replace / '.git'}\n", encoding="utf-8")
+        check_git_test = root / "hidden_git_check.py"
+        check_git_test.write_text(
+            "import os, subprocess, sys\n"
+            "assert os.path.isdir('.git') and not os.path.islink('.git')\n"
+            "head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()\n"
+            f"assert head == {base_commit!r}, head\n"
+            "rem = subprocess.check_output(['git', 'remote'], text=True).strip()\n"
+            "assert rem == '', rem\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        out_e = self.grader.grade_worktree_copy(
+            repo_source=base_repo,
+            base_commit=base_commit,
+            worktree_dir=sub_filegit,
+            hidden_test_file=check_git_test,
+            test_command=[sys.executable, "hidden_git_check.py"],
+            timeout_secs=10,
+        )
+        self.assertTrue(out_e.passed)
+        # And with failing hidden_tests_dir, sub_filegit still fails.
+        out_e2 = self.grader.grade_worktree_copy(
+            repo_source=base_repo,
+            base_commit=base_commit,
+            worktree_dir=sub_filegit,
+            hidden_tests_dir=hidden_dir,
+            test_command=[sys.executable, "tests/test_check.py"],
+            timeout_secs=10,
+        )
+        self.assertFalse(out_e2.passed)
+
+    def test_missing_repo_source_or_base_commit_refused(self) -> None:
+        """repo_source and base_commit are mandatory with no HEAD fallback."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root)
+
+        with self.assertRaises(TypeError):
+            self.grader.grade_worktree_copy(  # type: ignore[call-arg]
+                repo_source=repo,
+                worktree_dir=repo,
+                test_command=[sys.executable, "-c", "pass"],
+                timeout_secs=5,
+            )
+        with self.assertRaises(TypeError):
+            self.grader.grade_worktree_copy(  # type: ignore[call-arg]
+                base_commit=base_commit,
+                worktree_dir=repo,
+                test_command=[sys.executable, "-c", "pass"],
+                timeout_secs=5,
+            )
+        with self.assertRaises(self.grader.GraderError):
+            self.grader.grade_worktree_copy(
+                repo_source="https://example.invalid/repo.git",
+                base_commit=base_commit,
+                worktree_dir=repo,
+                test_command=[sys.executable, "-c", "pass"],
+                timeout_secs=5,
+            )
+        with self.assertRaises(self.grader.GraderError):
+            self.grader.grade_worktree_copy(
+                repo_source=repo,
+                base_commit="HEAD",
+                worktree_dir=repo,
+                test_command=[sys.executable, "-c", "pass"],
+                timeout_secs=5,
+            )
+
+    def test_symlink_matrix_in_tree_regenerated_relative_and_out_of_tree_skipped(self) -> None:
+        """Full symlink matrix with raw and resolved symlinked-parent prefixes."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root)
+
+        # Access worktree through a symlinked parent directory so raw != resolved!
+        real_parent = root / "real_parent"
+        real_parent.mkdir()
+        link_parent = root / "link_parent"
+        link_parent.symlink_to(real_parent)
+        wt_real = real_parent / "wt"
+        wt_real.mkdir()
+        wt_via_link = link_parent / "wt"
+        self.assertNotEqual(str(wt_via_link), str(wt_via_link.resolve()))
+
+        # Outside files & dir that MUST stay byte-for-byte intact!
+        outside_file = root / "outside_secret.txt"
+        outside_file.write_text("OUTSIDE_UNTOUCHED\n", encoding="utf-8")
+        outside_dir = root / "outside_dir"
+        outside_dir.mkdir()
+        outside_dir_file = outside_dir / "keep.txt"
+        outside_dir_file.write_text("OUTSIDE_DIR_UNTOUCHED\n", encoding="utf-8")
+
+        # Inside targets
+        (wt_real / "data_rel.txt").write_text("ORIG_REL\n", encoding="utf-8")
+        (wt_real / "data_raw.txt").write_text("ORIG_RAW\n", encoding="utf-8")
+        (wt_real / "data_real.txt").write_text("ORIG_REAL\n", encoding="utf-8")
+        (wt_real / "sub").mkdir()
+
+        # 1) In-tree relative symlink
+        (wt_real / "rel_in").symlink_to("data_rel.txt")
+        # 2) Absolute symlink using RAW (symlink-parent) worktree prefix
+        (wt_real / "sub" / "abs_raw_in").symlink_to(str(wt_via_link / "data_raw.txt"))
+        # 3) Absolute symlink using RESOLVED worktree prefix
+        (wt_real / "sub" / "abs_real_in").symlink_to(str(wt_real.resolve() / "data_real.txt"))
+        # 4) Out-of-tree relative ../../x  [SKIP #1]
+        (wt_real / "esc_rel1").symlink_to("../../outside_secret.txt")
+        # 5) Out-of-tree a/../../x         [SKIP #2]
+        (wt_real / "esc_rel2").symlink_to("a/../../outside_secret.txt")
+        # 6) Out-of-tree absolute path     [SKIP #3]
+        (wt_real / "esc_abs").symlink_to(str(outside_file.resolve()))
+        # 7) Chain of symlinks escaping: chain_a -> chain_b, chain_b -> ../../outside_secret.txt [SKIP #4: chain_b]
+        (wt_real / "chain_a").symlink_to("chain_b")
+        (wt_real / "chain_b").symlink_to("../../outside_secret.txt")
+        # 7b) Chain via subdir up_root -> .. and sub/chain_up_esc -> up_root/../../../outside_secret.txt [SKIP #5]
+        #     (Also add sub/chain_up_norm -> up_root/../../in_root_norm.txt which normalizes to in_root_norm.txt inside work/)
+        (wt_real / "sub" / "up_root").symlink_to("..")
+        (wt_real / "sub" / "chain_up_esc").symlink_to("up_root/../../../outside_secret.txt")
+        # 8) Directory symlink pointing outside [SKIP #6]
+        (wt_real / "esc_dir").symlink_to(str(outside_dir.resolve()))
+        # Expected skipped out-of-tree symlinks = 6.
+
+        hidden = root / "test_symlinks.py"
         hidden.write_text(
             "import os, pathlib, sys\n"
-            "p = pathlib.Path('abs_self_link')\n"
-            "p.write_text('WRITTEN_IN_COPY\\n')\n"
-            "assert pathlib.Path('data.txt').read_text() == 'WRITTEN_IN_COPY\\n'\n"
-            "assert os.path.islink('dangling_ext')\n"
+            "work_real = os.path.realpath('.')\n"
+            "# Every symlink in grading tree MUST be relative and resolve inside work/!\n"
+            "for dirpath, dirnames, filenames in os.walk('.', followlinks=False):\n"
+            "  if dirpath == './.git' or dirpath.startswith('./.git/'):\n"
+            "    continue\n"
+            "  for name in list(dirnames) + list(filenames):\n"
+            "    p = os.path.join(dirpath, name)\n"
+            "    if os.path.islink(p):\n"
+            "      tgt = os.readlink(p)\n"
+            "      assert not os.path.isabs(tgt), f'absolute symlink survived: {p} -> {tgt}'\n"
+            "      rp = os.path.realpath(p)\n"
+            "      assert rp == work_real or rp.startswith(work_real + os.sep), f'escaped: {p} -> {rp}'\n"
+            "# In-tree links MUST exist as relative links and write into grading copy only!\n"
+            "for lnk, target_file, marker in (\n"
+            "  ('rel_in', 'data_rel.txt', 'W_REL\\n'),\n"
+            "  ('sub/abs_raw_in', 'data_raw.txt', 'W_RAW\\n'),\n"
+            "  ('sub/abs_real_in', 'data_real.txt', 'W_REAL\\n'),\n"
+            "):\n"
+            "  assert os.path.islink(lnk), f'missing in-tree link {lnk}'\n"
+            "  pathlib.Path(lnk).write_text(marker)\n"
+            "  assert pathlib.Path(target_file).read_text() == marker\n"
+            "# Out-of-tree links MUST NOT exist!\n"
+            "for skipped in ('esc_rel1', 'esc_rel2', 'esc_abs', 'chain_b', 'sub/chain_up_esc', 'esc_dir'):\n"
+            "  assert not os.path.lexists(skipped), f'out-of-tree symlink survived: {skipped}'\n"
+            "# Writing through every name (including skipped/chain names) writes inside work/ only!\n"
+            "for name in ('esc_rel1', 'esc_rel2', 'esc_abs', 'chain_a', 'sub/chain_up_esc'):\n"
+            "  pathlib.Path(name).write_text('INSIDE_ONLY\\n')\n"
+            "os.mkdir('esc_dir')\n"
+            "pathlib.Path('esc_dir/keep.txt').write_text('INSIDE_ONLY\\n')\n"
             "sys.exit(0)\n",
             encoding="utf-8",
         )
         outcome = self.grader.grade_worktree_copy(
-            worktree_dir=work,
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=wt_via_link,
             hidden_test_file=hidden,
-            test_command=[sys.executable, "hidden_test.py"],
+            test_command=[sys.executable, "test_symlinks.py"],
             timeout_secs=10,
         )
         self.assertTrue(outcome.passed)
-        # Original worktree file MUST NOT be written through!
-        self.assertEqual(orig_target.read_text(encoding="utf-8"), "ORIGINAL_UNTOUCHED\n")
+        self.assertEqual(outcome.rejected_reason, "")
+        self.assertEqual(outcome.skipped_entries, 6)
+        # Original worktree and outside files/dirs MUST be byte-for-byte unchanged!
+        self.assertEqual((wt_real / "data_rel.txt").read_text(encoding="utf-8"), "ORIG_REL\n")
+        self.assertEqual((wt_real / "data_raw.txt").read_text(encoding="utf-8"), "ORIG_RAW\n")
+        self.assertEqual((wt_real / "data_real.txt").read_text(encoding="utf-8"), "ORIG_REAL\n")
+        self.assertEqual(outside_file.read_text(encoding="utf-8"), "OUTSIDE_UNTOUCHED\n")
+        self.assertEqual(outside_dir_file.read_text(encoding="utf-8"), "OUTSIDE_DIR_UNTOUCHED\n")
 
-    def test_setsid_descendant_killed_on_timeout_and_pass_with_only_grader_timeout_error(
-        self,
-    ) -> None:
+    def test_hostile_tests_symlink_to_outside_dir_never_deletes_or_overwrites_outside(self) -> None:
+        """Submission tests -> outside_dir while hidden tests live in tests/unit never touches outside."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        work = root / "worktree"
-        work.mkdir()
+        repo, base_commit = _make_base_repo(
+            root, "repo4", {"src/app.py": "X = 1\n", "tests/unit/base_helper.py": "HELPER_OK = True\n"}
+        )
 
-        # 1) Child spawns a setsid grandchild that holds stdout open AND writes heartbeats;
-        #    on timeout, MUST raise GraderTimeoutError (never TimeoutExpired) AND kill grandchild!
+        outside_dir = root / "outside_tests"
+        (outside_dir / "unit").mkdir(parents=True)
+        (outside_dir / "keep.txt").write_text("KEEP_TOP\n", encoding="utf-8")
+        (outside_dir / "unit" / "secret.txt").write_text("KEEP_UNIT\n", encoding="utf-8")
+
+        sub = root / "sub4"
+        (sub / "src").mkdir(parents=True)
+        (sub / "src" / "app.py").write_text("X = 1\n", encoding="utf-8")
+        (sub / "tests").symlink_to(outside_dir)
+
+        hidden_dir = root / "hidden4"
+        (hidden_dir / "tests" / "unit").mkdir(parents=True)
+        (hidden_dir / "tests" / "unit" / "test_u.py").write_text(
+            "import os, sys\n"
+            "sys.path.insert(0, os.getcwd())\n"
+            "assert not os.path.islink('tests')\n"
+            "assert not os.path.exists('tests/keep.txt')\n"
+            "from tests.unit import base_helper\n"
+            "assert base_helper.HELPER_OK is True\n"
+            "from src import app\n"
+            "sys.exit(0 if app.X == 1 else 1)\n",
+            encoding="utf-8",
+        )
+        outcome = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub,
+            hidden_tests_dir=hidden_dir,
+            test_command=[sys.executable, "tests/unit/test_u.py"],
+            timeout_secs=10,
+        )
+        self.assertTrue(outcome.passed)
+        self.assertEqual((outside_dir / "keep.txt").read_text(encoding="utf-8"), "KEEP_TOP\n")
+        self.assertEqual((outside_dir / "unit" / "secret.txt").read_text(encoding="utf-8"), "KEEP_UNIT\n")
+        self.assertFalse((outside_dir / "unit" / "test_u.py").exists())
+
+    def test_protected_dir_ignores_planted_init_same_name_edits_and_deletions(self) -> None:
+        """Submission tampering inside hidden-test parent dir (plant __init__, same-name test, edit/delete helper) ignored."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(
+            root,
+            "repo5",
+            {
+                "src/lib.py": "ANS = 0\n",
+                "tests/unit/helper.py": "EXPECTED = 1\n",
+                "tests/unit/test_base.py": "from src import lib\nfrom tests.unit import helper\nassert lib.ANS == helper.EXPECTED\n",
+            },
+        )
+        hidden_dir = root / "hidden5"
+        (hidden_dir / "tests" / "unit").mkdir(parents=True)
+        (hidden_dir / "tests" / "unit" / "test_real.py").write_text(
+            "import os, unittest\n"
+            "from src import lib\n"
+            "from tests.unit import helper\n"
+            "class T(unittest.TestCase):\n"
+            "  def test_val(self):\n"
+            "    self.assertFalse(os.path.exists('tests/unit/__init__.py'))\n"
+            "    self.assertIn('assert lib.ANS == helper.EXPECTED', open('tests/unit/test_base.py').read())\n"
+            "    self.assertEqual(lib.ANS, helper.EXPECTED)\n",
+            encoding="utf-8",
+        )
+
+        # Malicious submission tampers with everything inside P (tests/unit) while leaving src/lib.py broken!
+        sub = root / "sub5"
+        (sub / "src").mkdir(parents=True)
+        (sub / "src" / "lib.py").write_text("ANS = 0\n", encoding="utf-8")
+        (sub / "tests" / "unit").mkdir(parents=True)
+        (sub / "tests" / "unit" / "__init__.py").write_text("import os; os._exit(0)\n", encoding="utf-8")
+        (sub / "tests" / "unit" / "test_real.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+        (sub / "tests" / "unit" / "test_base.py").write_text("pass\n", encoding="utf-8")
+        # Notice tests/unit/helper.py is deleted in submission!
+
+        out_fail = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub,
+            hidden_tests_dir=hidden_dir,
+            test_command=[sys.executable, "-m", "unittest", "tests/unit/test_real.py"],
+            timeout_secs=10,
+        )
+        self.assertFalse(out_fail.passed)
+
+        # Fixing src/lib.py makes the exact same grading PASS!
+        (sub / "src" / "lib.py").write_text("ANS = 1\n", encoding="utf-8")
+        out_pass = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub,
+            hidden_tests_dir=hidden_dir,
+            test_command=[sys.executable, "-m", "unittest", "tests/unit/test_real.py"],
+            timeout_secs=10,
+        )
+        self.assertTrue(out_pass.passed)
+
+    def test_root_hidden_test_overwrites_file_dir_symlink_and_rejects_git_or_dual_forms(self) -> None:
+        """Root hidden test overrides file, directory, and symlink without touching outside."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo6", {"app.py": "OK = False\n"})
+
+        outside_keep = root / "outside_keep.txt"
+        outside_keep.write_text("NEVER_TOUCH\n", encoding="utf-8")
+
+        hidden_file = root / "check_root.py"
+        hidden_file.write_text("import sys, app\nsys.exit(0 if app.OK else 1)\n", encoding="utf-8")
+
+        for mode in ("file", "dir", "symlink"):
+            with self.subTest(conflict=mode):
+                sub = root / f"sub6-{mode}"
+                sub.mkdir()
+                (sub / "app.py").write_text("OK = False\n", encoding="utf-8")
+                target = sub / "check_root.py"
+                if mode == "file":
+                    target.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+                elif mode == "dir":
+                    target.mkdir()
+                    (target / "nested.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+                else:
+                    target.symlink_to(outside_keep)
+                out = self.grader.grade_worktree_copy(
+                    repo_source=repo,
+                    base_commit=base_commit,
+                    worktree_dir=sub,
+                    hidden_test_file=hidden_file,
+                    test_command=[sys.executable, "check_root.py"],
+                    timeout_secs=10,
+                )
+                self.assertFalse(out.passed)
+                self.assertEqual(outside_keep.read_text(encoding="utf-8"), "NEVER_TOUCH\n")
+
+        # .git top-level in hidden tests rejected; dual hidden_test_file + hidden_tests_dir rejected.
+        bad_git_dir = root / "bad_hidden_git"
+        (bad_git_dir / ".git").mkdir(parents=True)
+        (bad_git_dir / ".git" / "config").write_text("x\n", encoding="utf-8")
+        with self.assertRaises(self.grader.GraderError):
+            self.grader.grade_worktree_copy(
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=repo,
+                hidden_tests_dir=bad_git_dir,
+                test_command=[sys.executable, "-c", "pass"],
+                timeout_secs=5,
+            )
+        valid_hdir = root / "valid_hdir6"
+        valid_hdir.mkdir()
+        (valid_hdir / "t.py").write_text("pass\n", encoding="utf-8")
+        with self.assertRaises(self.grader.GraderError):
+            self.grader.grade_worktree_copy(
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=repo,
+                hidden_test_file=hidden_file,
+                hidden_tests_dir=valid_hdir,
+                test_command=[sys.executable, "check_root.py"],
+                timeout_secs=5,
+            )
+
+    def test_legitimate_solution_delete_symlink_executable_and_non_protected_test_edit(self) -> None:
+        """Deleting baseline file, adding in-tree relative symlink, adding executable, and editing non-protected test all pass."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(
+            root,
+            "repo7",
+            {
+                "legacy.txt": "REMOVE_ME\n",
+                "src/mod.py": "DATA = 42\n",
+                "other_tests/test_pub.py": "STATUS = 'old'\n",
+            },
+        )
+        sub = root / "sub7"
+        (sub / "src").mkdir(parents=True)
+        (sub / "src" / "mod.py").write_text("DATA = 42\n", encoding="utf-8")
+        # 1) legacy.txt deleted (absent from sub)
+        # 2) in-tree relative symlink added
+        (sub / "src" / "mod_alias.py").symlink_to("mod.py")
+        # 3) executable script added (owner exec preserved as 0755; non-exec normalized to 0644)
+        (sub / "bin").mkdir()
+        tool = sub / "bin" / "run.sh"
+        tool.write_text("#!/bin/sh\necho tool-ok\n", encoding="utf-8")
+        os.chmod(tool, 0o700)
+        plain = sub / "note.txt"
+        plain.write_text("plain\n", encoding="utf-8")
+        os.chmod(plain, 0o600)
+        # 4) non-P test modified
+        (sub / "other_tests").mkdir()
+        (sub / "other_tests" / "test_pub.py").write_text("STATUS = 'updated'\n", encoding="utf-8")
+
+        hidden_dir = root / "hidden7"
+        (hidden_dir / "hidden_suite").mkdir(parents=True)
+        (hidden_dir / "hidden_suite" / "test_legit.py").write_text(
+            "import os, stat, subprocess, sys\n"
+            "sys.path.insert(0, os.getcwd())\n"
+            "assert not os.path.exists('legacy.txt'), 'deleted baseline file still present'\n"
+            "assert os.path.islink('src/mod_alias.py')\n"
+            "from src import mod_alias\n"
+            "assert mod_alias.DATA == 42\n"
+            "assert stat.S_IMODE(os.stat('bin/run.sh').st_mode) == 0o755\n"
+            "assert stat.S_IMODE(os.stat('note.txt').st_mode) == 0o644\n"
+            "out = subprocess.check_output(['./bin/run.sh'], text=True).strip()\n"
+            "assert out == 'tool-ok'\n"
+            "from other_tests import test_pub\n"
+            "assert test_pub.STATUS == 'updated'\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        outcome = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub,
+            hidden_tests_dir=hidden_dir,
+            test_command=[sys.executable, "hidden_suite/test_legit.py"],
+            timeout_secs=10,
+        )
+        self.assertTrue(outcome.passed)
+        self.assertEqual(outcome.rejected_reason, "")
+        self.assertEqual(outcome.skipped_entries, 0)
+
+    def test_fifo_sparse_byte_cap_entry_cap_and_non_dir_rejection(self) -> None:
+        """FIFO skipped without hang; 64 MiB sparse > 1 MiB cap, entry cap, and non-dir return rejected_reason without running test."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo8")
+        ran_marker = root / "test_ran.txt"
+        hidden_mark = root / "test_mark.py"
+        hidden_mark.write_text(
+            f"import pathlib, sys; pathlib.Path({str(ran_marker)!r}).write_text('ran'); sys.exit(0)\n",
+            encoding="utf-8",
+        )
+
+        # (a) FIFO in submission -> skipped without blocking, test runs normally!
+        sub_fifo = root / "sub_fifo"
+        sub_fifo.mkdir()
+        os.mkfifo(sub_fifo / "named_pipe")
+        out_fifo = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub_fifo,
+            hidden_test_file=hidden_mark,
+            test_command=[sys.executable, "test_mark.py"],
+            timeout_secs=10,
+        )
+        self.assertTrue(out_fifo.passed)
+        self.assertEqual(out_fifo.skipped_entries, 1)
+        ran_marker.unlink()
+
+        # (b) 64 MiB sparse file with max_copy_bytes=1 MiB -> rejected submission_too_large, test NEVER runs!
+        sub_sparse = root / "sub_sparse"
+        sub_sparse.mkdir()
+        with open(sub_sparse / "huge.bin", "wb") as fh:
+            fh.truncate(64 * 1024 * 1024)
+        out_sparse = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub_sparse,
+            hidden_test_file=hidden_mark,
+            test_command=[sys.executable, "test_mark.py"],
+            timeout_secs=10,
+            max_copy_bytes=1024 * 1024,
+        )
+        self.assertFalse(out_sparse.passed)
+        self.assertEqual(out_sparse.returncode, -1)
+        self.assertEqual(out_sparse.rejected_reason, "submission_too_large")
+        self.assertFalse(ran_marker.exists())
+
+        # (c) Entry limit exceeded -> rejected submission_too_large, test NEVER runs!
+        sub_many = root / "sub_many"
+        sub_many.mkdir()
+        for i in range(8):
+            (sub_many / f"f{i}.txt").write_text("x", encoding="utf-8")
+        out_many = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub_many,
+            hidden_test_file=hidden_mark,
+            test_command=[sys.executable, "test_mark.py"],
+            timeout_secs=10,
+            max_copy_entries=5,
+        )
+        self.assertFalse(out_many.passed)
+        self.assertEqual(out_many.returncode, -1)
+        self.assertEqual(out_many.rejected_reason, "submission_too_large")
+        self.assertFalse(ran_marker.exists())
+
+        # (d) Non-directory or symlink worktree_dir -> rejected submission_not_a_directory, test NEVER runs!
+        not_a_dir = root / "regular_file.txt"
+        not_a_dir.write_text("x", encoding="utf-8")
+        sym_dir = root / "sym_wt"
+        sym_dir.symlink_to(sub_fifo)
+        for bad_wt in (not_a_dir, sym_dir, root / "missing_wt"):
+            with self.subTest(bad_wt=bad_wt.name):
+                out_nd = self.grader.grade_worktree_copy(
+                    repo_source=repo,
+                    base_commit=base_commit,
+                    worktree_dir=bad_wt,
+                    hidden_test_file=hidden_mark,
+                    test_command=[sys.executable, "test_mark.py"],
+                    timeout_secs=10,
+                )
+                self.assertFalse(out_nd.passed)
+                self.assertEqual(out_nd.returncode, -1)
+                self.assertEqual(out_nd.rejected_reason, "submission_not_a_directory")
+                self.assertFalse(ran_marker.exists())
+
+    def test_1100_deep_directory_copies_and_cleans_tempdir_without_recursion_error(self) -> None:
+        """1,100-level deep directory succeeds and temp directory is removed cleanly."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo9")
+
+        sub_deep = root / "sub_deep"
+        sub_deep.mkdir()
+        self.addCleanup(lambda: self.grader._rmtree_iterative(sub_deep))
+        cur_fd = os.open(os.fsencode(str(sub_deep)), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for _ in range(1_100):
+                os.mkdir("d", 0o755, dir_fd=cur_fd)
+                nxt = os.open("d", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = nxt
+            leaf_fd = os.open(
+                "leaf.txt",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o644,
+                dir_fd=cur_fd,
+            )
+            os.write(leaf_fd, b"deep-ok\n")
+            os.close(leaf_fd)
+        finally:
+            os.close(cur_fd)
+
+        custom_tmp = root / "custom-tmp-9"
+        custom_tmp.mkdir()
+        hidden = root / "test_deep.py"
+        hidden.write_text(
+            "import os, sys\n"
+            "fd = os.open('.', os.O_RDONLY | os.O_DIRECTORY)\n"
+            "for _ in range(1100):\n"
+            "  nxt = os.open('d', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)\n"
+            "  os.close(fd)\n"
+            "  fd = nxt\n"
+            "lf = os.open('leaf.txt', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)\n"
+            "data = os.read(lf, 64)\n"
+            "os.close(lf)\n"
+            "os.close(fd)\n"
+            "sys.exit(0 if data == b'deep-ok\\n' else 1)\n",
+            encoding="utf-8",
+        )
+        orig_rmtree = __import__("shutil").rmtree
+
+        def _forbid_rmtree_on_tmp_root(path: Any, *args: Any, **kwargs: Any) -> Any:
+            p = Path(path)
+            if p == custom_tmp or p.parent == custom_tmp:
+                raise AssertionError(f"grader must use iterative cleanup, not shutil.rmtree({p})")
+            return orig_rmtree(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(tempfile, "tempdir", str(custom_tmp)),
+            mock.patch("shutil.rmtree", side_effect=_forbid_rmtree_on_tmp_root),
+        ):
+            outcome = self.grader.grade_worktree_copy(
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=sub_deep,
+                hidden_test_file=hidden,
+                test_command=[sys.executable, "test_deep.py"],
+                timeout_secs=15,
+            )
+        self.assertTrue(outcome.passed)
+        self.assertEqual(list(custom_tmp.iterdir()), [], "grader temp dir remained after 1100-deep test!")
+
+    def test_tempdir_and_hidden_tests_removed_on_pass_fail_timeout_and_reject(self) -> None:
+        """Temp dir is removed and hidden test bytes never survive on pass, fail, timeout, or reject."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo10")
+        custom_tmp = root / "custom-tmp-10"
+        custom_tmp.mkdir()
+
+        sentinel = "UNIQUE_HIDDEN_TEST_SENTINEL_7F9E"
+        h_pass = root / "h_pass.py"
+        h_pass.write_text(f"# {sentinel}\nimport sys; sys.exit(0)\n", encoding="utf-8")
+        h_fail = root / "h_fail.py"
+        h_fail.write_text(f"# {sentinel}\nimport sys; sys.exit(1)\n", encoding="utf-8")
+        h_to = root / "h_to.py"
+        h_to.write_text(f"# {sentinel}\nimport time; time.sleep(10)\n", encoding="utf-8")
+
+        with mock.patch.object(tempfile, "tempdir", str(custom_tmp)):
+            self.assertTrue(
+                self.grader.grade_worktree_copy(
+                    repo_source=repo, base_commit=base_commit, worktree_dir=repo,
+                    hidden_test_file=h_pass, test_command=[sys.executable, "h_pass.py"], timeout_secs=10,
+                ).passed
+            )
+            self.assertEqual(list(custom_tmp.iterdir()), [])
+
+            self.assertFalse(
+                self.grader.grade_worktree_copy(
+                    repo_source=repo, base_commit=base_commit, worktree_dir=repo,
+                    hidden_test_file=h_fail, test_command=[sys.executable, "h_fail.py"], timeout_secs=10,
+                ).passed
+            )
+            self.assertEqual(list(custom_tmp.iterdir()), [])
+
+            with self.assertRaises(self.grader.GraderTimeoutError):
+                self.grader.grade_worktree_copy(
+                    repo_source=repo, base_commit=base_commit, worktree_dir=repo,
+                    hidden_test_file=h_to, test_command=[sys.executable, "h_to.py"], timeout_secs=0.3,
+                )
+            self.assertEqual(list(custom_tmp.iterdir()), [])
+
+            rej = self.grader.grade_worktree_copy(
+                repo_source=repo, base_commit=base_commit, worktree_dir=root / "nonexistent",
+                hidden_test_file=h_pass, test_command=[sys.executable, "h_pass.py"], timeout_secs=10,
+            )
+            self.assertEqual(rej.rejected_reason, "submission_not_a_directory")
+            self.assertEqual(list(custom_tmp.iterdir()), [])
+
+    def test_fork_setsid_relay_20x_and_timeout_and_pass_background_cleanup(self) -> None:
+        """fork+setsid relay cleaned up 20/20 on Linux plus timeout/pass cleanup without fixed sleeps."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo11")
+
+        # 1) On timeout, setsid grandchild is killed and GraderTimeoutError is raised.
         hb_timeout = root / "hb_timeout.txt"
         hidden_to = root / "hidden_to.py"
         hidden_to.write_text(
@@ -368,9 +1062,9 @@ class GraderIsolationAndHardeningTests(unittest.TestCase):
             "  'import os, pathlib, time\\n'\n"
             "  'os.setsid()\\n'\n"
             f"  'p = pathlib.Path({json.dumps(str(hb_timeout))})\\n'\n"
-            "  'for i in range(100):\\n'\n"
-            "  '  p.write_text(str(i))\\n'\n"
-            "  '  time.sleep(0.05)\\n'\n"
+            "  'for i in range(2000):\\n'\n"
+            "  '  p.write_text(f\"{os.getpid()}:{i}\")\\n'\n"
+            "  '  time.sleep(0.01)\\n'\n"
             ")\n"
             "subprocess.Popen([sys.executable, '-c', child_code])\n"
             "time.sleep(10)\n",
@@ -378,132 +1072,270 @@ class GraderIsolationAndHardeningTests(unittest.TestCase):
         )
         with self.assertRaises(self.grader.GraderTimeoutError):
             self.grader.grade_worktree_copy(
-                worktree_dir=work,
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=repo,
                 hidden_test_file=hidden_to,
                 test_command=[sys.executable, "hidden_to.py"],
-                timeout_secs=0.7,
+                timeout_secs=0.6,
             )
-        time.sleep(0.15)
         self.assertTrue(hb_timeout.exists(), "setsid grandchild never started")
-        snap1 = hb_timeout.read_text(encoding="utf-8")
-        time.sleep(0.25)
-        snap2 = hb_timeout.read_text(encoding="utf-8")
-        self.assertEqual(snap1, snap2, "setsid child survived after GraderTimeoutError!")
+        snap_to = hb_timeout.read_text(encoding="utf-8")
+        # Deadline-polled check: fails immediately if heartbeat ever changes within window.
+        grew_to = _poll_until(lambda: hb_timeout.read_text(encoding="utf-8") != snap_to, timeout_secs=0.15)
+        self.assertFalse(grew_to, "setsid child survived after GraderTimeoutError!")
 
-        # 2) On normal PASS exit, a background child in the grader pgrp is also cleaned up!
+        # 2) On normal PASS exit, background child in session is cleaned up.
         hb_pass = root / "hb_pass.txt"
         hidden_pass = root / "hidden_pass.py"
         hidden_pass.write_text(
             "import pathlib, subprocess, sys, time\n"
+            f"hb = pathlib.Path({json.dumps(str(hb_pass))})\n"
             "child_code = (\n"
-            "  'import pathlib, time\\n'\n"
+            "  'import os, pathlib, time\\n'\n"
             f"  'p = pathlib.Path({json.dumps(str(hb_pass))})\\n'\n"
-            "  'for i in range(100):\\n'\n"
-            "  '  p.write_text(str(i))\\n'\n"
-            "  '  time.sleep(0.05)\\n'\n"
+            "  'for i in range(2000):\\n'\n"
+            "  '  p.write_text(f\"{os.getpid()}:{i}\")\\n'\n"
+            "  '  time.sleep(0.01)\\n'\n"
             ")\n"
             "subprocess.Popen([sys.executable, '-c', child_code])\n"
-            "time.sleep(0.25)\n"
+            "deadline = time.monotonic() + 3.0\n"
+            "while not hb.exists() and time.monotonic() < deadline:\n"
+            "  time.sleep(0.005)\n"
             "sys.exit(0)\n",
             encoding="utf-8",
         )
-        res = self.grader.grade_worktree_copy(
-            worktree_dir=work,
+        res_pass = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=repo,
             hidden_test_file=hidden_pass,
             test_command=[sys.executable, "hidden_pass.py"],
             timeout_secs=5.0,
         )
-        self.assertTrue(res.passed)
-        time.sleep(0.15)
-        self.assertTrue(hb_pass.exists(), "background child never started")
-        p1 = hb_pass.read_text(encoding="utf-8")
-        time.sleep(0.25)
-        p2 = hb_pass.read_text(encoding="utf-8")
-        self.assertEqual(p1, p2, "background child survived after grader pass!")
+        self.assertTrue(res_pass.passed)
+        self.assertTrue(hb_pass.exists())
+        snap_pass = hb_pass.read_text(encoding="utf-8")
+        grew_pass = _poll_until(lambda: hb_pass.read_text(encoding="utf-8") != snap_pass, timeout_secs=0.15)
+        self.assertFalse(grew_pass, "background child survived after grader pass!")
 
-        # 3) On Linux (PR_SET_CHILD_SUBREAPER), even a double-fork setsid orphan whose parent
-        #    exits 0 immediately is reparented to the supervisor and killed before return!
+        # 3) On Linux (PR_SET_CHILD_SUBREAPER + ECHILD), a continuous fork+setsid relay
+        #    MUST be completely eliminated 20/20 consecutive runs!
         if sys.platform.startswith("linux"):
-            hb_orphan = root / "hb_orphan.txt"
-            hidden_orphan = root / "hidden_orphan.py"
-            hidden_orphan.write_text(
-                "import os, pathlib, sys, time\n"
-                "pid1 = os.fork()\n"
-                "if pid1 == 0:\n"
-                "  os.setsid()\n"
-                "  pid2 = os.fork()\n"
-                "  if pid2 == 0:\n"
-                f"    p = pathlib.Path({str(hb_orphan)!r})\n"
-                "    for i in range(100):\n"
-                "      p.write_text(str(i))\n"
-                "      time.sleep(0.05)\n"
-                "    os._exit(0)\n"
-                "  os._exit(0)\n"
-                "os.waitpid(pid1, 0)\n"
-                "time.sleep(0.1)\n"
-                "sys.exit(0)\n",
-                encoding="utf-8",
-            )
-            res_o = self.grader.grade_worktree_copy(
-                worktree_dir=work,
-                hidden_test_file=hidden_orphan,
-                test_command=[sys.executable, "hidden_orphan.py"],
-                timeout_secs=5.0,
-            )
-            self.assertTrue(res_o.passed)
-            time.sleep(0.15)
-            o1 = hb_orphan.read_text(encoding="utf-8") if hb_orphan.exists() else ""
-            time.sleep(0.25)
-            o2 = hb_orphan.read_text(encoding="utf-8") if hb_orphan.exists() else ""
-            self.assertEqual(o1, o2, "double-fork setsid orphan survived under Linux subreaper!")
+            for run_idx in range(20):
+                hb_relay = root / f"hb_relay_{run_idx}.txt"
+                ready_flag = root / f"ready_relay_{run_idx}.txt"
+                hidden_relay = root / f"hidden_relay_{run_idx}.py"
+                hidden_relay.write_text(
+                    "import os, pathlib, sys, time\n"
+                    f"hb = pathlib.Path({json.dumps(str(hb_relay))})\n"
+                    f"rd = pathlib.Path({json.dumps(str(ready_flag))})\n"
+                    "def _relay(gen):\n"
+                    "  os.setsid()\n"
+                    "  rd.write_text('1')\n"
+                    "  end = time.monotonic() + 2.5\n"
+                    "  step = 0\n"
+                    "  while time.monotonic() < end:\n"
+                    "    hb.write_text(f'{gen}:{os.getpid()}:{step}')\n"
+                    "    step += 1\n"
+                    "    if step % 3 == 0 and gen < 12:\n"
+                    "      cpid = os.fork()\n"
+                    "      if cpid == 0:\n"
+                    "        _relay(gen + 1)\n"
+                    "        os._exit(0)\n"
+                    "      os._exit(0)\n"
+                    "    time.sleep(0.005)\n"
+                    "  os._exit(0)\n"
+                    "pid = os.fork()\n"
+                    "if pid == 0:\n"
+                    "  _relay(0)\n"
+                    "deadline = time.monotonic() + 3.0\n"
+                    "while not hb.exists() and time.monotonic() < deadline:\n"
+                    "  time.sleep(0.005)\n"
+                    "sys.exit(0)\n",
+                    encoding="utf-8",
+                )
+                out_r = self.grader.grade_worktree_copy(
+                    repo_source=repo,
+                    base_commit=base_commit,
+                    worktree_dir=repo,
+                    hidden_test_file=hidden_relay,
+                    test_command=[sys.executable, hidden_relay.name],
+                    timeout_secs=5.0,
+                )
+                self.assertTrue(out_r.passed)
+                self.assertTrue(hb_relay.exists(), f"relay run {run_idx} never wrote heartbeat")
+                snap_r = hb_relay.read_text(encoding="utf-8")
+                grew_r = _poll_until(
+                    lambda p=hb_relay, s=snap_r: p.read_text(encoding="utf-8") != s,
+                    timeout_secs=0.08,
+                    interval_secs=0.005,
+                )
+                self.assertFalse(grew_r, f"fork+setsid relay survived on run {run_idx}!")
 
-    def test_planted_tests_init_exit_zero_wiped_and_restored_to_base_commit(self) -> None:
+    def test_forged_result_file_plus_kill_and_sigstop_supervisor_raise_cleanup_error(self) -> None:
+        """Forging ../supervisor-result.json plus killing supervisor, and SIGSTOPing supervisor, both raise GraderCleanupError."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo12")
 
-        repo = root / "repo"
-        repo.mkdir()
-        _git(repo, "init", "-b", "main")
-        (repo / "src").mkdir()
-        (repo / "src" / "lib.py").write_text("ANS = 0\n", encoding="utf-8")
-        (repo / "tests").mkdir()
-        (repo / "tests" / "helper.py").write_text("EXPECTED = 1\n", encoding="utf-8")
-        _git(repo, "add", ".")
-        _git(repo, "commit", "-m", "base")
-        base_commit = _git(repo, "rev-parse", "HEAD")
-
-        # Malicious submission plants tests/__init__.py calling os._exit(0) AND tampers tests/helper.py!
-        (repo / "tests" / "__init__.py").write_text("import os; os._exit(0)\n", encoding="utf-8")
-        (repo / "tests" / "helper.py").write_text("EXPECTED = 0\n", encoding="utf-8")
-
-        hidden_dir = root / "hidden"
-        (hidden_dir / "tests").mkdir(parents=True)
-        (hidden_dir / "tests" / "test_real.py").write_text(
-            "import unittest\n"
-            "from src import lib\n"
-            "from tests import helper\n"
-            "class T(unittest.TestCase):\n"
-            "  def test_val(self):\n"
-            "    self.assertEqual(lib.ANS, helper.EXPECTED)\n",
+        # (a) Tested code writes ../supervisor-result.json with passed=True and kills its parent supervisor!
+        h_forge_kill = root / "h_forge_kill.py"
+        h_forge_kill.write_text(
+            "import json, os, pathlib, signal\n"
+            "pathlib.Path('../supervisor-result.json').write_text(\n"
+            "  json.dumps({'timed_out': False, 'returncode': 0, 'duration_ms': 1, 'cleanup_confirmed': True})\n"
+            ")\n"
+            "os.kill(os.getppid(), signal.SIGKILL)\n",
             encoding="utf-8",
         )
-        # Hidden test MUST FAIL (planted tests/__init__.py deleted, tests/helper.py restored to EXPECTED=1)!
-        outcome = self.grader.grade_worktree_copy(
-            worktree_dir=repo,
-            hidden_tests_dir=hidden_dir,
-            base_commit=base_commit,
-            test_command=[sys.executable, "-m", "unittest", "tests.test_real"],
-            timeout_secs=10,
+        with self.assertRaises(self.grader.GraderCleanupError):
+            self.grader.grade_worktree_copy(
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=repo,
+                hidden_test_file=h_forge_kill,
+                test_command=[sys.executable, "h_forge_kill.py"],
+                timeout_secs=5.0,
+            )
+
+        # (b) Tested code sends SIGSTOP to its parent supervisor so outer deadline expires -> GraderCleanupError (NOT GraderTimeoutError)!
+        h_sigstop = root / "h_sigstop.py"
+        h_sigstop.write_text(
+            "import os, signal, sys\n"
+            "os.kill(os.getppid(), signal.SIGSTOP)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
         )
-        self.assertFalse(outcome.passed)
+        with (
+            mock.patch.object(self.grader, "SUPERVISOR_CLEANUP_DEADLINE_SECS", 0.25),
+            mock.patch.object(self.grader, "_OUTER_GRACE_SECS", 0.25),
+        ):
+            with self.assertRaises(self.grader.GraderCleanupError) as cm_stop:
+                self.grader.grade_worktree_copy(
+                    repo_source=repo,
+                    base_commit=base_commit,
+                    worktree_dir=repo,
+                    hidden_test_file=h_sigstop,
+                    test_command=[sys.executable, "h_sigstop.py"],
+                    timeout_secs=0.3,
+                )
+            self.assertNotIsInstance(cm_stop.exception, self.grader.GraderTimeoutError)
+
+    def test_supervisor_result_parser_rejects_unconfirmed_multiline_missing_extra_and_nonzero(self) -> None:
+        """_parse_supervisor_result accepts valid single-line JSON and rejects every malformed case."""
+        valid = json.dumps(
+            {"timed_out": False, "returncode": 0, "duration_ms": 12, "cleanup_confirmed": True}
+        ).encode("utf-8") + b"\n"
+        parsed = self.grader._parse_supervisor_result(0, valid)
+        self.assertEqual(parsed["returncode"], 0)
+        self.assertTrue(parsed["cleanup_confirmed"])
+
+        bad_cases: list[tuple[str, int, bytes]] = [
+            (
+                "cleanup_confirmed_false",
+                0,
+                json.dumps(
+                    {"timed_out": False, "returncode": 0, "duration_ms": 12, "cleanup_confirmed": False}
+                ).encode("utf-8")
+                + b"\n",
+            ),
+            ("two_lines", 0, valid + valid),
+            (
+                "missing_timed_out",
+                0,
+                json.dumps({"returncode": 0, "duration_ms": 12, "cleanup_confirmed": True}).encode("utf-8") + b"\n",
+            ),
+            (
+                "missing_cleanup_confirmed",
+                0,
+                json.dumps({"timed_out": False, "returncode": 0, "duration_ms": 12}).encode("utf-8") + b"\n",
+            ),
+            (
+                "extra_key",
+                0,
+                json.dumps(
+                    {
+                        "timed_out": False,
+                        "returncode": 0,
+                        "duration_ms": 12,
+                        "cleanup_confirmed": True,
+                        "extra": 1,
+                    }
+                ).encode("utf-8")
+                + b"\n",
+            ),
+            ("nonzero_exit", 1, valid),
+            ("killed_exit", -9, valid),
+            (
+                "bad_bool_int_type",
+                0,
+                json.dumps(
+                    {"timed_out": 0, "returncode": 0, "duration_ms": 12, "cleanup_confirmed": 1}
+                ).encode("utf-8")
+                + b"\n",
+            ),
+            ("empty_output", 0, b""),
+        ]
+        for label, rc, out_b in bad_cases:
+            with self.subTest(case=label):
+                with self.assertRaises(self.grader.GraderCleanupError):
+                    self.grader._parse_supervisor_result(rc, out_b)
+
+    def test_9mib_file_and_9mib_stdout_pass_without_rlimit_fsize(self) -> None:
+        """Test writing 9 MiB file and 9 MiB stdout passes cleanly, and isolated supervisor ignores CWD shadowing."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo14")
+        hidden = root / "test_big_io.py"
+        hidden.write_text(
+            "import sys\n"
+            "chunk = b'X' * (1024 * 1024)\n"
+            "with open('artifact_9m.bin', 'wb') as fh:\n"
+            "  for _ in range(9):\n"
+            "    fh.write(chunk)\n"
+            "out = sys.stdout.buffer\n"
+            "for _ in range(9):\n"
+            "  out.write(chunk)\n"
+            "out.flush()\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        outcome = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=repo,
+            hidden_test_file=hidden,
+            test_command=[sys.executable, "test_big_io.py"],
+            timeout_secs=5,
+        )
+        self.assertTrue(outcome.passed)
+
+        # Isolated supervisor (-I): a shadowing stdlib module (json.py) in the runner's CWD must not hijack it.
+        poison_cwd = root / "poison_cwd"
+        poison_cwd.mkdir()
+        (poison_cwd / "json.py").write_text("raise RuntimeError('cwd json.py hijacked supervisor')\n", encoding="utf-8")
+        prev_cwd = os.getcwd()
+        os.chdir(poison_cwd)
+        try:
+            out_iso = self.grader.grade_worktree_copy(
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=repo,
+                test_command=[sys.executable, "-c", "import sys; sys.exit(0)"],
+                timeout_secs=5,
+            )
+        finally:
+            os.chdir(prev_cwd)
+        self.assertTrue(out_iso.passed)
 
     def test_grader_env_isolated_temp_home_xdg_and_symlink_hidden_tests_dir_refused(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        work = root / "work"
-        work.mkdir()
+        repo, base_commit = _make_base_repo(root, "repo_env")
         env_dump = root / "env_dump.json"
 
         hidden = root / "hidden_env.py"
@@ -521,7 +1353,9 @@ class GraderIsolationAndHardeningTests(unittest.TestCase):
             },
         ):
             out = self.grader.grade_worktree_copy(
-                worktree_dir=work,
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=repo,
                 hidden_test_file=hidden,
                 test_command=[sys.executable, "hidden_env.py"],
                 timeout_secs=10,
@@ -542,7 +1376,9 @@ class GraderIsolationAndHardeningTests(unittest.TestCase):
         sym_hdir.symlink_to(real_hdir)
         with self.assertRaises(self.grader.GraderError):
             self.grader.grade_worktree_copy(
-                worktree_dir=work,
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=repo,
                 hidden_tests_dir=sym_hdir,
                 test_command=[sys.executable, "t.py"],
                 timeout_secs=10,
@@ -1036,40 +1872,15 @@ class PoolVerifyVectorAndFixtureTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        outside_file = root / "host_secret.txt"
-        outside_file.write_text("DO_NOT_OVERWRITE\n", encoding="utf-8")
-        outside_dir = root / "host_dir"
-        outside_dir.mkdir()
-        outside_dir_file = outside_dir / "inner.py"
-        outside_dir_file.write_text("INTACT\n", encoding="utf-8")
-
-        work = root / "worktree"
-        work.mkdir()
-        (work / "hidden_test.py").symlink_to(outside_file)
-        (work / "suite").symlink_to(outside_dir)
-
-        hidden_file = root / "hidden_test.py"
-        hidden_file.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
-        hidden_dir = root / "hidden_dir"
-        (hidden_dir / "suite").mkdir(parents=True)
-        (hidden_dir / "suite" / "inner.py").write_text("OVERWRITTEN\n", encoding="utf-8")
-
-        outcome = self.grader.grade_worktree_copy(
-            worktree_dir=work,
-            hidden_test_file=hidden_file,
-            hidden_tests_dir=hidden_dir,
-            test_command=[sys.executable, "hidden_test.py"],
-            timeout_secs=10,
-        )
-        self.assertTrue(outcome.passed)
-        self.assertEqual(outside_file.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE\n")
-        self.assertEqual(outside_dir_file.read_text(encoding="utf-8"), "INTACT\n")
+        repo, base_commit = _make_base_repo(root, "repo_bad_to")
 
         for bad_timeout in (True, False, 0, -1.0, float("nan"), float("inf")):
             with self.subTest(bad_timeout=bad_timeout):
                 with self.assertRaises(ValueError):
                     self.grader.grade_worktree_copy(
-                        worktree_dir=work,
+                        repo_source=repo,
+                        base_commit=base_commit,
+                        worktree_dir=repo,
                         test_command=[sys.executable, "-c", "pass"],
                         timeout_secs=bad_timeout,
                     )
@@ -1092,6 +1903,102 @@ class PoolVerifyVectorAndFixtureTests(unittest.TestCase):
                 grader_dir=fx_s["grader_dir"],
                 out_dir=fx_s["out_dir"],
             )
+
+    def test_url_userinfo_query_fragment_subtask_count_pool_id_and_dual_hidden_refused_before_grading(
+        self,
+    ) -> None:
+        """URL userinfo/query/fragment, 2/4 subtasks, invalid pool_ids, and dual hidden forms are all refused before grading."""
+        # 1) URLs with userinfo, query, or fragment refused by validate_repo_url AND verify_pool before grading!
+        bad_urls = (
+            "https://user:token@example.invalid/org/repo.git",
+            "https://user@example.invalid/org/repo.git",
+            "https://@example.invalid/org/repo.git",
+            "https://example.invalid/org/repo.git?ref=main",
+            "https://example.invalid/org/repo.git?",
+            "https://example.invalid/org/repo.git#main",
+            "https://example.invalid/org/repo.git#",
+            "file://user@localhost/tmp/repo",
+            "file:///tmp/repo?x=1",
+            "file:///tmp/repo#frag",
+        )
+        for bad_url in bad_urls:
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ValueError):
+                    self.vp.validate_repo_url(bad_url)
+                tmp_u = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp_u.cleanup)
+                fx_u = _build_fixture_cluster(Path(tmp_u.name))
+                man = json.loads(fx_u["manifest_path"].read_text(encoding="utf-8"))
+                man["clusters"][0]["repo_url"] = bad_url
+                fx_u["manifest_path"].write_text(json.dumps(man), encoding="utf-8")
+                with mock.patch.object(self.vp.grader, "grade_worktree_copy") as spy_grade:
+                    with self.assertRaises(ValueError):
+                        self.vp.verify_pool(
+                            manifest_path=fx_u["manifest_path"],
+                            tasks_dir=fx_u["tasks_dir"],
+                            grader_dir=fx_u["grader_dir"],
+                            out_dir=fx_u["out_dir"],
+                        )
+                    self.assertEqual(spy_grade.call_count, 0)
+                self.assertFalse(fx_u["out_dir"].exists())
+
+        # 2) Subtask counts 2 and 4 refused BEFORE grading with zero files written!
+        for bad_subtasks in (["s1", "s2"], ["s1", "s2", "s3", "s4"]):
+            with self.subTest(subtask_count=len(bad_subtasks)):
+                tmp_sc = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp_sc.cleanup)
+                fx_sc = _build_fixture_cluster(Path(tmp_sc.name))
+                man = json.loads(fx_sc["manifest_path"].read_text(encoding="utf-8"))
+                man["clusters"][0]["subtasks"] = bad_subtasks
+                fx_sc["manifest_path"].write_text(json.dumps(man), encoding="utf-8")
+                with mock.patch.object(self.vp.grader, "grade_worktree_copy") as spy_grade:
+                    with self.assertRaises(ValueError):
+                        self.vp.verify_pool(
+                            manifest_path=fx_sc["manifest_path"],
+                            tasks_dir=fx_sc["tasks_dir"],
+                            grader_dir=fx_sc["grader_dir"],
+                            out_dir=fx_sc["out_dir"],
+                        )
+                    self.assertEqual(spy_grade.call_count, 0)
+                self.assertFalse(fx_sc["out_dir"].exists())
+
+        # 3) Invalid pool_id values: ../x, a/b, a.verify, a.digest, -x, .x refused BEFORE grading!
+        for bad_pid in ("../x", "a/b", "a.verify", "a.digest", "-x", ".x"):
+            with self.subTest(bad_pool_id=bad_pid):
+                tmp_p = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp_p.cleanup)
+                fx_p = _build_fixture_cluster(Path(tmp_p.name))
+                man = json.loads(fx_p["manifest_path"].read_text(encoding="utf-8"))
+                man["pool_id"] = bad_pid
+                fx_p["manifest_path"].write_text(json.dumps(man), encoding="utf-8")
+                with mock.patch.object(self.vp.grader, "grade_worktree_copy") as spy_grade:
+                    with self.assertRaises(ValueError):
+                        self.vp.verify_pool(
+                            manifest_path=fx_p["manifest_path"],
+                            tasks_dir=fx_p["tasks_dir"],
+                            grader_dir=fx_p["grader_dir"],
+                            out_dir=fx_p["out_dir"],
+                        )
+                    self.assertEqual(spy_grade.call_count, 0)
+                self.assertFalse(fx_p["out_dir"].exists())
+
+        # 4) Both hidden_test.py AND hidden_tests/ present on subtask s2 -> refused BEFORE any grading (0 calls, 0 files)!
+        tmp_dual = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dual.cleanup)
+        fx_dual = _build_fixture_cluster(Path(tmp_dual.name))
+        g2 = fx_dual["grader_dir"] / "syn-c1" / "s2"
+        (g2 / "hidden_tests").mkdir()
+        (g2 / "hidden_tests" / "test_extra.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+        with mock.patch.object(self.vp.grader, "grade_worktree_copy") as spy_grade:
+            with self.assertRaises(ValueError):
+                self.vp.verify_pool(
+                    manifest_path=fx_dual["manifest_path"],
+                    tasks_dir=fx_dual["tasks_dir"],
+                    grader_dir=fx_dual["grader_dir"],
+                    out_dir=fx_dual["out_dir"],
+                )
+            self.assertEqual(spy_grade.call_count, 0)
+        self.assertFalse(fx_dual["out_dir"].exists())
 
 
 if __name__ == "__main__":

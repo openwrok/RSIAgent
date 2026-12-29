@@ -560,21 +560,189 @@ class TaskSandboxTests(unittest.TestCase):
         _git(sym_repo, "commit", "-m", "symlink host config")
         sym_commit = _git(sym_repo, "rev-parse", "HEAD")
 
-        mcp_only_cfg = self._make_host_cfg_dir("host-cfg-mcp-only", [".mcp.json"])
-        _, mcp_only_sha = self.sb.compute_host_config_digest(mcp_only_cfg)
+        # moved-paths.json declares all 8 registered host-config paths even when repo only has .mcp.json.
         box_sym = self.sb.prepare_sandbox(
             self._spec(
                 "0" * 31 + "c",
                 repo_source=sym_repo,
                 base_commit=sym_commit,
-                shared_host_config_dir=mcp_only_cfg,
-                expected_hook_config_sha256=mcp_only_sha,
             )
         )
+        self.assertEqual(box_sym.moved_paths, (".mcp.json",))
         self.assertFalse((box_sym.worktree_dir / ".mcp.json").exists())
         self.assertFalse((box_sym.worktree_dir / ".mcp.json").is_symlink())
         self.assertTrue((box_sym.moved_out_dir / ".mcp.json").is_symlink())
         self.assertEqual(outside_secret.read_text(encoding="utf-8"), '{"secret":true}\n')
+
+    def test_depth_one_excludes_parent_commit_from_sandbox(self) -> None:
+        """Parent commit of base_commit must not exist in sandbox object database."""
+        repo = self.root / "parent-child-repo"
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "parent commit")
+        parent_commit = _git(repo, "rev-parse", "HEAD")
+
+        (repo / "a.txt").write_text("v2\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "child base commit")
+        child_base = _git(repo, "rev-parse", "HEAD")
+
+        box = self.sb.prepare_sandbox(
+            self._spec("a" * 31 + "1", repo_source=repo, base_commit=child_base)
+        )
+        cat_parent = subprocess.run(
+            ["git", "-C", str(box.worktree_dir), "cat-file", "-e", parent_commit],
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(
+            cat_parent.returncode, 0, "parent commit leaked into depth-1 sandbox object database"
+        )
+        cat_base = subprocess.run(
+            ["git", "-C", str(box.worktree_dir), "cat-file", "-e", child_base],
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(cat_base.returncode, 0)
+
+    def test_unreachable_commit_object_in_sandbox_odb_refused(self) -> None:
+        """Planting an unreachable commit between checkout and ODB check must fail setup."""
+        orig_run = subprocess.run
+        planted = False
+
+        def _plant_unreachable_commit(args: Any, *pargs: Any, **kwargs: Any) -> Any:
+            nonlocal planted
+            if (
+                not planted
+                and isinstance(args, list)
+                and "cat-file" in args
+                and "--batch-all-objects" in args
+                and "-C" in args
+            ):
+                planted = True
+                wt_path = Path(args[args.index("-C") + 1])
+                tree_sha = _git(wt_path, "rev-parse", "HEAD^{tree}")
+                commit_payload = (
+                    f"tree {tree_sha}\n"
+                    "author Evil <evil@example.invalid> 1700000000 +0000\n"
+                    "committer Evil <evil@example.invalid> 1700000000 +0000\n\n"
+                    "unreachable leaked commit\n"
+                ).encode("utf-8")
+                res = orig_run(
+                    ["git", "-C", str(wt_path), "hash-object", "-t", "commit", "-w", "--stdin"],
+                    input=commit_payload,
+                    capture_output=True,
+                    check=True,
+                )
+                extra_sha = res.stdout.decode("ascii").strip()
+                self.assertNotEqual(extra_sha, self.base_commit)
+            return orig_run(args, *pargs, **kwargs)
+
+        with mock.patch.object(self.sb.subprocess, "run", side_effect=_plant_unreachable_commit):
+            with self.assertRaises(self.sb.SandboxSetupError):
+                self.sb.prepare_sandbox(self._spec("a" * 31 + "2"))
+        self.assertTrue(planted, "hook did not fire before cat-file --batch-all-objects")
+        self.assertFalse((self.eval_root / "g0-syn-1" / "runs" / ("a" * 31 + "2")).exists())
+        self.assertFalse((self.eval_root / "g0-syn-1" / "moved-out" / ("a" * 31 + "2")).exists())
+
+    def test_moved_paths_coverage_reappeared_removal_and_absolute_paths(self) -> None:
+        """Verify moved-paths.json coverage (8/1/0 + missing), re-removal after git checkout, and absolute path checks."""
+        # Task repos with 8 paths, 1 path (.mcp.json), and 0 paths all succeed with full 8-entry moved-paths.json.
+        repo_1 = self.root / "repo-one-cfg"
+        repo_1.mkdir()
+        _git(repo_1, "init", "-b", "main")
+        (repo_1 / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (repo_1 / ".mcp.json").write_text('{"mcpServers":{}}\n', encoding="utf-8")
+        _git(repo_1, "add", ".")
+        _git(repo_1, "commit", "-m", "one cfg")
+        c1 = _git(repo_1, "rev-parse", "HEAD")
+
+        repo_0 = self.root / "repo-zero-cfg"
+        repo_0.mkdir()
+        _git(repo_0, "init", "-b", "main")
+        (repo_0 / "app.py").write_text("x = 0\n", encoding="utf-8")
+        _git(repo_0, "add", ".")
+        _git(repo_0, "commit", "-m", "zero cfg")
+        c0 = _git(repo_0, "rev-parse", "HEAD")
+
+        box_8 = self.sb.prepare_sandbox(self._spec("b" * 31 + "8"))
+        self.assertEqual(len(box_8.moved_paths), 8)
+        self.assertEqual(sorted(box_8.moved_paths), sorted(self.expected_entries))
+
+        box_1 = self.sb.prepare_sandbox(self._spec("b" * 31 + "1", repo_source=repo_1, base_commit=c1))
+        self.assertEqual(box_1.moved_paths, (".mcp.json",))
+        self.assertFalse((box_1.worktree_dir / ".mcp.json").exists())
+        self.assertTrue((box_1.moved_out_dir / ".mcp.json").is_file())
+
+        box_0 = self.sb.prepare_sandbox(self._spec("b" * 31 + "0", repo_source=repo_0, base_commit=c0))
+        self.assertEqual(box_0.moved_paths, ())
+
+        # moved-paths.json missing even 1 registered entry from governance/host-config-paths.txt must fail.
+        short_cfg = self._make_host_cfg_dir("host-cfg-short7", self.expected_entries[:-1])
+        _, short_sha = self.sb.compute_host_config_digest(short_cfg)
+        with self.assertRaises(self.sb.SandboxSetupError):
+            self.sb.prepare_sandbox(
+                self._spec(
+                    "b" * 31 + "7",
+                    repo_source=repo_0,
+                    base_commit=c0,
+                    shared_host_config_dir=short_cfg,
+                    expected_hook_config_sha256=short_sha,
+                )
+            )
+
+        # Executor runs `git checkout -- .` restoring host configs in worktree;
+        # remove_reappeared_host_configs moves them into a new exclusive subdir under moved_out_dir.
+        _git(box_8.worktree_dir, "checkout", "--", ".")
+        self.assertTrue((box_8.worktree_dir / ".mcp.json").exists())
+        before_subdirs = {p.name for p in box_8.moved_out_dir.iterdir()}
+
+        re_moved_1 = self.sb.remove_reappeared_host_configs(box_8)
+        self.assertEqual(sorted(re_moved_1), sorted(self.expected_entries))
+        for entry in self.expected_entries:
+            self.assertFalse((box_8.worktree_dir / entry.rstrip("/")).exists())
+        after_subdirs_1 = {p.name for p in box_8.moved_out_dir.iterdir()}
+        new_dirs_1 = after_subdirs_1 - before_subdirs
+        self.assertEqual(len(new_dirs_1), 1)
+        new_dir_1 = box_8.moved_out_dir / next(iter(new_dirs_1))
+        for entry in self.expected_entries:
+            self.assertTrue((new_dir_1 / entry.rstrip("/")).exists())
+        # Original moved-out files untouched!
+        self.assertTrue((box_8.moved_out_dir / ".mcp.json").is_file())
+
+        # Second session re-check after another restore creates a second distinct exclusive subdir!
+        _git(box_8.worktree_dir, "checkout", "--", ".mcp.json")
+        re_moved_2 = self.sb.remove_reappeared_host_configs(box_8)
+        self.assertEqual(re_moved_2, (".mcp.json",))
+        self.assertFalse((box_8.worktree_dir / ".mcp.json").exists())
+        after_subdirs_2 = {p.name for p in box_8.moved_out_dir.iterdir()}
+        self.assertEqual(len(after_subdirs_2 - after_subdirs_1), 1)
+
+        # Clean worktree returns () without leaving an empty subdir.
+        self.assertEqual(self.sb.remove_reappeared_host_configs(box_8), ())
+        self.assertEqual({p.name for p in box_8.moved_out_dir.iterdir()}, after_subdirs_2)
+
+        # Each of the four paths given as a relative path (inside self.root) must fail before creating any dir.
+        fresh_eval = self.root / "s3-fresh-eval"
+        rel_cases = [
+            ("eval_root", Path(os.path.relpath(fresh_eval, Path.cwd()))),
+            ("registration_repo_root", Path(os.path.relpath(self.reg_repo, Path.cwd()))),
+            ("shared_host_config_dir", Path(os.path.relpath(self.host_cfg_dir, Path.cwd()))),
+            ("agent_token_source", Path(os.path.relpath(self.agent_token, Path.cwd()))),
+        ]
+        for idx, (field_name, rel_val) in enumerate(rel_cases, 1):
+            with self.subTest(relative_field=field_name):
+                self.assertFalse(rel_val.is_absolute())
+                overrides: dict[str, Any] = {"eval_root": fresh_eval}
+                overrides[field_name] = rel_val
+                with self.assertRaises(self.sb.SandboxSetupError):
+                    self.sb.prepare_sandbox(self._spec(f"c{idx:031x}", **overrides))
+                self.assertFalse(
+                    fresh_eval.exists(),
+                    f"relative {field_name} created eval_root before rejecting!",
+                )
 
 
 if __name__ == "__main__":
