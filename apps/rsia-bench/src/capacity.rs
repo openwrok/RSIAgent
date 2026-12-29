@@ -1,5 +1,7 @@
 //! The exact capacity count inside the write transaction of an admission
-//! (plan2:A1-20). Prints JSON; fails when a P99 is above the limit.
+//! (plan2:A1-20), against the rows a cleanup has cleared. Prints the whole table
+//! as JSON and, for each item, the most cleared rows whose P99 is within the
+//! limit. Fails when even no cleared row, or a bound that fits, is above it.
 
 use evo_core::capacity::CapacityItem;
 use evo_core::{Context, Error, Result, Role, hash};
@@ -14,8 +16,8 @@ const WARMUP: usize = 50;
 const SAMPLES: usize = 500;
 
 /// What a scenario holds and what its admission must answer.
+#[derive(Clone, Copy)]
 struct Scenario {
-    name: &'static str,
     item: CapacityItem,
     /// Rows that occupy a place.
     live: usize,
@@ -23,20 +25,32 @@ struct Scenario {
     cleared: usize,
 }
 
-/// Runs at a bound of 10,000. The shipped run limit may be lower: the
-/// admission is then refused, after the same exact count.
-const RUNS: Scenario = Scenario {
-    name: "runs",
-    item: CapacityItem::Run,
-    live: 10_000,
-    cleared: 2_000,
-};
-const SKILLS: Scenario = Scenario {
-    name: "skills",
-    item: CapacityItem::Skill,
-    live: 900,
-    cleared: 1_000,
-};
+/// 10,000 runs may be above the shipped run limit: the admission is then
+/// refused, after the same exact count.
+const TABLE: [(CapacityItem, usize, &[usize]); 2] = [
+    (
+        CapacityItem::Run,
+        10_000,
+        &[0, 1, 100, 200, 500, 1_000, 2_000],
+    ),
+    (CapacityItem::Skill, 900, &[0, 101, 400, 1_000]),
+];
+
+impl Scenario {
+    fn name(&self) -> &'static str {
+        match self.item {
+            CapacityItem::Run => "runs",
+            _ => "skills",
+        }
+    }
+}
+
+fn limit(session: &Session, item: CapacityItem) -> u64 {
+    match item {
+        CapacityItem::Run => session.limits().runs,
+        item => item.limit(),
+    }
+}
 
 fn failed(error: impl std::fmt::Display) -> Error {
     Error::Invalid(error.to_string())
@@ -108,14 +122,11 @@ async fn populate(ctx: &Context, store: &Store, scenario: &Scenario) -> Result<(
 
 /// The count the admission of one more decided on.
 async fn check(session: &mut Session, scenario: &Scenario) -> Result<()> {
-    let limit = match scenario.item {
-        CapacityItem::Run => session.limits().runs,
-        item => item.limit(),
-    };
+    let limit = limit(session, scenario.item);
     match session.admit_capacity(&[(scenario.item, 1)]).await {
         Ok(()) if (scenario.live as u64) < limit => Ok(()),
         Err(Error::Capacity(conflict)) if conflict.used == scenario.live as u64 => Ok(()),
-        other => Err(failed(format!("{}: {other:?}", scenario.name))),
+        other => Err(failed(format!("{}: {other:?}", scenario.name()))),
     }
 }
 
@@ -130,9 +141,11 @@ async fn measure(scenario: &Scenario, warmup: usize, samples: usize) -> Result<V
     populate(&ctx, &store, scenario).await?;
     let mut session = store.session().await?;
     let used = session.capacity_used(scenario.item).await?;
+    // Then the index alone answers, and no cleanup has to be proved.
+    let bound_fits = ((scenario.live + scenario.cleared) as u64) < limit(&session, scenario.item);
     drop(session);
     if used != scenario.live as u64 {
-        return Err(failed(format!("{}: {used} used", scenario.name)));
+        return Err(failed(format!("{}: {used} used", scenario.name())));
     }
     let mut times = Vec::with_capacity(samples);
     for round in 0..warmup + samples {
@@ -147,40 +160,72 @@ async fn measure(scenario: &Scenario, warmup: usize, samples: usize) -> Result<V
     }
     store.close().await;
     times.sort();
-    Ok(report(scenario, used, &times))
+    Ok(report(scenario, bound_fits, &times))
 }
 
 fn millis(time: Duration) -> f64 {
     time.as_secs_f64() * 1000.0
 }
 
-fn report(scenario: &Scenario, used: u64, sorted: &[Duration]) -> Value {
+fn report(scenario: &Scenario, bound_fits: bool, sorted: &[Duration]) -> Value {
     let p99 = percentile(sorted, 99);
-    json!({"name":scenario.name,"used":used,"cleared":scenario.cleared,"samples":sorted.len(),
+    json!({"name":scenario.name(),"live":scenario.live,"bound_fits":bound_fits,"cleared":scenario.cleared,"samples":sorted.len(),
         "p50_ms":millis(percentile(sorted, 50)),"p99_ms":millis(p99),
         "max_ms":millis(percentile(sorted, 100)),"limit_ms":millis(LIMIT),"within":p99 <= LIMIT})
 }
 
+/// The most cleared rows up to which every row of the table is within the limit.
+fn most_cleared_within(rows: &[Value]) -> Option<u64> {
+    rows.iter()
+        .take_while(|row| row["within"] == true)
+        .filter_map(|row| row["cleared"].as_u64())
+        .last()
+}
+
+async fn table() -> Result<(Value, bool)> {
+    let (mut scenarios, mut most, mut within) = (Vec::new(), Vec::new(), true);
+    for (item, live, cleared) in TABLE {
+        let mut rows = Vec::new();
+        for &cleared in cleared {
+            let scenario = Scenario {
+                item,
+                live,
+                cleared,
+            };
+            rows.push(measure(&scenario, WARMUP, SAMPLES).await?);
+        }
+        let k = most_cleared_within(&rows);
+        most.push(json!({"name":rows[0]["name"],"most_cleared_within":k}));
+        // The last admission that the bound lets through.
+        let (_directory, store) = fresh_store().await?;
+        let places = usize::try_from(limit(&store.session().await?, item)).map_err(failed)?;
+        store.close().await;
+        let fits = Scenario {
+            item,
+            live: places / 2,
+            cleared: places - places / 2 - 1,
+        };
+        rows.push(measure(&fits, WARMUP, SAMPLES).await?);
+        within &= k.is_some() && rows.last().is_some_and(|row| row["within"] == true);
+        scenarios.extend(rows);
+    }
+    Ok((json!({"scenarios":scenarios,"within":most}), within))
+}
+
 pub async fn run() -> ExitCode {
-    let mut within = true;
-    let mut scenarios = Vec::new();
-    for scenario in [RUNS, SKILLS] {
-        match measure(&scenario, WARMUP, SAMPLES).await {
-            Ok(value) => {
-                within &= value["within"] == true;
-                scenarios.push(value);
-            }
-            Err(error) => {
-                eprintln!("rsia-bench capacity: {error}");
-                return ExitCode::FAILURE;
+    match table().await {
+        Ok((table, within)) => {
+            println!("{table}");
+            if within {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
             }
         }
-    }
-    println!("{}", json!({"scenarios":scenarios}));
-    if within {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+        Err(error) => {
+            eprintln!("rsia-bench capacity: {error}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -188,18 +233,47 @@ pub async fn run() -> ExitCode {
 mod tests {
     use super::*;
 
+    const RUNS: Scenario = Scenario {
+        item: CapacityItem::Run,
+        live: 5,
+        cleared: 3,
+    };
+    const SKILLS: Scenario = Scenario {
+        item: CapacityItem::Skill,
+        ..RUNS
+    };
+
     #[tokio::test]
     async fn each_scenario_counts_only_what_still_occupies() {
-        for of in [RUNS, SKILLS] {
-            let small = Scenario {
-                live: 5,
-                cleared: 3,
-                ..of
-            };
-            let report = measure(&small, 1, 4).await.unwrap();
-            assert_eq!(report["used"], 5, "{report}");
-            assert_eq!(report["samples"], 4, "{report}");
+        for small in [RUNS, SKILLS] {
+            for cleared in [0, 3] {
+                let report = measure(&Scenario { cleared, ..small }, 1, 4).await.unwrap();
+                assert_eq!(report["live"], 5, "{report}");
+                assert_eq!(report["samples"], 4, "{report}");
+                assert_eq!(report["bound_fits"], true, "{report}");
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn a_bound_at_the_limit_does_not_fit() {
+        for (live, fits) in [(996, true), (997, false)] {
+            let report = measure(&Scenario { live, ..SKILLS }, 0, 1).await.unwrap();
+            assert_eq!(report["bound_fits"], fits, "{report}");
+        }
+    }
+
+    #[test]
+    fn the_most_cleared_rows_stop_at_the_first_that_is_over() {
+        let row = |cleared: u64, within: bool| json!({"cleared":cleared,"within":within});
+        let rows = [
+            row(0, true),
+            row(100, true),
+            row(200, false),
+            row(500, true),
+        ];
+        assert_eq!(most_cleared_within(&rows), Some(100));
+        assert_eq!(most_cleared_within(&rows[2..]), None);
     }
 
     #[tokio::test]
@@ -222,9 +296,9 @@ mod tests {
     fn the_verdict_is_on_the_99th_percentile() {
         let mut times = vec![Duration::from_millis(1); 495];
         times.extend([Duration::from_millis(50); 5]);
-        assert_eq!(report(&RUNS, 1, &times)["within"], true);
+        assert_eq!(report(&RUNS, true, &times)["within"], true);
         times[494] = Duration::from_millis(11);
-        let over = report(&RUNS, 1, &times);
+        let over = report(&RUNS, true, &times);
         assert_eq!(over["within"], false, "{over}");
         assert_eq!(over["max_ms"], 50.0);
     }

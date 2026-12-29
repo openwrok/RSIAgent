@@ -50,6 +50,20 @@ class ProductionOpenTests(unittest.TestCase):
                 path.write_text(original)
                 self.assertEqual(check_tree(self.root), [])
 
+    def test_benchmark_opens_no_second_database(self):
+        path = self.root / "apps/rsia-bench/src/capacity.rs"
+        original = path.read_text()
+        again = 'Store::open(&directory.path().join("rsia.sqlite3")).await?;'
+        self.assertEqual(original.count(again), 1)
+        for text in (
+            original.replace(again, again + "\n    let other = " + again),
+            original + "\nasync fn other() { let directory = fresh_store().await?.0; let store = " + again + " }\n",
+        ):
+            path.write_text(text)
+            self.assertTrue(check_tree(self.root))
+        path.write_text(original)
+        self.assertEqual(check_tree(self.root), [])
+
     def test_current_production_tree_is_registered(self):
         self.assertEqual(check_tree(ROOT), [])
 
