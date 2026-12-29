@@ -60,6 +60,29 @@ Every entry point that opens the database moves a phase-1 database to the draft 
 `0009` and `0010`, one way: the phase-1 kernel no longer opens it, and a later build
 whose draft has changed refuses it too. Only `rsia serve` warns about this, on stderr.
 
+## Stopping the service
+
+Stop `rsia serve` with `SIGTERM` or `Ctrl-C` (`SIGINT`) (`plan2:RV-39`, `plan2:A0A-08`).
+On the first signal:
+
+- The listener stops accepting new connections immediately and idle keep-alive connections are closed.
+- Any in-flight `GET /healthz` request processed during drain answers `503` with `{"error":{"code":"shutting_down"}}`.
+- Requests already in flight are allowed to finish for up to **30 seconds** by default (`RSIA_SHUTDOWN_TIMEOUT_MS` overrides the drain limit within `100..=300000` milliseconds; invalid values refuse startup before opening the database).
+- When all in-flight requests complete within the drain limit, the server closes the SQLite store (checkpointing the WAL) and exits with code **`0`**. Code `0` says that HTTP requests have finished, not that every background management job has; the next start takes up what is left.
+
+Forced-stop exit codes:
+
+- **`124` (drain timeout):** if an in-flight or stalled client request (for example a client that sent partial headers or body and stayed silent) has not finished within the 30-second drain limit, `rsia serve` cancels remaining connections, runs a bounded SQLite close, and exits with code `124`.
+- **`143` (second `SIGTERM`) / `130` (second `SIGINT`):** sending a second stop signal while draining immediately cancels the drain, runs a bounded SQLite close, and exits with code `143` or `130`.
+
+Maintenance-window procedure:
+
+1. Send `SIGTERM` and wait slightly beyond 30 seconds for `rsia serve` to exit (`0` on clean drain, or `124` on drain timeout).
+2. If the process is still present after the grace window, send `SIGKILL`.
+3. After a `SIGKILL` (or any forced stop that leaves a non-empty `rsia.sqlite3-wal`), do not delete the WAL file. Start the service once on the same data directory with the same version of the program, wait until `GET /v1/health` (or loopback `GET /healthz`) answers `200`, and stop it normally so the WAL checkpoints cleanly.
+
+Before copying the data directory, starting a maintenance-window `serve_owned` session, or upgrading, the last stop must have been a normal one: exit code `0`, and no `rsia.sqlite3-wal` or an empty one.
+
 ## Provider registrations after an upgrade
 
 A provider registration now records the SHA-256 of

@@ -22,6 +22,13 @@ mod findings_cli;
 mod mcp_config_cli;
 
 const GATEWAY_HOST_ACTOR: &str = "reference-host-gateway";
+const DEFAULT_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MIN_SHUTDOWN_TIMEOUT_MS: u64 = 100;
+const MAX_SHUTDOWN_TIMEOUT_MS: u64 = 300_000;
+const FORCED_STORE_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const EXIT_CODE_SHUTDOWN_TIMEOUT: i32 = 124;
+const EXIT_CODE_SECOND_SIGINT: i32 = 130;
+const EXIT_CODE_SECOND_SIGTERM: i32 = 143;
 #[derive(Debug, Clone, Copy)]
 enum StructuralProtocol {
     Mcp,
@@ -281,6 +288,7 @@ async fn async_main(command: Command) -> Result<()> {
             evaluator_actor,
             trusted_revocations_db,
         } => {
+            let drain_timeout = shutdown_timeout()?;
             let auth_env = evo_http::ServeAuthEnv::from_process_env();
             let preloaded_auth = if auth_env.uses_phase2_auth() {
                 match evo_http::load_serve_auth_registry(
@@ -317,7 +325,7 @@ async fn async_main(command: Command) -> Result<()> {
             let (service, prepare_config) =
                 bootstrap(&data, &namespace, StructuralProtocol::Http).await?;
             let mounted_store = service.store().clone();
-            let serving: Result<()> = async {
+            let serving: Result<Option<i32>> = async {
                 if gate.posture() == evo_engine::startup_gate::RecoveryPosture::RestoredVerified {
                     evo_engine::startup_gate::require_restore_scrub_receipt(&data)?;
                     evo_storage::memory::scrub::verify_restored_scrubbed(service.store())
@@ -407,7 +415,7 @@ async fn async_main(command: Command) -> Result<()> {
                     .with_context(|| format!("failed to bind {bind}"))?;
                 eprintln!("rsia http listening on {}", listener.local_addr()?);
                 let health = evo_http::HealthControl::new();
-                axum::serve(
+                serve_with_graceful_shutdown(
                     listener,
                     evo_http::router_with_health(
                         HttpState {
@@ -419,14 +427,27 @@ async fn async_main(command: Command) -> Result<()> {
                         health.clone(),
                     )
                     .into_make_service_with_connect_info::<SocketAddr>(),
+                    health,
+                    drain_timeout,
                 )
-                .with_graceful_shutdown(shutdown_signal(health))
-                .await?;
-                Ok(())
+                .await
             }
             .await;
-            mounted_store.close().await;
-            serving?;
+            match serving {
+                Ok(None) => {
+                    mounted_store.close().await;
+                }
+                Ok(Some(code)) => {
+                    let _ = tokio::time::timeout(FORCED_STORE_CLOSE_TIMEOUT, mounted_store.close())
+                        .await;
+                    drop(_data_lock);
+                    std::process::exit(code);
+                }
+                Err(error) => {
+                    mounted_store.close().await;
+                    return Err(error);
+                }
+            }
         }
         Command::Mcp {
             data,
@@ -564,27 +585,161 @@ async fn restore_scrub(
     Ok(report)
 }
 
-async fn shutdown_signal(health: evo_http::HealthControl) {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
-        } else {
-            std::future::pending::<()>().await;
+fn shutdown_timeout() -> Result<std::time::Duration> {
+    let raw = match std::env::var("RSIA_SHUTDOWN_TIMEOUT_MS") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("invalid RSIA_SHUTDOWN_TIMEOUT_MS: not valid UTF-8")
         }
     };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
+    parse_shutdown_timeout_ms(raw.as_deref())
+}
+
+fn parse_shutdown_timeout_ms(raw: Option<&str>) -> Result<std::time::Duration> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_SHUTDOWN_TIMEOUT);
+    };
+    let ms: u64 = raw.trim().parse().map_err(|_| {
+        anyhow::anyhow!(
+            "invalid RSIA_SHUTDOWN_TIMEOUT_MS: expected integer in {MIN_SHUTDOWN_TIMEOUT_MS}..={MAX_SHUTDOWN_TIMEOUT_MS}"
+        )
+    })?;
+    if !(MIN_SHUTDOWN_TIMEOUT_MS..=MAX_SHUTDOWN_TIMEOUT_MS).contains(&ms) {
+        bail!(
+            "invalid RSIA_SHUTDOWN_TIMEOUT_MS: expected integer in {MIN_SHUTDOWN_TIMEOUT_MS}..={MAX_SHUTDOWN_TIMEOUT_MS}"
+        );
     }
+    Ok(std::time::Duration::from_millis(ms))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownTrigger {
+    Interrupt,
+    Terminate,
+}
+
+impl ShutdownTrigger {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Interrupt => "SIGINT",
+            Self::Terminate => "SIGTERM",
+        }
+    }
+
+    fn force_exit_code(self) -> i32 {
+        match self {
+            Self::Interrupt => EXIT_CODE_SECOND_SIGINT,
+            Self::Terminate => EXIT_CODE_SECOND_SIGTERM,
+        }
+    }
+}
+
+struct ShutdownSignals {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    fn register() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                interrupt:
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                        .context("failed to install SIGINT handler")?,
+                terminate:
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .context("failed to install SIGTERM handler")?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    async fn recv(&mut self) -> ShutdownTrigger {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.interrupt.recv() => ShutdownTrigger::Interrupt,
+                _ = self.terminate.recv() => ShutdownTrigger::Terminate,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            ShutdownTrigger::Interrupt
+        }
+    }
+}
+
+/// Maintenance-window bounded graceful shutdown (`plan2:RV-39`, `plan2:A0A-08`):
+/// - 1st signal: `/healthz` flips to 503 `shutting_down`, listener stops accepting
+///   new connections, in-flight requests drain up to `timeout` (default 30s).
+/// - Clean drain within `timeout`: returns `Ok(None)` (caller closes store and exits 0).
+/// - Timeout elapsed: returns `Ok(Some(124))`.
+/// - 2nd signal during drain: returns `Ok(Some(130))` (SIGINT) or `Ok(Some(143))` (SIGTERM).
+async fn serve_with_graceful_shutdown(
+    listener: tokio::net::TcpListener,
+    make_service: axum::extract::connect_info::IntoMakeServiceWithConnectInfo<
+        axum::Router,
+        SocketAddr,
+    >,
+    health: evo_http::HealthControl,
+    timeout: std::time::Duration,
+) -> Result<Option<i32>> {
+    let mut signals = ShutdownSignals::register()?;
+    let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = std::future::IntoFuture::into_future(
+        axum::serve(listener, make_service).with_graceful_shutdown(async move {
+            let _ = graceful_rx.await;
+        }),
+    );
+    tokio::pin!(server);
+
+    let first_signal = tokio::select! {
+        result = &mut server => {
+            result?;
+            return Ok(None);
+        }
+        signal = signals.recv() => signal,
+    };
+
     health.start_shutdown();
+    eprintln!(
+        "rsia http shutdown requested ({}); draining in-flight requests for up to {}ms",
+        first_signal.label(),
+        timeout.as_millis()
+    );
+    let _ = graceful_tx.send(());
+
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    tokio::select! {
+        result = &mut server => {
+            result?;
+            Ok(None)
+        }
+        _ = &mut deadline => {
+            eprintln!(
+                "rsia http shutdown timed out after {}ms; forcing exit (code {EXIT_CODE_SHUTDOWN_TIMEOUT})",
+                timeout.as_millis()
+            );
+            Ok(Some(EXIT_CODE_SHUTDOWN_TIMEOUT))
+        }
+        second = signals.recv() => {
+            let code = second.force_exit_code();
+            eprintln!(
+                "rsia http received second shutdown signal ({}); forcing immediate exit (code {code})",
+                second.label()
+            );
+            Ok(Some(code))
+        }
+    }
 }
 
 /// E16.5 startup recovery gate, then the data-directory lock.
@@ -1177,5 +1332,27 @@ mod ag168_complete_binding_tests {
         assert_eq!(GATEWAY_HOST_ACTOR, "reference-host-gateway");
         drop(actual_mcp);
         mcp_service.store().close().await;
+    }
+
+    #[test]
+    fn default_shutdown_timeout_is_30_seconds_and_bounds_are_enforced() {
+        assert_eq!(
+            parse_shutdown_timeout_ms(None).unwrap(),
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_shutdown_timeout_ms(Some("100")).unwrap(),
+            std::time::Duration::from_millis(100)
+        );
+        assert_eq!(
+            parse_shutdown_timeout_ms(Some("300000")).unwrap(),
+            std::time::Duration::from_secs(300)
+        );
+        for bad in ["", "0", "99", "300001", "-1", "abc"] {
+            assert!(
+                parse_shutdown_timeout_ms(Some(bad)).is_err(),
+                "expected invalid timeout {bad:?} to fail"
+            );
+        }
     }
 }
