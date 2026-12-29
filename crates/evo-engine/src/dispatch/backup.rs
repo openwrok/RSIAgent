@@ -128,9 +128,7 @@ pub(super) async fn execute(
     let receipt = async {
         let mut current = begin_management_step(ctx, &mut session, claimed, control).await?;
         current.backup = Some(preparing.progress());
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.backup.preparing", &current.id)
             .await?;
@@ -175,9 +173,7 @@ pub(super) async fn execute(
     let receipt = async {
         let mut current = begin_management_step(ctx, &mut session, claimed, control).await?;
         current.backup = Some(progress.clone());
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.backup.prepared", &current.id)
             .await
@@ -218,9 +214,7 @@ pub(super) async fn execute(
     apply_completed_outcome(&mut current, &completed)?;
     // Any failure after rename leaves Prepared or Published provenance and the
     // real destination for the observed-exit reader; it never deletes output.
-    session
-        .put(ctx, "job", &current.id, ctx.actor(), &current)
-        .await?;
+    put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
     session
         .audit(ctx, "management.backup.published", &current.id)
         .await?;
@@ -337,9 +331,7 @@ pub(super) async fn finish_observed(
         }
     }
     let state = current.state;
-    session
-        .put(ctx, "job", &current.id, ctx.actor(), &current)
-        .await?;
+    put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
     session
         .audit(ctx, "management.backup.finish", &current.id)
         .await?;
