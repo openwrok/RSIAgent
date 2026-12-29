@@ -2969,6 +2969,8 @@ async fn a_broker_without_a_claim_refuses_a_job_group() {
     };
     assert!(refused(broker.dispatch(request.clone()).await));
     assert!(refused(broker.dispatch_compiler_bound(bound.clone()).await));
+    // The job's own settled request is refused before its row is looked at.
+    assert!(refused(broker.dispatch(bound.request.clone()).await));
     assert_eq!(call_rows(&fx).await.len(), before);
     assert_eq!(fx.gate.calls.load(Ordering::SeqCst), calls);
     // Same prefix, not a job identity: the guard lets it through.
@@ -4253,6 +4255,16 @@ async fn differs_after_redaction(name: &'static str) {
             .execute(&pool)
             .await
             }
+            // The row stays, but no longer says what it was asked.
+            "request_digest" => {
+                sqlx::query(
+                    "UPDATE root_budget_calls SET request_artifact_schema=NULL,
+                 request_artifact_digest=NULL,request_artifact_body=NULL WHERE call_id=?",
+                )
+                .bind(&call.call_id)
+                .execute(&pool)
+                .await
+            }
             _ => unreachable!(),
         }
         .unwrap();
@@ -4267,6 +4279,7 @@ async fn a_redacted_step_still_lists_how_its_registered_call_differs() {
         Box::pin(differs_after_redaction("root_budget_id")),
         Box::pin(differs_after_redaction("namespace")),
         Box::pin(differs_after_redaction("dispatch_group_id")),
+        Box::pin(differs_after_redaction("request_digest")),
     );
 }
 
