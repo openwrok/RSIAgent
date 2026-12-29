@@ -58,7 +58,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -1438,7 +1438,10 @@ def _validate_billing_scopes_field(
         or set(budget) != META_BUDGET_KEYS
         or budget["budget_line"] != "B-14"
         or not all(is_exact_int(budget[key]) for key in META_BUDGET_KEYS - {"budget_line"})
-        or (budget["search_micros"], budget["holdout_meta_micros"]) != (amounts.get("search"), amounts.get("holdout_meta"))
+    ):
+        add("registration_budget_invalid", "budget of the registration file is malformed")
+    elif (
+        (budget["search_micros"], budget["holdout_meta_micros"]) != (amounts.get("search"), amounts.get("holdout_meta"))
         or (budget["per_group_micros"], budget["per_stream_meta_micros"]) != (items["search"], items["holdout_meta"])
     ):
         add("registration_budget_mismatch", "budget of the registration file differs from the parts and item limits")
@@ -2369,6 +2372,10 @@ def authorization_lines(rel: str | None) -> frozenset[str]:
     return frozenset(BUDGET_LINE_RULES)
 
 
+def _unreadable_history() -> dict[str, Any]:
+    return _error("git_history_error", "the history of the checked commit cannot be read")
+
+
 def authorization_history(
     repo_root: Path, commit_ref: str, main_ref: str | None = None
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
@@ -2380,7 +2387,7 @@ def authorization_history(
     """
     env = _sanitized_git_env()
     env["GIT_GRAFT_FILE"] = os.devnull  # a graft would hide history
-    unreadable = [_error("git_history_error", "the history of the checked commit cannot be read")]
+    unreadable = [_unreadable_history()]
 
     def git(cwd: Path, *args: str) -> str | None:
         proc = _run_git(cwd, args, env=env)
@@ -2431,22 +2438,26 @@ def authorization_history(
             changed_in = token[1:].strip()
         elif _is_authorization_path(token.casefold()):
             violations.append({"path": token, "commit": changed_in, "lines": sorted(authorization_lines(token))})
-    found = _record_violations(root, git, commit)
-    early = _early_reading_violations(root, git, commit)
+    unlisted: list[str] = []  # records whose lines could not be looked up
+    found = _record_violations(root, git, commit, unlisted)
+    early = _early_reading_violations(root, git, commit, unlisted)
     found = None if found is None or early is None else found + early
     if found is None:
         return info, errors + unreadable, violations
-    return info, errors, violations + found
+    return info, errors + (unreadable if unlisted else []), violations + found
 
 
-def _record_lines(root: Path, commit: str, match: re.Match[str]) -> list[str]:
+def _record_lines(root: Path, commit: str, match: re.Match[str], unlisted: list[str]) -> list[str]:
     """The budget lines whose spend a record file holds; every line where that is unknown."""
     if match["line"] in BUDGET_LINE_RULES:
         return [match["line"]]
     if match["gate0"] is not None:
         return sorted(GATE0_BUDGET_LINES)
     lines = set()
-    for rel in _committed_authorization_paths(root, commit):
+    paths = _committed_authorization_paths(root, commit)
+    if paths is None:
+        unlisted.append(match.string)
+    for rel in paths or ():
         raw = _git_blob(root, commit, rel)
         try:
             doc = None if raw is None else parse_strict_json(raw)
@@ -2459,7 +2470,9 @@ def _record_lines(root: Path, commit: str, match: re.Match[str]) -> list[str]:
     return sorted(lines or BUDGET_LINE_RULES)
 
 
-def _record_violations(root: Path, git: Any, commit: str) -> list[dict[str, Any]] | None:
+def _record_violations(
+    root: Path, git: Any, commit: str, unlisted: list[str]
+) -> list[dict[str, Any]] | None:
     """Spending records on main are append-only and ledger readings are written once.
 
     One violation per record file and first-parent commit that removed it, changed
@@ -2492,11 +2505,13 @@ def _record_violations(root: Path, git: Any, commit: str) -> list[dict[str, Any]
             whole = before is not None and (before == b"" or before.endswith(b"\n"))
             if whole and after is not None and after.startswith(before):
                 continue
-        found.append({"path": token, "commit": changed_in, "lines": _record_lines(root, commit, match)})
+        found.append({"path": token, "commit": changed_in, "lines": _record_lines(root, commit, match, unlisted)})
     return found
 
 
-def _early_reading_violations(root: Path, git: Any, commit: str) -> list[dict[str, Any]] | None:
+def _early_reading_violations(
+    root: Path, git: Any, commit: str, unlisted: list[str]
+) -> list[dict[str, Any]] | None:
     """A ledger reading may not be dated after the first-parent commit that added it.
 
     It is written once, and the next authorization may be neither dated before it nor
@@ -2530,7 +2545,7 @@ def _early_reading_violations(root: Path, git: Any, commit: str) -> list[dict[st
         read_at = parse_iso_utc(data.get("read_at_utc")) if isinstance(data, dict) else None
         if read_at is not None and read_at > datetime.fromtimestamp(added_at, tz=timezone.utc):
             found.append({
-                "path": token, "commit": added_in, "lines": _record_lines(root, commit, match),
+                "path": token, "commit": added_in, "lines": _record_lines(root, commit, match, unlisted),
                 "rule": "read_after_commit",
             })
     return found
@@ -2573,7 +2588,10 @@ def _entry_record_errors(root: Path, commit: str) -> list[dict[str, Any]]:
         return [_error("git_history_error", "cannot list the files of the commit")]
     rows_known: dict[str, set[int]] = {}
     readings_known: set[str] = set()
-    for rel in _committed_authorization_paths(root, commit):
+    paths = _committed_authorization_paths(root, commit)
+    if paths is None:
+        return [_unreadable_history()]
+    for rel in paths:
         raw = _git_blob(root, commit, rel)
         try:
             doc = None if raw is None else parse_strict_json(raw)
@@ -2633,7 +2651,7 @@ def check_history(repo_root: Path | str, commit_ref: str = "HEAD") -> dict[str, 
     info, errors, violations = authorization_history(Path(repo_root), commit_ref)
     errors = errors + [_history_error(v, source=v["path"]) for v in violations]
     if info is not None:
-        errors += _entry_record_errors(Path(repo_root), info["commit"])
+        errors += [e for e in _entry_record_errors(Path(repo_root), info["commit"]) if e not in errors]
     return {
         "schema_version": RESULT_SCHEMA_VERSION,
         "valid": not errors,
@@ -2887,6 +2905,14 @@ def _git_blob(root: Path, commit: str, rel: str) -> bytes | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+def _absent_at(root: Path, commit: str, rel: str) -> bool:
+    """Whether the commit was listed and has no such path; a failed git call says nothing."""
+    if not commit or commit.startswith("-"):
+        return False
+    proc = _run_git(root, ["ls-tree", "--full-tree", "--name-only", commit, "--", rel])
+    return proc.returncode == 0 and not proc.stdout.strip()
+
+
 def _read_source(root: Path, rel: str, commit: str | None) -> bytes | None:
     """A source file under root. With a commit, the working tree must hold the committed bytes."""
     raw = _read_repo_file(root, rel)
@@ -2946,6 +2972,41 @@ def _snapshot_from(raw: bytes, rel: str, keys: Sequence[str], reg_id: Any) -> tu
         raise _SourceError(code, f"{rel}: {exc}") from exc
 
 
+def _snapshot_digest_then(
+    raw: bytes, location: tuple[str, Sequence[str]], reg_id: Any, doc: Mapping[str, Any],
+    others: Sequence[Mapping[str, Any]], *, root: Path, commit: str,
+) -> str | None:
+    """Digest the price source gave at a commit, None when it gave none.
+
+    The source of a B-14 rerun is the registration it supplements. Where the
+    supplement cannot be read now, location names the supplement itself.
+    """
+    rel, keys = location
+    try:
+        return _snapshot_from(raw, rel, keys, reg_id)[2]
+    except _SourceError as exc:
+        if exc.code != "supplement_registration_not_authorizable" or doc.get("budget_line") != "B-14":
+            return None
+    supplements = parse_strict_json(raw).get("supplements")
+    if not is_valid_sha256(supplements):
+        return None
+    for other in others:
+        name = other.get("registration_id")
+        if other.get("budget_line") != "B-14" or not is_valid_registration_id(name):
+            continue
+        rel = f"eval/registrations/{name}.json"
+        blob = _git_blob(root, commit, rel)
+        if blob is None:
+            continue
+        try:
+            if _digest_of_json(parse_strict_json(blob)) != supplements:
+                continue
+            return _snapshot_from(blob, rel, ("price_snapshot",), name)[2]
+        except (_SourceError, UnicodeDecodeError, ValueError, TypeError):
+            continue
+    return None
+
+
 def _registered_attempt_bound(
     root: Path, commit: str | None, entries: Sequence[tuple[str, Any]]
 ) -> int | None:
@@ -2999,12 +3060,13 @@ def _attempt_bound_in(raw: bytes | None, reg_id: str) -> int | None:
     return bound if is_exact_int(bound) and 1 <= bound <= MAX_GATE0_ATTEMPTS else None
 
 
-def _committed_authorization_paths(root: Path, commit: str) -> list[str]:
+def _committed_authorization_paths(root: Path, commit: str) -> list[str] | None:
+    """The authorization files of the commit; None, never empty, where they cannot be listed."""
     if commit.startswith("-"):
-        return []
+        return None
     proc = _run_git(root, ["ls-tree", "-r", "-z", "--name-only", commit, "--", "eval/budget", "eval/gate0"])
     if proc.returncode != 0:
-        return []
+        return None
     found = []
     for name in proc.stdout.decode("utf-8", errors="replace").split("\0"):
         leaf = name.rsplit("/", 1)[-1]
@@ -3849,6 +3911,58 @@ def _gate0_t0(
     return answer("not_set", not_checked=["deleted_approval_comments"])
 
 
+T0_WINDOW = timedelta(days=14)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _t0_window_fault(t0: Mapping[str, Any] | None, now: datetime) -> str | None:
+    """Why the 14-day check counted from the report's gate0_t0 does not pass; None if it does.
+
+    An undetermined T0 counts from the earliest candidate. A T0 that is not set has
+    not started the 14 days; a report without gate0_t0 says nothing and does not pass.
+    """
+    if t0 is None:
+        return "the report has no gate0_t0"
+    status = t0.get("status")
+    if status == "not_set":
+        return None
+    if status == "set":
+        dates = [t0.get("authorized_at_utc")]
+    elif status == "undetermined":
+        dates = [candidate.get("authorized_at_utc") for candidate in t0.get("candidates") or ()]
+    else:
+        return f"unknown gate0_t0 status {status!r}"
+    if not dates:
+        return "T0 is undetermined and there is no candidate to count from"
+    parsed = [parse_iso_utc(value) for value in dates]
+    if None in parsed:
+        return "T0 may be a file without a date"
+    if max(parsed) > now:
+        return "authorized_at_utc is in the future"
+    if now - min(parsed) >= T0_WINDOW:
+        return f"14 days or more since {min(parsed):%Y-%m-%dT%H:%M:%SZ}; stop and report"
+    return None
+
+
+def _t0_not_started(report: Mapping[str, Any]) -> bool:
+    """Whether a full scan at the head of main found no Gate 0 (B-01) authorization file at all.
+
+    gate0_t0 is null then, and the 14 days have not started. A null for any other reason does not count.
+    """
+    history = report.get("history") or {}
+    return (
+        report["valid"] is True
+        and history.get("commit_is_main_head") is True
+        and history.get("main_is_github_head") is True
+        and "gate0_t0" in report
+        and report["gate0_t0"] is None
+        and not any("B-01" in authorization_lines(entry["path"]) for entry in report["files"])
+    )
+
+
 def _never_approved_successors(
     groups: Mapping[Any, Sequence[tuple[str, Mapping[str, Any]]]],
     approval_codes: Mapping[str, set[str]],
@@ -4128,6 +4242,7 @@ def _apply_superseded_approval(
             key=lambda p: _seq_of(docs[p]),
         )
         held: dict[str, list[dict[str, Any]]] = {}
+        unreadable: set[str] = set()  # never tolerated; a rerun may not copy from these either
         for path in members:
             if by_path[path]["effective"] is not False or _seq_of(docs[path]) >= _seq_of(docs[top]):
                 continue
@@ -4139,6 +4254,8 @@ def _apply_superseded_approval(
                 continue
             unused = usage.get(path, _Usage()).unused
             allowed = SUPERSEDED_VALUE_FAULTS | (SUPERSEDED_PRICE_FAULTS if unused else frozenset())
+            if any(e["code"] == "registration_budget_invalid" for e in faults(path)):
+                unreadable.add(path)
             found = [e for e in faults(path) if e["code"] in allowed]
             if found:
                 held[path] = found
@@ -4187,10 +4304,10 @@ def _apply_superseded_approval(
             if original is None:
                 continue
             tainted = sorted(
-                other for other, found in held.items()
+                other for other in held.keys() | unreadable
                 if docs[other].get("registration_id") == original
                 and _seq_of(docs[other]) < _seq_of(docs[path])
-                and _WRONG_LIMIT_CODES & {e["code"] for e in found}
+                and (other in unreadable or _WRONG_LIMIT_CODES & {e["code"] for e in held[other]})
             )
             if tainted:
                 by_path[path]["errors"].append(_error(
@@ -4544,6 +4661,7 @@ def validate_files(
 
     # Every other authorization file in the repository: it decides which file is effective.
     others: list[tuple[str, Any, str | None]] = []
+    unlisted = False  # the authorization files of the commit could not be listed
     if have_repository:
         checked = {t["rel"] for t in targets if t["rel"] is not None}
         try:
@@ -4565,7 +4683,9 @@ def validate_files(
             except (OSError, UnicodeDecodeError, ValueError, TypeError):
                 others.append((rel, None, None))
         if commit is not None:
-            for rel in _committed_authorization_paths(base_root, commit):
+            committed = _committed_authorization_paths(base_root, commit)
+            unlisted = committed is None
+            for rel in committed or ():
                 if not os.path.lexists(base_root / rel):
                     collection_errors.append(
                         _error("git_working_tree_drift", f"{rel} of {commit} is not in the working tree", source=rel)
@@ -4794,34 +4914,54 @@ def validate_files(
                 else:
                     errors.extend(held)
                 git_infos[label] = git_info
-                # The price source was in place when the authorization was committed.
-                if git_info is not None and price_status == "matched_repository":
-                    then = _git_blob(base_root, git_info["modifying_commit"], location[0])
-                    try:
-                        earlier = None if then is None else _snapshot_from(
-                            then, location[0], location[1], location_id
-                        )[2]
-                    except _SourceError:
-                        earlier = None
+                # The price source held this snapshot when the authorization was committed,
+                # whatever it holds now.
+                if git_info is not None and have_repository and price_status is not None and location is not None:
+                    then_at = git_info["modifying_commit"]
+                    then = _git_blob(base_root, then_at, location[0])
+                    earlier = None if then is None else _snapshot_digest_then(
+                        then, location, location_id, doc, series_docs, root=base_root, commit=then_at
+                    )
                     if earlier != doc["price_snapshot_sha256"]:
-                        errors.append(
-                            _error(
-                                "price_source_late",
-                                f"{location[0]} did not hold this snapshot when the authorization was committed",
-                                source=label,
+                        if price_status == "matched_repository":
+                            errors.append(
+                                _error(
+                                    "price_source_late",
+                                    f"{location[0]} did not hold this snapshot when the authorization was committed",
+                                    source=label,
+                                )
                             )
-                        )
+                        # A source that was there, or may have been, held no proof of this
+                        # digest: the price was wrong as well, and it priced what was spent.
+                        if not any(e["code"] == "price_snapshot_sha256_mismatch" for e in errors) and (
+                            then is not None or not _absent_at(base_root, then_at, location[0])
+                        ):
+                            errors.append(
+                                _error(
+                                    "price_snapshot_sha256_mismatch",
+                                    f"{location[0]} did not give price_snapshot_sha256, or could not be read, "
+                                    "at the commit of the authorization",
+                                    field="price_snapshot_sha256",
+                                    source=label,
+                                )
+                            )
                 # The other registration values a file is checked against were in place as well.
                 if git_info is not None and have_repository:
                     then_at = git_info["modifying_commit"]
                     reg_id = doc.get("registration_id")
                     rel = f"eval/registrations/{reg_id}.json"
-                    if supplement is not None and _git_blob(base_root, then_at, rel) != _read_repo_file(base_root, rel):
-                        errors.append(_error(
-                            "registration_late",
-                            f"{rel} did not hold these bytes when the authorization was committed",
-                            source=label,
-                        ))
+                    if supplement is not None:
+                        blob = _git_blob(base_root, then_at, rel)
+                        if blob != _read_repo_file(base_root, rel):
+                            if blob is not None:
+                                message = (f"{rel} changed after the authorization was committed: "
+                                           "it did not hold these bytes then")
+                            elif _absent_at(base_root, then_at, rel):
+                                message = (f"{rel} was not in the repository when the authorization was committed; "
+                                           "this cannot be cured in place")
+                            else:
+                                message = f"{rel} could not be read at the commit of the authorization"
+                            errors.append(_error("registration_late", message, source=label))
                     # The file names an original B-14 registration, not its bytes: the scopes and
                     # budget it is checked against are those that came in with the authorization.
                     now = registrations.get(reg_id) if is_valid_registration_id(reg_id) else None
@@ -4962,6 +5102,9 @@ def validate_files(
                 root=base_root if have_repository else targets[0]["fpath"].resolve().parent,
                 main_commit=history["main_commit"], full_scan=full_scan,
             )
+    # A missing file may have gone unnoticed. The history may have reported the same already.
+    if unlisted and _unreadable_history() not in collection_errors:
+        collection_errors.append(_unreadable_history())
 
     # A newer file on main stops the one before it, approved or not (plan2:D-79). Until
     # the newer one is approved neither releases anything.
@@ -5364,6 +5507,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Fail-closed check that each file is cleanly tracked and each effective file is approved by the owner's GitHub comment (a superseded file checked together with the effective one may instead be revoked; that is reported in superseded_approval; a revocation names the path only, not the content, and that a revoked file is not rewritten rests on the history rule), with authorized_at_utc <= commit and approval times. The commit must be on the first-parent chain of --main-ref, and --main-ref must be at the commit GitHub gives for main (read with gh; a run that cannot read it is refused); a shallow clone is refused, and so is a budget line one of whose authorization files that chain changes, deletes or renames, or about one of whose authorization paths, absent from --main-ref, the owner made a statement.",
     )
     parser.add_argument(
+        "--require-t0-window",
+        action="store_true",
+        help=(
+            "Also exit 1 unless the 14 days counted from T0 (gate0_t0 in the report) are still running: "
+            "less than 14 days since its authorized_at_utc (exactly 14 is expired), or since the earliest "
+            "candidate where T0 is undetermined. A T0 that is not set passes, as does a valid report at "
+            "the head of main, GitHub's too, with no B-01 authorization file; no usable candidate, a "
+            "candidate without a date, a future date or any other report without gate0_t0 does not. The "
+            "reason goes to stderr; the report is unchanged. Needs --verify-git-commit and a full scan "
+            "(--repo-root without named files)."
+        ),
+    )
+    parser.add_argument(
         "--main-ref",
         default=None,
         help=f"The reference that stands for main under --verify-git-commit (default: {DEFAULT_MAIN_REF}).",
@@ -5395,14 +5551,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.check_history is not None:
-        if args.files or args.verify_git_commit or args.require_caps:
-            parser.error("--check-history takes no files, --verify-git-commit or --require-caps")
+        if args.files or args.verify_git_commit or args.require_caps or args.require_t0_window:
+            parser.error(
+                "--check-history takes no files, --verify-git-commit, --require-caps or --require-t0-window"
+            )
         report = check_history(args.repo_root or ".", args.check_history)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0 if report["valid"] else 1
 
     if args.main_ref is not None and not args.verify_git_commit:
         parser.error("--main-ref requires --verify-git-commit")
+    if args.require_t0_window and not args.verify_git_commit:
+        parser.error("--require-t0-window requires --verify-git-commit")
+    if args.require_t0_window and args.files:
+        parser.error("--require-t0-window needs a full scan: --repo-root without named files")
     main_ref = args.main_ref if args.main_ref is not None else DEFAULT_MAIN_REF
 
     if not args.files and args.repo_root is None:
@@ -5467,7 +5629,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     print(json.dumps(report, indent=2, sort_keys=True))
-    return 0 if report["valid"] else 1
+    passed = report["valid"]
+    if args.require_t0_window and not _t0_not_started(report):
+        fault = _t0_window_fault(report.get("gate0_t0"), _utc_now())
+        if fault is not None:
+            print(f"--require-t0-window: {fault}", file=sys.stderr)
+            passed = False
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

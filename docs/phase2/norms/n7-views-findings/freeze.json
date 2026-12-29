@@ -30,7 +30,7 @@
     {
       "id": "N7-operations",
       "path": "operations.json",
-      "sha256": "a9bea3cd6657bb27aa8dc848e208b6746f7b848f19a05e70a530bb73a8f08e85",
+      "sha256": "5813052f9106f8083a125477deda5d7fc33e7f0f82b83d24af0a8d861236baa2",
       "anchors": [
         "plan2:AM-54",
         "plan2:RV-18",
@@ -233,6 +233,23 @@
       "blocked_by": "plan2:D-103"
     },
     {
+      "id": "N7-s-view.candidate.diff.response",
+      "path": "schemas/view.candidate.diff.response.schema.json",
+      "sha256": "817a5c3ff3e20dd87618381629c4d3cc553d0b34ddb261d74e955fbf151b1a85",
+      "anchors": [
+        "plan2:AM-27",
+        "plan2:D-69",
+        "plan2:D-75",
+        "plan2:H1-04",
+        "plan2:H1-05",
+        "plan2:H1-11"
+      ],
+      "target_path": "conformance-vectors/phase2/views/schemas/view.candidate.diff.response.schema.json",
+      "status": "pending",
+      "scope": "extra",
+      "blocked_by": "plan2:D-103"
+    },
+    {
       "id": "N7-s-view.candidates.list.request",
       "path": "schemas/view.candidates.list.request.schema.json",
       "sha256": "969bac960031d199615b2283da5a3e30943ec1a1730ffb9467dca93416d73778",
@@ -351,7 +368,7 @@
     {
       "id": "N7-s-view.jobs.list.response",
       "path": "schemas/view.jobs.list.response.schema.json",
-      "sha256": "c489c66978e08360a8e67edf2aa865fdc3f47be2950fb8ee0a70e4142674bb9d",
+      "sha256": "f1e4bf0b097afcf07464cd289e30b0abd8ca82cd4b466e30a57791dfc274a42f",
       "anchors": [
         "plan2:AM-27",
         "plan2:D-69",
@@ -361,9 +378,6 @@
       ],
       "target_path": "conformance-vectors/phase2/views/schemas/view.jobs.list.response.schema.json",
       "status": "pending",
-      "pending_parts": [
-        "操作名、actor、状态键名"
-      ],
       "scope": "extra",
       "blocked_by": "plan2:D-103"
     },
@@ -583,6 +597,23 @@
       "blocked_by": "plan2:D-103"
     },
     {
+      "id": "N7-s-view.skills.search.response",
+      "path": "schemas/view.skills.search.response.schema.json",
+      "sha256": "ac7aa32e291703eaf7d382165cd2d6e62545ae8761ca2bf3edaa0af248564907",
+      "anchors": [
+        "plan2:AM-27",
+        "plan2:D-69",
+        "plan2:D-75",
+        "plan2:H1-04",
+        "plan2:D-60",
+        "plan2:H1-10"
+      ],
+      "target_path": "conformance-vectors/phase2/views/schemas/view.skills.search.response.schema.json",
+      "status": "pending",
+      "scope": "extra",
+      "blocked_by": "plan2:D-103"
+    },
+    {
       "id": "N7-v-finding-ack-note",
       "path": "vectors/finding-ack-note.json",
       "sha256": "52fff5b1e42980cee0f2751d5764a7fc904c75e459ba1369762d1e245f759949",
@@ -662,7 +693,7 @@
     {
       "id": "N7-views",
       "path": "views.json",
-      "sha256": "212e3c7ef4e9aa34f789abbe0b601d40629c6769cd3b8d670074d5839a398aac",
+      "sha256": "621c71e95773b79210f37c67eff4c9b00ac99a9651cab0903cccd7f1dd1a56c7",
       "anchors": [
         "plan2:AM-27",
         "plan2:AM-54",
@@ -673,8 +704,6 @@
       "target_path": "governance/views.json",
       "status": "candidate",
       "pending_parts": [
-        "view.candidate.diff 响应",
-        "view.skills.search 响应",
         "view.candidates.list（extra）",
         "view.candidate.diff（extra）",
         "view.releases.chain（extra）",
@@ -691,21 +720,6 @@
     }
   ],
   "pending": [
-    {
-      "id": "N7-P1",
-      "reason": "diff 视图各项字段名未给出",
-      "blocked_by": "任务 plan2:H-1（接线 PR 的首个提交）；验收 plan2:H1-04"
-    },
-    {
-      "id": "N7-P2",
-      "reason": "技能检索视图各项字段未给出（score 已定，见 views.json）",
-      "blocked_by": "任务 plan2:H-1（接线 PR 的首个提交）；验收 plan2:H1-10"
-    },
-    {
-      "id": "N7-P3",
-      "reason": "作业视图部分键名未给出",
-      "blocked_by": "任务 plan2:H-1（接线 PR 的首个提交）；验收 plan2:H1-04"
-    },
     {
       "id": "N7-P5",
       "reason": "快照计数字段键名未给出",
@@ -836,8 +850,8 @@
         "省略",
         "null"
       ],
-      "handled_as": "两者都接受",
-      "resolution": "not_frozen",
+      "handled_as": "视图中 finished_at 必填，无值为 null；库内作业对象仍按 plan2:RV-55 省略",
+      "resolution": "ruled",
       "scope": "extra"
     },
     {
@@ -1245,6 +1259,36 @@
       ],
       "handled_as": "应答结构暂不含该键；定下之前不得据本结构实现或验收 plan2:A3-11 的这一小项",
       "resolution": "not_frozen"
+    },
+    {
+      "id": "OQ-33",
+      "anchors": [
+        "plan2:D-69",
+        "plan2:H1-04"
+      ],
+      "question": "view.candidate.diff 的字段名、增减字节的算法、超出响应上限时如何截断未写明",
+      "readings": [
+        "超出后不再列文件",
+        "全部列出，只截正文"
+      ],
+      "handled_as": "见 schemas/view.candidate.diff.response.schema.json：文件全部列出，只截正文；增减字节含行尾换行，按未截断的差异计；摘要只在候选已撤时为 null",
+      "resolution": "ruled",
+      "scope": "extra"
+    },
+    {
+      "id": "OQ-34",
+      "anchors": [
+        "plan2:D-60",
+        "plan2:H1-10"
+      ],
+      "question": "view.skills.search 除 score 外的字段未写明",
+      "readings": [
+        "沿用 view.skills.list 的字段",
+        "只返 skill_id 与 score"
+      ],
+      "handled_as": "沿用 view.skills.list 的五个字段，加 score；单项不会超限，不设 item_truncated",
+      "resolution": "ruled",
+      "scope": "extra"
     }
   ]
 }

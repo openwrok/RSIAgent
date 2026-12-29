@@ -4,6 +4,8 @@ version.workspace=true
 edition.workspace=true
 publish.workspace=true
 license-file.workspace = true
+[features]
+test-seams = ["evo-core/test-seams"]
 [dependencies]
 rusqlite = { version = "=0.41.1", default-features = false }
 evo-core={path="../evo-core"}
@@ -15,6 +17,7 @@ tracing.workspace=true
 uuid.workspace=true
 unicode-normalization="=0.1.25"
 [dev-dependencies]
+evo-storage = { path = ".", features = ["test-seams"] }
 tempfile.workspace=true
 [lints]
 workspace=true

@@ -97,12 +97,78 @@ test('the view list is the twelve H-1 names', () => {
 test('mock responses match the frozen response schemas', () => {
   let checked = 0;
   for (const view of VIEWS) {
-    if (view === 'view.candidate.diff' || view === 'view.skills.search') continue;
     assert.deepEqual(check(responseSchema(view), RESPONSES[view]), [], view);
     checked += 1;
   }
-  assert.equal(checked, 10);
+  assert.equal(checked, 12);
   assert.notDeepEqual(check(responseSchema('view.skills.list'), { items: [{ id: 'x' }], next_cursor: null, as_of_ms: 0 }), []);
+});
+
+test('candidate diff, skill search and job list schemas accept and refuse', () => {
+  const refusals = (view, body) => check(responseSchema(view), body);
+  const accepted = (view, body) => assert.deepEqual(refusals(view, body), [], JSON.stringify(body).slice(0, 200));
+  const refused = (view, body) => assert.notDeepEqual(refusals(view, body), [], JSON.stringify(body).slice(0, 200));
+  const without = (object, key) => Object.fromEntries(Object.entries(object).filter(([name]) => name !== key));
+  const stub = { id: 'x', state: 'revoked' };
+  // Every key of the body and of its item is required, and neither takes another one.
+  const closed = (view, body, optional = []) => {
+    accepted(view, body);
+    for (const key of Object.keys(body)) refused(view, without(body, key));
+    refused(view, { ...body, extra: 1 });
+    const [item] = body.items;
+    for (const key of Object.keys(item)) if (!optional.includes(key)) refused(view, { ...body, items: [without(item, key)] });
+    refused(view, { ...body, items: [{ ...item, extra: 1 }] });
+  };
+  const withItem = (body, change) => ({ ...body, items: [{ ...body.items[0], ...change }] });
+
+  const diff = RESPONSES['view.candidate.diff'];
+  closed('view.candidate.diff', diff);
+  for (const change of ['added', 'modified', 'removed']) accepted('view.candidate.diff', withItem(diff, { change }));
+  accepted('view.candidate.diff', { ...withItem(diff, { unified_diff: '', truncated: true }), truncated: true });
+  accepted('view.candidate.diff', { ...diff, items: [] });
+  accepted('view.candidate.diff', withItem(diff, { unified_diff: 'a'.repeat(262144) }));
+  for (const change of [{ change: 'renamed' }, { unified_diff: null }, { added_bytes: -1 }, { removed_bytes: 1.5 }, { unified_diff: 'a'.repeat(262145) }]) {
+    refused('view.candidate.diff', withItem(diff, change));
+  }
+  refused('view.candidate.diff', { ...diff, next_cursor: 'c' });
+  refused('view.candidate.diff', withItem(diff, { truncated: true }));
+  refused('view.candidate.diff', withItem(diff, { removed_bytes: -1 }));
+  const digests = ['parent_digest', 'bundle_digest', 'edit_manifest_digest'];
+  const gone = { ...diff, items: [stub], parent_digest: null, bundle_digest: null, edit_manifest_digest: null };
+  accepted('view.candidate.diff', gone);
+  for (const key of digests) {
+    refused('view.candidate.diff', { ...diff, [key]: null });
+    refused('view.candidate.diff', { ...diff, [key]: 'A'.repeat(64) });
+    refused('view.candidate.diff', { ...diff, [key]: `${'a'.repeat(64)}\n` });
+    refused('view.candidate.diff', { ...gone, [key]: 'a'.repeat(64) });
+  }
+  refused('view.candidate.diff', { ...gone, truncated: true });
+  refused('view.candidate.diff', { ...gone, items: [] });
+  refused('view.candidate.diff', { ...gone, items: [{ ...stub, extra: 1 }] });
+  refused('view.candidate.diff', { ...gone, items: [stub, stub] });
+  refused('view.candidate.diff', { ...gone, items: diff.items });
+  refused('view.candidate.diff', { ...diff, items: [stub] });
+
+  const search = RESPONSES['view.skills.search'];
+  closed('view.skills.search', search);
+  accepted('view.skills.search', { ...search, items: [], next_cursor: 'c' });
+  for (const change of [{ score: 0 }, { score: null }, { content_bytes: -1 }, { content_prefix: 'a'.repeat(257) }, { applicability_prefix: 'a'.repeat(257) }, { item_truncated: false }]) {
+    refused('view.skills.search', withItem(search, change));
+  }
+  refused('view.skills.search', { ...search, items: [stub] });
+  refused('view.skills.search', { ...search, next_cursor: 'c'.repeat(513) });
+  refused('view.skills.search', { ...search, items: Array(51).fill(search.items[0]) });
+
+  const jobs = RESPONSES['view.jobs.list'];
+  closed('view.jobs.list', jobs);
+  for (const state of ['queued', 'running', 'draining', 'succeeded', 'failed', 'cancelled', 'blocked']) {
+    accepted('view.jobs.list', withItem(jobs, { state }));
+  }
+  accepted('view.jobs.list', withItem(jobs, { error_code: 'conflict', finished_at: 2, item_truncated: true }));
+  accepted('view.jobs.list', { ...jobs, items: [stub] });
+  for (const change of [{ state: 'revoked' }, { state: 'done' }, { operation: null }, { actor: null }, { finished_at: '2' }, { created_at: '1' }, { owner_actor: 'a' }]) {
+    refused('view.jobs.list', withItem(jobs, change));
+  }
 });
 
 // Some hosts have IPv6 switched off. CI never skips the [::1] run.

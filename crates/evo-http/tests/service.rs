@@ -3253,3 +3253,76 @@ async fn budget_reconcile_http_and_non_root_admin_list_denial() {
     assert_eq!(denied["result"], Value::Null);
     server.abort();
 }
+
+/// A trace under the id of a service run is refused (plan2:A1-19).
+#[tokio::test]
+async fn a_trace_under_the_id_of_a_service_run_is_a_409() {
+    let (dir, state) = state(registry()).await;
+    let (base, server) = spawn(state).await;
+    let client = reqwest::Client::new();
+    let prepared = post(
+        &client,
+        &base,
+        "/v1/tools/prepare",
+        Some(AGENT_A_TOKEN),
+        json!({"request_key":"run-first","goal":"x","capabilities":[]}),
+    )
+    .await;
+    assert_eq!(prepared.status(), StatusCode::OK);
+    let prepared: Value = prepared.json().await.unwrap();
+    let trace = |id: &str| {
+        json!({
+            "schema_version":"rsia.optimization.source.v1",
+            "record":{
+                "id":id,"body":id.as_bytes(),"parent_family":"family-a",
+                "task_origin":"trusted_run","execution_attestation":"trusted_host",
+                "purpose":"development"
+            },
+            "trace":{
+                "run_id":id,"parent_family":"family-a","source_digest":d(id),
+                "purpose":"development","outcome":"success","diagnosis":null,
+                "excerpt":id,"seed":1
+            },
+            "excerpt_start":0,"excerpt_end":id.len()
+        })
+    };
+    let tables = || {
+        let output = std::process::Command::new("python3")
+            .args(["-I", "-c"])
+            .arg(
+                "import sqlite3,sys\n\
+                 c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)\n\
+                 for (n,) in c.execute(\"SELECT name FROM sqlite_master WHERE type='table' ORDER BY name\").fetchall(): print(n,sorted(repr(r) for r in c.execute('SELECT * FROM \"'+n+'\"')))",
+            )
+            .arg(dir.path().join("http.sqlite3"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        output.stdout
+    };
+    let id = prepared["run"]["id"].as_str().unwrap();
+    let before = tables();
+    let refused = post(
+        &client,
+        &base,
+        "/v1/host/trace",
+        Some(HOST_TOKEN),
+        trace(id),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let refused: Value = refused.json().await.unwrap();
+    assert_eq!(refused["error"]["code"], "conflict");
+    assert_eq!(tables(), before);
+    let other = post(
+        &client,
+        &base,
+        "/v1/host/trace",
+        Some(HOST_TOKEN),
+        trace("other-source"),
+    )
+    .await;
+    assert_eq!(other.status(), StatusCode::OK);
+    assert_ne!(tables(), before);
+    server.abort();
+}

@@ -23,13 +23,36 @@
         "anyOf": [
           {
             "type": "object",
+            "additionalProperties": false,
             "required": [
               "job_id",
-              "created_at"
+              "operation",
+              "actor",
+              "state",
+              "error_code",
+              "created_at",
+              "finished_at"
             ],
             "properties": {
               "job_id": {
                 "type": "string"
+              },
+              "operation": {
+                "type": "string"
+              },
+              "actor": {
+                "type": "string"
+              },
+              "state": {
+                "enum": [
+                  "queued",
+                  "running",
+                  "draining",
+                  "succeeded",
+                  "failed",
+                  "cancelled",
+                  "blocked"
+                ]
               },
               "error_code": {
                 "type": [
@@ -44,14 +67,12 @@
                 "type": [
                   "integer",
                   "null"
-                ],
-                "x-note": "缺省时省略或 null 见 OQ-07"
+                ]
               },
               "item_truncated": {
                 "type": "boolean"
               }
-            },
-            "x-note": "操作名、actor、状态的键名见 OQ-08"
+            }
           },
           {
             "type": "object",
@@ -86,5 +107,6 @@
       "type": "integer"
     }
   },
-  "x-maxBytes": 458752
+  "x-maxBytes": 458752,
+  "additionalProperties": false
 }

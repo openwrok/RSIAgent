@@ -42,7 +42,7 @@ class IndependentReviewTest(unittest.TestCase):
 
     def check(self, *comments, manifest=None):
         with patch.object(oa, "_run_gh", FakeGitHub(list(comments))):
-            return independent.check(self.root, manifest or self.manifest)
+            return independent._check(self.root, manifest or self.manifest)
 
     def by_reviewer(self, body, number=1, **override):
         return comment(body, number, user={"id": REVIEWER}, **override)
@@ -71,6 +71,27 @@ class IndependentReviewTest(unittest.TestCase):
     def test_an_integer_too_long_to_read_is_refused(self):
         with self.assertRaises(independent.ManifestError):
             independent.parse_json(b'{"bytes": ' + b"9" * 5000 + b"}")
+
+    def test_a_repeated_key_is_named(self):
+        self.assertEqual(independent.parse_json(b'{"a": 1, "b": {"a": 2}}'), {"a": 1, "b": {"a": 2}})
+        with self.assertRaisesRegex(independent.ManifestError, "repeats a key"):
+            independent.parse_json(b'{"a": 1, "a": 2}')
+
+    def test_numbers_outside_json_are_refused(self):
+        self.assertEqual(independent.parse_json(b'[-1.5e3, "NaN"]'), [-1500.0, "NaN"])
+        for constant in (b"NaN", b"Infinity", b"-Infinity"):
+            with self.subTest(constant=constant), self.assertRaisesRegex(independent.ManifestError, "not a JSON number"):
+                independent.parse_json(b'{"bytes": ' + constant + b"}")
+
+    def test_check_commit_is_the_only_entry(self):
+        self.assertTrue(callable(independent.check_commit))
+        self.assertFalse(hasattr(independent, "check"))
+
+    def test_a_revision_that_cannot_be_passed_to_git_is_refused(self):
+        for revision in ("HEAD\0", "\0"):
+            with self.subTest(revision=revision), patch.object(oa, "_run_gh", FakeGitHub([])):
+                with self.assertRaisesRegex(independent.ManifestError, "revision"):
+                    independent.check_commit(self.root, revision, self.raw)
 
     def test_equal_review_and_digests_stay_valid_after_an_unrelated_change(self):
         later = copy.deepcopy(self.manifest)
