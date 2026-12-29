@@ -608,3 +608,232 @@ fn a_large_input_stays_near_linear() {
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     assert_eq!(got.candidates.len(), 16);
 }
+
+/// A string as `[piece, count]` pairs.
+fn text(pieces: &[(&str, usize)]) -> String {
+    pieces.iter().map(|(s, n)| s.repeat(*n)).collect()
+}
+
+#[test]
+fn a_command_summary_never_cuts_its_exit_code() {
+    type Case<'a> = (&'a [(&'a str, usize)], i64, &'a str, &'a [(&'a str, usize)]);
+    // An empty diagnostic is a run that succeeded.
+    let cases: &[Case] = &[
+        (&[("make", 1)], 0, "", &[("command: make -> exit 0", 1)]),
+        (
+            &[("make", 1)],
+            2,
+            "error: z",
+            &[("command: make -> exit 2 | error: z", 1)],
+        ),
+        (
+            &[("x", 512)],
+            0,
+            "",
+            &[("command: ", 1), ("x", 493), (" -> exit 0", 1)],
+        ),
+        (
+            &[("x", 512)],
+            127,
+            "error: z",
+            &[("command: ", 1), ("x", 491), (" -> exit 127", 1)],
+        ),
+        (
+            &[("x", 512)],
+            -1,
+            "",
+            &[("command: ", 1), ("x", 492), (" -> exit -1", 1)],
+        ),
+        (
+            &[("x", 512)],
+            i64::MIN,
+            "",
+            &[
+                ("command: ", 1),
+                ("x", 474),
+                (" -> exit -9223372036854775808", 1),
+            ],
+        ),
+        (
+            &[("x", 493)],
+            0,
+            "",
+            &[("command: ", 1), ("x", 493), (" -> exit 0", 1)],
+        ),
+        (
+            &[("x", 493)],
+            127,
+            "",
+            &[("command: ", 1), ("x", 491), (" -> exit 127", 1)],
+        ),
+        (
+            &[("x", 492), ("界", 6)],
+            1,
+            "error: z",
+            &[("command: ", 1), ("x", 492), (" -> exit 1", 1)],
+        ),
+        (
+            &[("x", 493)],
+            1,
+            "error: z",
+            &[("command: ", 1), ("x", 493), (" -> exit 1", 1)],
+        ),
+        (
+            &[("x", 492)],
+            1,
+            "error: z",
+            &[("command: ", 1), ("x", 492), (" -> exit 1", 1)],
+        ),
+        (
+            &[("x", 490)],
+            1,
+            "error: z",
+            &[("command: ", 1), ("x", 490), (" -> exit 1", 1)],
+        ),
+        (
+            &[("x", 489)],
+            1,
+            "error: z",
+            &[("command: ", 1), ("x", 489), (" -> exit 1 | e", 1)],
+        ),
+        (
+            &[("x", 481)],
+            1,
+            "error: 界",
+            &[("command: ", 1), ("x", 481), (" -> exit 1 | error: ", 1)],
+        ),
+        (
+            &[("x", 480)],
+            1,
+            "error: 界",
+            &[("command: ", 1), ("x", 480), (" -> exit 1 | error: 界", 1)],
+        ),
+        (
+            &[("make ' -> exit 7' ", 1), ("x", 480)],
+            3,
+            "",
+            &[
+                ("command: make ' -> exit 7' ", 1),
+                ("x", 475),
+                (" -> exit 3", 1),
+            ],
+        ),
+    ];
+    for (subject, exit, diagnostic, summary) in cases {
+        let (subject, summary) = (text(subject), text(summary));
+        let outcome = if diagnostic.is_empty() { "ok" } else { "error" };
+        let mut trace = Trace::default();
+        trace.run_at(1, &subject, outcome, json!(exit), diagnostic);
+        let got = trace.extract();
+        assert_eq!(summaries(&got), [summary.as_str()], "{exit} {diagnostic}");
+        // The signal keeps the whole subject.
+        let signal = evo_storage::memory::signal::MemorySignal::command(&subject).unwrap();
+        assert_eq!(signal.subject(), subject);
+        assert_eq!(got.candidates[0].signal_sha256, signal.sha256().unwrap());
+    }
+}
+
+/// The summary of the fix of `command`, which failed with `error` and changed `paths`.
+fn fix_summary(command: &str, error: &str, paths: &[&str]) -> String {
+    let mut trace = Trace::default();
+    trace.run_at(1, command, "error", json!(1), error);
+    for (at, path) in (2..).zip(paths) {
+        trace.change(at, path);
+    }
+    trace.run_at(20, command, "ok", Value::Null, "");
+    let got = trace.extract();
+    assert_eq!(summaries(&got).len(), 1, "{got:?}");
+    summaries(&got)[0].to_owned()
+}
+
+#[test]
+fn a_fix_summary_leaves_out_what_it_cannot_hold_whole() {
+    let head = "fix: make | was: error: x";
+    let room = 512 - head.len() - " | changed: ".len();
+    let fits = "p".repeat(room);
+    assert_eq!(
+        fix_summary("make", "error: x", &[&fits]),
+        format!("{head} | changed: {fits}")
+    );
+    let long = "p".repeat(room + 1);
+    assert_eq!(fix_summary("make", "error: x", &[&long]), head);
+    // One path too long does not take the shorter ones with it.
+    assert_eq!(
+        fix_summary("make", "error: x", &[&long, "b.c"]),
+        format!("{head} | changed: b.c")
+    );
+    let first = "p".repeat(room - ", b.c".len());
+    assert_eq!(
+        fix_summary("make", "error: x", &[&first, "b.c", "c.c"]),
+        format!("{head} | changed: {first}, b.c")
+    );
+
+    // The error line is cut at a character boundary, the subject before it.
+    let command = "x".repeat(512 - "fix:  | was: ".len() - 8);
+    assert_eq!(
+        fix_summary(&command, "error: 界", &["a.c"]),
+        format!("fix: {command} | was: error: ")
+    );
+    for (left, was) in [(9, " | was: e"), (8, ""), (0, "")] {
+        let command = "x".repeat(512 - "fix: ".len() - left);
+        assert_eq!(
+            fix_summary(&command, "error: x", &["a.c"]),
+            format!("fix: {command}{was}")
+        );
+    }
+    let command = "x".repeat(512);
+    assert_eq!(
+        fix_summary(&command, "error: x", &["a.c"]),
+        format!("fix: {}", "x".repeat(507))
+    );
+}
+
+/// The summary of the edit of `path`, with a hunk at each of `starts`.
+fn path_summary(path: &str, starts: &[&str]) -> String {
+    let mut trace = Trace::default();
+    trace.change(1, path);
+    trace.diff = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n");
+    for start in starts {
+        trace.diff.push_str(&format!("@@ -1 {start} @@\n"));
+    }
+    let got = trace.extract();
+    assert_eq!(summaries(&got).len(), 1, "{got:?}");
+    summaries(&got)[0].to_owned()
+}
+
+#[test]
+fn a_path_summary_leaves_out_what_it_cannot_hold_whole() {
+    let hunks = " | hunks: +1,2, +6,2, +11";
+    let starts = ["+1,2", "+6,2", "+11"];
+    let path = "p".repeat(512 - "edit: ".len() - hunks.len());
+    assert_eq!(path_summary(&path, &starts), format!("edit: {path}{hunks}"));
+    let path = format!("{path}p");
+    assert_eq!(
+        path_summary(&path, &starts),
+        format!("edit: {path} | hunks: +1,2, +6,2")
+    );
+    let path = "p".repeat(512 - "edit:  | hunks: +1,2".len() + 1);
+    assert_eq!(path_summary(&path, &starts[..1]), format!("edit: {path}"));
+    let path = format!("{}界界", "p".repeat(504));
+    assert_eq!(
+        path_summary(&path, &starts),
+        format!("edit: {}", "p".repeat(504))
+    );
+    // With no hunk at all the label stays, as long as it fits.
+    assert_eq!(path_summary("a.bin", &[]), "edit: a.bin | hunks: ");
+}
+
+#[test]
+fn a_secret_in_a_path_left_out_of_a_summary_still_drops_the_candidate() {
+    let secret = format!("ghp_{}", "a1B2".repeat(10));
+    let long = "p".repeat(500);
+    let split = format!("{}\u{1}{}.c", &secret[..2], &secret[2..]);
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "error", json!(1), "error: x");
+    trace.change(2, &long);
+    trace.change(3, &split);
+    trace.run_at(4, "make", "ok", Value::Null, "");
+    let got = trace.extract();
+    assert!(got.candidates.is_empty(), "{got:?}");
+    assert_eq!(got.gap_reasons, ["output_tripwire:github_token"]);
+}

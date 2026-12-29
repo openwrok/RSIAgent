@@ -138,6 +138,9 @@ fn observed(events: &[TraceEvent], passed: &[u64]) -> Result<(Vec<Execution>, Ve
 struct Draft {
     signal: MemorySignal,
     failed: Option<bool>,
+    /// As it reads with no byte limit, for the tripwire.
+    whole: String,
+    /// Within `SUMMARY_MAX_BYTES`.
     summary: String,
     own_details: Option<String>,
     at: u64,
@@ -158,6 +161,36 @@ fn first_hit<'a>(
         Some(hit) => Some(hit.rule_id),
         None => lines.into_iter().find_map(|line| line.hit),
     })
+}
+
+/// `label`, the subject cut to leave room for `tail`, then `tail`.
+fn summary_head(label: &str, subject: &str, tail: &str) -> String {
+    let room = SUMMARY_MAX_BYTES - label.len() - tail.len();
+    format!("{label}{}{tail}", cut(subject, room))
+}
+
+/// Free text takes the room left; nothing of it, no label.
+fn push_text(summary: &mut String, label: &str, text: &str) {
+    let text = cut(
+        text,
+        SUMMARY_MAX_BYTES.saturating_sub(summary.len() + label.len()),
+    );
+    if !text.is_empty() {
+        summary.push_str(label);
+        summary.push_str(text);
+    }
+}
+
+/// Each item whole or not at all; with no item, no label.
+fn push_items(summary: &mut String, label: &str, items: &[&str]) {
+    let mut separator = label;
+    for item in items {
+        if summary.len() + separator.len() + item.len() <= SUMMARY_MAX_BYTES {
+            summary.push_str(separator);
+            summary.push_str(item);
+            separator = ", ";
+        }
+    }
 }
 
 fn command_and_fix(
@@ -187,16 +220,20 @@ fn command_and_fix(
         let Some(signal) = MemorySignal::command(&run.command) else {
             continue;
         };
-        let mut summary = format!("command: {} -> exit {exit_code}", signal.subject());
+        let tail = format!(" -> exit {exit_code}");
+        let mut whole = format!("command: {}{tail}", signal.subject());
+        let mut summary = summary_head("command: ", signal.subject(), &tail);
         let diagnostic = run.output.first_diagnostic.as_ref().filter(|_| run.failed);
         if let Some(line) = diagnostic {
-            summary.push_str(" | ");
-            summary.push_str(&line.text);
+            whole.push_str(" | ");
+            whole.push_str(&line.text);
+            push_text(&mut summary, " | ", &line.text);
         }
         let lines = &run.output.lines;
         drafts.push(Draft {
             signal,
             failed: Some(run.failed),
+            whole,
             summary,
             own_details: (!lines.is_empty()).then(|| joined(lines)),
             at: run.at,
@@ -230,12 +267,15 @@ fn fix(
         .collect();
     paths.reverse();
     let shown = &paths[..paths.len().min(CHANGED_PATHS_MAX)];
-    let summary = format!(
-        "fix: {} | was: {} | changed: {}",
+    let qualifier = signal.qualifier().unwrap_or("");
+    let whole = format!(
+        "fix: {} | was: {qualifier} | changed: {}",
         signal.subject(),
-        signal.qualifier().unwrap_or(""),
         shown.join(", ")
     );
+    let mut summary = summary_head("fix: ", signal.subject(), "");
+    push_text(&mut summary, " | was: ", qualifier);
+    push_items(&mut summary, " | changed: ", shown);
     let mut details = joined(&output.lines);
     details.push('\n');
     for section in paths
@@ -252,6 +292,7 @@ fn fix(
     drafts.push(Draft {
         signal,
         failed: None,
+        whole,
         summary,
         own_details: Some(details),
         at: succeeded_at,
@@ -284,8 +325,17 @@ fn path_drafts(changes: &[Change], sections: &Sections<'_>, drafts: &mut Vec<Dra
             }
         }
         details.truncate(cut(&details, PATCH_PREFIX_MAX_BYTES).len());
+        let whole = format!("edit: {} | hunks: {}", signal.subject(), hunks.join(", "));
+        let mut summary = summary_head("edit: ", signal.subject(), "");
+        if hunks.is_empty() {
+            // A section without hunks keeps the bare label.
+            push_items(&mut summary, "", &[" | hunks: "]);
+        } else {
+            push_items(&mut summary, " | hunks: ", &hunks);
+        }
         drafts.push(Draft {
-            summary: format!("edit: {} | hunks: {}", signal.subject(), hunks.join(", ")),
+            whole,
+            summary,
             signal,
             failed: None,
             own_details: Some(details),
@@ -312,7 +362,7 @@ fn select(drafts: Vec<Draft>, gap_reasons: &mut Vec<String>) -> Result<Vec<Candi
         // The cut of a summary could shorten a match below what a rule needs.
         draft.hit = draft
             .hit
-            .or(detect(&draft.summary)?.first().map(|hit| hit.rule_id));
+            .or(detect(&draft.whole)?.first().map(|hit| hit.rule_id));
         let sha256 = draft.signal.sha256()?;
         if latest.get(&sha256).is_none_or(|kept| kept.at <= draft.at) {
             latest.insert(sha256, draft);
@@ -326,7 +376,7 @@ fn select(drafts: Vec<Draft>, gap_reasons: &mut Vec<String>) -> Result<Vec<Candi
                 signal: draft.signal,
                 signal_sha256,
                 failed: draft.failed,
-                narrative_summary: cut(&draft.summary, SUMMARY_MAX_BYTES).to_owned(),
+                narrative_summary: draft.summary,
                 own_details: draft
                     .own_details
                     .map(|text| cut(&text, OWN_DETAILS_MAX_BYTES).to_owned()),
