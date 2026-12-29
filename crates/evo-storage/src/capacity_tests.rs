@@ -998,3 +998,23 @@ async fn admitting_one_run_beside_cleaned_ones() {
         }
     }
 }
+
+#[test]
+fn a_tombstone_of_any_revocable_kind_can_prove_a_cleanup() {
+    for (kind, known) in [
+        ("run", true),
+        ("artifact", true),
+        ("memory_record", true),
+        ("candidate", false),
+    ] {
+        let body = serde_json::json!({"id": "s",
+            "schema_version": crate::lifecycle::REVOKE_TOMBSTONE_SCHEMA,
+            "source_kind": kind, "reason": "r", "watermark_seq": 1,
+            "watermark_digest": "d", "created_at": 1});
+        assert_eq!(
+            super::tombstone(&body.to_string()).is_some(),
+            known,
+            "{kind}"
+        );
+    }
+}

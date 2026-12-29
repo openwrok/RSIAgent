@@ -491,3 +491,68 @@ async fn cancelling_a_running_revocation_drains_until_recovery_cancels_it() {
         "no tombstone, watermark or cleanup row"
     );
 }
+
+/// A memory record with a chosen id, in a bank of this namespace.
+async fn put_memory_record(store: &evo_storage::Store, database: &std::path::Path, id: &str) {
+    use evo_storage::memory::banks::{CreateBankRequest, DataUse, InstanceKind};
+    use evo_storage::sqlx::{self, Connection};
+    let mut session = store.session().await.unwrap();
+    let request = CreateBankRequest {
+        request_key: "memory-bank".into(),
+        repo_id: "repo".into(),
+        bank_label: "main".into(),
+        data_use: DataUse::Development,
+    };
+    let admin =
+        evo_core::Context::new(revocation_management::NS, "admin", evo_core::Role::Admin).unwrap();
+    let bank = session
+        .create_memory_bank(&admin, InstanceKind::PersistentDev, &request)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    let mut connection =
+        sqlx::SqliteConnection::connect(&format!("sqlite://{}", database.display()))
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO memory_records(record_id,bank_id,lineage_id,signal_sha256,scope_id,kind,state,narrative_summary,content_sha256,run_id,commit_seq,created_at_ms) VALUES(?,?,'lineage',?,'project','working_fact','active','summary',?,'run',1,0)",
+    )
+    .bind(id)
+    .bind(bank.bank_id)
+    .bind("a".repeat(64))
+    .bind("b".repeat(64))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_memory_record_is_revoked_and_its_unfinished_cleanup_is_reported() {
+    let fixture = Fixture::new().await;
+    put_memory_record(&fixture.store, &fixture.database, "rec-source").await;
+    let status = fixture
+        .run_job(
+            OPERATION,
+            revoke_payload("revoke-record", "memory_record", "rec-source"),
+        )
+        .await;
+    let (kind, id, cleanup_job_id, _, _) = revoked(&status);
+    assert_eq!(
+        (kind, id.as_str()),
+        (ManagementRevocationSourceKind::MemoryRecord, "rec-source")
+    );
+    let page = fixture
+        .run_job(
+            "cleanup.continue",
+            continue_payload("continue-record", &cleanup_job_id, 16),
+        )
+        .await;
+    assert_eq!(page["state"], json!("blocked"), "{page}");
+    assert_eq!(
+        page["result"]["source_kind"],
+        json!("memory_record"),
+        "{page}"
+    );
+    assert_eq!(page["result"]["cleanup_state"], json!("failed"), "{page}");
+}

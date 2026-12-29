@@ -984,7 +984,19 @@ impl LifecycleStore {
         validate_source(&source)?;
         evo_core::text(reason, "revoke reason", 512)?;
         valid_time(now)?;
-        let existing_source = session.object_row(ctx, &source.kind, &source.id).await?;
+        let source_exists = if source.kind == "memory_record" {
+            crate::revocation::registered_memory_record_in_tx(
+                &mut session.tx,
+                ctx.namespace(),
+                &source.id,
+            )
+            .await?
+        } else {
+            session
+                .object_row(ctx, &source.kind, &source.id)
+                .await?
+                .is_some()
+        };
         let existing_tombstone = session
             .object_row(ctx, "tombstone", &source.id)
             .await?
@@ -996,12 +1008,12 @@ impl LifecycleStore {
                     })
             })
             .transpose()?;
-        if existing_source.is_none() && existing_tombstone.is_none() {
+        if !source_exists && existing_tombstone.is_none() {
             return Err(Error::NotFound);
         }
         if let Some(tombstone) = existing_tombstone {
-            // A tombstone is keyed by the id of its source alone, so a run and an
-            // artifact that share an id share one tombstone, written for whichever
+            // A tombstone is keyed by the id of its source alone, so two sources
+            // of different kinds that share an id share one tombstone, written for whichever
             // was revoked first. A request for the other kind finds no job of its
             // own under that tombstone: it is a name conflict, not corruption (this
             // used to fall through to `Internal` below). Nothing is written for it:
@@ -1010,11 +1022,11 @@ impl LifecycleStore {
             // watermark sequence. Keying the tombstone by kind as well (§11.1) is a
             // separate change.
             if tombstone.source_kind != source.kind {
-                if existing_source.is_none() {
+                if !source_exists {
                     return Err(Error::NotFound);
                 }
                 let revoked_as = match tombstone.source_kind.as_str() {
-                    kind @ ("run" | "artifact") => kind,
+                    kind @ ("run" | "artifact" | "memory_record") => kind,
                     // Not a kind `begin_revoke` writes; do not echo a stored string.
                     _ => "an unrecognised source kind",
                 };
@@ -1037,7 +1049,9 @@ impl LifecycleStore {
             return status.ok_or(Error::Internal);
         }
         if source.kind == "artifact" {
-            existing_source.ok_or(Error::NotFound)?;
+            if !source_exists {
+                return Err(Error::NotFound);
+            }
             if !crate::revocation::registered_source_in_tx(
                 &mut session.tx,
                 ctx.namespace(),
@@ -4066,6 +4080,19 @@ async fn cleanup_node_content(
     if node.kind == "blob" {
         return cleanup_e16_blob(tx, store, ctx, job_id, node, now).await;
     }
+    // Its content is not in `objects` and nothing here redacts it yet: the job
+    // must not complete over it.
+    if node.kind == "memory_record" {
+        return mark_unknown_scope(
+            tx,
+            ctx,
+            job_id,
+            node,
+            "blocked_unknown_scope:memory_record",
+            now,
+        )
+        .await;
+    }
     let row: Option<(String, i64, String)> = sqlx::query_as(
         "SELECT body, CASE WHEN objects.kind='artifact' AND json_valid(objects.body)
          THEN EXISTS (
@@ -4983,9 +5010,10 @@ async fn insert_cleanup_event(
 }
 
 fn validate_source(source: &TypedObjectRef) -> Result<()> {
-    if source.kind != "run" && source.kind != "artifact" {
+    if !matches!(source.kind.as_str(), "run" | "artifact" | "memory_record") {
         return Err(Error::Invalid(
-            "initial E08 revoke source must be a run or strict E16 import_source artifact".into(),
+            "a revoke source must be a run, a strict E16 import_source artifact or a memory record"
+                .into(),
         ));
     }
     identifier(&source.id)
