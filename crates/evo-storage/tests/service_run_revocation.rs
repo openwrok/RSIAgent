@@ -8,6 +8,7 @@
 //!
 //! Real SQLite store, no model, no provider, zero monetary cost.
 
+use evo_core::capacity::CapacityItem;
 use evo_core::evidence::{Purpose, RevocableSourceKind};
 use evo_core::optimization::{OptimizationTrace, TraceOutcome};
 use evo_core::{Context, Error, Role, hash};
@@ -483,4 +484,200 @@ async fn a_derived_schema_less_artifact_that_is_not_a_service_run_still_blocks_c
     let done = finish(&store, status).await;
     assert_eq!(done.state, CleanupState::Failed);
     assert!(done.last_error.unwrap().contains("blocked_unknown_scope"));
+}
+
+const DETAILS: &str = "details-marker-91c4";
+const CONTENT: &str = "content-marker-55de";
+
+fn feedback_body(id: &str) -> Value {
+    json!({
+        "id": id, "owner": "agent", "verification": "self_reported_unverified",
+        "request": {
+            "request_key": "feedback-1", "run_id": RUN, "outcome": "failure",
+            "details": DETAILS, "failure_class": "reasoning",
+        },
+    })
+}
+
+fn proposal_body(id: &str) -> Value {
+    json!({
+        "id": id, "owner": "agent", "digest": hash(CONTENT.as_bytes()), "state": "proposed",
+        "improver_version": "unavailable", "evaluation_id": null, "approved_by": null,
+        "created_at": 1,
+        "proposal": {
+            "request_key": "proposal-1", "run_id": RUN, "kind": "skill",
+            "parent_snapshot": SNAPSHOT, "hypothesis": "h", "applicability": "a",
+            "counterexample": "c", "content": CONTENT, "evidence_refs": ["feedback-1"],
+            "required_capabilities": [], "dependencies": [],
+        },
+    })
+}
+
+async fn used(store: &Store, item: CapacityItem) -> u64 {
+    let mut session = store.session().await.unwrap();
+    let used = session.capacity_used(item).await.unwrap();
+    session.commit().await.unwrap();
+    used
+}
+
+fn placeholder(kind: &str, body: &Value, metadata: Value) -> Value {
+    json!({
+        "id": body["id"], "schema_version": "rsia.redacted.v1", "state": "source_revoked",
+        "original_kind": kind, "original_schema": null,
+        "original_digest": hash(body.to_string().as_bytes()), "metadata": metadata,
+    })
+}
+
+#[tokio::test]
+async fn feedback_and_a_proposal_of_a_service_run_are_cleared() {
+    let (_dir, _path, store) = database().await;
+    put_service_run(&store, &run_body(RUN)).await;
+    let feedback = feedback_body("feedback-1");
+    let proposal = proposal_body("candidate-1");
+    let mut decided = proposal_body("candidate-2");
+    decided["evaluation_id"] = json!("evaluation-1");
+    decided["approved_by"] = json!("admin");
+    let rows = [
+        ("feedback", &feedback, json!({})),
+        ("candidate", &proposal, json!({"state": "proposed"})),
+        ("candidate", &decided, json!({"state": "proposed"})),
+    ];
+    for (kind, body, _) in &rows {
+        let id = body["id"].as_str().unwrap();
+        put(&store, kind, id, body).await;
+        edge(&store, kind, id, "artifact", RUN).await;
+    }
+    assert_eq!(used(&store, CapacityItem::Run).await, 1);
+    assert_eq!(used(&store, CapacityItem::Skill).await, 2);
+
+    let status = begin_revoke(&store, &admin(), RUN).await.unwrap();
+    let done = finish(&store, status).await;
+    assert_eq!(done.state, CleanupState::Complete, "{done:?}");
+    for (kind, body, metadata) in rows {
+        let id = body["id"].as_str().unwrap();
+        assert_eq!(
+            get(&store, kind, id).await,
+            placeholder(kind, body, metadata),
+            "{id}"
+        );
+    }
+    // The run gives up its place; a cleared skill proposal still takes one.
+    assert_eq!(used(&store, CapacityItem::Run).await, 0);
+    assert_eq!(used(&store, CapacityItem::Skill).await, 2);
+}
+
+// Another `id` cannot be stored (a table CHECK); the predicate's own refusal of
+// it is tested beside it.
+#[tokio::test]
+async fn a_near_miss_of_feedback_or_a_proposal_still_blocks_cleanup() {
+    for (kind, id, inner, exact) in [
+        (
+            "feedback",
+            "feedback-1",
+            "request",
+            feedback_body("feedback-1"),
+        ),
+        (
+            "candidate",
+            "candidate-1",
+            "proposal",
+            proposal_body("candidate-1"),
+        ),
+    ] {
+        let mut cases = Vec::new();
+        for level in [None, Some(inner)] {
+            let keys: Vec<String> = level
+                .map_or(&exact, |key| &exact[key])
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            let mut more = exact.clone();
+            match level {
+                None => more["extra"] = json!(1),
+                Some(key) => more[key]["extra"] = json!(1),
+            }
+            cases.push(more);
+            for key in keys {
+                let mut less = exact.clone();
+                match level {
+                    None => less.as_object_mut().unwrap().remove(&key),
+                    Some(outer) => less[outer].as_object_mut().unwrap().remove(&key),
+                };
+                cases.push(less);
+                let mut wrong = exact.clone();
+                match level {
+                    None => wrong[&key] = json!(true),
+                    Some(outer) => wrong[outer][&key] = json!(true),
+                }
+                // A wrong `id` type is refused by the table CHECK.
+                if !(level.is_none() && key == "id") {
+                    cases.push(wrong);
+                }
+            }
+        }
+        cases.push(json!([id, "agent", exact[inner], "x"]));
+        let mut array = exact.clone();
+        array[inner] = Value::Array(
+            exact[inner]
+                .as_object()
+                .unwrap()
+                .values()
+                .cloned()
+                .collect(),
+        );
+        cases.push(array);
+
+        for body in cases {
+            let (_dir, _path, store) = database().await;
+            put_service_run(&store, &run_body(RUN)).await;
+            put(&store, kind, id, &body).await;
+            edge(&store, kind, id, "artifact", RUN).await;
+            let status = begin_revoke(&store, &admin(), RUN).await.unwrap();
+            let done = finish(&store, status).await;
+            assert_eq!(done.state, CleanupState::Failed, "{body}");
+            assert_eq!(
+                done.last_error,
+                Some(format!("blocked_unknown_scope:{kind}::")),
+                "{body}"
+            );
+            assert_eq!(get(&store, kind, id).await, body);
+        }
+    }
+}
+
+/// An older build stopped at these rows. The failed job is made here with a
+/// near miss, which is then put back to the exact record.
+#[tokio::test]
+async fn a_failed_job_of_an_older_build_completes_on_feedback_and_a_proposal() {
+    let (_dir, _path, store) = database().await;
+    put_service_run(&store, &run_body(RUN)).await;
+    let rows = [
+        ("feedback", "feedback-1", feedback_body("feedback-1")),
+        ("candidate", "candidate-1", proposal_body("candidate-1")),
+    ];
+    for (kind, id, body) in &rows {
+        let mut blocked = body.clone();
+        blocked["extra"] = json!(1);
+        put(&store, kind, id, &blocked).await;
+        edge(&store, kind, id, "artifact", RUN).await;
+    }
+    let status = begin_revoke(&store, &admin(), RUN).await.unwrap();
+    let failed = finish(&store, status).await;
+    assert_eq!(failed.state, CleanupState::Failed, "{failed:?}");
+    for (kind, id, body) in &rows {
+        put(&store, kind, id, body).await;
+    }
+    let retried = LifecycleStore::cleanup_step(&admin(), &store, &failed.job_id, 16, 40)
+        .await
+        .unwrap();
+    let done = finish(&store, retried).await;
+    assert_eq!(done.state, CleanupState::Complete, "{done:?}");
+    for (kind, id, _) in &rows {
+        assert_eq!(
+            get(&store, kind, id).await["schema_version"],
+            "rsia.redacted.v1"
+        );
+    }
 }
