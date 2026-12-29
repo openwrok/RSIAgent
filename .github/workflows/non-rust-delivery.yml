@@ -2,9 +2,9 @@ name: Non-Rust delivery
 on:
   push:
     branches: [main]
-    paths: ['frontend/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']
+    paths: ['frontend/**', 'eval/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']
   pull_request:
-    paths: ['frontend/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']
+    paths: ['frontend/**', 'eval/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,6 +26,22 @@ jobs:
           package-manager-cache: false
       - name: Non-Rust commands and complete console receipt
         run: python3 -B scripts/non_rust_delivery.py
+  sandbox-bwrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: bubblewrap from the Ubuntu archive, allowed to create user namespaces
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap
+          dpkg-query -W bubblewrap
+          sha256sum /usr/bin/bwrap
+          printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/bwrap
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+      - name: Isolation tried from inside the sandbox
+        run: /usr/bin/python3 -B -m unittest -v eval.tests.test_sandbox_bwrap
   zsh-round-trip:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
