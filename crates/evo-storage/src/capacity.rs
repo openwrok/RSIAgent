@@ -4,8 +4,8 @@
 //! lawful cleanup frees one: a forged tag, a malformed record or a body that
 //! does not parse keeps occupying it, and never fails the whole instance.
 use crate::{Session, internal};
-use evo_core::Result;
 use evo_core::capacity::CapacityItem;
+use evo_core::{ArtifactKind, CandidateState, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{Row, Sqlite, Transaction, sqlite::SqliteRow};
@@ -57,6 +57,26 @@ fn redaction_shape(kind: &str, id: &str, value: &Value) -> bool {
         && value["metadata"].is_object()
         && (kind == "replay_world" || value["id"].as_str() == Some(id))
         && (kind != "replay_world" || value["historical_transitions"].is_array())
+}
+
+/// Whether `value` is the whole of what a cleanup leaves of a proposal that is
+/// not a skill: it took no skill place before either. Anything less keeps one,
+/// and so does this form without the record of that cleanup.
+fn non_skill_proposal_placeholder(id: &str, value: &Value) -> bool {
+    let metadata = &value["metadata"];
+    value.as_object().is_some_and(|object| object.len() == 7)
+        && value["id"].as_str() == Some(id)
+        && value["schema_version"] == "rsia.redacted.v1"
+        && value["state"] == "source_revoked"
+        && value["original_kind"] == "candidate"
+        && value.get("original_schema").is_some_and(Value::is_null)
+        && digest(&value["original_digest"])
+        && metadata.as_object().is_some_and(|object| object.len() == 2)
+        && metadata["state"].is_string()
+        && CandidateState::deserialize(&metadata["state"]).is_ok()
+        && metadata["kind"].is_string()
+        && ArtifactKind::deserialize(&metadata["kind"])
+            .is_ok_and(|kind| kind != ArtifactKind::Skill)
 }
 
 /// A tombstone that is well formed on its own.
@@ -609,6 +629,36 @@ async fn stored(
     .map_err(internal)
 }
 
+/// The proposals among `judged` that are not skills and that a completed
+/// cleanup recorded replacing. Such a cleanup leaves a null schema, which
+/// `judge` does not accept of a candidate.
+async fn cleared_non_skill_proposals(
+    tx: &mut Transaction<'_, Sqlite>,
+    judged: &HashMap<Node, Option<Occupant>>,
+) -> Result<HashSet<Node>> {
+    let claimed: Vec<(&Node, &Value)> = judged
+        .iter()
+        .filter_map(|(node, occupant)| Some((node, occupant.as_ref()?.value.as_ref()?)))
+        .filter(|(node, value)| {
+            node.1 == "candidate" && non_skill_proposal_placeholder(&node.2, value)
+        })
+        .collect();
+    let nodes: Vec<&Node> = claimed.iter().map(|(node, _)| *node).collect();
+    let proofs = proofs(tx, &nodes).await?;
+    Ok(claimed
+        .into_iter()
+        .filter(|(node, value)| {
+            proofs.get(*node).into_iter().flatten().any(|proof| {
+                // Details that do not parse prove nothing.
+                proof.event == "content_redacted"
+                    && crate::lifecycle::parse_strict_json(&proof.details)
+                        .is_ok_and(|details| details["original_digest"] == value["original_digest"])
+            })
+        })
+        .map(|(node, _)| node.clone())
+        .collect())
+}
+
 /// Skill births: Skill candidates (never Improver ones), release candidates
 /// and staged Skill packages. A staged projection proven by its edge from a
 /// Current release candidate is the same Skill.
@@ -632,6 +682,7 @@ async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
         let text = |column| row.try_get::<String, _>(column).map_err(internal);
         judged.insert((text("namespace")?, text("kind")?, text("id")?), occupant);
     }
+    let cleared = cleared_non_skill_proposals(tx, &judged).await?;
     let mut ids = BTreeSet::new();
     let mut unmarked_releases = BTreeSet::new();
     let mut staged = Vec::new();
@@ -650,6 +701,9 @@ async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
             let Some(occupant) = judged.remove(&node).flatten() else {
                 continue;
             };
+            if cleared.contains(&node) {
+                continue;
+            }
             Some(occupant)
         } else {
             None
