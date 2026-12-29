@@ -5,8 +5,11 @@
 //! The fixtures mirror `tests/optimization.rs`: a real SQLite store, Host-issued
 //! source authority, fixture model and development runner ports with counters.
 
+#[path = "support/model_answer.rs"]
+mod model_answer;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
+
 use async_trait::async_trait;
 use evo_core::contract::{HostCapabilities, ImproverPatch, Profile, SkillSnapshot};
 use evo_core::evidence::{EvidenceSet, ExecutionAttestation, Purpose, SourceSelection, TaskOrigin};
@@ -592,7 +595,10 @@ fn editing_output(request: &ModelRequest) -> Result<(&'static str, String)> {
             },
         },
     };
-    Ok((id, serde_json::to_string(&vec![suggestion]).unwrap()))
+    Ok((
+        id,
+        crate::model_answer::model_answer(request, &[suggestion]),
+    ))
 }
 
 fn completed(request: ModelRequest, output: String, suffix: &str) -> ModelResponse {

@@ -753,6 +753,252 @@ async fn the_check_writes_nothing() {
     assert!(dump(&db.path).await == filled);
 }
 
+async fn audit_at(db: &Db, namespace: &str, operation: &str, entity: &str, at: u64) {
+    db.time.store(db.start + at, Ordering::SeqCst);
+    let mut session = db.store.session().await.unwrap();
+    session
+        .audit(&admin(namespace), operation, entity)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+}
+
+/// More records than one page of objects, and their times behind more audit rows
+/// than one page of the chain. The times run against the order of the ids.
+#[tokio::test]
+async fn records_and_times_beyond_the_first_page_are_read() {
+    const RECORDS: u64 = 70;
+    const OTHER_AUDITS: u64 = 520;
+    let db = database().await;
+    let ctx = admin("a");
+    let mut session = db.store.session().await.unwrap();
+    for index in 0..RECORDS {
+        let (candidate_id, report_id) = (format!("c-{index:03}"), format!("r-{index:03}"));
+        let body = candidate(&candidate_id, 2, "run-1");
+        put(&mut session, "a", "artifact", &candidate_id, &body).await;
+        for (kind, payload) in [
+            (
+                "evaluation_ticket_v2",
+                json!({"id": report_id, "candidate_digest": candidate_id}),
+            ),
+            ("formal_evaluation_v2", complete(&report_id)),
+        ] {
+            let id = physical(kind, &report_id);
+            let body = Envelope {
+                schema_version: ENVELOPE,
+                id: &id,
+                record_kind: kind,
+                payload: &payload,
+            };
+            put(&mut session, "a", "artifact", &id, &body).await;
+        }
+    }
+    for index in 0..OTHER_AUDITS {
+        session
+            .audit(&ctx, "other", &format!("other-{index}"))
+            .await
+            .unwrap();
+    }
+    for index in (0..RECORDS).rev() {
+        db.time.store(db.start + 1000 - index, Ordering::SeqCst);
+        for (operation, id) in [
+            ("release.candidate.stage", format!("c-{index:03}")),
+            ("complete_formal_evaluation", format!("r-{index:03}")),
+        ] {
+            session.audit(&ctx, operation, &id).await.unwrap();
+        }
+    }
+    session.commit().await.unwrap();
+
+    let done = backfill_projections(&db.store).await.unwrap();
+    assert_eq!(done.candidates, counts(RECORDS, RECORDS, 0));
+    assert_eq!(done.reports, counts(RECORDS, RECORDS, 0));
+    assert!(done.untimed.is_empty());
+    let expected = |row: &dyn Fn(u64, u64, u64) -> String| -> Vec<String> {
+        (0..RECORDS)
+            .rev()
+            .enumerate()
+            .map(|(place, index)| row(place as u64 + 1, index, (db.start + 1000 - index) * 1000))
+            .collect()
+    };
+    assert_eq!(
+        lines(&db.path, CANDIDATES).await,
+        expected(&|seq, index, at| format!("a {seq} c-{index:03} pending {at} r-{index:03}"))
+    );
+    assert_eq!(
+        lines(&db.path, REPORTS).await,
+        expected(&|seq, index, at| format!("a {seq} r-{index:03} noninferior active {at}"))
+    );
+}
+
+#[tokio::test]
+async fn equal_ids_in_two_namespaces_get_a_row_each() {
+    let db = database().await;
+    for namespace in ["a", "b"] {
+        let body = candidate("c-same", 2, "run-1");
+        object(&db, namespace, "artifact", body, None).await;
+        report(&db, namespace, "r-same", "c-same", &complete("r-same"), 1).await;
+    }
+    let done = backfill_projections(&db.store).await.unwrap();
+    assert_eq!(done.candidates, counts(2, 2, 0));
+    assert_eq!(done.reports, counts(2, 2, 0));
+    for table in [
+        "SELECT namespace||' '||seq||' '||candidate_id FROM view_candidate_index ORDER BY 1",
+        "SELECT namespace||' '||seq||' '||replace(report_id,'r-','c-') FROM view_report_index ORDER BY 1",
+    ] {
+        assert_eq!(lines(&db.path, table).await, ["a 1 c-same", "b 1 c-same"]);
+    }
+    // The check looks at the namespace too, for either table.
+    for removal in [
+        "DELETE FROM view_candidate_index WHERE namespace='b'",
+        "DELETE FROM view_report_index WHERE namespace='b'",
+    ] {
+        sql(&db.path, removal).await;
+        assert!(!projections_complete(&db.store).await.unwrap(), "{removal}");
+        let again = backfill_projections(&db.store).await.unwrap();
+        assert_eq!(again.candidates.projected + again.reports.projected, 1);
+        assert!(projections_complete(&db.store).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn a_left_out_report_row_is_a_mismatch_too() {
+    let db = database().await;
+    seed(&db).await;
+    sql(
+        &db.path,
+        "CREATE TRIGGER leave_out BEFORE INSERT ON view_report_index
+         WHEN NEW.report_id='r-2' BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .await;
+    let error = backfill_projections(&db.store).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Conflict(text) if text == "projection_backfill_mismatch"),
+        "{error:?}"
+    );
+    assert!(lines(&db.path, CANDIDATES).await.is_empty());
+    assert!(lines(&db.path, REPORTS).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_first_version_candidate_of_its_own_kind_is_projected() {
+    let db = database().await;
+    let body = candidate("c-old-kind", 1, "run-1");
+    object(&db, "a", "candidate", body, Some(("stage", 7))).await;
+    let done = backfill_projections(&db.store).await.unwrap();
+    assert_eq!(done.candidates, counts(1, 1, 0));
+    assert_eq!(
+        lines(&db.path, CANDIDATES).await,
+        [format!(
+            "a 1 c-old-kind pending {} -",
+            (db.start + 7) * 1000
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_report_is_revoked_through_its_ticket_alone() {
+    let db = database().await;
+    for id in ["r-gone", "r-live"] {
+        report(&db, "a", id, "c-none", &complete(id), 1).await;
+    }
+    // Nothing leads from the report to its ticket here.
+    let ticket = physical("evaluation_ticket_v2", "r-gone");
+    object(&db, "a", "tombstone", json!({"id": ticket}), None).await;
+    backfill_projections(&db.store).await.unwrap();
+    assert_eq!(
+        lines(
+            &db.path,
+            "SELECT report_id||' '||state FROM view_report_index ORDER BY report_id"
+        )
+        .await,
+        ["r-gone revoked", "r-live active"]
+    );
+}
+
+#[tokio::test]
+async fn a_time_is_that_of_the_first_audit_row_that_names_the_record() {
+    let db = database().await;
+    let stage = "release.candidate.stage";
+    let body = candidate("c-1", 2, "run-1");
+    object(&db, "a", "artifact", body, Some((stage, 10))).await;
+    audit_at(&db, "a", "release.approve", "c-1", 20).await;
+    // The ticket has the id of its report and is audited under it first.
+    audit_at(&db, "a", "issue_evaluation_ticket", "r-done", 30).await;
+    report(&db, "a", "r-done", "c-1", &complete("r-done"), 40).await;
+    // A report without a completion row is named by the witness of its content.
+    let id = physical("formal_evaluation_v2", "r-stopped");
+    envelope(
+        &db,
+        "a",
+        "formal_evaluation_v2",
+        "r-stopped",
+        &early("r-stopped"),
+    )
+    .await;
+    let witness = fingerprint(&("a", "artifact", &id)).unwrap();
+    let operation = format!("formal.evaluator.content.v1.{witness}");
+    audit_at(&db, "a", &operation, "content", 50).await;
+
+    let done = backfill_projections(&db.store).await.unwrap();
+    assert!(done.untimed.is_empty(), "{:?}", done.untimed);
+    let at = |seconds: u64| (db.start + seconds) * 1000;
+    assert_eq!(
+        lines(&db.path, CANDIDATES).await,
+        [format!("a 1 c-1 pending {} r-done", at(10))]
+    );
+    assert_eq!(
+        lines(&db.path, REPORTS).await,
+        [
+            format!("a 1 r-done noninferior active {}", at(40)),
+            format!("a 2 r-stopped early_stopped active {}", at(50)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn records_of_the_same_second_are_ordered_by_id() {
+    let db = database().await;
+    for id in ["c-z", "c-a", "c-m"] {
+        let body = candidate(id, 2, "run-1");
+        object(&db, "a", "artifact", body, Some(("stage", 3))).await;
+    }
+    backfill_projections(&db.store).await.unwrap();
+    assert_eq!(
+        lines(
+            &db.path,
+            "SELECT candidate_id FROM view_candidate_index ORDER BY seq"
+        )
+        .await,
+        ["c-a", "c-m", "c-z"]
+    );
+}
+
+/// The backfill takes the write lock before it reads: it waits for a writer
+/// that is already at work and sees what that one stored.
+#[tokio::test]
+async fn a_backfill_waits_for_a_writer_and_sees_its_record() {
+    let db = database().await;
+    seed(&db).await;
+    let mut writer = connect(&db.path).await;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    let body = candidate("c-late", 2, "run-1").to_string();
+    sqlx::query("INSERT INTO objects(namespace,kind,id,owner,body) VALUES('a','artifact','c-late','admin',?)")
+        .bind(body)
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    let finish = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        sqlx::query("COMMIT").execute(&mut writer).await.unwrap();
+    };
+    let (done, ()) = tokio::join!(backfill_projections(&db.store), finish);
+    assert_eq!(done.unwrap().candidates, counts(4, 4, 0));
+}
+
 fn peak_memory() -> String {
     std::fs::read_to_string("/proc/self/status")
         .unwrap_or_default()
