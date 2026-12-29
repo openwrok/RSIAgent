@@ -38,6 +38,19 @@ const NAMESPACE: &str = "tenant";
 const MARK: &str = "RAW-ANSWER-MARK";
 const PARENT: &str = "打开账本。\n记金额。\n";
 
+/// The frozen file and the constant hold the same bytes; a changed text needs a new constant.
+#[test]
+fn the_contract_text_is_the_frozen_one() {
+    let frozen: Value = serde_json::from_str(include_str!(
+        "../../../docs/phase2/norms/n6-control-plane/vectors/output-contract.json"
+    ))
+    .unwrap();
+    assert_eq!(frozen["constant"], "OUTPUT_CONTRACT_V1");
+    assert_eq!(frozen["text"], OUTPUT_CONTRACT_V1);
+    assert_eq!(frozen["utf8_bytes"], OUTPUT_CONTRACT_V1.len());
+    assert_eq!(frozen["sha256"], hash(OUTPUT_CONTRACT_V1.as_bytes()));
+}
+
 // ---------------------------------------------------------------------------
 // The step harness
 // ---------------------------------------------------------------------------
