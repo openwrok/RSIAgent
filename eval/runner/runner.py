@@ -983,8 +983,8 @@ class ExposureLedger:
         run_index: int,
         arm_run_id: str,
     ) -> dict[str, Any]:
-        if level not in ("l1", "l2"):
-            raise ValueError("exposure ledger level must be 'l1' or 'l2'")
+        if level not in ("gate0", "l1", "l2"):
+            raise ValueError("exposure ledger level must be 'gate0', 'l1', or 'l2'")
         entries = self._load()
         entry = {
             "cluster_id": cluster_id,
@@ -1461,8 +1461,8 @@ class TwoArmRunner:
             except sandbox_mod.SandboxSetupError as exc:
                 raise InfraFailureError(f"sandbox setup failed: {exc}") from exc
 
-            # Record L1/L2 exposure STRICTLY BEFORE launching executor.
-            if self.exposure_ledger is not None and self.level in ("l1", "l2"):
+            # Record exposure strictly BEFORE launching executor (plan2:D-41, plan2:LC-02a).
+            if self.exposure_ledger is not None and self.level in ("gate0", "l1", "l2"):
                 self.exposure_ledger.record_before_launch(
                     cluster_id=spec.cluster_id,
                     registration_id=self.registration_id,

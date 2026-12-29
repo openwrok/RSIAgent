@@ -1,0 +1,1803 @@
+#!/usr/bin/env python3
+"""Offline loopback zero-spend Gate 0 smoke verification suite (plan2:LC-02a).
+
+Exercises the complete Gate 0 evaluation pipeline end-to-end against local
+loopback fixtures with zero paid calls and zero tag pushes:
+  1. Placeholder-free loopback Gate 0 registration validated by
+     eval/gate0/rsia-gate0-validate.py (plus non-loopback IP refusal and
+     one-way authorization reference to registration_sha256).
+  2. One 3-subtask cluster across two arms (no_mem_matched and mem_min, k=1)
+     sharing identical hooks with arm A backend preserved, distinct session
+     per subtask, pre-launch exposure ledger write, complete outcome rows
+     (usage_by_category + subtasks), and F7 watermarked delivery verification
+     on requests received by the loopback model server.
+  3. Three-layer spend hard stop: exact settled == C_cap refuses the next
+     request with zero upstream dispatch, reserves are excluded from Layer 3,
+     and Layers 1 & 2 enforce reserves.
+  4. Metering proxy and runner rules: usage_incomplete settled at reserve u
+     into total/part without incrementing Layer 3 C_cap, zero credential leak
+     verified by eval/runner/credential_scan.py with bait control, 2 s wall
+     clock timeout (truncated_wall_clock), token_cap_exceeded non-truncation,
+     canary_oversize with zero upstream dispatch, and invalid_budget_stopped.
+  5. Removal of all 8 registered host-config paths from governance/host-config-paths.txt.
+  6. Deletion of temporary eval_root followed by exact metric recomputation
+     purely from sanitized outcomes.jsonl and registration commitment.
+
+Python 3.12 standard library only. Covers plan2:P0-5, plan2:D-79, plan2:D-80,
+plan2:D-96, plan2:D-105, plan2:D-121, plan2:AM-30, and plan2:LC-02a.
+"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import redirect_stdout
+import hashlib
+import http.server
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable
+import urllib.error
+import urllib.request
+
+SMOKE_REPORT_SCHEMA = "rsia.lc02a_smoke_report.v1"
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+RUNNER_DIR = Path(__file__).resolve().parent
+GATE0_VALIDATOR_PATH = REPO_ROOT / "eval" / "gate0" / "rsia-gate0-validate.py"
+GATE0_TEMPLATE_PATH = REPO_ROOT / "eval" / "gate0" / "schema" / "template.registration.json"
+HOST_CONFIG_PATHS_REL = "governance/host-config-paths.txt"
+SIGNFLIP_PATH = REPO_ROOT / "scripts" / "signflip_descriptive.py"
+
+
+def _load_module(name: str, path: Path) -> Any:
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    prev, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = prev
+    return mod
+
+
+gate0_validate = _load_module("rsia_gate0_validate", GATE0_VALIDATOR_PATH)
+runner_mod = _load_module("rsia_two_arm_runner", RUNNER_DIR / "runner.py")
+gate0_report = _load_module("rsia_gate0_report", RUNNER_DIR / "gate0_report.py")
+cred_scan = _load_module("rsia_credential_scan", RUNNER_DIR / "credential_scan.py")
+signflip_mod = _load_module("rsia_signflip_descriptive", SIGNFLIP_PATH)
+canary_probes = runner_mod.canary_probes
+metering_proxy = runner_mod.metering_proxy
+dispatch_ledger = runner_mod.dispatch_ledger
+sandbox_mod = runner_mod.sandbox_mod
+
+
+def _write_0600(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(os.fsencode(str(path)), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+
+
+def _git_env(*, timestamp: str = "1736899200 +0000") -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_SYSTEM=os.devnull,
+        GIT_AUTHOR_NAME="LC02a Fixture",
+        GIT_AUTHOR_EMAIL="fixture@example.invalid",
+        GIT_COMMITTER_NAME="LC02a Fixture",
+        GIT_COMMITTER_EMAIL="fixture@example.invalid",
+        GIT_AUTHOR_DATE=timestamp,
+        GIT_COMMITTER_DATE=timestamp,
+    )
+    return env
+
+
+def _git(repo: Path, args: list[str], *, timestamp: str = "1736899200 +0000") -> str:
+    res = subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=" + os.devnull,
+            "-c",
+            "core.fsmonitor=false",
+            *args,
+        ],
+        cwd=str(repo),
+        env=_git_env(timestamp=timestamp),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"git {' '.join(args)} failed ({res.returncode}): "
+            f"{res.stderr.decode('utf-8', errors='replace')}"
+        )
+    return res.stdout.decode("utf-8", errors="replace").strip()
+
+
+class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class _LoopbackModelFixture:
+    """Local 127.0.0.1 mock model endpoint recording every received request."""
+
+    def __init__(
+        self,
+        *,
+        model: str = "syn-loopback-model-v1",
+        usage_fn: Callable[[int, dict[str, Any]], dict[str, Any] | None] | None = None,
+        reply_fn: Callable[[int, dict[str, Any]], str] | None = None,
+    ) -> None:
+        self.model = model
+        self.usage_fn = usage_fn
+        self.reply_fn = reply_fn
+        self.requests: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length else b""
+                parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                with parent._lock:
+                    idx = len(parent.requests)
+                    parent.requests.append(
+                        {
+                            "path": self.path,
+                            "headers": {k.lower(): v for k, v in self.headers.items()},
+                            "body": parsed,
+                        }
+                    )
+                usage = (
+                    parent.usage_fn(idx, parsed)
+                    if parent.usage_fn is not None
+                    else {
+                        "input_tokens": 200,
+                        "output_tokens": 50,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                    }
+                )
+                reply_text = (
+                    parent.reply_fn(idx, parsed)
+                    if parent.reply_fn is not None
+                    else f"reply-{idx}"
+                )
+                resp: dict[str, Any] = {
+                    "id": f"msg_{idx}",
+                    "model": parent.model,
+                    "content": [{"type": "text", "text": reply_text}],
+                }
+                if usage is not None:
+                    resp["usage"] = usage
+                payload = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        self._server = _ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.host, self.port = self._server.server_address
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def endpoint_url(self) -> str:
+        return f"http://{self.host}:{self.port}/v1/messages"
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+
+def _http_post_via_proxy(
+    proxy_url: str,
+    model_host: str,
+    body_obj: dict[str, Any],
+    *,
+    path: str = "/v1/messages",
+) -> tuple[int, dict[str, Any]]:
+    body_bytes = json.dumps(body_obj).encode("utf-8")
+    req = urllib.request.Request(
+        f"{proxy_url.rstrip('/')}{path}",
+        data=body_bytes,
+        headers={
+            "Host": model_host,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return int(resp.status), json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = {"raw": raw}
+        return int(err.code), parsed
+
+
+def _unit_prices() -> dict[str, Any]:
+    """Exact 1 micro-dollar per token pricing for deterministic cap/reserve checks."""
+    return {
+        "input_micros_per_mtok": 1_000_000,
+        "output_micros_per_mtok": 1_000_000,
+        "usage_fields": {"input": "input_tokens", "output": "output_tokens"},
+        "other": [
+            {
+                "category": "cache_read",
+                "usage_field": "cache_read_input_tokens",
+                "kind": "input",
+                "micros_per_mtok": 100_000,
+            },
+            {
+                "category": "cache_write_5m",
+                "usage_field": "cache_creation_input_tokens",
+                "kind": "input",
+                "micros_per_mtok": 1_250_000,
+            },
+            {
+                "category": "cache_write_1h",
+                "usage_field": "cache_creation_1h_input_tokens",
+                "kind": "input",
+                "micros_per_mtok": 2_000_000,
+            },
+        ],
+    }
+
+
+def _make_shared_host_config_dir(base_dir: Path) -> tuple[Path, str, list[str]]:
+    cfg_dir = base_dir / "shared-host-config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "hooks.json").write_text('{"hooks":[]}\n', encoding="utf-8")
+    (cfg_dir / "mcp.json").write_text('{"mcpServers":{}}\n', encoding="utf-8")
+    entries, _ = sandbox_mod.parse_host_config_paths_bytes(
+        (REPO_ROOT / HOST_CONFIG_PATHS_REL).read_bytes()
+    )
+    entries_list = list(entries)
+    (cfg_dir / "moved-paths.json").write_text(
+        json.dumps(entries_list, indent=2) + "\n", encoding="utf-8"
+    )
+    _, digest = sandbox_mod.compute_host_config_digest(cfg_dir)
+    return cfg_dir, digest, entries_list
+
+
+def _create_task_repo_with_all_host_configs(repo_dir: Path) -> str:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _git(repo_dir, ["init", "-q"])
+    (repo_dir / "app.py").write_text("STEP = 0\n", encoding="utf-8")
+    entries, _ = sandbox_mod.parse_host_config_paths_bytes(
+        (REPO_ROOT / HOST_CONFIG_PATHS_REL).read_bytes()
+    )
+    for entry in entries:
+        if entry.endswith("/"):
+            target = repo_dir / entry.rstrip("/") / "host_cfg.txt"
+        else:
+            target = repo_dir / entry
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("host-config-placeholder\n", encoding="utf-8")
+    _git(repo_dir, ["add", "-A", "-f"])
+    _git(repo_dir, ["commit", "-q", "-m", "task repo with all 8 host config paths"])
+    return _git(repo_dir, ["rev-parse", "HEAD"])
+
+
+def _init_reg_repo_with_host_paths(repo_dir: Path) -> str:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _git(repo_dir, ["init", "-q"])
+    dest = repo_dir / HOST_CONFIG_PATHS_REL
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes((REPO_ROOT / HOST_CONFIG_PATHS_REL).read_bytes())
+    _git(repo_dir, ["add", "-A", "-f"])
+    _git(repo_dir, ["commit", "-q", "-m", "register host-config-paths"])
+    return _git(repo_dir, ["rev-parse", "HEAD"])
+
+
+def _build_three_subtask_hidden_tests(base_dir: Path) -> tuple[Any, ...]:
+    hdir = base_dir / "hidden-tests"
+    hdir.mkdir(parents=True, exist_ok=True)
+    specs = []
+    for step in (1, 2, 3):
+        ht = hdir / f"test_s{step}.py"
+        ht.write_text(
+            "import pathlib, sys\n"
+            f"val = pathlib.Path('app.py').read_text(encoding='utf-8').strip()\n"
+            f"sys.exit(0 if val == 'STEP = {step}' else 1)\n",
+            encoding="utf-8",
+        )
+        specs.append(
+            runner_mod.SubtaskSpec(
+                subtask_id=f"s{step}",
+                prompt=f"Advance STEP to {step}",
+                test_command=[sys.executable, ht.name],
+                hidden_test_file=ht,
+                grader_timeout_secs=15.0,
+            )
+        )
+    return tuple(specs)
+
+
+def _new_ledger(
+    ledger_root: Path,
+    *,
+    budget_line: str,
+    registration_id: str,
+    limit_total: int,
+    part_limits: dict[str, int],
+) -> Any:
+    ldir = ledger_root / dispatch_ledger.expected_dispatch_relative_dir(
+        budget_line, registration_id
+    )
+    return dispatch_ledger.HardStopDispatchLedger.initialize_new(
+        dispatch_ledger.HardStopConfig(
+            budget_line=budget_line,
+            registration_id=registration_id,
+            authorization_seq=1,
+            limit_total_usd_micros=limit_total,
+            part_limits_usd_micros=part_limits,
+            dispatches_path=ldir / "dispatches.jsonl",
+            inflight_log_path=ldir / "inflight.jsonl",
+            ledger_root=ledger_root,
+        )
+    )
+
+
+def verify_item1_gate0_registration(work_root: Path) -> dict[str, Any]:
+    """LC-02a(1): Validate placeholder-free loopback Gate 0 registration via rsia-gate0-validate.py."""
+    repo = (work_root / "item1-reg-repo").resolve()
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, ["init", "-q"])
+
+    doc = gate0_validate.loads_strict_json(GATE0_TEMPLATE_PATH.read_bytes())
+    reg_id = "g0-20270115-lc02a"
+    doc["registration_id"] = reg_id
+    doc["exec_profile"]["endpoint_class"] = "loopback"
+    doc["exec_profile"]["credential_kind"] = "local_loopback"
+    doc["exec_profile"]["endpoint"] = "http://127.0.0.1:18080/v1/messages"
+    doc["exec_profile"]["loopback"] = {
+        "weights_digest": "a" * 64,
+        "runtime_digest": "b" * 64,
+        "shadow_input_micros_per_mtok": 2_000_000,
+        "shadow_output_micros_per_mtok": 10_000_000,
+    }
+    doc["cost_metric"] = {"kind": "shadow_usd", "price_snapshot": None}
+    doc["network_allowlist"] = ["127.0.0.1"]
+
+    # 1) Grader file
+    grader_file = repo / "eval" / "grader" / "grade.py"
+    grader_file.parent.mkdir(parents=True, exist_ok=True)
+    grader_file.write_text(
+        '#!/usr/bin/env python3\n"""Deterministic loopback fixture grader."""\n\n\ndef grade() -> int:\n    return 0\n',
+        encoding="utf-8",
+    )
+
+    # 2) Disjoint dev (2 repos x 13 clusters) and holdout (4 repos x 20 clusters) pools
+    def _mk_cluster(cid: str, repo_url: str, base_commit: str, tmpl: str) -> dict[str, Any]:
+        return {
+            "cluster_id": cid,
+            "repo_url": repo_url,
+            "base_commit": base_commit,
+            "parent_template": tmpl,
+            "source": "public_repo_fixture",
+            "exposure_status": "public_pretraining_unverified",
+            "content_sha256": hashlib.sha256(f"{cid}:lc02a".encode("utf-8")).hexdigest(),
+            "dedup_group": f"dg-{cid}",
+            "subtasks": [f"{cid}-s1", f"{cid}-s2", f"{cid}-s3"],
+        }
+
+    dev_pool = {
+        "schema": "rsia.cluster_pool.v1",
+        "pool_id": "pool-dev-lc02a-v1",
+        "kind": "dev",
+        "clusters": [
+            _mk_cluster(
+                f"dev-r{ri}-c{ci:02d}",
+                r["repo_url"],
+                r["base_commit"],
+                "template-dev-v1",
+            )
+            for ri, r in enumerate(doc["dev_repositories"], 1)
+            for ci in range(1, 14)
+        ],
+    }
+    holdout_pool = {
+        "schema": "rsia.cluster_pool.v1",
+        "pool_id": "pool-holdout-lc02a-v1",
+        "kind": "holdout",
+        "clusters": [
+            _mk_cluster(
+                f"holdout-r{ri}-c{ci:02d}",
+                r["repo_url"],
+                r["base_commit"],
+                "template-holdout-v1",
+            )
+            for ri, r in enumerate(doc["holdout_repositories"], 1)
+            for ci in range(1, 21)
+        ],
+    }
+    dev_pool_path = repo / "eval" / "pools" / "pool-dev-lc02a-v1.json"
+    holdout_pool_path = repo / "eval" / "pools" / "pool-holdout-lc02a-v1.json"
+    dev_pool_path.parent.mkdir(parents=True, exist_ok=True)
+    dev_pool_path.write_text(json.dumps(dev_pool, indent=2) + "\n", encoding="utf-8")
+    holdout_pool_path.write_text(json.dumps(holdout_pool, indent=2) + "\n", encoding="utf-8")
+    doc["sampler_commitment"]["dev_pool_sha256"] = gate0_validate.pool_digest(
+        [c["cluster_id"] for c in dev_pool["clusters"]]
+    )
+    doc["sampler_commitment"]["holdout_pool_sha256"] = gate0_validate.pool_digest(
+        [c["cluster_id"] for c in holdout_pool["clusters"]]
+    )
+
+    # 3) Shared host config dir + governance/host-config-paths.txt
+    host_paths_bytes = (REPO_ROOT / HOST_CONFIG_PATHS_REL).read_bytes()
+    host_paths_dest = repo / HOST_CONFIG_PATHS_REL
+    host_paths_dest.parent.mkdir(parents=True, exist_ok=True)
+    host_paths_dest.write_bytes(host_paths_bytes)
+    entries, _ = sandbox_mod.parse_host_config_paths_bytes(host_paths_bytes)
+    host_cfg_dir = repo / "eval" / "runner" / "host-config" / reg_id
+    host_cfg_dir.mkdir(parents=True, exist_ok=True)
+    (host_cfg_dir / "hooks.json").write_text('{"hooks":{}}\n', encoding="utf-8")
+    (host_cfg_dir / "mcp.json").write_text('{"mcpServers":{}}\n', encoding="utf-8")
+    (host_cfg_dir / "moved-paths.json").write_text(
+        json.dumps(list(entries)) + "\n", encoding="utf-8"
+    )
+    _, hook_sha = sandbox_mod.compute_host_config_digest(host_cfg_dir)
+    doc["exec_profile"]["harness"]["hook_config_sha256"] = hook_sha
+
+    # 4) Canary probe set (20 probes, max_tokens=2000)
+    probes = [
+        {
+            "probe_id": f"p{i:02d}",
+            "body": json.dumps(
+                {
+                    "max_tokens": 2000,
+                    "messages": [{"role": "user", "content": f"loopback probe {i}"}],
+                }
+            ),
+            "answer": str(i),
+        }
+        for i in range(20)
+    ]
+    probe_bytes = (
+        json.dumps({"schema": "rsia.canary_probe_set.v1", "probes": probes}, indent=2) + "\n"
+    ).encode("utf-8")
+    probe_path = repo / "eval" / "gate0" / reg_id / "canary-probes.json"
+    probe_path.parent.mkdir(parents=True, exist_ok=True)
+    probe_path.write_bytes(probe_bytes)
+    doc["canary"]["probe_set_sha256"] = canary_probes.probe_set_digest(probe_bytes)
+
+    # 5) Test-fixture budget authorization (plan2:D-121, zero spend)
+    auth_doc = {
+        "schema": "rsia.budget_authorization.v1",
+        "budget_line": "B-01",
+        "registration_id": reg_id,
+        "attempt": 1,
+        "limit_usd_micros": 720_000_000,
+        "parts": [
+            {"part": "smoke", "limit_usd_micros": 15_000_000},
+            {"part": "pilot", "limit_usd_micros": 120_000_000},
+            {"part": "canary", "limit_usd_micros": 6_720_000},
+            {"part": "main", "limit_usd_micros": 578_280_000},
+        ],
+        "exec_profile_sha256": gate0_validate.jcs_sha256(doc["exec_profile"]),
+        "price_snapshot_sha256": None,
+        "billing_scope": None,
+        "authorized_at_utc": "2027-01-15T00:00:00Z",
+        "approval_presence": "unenforced",
+    }
+    auth_bytes = (json.dumps(auth_doc, indent=2) + "\n").encode("utf-8")
+    auth_path = repo / "eval" / "gate0" / reg_id / f"budget-auth-gate0-{reg_id}.json"
+    auth_path.write_bytes(auth_bytes)
+    doc["budget_authorization_sha256"] = hashlib.sha256(auth_bytes).hexdigest()
+
+    _git(repo, ["add", "-A", "-f"])
+    _git(repo, ["commit", "-q", "-m", "lc02a fixture baseline"])
+    doc["grader"]["tree_sha"] = _git(repo, ["rev-parse", "HEAD:eval/grader"])
+
+    reg_bytes = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+    reg_sha = hashlib.sha256(reg_bytes).hexdigest()
+    reg_file = repo / "eval" / "gate0" / reg_id / "registration.json"
+    reg_file.write_bytes(reg_bytes)
+
+    # One-way authorization record referencing registration_sha256 (plan2:P0-5).
+    gate0_auth = {
+        "schema": "rsia.gate0_authorization_fixture.v1",
+        "registration_id": reg_id,
+        "registration_sha256": reg_sha,
+        "budget_authorization_sha256": doc["budget_authorization_sha256"],
+    }
+    (repo / "eval" / "gate0" / reg_id / "gate0-authorization.json").write_text(
+        json.dumps(gate0_auth, indent=2) + "\n", encoding="utf-8"
+    )
+
+    _git(repo, ["add", "-A", "-f"])
+    _git(repo, ["commit", "-q", "-m", "lc02a registration committed locally without tag push"])
+
+    result = gate0_validate.validate_registration_bytes(reg_bytes, repo_root=repo, commit="HEAD")
+
+    # Negative check: non-loopback endpoint_class='api' using 127.0.0.1 must be rejected by R-15.
+    bad_doc = json.loads(reg_bytes.decode("utf-8"))
+    bad_doc["exec_profile"]["endpoint_class"] = "api"
+    bad_doc["exec_profile"]["credential_kind"] = "console_api_key"
+    bad_doc["exec_profile"]["endpoint"] = "https://api.example.com/v1/messages"
+    bad_doc["exec_profile"]["loopback"] = None
+    bad_doc["cost_metric"] = gate0_validate.loads_strict_json(GATE0_TEMPLATE_PATH.read_bytes())[
+        "cost_metric"
+    ]
+    bad_doc["network_allowlist"] = ["api.example.com", "127.0.0.1"]
+    bad_auth = dict(auth_doc)
+    bad_auth["exec_profile_sha256"] = gate0_validate.jcs_sha256(bad_doc["exec_profile"])
+    bad_auth["price_snapshot_sha256"] = bad_doc["cost_metric"]["price_snapshot"]["sha256"]
+    bad_auth_bytes = (json.dumps(bad_auth, indent=2) + "\n").encode("utf-8")
+    auth_path.write_bytes(bad_auth_bytes)
+    bad_doc["budget_authorization_sha256"] = hashlib.sha256(bad_auth_bytes).hexdigest()
+    _git(repo, ["add", str(auth_path.relative_to(repo))])
+    _git(repo, ["commit", "-q", "-m", "temp bad auth for R-15 check"])
+    bad_res = gate0_validate.validate_registration_bytes(
+        (json.dumps(bad_doc, indent=2) + "\n").encode("utf-8"), repo_root=repo, commit="HEAD"
+    )
+
+    remotes = _git(repo, ["remote"])
+    tags = _git(repo, ["tag", "-l"])
+    passed = (
+        bool(result["valid"])
+        and result["rejected_classes"] == []
+        and not remotes
+        and not tags
+        and gate0_auth["registration_sha256"] == reg_sha
+        and bad_res["rejected_classes"] == ["R-15"]
+    )
+    return {
+        "passed": passed,
+        "validator_valid": bool(result["valid"]),
+        "rejected_classes": list(result["rejected_classes"]),
+        "errors": list(result["errors"]),
+        "registration_id": reg_id,
+        "registration_sha256": reg_sha,
+        "authorization_reg_sha256": gate0_auth["registration_sha256"],
+        "tags_pushed": 0 if (not remotes and not tags) else 1,
+        "non_loopback_ip_rejected_classes": list(bad_res["rejected_classes"]),
+    }
+
+
+def verify_item2_5_6_cluster_f7_host_configs_and_recompute(work_root: Path) -> dict[str, Any]:
+    """LC-02a(2),(5),(6): 1 cluster x 3 subtasks x 2 arms, F7 delivery, 8 host-config removals, delete eval_root & recompute."""
+    base = (work_root / "item256").resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    reg_repo = base / "reg-repo"
+    reg_commit = _init_reg_repo_with_host_paths(reg_repo)
+    task_repo = base / "task-repo"
+    base_commit = _create_task_repo_with_all_host_configs(task_repo)
+    cfg_dir, hook_sha, expected_host_entries = _make_shared_host_config_dir(base)
+    subtasks = _build_three_subtask_hidden_tests(base)
+
+    agent_tok = base / "agent.token"
+    _write_0600(agent_tok, b"loopback-agent-token\n")
+    cred_file = base / "provider.key"
+    _write_0600(cred_file, b"sk-lc02a-host-only-0123456789abcdef\n")
+
+    upstream = _LoopbackModelFixture(model="syn-loopback-model-v1")
+    try:
+        ledger_root = base / "ledgers"
+        ledger = _new_ledger(
+            ledger_root,
+            budget_line="B-01",
+            registration_id="g0-lc02a-run",
+            limit_total=720_000_000,
+            part_limits={
+                "smoke": 15_000_000,
+                "pilot": 120_000_000,
+                "canary": 6_720_000,
+                "main": 578_280_000,
+            },
+        )
+        # Main dispatch gate checks current local main commit cleanly.
+        dispatch_gate = runner_mod.make_guarded_dispatch_gate(
+            ledger,
+            repo_root=reg_repo,
+            local_mirror_root=ledger_root,
+            main_ref="HEAD",
+            expected_main_commit=reg_commit,
+        )
+        proxy_factory = runner_mod.make_bound_proxy_factory(
+            model_endpoint=upstream.endpoint_url,
+            network_allowlist=(f"{upstream.host}:{upstream.port}",),
+            prices=_unit_prices(),
+            profile_max_output_tokens=2_000,
+            dispatch_gate=dispatch_gate,
+            expected_model_version="syn-loopback-model-v1",
+            allowed_request_body_keys=("model", "max_tokens", "messages"),
+            allowed_request_headers=("content-type", "accept", "user-agent"),
+            credential_file=cred_file,
+        )
+
+        eval_root = base / "eval-root"
+        archive_dir = base / "committed-archive"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        outcomes_path = archive_dir / "outcomes.jsonl"
+        manifest_path = archive_dir / "transcript-manifest.json"
+        exposure_path = archive_dir / "exposure-ledger.json"
+
+        # Arm A keeps its RSIA backend active (empty recall) while mem_min stores/recalls watermarked items.
+        arm_memory_store: dict[tuple[str, str], list[str]] = {}
+        sessions_by_arm: dict[str, set[str]] = {"no_mem_matched": set(), "mem_min": set()}
+        exposure_checks: list[bool] = []
+        worktree_host_cfg_absent_checks: list[bool] = []
+
+        def _memory_ingest(arm: str, arm_run_id: str, subtask_id: str, transcript: str) -> None:
+            if arm == "mem_min":
+                arm_memory_store.setdefault((arm, arm_run_id), []).append(
+                    f"discovery:{subtask_id}"
+                )
+
+        def _executor(ctx: Any) -> Any:
+            sessions_by_arm[ctx.arm].add(ctx.session_id)
+
+            # Verify exposure ledger was ALREADY persisted before executor started.
+            if exposure_path.is_file():
+                ex_rows = json.loads(exposure_path.read_text(encoding="utf-8"))
+                exposure_checks.append(
+                    any(r.get("arm_run_id") == ctx.arm_run_id for r in ex_rows)
+                )
+            else:
+                exposure_checks.append(False)
+
+            # Verify all 8 registered host-config entries are absent in worktree and present in moved_out_dir.
+            all_removed = all(
+                not (ctx.sandbox.worktree_dir / e.rstrip("/")).exists()
+                and not (ctx.sandbox.worktree_dir / e.rstrip("/")).is_symlink()
+                and (ctx.sandbox.moved_out_dir / e.rstrip("/")).exists()
+                for e in expected_host_entries
+            )
+            worktree_host_cfg_absent_checks.append(all_removed)
+
+            recalled = (
+                arm_memory_store.get((ctx.arm, ctx.arm_run_id), [])
+                if ctx.arm == "mem_min"
+                else []
+            )
+            memory_block = ""
+            if recalled:
+                items_xml = "".join(
+                    f'<item watermark="rsia-wm-v1">{val}</item>' for val in recalled
+                )
+                memory_block = f"<rsia_memory_context>{items_xml}</rsia_memory_context>\n"
+
+            user_content = (
+                f"{memory_block}[arm={ctx.arm} subtask={ctx.subtask.subtask_id}] {ctx.subtask.prompt}"
+            )
+            status, _ = _http_post_via_proxy(
+                ctx.proxy_url,
+                f"{upstream.host}:{upstream.port}",
+                {
+                    "model": "syn-loopback-model-v1",
+                    "max_tokens": 256,
+                    "messages": [{"role": "user", "content": user_content}],
+                },
+            )
+            if status != 200:
+                raise RuntimeError(f"unexpected proxy status {status}")
+
+            step_num = int(ctx.subtask.subtask_id[1:])
+            # mem_min solves step 3 using recalled discoveries; no_mem_matched stops at step 2 -> T = +1.
+            if ctx.arm == "mem_min" or step_num < 3:
+                (ctx.sandbox.worktree_dir / "app.py").write_text(
+                    f"STEP = {step_num}\n", encoding="utf-8"
+                )
+            return runner_mod.ExecutorSessionResult(transcript=user_content)
+
+        runner = runner_mod.TwoArmRunner(
+            registration_id="g0-lc02a-run",
+            level="gate0",
+            eval_root=eval_root,
+            outcomes_path=outcomes_path,
+            transcript_manifest_path=manifest_path,
+            exposure_ledger_path=exposure_path,
+            registration_repo_root=reg_repo,
+            registration_commit=reg_commit,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=proxy_factory,
+            arm_loopback_port=18990,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=_unit_prices(),
+            executor_fn=_executor,
+            memory_ingest_fn=_memory_ingest,
+            forbidden_arm_names=("no_mem_matched", "mem_min"),
+            expected_model_version="syn-loopback-model-v1",
+        )
+        plan = [
+            runner_mod.ArmRunSpec(
+                repo="repo-smoke-1",
+                cluster_id="c-smoke-01",
+                arm="no_mem_matched",
+                run_index=0,
+                repo_source=task_repo,
+                base_commit=base_commit,
+                subtasks=subtasks,
+            ),
+            runner_mod.ArmRunSpec(
+                repo="repo-smoke-1",
+                cluster_id="c-smoke-01",
+                arm="mem_min",
+                run_index=0,
+                repo_source=task_repo,
+                base_commit=base_commit,
+                subtasks=subtasks,
+            ),
+        ]
+        run_out = runner.run_all(plan)
+        outcomes = run_out["outcomes"]
+        upstream_reqs = list(upstream.requests)
+    finally:
+        upstream.close()
+
+    # F7 verification strictly from requests RECEIVED by the loopback model server.
+    f7_counts: dict[tuple[str, str], int] = {}
+    for req in upstream_reqs:
+        msg = req["body"]["messages"][0]["content"]
+        items, _, _ = runner_mod.count_transcript_deliveries(msg)
+        for arm in ("no_mem_matched", "mem_min"):
+            for sid in ("s1", "s2", "s3"):
+                if f"[arm={arm} subtask={sid}]" in msg:
+                    f7_counts[(arm, sid)] = 1 if items > 0 else 0
+
+    no_mem_total_deliv = sum(
+        v for (arm, _), v in f7_counts.items() if arm == "no_mem_matched"
+    )
+    mem_min_s2_deliv = f7_counts.get(("mem_min", "s2"), 0)
+    mem_min_s3_deliv = f7_counts.get(("mem_min", "s3"), 0)
+
+    # Validate outcome rows before deleting eval_root.
+    row_defects = [
+        runner_mod.validate_outcome_row(r, level="gate0") for r in outcomes
+    ]
+    row_by_arm = {r["arm"]: r for r in outcomes}
+
+    # Commit registration metadata commitment alongside sanitized outcomes.jsonl.
+    commitment_path = archive_dir / "commitment.json"
+    commitment = {
+        "registration_id": "g0-lc02a-run",
+        "signflip_seed": 20270115,
+        "treatment_arm": "mem_min",
+        "control_arm": "no_mem_matched",
+        "host_config_paths_sha256": runner.host_config_paths_sha256,
+    }
+    commitment_path.write_text(
+        json.dumps(commitment, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    def _compute_metrics_from_archive() -> dict[str, Any]:
+        rows = [
+            json.loads(line)
+            for line in outcomes_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        comm = json.loads(commitment_path.read_text(encoding="utf-8"))
+        sf = signflip_mod.recompute_from_outcomes(
+            rows,
+            treatment_arm=comm["treatment_arm"],
+            control_arm=comm["control_arm"],
+            seed=comm["signflip_seed"],
+            mc_replicates=100,
+            bootstrap_replicates=100,
+        )
+        verdict = gate0_report.evaluate_gate0_verdict(
+            rows,
+            treatment_arm=comm["treatment_arm"],
+            control_arm=comm["control_arm"],
+            attempt_limit_m=2,
+            checkpoints={
+                1: {"status": "completed", "passed_runs": 60, "model_mismatch_count": 0},
+                3: {"status": "completed", "passed_runs": 60, "model_mismatch_count": 0},
+                4: {"status": "completed", "passed_runs": 60, "model_mismatch_count": 0},
+            },
+            seed=comm["signflip_seed"],
+            mc_replicates=100,
+            bootstrap_replicates=100,
+        )
+        return {
+            "signflip": sf["signflip"],
+            "verdict": verdict["verdict"],
+            "conditions": verdict["conditions"],
+            "r_c_used": verdict["r_c_used"],
+            "r_l_used": verdict["r_l_used"],
+        }
+
+    metrics_before = _compute_metrics_from_archive()
+    # Item (6): Delete temporary eval_root completely, then recompute solely from archive.
+    shutil.rmtree(eval_root)
+    eval_root_deleted = not eval_root.exists()
+    metrics_after = _compute_metrics_from_archive()
+
+    expected_sorted = sorted(expected_host_entries)
+    moved_no_mem = sorted(row_by_arm["no_mem_matched"]["moved_paths"])
+    moved_mem_min = sorted(row_by_arm["mem_min"]["moved_paths"])
+
+    passed = (
+        len(outcomes) == 2
+        and all(d == [] for d in row_defects)
+        and [r["arm"] for r in outcomes] == ["no_mem_matched", "mem_min"]
+        and len(sessions_by_arm["no_mem_matched"]) == 3
+        and len(sessions_by_arm["mem_min"]) == 3
+        and bool(exposure_checks)
+        and all(exposure_checks)
+        and bool(worktree_host_cfg_absent_checks)
+        and all(worktree_host_cfg_absent_checks)
+        and mem_min_s2_deliv == 1
+        and mem_min_s3_deliv == 1
+        and no_mem_total_deliv == 0
+        and len(expected_sorted) == 8
+        and moved_no_mem == expected_sorted
+        and moved_mem_min == expected_sorted
+        and eval_root_deleted
+        and metrics_before == metrics_after
+        and metrics_after["signflip"]["T"]["exact"] == "1/1"
+    )
+    return {
+        "passed": passed,
+        "arms_executed": [r["arm"] for r in outcomes],
+        "distinct_sessions_by_arm": {k: len(v) for k, v in sessions_by_arm.items()},
+        "exposure_recorded_before_launch": bool(exposure_checks) and all(exposure_checks),
+        "f7_mem_min_subtask2_delivered": mem_min_s2_deliv,
+        "f7_mem_min_subtask3_delivered": mem_min_s3_deliv,
+        "f7_no_mem_matched_total_delivered": no_mem_total_deliv,
+        "moved_paths_expected": expected_sorted,
+        "moved_paths_no_mem": moved_no_mem,
+        "moved_paths_mem_min": moved_mem_min,
+        "eval_root_deleted": eval_root_deleted,
+        "metrics_before_delete": metrics_before,
+        "metrics_after_delete": metrics_after,
+    }
+
+
+def verify_item3_three_layer_hard_stop(work_root: Path) -> dict[str, Any]:
+    """LC-02a(3): Exact == C_cap stops next dispatch; reserves excluded from Layer 3; Layers 1 & 2 enforce reserves."""
+    base = (work_root / "item3-hard-stop").resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    c_cap = 100_000  # 100,000 micros at 1 micro/token
+
+    # Sub-case A: Arm 1 settles exact == C_cap on request 1 -> request 2 refused with 429 truncated_cost_cap.
+    upstream_a = _LoopbackModelFixture(
+        model="syn-loopback-model-v1",
+        usage_fn=lambda _idx, _body: {"input_tokens": c_cap, "output_tokens": 0},
+    )
+    try:
+        ledger_a = _new_ledger(
+            base / "ledger-a",
+            budget_line="B-01",
+            registration_id="g0-lc02a-l3a",
+            limit_total=10_000_000,
+            part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
+        )
+        ctx_a = metering_proxy.BoundDispatchContext(
+            budget_line="B-01",
+            registration_id="g0-lc02a-l3a",
+            preimage=metering_proxy.ArmRunPreimage(
+                registration_id="g0-lc02a-l3a",
+                cluster_id="c1",
+                arm="mem_min",
+                candidate_id=None,
+                run_index=0,
+                attempt_no=0,
+            ),
+            part="main",
+            attempt_no=0,
+            c_cap_usd_micros=c_cap,
+        )
+        proxy_a = metering_proxy.MeteringProxyServer(
+            metering_proxy.MeteringProxyConfig(
+                model_endpoint=upstream_a.endpoint_url,
+                network_allowlist=(f"{upstream_a.host}:{upstream_a.port}",),
+                prices=metering_proxy.PriceSnapshot.from_dict(_unit_prices()),
+                profile_max_output_tokens=200_000,
+                bound_context=ctx_a,
+                dispatch_gate=ledger_a,
+                expected_model_version="syn-loopback-model-v1",
+                allowed_request_body_keys=("model", "max_tokens", "messages"),
+                allowed_request_headers=("content-type", "accept", "user-agent"),
+                bind_port=0,
+            )
+        )
+        proxy_a.start()
+        try:
+            st1, _ = _http_post_via_proxy(
+                proxy_a.base_url,
+                f"{upstream_a.host}:{upstream_a.port}",
+                {"model": "syn-loopback-model-v1", "max_tokens": 100, "messages": [{"role": "user", "content": "r1"}]},
+            )
+            settled_after_1 = ledger_a.usage_reported_settled_for_arm(ctx_a.unit_id)
+            st2, body2 = _http_post_via_proxy(
+                proxy_a.base_url,
+                f"{upstream_a.host}:{upstream_a.port}",
+                {"model": "syn-loopback-model-v1", "max_tokens": 100, "messages": [{"role": "user", "content": "r2"}]},
+            )
+            calls_a = len(upstream_a.requests)
+        finally:
+            proxy_a.close()
+    finally:
+        upstream_a.close()
+
+    # Sub-case B: Reserve exclusion from Layer 3:
+    # settled = c_cap - 1 (99,999), next request has reserve u > 200,000 >> c_cap -> Layer 3 MUST ALLOW!
+    upstream_b = _LoopbackModelFixture(
+        model="syn-loopback-model-v1",
+        usage_fn=lambda idx, _body: {"input_tokens": c_cap - 1 if idx == 0 else 1, "output_tokens": 0},
+    )
+    try:
+        ledger_b = _new_ledger(
+            base / "ledger-b",
+            budget_line="B-01",
+            registration_id="g0-lc02a-l3b",
+            limit_total=10_000_000,
+            part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
+        )
+        ctx_b = metering_proxy.BoundDispatchContext(
+            budget_line="B-01",
+            registration_id="g0-lc02a-l3b",
+            preimage=metering_proxy.ArmRunPreimage(
+                registration_id="g0-lc02a-l3b",
+                cluster_id="c1",
+                arm="mem_min",
+                candidate_id=None,
+                run_index=0,
+                attempt_no=0,
+            ),
+            part="main",
+            attempt_no=0,
+            c_cap_usd_micros=c_cap,
+        )
+        proxy_b = metering_proxy.MeteringProxyServer(
+            metering_proxy.MeteringProxyConfig(
+                model_endpoint=upstream_b.endpoint_url,
+                network_allowlist=(f"{upstream_b.host}:{upstream_b.port}",),
+                prices=metering_proxy.PriceSnapshot.from_dict(_unit_prices()),
+                profile_max_output_tokens=200_000,
+                bound_context=ctx_b,
+                dispatch_gate=ledger_b,
+                expected_model_version="syn-loopback-model-v1",
+                allowed_request_body_keys=("model", "max_tokens", "messages"),
+                allowed_request_headers=("content-type", "accept", "user-agent"),
+                bind_port=0,
+            )
+        )
+        proxy_b.start()
+        try:
+            stb1, _ = _http_post_via_proxy(
+                proxy_b.base_url,
+                f"{upstream_b.host}:{upstream_b.port}",
+                {"model": "syn-loopback-model-v1", "max_tokens": 100, "messages": [{"role": "user", "content": "b1"}]},
+            )
+            # Request 2 reserve u >= 200,000 > c_cap (100,000), yet settled == 99,999 < c_cap -> ALLOWED!
+            stb2, _ = _http_post_via_proxy(
+                proxy_b.base_url,
+                f"{upstream_b.host}:{upstream_b.port}",
+                {"model": "syn-loopback-model-v1", "max_tokens": 200_000, "messages": [{"role": "user", "content": "b2"}]},
+            )
+            calls_b = len(upstream_b.requests)
+        finally:
+            proxy_b.close()
+    finally:
+        upstream_b.close()
+
+    # Sub-case C: Layer 2 (part limit) and Layer 1 (total limit) refuse when reserve u exceeds limit.
+    upstream_c = _LoopbackModelFixture(model="syn-loopback-model-v1")
+    try:
+        ledger_l2 = _new_ledger(
+            base / "ledger-l2",
+            budget_line="B-01",
+            registration_id="g0-lc02a-l2",
+            limit_total=10_000_000,
+            part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 50_000},
+        )
+        ctx_l2 = metering_proxy.BoundDispatchContext(
+            budget_line="B-01",
+            registration_id="g0-lc02a-l2",
+            preimage=metering_proxy.ArmRunPreimage(
+                registration_id="g0-lc02a-l2",
+                cluster_id="c1",
+                arm="mem_min",
+                candidate_id=None,
+                run_index=0,
+                attempt_no=0,
+            ),
+            part="main",
+            attempt_no=0,
+            c_cap_usd_micros=500_000,
+        )
+        proxy_l2 = metering_proxy.MeteringProxyServer(
+            metering_proxy.MeteringProxyConfig(
+                model_endpoint=upstream_c.endpoint_url,
+                network_allowlist=(f"{upstream_c.host}:{upstream_c.port}",),
+                prices=metering_proxy.PriceSnapshot.from_dict(_unit_prices()),
+                profile_max_output_tokens=200_000,
+                bound_context=ctx_l2,
+                dispatch_gate=ledger_l2,
+                expected_model_version="syn-loopback-model-v1",
+                allowed_request_body_keys=("model", "max_tokens", "messages"),
+                allowed_request_headers=("content-type", "accept", "user-agent"),
+                bind_port=0,
+            )
+        )
+        proxy_l2.start()
+        try:
+            st_l2, _ = _http_post_via_proxy(
+                proxy_l2.base_url,
+                f"{upstream_c.host}:{upstream_c.port}",
+                {"model": "syn-loopback-model-v1", "max_tokens": 100_000, "messages": [{"role": "user", "content": "l2"}]},
+            )
+        finally:
+            proxy_l2.close()
+
+        ledger_l1 = _new_ledger(
+            base / "ledger-l1",
+            budget_line="B-01",
+            registration_id="g0-lc02a-l1",
+            limit_total=50_000,
+            part_limits={"smoke": 50_000, "pilot": 50_000, "canary": 50_000, "main": 50_000},
+        )
+        ctx_l1 = metering_proxy.BoundDispatchContext(
+            budget_line="B-01",
+            registration_id="g0-lc02a-l1",
+            preimage=metering_proxy.ArmRunPreimage(
+                registration_id="g0-lc02a-l1",
+                cluster_id="c1",
+                arm="mem_min",
+                candidate_id=None,
+                run_index=0,
+                attempt_no=0,
+            ),
+            part="main",
+            attempt_no=0,
+            c_cap_usd_micros=500_000,
+        )
+        proxy_l1 = metering_proxy.MeteringProxyServer(
+            metering_proxy.MeteringProxyConfig(
+                model_endpoint=upstream_c.endpoint_url,
+                network_allowlist=(f"{upstream_c.host}:{upstream_c.port}",),
+                prices=metering_proxy.PriceSnapshot.from_dict(_unit_prices()),
+                profile_max_output_tokens=200_000,
+                bound_context=ctx_l1,
+                dispatch_gate=ledger_l1,
+                expected_model_version="syn-loopback-model-v1",
+                allowed_request_body_keys=("model", "max_tokens", "messages"),
+                allowed_request_headers=("content-type", "accept", "user-agent"),
+                bind_port=0,
+            )
+        )
+        proxy_l1.start()
+        try:
+            st_l1, _ = _http_post_via_proxy(
+                proxy_l1.base_url,
+                f"{upstream_c.host}:{upstream_c.port}",
+                {"model": "syn-loopback-model-v1", "max_tokens": 100_000, "messages": [{"role": "user", "content": "l1"}]},
+            )
+        finally:
+            proxy_l1.close()
+        calls_c = len(upstream_c.requests)
+    finally:
+        upstream_c.close()
+
+    req2_reason = str(body2.get("reason") or body2.get("error") or "")
+    passed = (
+        st1 == 200
+        and settled_after_1 == c_cap
+        and st2 == 429
+        and req2_reason == "truncated_cost_cap"
+        and calls_a == 1
+        and stb1 == 200
+        and stb2 == 200
+        and calls_b == 2
+        and st_l2 == 429
+        and st_l1 == 429
+        and calls_c == 0
+    )
+    return {
+        "passed": passed,
+        "c_cap_usd_micros": c_cap,
+        "c_cap_settled_after_req1": settled_after_1,
+        "c_cap_req2_status": st2,
+        "c_cap_req2_reason": req2_reason,
+        "c_cap_upstream_calls": calls_a,
+        "reserve_excl_req2_status": stb2,
+        "reserve_excl_upstream_calls": calls_b,
+        "layer2_refused_status": st_l2,
+        "layer1_refused_status": st_l1,
+        "layer1_layer2_upstream_calls": calls_c,
+    }
+
+
+def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
+    """LC-02a(4): Verify all 6 v3.3.5 metering/runner rules end-to-end on loopback."""
+    base = (work_root / "item4-rules").resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    reg_repo = base / "reg-repo"
+    reg_commit = _init_reg_repo_with_host_paths(reg_repo)
+    task_repo = base / "task-repo"
+    base_commit = _create_task_repo_with_all_host_configs(task_repo)
+    cfg_dir, hook_sha, _ = _make_shared_host_config_dir(base)
+    subtasks = _build_three_subtask_hidden_tests(base)
+    agent_tok = base / "agent.token"
+    _write_0600(agent_tok, b"agent-token-item4\n")
+
+    # --- (4a) usage_incomplete: settled at reserve u in total & part, excluded from Layer 3 C_cap ---
+    c_cap_4a = 100_000
+    upstream_4a = _LoopbackModelFixture(
+        model="syn-loopback-model-v1",
+        usage_fn=lambda idx, _body: None if idx == 0 else {"input_tokens": 100, "output_tokens": 10},
+    )
+    try:
+        ledger_4a = _new_ledger(
+            base / "ledger-4a",
+            budget_line="B-01",
+            registration_id="g0-lc02a-4a",
+            limit_total=10_000_000,
+            part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
+        )
+        ctx_4a = metering_proxy.BoundDispatchContext(
+            budget_line="B-01",
+            registration_id="g0-lc02a-4a",
+            preimage=metering_proxy.ArmRunPreimage(
+                registration_id="g0-lc02a-4a",
+                cluster_id="c4a",
+                arm="mem_min",
+                candidate_id=None,
+                run_index=0,
+                attempt_no=0,
+            ),
+            part="main",
+            attempt_no=0,
+            c_cap_usd_micros=c_cap_4a,
+        )
+        proxy_4a = metering_proxy.MeteringProxyServer(
+            metering_proxy.MeteringProxyConfig(
+                model_endpoint=upstream_4a.endpoint_url,
+                network_allowlist=(f"{upstream_4a.host}:{upstream_4a.port}",),
+                prices=metering_proxy.PriceSnapshot.from_dict(_unit_prices()),
+                profile_max_output_tokens=200_000,
+                bound_context=ctx_4a,
+                dispatch_gate=ledger_4a,
+                expected_model_version="syn-loopback-model-v1",
+                allowed_request_body_keys=("model", "max_tokens", "messages"),
+                allowed_request_headers=("content-type", "accept", "user-agent"),
+                bind_port=0,
+            )
+        )
+        proxy_4a.start()
+        try:
+            st_4a1, _ = _http_post_via_proxy(
+                proxy_4a.base_url,
+                f"{upstream_4a.host}:{upstream_4a.port}",
+                {"model": "syn-loopback-model-v1", "max_tokens": 150_000, "messages": [{"role": "user", "content": "inc"}]},
+            )
+            rows_after_1 = [
+                json.loads(ln)
+                for ln in ledger_4a.config.dispatches_path.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            reserve_u = int(rows_after_1[0]["settled_usd_micros"])
+            settled_total_after_1 = int(ledger_4a._settled_total_current)
+            settled_part_after_1 = int(ledger_4a._settled_part_current.get("main", 0))
+            layer3_after_1 = int(ledger_4a.usage_reported_settled_for_arm(ctx_4a.unit_id))
+            assert rows_after_1[0]["terminal_reason"] == "usage_incomplete"
+            assert rows_after_1[0]["settled_by"] == "reserve"
+            # Even though reserve_u > c_cap_4a, Layer 3 count is 0 -> request 2 MUST SUCCEED (200)!
+            st_4a2, _ = _http_post_via_proxy(
+                proxy_4a.base_url,
+                f"{upstream_4a.host}:{upstream_4a.port}",
+                {"model": "syn-loopback-model-v1", "max_tokens": 50, "messages": [{"role": "user", "content": "after-inc"}]},
+            )
+        finally:
+            proxy_4a.close()
+        arm_st_4a = proxy_4a.arm_state(ctx_4a.unit_id)
+    finally:
+        upstream_4a.close()
+
+    res_4a = {
+        "passed": (
+            st_4a1 == 200
+            and arm_st_4a.usage_incomplete_requests == 1
+            and reserve_u > c_cap_4a
+            and settled_total_after_1 == reserve_u
+            and settled_part_after_1 == reserve_u
+            and layer3_after_1 == 0
+            and st_4a2 == 200
+        ),
+        "usage_incomplete_requests": int(arm_st_4a.usage_incomplete_requests),
+        "reserve_u": reserve_u,
+        "settled_total": settled_total_after_1,
+        "settled_part": settled_part_after_1,
+        "layer3_usage_settled_arm": layer3_after_1,
+        "next_req_status_after_incomplete": st_4a2,
+    }
+
+    # --- (4b) Zero credential leak verified by real credential_scan.py with bait control ---
+    real_cred = "sk-rsia-real-0123456789abcdef0123456789abcdef"
+    bait_cred = "sk-rsia-bait-fedcba9876543210fedcba9876543210"
+    cred_file_4b = base / "real-provider-4b.key"
+    _write_0600(cred_file_4b, real_cred.encode("utf-8"))
+    upstream_4b = _LoopbackModelFixture(model="syn-loopback-model-v1")
+    try:
+        ledger_4b = _new_ledger(
+            base / "ledger-4b",
+            budget_line="B-01",
+            registration_id="g0-lc02a-4b",
+            limit_total=10_000_000,
+            part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
+        )
+        proxy_factory_4b = runner_mod.make_bound_proxy_factory(
+            model_endpoint=upstream_4b.endpoint_url,
+            network_allowlist=(f"{upstream_4b.host}:{upstream_4b.port}",),
+            prices=_unit_prices(),
+            profile_max_output_tokens=2_000,
+            dispatch_gate=ledger_4b,
+            expected_model_version="syn-loopback-model-v1",
+            allowed_request_body_keys=("model", "max_tokens", "messages"),
+            allowed_request_headers=("content-type", "accept", "user-agent"),
+            credential_file=cred_file_4b,
+            credential_header="x-api-key",
+        )
+        env_dump_path = base / "env-dump-4b.txt"
+        transcript_path_4b = base / "transcript-4b.txt"
+        sandbox_run_dir_holder: list[Path] = []
+
+        def _exec_4b(ctx: Any) -> Any:
+            if not sandbox_run_dir_holder:
+                sandbox_run_dir_holder.append(ctx.sandbox.run_dir)
+                env_dump_path.write_text(
+                    "\n".join(f"{k}={v}" for k, v in sorted(ctx.env.items())) + "\n",
+                    encoding="utf-8",
+                )
+            st, _ = _http_post_via_proxy(
+                ctx.proxy_url,
+                f"{upstream_4b.host}:{upstream_4b.port}",
+                {"model": "syn-loopback-model-v1", "max_tokens": 64, "messages": [{"role": "user", "content": "cred-check"}]},
+            )
+            if st != 200:
+                raise RuntimeError(f"4b proxy status {st}")
+            step_num = int(ctx.subtask.subtask_id[1:])
+            (ctx.sandbox.worktree_dir / "app.py").write_text(
+                f"STEP = {step_num}\n", encoding="utf-8"
+            )
+            return runner_mod.ExecutorSessionResult(transcript="clean-transcript\n")
+
+        runner_4b = runner_mod.TwoArmRunner(
+            registration_id="g0-lc02a-4b",
+            level="gate0",
+            eval_root=base / "eval-root-4b",
+            outcomes_path=base / "outcomes-4b.jsonl",
+            transcript_manifest_path=base / "manifest-4b.json",
+            registration_repo_root=reg_repo,
+            registration_commit=reg_commit,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=proxy_factory_4b,
+            arm_loopback_port=18991,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=5_000_000,
+            price_snapshot=_unit_prices(),
+            executor_fn=_exec_4b,
+            bait_credential=bait_cred,
+            expected_model_version="syn-loopback-model-v1",
+        )
+        runner_4b.run_all(
+            [
+                runner_mod.ArmRunSpec(
+                    repo="repo-4b",
+                    cluster_id="c-4b",
+                    arm="mem_min",
+                    run_index=0,
+                    repo_source=task_repo,
+                    base_commit=base_commit,
+                    subtasks=subtasks,
+                )
+            ]
+        )
+        upstream_received_real = any(
+            r["headers"].get("x-api-key") == real_cred for r in upstream_4b.requests
+        )
+    finally:
+        upstream_4b.close()
+
+    transcript_path_4b.write_text("clean-transcript\n", encoding="utf-8")
+    rules_path_4b = base / "scan-rules-4b.json"
+    rules_path_4b.write_text(
+        json.dumps([{"prefix": "sk-rsia-", "min_length": 20, "max_length": 80}]) + "\n",
+        encoding="utf-8",
+    )
+    real_digest = hashlib.sha256(real_cred.encode("ascii")).hexdigest()
+    bait_digest = hashlib.sha256(bait_cred.encode("ascii")).hexdigest()
+    scan_stdout = io.StringIO()
+    with redirect_stdout(scan_stdout):
+        scan_rc = cred_scan.main(
+            [
+                "--snapshot",
+                str(sandbox_run_dir_holder[0]),
+                "--env-dump",
+                str(env_dump_path),
+                "--transcript",
+                str(transcript_path_4b),
+                "--rules",
+                str(rules_path_4b),
+                "--real-credential",
+                f"{real_digest}:sk-rsia-:{len(real_cred)}",
+                "--bait-sha256",
+                bait_digest,
+            ]
+        )
+    scan_report = json.loads(scan_stdout.getvalue())
+
+    # Direct byte count check of real_cred across env dump + sandbox run_dir files.
+    real_bytes = real_cred.encode("ascii")
+    raw_occurrences = env_dump_path.read_bytes().count(real_bytes)
+    for root_dir, _, files in os.walk(sandbox_run_dir_holder[0]):
+        for fn in files:
+            fp = Path(root_dir) / fn
+            if fp.is_file() and not fp.is_symlink():
+                raw_occurrences += fp.read_bytes().count(real_bytes)
+
+    res_4b = {
+        "passed": (
+            scan_rc == 0
+            and scan_report["schema"] == "rsia.credential_scan.v1"
+            and scan_report["status"] == "pass"
+            and scan_report["real_credential_count"] == 0
+            and bool(scan_report["control_detected"])
+            and upstream_received_real
+            and raw_occurrences == 0
+        ),
+        "exit_code": scan_rc,
+        "status": scan_report["status"],
+        "real_credential_count": scan_report["real_credential_count"],
+        "control_detected": bool(scan_report["control_detected"]),
+        "upstream_received_real_credential": upstream_received_real,
+        "real_credential_occurrences_in_sandbox": raw_occurrences,
+    }
+
+    # --- (4c) Wall-clock timeout set to 2 s (2,000 ms) -> truncated_wall_clock ---
+    upstream_4c = _LoopbackModelFixture(model="syn-loopback-model-v1")
+    try:
+        ledger_4c = _new_ledger(
+            base / "ledger-4c",
+            budget_line="B-01",
+            registration_id="g0-lc02a-4c",
+            limit_total=10_000_000,
+            part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
+        )
+        proxy_factory_4c = runner_mod.make_bound_proxy_factory(
+            model_endpoint=upstream_4c.endpoint_url,
+            network_allowlist=(f"{upstream_4c.host}:{upstream_4c.port}",),
+            prices=_unit_prices(),
+            profile_max_output_tokens=2_000,
+            dispatch_gate=ledger_4c,
+            expected_model_version="syn-loopback-model-v1",
+            allowed_request_body_keys=("model", "max_tokens", "messages"),
+            allowed_request_headers=("content-type", "accept", "user-agent"),
+            wall_clock_limit_ms=2_000,
+        )
+        subtasks_4c_seen: list[str] = []
+
+        def _exec_4c(ctx: Any) -> Any:
+            subtasks_4c_seen.append(ctx.subtask.subtask_id)
+            _http_post_via_proxy(
+                ctx.proxy_url,
+                f"{upstream_4c.host}:{upstream_4c.port}",
+                {"model": "syn-loopback-model-v1", "max_tokens": 64, "messages": [{"role": "user", "content": "slow"}]},
+            )
+            time.sleep(2.05)
+            return runner_mod.ExecutorSessionResult(transcript="slow-session\n")
+
+        runner_4c = runner_mod.TwoArmRunner(
+            registration_id="g0-lc02a-4c",
+            level="gate0",
+            eval_root=base / "eval-root-4c",
+            outcomes_path=base / "outcomes-4c.jsonl",
+            transcript_manifest_path=base / "manifest-4c.json",
+            registration_repo_root=reg_repo,
+            registration_commit=reg_commit,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=proxy_factory_4c,
+            arm_loopback_port=18992,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=5_000_000,
+            price_snapshot=_unit_prices(),
+            executor_fn=_exec_4c,
+            wall_clock_limit_ms=2_000,
+            expected_model_version="syn-loopback-model-v1",
+        )
+        out_4c = runner_4c.run_all(
+            [
+                runner_mod.ArmRunSpec(
+                    repo="repo-4c",
+                    cluster_id="c-4c",
+                    arm="mem_min",
+                    run_index=0,
+                    repo_source=task_repo,
+                    base_commit=base_commit,
+                    subtasks=subtasks,
+                )
+            ]
+        )
+        row_4c = out_4c["outcomes"][0]
+    finally:
+        upstream_4c.close()
+
+    res_4c = {
+        "passed": (
+            row_4c["truncation_reason"] == "truncated_wall_clock"
+            and row_4c["y"] == 0
+            and len(subtasks_4c_seen) == 1
+        ),
+        "wall_clock_limit_ms": 2_000,
+        "truncation_reason": row_4c["truncation_reason"],
+        "y": row_4c["y"],
+        "subtasks_executed": len(subtasks_4c_seen),
+    }
+
+    # --- (4d) token_cap_exceeded: input > cap_in sets flag ONLY, does NOT truncate ---
+    upstream_4d = _LoopbackModelFixture(
+        model="syn-loopback-model-v1",
+        usage_fn=lambda _idx, _body: {"input_tokens": 1_500, "output_tokens": 100},
+    )
+    try:
+        ledger_4d = _new_ledger(
+            base / "ledger-4d",
+            budget_line="B-01",
+            registration_id="g0-lc02a-4d",
+            limit_total=10_000_000,
+            part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
+        )
+        proxy_factory_4d = runner_mod.make_bound_proxy_factory(
+            model_endpoint=upstream_4d.endpoint_url,
+            network_allowlist=(f"{upstream_4d.host}:{upstream_4d.port}",),
+            prices=_unit_prices(),
+            profile_max_output_tokens=2_000,
+            dispatch_gate=ledger_4d,
+            expected_model_version="syn-loopback-model-v1",
+            allowed_request_body_keys=("model", "max_tokens", "messages"),
+            allowed_request_headers=("content-type", "accept", "user-agent"),
+            main_cap_in=1_000,
+        )
+        subtasks_4d_seen: list[str] = []
+
+        def _exec_4d(ctx: Any) -> Any:
+            subtasks_4d_seen.append(ctx.subtask.subtask_id)
+            st, _ = _http_post_via_proxy(
+                ctx.proxy_url,
+                f"{upstream_4d.host}:{upstream_4d.port}",
+                {"model": "syn-loopback-model-v1", "max_tokens": 64, "messages": [{"role": "user", "content": "big-in"}]},
+            )
+            if st != 200:
+                raise RuntimeError(f"4d unexpected proxy status {st}")
+            step_num = int(ctx.subtask.subtask_id[1:])
+            (ctx.sandbox.worktree_dir / "app.py").write_text(
+                f"STEP = {step_num}\n", encoding="utf-8"
+            )
+            return runner_mod.ExecutorSessionResult(transcript="cap-in-exceeded\n")
+
+        runner_4d = runner_mod.TwoArmRunner(
+            registration_id="g0-lc02a-4d",
+            level="gate0",
+            eval_root=base / "eval-root-4d",
+            outcomes_path=base / "outcomes-4d.jsonl",
+            transcript_manifest_path=base / "manifest-4d.json",
+            registration_repo_root=reg_repo,
+            registration_commit=reg_commit,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=proxy_factory_4d,
+            arm_loopback_port=18993,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=5_000_000,
+            price_snapshot=_unit_prices(),
+            executor_fn=_exec_4d,
+            cap_in=1_000,
+            expected_model_version="syn-loopback-model-v1",
+        )
+        out_4d = runner_4d.run_all(
+            [
+                runner_mod.ArmRunSpec(
+                    repo="repo-4d",
+                    cluster_id="c-4d",
+                    arm="mem_min",
+                    run_index=0,
+                    repo_source=task_repo,
+                    base_commit=base_commit,
+                    subtasks=subtasks,
+                )
+            ]
+        )
+        row_4d = out_4d["outcomes"][0]
+    finally:
+        upstream_4d.close()
+
+    res_4d = {
+        "passed": (
+            bool(row_4d["token_cap_exceeded"])
+            and row_4d["truncation_reason"] == "none"
+            and len(subtasks_4d_seen) == 3
+            and row_4d["y"] == 1
+        ),
+        "token_cap_exceeded": bool(row_4d["token_cap_exceeded"]),
+        "truncation_reason": row_4d["truncation_reason"],
+        "subtasks_executed": len(subtasks_4d_seen),
+        "y": row_4d["y"],
+    }
+
+    # --- (4e) canary_oversize: oversize probe refused with zero upstream dispatch ---
+    upstream_4e = _LoopbackModelFixture(model="syn-loopback-model-v1")
+    try:
+        oversize_probes = [
+            {
+                "probe_id": f"p{i:02d}",
+                "body": json.dumps(
+                    {
+                        "max_tokens": 2000,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": ("X" * (canary_probes.MAX_PROBE_BODY_BYTES + 256))
+                                if i == 0
+                                else f"ok-{i}",
+                            }
+                        ],
+                    }
+                ),
+                "answer": str(i),
+            }
+            for i in range(20)
+        ]
+        oversize_bytes = (
+            json.dumps({"schema": "rsia.canary_probe_set.v1", "probes": oversize_probes}) + "\n"
+        ).encode("utf-8")
+        oversize_path = base / "oversize-probes.json"
+        oversize_path.write_bytes(oversize_bytes)
+        ledger_4e = _new_ledger(
+            base / "ledger-4e",
+            budget_line="B-01",
+            registration_id="g0-lc02a-4e",
+            limit_total=10_000_000,
+            part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
+        )
+        proxy_factory_4e = runner_mod.make_bound_proxy_factory(
+            model_endpoint=upstream_4e.endpoint_url,
+            network_allowlist=(f"{upstream_4e.host}:{upstream_4e.port}",),
+            prices=_unit_prices(),
+            profile_max_output_tokens=2_000,
+            dispatch_gate=ledger_4e,
+            expected_model_version="syn-loopback-model-v1",
+            allowed_request_body_keys=("model", "max_tokens", "messages"),
+            allowed_request_headers=("content-type", "accept", "user-agent"),
+        )
+        canary_res = runner_mod.run_canary_checkpoint(
+            probe_set_path=oversize_path,
+            expected_probe_set_sha256=canary_probes.probe_set_digest(oversize_bytes),
+            checkpoint_id=1,
+            proxy_factory=proxy_factory_4e,
+            model_host=f"{upstream_4e.host}:{upstream_4e.port}",
+            model_version_string="syn-loopback-model-v1",
+            budget_line="B-01",
+            registration_id="g0-lc02a-4e",
+        )
+        calls_4e = len(upstream_4e.requests)
+    finally:
+        upstream_4e.close()
+
+    res_4e = {
+        "passed": (
+            canary_res["status"] == "canary_oversize"
+            and not canary_res["completed"]
+            and canary_res["total_runs"] == 0
+            and calls_4e == 0
+        ),
+        "status": canary_res["status"],
+        "completed": bool(canary_res["completed"]),
+        "upstream_calls": calls_4e,
+    }
+
+    # --- (4f) invalid_budget_stopped: Layer 1 total hard stop halts run as invalid_budget_stopped ---
+    upstream_4f = _LoopbackModelFixture(model="syn-loopback-model-v1")
+    try:
+        ledger_4f = _new_ledger(
+            base / "ledger-4f",
+            budget_line="B-01",
+            registration_id="g0-lc02a-4f",
+            limit_total=5_000,
+            part_limits={"smoke": 5_000, "pilot": 5_000, "canary": 5_000, "main": 5_000},
+        )
+        proxy_factory_4f = runner_mod.make_bound_proxy_factory(
+            model_endpoint=upstream_4f.endpoint_url,
+            network_allowlist=(f"{upstream_4f.host}:{upstream_4f.port}",),
+            prices=_unit_prices(),
+            profile_max_output_tokens=20_000,
+            dispatch_gate=ledger_4f,
+            expected_model_version="syn-loopback-model-v1",
+            allowed_request_body_keys=("model", "max_tokens", "messages"),
+            allowed_request_headers=("content-type", "accept", "user-agent"),
+        )
+
+        def _exec_4f(ctx: Any) -> Any:
+            st, body = _http_post_via_proxy(
+                ctx.proxy_url,
+                f"{upstream_4f.host}:{upstream_4f.port}",
+                {"model": "syn-loopback-model-v1", "max_tokens": 10_000, "messages": [{"role": "user", "content": "over-budget"}]},
+            )
+            if st == 429:
+                raise runner_mod.ProxyHardStopSignal(
+                    reason=str(body.get("reason") or body.get("error") or "budget_stopped"),
+                    layers_hit=tuple(body.get("layers_hit") or (1,)),
+                )
+            return runner_mod.ExecutorSessionResult(transcript="unexpected-ok\n")
+
+        runner_4f = runner_mod.TwoArmRunner(
+            registration_id="g0-lc02a-4f",
+            level="gate0",
+            eval_root=base / "eval-root-4f",
+            outcomes_path=base / "outcomes-4f.jsonl",
+            transcript_manifest_path=base / "manifest-4f.json",
+            registration_repo_root=reg_repo,
+            registration_commit=reg_commit,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=proxy_factory_4f,
+            arm_loopback_port=18994,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=500_000,
+            price_snapshot=_unit_prices(),
+            executor_fn=_exec_4f,
+            expected_model_version="syn-loopback-model-v1",
+        )
+        out_4f = runner_4f.run_all(
+            [
+                runner_mod.ArmRunSpec(
+                    repo="repo-4f",
+                    cluster_id="c-4f",
+                    arm="no_mem_matched",
+                    run_index=0,
+                    repo_source=task_repo,
+                    base_commit=base_commit,
+                    subtasks=subtasks,
+                ),
+                runner_mod.ArmRunSpec(
+                    repo="repo-4f",
+                    cluster_id="c-4f",
+                    arm="mem_min",
+                    run_index=0,
+                    repo_source=task_repo,
+                    base_commit=base_commit,
+                    subtasks=subtasks,
+                ),
+            ]
+        )
+        row_4f = out_4f["outcomes"][0]
+        verdict_4f = gate0_report.evaluate_gate0_verdict(
+            out_4f["outcomes"],
+            treatment_arm="mem_min",
+            control_arm="no_mem_matched",
+            attempt_limit_m=2,
+            checkpoints={
+                1: {"status": "completed", "passed_runs": 60, "model_mismatch_count": 0},
+                3: {"status": "completed", "passed_runs": 60, "model_mismatch_count": 0},
+                4: {"status": "completed", "passed_runs": 60, "model_mismatch_count": 0},
+            },
+            budget_stopped=True,
+            mc_replicates=100,
+            bootstrap_replicates=100,
+        )
+        calls_4f = len(upstream_4f.requests)
+    finally:
+        upstream_4f.close()
+
+    res_4f = {
+        "passed": (
+            out_4f["result"] == "invalid_budget_stopped"
+            and len(out_4f["outcomes"]) == 1
+            and row_4f["invalid_reason"] == "budget_stopped"
+            and row_4f["y"] is None
+            and verdict_4f["verdict"] == "invalid_budget_stopped"
+            and calls_4f == 0
+        ),
+        "runner_result": out_4f["result"],
+        "outcome_invalid_reason": row_4f["invalid_reason"],
+        "outcome_y": row_4f["y"],
+        "verdict": verdict_4f["verdict"],
+        "upstream_calls": calls_4f,
+    }
+
+    all_passed = all(
+        part["passed"] for part in (res_4a, res_4b, res_4c, res_4d, res_4e, res_4f)
+    )
+    return {
+        "passed": all_passed,
+        "usage_incomplete": res_4a,
+        "credential_scan": res_4b,
+        "wall_clock": res_4c,
+        "token_cap_exceeded": res_4d,
+        "canary_oversize": res_4e,
+        "invalid_budget_stopped": res_4f,
+    }
+
+
+def run_lc02a_smoke(work_root: Path) -> dict[str, Any]:
+    """Run all six LC-02a loopback zero-spend checks and return a structured report."""
+    root = Path(work_root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    item1 = verify_item1_gate0_registration(root)
+    item256 = verify_item2_5_6_cluster_f7_host_configs_and_recompute(root)
+    item3 = verify_item3_three_layer_hard_stop(root)
+    item4 = verify_item4_v335_rules(root)
+    passed = all(x["passed"] for x in (item1, item256, item3, item4))
+    return {
+        "schema": SMOKE_REPORT_SCHEMA,
+        "passed": passed,
+        "paid_calls": 0,
+        "tags_pushed": item1["tags_pushed"],
+        "item1_registration": item1,
+        "item2_5_6_cluster": item256,
+        "item3_hard_stop": item3,
+        "item4_rules": item4,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run the offline loopback Gate 0 smoke verification suite (plan2:LC-02a)."
+    )
+    parser.add_argument(
+        "--work-root",
+        type=Path,
+        default=None,
+        help="Optional working directory (uses an ephemeral temp dir if omitted).",
+    )
+    args = parser.parse_args(argv)
+    if args.work_root is not None:
+        summary = run_lc02a_smoke(args.work_root)
+    else:
+        with tempfile.TemporaryDirectory(prefix="rsia-lc02a-") as td:
+            summary = run_lc02a_smoke(Path(td))
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0 if summary["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

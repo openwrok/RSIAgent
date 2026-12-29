@@ -361,14 +361,58 @@ def evaluate_gate0_verdict(
     if type(attempt_limit_m) is not int or attempt_limit_m not in (1, 2, 3):
         raise ValueError("attempt_limit_m must be 1, 2, or 3")
 
-    stats = signflip_mod.recompute_from_outcomes(
-        outcomes,
-        treatment_arm=treatment_arm,
-        control_arm=control_arm,
-        seed=seed,
-        mc_replicates=mc_replicates,
-        bootstrap_replicates=bootstrap_replicates,
-    )
+    alpha_m = GATE0_ALPHA_BASE / attempt_limit_m
+    try:
+        stats = signflip_mod.recompute_from_outcomes(
+            outcomes,
+            treatment_arm=treatment_arm,
+            control_arm=control_arm,
+            seed=seed,
+            mc_replicates=mc_replicates,
+            bootstrap_replicates=bootstrap_replicates,
+        )
+    except ValueError as exc:
+        if "at least one valid cluster is required" not in str(exc):
+            raise
+        total_clusters = len({str(r["cluster_id"]) for r in outcomes if "cluster_id" in r})
+        w1 = _compute_w1(
+            outcomes,
+            arms=(treatment_arm, control_arm),
+            extra_truncated_arm_run_ids=extra_truncated_arm_run_ids,
+        )
+        w2 = {
+            "passed": False,
+            "invalid_clusters": total_clusters,
+            "total_clusters": total_clusters,
+            "ratio": "1/1" if total_clusters > 0 else "0/1",
+        }
+        w3 = _compute_w3(checkpoints, stopped_at_interim=stopped_at_interim)
+        w4 = {
+            "passed": (real_credential_findings == 0 and disallowed_egress_attempts == 0),
+            "real_credential_findings": real_credential_findings,
+            "disallowed_egress_attempts": disallowed_egress_attempts,
+        }
+        w5 = _compute_w5_gate0(
+            outcomes,
+            treatment_arm=treatment_arm,
+            control_arm=control_arm,
+            skill_deliveries_treat=skill_deliveries_treat,
+            skill_deliveries_ctrl=skill_deliveries_ctrl,
+        )
+        verdict = (
+            "exploratory"
+            if exploratory
+            else ("invalid_budget_stopped" if budget_stopped else "invalid")
+        )
+        return {
+            "verdict": verdict,
+            "alpha_m": f"{alpha_m.numerator}/{alpha_m.denominator}",
+            "conditions": {"W1": w1, "W2": w2, "W3": w3, "W4": w4, "W5": w5},
+            "stats": None,
+            "r_c_used": "uncomputable",
+            "r_l_used": "uncomputable",
+            "stopped_at_interim": stopped_at_interim,
+        }
 
     w1 = _compute_w1(
         outcomes,
@@ -402,7 +446,6 @@ def evaluate_gate0_verdict(
     r_c_uncomputable = stats["R_c"]["status"] != "ok" and r_c_override_fraction is None
     r_l_uncomputable = stats["R_l"]["status"] != "ok"
 
-    alpha_m = GATE0_ALPHA_BASE / attempt_limit_m
     p_val = _fraction_from_payload(stats["signflip"]["p"])
     r_c_val = (
         r_c_override_fraction
