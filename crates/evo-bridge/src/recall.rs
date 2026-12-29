@@ -1030,7 +1030,7 @@ pub async fn run_recall(
                     "bank_id": bank_id,
                     "bank_epoch_id": bank_epoch_id,
                     "scope_chain": chain,
-                    "mode": if mode_recent { "recent" } else { "query" },
+                    "mode": if mode_recent { "recent" } else { "relevance" },
                 }
             });
             if let Some(m) = host_model {
@@ -1287,6 +1287,13 @@ pub async fn run_recall_cli(args: &[String]) -> i32 {
         }
         eprintln!("stdin_read_error");
         return 0;
+    }
+
+    if opts.tool == Tool::Generic
+        && let Err(err) = parse_generic_hook_input(&stdin_bytes)
+    {
+        eprintln!("{}", json!({"status": "failed", "error_class": err.code()}));
+        return 1;
     }
 
     // Fail closed when official tripwire rule file is absent (never transmit unredacted goal).
