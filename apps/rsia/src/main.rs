@@ -376,8 +376,8 @@ async fn async_main() -> Result<()> {
                 if !auth.is_configured() {
                     eprintln!("authentication is not configured; sensitive routes will return 503");
                 }
+                let admin = Context::new(&namespace, "service-admin", Role::Admin)?;
                 let prepare_configs = if auth.is_multi_identity() {
-                    let admin = Context::new(&namespace, "service-admin", Role::Admin)?;
                     register_structural_gateway_surface(
                         &admin,
                         service.store(),
@@ -397,12 +397,33 @@ async fn async_main() -> Result<()> {
                 } else {
                     None
                 };
+                let delivery_configs: Vec<CompleteHostPrepareConfig> = match &prepare_configs {
+                    Some(table) => table.entries_snapshot().into_values().collect(),
+                    None => vec![prepare_config.clone()],
+                };
+                let delivery_sync =
+                    evo_engine::delivery_surface::sync_delivery_surfaces_for_configs(
+                        &admin,
+                        service.store(),
+                        &delivery_configs,
+                    )
+                    .await?;
+                let delivery_mismatches =
+                    evo_engine::delivery_surface::compute_delivery_mismatches(
+                        &admin,
+                        service.store(),
+                        &delivery_sync.current_digests,
+                    )
+                    .await?;
                 let listener = tokio::net::TcpListener::bind(bind)
                     .await
                     .with_context(|| format!("failed to bind {bind}"))?;
                 eprintln!("rsia http listening on {}", listener.local_addr()?);
                 let reachability = evo_http::ReachabilityState::load_from_env(&namespace);
-                let health = evo_http::HealthControl::with_reachability(reachability);
+                let health = evo_http::HealthControl::with_reachability_and_delivery_mismatches(
+                    reachability,
+                    delivery_mismatches,
+                );
                 axum::serve(
                     listener,
                     evo_http::router_with_health_and_prepare_configs(

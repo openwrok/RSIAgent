@@ -417,6 +417,35 @@ impl PrepareConfigTable {
         Ok(())
     }
 
+    /// Recomputes the cached table, synchronizes delivery surface records, and
+    /// updates `/v2/health`'s `delivery_mismatch` cache after a
+    /// `host_surface.register` event (plan2:D-59, plan2:MT-10).
+    pub async fn refresh_and_sync_delivery_surfaces(
+        &self,
+        admin: &Context,
+        store: &evo_storage::Store,
+        base_profile_id: &str,
+        pairs: &BTreeSet<(String, String)>,
+        health: &HealthControl,
+    ) -> evo_core::Result<evo_engine::delivery_surface::DeliverySurfaceSyncOutcome> {
+        self.refresh_from_store(admin, store, base_profile_id, pairs)
+            .await?;
+        let configs: Vec<CompleteHostPrepareConfig> =
+            self.entries_snapshot().into_values().collect();
+        let sync = evo_engine::delivery_surface::sync_delivery_surfaces_for_configs(
+            admin, store, &configs,
+        )
+        .await?;
+        let mismatches = evo_engine::delivery_surface::compute_delivery_mismatches(
+            admin,
+            store,
+            &sync.current_digests,
+        )
+        .await?;
+        health.set_delivery_mismatches(mismatches);
+        Ok(sync)
+    }
+
     async fn compute_entries(
         admin: &Context,
         store: &evo_storage::Store,
@@ -528,6 +557,8 @@ impl PrepareConfigTable {
 pub struct HealthControl {
     shutting_down: Arc<AtomicBool>,
     reachability: Option<ReachabilityState>,
+    delivery_mismatches:
+        Arc<std::sync::RwLock<Option<Vec<evo_engine::delivery_surface::DeliveryMismatchEntry>>>>,
 }
 
 impl HealthControl {
@@ -543,6 +574,49 @@ impl HealthControl {
         Self {
             shutting_down: Arc::new(AtomicBool::new(false)),
             reachability: Some(reachability),
+            delivery_mismatches: Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    /// Creates a [`HealthControl`] carrying both startup reachability state and
+    /// cached delivery mismatch entries reported to Admin, Evaluator, and
+    /// Observer callers on `/v2/health` (plan2:AM-34, plan2:MT-10).
+    #[must_use]
+    pub fn with_reachability_and_delivery_mismatches(
+        reachability: ReachabilityState,
+        mismatches: Vec<evo_engine::delivery_surface::DeliveryMismatchEntry>,
+    ) -> Self {
+        Self {
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            reachability: Some(reachability),
+            delivery_mismatches: Arc::new(std::sync::RwLock::new(Some(mismatches))),
+        }
+    }
+
+    /// Atomically updates the cached delivery mismatch list served on
+    /// `GET /v2/health` (plan2:MT-10).
+    pub fn set_delivery_mismatches(
+        &self,
+        mismatches: Vec<evo_engine::delivery_surface::DeliveryMismatchEntry>,
+    ) {
+        let mut guard = self
+            .delivery_mismatches
+            .write()
+            .expect("delivery mismatch lock poisoned");
+        *guard = Some(mismatches);
+    }
+
+    pub(crate) fn delivery_mismatches_for_role(
+        &self,
+        role: AuthRole,
+    ) -> Option<Vec<evo_engine::delivery_surface::DeliveryMismatchEntry>> {
+        match role {
+            AuthRole::Core(Role::Admin | Role::Evaluator) | AuthRole::Observer => self
+                .delivery_mismatches
+                .read()
+                .expect("delivery mismatch lock poisoned")
+                .clone(),
+            AuthRole::Core(Role::Agent | Role::Host | Role::Worker) => None,
         }
     }
 
@@ -620,7 +694,7 @@ pub struct HealthResponseV2 {
     pub credential_reachability: CredentialReachability,
     pub eval_arm_sha256: Option<String>,
     pub memory_banks: Option<Vec<Value>>,
-    pub delivery_mismatch: Option<Vec<Value>>,
+    pub delivery_mismatch: Option<Vec<evo_engine::delivery_surface::DeliveryMismatchEntry>>,
 }
 
 /// The authenticated caller as `GET /v2/health` reports it.
@@ -637,6 +711,7 @@ pub struct HealthCaller {
 struct AppState {
     http: HttpState,
     health: HealthControl,
+    prepare_configs: Option<PrepareConfigTable>,
 }
 
 #[derive(Clone)]
@@ -685,7 +760,7 @@ pub fn router_with_health_and_prepare_configs(
         typed_routes_match,
         http_tool_source,
         mcp_tool_source,
-        prepare_configs,
+        prepare_configs: prepare_configs.clone(),
     });
     let router = Router::new();
     let router = register_health_routes(router);
@@ -700,6 +775,7 @@ pub fn router_with_health_and_prepare_configs(
     router.with_state(AppState {
         http: state,
         health,
+        prepare_configs,
     })
 }
 
@@ -875,7 +951,7 @@ async fn v2_health(
         credential_reachability,
         eval_arm_sha256: None,
         memory_banks: None,
-        delivery_mismatch: None,
+        delivery_mismatch: health.delivery_mismatches_for_role(caller.role()),
     }))
 }
 
@@ -993,7 +1069,8 @@ async fn prepare(
                     eval_arm_sha256: None,
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| prepare_error_to_http(error, PrepareProtocolVersion::V1))?;
         return to_json(result);
     }
 
@@ -1034,12 +1111,14 @@ async fn prepare(
                     eval_arm_sha256: None,
                 },
             )
-            .await?
+            .await
+            .map_err(|error| prepare_error_to_http(error, PrepareProtocolVersion::V1))?
     } else {
         state
             .service
             .prepare_complete(&caller, request, &state.prepare_config)
-            .await?
+            .await
+            .map_err(|error| prepare_error_to_http(error, PrepareProtocolVersion::V1))?
     };
     to_json(result)
 }
@@ -1225,11 +1304,12 @@ async fn record_application(
 }
 
 async fn management(
-    State(state): State<HttpState>,
+    State(app): State<AppState>,
     Path(operation): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
+    let state = &app.http;
     let caller = state.auth.authenticate(&headers)?;
     if matches!(
         operation.as_str(),
@@ -1245,7 +1325,36 @@ async fn management(
     let body = parse_unique_value(&body, "invalid_management_payload")?;
     reject_body_identity(&body)?;
     let outcome = state.management.execute(&caller, &operation, body).await;
-    management_response(&operation, outcome)
+    let response = management_response(&operation, outcome)?;
+    if operation == "host_surface.register" {
+        if let Some(table) = &app.prepare_configs {
+            let pairs = state.auth.agent_host_ingress_pairs();
+            let _ = table
+                .refresh_and_sync_delivery_surfaces(
+                    &caller,
+                    state.service.store(),
+                    &state.prepare_config.profile_id,
+                    &pairs,
+                    &app.health,
+                )
+                .await;
+        } else if let Ok(sync) = evo_engine::delivery_surface::sync_delivery_surfaces_for_configs(
+            &caller,
+            state.service.store(),
+            std::slice::from_ref(&state.prepare_config),
+        )
+        .await
+            && let Ok(mismatches) = evo_engine::delivery_surface::compute_delivery_mismatches(
+                &caller,
+                state.service.store(),
+                &sync.current_digests,
+            )
+            .await
+        {
+            app.health.set_delivery_mismatches(mismatches);
+        }
+    }
+    Ok(response)
 }
 
 /// The answer to what `execute` returned for `operation`.
@@ -1429,6 +1538,40 @@ fn to_json<T: Serialize>(value: T) -> std::result::Result<Json<Value>, HttpError
     serde_json::to_value(value)
         .map(Json)
         .map_err(|_| HttpError::from(Error::Internal))
+}
+
+/// Prepare request protocol version used to keep v1 `409 conflict` frozen
+/// while exposing `409 delivery_environment_mismatch` for v2 prepare
+/// (plan2:MT-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepareProtocolVersion {
+    V1,
+    V2,
+}
+
+/// Returns `(status, error_code)` for a prepare error under `version`
+/// (plan2:MT-10).
+#[must_use]
+pub fn prepare_error_status_and_code(
+    error: Error,
+    version: PrepareProtocolVersion,
+) -> (StatusCode, &'static str) {
+    let mapped = prepare_error_to_http(error, version);
+    (mapped.status, mapped.code)
+}
+
+pub(crate) fn prepare_error_to_http(error: Error, version: PrepareProtocolVersion) -> HttpError {
+    match (version, &error) {
+        (PrepareProtocolVersion::V2, Error::Conflict(message))
+            if message == evo_engine::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE =>
+        {
+            HttpError::new(
+                StatusCode::CONFLICT,
+                evo_engine::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE,
+            )
+        }
+        _ => HttpError::from(error),
+    }
 }
 
 #[derive(Debug)]
