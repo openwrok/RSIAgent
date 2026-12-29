@@ -1047,7 +1047,7 @@ impl LifecycleStore {
             .await?
             {
                 return Err(Error::Invalid(
-                    "only a strict E16 import_source artifact is a revocable source".into(),
+                    "only a strict E16 import_source artifact or a service run is a revocable source".into(),
                 ));
             }
         }

@@ -117,7 +117,7 @@ pub struct ServiceRunStrict {
 pub(crate) fn service_run_body(value: &serde_json::Value) -> Option<ServiceRunStrict> {
     ServiceRunStrict::deserialize(value)
         .ok()
-        .filter(|run| run.source == SERVICE_RUN_SOURCE)
+        .filter(|run| value.is_object() && run.source == SERVICE_RUN_SOURCE)
 }
 
 /// Whether the artifact `id` with body `value` is a service run: the strict
@@ -402,6 +402,29 @@ mod tests {
             body["extra"] = json!(1);
             assert!(service_run_body(&body).is_none(), "{body}");
         }
+    }
+
+    // serde would also read the derived struct from an array.
+    #[test]
+    fn service_run_body_refuses_an_array_of_the_field_values() {
+        let array = json!([
+            "r",
+            "agent",
+            "g",
+            "s",
+            "unavailable",
+            [],
+            "prepared",
+            SERVICE_RUN_SOURCE,
+            1,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+        ]);
+        assert!(service_run_body(&array).is_none());
     }
 
     #[tokio::test]

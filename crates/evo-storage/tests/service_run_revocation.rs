@@ -93,11 +93,20 @@ async fn put_service_run(store: &Store, body: &Value) {
 }
 
 async fn begin_revoke(store: &Store, ctx: &Context, id: &str) -> Result<CleanupStatus, Error> {
+    begin_revoke_kind(store, ctx, "artifact", id).await
+}
+
+async fn begin_revoke_kind(
+    store: &Store,
+    ctx: &Context,
+    kind: &str,
+    id: &str,
+) -> Result<CleanupStatus, Error> {
     LifecycleStore::begin_revoke(
         ctx,
         store,
         TypedObjectRef {
-            kind: "artifact".into(),
+            kind: kind.into(),
             id: id.into(),
         },
         "revoked by the operator",
@@ -307,6 +316,28 @@ async fn what_is_not_a_service_run_is_refused_with_nothing_written() {
             changed("host_registration", json!("maybe")),
             Some(SNAPSHOT),
         ),
+        // The CHECK on the id passes an array: it has no `$.id` to compare.
+        (
+            "an array of the field values",
+            json!([
+                RUN,
+                "agent",
+                GOAL,
+                SNAPSHOT,
+                "unavailable",
+                [],
+                "prepared",
+                "trusted_host_snapshot",
+                1,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null
+            ]),
+            Some(SNAPSHOT),
+        ),
         (
             "another kind of artifact",
             json!({"id": RUN, "text": GOAL}),
@@ -382,6 +413,62 @@ async fn a_service_run_is_a_registered_source_and_collides_with_a_trusted_run_of
     let mut session = store.session().await.unwrap();
     let result = session.ensure_revocation_namespace_live(&admin).await;
     assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+}
+
+/// An older build could store a trusted run and a service run under one id.
+/// Revoking one of them ends the isolation; the other stays unrevocable.
+async fn revoking_one_of_a_stored_pair(first: &str, second: &str) {
+    const OTHER: &str = "service-run-2";
+    let (_dir, path, store) = database().await;
+    let admin = admin();
+    put_service_run(&store, &run_body(RUN)).await;
+    put(&store, "run", RUN, &trusted_run(RUN)).await;
+    put(&store, "artifact", OTHER, &run_body(OTHER)).await;
+    edge(&store, "artifact", OTHER, "artifact", SNAPSHOT).await;
+    let roots = [("artifact".to_string(), OTHER.to_string())];
+
+    let mut session = store.session().await.unwrap();
+    let result = session.ensure_revocation_namespace_live(&admin).await;
+    assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+    assert!(
+        !session
+            .revocation_sources_live(&admin, &roots)
+            .await
+            .unwrap()
+    );
+    session.commit().await.unwrap();
+
+    let status = begin_revoke_kind(&store, &admin, first, RUN).await.unwrap();
+    let done = finish(&store, status).await;
+    assert_eq!(done.state, CleanupState::Complete, "{done:?}");
+
+    let mut session = store.session().await.unwrap();
+    session
+        .ensure_revocation_namespace_live(&admin)
+        .await
+        .unwrap();
+    assert!(
+        session
+            .revocation_sources_live(&admin, &roots)
+            .await
+            .unwrap()
+    );
+    session.commit().await.unwrap();
+
+    let before = fingerprint(&path).await;
+    let result = begin_revoke_kind(&store, &admin, second, RUN).await;
+    assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+    assert_eq!(fingerprint(&path).await, before);
+}
+
+#[tokio::test]
+async fn revoking_the_service_run_of_a_stored_pair_frees_the_namespace() {
+    revoking_one_of_a_stored_pair("artifact", "run").await;
+}
+
+#[tokio::test]
+async fn revoking_the_trusted_run_of_a_stored_pair_frees_the_namespace() {
+    revoking_one_of_a_stored_pair("run", "artifact").await;
 }
 
 #[tokio::test]
