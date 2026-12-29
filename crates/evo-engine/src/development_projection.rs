@@ -1451,6 +1451,7 @@ pub async fn issue_config_projection_execution_receipt(
     issue: ConfigProjectionExecutionIssueRequest,
 ) -> Result<ConfigProjectionExecutionReceiptV1> {
     ctx.require(&[Role::Worker, Role::Host])?;
+    crate::optimization::refuse_job_group(&issue.request.episode_id)?;
     validate_development_request(&issue.request)?;
     identifier(&issue.task_id)?;
     valid_time(issue.issued_at_unix_seconds)?;

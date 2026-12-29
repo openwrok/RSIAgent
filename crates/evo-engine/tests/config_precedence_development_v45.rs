@@ -2309,3 +2309,52 @@ async fn only_the_zero_skill_baseline_may_be_an_empty_parent() {
         assert!(f.calls(&request).await.is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_receipt_is_not_issued_under_a_job_group_without_its_claim() {
+    let _workspace = CONFIG_WORKSPACE_TEST_GATE.lock().await;
+    let f = Fixture::new(LOW, HIGH, true).await;
+    let identity = "0".repeat(64);
+    let issue = async |request: &DevelopmentRunRequest| {
+        issue_config_projection_execution_receipt(
+            &ctx(f.executor.actor(), Role::Worker),
+            &f.store,
+            ConfigProjectionExecutionIssueRequest {
+                control_id: f.control.id.clone(),
+                request: request.clone(),
+                task_id: f.control.tasks[0].task_id.clone(),
+                side: DevelopmentSide::Parent,
+                lease_seconds: 600,
+                issued_at_unix_seconds: 100,
+            },
+        )
+        .await
+    };
+    let rows = async |group: &str| {
+        let mut s = f.store.session().await.unwrap();
+        let calls = s
+            .budget_calls_for_group(&f.executor, SCOPE, group)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        calls.len()
+    };
+
+    let mut request = f.request("job-group");
+    request.episode_id = format!("management-episode-{identity}");
+    // Everything else the issue needs is there: only the group is refused.
+    f.journal(f.facts(&request, None), &request).await;
+    let refused = issue(&request).await;
+    assert!(
+        matches!(&refused, Err(Error::Conflict(code)) if code == "management_job_group_requires_claim"),
+        "{refused:?}"
+    );
+    assert_eq!(rows(&request.episode_id).await, 0);
+
+    // One digit short of a job identity: an ordinary group.
+    let mut near = f.request("near-group");
+    near.episode_id = format!("management-episode-{}", &identity[1..]);
+    f.journal(f.facts(&near, None), &near).await;
+    issue(&near).await.unwrap();
+    assert_eq!(rows(&near.episode_id).await, 1);
+}
