@@ -25,7 +25,29 @@ enum Evaluator {
 }
 const EVALUATORS: [Evaluator; 2] = [Evaluator::ConfigProjection, Evaluator::Registered];
 
-static WORKSPACE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The config projection runner allows one temporary workspace per process, and
+/// the other tests that take it serialize on a lock private to a source file
+/// whose bytes are a frozen contract. A test that may run the runner therefore
+/// gets a process of its own. Returns whether this is that process.
+fn in_own_process(test: &str) -> bool {
+    const CHILD: &str = "RSIA_CLAIM_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([&format!("{module}::{test}"), "--exact", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && report.contains("1 passed"),
+        "{report}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
 
 struct World {
     _directory: tempfile::TempDir,
@@ -38,6 +60,7 @@ struct World {
     job: ClaimedJob,
 }
 
+#[cfg(test)]
 impl World {
     async fn new(evaluator: Evaluator) -> Self {
         Self::in_group(evaluator, "claim-episode").await
@@ -544,7 +567,9 @@ async fn account_equals_the_ledger(evaluator: Evaluator) {
 
 #[tokio::test]
 async fn every_development_call_enters_the_job_account() {
-    let _workspace = WORKSPACE_GATE.lock().await;
+    if !in_own_process("every_development_call_enters_the_job_account") {
+        return;
+    }
     for evaluator in EVALUATORS {
         account_equals_the_ledger(evaluator).await;
     }
@@ -552,7 +577,9 @@ async fn every_development_call_enters_the_job_account() {
 
 #[tokio::test]
 async fn an_expired_lease_releases_the_reserved_row_and_dispatches_nothing() {
-    let _workspace = WORKSPACE_GATE.lock().await;
+    if !in_own_process("an_expired_lease_releases_the_reserved_row_and_dispatches_nothing") {
+        return;
+    }
     for evaluator in EVALUATORS {
         let world = World::new(evaluator).await;
         let result = world
@@ -568,7 +595,9 @@ async fn an_expired_lease_releases_the_reserved_row_and_dispatches_nothing() {
 
 #[tokio::test]
 async fn a_row_closed_before_dispatch_is_a_typed_refusal() {
-    let _workspace = WORKSPACE_GATE.lock().await;
+    if !in_own_process("a_row_closed_before_dispatch_is_a_typed_refusal") {
+        return;
+    }
     for evaluator in EVALUATORS {
         let world = World::new(evaluator).await;
         let result = world.interrupted(world.release_reserved()).await;
@@ -581,7 +610,9 @@ async fn a_row_closed_before_dispatch_is_a_typed_refusal() {
 
 #[tokio::test]
 async fn an_identical_reserved_row_written_outside_the_job_is_not_adopted() {
-    let _workspace = WORKSPACE_GATE.lock().await;
+    if !in_own_process("an_identical_reserved_row_written_outside_the_job_is_not_adopted") {
+        return;
+    }
     for evaluator in EVALUATORS {
         let world = World::new(evaluator).await;
         world.reserve_outside_the_job().await;
@@ -596,7 +627,9 @@ async fn an_identical_reserved_row_written_outside_the_job_is_not_adopted() {
 
 #[tokio::test]
 async fn receipts_issued_outside_the_job_are_not_adopted() {
-    let _workspace = WORKSPACE_GATE.lock().await;
+    if !in_own_process("receipts_issued_outside_the_job_are_not_adopted") {
+        return;
+    }
     for evaluator in EVALUATORS {
         let world = World::new(evaluator).await;
         world
@@ -611,9 +644,11 @@ async fn receipts_issued_outside_the_job_are_not_adopted() {
     }
 }
 
-/// The claimed path is the deepest one; a worker thread has 2 MiB.
 #[tokio::test]
 async fn an_evaluator_without_a_claim_refuses_a_job_group() {
+    if !in_own_process("an_evaluator_without_a_claim_refuses_a_job_group") {
+        return;
+    }
     let identity = "0".repeat(64);
     for evaluator in EVALUATORS {
         let world = World::in_group(evaluator, &format!("management-episode-{identity}")).await;
@@ -696,9 +731,12 @@ async fn a_candidate_is_withheld_from_a_ledger_that_is_not_the_jobs() {
     assert_eq!(withheld(&world).await, 1);
 }
 
+/// The claimed path is the deepest one; a worker thread has 2 MiB.
 #[test]
 fn a_claimed_evaluation_fits_a_two_mebibyte_stack() {
-    let _workspace = WORKSPACE_GATE.blocking_lock();
+    if !in_own_process("a_claimed_evaluation_fits_a_two_mebibyte_stack") {
+        return;
+    }
     for evaluator in EVALUATORS {
         std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
