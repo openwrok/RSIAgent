@@ -1012,3 +1012,43 @@ fn a_value_between_doubly_escaped_quotes_is_replaced() {
     let text = format!("{{{quote}password{quote}: {quote}{v}{quote}}}");
     assert!(!redacted(&text).contains(&v), "{text}");
 }
+
+#[test]
+fn a_text_still_matching_after_the_last_pass_is_replaced_whole() {
+    // Each marker gives the next `gold patch` the word boundary it lacked, so
+    // that one more is found on every pass.
+    let marker = "[REDACTED:rubric_gold_marker]";
+    let five = format!("{} keep", "gold patch".repeat(5));
+    assert_eq!(detect(&five).unwrap().len(), 1);
+    assert_eq!(redacted(&five), marker);
+    let four = format!("{} keep", "gold patch".repeat(4));
+    assert_eq!(redacted(&four), format!("{} keep", marker.repeat(4)));
+}
+
+#[test]
+fn a_merged_range_reaches_the_furthest_end_of_its_hits() {
+    let dashes = "-".repeat(5);
+    let body = random(64);
+    // The second hit starts inside the first and ends beyond it.
+    let key = format!(
+        "{dashes}BEGIN PRIVATE {k}{dashes}\n{body}\n{dashes}END PRIVATE {k}{dashes}",
+        k = "KEY"
+    );
+    let text = format!("TOKEN={}{key} tail", random(12));
+    let hits = detect(&text).unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].range, 6..text.len() - " tail".len());
+    assert_eq!(redacted(&text), "TOKEN=[REDACTED:assignment_env] tail");
+    let input = DiffInput {
+        diff: &text,
+        exact_replayable: true,
+    };
+    let got = prepare(&[], Some(input)).unwrap().diff.unwrap().text;
+    assert_eq!(got, "TOKEN=[REDACTED:assignment_env] tail");
+    // The second hit ends inside the first: the range stays as long.
+    let token = format!("ghp_{}", random(36));
+    let text = format!("TOKEN=x.{token}.{}", random(12));
+    let hits = detect(&text).unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].range, 6..text.len());
+}
