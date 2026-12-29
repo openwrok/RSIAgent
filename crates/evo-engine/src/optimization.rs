@@ -5907,6 +5907,7 @@ mod current_use_late_revocation_tests {
 mod memory_record_kind_tests {
     use super::*;
     use crate::formal_authority::{CompilerInputRequest, CurrentFormalCompilerInputBinding};
+    use evo_storage::sqlx::{self, Connection, SqliteConnection};
     use serde_json::json;
 
     async fn store() -> (tempfile::TempDir, evo_storage::Store, Context) {
@@ -5958,6 +5959,47 @@ mod memory_record_kind_tests {
             put_stage_content_edges(&mut session, &admin, &unknown).await,
             Err(Error::Conflict(_))
         ));
+    }
+
+    /// The journal has no revocation rule for a record yet, so it takes no fact
+    /// that depends on one.
+    #[tokio::test]
+    async fn the_journal_refuses_a_fact_that_depends_on_a_memory_record() {
+        let (dir, store, admin) = store().await;
+        let record = crate::memory_record_fixture::memory_record(&store, "n").await;
+        let mut fact = depending_on("memory_record");
+        fact.dependencies[0].id = record;
+        fact.artifact_id.clear();
+        let fact = fact.seal().unwrap();
+        let journal = StoreOptimizationJournal::new(store.clone(), admin, "admin").unwrap();
+        let written = "SELECT (SELECT COUNT(*) FROM objects)||'|'||(SELECT COUNT(*) FROM dependencies)||'|'||(SELECT COUNT(*) FROM idempotency)||'|'||(SELECT COUNT(*) FROM audit)";
+        let mut conn = SqliteConnection::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("memory-kind.sqlite3").display()
+        ))
+        .await
+        .unwrap();
+        let before: String = sqlx::query_scalar(written)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        let refused = journal.commit(fact).await;
+        assert!(
+            matches!(&refused, Err(Error::Conflict(reason)) if reason == "unsupported stage dependency kind"),
+            "{refused:?}"
+        );
+        let after: String = sqlx::query_scalar(written)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(after, before);
+        // The same fact over a run is taken: the kind is what is refused.
+        journal.commit(depending_on("run")).await.unwrap();
+        let taken: String = sqlx::query_scalar(written)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_ne!(taken, before);
     }
 
     #[tokio::test]
