@@ -319,7 +319,9 @@ def _init_reg_repo_with_host_paths(repo_dir: Path) -> str:
     dest.write_bytes((REPO_ROOT / HOST_CONFIG_PATHS_REL).read_bytes())
     _git(repo_dir, ["add", "-A", "-f"])
     _git(repo_dir, ["commit", "-q", "-m", "register host-config-paths"])
-    return _git(repo_dir, ["rev-parse", "HEAD"])
+    sha = _git(repo_dir, ["rev-parse", "HEAD"])
+    _git(repo_dir, ["update-ref", "refs/remotes/origin/main", sha])
+    return sha
 
 
 def _build_three_subtask_hidden_tests(base_dir: Path) -> tuple[Any, ...]:
@@ -619,12 +621,13 @@ def verify_item2_5_6_cluster_f7_host_configs_and_recompute(work_root: Path) -> d
                 "main": 578_280_000,
             },
         )
-        # Main dispatch gate checks current local main commit cleanly.
+        local_dispatches = reg_repo / "reports" / "gate0" / "g0-lc02a-run" / "dispatches.jsonl"
+        local_dispatches.parent.mkdir(parents=True, exist_ok=True)
+        local_dispatches.write_text("", encoding="utf-8")
+        # Main dispatch gate checks refs/remotes/origin/main pinned to reg_commit.
         dispatch_gate = runner_mod.make_guarded_dispatch_gate(
             ledger,
             repo_root=reg_repo,
-            local_mirror_root=ledger_root,
-            main_ref="HEAD",
             expected_main_commit=reg_commit,
         )
         proxy_factory = runner_mod.make_bound_proxy_factory(
