@@ -70,7 +70,8 @@ pub struct BackfillReport {
     pub candidates: ProjectionCounts,
     pub reports: ProjectionCounts,
     /// Rows given the time their table was created: neither the record nor
-    /// the audit chain has a time for them.
+    /// the audit chain has a time for them. Early stopped and invalid reports
+    /// are always among them, as no audit row names them.
     pub untimed: Vec<ProjectedObject>,
     pub report_only_digests: Vec<DigestFallback>,
     /// Candidate versions this build does not read, with how many records each
