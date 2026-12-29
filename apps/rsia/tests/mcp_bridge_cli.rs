@@ -4,12 +4,13 @@
 //! plan2:RV-88).
 
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use evo_bridge::scope::{RANDOM_SESSION_ID_DIAGNOSTIC, derive_session_id};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -127,29 +128,45 @@ async fn spawn_health_server(cfg: HealthServerConfig) -> (String, tokio::task::J
                         Json(json!({"error": {"code": "invalid_bearer_token"}})),
                     );
                 };
-                (
-                    StatusCode::OK,
-                    Json(json!({
-                        "version": cfg.version,
-                        "git_sha": cfg.git_sha,
-                        "schema_digests": cfg.schema_digests,
-                        "guarantee_tier": "default_local_single_tenant",
-                        "capability_level": "tool_only",
-                        "host_claims": "none (reference_host_structural_only)",
-                        "bank_epoch_id": null,
-                        "enabled_capabilities": ["host_surface_v3", "management_dispatch", "v1_tools"],
-                        "caller": caller,
-                        "credential_isolation": "attribution_only",
-                        "self_approval_prevented": false,
-                        "credential_reachability": {"status": "unmeasured"},
-                        "eval_arm_sha256": null,
-                        "memory_banks": cfg.memory_banks,
-                        "delivery_mismatch": null
-                    })),
-                )
-            }
-        }),
-    );
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "version": cfg.version,
+                            "git_sha": cfg.git_sha,
+                            "schema_digests": cfg.schema_digests,
+                            "guarantee_tier": "default_local_single_tenant",
+                            "capability_level": "tool_only",
+                            "host_claims": "none (reference_host_structural_only)",
+                            "bank_epoch_id": null,
+                            "enabled_capabilities": ["host_surface_v3", "management_dispatch", "v1_tools"],
+                            "caller": caller,
+                            "credential_isolation": "attribution_only",
+                            "self_approval_prevented": false,
+                            "credential_reachability": {"status": "unmeasured"},
+                            "eval_arm_sha256": null,
+                            "memory_banks": cfg.memory_banks,
+                            "delivery_mismatch": null
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/tools/prepare",
+            post(|| async { Json(json!({"run": {"id": "run-cli-1"}, "skills": []})) }),
+        )
+        .route(
+            "/v1/tools/feedback",
+            post(|| async { Json(json!({"id": "fb-cli-1", "verification": "self_reported_unverified"})) }),
+        )
+        .route(
+            "/v1/tools/propose",
+            post(|| async { Json(json!({"id": "cand-cli-1", "state": "proposed"})) }),
+        )
+        .route(
+            "/v1/tools/inspect",
+            post(|| async { Json(json!({"id": "cand-cli-1", "kind": "candidate"})) }),
+        );
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -196,6 +213,10 @@ async fn mcp_bridge_cli_covers_exit_codes_0_and_2_to_7_without_data_dir_or_write
     assert!(
         stderr_0.contains(RANDOM_SESSION_ID_DIAGNOSTIC),
         "expected random session diagnostic: {stderr_0}"
+    );
+    assert!(
+        stderr_0.contains("project_scope=proj:"),
+        "expected RV-84 project_scope stderr diagnostic when --scope omitted: {stderr_0}"
     );
     assert!(!stderr_0.contains(BRIDGE_AGENT_TOKEN));
 
@@ -423,7 +444,9 @@ async fn mcp_bridge_cli_keeps_zero_data_dir_or_token_fds_open_and_rejects_token_
     }
 
     // 2. While running (stdin held open), verify no open FD references `.rsia.lock`,
-    //    `.sqlite3`, or the token file (plan2:MT-05).
+    //    `.sqlite3`, or the token file BOTH after startup AND after calling all four
+    //    MCP tools (plan2:MT-05, plan2:MT-07).
+    let before_tok = dir_snapshot(tok_dir.path());
     let mut child = Command::new(rsia_bin())
         .current_dir(tok_dir.path())
         .env_remove("CLAUDE_CODE_SESSION_ID")
@@ -442,52 +465,168 @@ async fn mcp_bridge_cli_keeps_zero_data_dir_or_token_fds_open_and_rejects_token_
         .spawn()
         .expect("spawn live mcp-bridge");
 
-    // Give the bridge a moment to complete GET /v2/health and enter stdin wait.
+    let assert_no_forbidden_fds = |pid: u32, stage: &str| {
+        #[cfg(target_os = "linux")]
+        {
+            let fd_dir = format!("/proc/{pid}/fd");
+            for entry in fs::read_dir(&fd_dir).expect("read /proc/<pid>/fd") {
+                let entry = entry.expect("fd entry");
+                if let Ok(target) = fs::read_link(entry.path()) {
+                    let s = target.to_string_lossy();
+                    assert!(
+                        !s.contains(".rsia.lock"),
+                        "{stage}: bridge held lock fd: {s}"
+                    );
+                    assert!(
+                        !s.contains(".sqlite3"),
+                        "{stage}: bridge held sqlite fd: {s}"
+                    );
+                    assert!(
+                        !s.contains("bridge.tok"),
+                        "{stage}: bridge kept token file open: {s}"
+                    );
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(lsof) = Command::new("/usr/sbin/lsof")
+                .args(["-Fn", "-p", &pid.to_string()])
+                .output()
+                && lsof.status.success()
+            {
+                let list = String::from_utf8_lossy(&lsof.stdout);
+                for line in list.lines() {
+                    assert!(
+                        !line.contains(".rsia.lock"),
+                        "{stage}: bridge held lock fd: {line}"
+                    );
+                    assert!(
+                        !line.contains(".sqlite3"),
+                        "{stage}: bridge held sqlite fd: {line}"
+                    );
+                    assert!(
+                        !line.contains("bridge.tok"),
+                        "{stage}: bridge kept token file open: {line}"
+                    );
+                }
+            }
+        }
+    };
+
+    // Give the bridge a moment to complete GET /v2/health and check FDs post-startup.
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     assert!(
         child.try_wait().unwrap().is_none(),
         "bridge should stay alive while stdin is open"
     );
+    assert_no_forbidden_fds(child.id(), "post-startup");
 
-    #[cfg(target_os = "linux")]
-    {
-        let fd_dir = format!("/proc/{}/fd", child.id());
-        for entry in fs::read_dir(&fd_dir).expect("read /proc/<pid>/fd") {
-            let entry = entry.expect("fd entry");
-            if let Ok(target) = fs::read_link(entry.path()) {
-                let s = target.to_string_lossy();
-                assert!(!s.contains(".rsia.lock"), "bridge held lock fd: {s}");
-                assert!(!s.contains(".sqlite3"), "bridge held sqlite fd: {s}");
-                assert!(
-                    !s.contains("bridge.tok"),
-                    "bridge kept token file open: {s}"
-                );
-            }
-        }
+    // Drive a real MCP handshake, verify `tools/list` equals in-process `evo_mcp`
+    // byte-for-byte (plan2:MT-07), and invoke all 4 tools.
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    fn send_recv(
+        stdin: &mut std::process::ChildStdin,
+        reader: &mut BufReader<std::process::ChildStdout>,
+        req: Value,
+    ) -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("read stdout line");
+        assert!(n > 0, "unexpected EOF from rsia mcp-bridge");
+        serde_json::from_str(line.trim_end()).expect("valid JSON-RPC response")
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(lsof) = Command::new("/usr/sbin/lsof")
-            .args(["-Fn", "-p", &child.id().to_string()])
-            .output()
-            && lsof.status.success()
-        {
-            let list = String::from_utf8_lossy(&lsof.stdout);
-            for line in list.lines() {
-                assert!(!line.contains(".rsia.lock"), "bridge held lock fd: {line}");
-                assert!(!line.contains(".sqlite3"), "bridge held sqlite fd: {line}");
-                assert!(
-                    !line.contains("bridge.tok"),
-                    "bridge kept token file open: {line}"
-                );
+    let init_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "cli-test", "version": "0.1.0"}
             }
-        }
+        }),
+    );
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "rsia");
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let list_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+    );
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4);
+    assert_eq!(
+        serde_json::to_vec(tools).unwrap(),
+        serde_json::to_vec(&evo_mcp::tool_descriptors().unwrap()).unwrap()
+    );
+
+    for (id, name, args) in [
+        (
+            3,
+            "evo_prepare",
+            json!({"request_key": "k1", "goal": "g", "capabilities": []}),
+        ),
+        (
+            4,
+            "evo_feedback",
+            json!({"request_key": "k2", "run_id": "run-cli-1", "outcome": "success", "details": "ok", "failure_class": "unknown"}),
+        ),
+        (
+            5,
+            "evo_propose",
+            json!({"request_key": "k3", "run_id": "run-cli-1", "kind": "skill", "parent_snapshot": "snap", "hypothesis": "h", "applicability": "a", "counterexample": "c", "content": "x", "evidence_refs": [], "required_capabilities": [], "dependencies": []}),
+        ),
+        (
+            6,
+            "evo_inspect",
+            json!({"kind": "candidate", "id": "cand-cli-1"}),
+        ),
+    ] {
+        let resp = send_recv(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args}
+            }),
+        );
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(false),
+            "tool {name} failed: {resp}"
+        );
     }
 
-    // Close stdin -> bridge exits 0 cleanly.
-    drop(child.stdin.take());
-    let output = child.wait_with_output().expect("wait bridge exit");
-    assert_eq!(output.status.code(), Some(0));
+    // Second FD check AFTER calling all 4 tools (plan2:MT-05).
+    assert_no_forbidden_fds(child.id(), "post-four-tools");
+
+    // Close stdin -> bridge exits 0 cleanly without creating/modifying any files.
+    drop(stdin);
+    let status = child.wait().expect("wait bridge exit");
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(dir_snapshot(tok_dir.path()), before_tok);
     handle.abort();
 }

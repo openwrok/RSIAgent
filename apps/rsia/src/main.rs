@@ -404,10 +404,8 @@ async fn async_main() -> Result<()> {
                 bank_id,
                 scopes,
             };
-            if let Err(error) =
-                evo_bridge::bridge::run_startup_and_wait_eof(&config, &expected).await
-            {
-                eprintln!("{}", error.code());
+            if let Err(error) = evo_bridge::bridge::run_bridge_stdio(&config, &expected).await {
+                eprintln!("{}", error.diagnostic());
                 std::process::exit(error.exit_code());
             }
         }
