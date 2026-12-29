@@ -27,6 +27,7 @@ plan2:AM-44, and plan2:LC-02a.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 import importlib.util
 import json
 import math
@@ -58,6 +59,9 @@ _HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _SUPERVISOR_RESULT_KEYS = frozenset(
     {"timed_out", "returncode", "duration_ms", "cleanup_confirmed"}
+)
+_SUPERVISOR_SPAWN_ERR_KEYS = _SUPERVISOR_RESULT_KEYS | frozenset(
+    {"spawn_errno", "spawn_error"}
 )
 _ANSWER_TASK_META_KEYS = frozenset(
     {
@@ -242,39 +246,47 @@ start_ns = time.monotonic_ns()
 timed_out = False
 returncode = -1
 cleanup_confirmed = False
+spawn_errno = None
+spawn_error = None
 proc = None
 try:
-    proc = subprocess.Popen(
-        spec["argv"],
-        cwd=spec["cwd"],
-        env=spec["env"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-        close_fds=True,
-    )
     try:
-        returncode = int(proc.wait(timeout=float(spec["timeout_secs"])))
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        returncode = -1
-    cleanup_confirmed = _cleanup_until_echild(proc.pid, float(spec["cleanup_deadline_secs"]))
+        proc = subprocess.Popen(
+            spec["argv"],
+            cwd=spec["cwd"],
+            env=spec["env"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        spawn_errno = int(exc.errno) if exc.errno is not None else 0
+        spawn_error = str(exc)
+        cleanup_confirmed = True
+    if proc is not None:
+        try:
+            returncode = int(proc.wait(timeout=float(spec["timeout_secs"])))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            returncode = -1
+        cleanup_confirmed = _cleanup_until_echild(proc.pid, float(spec["cleanup_deadline_secs"]))
 finally:
     if proc is not None and not cleanup_confirmed:
         cleanup_confirmed = _cleanup_until_echild(proc.pid, 0.2)
 
 elapsed_ms = max(0, int((time.monotonic_ns() - start_ns) // 1_000_000))
-line = json.dumps(
-    {
-        "timed_out": bool(timed_out),
-        "returncode": int(returncode),
-        "duration_ms": int(elapsed_ms),
-        "cleanup_confirmed": bool(cleanup_confirmed),
-    },
-    sort_keys=True,
-    separators=(",", ":"),
-)
+payload = {
+    "timed_out": bool(timed_out),
+    "returncode": int(returncode),
+    "duration_ms": int(elapsed_ms),
+    "cleanup_confirmed": bool(cleanup_confirmed),
+}
+if spawn_error is not None:
+    payload["spawn_errno"] = int(spawn_errno)
+    payload["spawn_error"] = str(spawn_error)
+line = json.dumps(payload, sort_keys=True, separators=(",", ":"))
 sys.stdout.write(line + "\n")
 sys.stdout.flush()
 """
@@ -410,6 +422,13 @@ class GradeOutcome:
     skipped_entries: int = 0
 
 
+def _ensure_dir_rwx(fd: int) -> None:
+    st = os.fstat(fd)
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o700) != 0o700:
+        os.fchmod(fd, mode | 0o700)
+
+
 def _rmtree_iterative(root: Path) -> None:
     """Remove any file, symlink, or arbitrarily deep directory tree using O(1) fds and zero recursion."""
     try:
@@ -432,12 +451,9 @@ def _rmtree_iterative(root: Path) -> None:
 
     path_stack: list[str] = []
     try:
+        _ensure_dir_rwx(cur_fd)
         while True:
-            try:
-                names = os.listdir(cur_fd)
-            except PermissionError:
-                os.fchmod(cur_fd, 0o700)
-                names = os.listdir(cur_fd)
+            names = os.listdir(cur_fd)
 
             descended = False
             for name in names:
@@ -458,6 +474,7 @@ def _rmtree_iterative(root: Path) -> None:
                         )
                     os.close(cur_fd)
                     cur_fd = child_fd
+                    _ensure_dir_rwx(cur_fd)
                     path_stack.append(name)
                     descended = True
                     break
@@ -790,6 +807,8 @@ def _copy_submission_into_work(
                     child_src = os.open(
                         name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=src_fd
                     )
+                    os.stat(".", dir_fd=child_src)
+                    os.stat("..", dir_fd=child_src)
                     child_names = list(reversed(sorted(os.listdir(child_src))))
                 except OSError:
                     if child_src >= 0:
@@ -820,6 +839,8 @@ def _copy_submission_into_work(
                     child_src = os.open(
                         name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=src_fd
                     )
+                    os.stat(".", dir_fd=child_src)
+                    os.stat("..", dir_fd=child_src)
                     child_names = list(reversed(sorted(os.listdir(child_src))))
                 except OSError:
                     if child_src >= 0:
@@ -930,6 +951,9 @@ def _copy_submission_into_work(
                 try:
                     os.symlink(rel_target, name, dir_fd=dst_fd)
                 except OSError as exc:
+                    if exc.errno == errno.ENAMETOOLONG:
+                        skipped_entries += 1
+                        continue
                     raise GraderError(f"cannot create grading symlink {rel}: {exc}") from exc
             else:
                 # FIFO, socket, device node, etc.
@@ -1024,7 +1048,10 @@ def _parse_supervisor_result(returncode: int, stdout_bytes: bytes) -> dict[str, 
         obj = _strict_json_loads(line_bytes.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
         raise GraderCleanupError(f"grader supervisor output is not valid JSON: {exc}") from exc
-    if not isinstance(obj, dict) or set(obj) != _SUPERVISOR_RESULT_KEYS:
+    if not isinstance(obj, dict) or set(obj) not in (
+        _SUPERVISOR_RESULT_KEYS,
+        _SUPERVISOR_SPAWN_ERR_KEYS,
+    ):
         raise GraderCleanupError("grader supervisor output keys do not match expected schema")
     if (
         type(obj["timed_out"]) is not bool
@@ -1034,9 +1061,25 @@ def _parse_supervisor_result(returncode: int, stdout_bytes: bytes) -> dict[str, 
         or type(obj["cleanup_confirmed"]) is not bool
     ):
         raise GraderCleanupError("grader supervisor output field types are invalid")
+    if "spawn_error" in obj:
+        if (
+            type(obj["spawn_errno"]) is not int
+            or type(obj["spawn_error"]) is not str
+            or not obj["spawn_error"]
+            or obj["timed_out"]
+        ):
+            raise GraderCleanupError("grader supervisor spawn_error fields are invalid")
     if not obj["cleanup_confirmed"]:
         raise GraderCleanupError("grader supervisor did not confirm ECHILD descendant cleanup")
     return obj
+
+
+def _is_in_tree_relative_command(cmd0: str) -> bool:
+    """Return True iff argv[0] is a relative path containing '/' that stays inside the worktree."""
+    if not cmd0 or os.path.isabs(cmd0) or "/" not in cmd0:
+        return False
+    norm = os.path.normpath(cmd0)
+    return norm not in (".", "..") and not norm.startswith("../") and not os.path.isabs(norm)
 
 
 def grade_worktree_copy(
@@ -1086,6 +1129,7 @@ def grade_worktree_copy(
     protected_dirs, ancestors_to_p = _compute_protected_sets(hidden_files)
 
     tmp_root = Path(tempfile.mkdtemp(prefix="rsia-grade-"))
+    cleanup_err: GraderCleanupError | None = None
     try:
         # Build fresh baseline work/ from trusted (repo_source, base_commit) via shared helper.
         grade_dir = tmp_root / "work"
@@ -1170,6 +1214,20 @@ def grade_worktree_copy(
             sup_rc = int(sup_proc.returncode)
 
         res = _parse_supervisor_result(sup_rc, sup_stdout)
+        if "spawn_error" in res:
+            if _is_in_tree_relative_command(argv[0]):
+                spawn_errno = int(res["spawn_errno"])
+                rc = 127 if spawn_errno in (errno.ENOENT, errno.ENOTDIR) else 126
+                return GradeOutcome(
+                    passed=False,
+                    returncode=rc,
+                    duration_ms=int(res["duration_ms"]),
+                    rejected_reason="",
+                    skipped_entries=skipped_entries,
+                )
+            raise GraderError(
+                f"failed to start test command {argv[0]!r}: {res['spawn_error']}"
+            )
         if res["timed_out"]:
             raise GraderTimeoutError(f"grader timed out after {timeout_secs}s")
         rc = int(res["returncode"])
@@ -1180,13 +1238,20 @@ def grade_worktree_copy(
             rejected_reason="",
             skipped_entries=skipped_entries,
         )
+    except GraderCleanupError as exc:
+        cleanup_err = exc
+        raise
     finally:
         # Iteratively delete the entire grading temp dir on every exit path.
+        rmtree_err_msg: str | None = None
         try:
             _rmtree_iterative(tmp_root)
         except OSError as cleanup_exc:
-            raise GraderError(
-                f"failed to remove grader temp directory {tmp_root}: {cleanup_exc}"
-            ) from cleanup_exc
-        if tmp_root.exists() or tmp_root.is_symlink():
-            raise GraderError(f"grader temp directory still exists after cleanup: {tmp_root}")
+            rmtree_err_msg = f"failed to remove grader temp directory {tmp_root}: {cleanup_exc}"
+        else:
+            if tmp_root.exists() or tmp_root.is_symlink():
+                rmtree_err_msg = f"grader temp directory still exists after cleanup: {tmp_root}"
+        if rmtree_err_msg is not None:
+            if cleanup_err is not None:
+                raise GraderCleanupError(f"{cleanup_err}; {rmtree_err_msg}") from cleanup_err
+            raise GraderError(rmtree_err_msg)

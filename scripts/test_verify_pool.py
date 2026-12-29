@@ -2000,6 +2000,296 @@ class PoolVerifyVectorAndFixtureTests(unittest.TestCase):
             self.assertEqual(spy_grade.call_count, 0)
         self.assertFalse(fx_dual["out_dir"].exists())
 
+    def test_submission_unsearchable_0400_directory_skipped_not_grader_error(self) -> None:
+        """Readable-but-unsearchable 0400 submission dir (empty or non-empty) is skipped rather than raising GraderError."""
+        if os.geteuid() == 0:
+            self.skipTest("requires non-root execution (euid == 0 bypasses 0400 directory permissions)")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo_0400_sub")
+
+        sub = root / "submission"
+        sub.mkdir()
+        (sub / "ok.txt").write_text("hello\n", encoding="utf-8")
+        empty_0400 = sub / "empty_0400"
+        empty_0400.mkdir()
+        filled_0400 = sub / "filled_0400"
+        filled_0400.mkdir()
+        (filled_0400 / "inside.txt").write_text("x\n", encoding="utf-8")
+        anc_0400 = sub / "tests"
+        anc_0400.mkdir()
+        os.chmod(empty_0400, 0o400)
+        os.chmod(filled_0400, 0o400)
+        os.chmod(anc_0400, 0o400)
+
+        def _restore_modes() -> None:
+            for d in (empty_0400, filled_0400, anc_0400):
+                if d.exists():
+                    os.chmod(d, 0o700)
+
+        self.addCleanup(_restore_modes)
+
+        hidden_dir = root / "hidden_tests"
+        (hidden_dir / "tests" / "unit").mkdir(parents=True)
+        (hidden_dir / "tests" / "unit" / "test_ok.py").write_text(
+            "import pathlib, sys\n"
+            "assert pathlib.Path('ok.txt').read_text() == 'hello\\n'\n"
+            "assert not pathlib.Path('empty_0400').exists()\n"
+            "assert not pathlib.Path('filled_0400').exists()\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        res = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub,
+            hidden_tests_dir=hidden_dir,
+            test_command=[sys.executable, "tests/unit/test_ok.py"],
+            timeout_secs=10.0,
+        )
+        self.assertTrue(res.passed)
+        self.assertEqual(res.rejected_reason, "")
+        self.assertGreaterEqual(res.skipped_entries, 3)
+
+    def test_deep_in_tree_symlink_enametoolong_skipped_while_other_dst_error_raises(self) -> None:
+        """In-tree symlink whose regenerated relative target exceeds ENAMETOOLONG is skipped; other dst OSError still raises GraderError."""
+        import errno as _errno
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo_deep_sym")
+
+        sub = root / "sub_deep_sym"
+        sub.mkdir()
+        target_file = sub / "root_target.txt"
+        target_file.write_text("root-data\n", encoding="utf-8")
+
+        # Build 1,500 nested directories via dir_fd and place an absolute symlink to root_target.txt at depth 1,500.
+        cur_fd = os.open(os.fsencode(str(sub)), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for _ in range(1500):
+                os.mkdir("d", 0o755, dir_fd=cur_fd)
+                nxt = os.open("d", os.O_RDONLY | os.O_DIRECTORY, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = nxt
+            os.symlink(str(target_file), "deep_link", dir_fd=cur_fd)
+        finally:
+            os.close(cur_fd)
+            self.addCleanup(lambda p=sub: self.grader._rmtree_iterative(p))
+
+        hidden = root / "test_pass.py"
+        hidden.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+        res = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub,
+            hidden_test_file=hidden,
+            test_command=[sys.executable, "test_pass.py"],
+            timeout_secs=15.0,
+        )
+        self.assertTrue(res.passed)
+        self.assertGreaterEqual(res.skipped_entries, 1)
+
+        # Other destination symlink OSErrors (e.g., ENOSPC) MUST still raise GraderError!
+        sub_shallow = root / "sub_shallow_sym"
+        sub_shallow.mkdir()
+        (sub_shallow / "a.txt").write_text("a\n", encoding="utf-8")
+        (sub_shallow / "link_a").symlink_to("a.txt")
+        with mock.patch.object(
+            self.grader.os, "symlink", side_effect=OSError(_errno.ENOSPC, "No space left on device")
+        ):
+            with self.assertRaises(self.grader.GraderError):
+                self.grader.grade_worktree_copy(
+                    repo_source=repo,
+                    base_commit=base_commit,
+                    worktree_dir=sub_shallow,
+                    hidden_test_file=hidden,
+                    test_command=[sys.executable, "test_pass.py"],
+                    timeout_secs=10.0,
+                )
+
+    def test_temp_dir_removed_cleanly_when_test_leaves_0400_directory(self) -> None:
+        """_rmtree_iterative upgrades non-0700 directories on entry so 0400 dirs left by test are completely removed."""
+        if os.geteuid() == 0:
+            self.skipTest("requires non-root execution (euid == 0 bypasses 0400 directory permissions)")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo_0400_tmp")
+
+        hidden = root / "test_leave_0400.py"
+        hidden.write_text(
+            "import os, pathlib, sys\n"
+            "d = pathlib.Path('leftover_0400')\n"
+            "sub = d / 'nested_0400'\n"
+            "sub.mkdir(parents=True)\n"
+            "(sub / 'a.txt').write_text('x')\n"
+            "(d / 'b.txt').write_text('y')\n"
+            "os.chmod(sub, 0o400)\n"
+            "os.chmod(d, 0o400)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        created_roots: list[Path] = []
+        orig_mkdtemp = self.grader.tempfile.mkdtemp
+
+        def _track_mkdtemp(*args: Any, **kwargs: Any) -> str:
+            p = orig_mkdtemp(*args, **kwargs)
+            created_roots.append(Path(p))
+            return p
+
+        with mock.patch.object(self.grader.tempfile, "mkdtemp", side_effect=_track_mkdtemp):
+            res = self.grader.grade_worktree_copy(
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=repo,
+                hidden_test_file=hidden,
+                test_command=[sys.executable, "test_leave_0400.py"],
+                timeout_secs=10.0,
+            )
+        self.assertTrue(res.passed)
+        self.assertEqual(len(created_roots), 1)
+        self.assertFalse(created_roots[0].exists(), "grader temp dir with 0400 subdir was left on disk!")
+
+    def test_grader_cleanup_error_preserved_when_temp_dir_removal_also_fails(self) -> None:
+        """When GraderCleanupError is in flight and finally _rmtree_iterative also fails, GraderCleanupError type is preserved with removal detail."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo_preserve_cleanup")
+
+        hidden = root / "test_ok.py"
+        hidden.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+
+        created_roots: list[Path] = []
+        orig_mkdtemp = self.grader.tempfile.mkdtemp
+        orig_rmtree = self.grader._rmtree_iterative
+
+        def _track_mkdtemp(*args: Any, **kwargs: Any) -> str:
+            p = orig_mkdtemp(*args, **kwargs)
+            created_roots.append(Path(p))
+            return p
+
+        def _cleanup_created() -> None:
+            for p in created_roots:
+                if p.exists():
+                    orig_rmtree(p)
+
+        self.addCleanup(_cleanup_created)
+
+        # 1) GraderCleanupError + rmtree OSError -> MUST preserve GraderCleanupError with rmtree failure in message!
+        def _fail_tmp_root_busy(path: Path) -> None:
+            if path in created_roots:
+                raise PermissionError("temp dir still busy")
+            orig_rmtree(path)
+
+        with (
+            mock.patch.object(self.grader.tempfile, "mkdtemp", side_effect=_track_mkdtemp),
+            mock.patch.object(
+                self.grader,
+                "_parse_supervisor_result",
+                side_effect=self.grader.GraderCleanupError("ECHILD unconfirmed"),
+            ),
+            mock.patch.object(
+                self.grader,
+                "_rmtree_iterative",
+                side_effect=_fail_tmp_root_busy,
+            ),
+        ):
+            with self.assertRaises(self.grader.GraderCleanupError) as cm:
+                self.grader.grade_worktree_copy(
+                    repo_source=repo,
+                    base_commit=base_commit,
+                    worktree_dir=repo,
+                    hidden_test_file=hidden,
+                    test_command=[sys.executable, "test_ok.py"],
+                    timeout_secs=10.0,
+                )
+            msg = str(cm.exception)
+            self.assertIn("ECHILD unconfirmed", msg)
+            self.assertIn("temp dir still busy", msg)
+
+        # 2) Normal exit + rmtree OSError -> still raises plain GraderError (NOT GraderCleanupError).
+        def _fail_tmp_root_plain(path: Path) -> None:
+            if path in created_roots:
+                raise PermissionError("plain cleanup failure")
+            orig_rmtree(path)
+
+        with (
+            mock.patch.object(self.grader.tempfile, "mkdtemp", side_effect=_track_mkdtemp),
+            mock.patch.object(
+                self.grader,
+                "_rmtree_iterative",
+                side_effect=_fail_tmp_root_plain,
+            ),
+        ):
+            with self.assertRaises(self.grader.GraderError) as cm2:
+                self.grader.grade_worktree_copy(
+                    repo_source=repo,
+                    base_commit=base_commit,
+                    worktree_dir=repo,
+                    hidden_test_file=hidden,
+                    test_command=[sys.executable, "test_ok.py"],
+                    timeout_secs=10.0,
+                )
+            self.assertNotIsInstance(cm2.exception, self.grader.GraderCleanupError)
+
+    def test_spawn_failure_distinguishes_in_tree_relative_path_vs_bare_or_absolute_never_cleanup_error(
+        self,
+    ) -> None:
+        """Missing/non-executable in-tree relative argv[0] returns failed GradeOutcome (127/126); bare or absolute argv[0] raises GraderError; neither raises GraderCleanupError."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo_spawn_fail")
+
+        sub = root / "sub_spawn"
+        sub.mkdir()
+        run_sh = sub / "run.sh"
+        run_sh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(run_sh, 0o644)  # execute bit stripped!
+
+        # 1) Missing in-tree relative script (deleted by submission) -> GradeOutcome(passed=False, returncode=127).
+        res_missing = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub,
+            test_command=["./deleted_run.sh"],
+            timeout_secs=10.0,
+        )
+        self.assertFalse(res_missing.passed)
+        self.assertEqual(res_missing.returncode, 127)
+
+        # 2) Non-executable in-tree relative script (chmod 0644) -> GradeOutcome(passed=False, returncode=126).
+        res_noexec = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub,
+            test_command=["./run.sh"],
+            timeout_secs=10.0,
+        )
+        self.assertFalse(res_noexec.passed)
+        self.assertEqual(res_noexec.returncode, 126)
+
+        # 3) Bare command name, absolute path, or escaping relative path -> GraderError (NEVER GraderCleanupError!).
+        for label, bad_cmd in (
+            ("bare", ["rsia_no_such_command_xyz_12345"]),
+            ("absolute", ["/nonexistent/rsia/grader/binary"]),
+            ("escaping_rel", ["../outside_script.sh"]),
+        ):
+            with self.subTest(cmd_kind=label):
+                with self.assertRaises(self.grader.GraderError) as cm:
+                    self.grader.grade_worktree_copy(
+                        repo_source=repo,
+                        base_commit=base_commit,
+                        worktree_dir=sub,
+                        test_command=bad_cmd,
+                        timeout_secs=10.0,
+                    )
+                self.assertNotIsInstance(cm.exception, self.grader.GraderCleanupError)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -497,6 +497,79 @@ def checkout_single_commit_worktree(
 _checkout_base_commit = checkout_single_commit_worktree
 
 
+def _make_tree_owner_accessible_nofollow(src: Path, *, stop_root: Path) -> None:
+    """Grant owner rwx on dirs and rw on regular files in src (and parent chain inside stop_root) without following symlinks."""
+    # 1) Ensure every non-symlink directory from stop_root down to src.parent has owner rwx (0700).
+    rel_parts = src.relative_to(stop_root).parts
+    cur = stop_root
+    for part in ("", *rel_parts[:-1]):
+        if part:
+            cur = cur / part
+        pst = os.lstat(cur)
+        if stat.S_ISLNK(pst.st_mode):
+            raise SandboxSetupError(f"symlink component in host-config path: {cur}")
+        if stat.S_ISDIR(pst.st_mode):
+            pmode = stat.S_IMODE(pst.st_mode)
+            if (pmode & 0o700) != 0o700:
+                os.chmod(cur, pmode | 0o700)
+
+    # 2) Fix permissions on src itself (never follow or chmod symlinks).
+    st = os.lstat(src)
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISREG(st.st_mode):
+        fmode = stat.S_IMODE(st.st_mode)
+        if (fmode & 0o600) != 0o600:
+            os.chmod(src, fmode | 0o600)
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        return
+
+    dmode = stat.S_IMODE(st.st_mode)
+    if (dmode & 0o700) != 0o700:
+        os.chmod(src, dmode | 0o700)
+    cur_fd = os.open(os.fsencode(str(src)), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fst = os.fstat(cur_fd)
+        f_dmode = stat.S_IMODE(fst.st_mode)
+        if (f_dmode & 0o700) != 0o700:
+            os.fchmod(cur_fd, f_dmode | 0o700)
+        frames: list[list[str]] = [list(reversed(sorted(os.listdir(cur_fd))))]
+        while frames:
+            pending = frames[-1]
+            if not pending:
+                frames.pop()
+                if frames:
+                    parent_fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=cur_fd)
+                    os.close(cur_fd)
+                    cur_fd = parent_fd
+                continue
+            name = pending.pop()
+            est = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+            if stat.S_ISLNK(est.st_mode):
+                continue
+            emode = stat.S_IMODE(est.st_mode)
+            if stat.S_ISDIR(est.st_mode):
+                if (emode & 0o700) != 0o700:
+                    os.chmod(name, emode | 0o700, dir_fd=cur_fd)
+                child_fd = os.open(
+                    name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd
+                )
+                os.close(cur_fd)
+                cur_fd = child_fd
+                c_st = os.fstat(cur_fd)
+                c_mode = stat.S_IMODE(c_st.st_mode)
+                if (c_mode & 0o700) != 0o700:
+                    os.fchmod(cur_fd, c_mode | 0o700)
+                frames.append(list(reversed(sorted(os.listdir(cur_fd)))))
+            elif stat.S_ISREG(est.st_mode):
+                if (emode & 0o600) != 0o600:
+                    os.chmod(name, emode | 0o600, dir_fd=cur_fd)
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
+
+
 def _move_host_configs_out(
     worktree_dir: Path, moved_out_dir: Path, entries: Sequence[str]
 ) -> list[str]:
@@ -515,9 +588,17 @@ def _move_host_configs_out(
                 raise SandboxSetupError(f"symlink component in host-config path: {entry!r}")
         if src.parent.resolve() != worktree_resolved and worktree_resolved not in src.parent.resolve().parents:
             raise SandboxSetupError(f"path escapes worktree: {entry!r}")
-        dst = moved_out_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dst))
+        try:
+            _make_tree_owner_accessible_nofollow(src, stop_root=worktree_dir)
+            dst = moved_out_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+        except SandboxSetupError:
+            raise
+        except OSError as exc:
+            raise SandboxSetupError(
+                f"failed to move host-config path {entry!r} out of worktree: {exc}"
+            ) from exc
         moved.append(entry)
     return sorted(moved)
 
@@ -806,6 +887,20 @@ def remove_reappeared_host_configs(sandbox: PreparedSandbox) -> tuple[str, ...]:
                 raise SandboxSetupError(
                     f"re-moved host-config path missing in {recheck_dir}: {entry!r}"
                 )
+    except SandboxSetupError:
+        try:
+            if recheck_dir.exists() and not any(recheck_dir.iterdir()):
+                recheck_dir.rmdir()
+        except OSError:
+            pass
+        raise
+    except OSError as exc:
+        try:
+            if recheck_dir.exists() and not any(recheck_dir.iterdir()):
+                recheck_dir.rmdir()
+        except OSError:
+            pass
+        raise SandboxSetupError(f"failed to remove reappeared host configs: {exc}") from exc
     except BaseException:
         try:
             if recheck_dir.exists() and not any(recheck_dir.iterdir()):

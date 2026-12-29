@@ -744,6 +744,75 @@ class TaskSandboxTests(unittest.TestCase):
                     f"relative {field_name} created eval_root before rejecting!",
                 )
 
+    def test_remove_reappeared_host_configs_handles_0500_dir_without_following_symlinks_and_wraps_errors(
+        self,
+    ) -> None:
+        """remove_reappeared_host_configs fixes owner perms without following symlinks on 0500 dirs and wraps remaining OSErrors in SandboxSetupError."""
+        if os.geteuid() == 0:
+            self.skipTest("requires non-root execution (euid == 0 bypasses 0500 directory permissions)")
+
+        sb = self.sb.prepare_sandbox(self._spec("d" * 32))
+
+        # External file with 0444 permissions targeted by a symlink inside .codex/ MUST NOT be chmod'd!
+        ext_file = self.root / "external_ro_target.txt"
+        ext_file.write_text("immutable-outside\n", encoding="utf-8")
+        os.chmod(ext_file, 0o444)
+
+        # Simulate executor creating a 0500 .codex/ dir with a 0500 subdir, 0400 file, and external symlink,
+        # plus a 0500 .claude/ dir containing settings.json (listed as a file entry).
+        codex_dir = sb.worktree_dir / ".codex"
+        codex_sub = codex_dir / "nested"
+        codex_sub.mkdir(parents=True)
+        codex_file = codex_sub / "config.toml"
+        codex_file.write_text("model = 'test'\n", encoding="utf-8")
+        (codex_dir / "outside_link").symlink_to(ext_file)
+        os.chmod(codex_file, 0o400)
+        os.chmod(codex_sub, 0o500)
+        os.chmod(codex_dir, 0o500)
+
+        claude_dir = sb.worktree_dir / ".claude"
+        claude_dir.mkdir(exist_ok=True)
+        claude_settings = claude_dir / "settings.json"
+        claude_settings.write_text('{"reappeared":true}\n', encoding="utf-8")
+        os.chmod(claude_settings, 0o400)
+        os.chmod(claude_dir, 0o500)
+
+        def _restore_if_left() -> None:
+            for d in (claude_dir, codex_dir, codex_sub):
+                if d.exists() and not d.is_symlink():
+                    try:
+                        os.chmod(d, 0o700)
+                    except OSError:
+                        pass
+            if ext_file.exists():
+                os.chmod(ext_file, 0o644)
+
+        self.addCleanup(_restore_if_left)
+
+        moved = self.sb.remove_reappeared_host_configs(sb)
+        self.assertIn(".codex/", moved)
+        self.assertFalse(codex_dir.exists())
+        self.assertFalse(claude_settings.exists())
+
+        # Moved .codex tree must have owner rwx restored (required on Linux rename across parents & cross-fs copy),
+        # while the external symlink target MUST keep its original 0444 mode untouched!
+        recheck_dirs = list(sb.moved_out_dir.glob("recheck-*"))
+        self.assertEqual(len(recheck_dirs), 1)
+        moved_codex = recheck_dirs[0] / ".codex"
+        self.assertTrue(moved_codex.is_dir())
+        self.assertEqual(stat.S_IMODE(os.lstat(moved_codex).st_mode) & 0o700, 0o700)
+        self.assertEqual(stat.S_IMODE(os.lstat(moved_codex / "nested").st_mode) & 0o700, 0o700)
+        self.assertEqual(stat.S_IMODE(os.lstat(moved_codex / "nested" / "config.toml").st_mode) & 0o600, 0o600)
+        self.assertEqual(stat.S_IMODE(os.lstat(ext_file).st_mode), 0o444)
+
+        # Any remaining OSError during move MUST be wrapped in SandboxSetupError (never raw PermissionError).
+        (sb.worktree_dir / ".mcp.json").write_text("{}\n", encoding="utf-8")
+        with mock.patch.object(self.sb.shutil, "move", side_effect=PermissionError("move blocked")):
+            with self.assertRaisesRegex(self.sb.SandboxSetupError, "failed to move host-config path"):
+                self.sb.remove_reappeared_host_configs(sb)
+            with self.assertRaisesRegex(self.sb.SandboxSetupError, "failed to move host-config path"):
+                self.sb._move_host_configs_out(sb.worktree_dir, sb.moved_out_dir, (".mcp.json",))
+
 
 if __name__ == "__main__":
     unittest.main()
