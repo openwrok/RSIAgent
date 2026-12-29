@@ -2409,6 +2409,18 @@ mod contract_source_pins {
     use super::*;
     use evo_core::evaluation::config_precedence_generator::SOURCE_FRAME_VERSION;
 
+    #[test]
+    fn target_digest_covers_exactly_the_target_file() {
+        let source = |file: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join(file);
+            hash(&std::fs::read(path).unwrap())
+        };
+        assert_eq!(target_digest(), source("config_precedence_target.rs"));
+        assert_ne!(target_digest(), source("hosts.rs"));
+    }
+
     /// The three files `config_precedence.v1` registrations depend on. A change
     /// to any of them needs a new contract version, not a new digest here (plan2:D-97).
     #[test]
