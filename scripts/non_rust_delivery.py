@@ -98,6 +98,7 @@ PYTHON_PATHS = (
     'scripts/test_gen_anchor_index.py',
     'scripts/test_gen_ledger.py',
     'scripts/test_kernel_fixture.py',
+    'scripts/test_lc02b_budget.py',
     'scripts/test_lc02b_registrations.py',
     'scripts/test_lc02b_sampling.py',
     'scripts/test_lc02b_statistics.py',
