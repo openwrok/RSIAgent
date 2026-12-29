@@ -715,3 +715,93 @@ async fn recall_end_to_end_delivers_three_segments_persists_state_handles_compac
     stall_srv.abort();
     srv.abort();
 }
+
+#[test]
+fn compact_count_state_file_matches_state_counters_norm_vectors() {
+    use evo_bridge::recall::{HOOK_COMPACT_COUNT_SCHEMA, read_compactions};
+    use evo_bridge::recall_gate::request_n;
+
+    let raw = std::fs::read_to_string(
+        support::schema_check::repo_root()
+            .join("docs/phase2/norms/n8-client-local-formats/vectors/state-counters.json"),
+    )
+    .expect("read state-counters.json");
+    let vec_doc: Value = serde_json::from_str(&raw).expect("parse state-counters.json");
+
+    let dir = TempDir::new().unwrap();
+    for case in vec_doc["compact_count"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let path = dir.path().join(format!("{name}.compact.json"));
+        if let Some(body) = case["file_utf8"].as_str() {
+            std::fs::write(&path, body).unwrap();
+        }
+        let expected_n = case["n"].as_u64().unwrap();
+        let actual_n = read_compactions(&path);
+        assert_eq!(actual_n, expected_n, "compact_count vector {name}");
+        if let Some(expected_key_n) = case.get("key_n").and_then(Value::as_u64) {
+            assert_eq!(request_n(actual_n), expected_key_n, "key_n for {name}");
+        }
+    }
+
+    // Wrong schema or unknown keys must fail closed to 0.
+    let bad_schema = dir.path().join("bad_schema.compact.json");
+    std::fs::write(&bad_schema, r#"{"n":5,"schema":"rsia.wrong.v1"}"#).unwrap();
+    assert_eq!(read_compactions(&bad_schema), 0);
+
+    let extra_key = dir.path().join("extra_key.compact.json");
+    std::fs::write(
+        &extra_key,
+        format!(r#"{{"n":5,"schema":"{HOOK_COMPACT_COUNT_SCHEMA}","extra":1}}"#),
+    )
+    .unwrap();
+    assert_eq!(read_compactions(&extra_key), 0);
+
+    // Written compact count matches the exact wire serialization in state-counters.json.
+    let expected_wire = vec_doc["compact_count"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "three")
+        .unwrap()["file_utf8"]
+        .as_str()
+        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let state_root = dir.path().join("state");
+    let opts = RecallRequestOptions {
+        endpoint: "http://127.0.0.1:1".into(),
+        token_file: dir.path().join("tok"),
+        tool: Tool::Generic,
+        part: RecallPart::All,
+        state_dir: state_root.clone(),
+        bank_id: None,
+        scopes: vec![],
+    };
+    let rules = TripwireSet::from_rules(vec![]);
+    let compact_in = json!({
+        "schema": "rsia.hook_input.v1",
+        "session_id": "sess-compact-vec",
+        "prompt": "",
+        "event": "post_compact",
+        "cwd": dir.path().to_str().unwrap(),
+        "host_model": null,
+        "host_version": null
+    });
+    for _ in 0..3 {
+        let res = rt.block_on(run_recall(
+            &opts,
+            compact_in.to_string().as_bytes(),
+            &rules,
+            RECALL_TOTAL_TIMEOUT,
+        ));
+        assert_eq!(res.exit_code, 0);
+    }
+    let sid = evo_bridge::scope::derive_session_id(Tool::Generic, "sess-compact-vec").unwrap();
+    let compact_path = state_root
+        .join("generic")
+        .join(format!("{}.compact.json", sid.as_str()));
+    let written = std::fs::read_to_string(&compact_path).unwrap();
+    assert_eq!(written, expected_wire);
+}

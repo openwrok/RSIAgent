@@ -34,6 +34,9 @@ pub const HOOK_INPUT_SCHEMA: &str = "rsia.hook_input.v1";
 /// Schema identifier for persisted recall state files (plan2:RV-73, plan2:RV-81).
 pub const HOOK_RECALL_STATE_SCHEMA: &str = "rsia.hook_recall_state.v1";
 
+/// Schema identifier for persisted compaction count files (plan2:RV-76).
+pub const HOOK_COMPACT_COUNT_SCHEMA: &str = "rsia.hook_compact_count.v1";
+
 /// End-to-end budget for `rsia recall` including health check and prepare (2 s).
 pub const RECALL_TOTAL_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -507,8 +510,10 @@ impl PersistedRecallState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CompactState {
-    compactions: u64,
+    n: u64,
+    schema: String,
 }
 
 enum ParsedRecallInput {
@@ -652,11 +657,15 @@ fn state_file_for_part(paths: &StatePaths, part: RecallPart) -> &Path {
     }
 }
 
-fn read_compactions(path: &Path) -> u64 {
+/// Reads `<session_id>.compact.json` (`rsia.hook_compact_count.v1`), returning
+/// `0` when absent, unreadable, or schema-invalid (plan2:RV-76).
+#[must_use]
+pub fn read_compactions(path: &Path) -> u64 {
     fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str::<CompactState>(&s).ok())
-        .map_or(0, |c| c.compactions)
+        .filter(|c| c.schema == HOOK_COMPACT_COUNT_SCHEMA)
+        .map_or(0, |c| c.n)
 }
 
 fn atomic_write_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -783,7 +792,11 @@ pub async fn run_recall(
     // Handle post_compact / SessionStart(compact) offline without touching network.
     if matches!(parsed_input, ParsedRecallInput::Compaction { .. }) {
         let next = read_compactions(&paths.compact).saturating_add(1);
-        let bytes = serde_json::to_vec(&CompactState { compactions: next }).unwrap_or_default();
+        let bytes = serde_json::to_vec(&CompactState {
+            n: next,
+            schema: HOOK_COMPACT_COUNT_SCHEMA.to_owned(),
+        })
+        .unwrap_or_default();
         if atomic_write_0600(&paths.compact, &bytes).is_err() {
             stderr_lines.push("state_write_failed".into());
             return finish_result(
