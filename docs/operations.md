@@ -91,8 +91,11 @@ that source. **It does not mean that the text is gone from the disk.**
   source is a service run, also its `goal`, the stored response in `idempotency`, and the patches
   of all its code rounds. Patches cannot be recovered.
 - **Kept, without text:** the digest columns (`content_sha256`, `signal_sha256`,
-  `payload_sha256`, `original_patch_sha256`, `redacted_patch_sha256`); the ids, times and owners
-  in `memory_recall_receipts`, `memory_recall_receipt_items`, `memory_diff_events`,
+  `payload_sha256`, `original_patch_sha256`, `redacted_patch_sha256`, `worktree_state_sha256`,
+  `request_payload_sha256`, `memory_context_sha256`, `request_digest`, `first_response_digest`,
+  `acceptance_attestation_digest`, `ns_revoke_digest`, `policy_digest`); the first response of an
+  ingest in `memory_ingests.first_response_json`, which holds ids and counts; the ids, times and
+  owners in `memory_recall_receipts`, `memory_recall_receipt_items`, `memory_diff_events`,
   `memory_ingests`, `memory_promotions` and `memory_snapshots`; and `rsia.memory_acceptance.v1`
   records. Someone who can guess a short text can check the guess against its digest.
 - **May remain on the medium:** old content in free pages of the SQLite file, in the write-ahead
