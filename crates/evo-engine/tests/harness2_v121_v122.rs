@@ -2130,3 +2130,42 @@ async fn v122e_f_g_hs08_four_stage_budget_merge_exclusivity_and_complete_denomin
     cg_booked.candidate_generation_stage_calls = 1;
     assert!(matches!(cg_booked.validate(&reg), Err(Error::Conflict(_))));
 }
+
+#[tokio::test]
+async fn a_probe_compose_settlement_cannot_write_under_a_job_group() {
+    let (_dir, store, _admin, executor, _grader) = setup_base_store().await;
+    let identity = "0".repeat(64);
+    let settle = async |group: String, call_id: &str| {
+        settle_probe_compose_budget_call(
+            &executor,
+            &store,
+            ProbeComposeBudgetStage::ComposeMerge,
+            SCOPE,
+            call_id,
+            &group,
+            &d(call_id),
+            10,
+            "lease-job-group",
+            700,
+            500,
+            ProbeComposeCallOutcome::CancelledBeforeDispatch,
+        )
+        .await
+    };
+    let refused = settle(format!("management-episode-{identity}"), "under-a-job").await;
+    assert!(
+        matches!(&refused, Err(Error::Conflict(code)) if code == "management_job_group_requires_claim"),
+        "{refused:?}"
+    );
+    assert!(
+        store
+            .budget_call(&executor, SCOPE, "under-a-job")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // One digit short of a job identity: an ordinary group.
+    let near = format!("management-episode-{}", &identity[1..]);
+    let settled = settle(near, "under-an-ordinary-group").await.unwrap();
+    assert_eq!(settled.state, BudgetCallState::Cancelled);
+}

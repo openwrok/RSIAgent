@@ -611,6 +611,7 @@ pub async fn settle_probe_compose_budget_call(
     now: i64,
     outcome: ProbeComposeCallOutcome,
 ) -> Result<BudgetCallRecord> {
+    crate::optimization::refuse_job_group(dispatch_group_id)?;
     let budget_stage = stage.budget_stage();
     debug_assert_ne!(budget_stage, BudgetStage::CandidateGeneration);
     let max_cost_micros = i64::try_from(max_cost_micros)

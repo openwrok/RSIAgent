@@ -16,8 +16,11 @@ fn current_management_job(record: evo_storage::VersionedManagementJob) -> Manage
     }
 }
 
+#[path = "support/model_answer.rs"]
+mod model_answer;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
+
 use async_trait::async_trait;
 use evo_core::contract::{CompileParts, HostCapabilities, ImproverPatch, Profile, SkillSnapshot};
 use evo_core::evidence::{
@@ -336,7 +339,7 @@ impl ModelPort for EditingFixtureModel {
                 },
             },
         };
-        let output = serde_json::to_string(&vec![suggestion]).unwrap();
+        let output = crate::model_answer::model_answer(&request, &[suggestion]);
         Ok(ModelResponse::Completed {
             request_id: request.request_id,
             response_id: format!("fixture-edit-response-{id}"),
@@ -386,16 +389,15 @@ impl ModelPort for ConfigEditingModel {
             ..
         } = &mut response
         {
-            let mut suggestions: Vec<EditSuggestion> =
+            let mut suggestions: Vec<serde_json::Value> =
                 serde_json::from_str(output).map_err(|_| Error::Internal)?;
             for suggestion in &mut suggestions {
-                if suggestion.edit.field == SkillTextField::Content {
-                    suggestion.edit.start = 0;
-                    suggestion.edit.end = parent.content.len();
-                    suggestion.edit.expected_text_digest = hash(parent.content.as_bytes());
-                    suggestion.edit.operation = TextEditOperation::Replace {
-                        text: "config_precedence.v1: highest_layer_first".into(),
-                    };
+                if suggestion["edit"]["field"] == "content" {
+                    suggestion["edit"]["operation"] = serde_json::json!({
+                        "op": "replace",
+                        "find": parent.content,
+                        "text": "config_precedence.v1: highest_layer_first",
+                    });
                 }
             }
             *output = serde_json::to_string(&suggestions).map_err(|_| Error::Internal)?;

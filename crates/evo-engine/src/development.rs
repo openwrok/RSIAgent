@@ -1296,7 +1296,7 @@ async fn get_record<T: DeserializeOwned>(
     }
 }
 
-async fn need_record<T: DeserializeOwned>(
+pub(crate) async fn need_record<T: DeserializeOwned>(
     session: &mut Session,
     ctx: &Context,
     record_kind: &str,
@@ -2518,6 +2518,76 @@ pub(crate) async fn management_control_in_session(
     need_control(session, ctx, id).await
 }
 
+const JOB_STOPPED_RELEASE: &str = "management_pre_dispatch_v1.job_stopped";
+
+/// A storage or clock fault proves nothing about the claim, so nothing is
+/// written after one.
+fn claim_refused(error: &Error) -> bool {
+    !matches!(error, Error::Internal | Error::ClockRegressed)
+}
+
+/// The claim check ahead of a reservation. A row that already exists must be
+/// this job's own; only a new or still Reserved one asks the job to admit more
+/// work, and a refusal releases the own Reserved row in this transaction.
+async fn admit_reservation(
+    claim: &crate::dispatch::ManagementOptimizationClaim,
+    mut session: Session,
+    ctx: &Context,
+    reservation: &BudgetCallReservation,
+) -> Result<Session> {
+    let artifact = reservation
+        .request_artifact
+        .as_ref()
+        .ok_or(Error::Internal)?;
+    let existing = session
+        .budget_call(ctx, &reservation.billing_scope, &reservation.call_id)
+        .await?;
+    if let Some(call) = &existing {
+        crate::boxed(|| claim.require_call(&mut session, call, artifact)).await?;
+        if call.state != BudgetCallState::Reserved {
+            return Ok(session);
+        }
+    }
+    let Err(error) = crate::boxed(|| claim.admit_new(&mut session)).await else {
+        return Ok(session);
+    };
+    if let Some(call) = existing
+        && claim_refused(&error)
+    {
+        let fence = BudgetCallFence {
+            billing_scope: call.billing_scope,
+            call_id: call.call_id,
+            actual_input_digest: call.actual_input_digest,
+            lease_token: call.lease_token,
+            lease_epoch: call.lease_epoch,
+            now: reservation.now,
+        };
+        session
+            .release_undispatched_budget_call(ctx, &fence, JOB_STOPPED_RELEASE)
+            .await?;
+        session.commit().await?;
+    }
+    Err(error)
+}
+
+/// The claim check of the transaction that writes the dispatch. `call` is the
+/// row as that transaction reads it.
+async fn admit_dispatch(
+    claim: &crate::dispatch::ManagementOptimizationClaim,
+    session: &mut Session,
+    call: &BudgetCallRecord,
+) -> Result<()> {
+    let artifact = call
+        .request_artifact
+        .as_ref()
+        .ok_or_else(|| Error::Conflict("management_optimization_origin_unknown".into()))?;
+    crate::boxed(|| claim.require_call(session, call, artifact)).await?;
+    if call.state == BudgetCallState::Reserved {
+        crate::boxed(|| claim.admit_new(session)).await?;
+    }
+    Ok(())
+}
+
 /// Read-only identity check of the actual registered producer's complete wire.
 /// Parsing this existing data record grants no Current or execution authority.
 pub(crate) async fn verify_management_budget_call(
@@ -2527,6 +2597,9 @@ pub(crate) async fn verify_management_budget_call(
     request: &DevelopmentRunRequest,
 ) -> Result<()> {
     let artifact = call.request_artifact.as_ref().ok_or(Error::NotFound)?;
+    if artifact.schema_version == projection::CONFIG_PROJECTION_REQUEST_SCHEMA {
+        return projection::verify_management_budget_call(session, ctx, call, request).await;
+    }
     if artifact.schema_version != REGISTERED_EXECUTION_REQUEST_SCHEMA
         || evo_core::hash(artifact.body.as_bytes()) != artifact.digest
     {
@@ -2751,6 +2824,8 @@ impl RegisteredDevelopmentRunner {
                     Error::Conflict("management_optimization_origin_unknown".into())
                 })?;
                 claim.require_call(&mut session, &call, artifact).await?;
+                // Adopting is use of the result: the job must still admit it.
+                crate::boxed(|| claim.admit_new(&mut session)).await?;
             }
         }
         session.commit().await?;
@@ -2822,22 +2897,9 @@ impl RegisteredDevelopmentRunner {
         let reserved_inputs =
             verify_development_bundle_inputs(&mut session, &self.executor, request).await?;
         if let Some(claim) = &self.management {
-            let artifact = reservation
-                .request_artifact
-                .as_ref()
-                .ok_or(Error::Internal)?;
-            let existing = session
-                .budget_call(&self.executor, &control.billing_scope, &call_id)
-                .await?;
-            if let Some(call) = &existing {
-                claim.require_call(&mut session, call, artifact).await?;
-            }
-            if existing
-                .as_ref()
-                .is_none_or(|call| call.state == BudgetCallState::Reserved)
-            {
-                claim.admit_new(&mut session).await?;
-            }
+            session =
+                crate::boxed(|| admit_reservation(claim, session, &self.executor, &reservation))
+                    .await?;
         }
         let attribution = StagePlanAttribution::Control(StagePlanControlSelector {
             control_kind: CONTROL_KIND.into(),
@@ -2918,6 +2980,10 @@ impl RegisteredDevelopmentRunner {
         let output_digest = hash(output_utf8.as_bytes());
         let call = match call.state {
             BudgetCallState::Reserved | BudgetCallState::Dispatched => {
+                #[cfg(test)]
+                if let Some(claim) = &self.management {
+                    claim.pause_before_dispatch().await;
+                }
                 let dispatch_now = self
                     .resolve_pre_dispatch_result(
                         &call,
@@ -2931,15 +2997,16 @@ impl RegisteredDevelopmentRunner {
                     now: dispatch_now,
                     ..reserve_fence
                 };
-                let decision = self
-                    .begin_bound_execution(
+                let (decision, fence) = crate::boxed(|| {
+                    self.begin_bound_execution(
                         &call,
                         &fence,
                         request,
                         &control.source_ids,
                         &reserved_inputs,
                     )
-                    .await?;
+                })
+                .await?;
                 let dispatch_id = decision.call.dispatch_id.clone().ok_or(Error::Internal)?;
                 let settlement = RegisteredExecutionSettlement {
                     schema_version: REGISTERED_EXECUTION_SETTLEMENT_SCHEMA.into(),
@@ -3037,8 +3104,22 @@ impl RegisteredDevelopmentRunner {
         request: &DevelopmentRunRequest,
         source_ids: &[String],
         reserved_inputs: &crate::compiler::LoadedAuthenticatedBundleRecord,
-    ) -> Result<BudgetDispatchDecision> {
+    ) -> Result<(BudgetDispatchDecision, BudgetCallFence)> {
         let mut session = self.store.session().await?;
+        // The row may have been closed since it was reserved.
+        let row = session
+            .budget_call(
+                &self.executor,
+                &original_call.billing_scope,
+                &original_call.call_id,
+            )
+            .await?
+            .ok_or(Error::NotFound)?;
+        let original_call = &row;
+        let closed = matches!(
+            original_call.state,
+            BudgetCallState::Released | BudgetCallState::Cancelled
+        );
         let roots: Vec<_> = source_ids
             .iter()
             .map(|id| ("run".to_string(), id.clone()))
@@ -3058,6 +3139,12 @@ impl RegisteredDevelopmentRunner {
                     "revoked development sources differ from the budget call".into(),
                 )),
             };
+        }
+        if closed {
+            if let Some(claim) = &self.management {
+                crate::boxed(|| admit_dispatch(claim, &mut session, original_call)).await?;
+            }
+            return Err(Error::Cancelled);
         }
         let gate = async {
             if reserved_inputs.bundle.digest != request.candidate_bundle_digest
@@ -3103,45 +3190,49 @@ impl RegisteredDevelopmentRunner {
             }
             return Err(error);
         }
-        if let Some(claim) = &self.management {
-            let artifact = original_call
-                .request_artifact
-                .as_ref()
-                .ok_or_else(|| Error::Conflict("management_optimization_origin_unknown".into()))?;
-            let admission = async {
-                claim
-                    .require_call(&mut session, original_call, artifact)
+        if let Some(claim) = &self.management
+            && let Err(error) =
+                crate::boxed(|| admit_dispatch(claim, &mut session, original_call)).await
+        {
+            if original_call.state == BudgetCallState::Reserved && claim_refused(&error) {
+                session
+                    .release_undispatched_budget_call(&self.executor, fence, JOB_STOPPED_RELEASE)
                     .await?;
-                if original_call.state == BudgetCallState::Reserved {
-                    claim.admit_new(&mut session).await?;
-                }
-                Ok::<(), Error>(())
+                session.commit().await?;
             }
-            .await;
-            if let Err(error) = admission {
-                if original_call.state == BudgetCallState::Reserved
-                    && matches!(
-                        &error,
-                        Error::Conflict(_) | Error::Forbidden | Error::NotFound | Error::Cancelled
-                    )
-                {
+            return Err(error);
+        }
+        // Under a job the time is sampled again here: the dispatch is judged at
+        // the moment it is written.
+        let sampled = match &self.management {
+            Some(_) => self.now(),
+            None => Ok(fence.now),
+        };
+        let fence = match sampled {
+            Ok(now) => BudgetCallFence {
+                now,
+                ..fence.clone()
+            },
+            Err(Error::ClockRegressed) => return Err(Error::ClockRegressed),
+            Err(error) => {
+                if original_call.state == BudgetCallState::Reserved {
                     session
                         .release_undispatched_budget_call(
                             &self.executor,
                             fence,
-                            "management_pre_dispatch_v1.job_stopped",
+                            "development_pre_dispatch_v1.clock_failed",
                         )
                         .await?;
                     session.commit().await?;
                 }
                 return Err(error);
             }
-        }
+        };
         let result = self
-            .begin_execution_in_session(&mut session, original_call, fence)
+            .begin_execution_in_session(&mut session, original_call, &fence)
             .await?;
         session.commit().await?;
-        result
+        result.map(|decision| (decision, fence))
     }
 
     /// The shared budget boundary distinguishes typed, proven pre-dispatch
@@ -3307,6 +3398,9 @@ impl DevRunner for RegisteredDevelopmentRunner {
 
     async fn run(&self, request: DevelopmentRunRequest) -> Result<DevelopmentRunReport> {
         validate_development_request(&request)?;
+        if self.management.is_none() {
+            crate::optimization::refuse_job_group(&request.episode_id)?;
+        }
         let control =
             load_development_control(&self.store, &self.executor, &self.control_id).await?;
         if control.executor_actor != self.executor.actor()

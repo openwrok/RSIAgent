@@ -28,10 +28,13 @@
 //! gain and wait. These histories do not claim current persistent 8/12-node runs.
 //! Real Store paths independently retain unique dispatch, Stop, legal digest,
 //! ancestry, spending, paid failure and claimed-step recovery assertions.
+#[path = "support/model_answer.rs"]
+mod model_answer;
 #[path = "support/repair_fixture_v47.rs"]
 mod repair_fixture_v47;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
+
 use async_trait::async_trait;
 use evo_core::contract::{HostCapabilities, ImproverPatch, Profile, SkillSnapshot};
 use evo_core::evidence::{
@@ -468,7 +471,7 @@ impl ModelPort for EditingFixtureModel {
                 },
             },
         };
-        let output = serde_json::to_string(&vec![suggestion]).unwrap();
+        let output = crate::model_answer::model_answer(&request, &[suggestion]);
         Ok(ModelResponse::Completed {
             request_id: request.request_id,
             response_id: format!("fixture-edit-response-{id}"),
@@ -1262,16 +1265,15 @@ impl ModelPort for ConfigEditingModel {
             ..
         } = &mut response
         {
-            let mut edits: Vec<EditSuggestion> =
+            let mut edits: Vec<serde_json::Value> =
                 serde_json::from_str(output).map_err(|_| Error::Internal)?;
             for edit in &mut edits {
-                if edit.edit.field == SkillTextField::Content {
-                    edit.edit.start = 0;
-                    edit.edit.end = parent.content.len();
-                    edit.edit.expected_text_digest = hash(parent.content.as_bytes());
-                    edit.edit.operation = TextEditOperation::Replace {
-                        text: CONFIG_HIGH.into(),
-                    };
+                if edit["edit"]["field"] == "content" {
+                    edit["edit"]["operation"] = serde_json::json!({
+                        "op": "replace",
+                        "find": parent.content,
+                        "text": CONFIG_HIGH,
+                    });
                 }
             }
             *output = serde_json::to_string(&edits).map_err(|_| Error::Internal)?;

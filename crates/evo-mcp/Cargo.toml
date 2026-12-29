@@ -6,6 +6,7 @@ publish.workspace = true
 license-file.workspace = true
 [dependencies]
 evo-core = { path = "../evo-core" }
+evo-mcp-schema = { path = "../evo-mcp-schema" }
 evo-storage = { path = "../evo-storage" }
 evo-engine = { path = "../evo-engine" }
 rmcp.workspace = true
