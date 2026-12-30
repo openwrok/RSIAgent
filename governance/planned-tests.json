@@ -247,7 +247,7 @@
         "10000 expired snapshots still cited by memory_recall_receipts.snapshot_id are all deleted by memory.cleanup.run",
         "no foreign key error"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -1208,7 +1208,7 @@
       "asserts": [
         "an Admin call to memory.bank.create takes effect and writes one audit row"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1218,7 +1218,7 @@
       "asserts": [
         "a wrong role or a bad request to memory.bank.create is refused with its error code and writes nothing"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1228,7 +1228,7 @@
       "asserts": [
         "an Admin call to memory.bank.configure takes effect and writes one audit row"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1238,7 +1238,7 @@
       "asserts": [
         "a wrong role or a bad request to memory.bank.configure is refused with its error code and writes nothing"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1248,7 +1248,7 @@
       "asserts": [
         "an Admin call to memory.bank.archive takes effect and writes one audit row"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1258,7 +1258,7 @@
       "asserts": [
         "a wrong role or a bad request to memory.bank.archive is refused with its error code and writes nothing"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1268,7 +1268,7 @@
       "asserts": [
         "an Admin call to memory.records.archive takes effect and writes one audit row"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1278,7 +1278,7 @@
       "asserts": [
         "a wrong role or a bad request to memory.records.archive is refused with its error code and writes nothing"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1288,7 +1288,7 @@
       "asserts": [
         "an Admin call to memory.cleanup.run takes effect and writes one audit row"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
@@ -1298,7 +1298,7 @@
       "asserts": [
         "a wrong role or a bad request to memory.cleanup.run is refused with its error code and writes nothing"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-16",
