@@ -829,32 +829,346 @@ fn mcp_config_cli_unavailable_and_reject_exit_codes_with_empty_stdout() {
     assert_eq!(scratch.snapshot_work_dir(), before);
 }
 
+fn extract_fenced_blocks<'a>(section: &'a str, lang: &str) -> Vec<&'a str> {
+    let opener = format!("```{lang}\n");
+    let mut blocks = Vec::new();
+    let mut rest = section;
+    while let Some(start) = rest.find(&opener) {
+        let after_open = &rest[start + opener.len()..];
+        let end = after_open
+            .find("\n```")
+            .unwrap_or_else(|| panic!("unterminated ```{lang} fenced block"));
+        blocks.push(&after_open[..end]);
+        rest = &after_open[end + 4..];
+    }
+    blocks
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PlistValue {
+    String(String),
+    Integer(i64),
+    Bool(bool),
+    Array(Vec<PlistValue>),
+    Dict(BTreeMap<String, PlistValue>),
+}
+
+struct XmlCursor<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> XmlCursor<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(ch) = self.rest().chars().next() {
+            if ch.is_whitespace() {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn consume(&mut self, prefix: &str) -> bool {
+        if self.rest().starts_with(prefix) {
+            self.pos += prefix.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, prefix: &str) {
+        assert!(
+            self.consume(prefix),
+            "expected {prefix:?} at {:?}",
+            &self.rest()[..self.rest().len().min(40)]
+        );
+    }
+
+    fn read_until(&mut self, delim: &str) -> &'a str {
+        let idx = self
+            .rest()
+            .find(delim)
+            .unwrap_or_else(|| panic!("missing {delim:?} in plist XML"));
+        let out = &self.rest()[..idx];
+        self.pos += idx + delim.len();
+        out
+    }
+
+    fn parse_text_element(&mut self, tag: &str) -> String {
+        self.skip_ws();
+        self.expect(&format!("<{tag}>"));
+        let text = self.read_until(&format!("</{tag}>"));
+        assert!(
+            !text.contains('<') && !text.contains('>'),
+            "unexpected nested tag in <{tag}>: {text:?}"
+        );
+        text.to_owned()
+    }
+
+    fn parse_value(&mut self) -> PlistValue {
+        self.skip_ws();
+        if self.rest().starts_with("<string>") {
+            PlistValue::String(self.parse_text_element("string"))
+        } else if self.rest().starts_with("<integer>") {
+            let raw = self.parse_text_element("integer");
+            let n = raw
+                .parse::<i64>()
+                .unwrap_or_else(|e| panic!("invalid <integer> {raw:?}: {e}"));
+            PlistValue::Integer(n)
+        } else if self.consume("<true/>") {
+            PlistValue::Bool(true)
+        } else if self.consume("<false/>") {
+            PlistValue::Bool(false)
+        } else if self.consume("<array>") {
+            let mut items = Vec::new();
+            loop {
+                self.skip_ws();
+                if self.consume("</array>") {
+                    break;
+                }
+                items.push(self.parse_value());
+            }
+            PlistValue::Array(items)
+        } else if self.consume("<dict>") {
+            let mut map = BTreeMap::new();
+            loop {
+                self.skip_ws();
+                if self.consume("</dict>") {
+                    break;
+                }
+                let key = self.parse_text_element("key");
+                let val = self.parse_value();
+                assert!(
+                    map.insert(key.clone(), val).is_none(),
+                    "duplicate plist key {key:?}"
+                );
+            }
+            PlistValue::Dict(map)
+        } else {
+            panic!(
+                "unexpected plist XML token at {:?}",
+                &self.rest()[..self.rest().len().min(40)]
+            );
+        }
+    }
+}
+
+fn parse_plist_xml(xml: &str) -> BTreeMap<String, PlistValue> {
+    let mut cur = XmlCursor::new(xml);
+    cur.skip_ws();
+    cur.expect("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    cur.skip_ws();
+    cur.expect("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">");
+    cur.skip_ws();
+    cur.expect("<plist version=\"1.0\">");
+    let root = cur.parse_value();
+    cur.skip_ws();
+    cur.expect("</plist>");
+    cur.skip_ws();
+    assert!(
+        cur.rest().is_empty(),
+        "trailing content after </plist>: {:?}",
+        cur.rest()
+    );
+    match root {
+        PlistValue::Dict(map) => map,
+        other => panic!("plist root must be <dict>, got {other:?}"),
+    }
+}
+
 #[test]
-fn operations_doc_includes_cron_launchd_and_systemd_findings_examples_without_private_paths() {
+fn operations_doc_scheduling_examples_parse_and_match_contract() {
     let doc = fs::read_to_string(repo_root().join("docs/operations.md")).unwrap();
+    let section_start = doc
+        .find("## Polling findings outside a session (`rsia findings`)")
+        .expect("missing rsia findings section");
+    let section = &doc[section_start..];
+
+    // Operational guarantees (temporary unwired note removed once view.findings.list is wired).
     assert!(
-        doc.contains("rsia findings"),
-        "missing rsia findings section"
+        !section.contains("management_operation_not_wired"),
+        "temporary unwired availability note must be removed once view.findings.list is wired"
     );
-    assert!(doc.contains("### cron"), "missing cron example");
-    assert!(doc.contains("### launchd"), "missing launchd example");
-    assert!(doc.contains("### systemd"), "missing systemd example");
-    assert!(
-        doc.contains("http://127.0.0.1:7788"),
-        "examples must use default port 7788"
-    );
-    assert!(
-        !doc.contains("http://127.0.0.1:8787"),
-        "examples must not use port 8787"
-    );
-    assert!(
-        doc.contains("does not install scheduled tasks"),
-        "must explicitly state RSIA does not install scheduled tasks"
-    );
+    for required in [
+        "does not install scheduled tasks",
+        "state_lock_failed",
+        "state_lock_timeout",
+        "60 seconds",
+        "owned by the exact OS user",
+        "`0`:",
+        "`1`:",
+        "`2`:",
+        "`3`:",
+        "User=",
+    ] {
+        assert!(
+            section.contains(required),
+            "docs/operations.md findings section missing {required:?}"
+        );
+    }
     assert!(
         !doc.contains("/Users/") && !doc.contains("/home/"),
         "docs/operations.md must not include private home paths"
     );
+    assert!(
+        !doc.contains("http://127.0.0.1:8787"),
+        "docs/operations.md must not use port 8787"
+    );
+
+    // 1. cron block: exact line, port 7788, no `--token`.
+    let cron_blocks = extract_fenced_blocks(section, "cron");
+    assert_eq!(cron_blocks.len(), 1, "expected exactly 1 cron block");
+    let cron_lines: Vec<&str> = cron_blocks[0].lines().collect();
+    assert_eq!(
+        cron_lines,
+        vec![
+            "*/15 * * * * /usr/local/bin/rsia findings --endpoint http://127.0.0.1:7788 --observer-token-file /etc/rsia/observer.token --state-file /var/lib/rsia/findings-state.json --on-new /usr/local/bin/notify-findings >/dev/null"
+        ]
+    );
+
+    // 2. launchd block: parse full XML plist and compare ProgramArguments item by item.
+    let xml_blocks = extract_fenced_blocks(section, "xml");
+    assert_eq!(xml_blocks.len(), 1, "expected exactly 1 launchd xml block");
+    let plist = parse_plist_xml(xml_blocks[0]);
+    assert_eq!(
+        plist.get("Label"),
+        Some(&PlistValue::String("local.rsia.findings-poll".into()))
+    );
+    assert_eq!(plist.get("StartInterval"), Some(&PlistValue::Integer(900)));
+    assert_eq!(plist.get("RunAtLoad"), Some(&PlistValue::Bool(true)));
+    let expected_args: Vec<PlistValue> = [
+        "/usr/local/bin/rsia",
+        "findings",
+        "--endpoint",
+        "http://127.0.0.1:7788",
+        "--observer-token-file",
+        "/path/to/observer.token",
+        "--state-file",
+        "/path/to/findings-state.json",
+        "--on-new",
+        "/path/to/notify-findings.sh",
+    ]
+    .into_iter()
+    .map(|s| PlistValue::String(s.into()))
+    .collect();
+    assert_eq!(
+        plist.get("ProgramArguments"),
+        Some(&PlistValue::Array(expected_args))
+    );
+
+    // 3. systemd service + timer blocks: compare exact lines, require User=, forbid Persistent=.
+    let ini_blocks = extract_fenced_blocks(section, "ini");
+    assert_eq!(
+        ini_blocks.len(),
+        2,
+        "expected exactly 2 systemd ini blocks (service + timer)"
+    );
+    let service_lines: Vec<&str> = ini_blocks[0].lines().collect();
+    assert_eq!(
+        service_lines,
+        vec![
+            "[Unit]",
+            "Description=Poll RSIA out-of-session findings",
+            "After=network.target",
+            "",
+            "[Service]",
+            "Type=oneshot",
+            "User=rsia-observer",
+            "ExecStart=/usr/local/bin/rsia findings --endpoint http://127.0.0.1:7788 --observer-token-file /etc/rsia/observer.token --state-file /var/lib/rsia/findings-state.json --on-new /usr/local/bin/notify-findings",
+            "SuccessExitStatus=0 1",
+        ]
+    );
+    let timer_lines: Vec<&str> = ini_blocks[1].lines().collect();
+    assert_eq!(
+        timer_lines,
+        vec![
+            "[Unit]",
+            "Description=Run RSIA findings poll every 15 minutes",
+            "",
+            "[Timer]",
+            "OnBootSec=2m",
+            "OnUnitActiveSec=15m",
+            "",
+            "[Install]",
+            "WantedBy=timers.target",
+        ]
+    );
+    assert!(
+        !ini_blocks[1].contains("Persistent="),
+        "Persistent= has no effect without OnCalendar= and must be omitted"
+    );
+
+    // All three scheduler examples must use port 7788 and must never pass `--token`.
+    for (name, block) in [
+        ("cron", cron_blocks[0]),
+        ("launchd", xml_blocks[0]),
+        ("systemd-service", ini_blocks[0]),
+    ] {
+        assert!(
+            block.contains("http://127.0.0.1:7788"),
+            "{name} example must target port 7788"
+        );
+        assert!(
+            !block.contains("--token"),
+            "{name} example must not use --token (must use --observer-token-file)"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_config_exits_nonzero_when_stdout_write_fails() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let scratch = Scratch::new("mcp-config-broken-stdout");
+    let before = scratch.snapshot_work_dir();
+    let (reader, writer) = UnixStream::pair().unwrap();
+    drop(reader);
+    let broken_stdout: Stdio = OwnedFd::from(writer).into();
+
+    let child = rsia_cmd(&scratch)
+        .env("RSIA_ADMIN_TOKEN", SECRET_SENTINEL)
+        .args([
+            "mcp-config",
+            "--tool",
+            "claude-code",
+            "--part",
+            "mcp",
+            "--endpoint",
+            "http://127.0.0.1:7788",
+            "--token-file",
+            "/path/to/agent.token",
+        ])
+        .stdin(Stdio::null())
+        .stdout(broken_stdout)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+
+    assert!(
+        !out.status.success(),
+        "mcp-config must exit non-zero when stdout write fails: {out:?}"
+    );
+    assert_eq!(out.status.code(), Some(2), "expected exit 2: {out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("stdout_write_failed"),
+        "expected stdout_write_failed on stderr, got: {stderr:?}"
+    );
+    assert_no_secret_echo(&out);
+    assert_eq!(scratch.snapshot_work_dir(), before);
 }
 
 #[test]

@@ -541,6 +541,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -564,6 +565,7 @@ dependencies = [
  "evo-core",
  "evo-storage",
  "flate2",
+ "regex-automata",
  "reqwest",
  "serde",
  "serde_json",
@@ -1682,6 +1684,13 @@ dependencies = [
 [[package]]
 name = "rsia-bench"
 version = "0.2.0"
+dependencies = [
+ "evo-core",
+ "evo-storage",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "rsia-checkpoint"

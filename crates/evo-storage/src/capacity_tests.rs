@@ -61,6 +61,9 @@ async fn every_capacity_query_searches_its_partial_index() {
         (skill_query(), "objects_capacity_skill"),
         (run_bound_query(), "objects_capacity_run"),
         (skill_bound_query(), "objects_capacity_skill"),
+        (run_marked_count_query(), "objects_capacity_run"),
+        (event_marked_count_query(), "objects_capacity_event"),
+        (skill_marked_count_query(), "objects_capacity_skill"),
     ] {
         let plan: Vec<String> =
             sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")))
@@ -80,6 +83,7 @@ async fn every_capacity_query_searches_its_partial_index() {
                 !line.contains("SCAN objects") || line.contains("INDEX"),
                 "{query}: {plan:?}"
             );
+            assert!(!line.contains("USE TEMP B-TREE"), "{query}: {plan:?}");
         }
     }
 }
@@ -276,20 +280,17 @@ impl Model {
 /// The set-wise judgement of every row against `lawfully_redacted`, one by one.
 /// Returns the ids of the marked rows with their verdict.
 async fn judged_alike(tx: &mut Transaction<'_, Sqlite>) -> Vec<(String, String, String, bool)> {
-    let rows = sqlx::query("SELECT namespace,kind,id,owner,body FROM objects")
+    let rows: Vec<Stored> = sqlx::query_as("SELECT namespace,kind,id,owner,body FROM objects")
         .fetch_all(&mut **tx)
         .await
         .unwrap();
-    let together = occupy(tx, &rows).await.unwrap();
+    let together = occupy(tx, rows.clone()).await.unwrap();
     let mut marked = Vec::new();
-    for (row, occupant) in rows.iter().zip(together) {
-        let namespace: String = row.get("namespace");
-        let kind: String = row.get("kind");
-        let id: String = row.get("id");
-        let value = crate::lifecycle::parse_strict_json(row.get("body")).unwrap_or_default();
+    for ((namespace, kind, id, owner, body), occupant) in rows.into_iter().zip(together) {
+        let value = crate::lifecycle::parse_strict_json(&body).unwrap_or_default();
         let marker = value["schema_version"] == "rsia.redacted.v1";
         let alone = marker
-            && lawfully_redacted(tx, &namespace, &kind, &id, row.get("owner"), &value)
+            && lawfully_redacted(tx, &namespace, &kind, &id, &owner, &value)
                 .await
                 .unwrap();
         assert_eq!(occupant.is_none(), alone, "{namespace} {kind} {id}");
@@ -308,22 +309,49 @@ async fn cleanup_on_record(
     id: &str,
     digest: &Value,
 ) -> bool {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM revoke_cleanup_events e
+    let records: Vec<String> = sqlx::query_scalar(
+        "SELECT e.details FROM revoke_cleanup_events e
          JOIN revoke_cleanup_jobs j ON j.namespace=e.namespace AND j.job_id=e.job_id
          JOIN revoke_cleanup_frontier f ON f.namespace=e.namespace AND f.job_id=e.job_id
               AND f.node_kind=e.node_kind AND f.node_id=e.node_id
          JOIN objects t ON t.namespace=j.namespace AND t.kind='tombstone' AND t.id=j.source_id
          WHERE e.namespace=? AND e.node_kind='candidate' AND e.node_id=?
-           AND e.event_kind='content_redacted' AND j.state='complete' AND f.expanded=1
-           AND json_extract(e.details,'$.original_digest')=?)",
+           AND e.event_kind='content_redacted' AND j.state='complete' AND f.expanded=1",
     )
     .bind(namespace)
     .bind(id)
-    .bind(digest.as_str())
-    .fetch_one(&mut **tx)
+    .fetch_all(&mut **tx)
     .await
-    .unwrap()
+    .unwrap();
+    records.iter().any(|details| {
+        crate::lifecycle::parse_strict_json(details)
+            .is_ok_and(|details| details["original_digest"] == *digest)
+    })
+}
+
+/// Damage to the record of one cleared node; the last two leave details that do
+/// not parse strictly.
+const DAMAGE: [&str; 6] = [
+    "UPDATE revoke_cleanup_frontier SET expanded=0 WHERE node_id=?",
+    "UPDATE revoke_cleanup_events SET details=json_set(details,'$.original_digest','x') WHERE node_id=?",
+    "UPDATE revoke_cleanup_events SET node_kind='event' WHERE node_id=?",
+    "UPDATE revoke_cleanup_jobs SET state='failed' WHERE job_id IN (SELECT job_id FROM revoke_cleanup_events WHERE node_id=?)",
+    "UPDATE revoke_cleanup_events SET details='{\"original_digest\":1,\"original_digest\":1}' WHERE node_id=?",
+    "UPDATE revoke_cleanup_events SET event_kind='e16_content_redacted', details='{\"a\":1,\"a\":1}' WHERE node_id=?",
+];
+
+/// Every row and both exact counts, set-wise against one by one.
+async fn alike(session: &mut Session, note: &str) -> Vec<(String, String, String, bool)> {
+    let marked = judged_alike(&mut session.tx).await;
+    for item in [I::Run, I::Skill] {
+        let used = row_by_row(&mut session.tx, item).await;
+        assert_eq!(
+            session.capacity_used(item).await.unwrap(),
+            used,
+            "{note} {item}"
+        );
+    }
+    marked
 }
 
 /// The count of `Run` or `Skill` with every row judged alone by
@@ -468,6 +496,7 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
     let mut releases: Vec<Key> = Vec::new();
     let (mut revocations, mut freed_something) = (0, 0);
     let mut forged_proposals = 0;
+    let mut damaged = 0;
     let mut previous = (0, 0, 0);
     let mut seen = BTreeSet::new();
     // Limits are drawn apart, so they do not steer the history.
@@ -708,10 +737,27 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
                 }
             }
         }
-        if step % 100 == 99 {
-            judged_alike(&mut session.tx).await;
-        }
+        let marked = judged_alike(&mut session.tx).await;
         session.commit().await.unwrap();
+        // Damage the record of one cleared node, compare, and roll back.
+        let cleared: Vec<&String> = marked
+            .iter()
+            .filter(|row| row.3)
+            .map(|row| &row.2)
+            .collect();
+        if !cleared.is_empty() {
+            let id = cleared[limits.below(cleared.len())];
+            let mut session = store.session().await.unwrap();
+            let damage = DAMAGE[step % DAMAGE.len()];
+            let changed = sqlx::query(damage)
+                .bind(id)
+                .execute(&mut *session.tx)
+                .await
+                .unwrap();
+            assert!(changed.rows_affected() > 0, "step {step}: {damage}");
+            alike(&mut session, damage).await;
+            damaged += 1;
+        }
         freed_something +=
             u32::from(indexed.0 < previous.0 || indexed.1 < previous.1 || indexed.2 < previous.2);
         previous = indexed;
@@ -723,6 +769,7 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
     );
     assert_eq!(seen.len(), 7, "{seen:?}");
     assert!(forged_proposals > 0);
+    assert!(damaged > 500, "{damaged}");
     assert!(
         answered.iter().flatten().all(|&times| times > 0),
         "{answered:?}"
@@ -984,6 +1031,35 @@ async fn a_cleanup_record_that_does_not_hold_keeps_the_skill_place() {
     assert_eq!(skills_used(&store).await, 1);
 }
 
+/// Shapes that the record of the cleanup would prove, so only the shape itself
+/// keeps their place.
+#[tokio::test]
+async fn a_shape_the_record_would_prove_keeps_the_skill_place() {
+    let (_dir, store, exact) = cleared_improver().await;
+    let ctx = admin("a");
+    // The table refuses another id, but not a null one.
+    for (key, value) in [("id", Value::Null), ("original_schema", json!(1))] {
+        let mut body = exact.clone();
+        body[key] = value;
+        put(&store, &ctx, "candidate", "proposal", &body).await;
+        assert_eq!(skills_used(&store).await, 1, "{body}");
+    }
+    // The row and its record agree on something that is not a digest.
+    let mut body = exact.clone();
+    body["original_digest"] = json!("x");
+    put(&store, &ctx, "candidate", "proposal", &body).await;
+    let mut session = store.session().await.unwrap();
+    let changed = sqlx::query(
+        "UPDATE revoke_cleanup_events SET details=json_set(details,'$.original_digest','x')
+         WHERE node_id='proposal' AND event_kind='content_redacted'",
+    )
+    .execute(&mut *session.tx)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    assert_eq!(session.capacity_used(I::Skill).await.unwrap(), 1);
+}
+
 /// An archived service run is not a run, so it never pushes the bound up.
 #[tokio::test]
 async fn an_archived_service_run_is_outside_the_run_index_and_its_bound() {
@@ -1087,6 +1163,113 @@ async fn set_wise_and_row_by_row_judgements_agree_on_every_row() {
     // Nine service runs and the forged one, less the two cleaned ones. A
     // revocation removes its source run.
     assert_eq!(session.capacity_used(I::Run).await.unwrap(), 10 - 2);
+    drop(session);
+    for damage in DAMAGE {
+        let mut session = store.session().await.unwrap();
+        sqlx::query(damage)
+            .bind("lawful-0")
+            .execute(&mut *session.tx)
+            .await
+            .unwrap();
+        let marked = alike(&mut session, damage).await;
+        assert!(
+            marked.iter().any(|row| row.2 == "lawful-0" && !row.3),
+            "{damage}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_event_that_does_not_parse_proves_nothing_and_fails_no_count() {
+    let (_dir, store) = beside_cleaned(2, 0, 1).await;
+    let twice = r#"{"original_digest":1,"original_digest":1}"#;
+    for kind in ["content_redacted", "e16_content_redacted"] {
+        let mut session = store.session().await.unwrap();
+        assert_eq!(session.capacity_used(I::Run).await.unwrap(), 1);
+        sqlx::query(
+            "UPDATE revoke_cleanup_events SET event_kind=?, details=?
+             WHERE node_id='run-0' AND event_kind='content_redacted'",
+        )
+        .bind(kind)
+        .bind(twice)
+        .execute(&mut *session.tx)
+        .await
+        .unwrap();
+        assert_eq!(session.capacity_used(I::Run).await.unwrap(), 2, "{kind}");
+        let marked = judged_alike(&mut session.tx).await;
+        assert!(
+            marked.iter().any(|row| row.2 == "run-0" && !row.3),
+            "{kind}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_proving_events_of_a_node_set_are_read_by_node() {
+    let (_dir, store) = database().await;
+    let mut session = store.session().await.unwrap();
+    let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN QUERY PLAN {}",
+        proof_events_query()
+    )))
+    .bind("[]")
+    .fetch_all(&mut *session.tx)
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| row.get("detail"))
+    .collect();
+    let used = "SEARCH e USING INDEX revoke_cleanup_events_proof \
+                (namespace=? AND node_kind=? AND node_id=?)";
+    assert!(plan.iter().any(|line| line == used), "{plan:?}");
+}
+
+/// The condition of `objects_capacity_archive`, as a count writes it.
+const ARCHIVE: &str = "kind='artifact' AND \
+    json_extract(body,'$.schema_version') IS 'rsia.service_run_archive.v1'";
+
+#[tokio::test]
+async fn the_archived_run_count_is_answered_by_its_index() {
+    let (_dir, store) = database().await;
+    let ctx = admin("a");
+    let query =
+        format!("SELECT COUNT(*) FROM objects INDEXED BY objects_capacity_archive WHERE {ARCHIVE}");
+    // None, then several in two namespaces, one of them malformed, beside rows
+    // that are not archived runs.
+    for expected in [0, 4] {
+        if expected != 0 {
+            let archive = |id: &str| {
+                json!({"schema_version":"rsia.service_run_archive.v1","id":id,
+                    "owner":"admin","snapshot_id":"snapshot","created_at":1,
+                    "original_sha256":hash(b"x"),"archived_at":2})
+            };
+            let malformed = json!({"schema_version":"rsia.service_run_archive.v1"});
+            put(&store, &ctx, "artifact", "old-1", &archive("old-1")).await;
+            put(&store, &ctx, "artifact", "old-2", &archive("old-2")).await;
+            put(&store, &ctx, "artifact", "bare", &malformed).await;
+            put(&store, &admin("b"), "artifact", "old-1", &archive("old-1")).await;
+            put(&store, &ctx, "artifact", "live", &service_body("live")).await;
+            put(&store, &ctx, "run", "old", &archive("old")).await;
+        }
+        let mut session = store.session().await.unwrap();
+        let used: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(query.clone()))
+            .fetch_one(&mut *session.tx)
+            .await
+            .unwrap();
+        assert_eq!(used, expected);
+        let plan: Vec<String> =
+            sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")))
+                .fetch_all(&mut *session.tx)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get("detail"))
+                .collect();
+        assert_eq!(
+            plan,
+            ["SCAN objects USING COVERING INDEX objects_capacity_archive"],
+        );
+    }
 }
 
 /// A null schema proves a redacted artifact only.
@@ -1165,6 +1348,265 @@ async fn an_ambiguous_release_candidate_proves_no_projection() {
         .await
         .unwrap();
     assert_eq!(session.capacity_used(I::Skill).await.unwrap(), 2);
+}
+
+/// Two namespaces share the exact same `job_id`: one cleanup job is `complete`
+/// and the other is still unfinished (`running`). The unfinished namespace must
+/// keep occupying its run and skill slots (neither freed by the other
+/// namespace's completed job of the same `job_id`).
+#[tokio::test]
+async fn a_completed_job_in_another_namespace_with_the_same_job_id_frees_nothing() {
+    let (_dir, store) = database().await;
+    let ns_a = admin("a");
+    let ns_b = admin("b");
+
+    // Seed identical source run, service run, and non-skill improver proposal
+    // in both namespaces.
+    for ctx in [&ns_a, &ns_b] {
+        put(&store, ctx, "run", "source", &source_body("source")).await;
+        put(&store, ctx, "artifact", "service", &service_body("service")).await;
+        put(
+            &store,
+            ctx,
+            "candidate",
+            "proposal",
+            &proposal_body("proposal", "source", "improver"),
+        )
+        .await;
+        edge(&store, ctx, "service", "run", "source").await;
+        let mut session = store.session().await.unwrap();
+        session
+            .put_edge(ctx, "candidate", "proposal", "run", "source")
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    // Complete revocation in both namespaces first so every row has genuine
+    // redacted bodies, tombstones, expanded frontier, and content_redacted
+    // events, then give both namespaces the same `job_id` and mark namespace
+    // "b"'s job as unfinished (`running`).
+    revoke(&store, &ns_a, "source").await;
+    revoke(&store, &ns_b, "source").await;
+
+    let mut session = store.session().await.unwrap();
+    let shared_job_id = "shared-cleanup-job-id";
+    for (ns, state) in [("a", "complete"), ("b", "running")] {
+        let old_job_id: String =
+            sqlx::query_scalar("SELECT job_id FROM revoke_cleanup_jobs WHERE namespace=?")
+                .bind(ns)
+                .fetch_one(&mut *session.tx)
+                .await
+                .unwrap();
+        let frontier: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT node_kind,node_id,expanded FROM revoke_cleanup_frontier WHERE namespace=?1 AND job_id=?2",
+        )
+        .bind(ns)
+        .bind(&old_job_id)
+        .fetch_all(&mut *session.tx)
+        .await
+        .unwrap();
+        let events: Vec<(String, String, String, i64, String)> = sqlx::query_as(
+            "SELECT node_kind,node_id,event_kind,event_at,details FROM revoke_cleanup_events WHERE namespace=?1 AND job_id=?2",
+        )
+        .bind(ns)
+        .bind(&old_job_id)
+        .fetch_all(&mut *session.tx)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM revoke_cleanup_events WHERE namespace=?1 AND job_id=?2")
+            .bind(ns)
+            .bind(&old_job_id)
+            .execute(&mut *session.tx)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM revoke_cleanup_frontier WHERE namespace=?1 AND job_id=?2")
+            .bind(ns)
+            .bind(&old_job_id)
+            .execute(&mut *session.tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE revoke_cleanup_jobs SET job_id=?2, state=?3 WHERE namespace=?1 AND job_id=?4",
+        )
+        .bind(ns)
+        .bind(shared_job_id)
+        .bind(state)
+        .bind(&old_job_id)
+        .execute(&mut *session.tx)
+        .await
+        .unwrap();
+        for (node_kind, node_id, expanded) in frontier {
+            sqlx::query(
+                "INSERT INTO revoke_cleanup_frontier(namespace,job_id,node_kind,node_id,expanded) VALUES(?1,?2,?3,?4,?5)",
+            )
+            .bind(ns)
+            .bind(shared_job_id)
+            .bind(node_kind)
+            .bind(node_id)
+            .bind(expanded)
+            .execute(&mut *session.tx)
+            .await
+            .unwrap();
+        }
+        for (node_kind, node_id, event_kind, event_at, details) in events {
+            sqlx::query(
+                "INSERT INTO revoke_cleanup_events(namespace,job_id,node_kind,node_id,event_kind,event_at,details) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            )
+            .bind(ns)
+            .bind(shared_job_id)
+            .bind(node_kind)
+            .bind(node_id)
+            .bind(event_kind)
+            .bind(event_at)
+            .bind(details)
+            .execute(&mut *session.tx)
+            .await
+            .unwrap();
+        }
+    }
+    session.commit().await.unwrap();
+
+    // Namespace "a" is complete (0 runs, 0 skills), while namespace "b" is
+    // still running under the exact same `job_id` so its service run and
+    // marked candidate must both remain occupied: 1 run, 1 skill (source runs
+    // are removed when revocation starts).
+    let mut session = store.session().await.unwrap();
+    assert_eq!(session.capacity_used(I::Run).await.unwrap(), 1);
+    assert_eq!(session.capacity_used(I::Skill).await.unwrap(), 1);
+    let marked = alike(&mut session, "same job_id across namespaces").await;
+    assert!(
+        marked.iter().any(|(ns, kind, id, lawful)| ns == "a"
+            && kind == "artifact"
+            && id == "service"
+            && *lawful),
+        "{marked:?}"
+    );
+    assert!(
+        marked.iter().any(|(ns, kind, id, lawful)| ns == "b"
+            && kind == "artifact"
+            && id == "service"
+            && !*lawful),
+        "{marked:?}"
+    );
+}
+
+#[tokio::test]
+async fn marked_capacity_rows_counts_only_marked_rows_across_namespaces_with_zero_writes() {
+    let (_dir, store) = database().await;
+    let ns_a = admin("a");
+    let ns_b = admin("b");
+
+    // Empty database starts at zero.
+    {
+        let mut session = store.session().await.unwrap();
+        assert_eq!(
+            session.marked_capacity_rows().await.unwrap(),
+            MarkedCapacityRows::default()
+        );
+    }
+
+    // Live rows, archived service runs, and non-capacity marked rows do not count.
+    put(&store, &ns_a, "run", "src-a", &source_body("src-a")).await;
+    put(
+        &store,
+        &ns_a,
+        "artifact",
+        "svc-live",
+        &service_body("svc-live"),
+    )
+    .await;
+    put(
+        &store,
+        &ns_a,
+        "artifact",
+        "svc-clean",
+        &service_body("svc-clean"),
+    )
+    .await;
+    edge(&store, &ns_a, "svc-clean", "run", "src-a").await;
+    put(
+        &store,
+        &ns_a,
+        "artifact",
+        "svc-archived",
+        &json!({"schema_version":"rsia.service_run_archive.v1","id":"svc-archived","owner":"admin",
+          "snapshot_id":"snapshot","created_at":1,"original_sha256":hash(b"x"),"archived_at":2}),
+    )
+    .await;
+    put(
+        &store,
+        &ns_a,
+        "candidate",
+        "prop-clean",
+        &proposal_body("prop-clean", "src-a", "improver"),
+    )
+    .await;
+    {
+        let mut session = store.session().await.unwrap();
+        session
+            .put_edge(&ns_a, "candidate", "prop-clean", "run", "src-a")
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    put(&store, &ns_a, "event", "ev-live", &json!({"id":"ev-live"})).await;
+    put(
+        &store,
+        &ns_b,
+        "event",
+        "ev-marked",
+        &json!({"id":"ev-marked","schema_version":"rsia.redacted.v1"}),
+    )
+    .await;
+    put(
+        &store,
+        &ns_b,
+        "artifact",
+        "rel-marked",
+        &json!({"id":"rel-marked","schema_version":"rsia.redacted.v1","state":"source_revoked","original_kind":"artifact","original_schema":"rsia.release_candidate.v2","original_digest":hash(b"rel"),"metadata":{}}),
+    )
+    .await;
+    put(&store, &ns_b, "artifact", "other-marked", &json!({"id":"other-marked","schema_version":"rsia.redacted.v1","original_schema":"rsia.management_private_input.v1","state":"source_revoked","original_kind":"artifact","original_digest":hash(b"x"),"metadata":{}})).await;
+
+    revoke(&store, &ns_a, "src-a").await;
+
+    // Marked rows:
+    // - runs: `svc-clean` (redacted service run; `src-a` is removed on revoke) = 1
+    // - events: `ev-marked` = 1
+    // - skills: `prop-clean` + `rel-marked` = 2
+    let expected = MarkedCapacityRows {
+        runs: 1,
+        events: 1,
+        skills: 2,
+    };
+    let mut session = store.session().await.unwrap();
+    let changes_before: i64 = sqlx::query_scalar("SELECT total_changes()")
+        .fetch_one(&mut *session.tx)
+        .await
+        .unwrap();
+    assert_eq!(session.marked_capacity_rows().await.unwrap(), expected);
+    let changes_after: i64 = sqlx::query_scalar("SELECT total_changes()")
+        .fetch_one(&mut *session.tx)
+        .await
+        .unwrap();
+    assert_eq!(changes_before, changes_after);
+    session.commit().await.unwrap();
+
+    // ReadOnlyTx reports the exact same counts and proves covering index plans.
+    let ro = crate::views::ReadOnlyStore::from_store(&store);
+    let mut tx = ro.begin_read("a").await.unwrap();
+    assert_eq!(tx.marked_capacity_rows().await.unwrap(), expected);
+    let plans = tx.explain_marked_capacity_queries().await.unwrap();
+    assert_eq!(plans.len(), 3);
+    for (name, plan) in &plans {
+        assert!(
+            plan.contains("USING COVERING INDEX objects_capacity_"),
+            "{name}: {plan}"
+        );
+        assert!(!plan.contains("USE TEMP B-TREE"), "{name}: {plan}");
+    }
+    tx.close().await.unwrap();
 }
 
 /// `cargo test --release -p evo-storage --lib -- --ignored capacity --nocapture`

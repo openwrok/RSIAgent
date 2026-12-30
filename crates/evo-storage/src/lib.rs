@@ -11,6 +11,8 @@ pub mod replay;
 pub mod revocation;
 pub mod routing;
 pub mod typed_budget;
+pub mod upgrade_scan;
+pub mod upgrade_snapshot;
 pub mod views;
 pub use sqlx;
 
@@ -603,6 +605,34 @@ pub enum ManagementResultV2 {
     Seed(ManagementSeedResultV2),
     Revocation(ManagementRevocationResultV2),
     ProbeCompose(ManagementProbeComposeResultV2),
+    DevelopmentControl(ManagementDevelopmentControlResultV2),
+    HostSurface(ManagementHostSurfaceResultV2),
+}
+
+/// Closed management result of `development.control.register` (plan2:D-58,
+/// plan2:D-123). Stored inside `rsia.management_job.v2`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "result", deny_unknown_fields)]
+pub enum ManagementDevelopmentControlResultV2 {
+    DevelopmentControlRegistered {
+        control_id: String,
+        control_digest: String,
+    },
+}
+
+/// Closed management result of `host_surface.register` (plan2:D-57,
+/// plan2:AM-41, plan2:H2-10). Carries only committed identifiers and the
+/// manifest digest — never raw source declarations or certification payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "result", deny_unknown_fields)]
+pub enum ManagementHostSurfaceResultV2 {
+    HostSurfaceRegistered {
+        surface_id: String,
+        host: String,
+        host_version: String,
+        manifest_digest: String,
+        certification_id: Option<String>,
+    },
 }
 
 /// Closed management results of `development.probe_compose.{enable,disable}`
@@ -1089,6 +1119,12 @@ pub struct ManagementJobV2 {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
+        deserialize_with = "management_finished_at_present"
+    )]
+    pub finished_at: Option<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
         deserialize_with = "management_cancel_arrival_present"
     )]
     pub cancel_arrival: Option<ManagementCancelArrival>,
@@ -1170,6 +1206,12 @@ fn management_optimization_present<'de, D: serde::Deserializer<'de>>(
 }
 
 // Missing is different from explicit JSON null. Both fields have finite vocabularies.
+fn management_finished_at_present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error> {
+    i64::deserialize(deserializer).map(Some)
+}
+
 fn management_cancel_arrival_present<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<ManagementCancelArrival>, D::Error> {
@@ -1248,6 +1290,7 @@ impl VersionedManagementJob {
                     generation: job.generation,
                     diagnostics: job.diagnostics,
                     created_at: job.created_at,
+                    finished_at: None,
                     cancel_arrival: after.then_some(ManagementCancelArrival::AfterSideEffect),
                     pending_terminal_state: None,
                     optimization: None,
@@ -1302,6 +1345,13 @@ impl VersionedManagementJob {
         match self {
             Self::V1(_) => None,
             Self::V2(job) => job.pending_terminal_state,
+        }
+    }
+
+    pub fn finished_at(&self) -> Option<i64> {
+        match self {
+            Self::V1(_) => None,
+            Self::V2(job) => job.finished_at,
         }
     }
 
@@ -1556,6 +1606,51 @@ fn probe_compose_result_binding_is_valid(job: &ManagementJobV2) -> bool {
     }
 }
 
+fn development_control_result_binding_is_valid(job: &ManagementJobV2) -> bool {
+    match job.result.as_ref() {
+        Some(ManagementResultV2::DevelopmentControl(
+            ManagementDevelopmentControlResultV2::DevelopmentControlRegistered {
+                control_id,
+                control_digest,
+            },
+        )) => {
+            job.operation == "development.control.register"
+                && job.state == ManagementJobState::Succeeded
+                && evo_core::identifier(control_id).is_ok()
+                && storage_sha256_is_valid(control_digest)
+        }
+        _ => true,
+    }
+}
+
+fn host_surface_result_binding_is_valid(job: &ManagementJobV2) -> bool {
+    let valid_token = |value: &str, max: usize| {
+        let trimmed = value.trim();
+        !trimmed.is_empty() && trimmed.len() <= max && !trimmed.contains('\0')
+    };
+    match job.result.as_ref() {
+        Some(ManagementResultV2::HostSurface(
+            ManagementHostSurfaceResultV2::HostSurfaceRegistered {
+                surface_id,
+                host,
+                host_version,
+                manifest_digest,
+                certification_id,
+            },
+        )) => {
+            job.operation == "host_surface.register"
+                && valid_token(surface_id, 256)
+                && valid_token(host, 128)
+                && valid_token(host_version, 128)
+                && storage_sha256_is_valid(manifest_digest)
+                && certification_id
+                    .as_deref()
+                    .is_none_or(|value| valid_token(value, 256))
+        }
+        _ => true,
+    }
+}
+
 fn storage_sha256_is_valid(value: &str) -> bool {
     value.len() == 64
         && value
@@ -1667,6 +1762,8 @@ fn management_job_from_value(value: Value) -> Result<VersionedManagementJob> {
                 || !budget_result_binding_is_valid(&job)
                 || !revocation_result_binding_is_valid(&job)
                 || !probe_compose_result_binding_is_valid(&job)
+                || !development_control_result_binding_is_valid(&job)
+                || !host_surface_result_binding_is_valid(&job)
             {
                 return Err(invalid_shape());
             }
@@ -1825,6 +1922,7 @@ pub struct Store {
     root: PathBuf,
     blob_lock: Arc<RwLock<()>>,
     inflight_prepare: Arc<std::sync::atomic::AtomicU64>,
+    host_surface_audit_scans: Arc<std::sync::atomic::AtomicU64>,
     /// Per-namespace verified audit prefix. A witness read verifies only the
     /// rows appended after this prefix instead of re-hashing the whole chain;
     /// see `verified_audit_selection`.
@@ -1848,6 +1946,7 @@ pub struct Session {
     tx: Transaction<'static, Sqlite>,
     blob_write: Option<(PathBuf, OwnedRwLockWriteGuard<()>)>,
     audit_chain: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Arc<AuditWalkState>>>>,
+    host_surface_audit_scans: Arc<std::sync::atomic::AtomicU64>,
     clock: Clock,
     limits: CapacityLimits,
 }
@@ -1858,8 +1957,383 @@ pub struct Session {
 /// re-checks both halves of the tail without re-hashing the prefix.
 /// `witnesses` keeps the latest entity per `(role, operation)`, which is the
 /// only thing a role witness answer depends on.
+pub(crate) type AuditChainCache =
+    Arc<std::sync::Mutex<std::collections::BTreeMap<String, Arc<AuditWalkState>>>>;
+
+pub(crate) async fn has_role_audit_witness_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    audit_chain: &AuditChainCache,
+    namespace: &str,
+    role: evo_core::Role,
+    operation: &str,
+    entity: &str,
+) -> Result<bool> {
+    if operation.is_empty() {
+        return Err(Error::Invalid(
+            "audit witness operation must identify a logical subject".into(),
+        ));
+    }
+    if entity.len() != 64
+        || !entity
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(Error::Invalid(
+            "audit witness entity must be a content digest".into(),
+        ));
+    }
+    let (matched, _) = verified_audit_selection_in_tx(
+        tx,
+        audit_chain,
+        namespace,
+        AuditReadSubject::RoleWitness {
+            role,
+            operation,
+            entity,
+        },
+    )
+    .await?;
+    Ok(matched)
+}
+
+async fn verified_audit_selection_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    audit_chain: &AuditChainCache,
+    namespace: &str,
+    subject: AuditReadSubject<'_>,
+) -> Result<(bool, Vec<(String, ServiceSuccessFactV1)>)> {
+    // A finite snapshot, not a new audit-history capacity. Legitimate
+    // histories may exceed the 10000 business-event collection bound.
+    let (count, watermark) = audit_snapshot_in_tx(tx, namespace).await?;
+    // A role witness is answered by the latest matching row. The verified
+    // prefix makes that answer: only rows appended after it are hashed
+    // again, and a stale or rolled-back prefix falls back to a full walk.
+    let cached = if matches!(&subject, AuditReadSubject::RoleWitness { .. }) {
+        let guard = audit_chain.lock().map_err(|_| Error::Internal)?;
+        guard.get(namespace).cloned()
+    } else {
+        None
+    };
+    let start = match cached {
+        Some(state) if state.count <= count && state.watermark <= watermark => {
+            let link_is_current = if state.watermark == 0 {
+                true
+            } else {
+                // Recompute the tail row itself: the cached digest must
+                // still be the row's stored digest and bind its
+                // `previous_hash` and payload. Byte operations keep
+                // embedded NULs visible, so a TEXT tail cannot hide bytes
+                // from the hash. Oversized tails fall to the full walk.
+                let tail: Option<(String, String, String, i64, Vec<u8>)> = sqlx::query_as(
+                    "SELECT previous_hash,digest,typeof(payload),length(CAST(payload AS BLOB)),substr(CAST(payload AS BLOB),1,65537) FROM audit WHERE namespace=? AND seq=?",
+                )
+                .bind(namespace)
+                .bind(state.watermark)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(internal)?;
+                tail.is_some_and(|(previous, digest, payload_type, payload_bytes, payload)| {
+                    previous == state.previous
+                        && digest == state.digest
+                        && payload_type == "text"
+                        && payload_bytes <= 64 * 1024
+                        && usize::try_from(payload_bytes).ok() == Some(payload.len())
+                        && {
+                            let mut authenticated =
+                                Vec::with_capacity(previous.len() + 1 + payload.len());
+                            authenticated.extend_from_slice(previous.as_bytes());
+                            authenticated.push(b'\n');
+                            authenticated.extend_from_slice(&payload);
+                            hash(&authenticated) == state.digest
+                        }
+                })
+            };
+            link_is_current.then_some(state)
+        }
+        _ => None,
+    };
+    let (state, facts) =
+        match walk_audit_in_tx(tx, namespace, count, watermark, start.as_deref(), &subject).await {
+            Ok(value) => value,
+            // An incremental prefix may have been truncated or replaced. The
+            // full walk re-checks every link and yields the same judgement.
+            Err(_) if start.is_some() => {
+                walk_audit_in_tx(tx, namespace, count, watermark, None, &subject).await?
+            }
+            Err(error) => return Err(error),
+        };
+    let matched = match &subject {
+        AuditReadSubject::RoleWitness {
+            role,
+            operation,
+            entity,
+        } => state
+            .witnesses
+            .get(&(role_cache_key(*role), (*operation).to_owned()))
+            .is_some_and(|value| value == entity),
+        AuditReadSubject::ServiceFacts { .. } => false,
+    };
+    if matches!(&subject, AuditReadSubject::RoleWitness { .. }) {
+        audit_chain
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .insert(namespace.to_owned(), Arc::new(state));
+    }
+    Ok((matched, facts))
+}
+
+async fn audit_snapshot_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    namespace: &str,
+) -> Result<(i64, i64)> {
+    let snapshot = sqlx::query(
+        "SELECT COUNT(*) AS row_count,COALESCE(MAX(seq),0) AS watermark FROM audit WHERE namespace=?",
+    )
+    .bind(namespace)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal)?;
+    let count: i64 = snapshot.try_get("row_count").map_err(internal)?;
+    let watermark: i64 = snapshot.try_get("watermark").map_err(internal)?;
+    if count < 0 || watermark < 0 {
+        return Err(Error::Conflict("audit chain or payload mismatch".into()));
+    }
+    Ok((count, watermark))
+}
+
+/// Verifies the chain from `start` (already verified) to `watermark` and
+/// returns the extended prefix plus the requested service facts. Every row
+/// it reads is hashed and decoded; an incremental prefix is trusted only
+/// for its own covered rows.
+async fn walk_audit_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    namespace: &str,
+    count: i64,
+    watermark: i64,
+    start: Option<&AuditWalkState>,
+    subject: &AuditReadSubject<'_>,
+) -> Result<(AuditWalkState, Vec<(String, ServiceSuccessFactV1)>)> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct AuditPayload<'a> {
+        #[serde(borrow)]
+        actor: std::borrow::Cow<'a, str>,
+        role: evo_core::Role,
+        #[serde(borrow)]
+        operation: std::borrow::Cow<'a, str>,
+        #[serde(borrow)]
+        entity: std::borrow::Cow<'a, str>,
+        timestamp: i64,
+        #[serde(default, borrow)]
+        actor_host: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, borrow)]
+        actor_host_class: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default)]
+        source_ingress: Option<evo_core::ServiceRunIngress>,
+    }
+    let invalid_chain = || Error::Conflict("audit chain or payload mismatch".into());
+    let mut scanned = start.map(|state| state.count).unwrap_or(0);
+    let mut after = start.map(|state| state.watermark).unwrap_or(0);
+    let mut previous = start.map(|state| state.digest.clone()).unwrap_or_default();
+    let mut tail_previous = start
+        .map(|state| state.previous.clone())
+        .unwrap_or_default();
+    let mut witnesses = start
+        .map(|state| state.witnesses.clone())
+        .unwrap_or_default();
+    let mut service_facts = Vec::new();
+    let mut previous_row: Option<(i64, String, evo_core::Role, String, String, String)> = None;
+    loop {
+        // Only bounded metadata is fetched in a page. Payload allocation
+        // is checked against the actual row's byte length; chunks prevent
+        // the driver from first allocating an unchecked whole payload.
+        let rows = sqlx::query(
+            "SELECT seq,typeof(payload) AS payload_type,length(CAST(payload AS BLOB)) AS payload_bytes,substr(previous_hash,1,65) AS previous_hash,length(CAST(previous_hash AS BLOB)) AS previous_bytes,substr(digest,1,65) AS digest,length(CAST(digest AS BLOB)) AS digest_bytes FROM audit WHERE namespace=? AND seq>? AND seq<=? ORDER BY seq LIMIT 64",
+        )
+        .bind(namespace)
+        .bind(after)
+        .bind(watermark)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal)?;
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows {
+            let sequence: i64 = row.try_get("seq").map_err(internal)?;
+            let payload_type: String = row.try_get("payload_type").map_err(internal)?;
+            let payload_bytes: i64 = row.try_get("payload_bytes").map_err(internal)?;
+            let prev: String = row.try_get("previous_hash").map_err(internal)?;
+            let prev_bytes: i64 = row.try_get("previous_bytes").map_err(internal)?;
+            let digest: String = row.try_get("digest").map_err(internal)?;
+            let digest_bytes: i64 = row.try_get("digest_bytes").map_err(internal)?;
+            if sequence <= after
+                || sequence > watermark
+                || scanned >= count
+                || payload_type != "text"
+                || payload_bytes <= 0
+                || prev_bytes != i64::try_from(prev.len()).map_err(internal)?
+                || prev != previous
+                || digest_bytes != 64
+                || digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(invalid_chain());
+            }
+            let payload_len = usize::try_from(payload_bytes).map_err(|_| invalid_chain())?;
+            let prefix_len = previous.len().checked_add(1).ok_or_else(invalid_chain)?;
+            let capacity = prefix_len
+                .checked_add(payload_len)
+                .ok_or_else(invalid_chain)?;
+            let mut authenticated = Vec::new();
+            // This bound is the actual finite payload plus its hash prefix,
+            // not an invented maximum number of historic audit events.
+            authenticated.try_reserve_exact(capacity).map_err(|_| {
+                Error::Conflict("audit payload cannot fit available addressable memory".into())
+            })?;
+            authenticated.extend_from_slice(previous.as_bytes());
+            authenticated.push(b'\n');
+            let mut offset = 0_usize;
+            while offset < payload_len {
+                let length = (payload_len - offset).min(8192);
+                let chunk: Vec<u8> = sqlx::query_scalar(
+                    "SELECT substr(CAST(payload AS BLOB),?,?) FROM audit WHERE namespace=? AND seq=?",
+                )
+                .bind(
+                    i64::try_from(offset)
+                        .map_err(internal)?
+                        .checked_add(1)
+                        .ok_or_else(invalid_chain)?,
+                )
+                .bind(i64::try_from(length).map_err(internal)?)
+                .bind(namespace)
+                .bind(sequence)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(internal)?
+                .ok_or_else(invalid_chain)?;
+                if chunk.len() != length {
+                    return Err(invalid_chain());
+                }
+                authenticated.extend_from_slice(&chunk);
+                offset = offset.checked_add(length).ok_or_else(invalid_chain)?;
+            }
+            if authenticated.len() != capacity || hash(&authenticated) != digest {
+                return Err(invalid_chain());
+            }
+            let raw_payload = &authenticated[prefix_len..];
+            if raw_payload
+                .iter()
+                .copied()
+                .find(|byte| !matches!(*byte, b' ' | b'\t' | b'\n' | b'\r'))
+                != Some(b'{')
+            {
+                return Err(invalid_chain());
+            }
+            let payload: AuditPayload<'_> =
+                serde_json::from_slice(raw_payload).map_err(|_| invalid_chain())?;
+            let attribution_valid = match (
+                payload.actor_host.as_deref(),
+                payload.actor_host_class.as_deref(),
+            ) {
+                (None, None) => payload.source_ingress.is_none(),
+                (Some(actor_host), Some(actor_host_class)) => {
+                    payload.role == evo_core::Role::Host
+                        && identifier(actor_host).is_ok()
+                        && evo_core::validate_host_class(actor_host_class).is_ok()
+                }
+                _ => false,
+            };
+            if payload.timestamp < 0
+                || identifier(payload.actor.as_ref()).is_err()
+                || !attribution_valid
+            {
+                return Err(invalid_chain());
+            }
+            match subject {
+                AuditReadSubject::RoleWitness { .. } => {
+                    witnesses.insert(
+                        (
+                            role_cache_key(payload.role),
+                            payload.operation.as_ref().to_owned(),
+                        ),
+                        payload.entity.as_ref().to_owned(),
+                    );
+                }
+                AuditReadSubject::ServiceFacts { run_id }
+                    if payload.operation == "service.success_fact.v1" =>
+                {
+                    let fact: ServiceSuccessFactV1 = serde_json::from_value(
+                        lifecycle::parse_strict_json(payload.entity.as_ref())
+                            .map_err(|_| invalid_chain())?,
+                    )
+                    .map_err(|_| invalid_chain())?;
+                    let prior = previous_row.as_ref().ok_or_else(invalid_chain)?;
+                    if fact.schema_version != "rsia.service_success_fact.v1"
+                        || payload.role != evo_core::Role::Agent
+                        || fact.role != payload.role
+                        || prior.2 != payload.role
+                        || prior.3 != payload.actor.as_ref()
+                        || fact.sequence != u64::try_from(prior.0).map_err(|_| invalid_chain())?
+                        || fact.audit_digest != prior.1
+                        || fact.kind != prior.4
+                        || fact.subject_id != prior.5
+                        || !matches!(
+                            fact.kind.as_str(),
+                            "service.prepare" | "service.feedback" | "service.propose"
+                        )
+                        || identifier(&fact.run_id).is_err()
+                        || identifier(&fact.subject_id).is_err()
+                        || (fact.kind == "service.prepare" && fact.subject_id != fact.run_id)
+                    {
+                        return Err(invalid_chain());
+                    }
+                    if fact.run_id == *run_id {
+                        if service_facts.len() >= 10_000 {
+                            return Err(Error::Invalid(
+                                "service fact capture exceeds the event bound".into(),
+                            ));
+                        }
+                        service_facts.push((payload.actor.to_string(), fact));
+                    }
+                }
+                AuditReadSubject::ServiceFacts { .. } => {}
+            }
+            if matches!(subject, AuditReadSubject::ServiceFacts { .. }) {
+                previous_row = Some((
+                    sequence,
+                    digest.clone(),
+                    payload.role,
+                    payload.actor.into_owned(),
+                    payload.operation.into_owned(),
+                    payload.entity.into_owned(),
+                ));
+            }
+            tail_previous = prev;
+            previous = digest;
+            after = sequence;
+            scanned = scanned.checked_add(1).ok_or_else(invalid_chain)?;
+        }
+    }
+    if scanned != count || after != watermark {
+        return Err(invalid_chain());
+    }
+    Ok((
+        AuditWalkState {
+            count,
+            watermark,
+            digest: previous,
+            previous: tail_previous,
+            witnesses,
+        },
+        service_facts,
+    ))
+}
+
 #[derive(Clone, Default)]
-struct AuditWalkState {
+pub(crate) struct AuditWalkState {
     count: i64,
     watermark: i64,
     digest: String,
@@ -3363,6 +3837,167 @@ pub(crate) async fn upstream_rows_in_tx(
     Ok(Some(nodes))
 }
 
+/// Digest stored in a level-0 revoke watermark row (`seq = 0`, 64 ASCII `'0'`
+/// characters; plan2:D-119, plan2:A1-21).
+pub const ZERO_WATERMARK_DIGEST: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Insert a level-0 revoke watermark row (`seq = 0`, digest = 64 `'0'`s) if
+/// absent (`plan2:D-119`, `plan2:A1-21`). Returns `true` if a row was inserted.
+/// Shared by write-path initialization and offline pre-upgrade backfill
+/// (`rsia upgrade-snapshot`).
+///
+/// # Caller preconditions
+///
+/// This helper performs only `INSERT OR IGNORE` and does **not** check prior
+/// revocation history. Before backfilling an existing namespace that already
+/// holds persisted state without a `revoke_watermark` row, the caller **must**
+/// verify that all three of the following are absent for that namespace
+/// (failing closed if any exist):
+///
+/// 1. Tombstone objects (`objects` rows with `kind = 'tombstone'`).
+/// 2. Cleanup-table rows (`revoke_cleanup_jobs`, `revoke_cleanup_frontier`,
+///    and `revoke_cleanup_events`).
+/// 3. Management/revocation jobs (`objects` rows with `kind = 'job'`, such as
+///    `source.revoke` or `cleanup.continue` jobs).
+pub async fn insert_level0_revoke_watermark(
+    conn: &mut sqlx::SqliteConnection,
+    namespace: &str,
+) -> Result<bool> {
+    let res =
+        sqlx::query("INSERT OR IGNORE INTO revoke_watermark(namespace,seq,digest) VALUES(?,0,?)")
+            .bind(namespace)
+            .bind(ZERO_WATERMARK_DIGEST)
+            .execute(conn)
+            .await
+            .map_err(internal)?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Ensure `namespace` has a `revoke_watermark` row before a real write in the
+/// same write transaction (`plan2:D-119`, `plan2:A1-21`).
+///
+/// - Refuses immediately (never silently returning `Ok(())` or auto-committing)
+///   if `conn` is not inside an active writable transaction (including outside
+///   any transaction, under `PRAGMA query_only = ON`, or on a read-only
+///   connection).
+/// - If a watermark row already exists: returns `Ok(())`.
+/// - If absent and `namespace` has no state in `objects`, `audit`, or
+///   `root_budget_namespaces`: inserts the level-0 row via
+///   [`insert_level0_revoke_watermark`] and returns `Ok(())`.
+/// - If absent while `namespace` already has state in any of those three
+///   tables: refuses with `Error::Conflict("missing source revoke watermark")`
+///   without inserting a row.
+pub async fn ensure_level0_revoke_watermark_for_write(
+    conn: &mut sqlx::SqliteConnection,
+    namespace: &str,
+) -> Result<()> {
+    // Reject autocommit connections (must already be inside an active
+    // transaction; works for both `sqlx::Transaction` and raw `BEGIN`).
+    match sqlx::query("BEGIN").execute(&mut *conn).await {
+        Ok(_) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            return Err(Error::Conflict(
+                "level-0 revoke watermark write requires an active write transaction".into(),
+            ));
+        }
+        Err(error) if error.to_string().contains("within a transaction") => {}
+        Err(error) => return Err(internal(error)),
+    }
+    let query_only: i64 = sqlx::query_scalar("PRAGMA query_only")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(internal)?;
+    if query_only != 0 {
+        return Err(Error::Conflict(
+            "level-0 revoke watermark write requires a writable transaction".into(),
+        ));
+    }
+    // Verify write capability (and upgrade a deferred transaction) before any
+    // early-return `SELECT`, so read-only connections fail instead of silently
+    // succeeding when a watermark row already exists.
+    sqlx::query("UPDATE revoke_watermark SET seq = seq WHERE 0")
+        .execute(&mut *conn)
+        .await
+        .map_err(internal)?;
+    let exists: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM revoke_watermark WHERE namespace=?")
+            .bind(namespace)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(internal)?;
+    if exists.is_some() {
+        return Ok(());
+    }
+    let has_state: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM objects WHERE namespace=?1)
+             OR EXISTS(SELECT 1 FROM audit WHERE namespace=?1)
+             OR EXISTS(SELECT 1 FROM root_budget_namespaces WHERE namespace=?1)",
+    )
+    .bind(namespace)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(internal)?;
+    if has_state != 0 {
+        return Err(Error::Conflict("missing source revoke watermark".into()));
+    }
+    let _ = insert_level0_revoke_watermark(conn, namespace).await?;
+    Ok(())
+}
+
+/// Pre-migration invariant check (`plan2:D-119`, `plan2:A1-21`): every
+/// namespace with state in `objects`, `audit`, or `root_budget_namespaces`
+/// must already have a `revoke_watermark` row before migrations or writes run.
+/// Fresh empty databases and databases whose namespaces have no state pass.
+async fn check_pre_migration_watermarks(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master
+         WHERE type='table'
+           AND name IN ('objects','audit','root_budget_namespaces','revoke_watermark')",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(internal)?;
+    let mut state_namespaces = std::collections::BTreeSet::<String>::new();
+    for table in ["objects", "audit", "root_budget_namespaces"] {
+        if tables.iter().any(|t| t == table) {
+            // Audited: `table` is from the fixed literal slice above.
+            let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT DISTINCT namespace FROM {table}"
+            )))
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(internal)?;
+            state_namespaces.extend(rows);
+        }
+    }
+    if state_namespaces.is_empty() {
+        return Ok(());
+    }
+    let mut watermarked = std::collections::BTreeSet::<String>::new();
+    if tables.iter().any(|t| t == "revoke_watermark") {
+        let rows: Vec<String> = sqlx::query_scalar("SELECT namespace FROM revoke_watermark")
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(internal)?;
+        watermarked.extend(rows);
+    }
+    let missing: Vec<&str> = state_namespaces
+        .difference(&watermarked)
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Err(Error::Conflict(format!(
+            "missing source revoke watermark before migration for namespace(s): {}; \
+             if the trusted database has not yet backfilled level-0 rows, run `rsia upgrade-snapshot` before upgrading; \
+             if the trusted database already backfilled level-0 rows, such an older backup cannot be restored — \
+             use the snapshot produced by `rsia upgrade-snapshot` instead",
+            missing.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 impl Store {
     pub async fn open(path: &Path) -> Result<Self> {
         let clock = Clock::process();
@@ -3405,20 +4040,24 @@ impl Store {
     /// the connect options.
     async fn prepare_open(path: &Path, clock: &Clock) -> Result<(PathBuf, SqliteConnectOptions)> {
         let root = local_data_directory(path);
-        // V110.d: an existing database is held against the clock before
+        // V110.d & plan2:D-119: an existing database is checked against the
+        // clock floor and the revoke_watermark invariant read-only before
         // mkdir, staging cleanup or migration may write anything.
         if path.try_exists().map_err(internal)? {
             let mut conn = SqliteConnectOptions::new()
                 .filename(path)
                 .read_only(true)
+                .immutable(crate::lifecycle::is_unopened_wal_database(path))
                 .connect()
                 .await
                 .map_err(internal)?;
             let floor = occurrence::occurrence_floor_millis(&mut conn).await;
+            let watermark_check = check_pre_migration_watermarks(&mut conn).await;
             sqlx::Connection::close(conn).await.map_err(internal)?;
             if let Some(floor) = floor? {
                 clock.admit_floor(floor)?;
             }
+            watermark_check?;
         }
         if !root.try_exists().map_err(internal)? {
             let mut directory = std::fs::DirBuilder::new();
@@ -3471,10 +4110,17 @@ impl Store {
             root,
             blob_lock: Arc::new(RwLock::new(())),
             inflight_prepare: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            host_surface_audit_scans: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             audit_chain: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
             clock,
             limits,
         })
+    }
+    /// Number of `host_surface.register` audit table scans executed on this
+    /// store (plan2:D-59, plan2:MT-21).
+    pub fn host_surface_audit_scan_count(&self) -> u64 {
+        self.host_surface_audit_scans
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
     /// This store's time in Unix seconds.
     pub fn now(&self) -> Result<i64> {
@@ -3491,6 +4137,7 @@ impl Store {
             tx: self.pool.begin().await.map_err(internal)?,
             blob_write: None,
             audit_chain: self.audit_chain.clone(),
+            host_surface_audit_scans: self.host_surface_audit_scans.clone(),
             clock: self.clock.clone(),
             limits: self.limits,
         })
@@ -3509,6 +4156,7 @@ impl Store {
                 .map_err(internal)?,
             blob_write: Some((self.root.clone(), guard)),
             audit_chain: self.audit_chain.clone(),
+            host_surface_audit_scans: self.host_surface_audit_scans.clone(),
             clock: self.clock.clone(),
             limits: self.limits,
         })
@@ -5186,6 +5834,112 @@ impl Session {
             .collect()
     }
 
+    /// Counts `rsia.registered_formal_host.v1/v2/v3` objects across all
+    /// namespaces, including rows replaced by `rsia.redacted.v1` whose
+    /// `original_schema` names one of those three schemas (plan2:D-122).
+    pub async fn count_formal_host_registrations_instance(&mut self) -> Result<u64> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM objects
+             WHERE json_valid(body) AND (
+                 json_extract(body, '$.schema_version') IN (
+                     'rsia.registered_formal_host.v1',
+                     'rsia.registered_formal_host.v2',
+                     'rsia.registered_formal_host.v3'
+                 )
+                 OR (
+                     json_extract(body, '$.schema_version') = 'rsia.redacted.v1'
+                     AND json_extract(body, '$.original_schema') IN (
+                         'rsia.registered_formal_host.v1',
+                         'rsia.registered_formal_host.v2',
+                         'rsia.registered_formal_host.v3'
+                     )
+                 )
+             )",
+        )
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        u64::try_from(count).map_err(|_| Error::Internal)
+    }
+
+    /// Reads all live artifacts in `ctx.namespace()` whose physical `id` starts
+    /// with `prefix`, paginated in ascending `id` order without truncation
+    /// (plan2:D-57, plan2:AM-41).
+    pub async fn artifacts_with_id_prefix(
+        &mut self,
+        ctx: &Context,
+        prefix: &str,
+    ) -> Result<Vec<(String, String)>> {
+        if prefix.is_empty() || !prefix.is_ascii() {
+            return Err(Error::Invalid("invalid artifact id prefix".into()));
+        }
+        let mut upper = prefix.as_bytes().to_vec();
+        let last = upper
+            .last_mut()
+            .filter(|byte| **byte < 0x7f)
+            .ok_or_else(|| Error::Invalid("invalid artifact id prefix".into()))?;
+        *last += 1;
+        let upper = String::from_utf8(upper).map_err(|_| Error::Internal)?;
+        let mut rows = Vec::new();
+        let mut after_id: Option<String> = None;
+        loop {
+            let page: Vec<(String, String)> = match after_id.as_deref() {
+                None => sqlx::query_as(
+                    "SELECT id, body FROM objects
+                     WHERE namespace=? AND kind='artifact'
+                       AND id >= ? AND id < ?
+                     ORDER BY id LIMIT 256",
+                )
+                .bind(ctx.namespace())
+                .bind(prefix)
+                .bind(&upper)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+                Some(cursor) => sqlx::query_as(
+                    "SELECT id, body FROM objects
+                     WHERE namespace=? AND kind='artifact'
+                       AND id > ? AND id < ?
+                     ORDER BY id LIMIT 256",
+                )
+                .bind(ctx.namespace())
+                .bind(cursor)
+                .bind(&upper)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+            };
+            if page.is_empty() {
+                break;
+            }
+            after_id = page.last().map(|(id, _)| id.clone());
+            rows.extend(page);
+        }
+        debug_assert!(rows.iter().all(|(id, _)| id.starts_with(prefix)));
+        Ok(rows)
+    }
+
+    /// Counts persisted artifacts across all namespaces in this instance whose
+    /// JSON body carries `$.schema == schema` (plan2:AM-07, plan2:AM-41).
+    pub async fn count_artifacts_by_schema_field_instance(
+        &mut self,
+        ctx: &Context,
+        schema: &str,
+    ) -> Result<u64> {
+        ctx.require(&[Role::Admin])?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM objects
+             WHERE kind = 'artifact'
+               AND json_valid(body)
+               AND json_extract(body, '$.schema') = ?",
+        )
+        .bind(schema)
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        Ok(count.max(0) as u64)
+    }
+
     /// Returns the most recent terminal `Succeeded` management job for
     /// `development.probe_compose.{enable,disable}` in `ctx.namespace()`,
     /// ordered strictly by the monotonic persisted `audit.seq` of its
@@ -5228,6 +5982,45 @@ impl Session {
                 Err(Error::Conflict("management_job_invalid_shape".into()))
             }
         }
+    }
+
+    /// Returns the earliest persisted `audit.seq` for every
+    /// `host_surface.register` entity in `ctx.namespace()` (plan2:D-59,
+    /// plan2:MT-21). Intended only for startup and registration refresh, never
+    /// for prepare hot paths.
+    pub async fn host_surface_register_first_seqs(
+        &mut self,
+        ctx: &Context,
+    ) -> Result<std::collections::BTreeMap<String, i64>> {
+        ctx.require(&[Role::Admin])?;
+        self.host_surface_audit_scans
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tracing::debug!(
+            target: "rsia::audit_query",
+            operation = "host_surface.register",
+            namespace = ctx.namespace(),
+            "scan_host_surface_register_audit"
+        );
+        let rows = sqlx::query(
+            "SELECT json_extract(payload, '$.entity') AS entity, MIN(seq) AS first_seq
+             FROM audit
+             WHERE namespace = ?1
+               AND json_valid(payload)
+               AND json_extract(payload, '$.operation') = 'host_surface.register'
+               AND json_type(payload, '$.entity') = 'text'
+             GROUP BY json_extract(payload, '$.entity')",
+        )
+        .bind(ctx.namespace())
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        let mut seqs = std::collections::BTreeMap::new();
+        for row in rows {
+            let entity: String = row.try_get("entity").map_err(internal)?;
+            let first_seq: i64 = row.try_get("first_seq").map_err(internal)?;
+            seqs.insert(entity, first_seq);
+        }
+        Ok(seqs)
     }
 
     /// Read a bounded page without truncating the collection. Keep this Session
@@ -5374,6 +6167,7 @@ impl Session {
                     .await?;
             }
         }
+        ensure_level0_revoke_watermark_for_write(&mut self.tx, ctx.namespace()).await?;
         let changed = sqlx::query(
             "INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,?,?,?,?)
              ON CONFLICT(namespace,kind,id) DO UPDATE SET owner=excluded.owner,
@@ -5536,31 +6330,15 @@ impl Session {
         operation: &str,
         entity: &str,
     ) -> Result<bool> {
-        if operation.is_empty() {
-            return Err(Error::Invalid(
-                "audit witness operation must identify a logical subject".into(),
-            ));
-        }
-        if entity.len() != 64
-            || !entity
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(Error::Invalid(
-                "audit witness entity must be a content digest".into(),
-            ));
-        }
-        let (matched, _) = self
-            .verified_audit_selection(
-                ctx,
-                AuditReadSubject::RoleWitness {
-                    role,
-                    operation,
-                    entity,
-                },
-            )
-            .await?;
-        Ok(matched)
+        has_role_audit_witness_in_tx(
+            &mut self.tx,
+            &self.audit_chain,
+            ctx.namespace(),
+            role,
+            operation,
+            entity,
+        )
+        .await
     }
 
     /// Authenticated references only. A Host captures them; Admin export rechecks them.
@@ -5571,324 +6349,34 @@ impl Session {
     ) -> Result<Vec<(String, ServiceSuccessFactV1)>> {
         ctx.require(&[evo_core::Role::Host, evo_core::Role::Admin])?;
         identifier(run_id)?;
-        let (_, facts) = self
-            .verified_audit_selection(ctx, AuditReadSubject::ServiceFacts { run_id })
-            .await?;
+        let (_, facts) = verified_audit_selection_in_tx(
+            &mut self.tx,
+            &self.audit_chain,
+            ctx.namespace(),
+            AuditReadSubject::ServiceFacts { run_id },
+        )
+        .await?;
         Ok(facts)
     }
 
-    async fn verified_audit_selection(
-        &mut self,
-        ctx: &Context,
-        subject: AuditReadSubject<'_>,
-    ) -> Result<(bool, Vec<(String, ServiceSuccessFactV1)>)> {
-        // A finite snapshot, not a new audit-history capacity. Legitimate
-        // histories may exceed the 10000 business-event collection bound.
-        let (count, watermark) = self.audit_snapshot(ctx).await?;
-        // A role witness is answered by the latest matching row. The verified
-        // prefix makes that answer: only rows appended after it are hashed
-        // again, and a stale or rolled-back prefix falls back to a full walk.
-        let cached = if matches!(&subject, AuditReadSubject::RoleWitness { .. }) {
-            let guard = self.audit_chain.lock().map_err(|_| Error::Internal)?;
-            guard.get(ctx.namespace()).cloned()
-        } else {
-            None
-        };
-        let start = match cached {
-            Some(state) if state.count <= count && state.watermark <= watermark => {
-                let link_is_current = if state.watermark == 0 {
-                    true
-                } else {
-                    // Recompute the tail row itself: the cached digest must
-                    // still be the row's stored digest and bind its
-                    // `previous_hash` and payload. Byte operations keep
-                    // embedded NULs visible, so a TEXT tail cannot hide bytes
-                    // from the hash. Oversized tails fall to the full walk.
-                    let tail: Option<(String, String, String, i64, Vec<u8>)> = sqlx::query_as(
-                        "SELECT previous_hash,digest,typeof(payload),length(CAST(payload AS BLOB)),substr(CAST(payload AS BLOB),1,65537) FROM audit WHERE namespace=? AND seq=?",
-                    )
-                    .bind(ctx.namespace())
-                    .bind(state.watermark)
-                    .fetch_optional(&mut *self.tx)
-                    .await
-                    .map_err(internal)?;
-                    tail.is_some_and(|(previous, digest, payload_type, payload_bytes, payload)| {
-                        previous == state.previous
-                            && digest == state.digest
-                            && payload_type == "text"
-                            && payload_bytes <= 64 * 1024
-                            && usize::try_from(payload_bytes).ok() == Some(payload.len())
-                            && {
-                                let mut authenticated =
-                                    Vec::with_capacity(previous.len() + 1 + payload.len());
-                                authenticated.extend_from_slice(previous.as_bytes());
-                                authenticated.push(b'\n');
-                                authenticated.extend_from_slice(&payload);
-                                hash(&authenticated) == state.digest
-                            }
-                    })
-                };
-                link_is_current.then_some(state)
-            }
-            _ => None,
-        };
-        let (state, facts) = match self
-            .walk_audit(ctx, count, watermark, start.as_deref(), &subject)
-            .await
-        {
-            Ok(value) => value,
-            // An incremental prefix may have been truncated or replaced. The
-            // full walk re-checks every link and yields the same judgement.
-            Err(_) if start.is_some() => {
-                self.walk_audit(ctx, count, watermark, None, &subject)
-                    .await?
-            }
-            Err(error) => return Err(error),
-        };
-        let matched = match &subject {
-            AuditReadSubject::RoleWitness {
-                role,
-                operation,
-                entity,
-            } => state
-                .witnesses
-                .get(&(role_cache_key(*role), (*operation).to_owned()))
-                .is_some_and(|value| value == entity),
-            AuditReadSubject::ServiceFacts { .. } => false,
-        };
-        if matches!(&subject, AuditReadSubject::RoleWitness { .. }) {
-            self.audit_chain
-                .lock()
-                .map_err(|_| Error::Internal)?
-                .insert(ctx.namespace().to_owned(), Arc::new(state));
-        }
-        Ok((matched, facts))
-    }
-
-    async fn audit_snapshot(&mut self, ctx: &Context) -> Result<(i64, i64)> {
-        let snapshot = sqlx::query(
-            "SELECT COUNT(*) AS row_count,COALESCE(MAX(seq),0) AS watermark FROM audit WHERE namespace=?",
-        )
-        .bind(ctx.namespace())
-        .fetch_one(&mut *self.tx)
-        .await
-        .map_err(internal)?;
-        let count: i64 = snapshot.try_get("row_count").map_err(internal)?;
-        let watermark: i64 = snapshot.try_get("watermark").map_err(internal)?;
-        if count < 0 || watermark < 0 {
-            return Err(Error::Conflict("audit chain or payload mismatch".into()));
-        }
-        Ok((count, watermark))
-    }
-
-    /// Verifies the chain from `start` (already verified) to `watermark` and
-    /// returns the extended prefix plus the requested service facts. Every row
-    /// it reads is hashed and decoded; an incremental prefix is trusted only
-    /// for its own covered rows.
-    async fn walk_audit(
-        &mut self,
-        ctx: &Context,
-        count: i64,
-        watermark: i64,
-        start: Option<&AuditWalkState>,
-        subject: &AuditReadSubject<'_>,
-    ) -> Result<(AuditWalkState, Vec<(String, ServiceSuccessFactV1)>)> {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct AuditPayload<'a> {
-            #[serde(borrow)]
-            actor: std::borrow::Cow<'a, str>,
-            role: evo_core::Role,
-            #[serde(borrow)]
-            operation: std::borrow::Cow<'a, str>,
-            #[serde(borrow)]
-            entity: std::borrow::Cow<'a, str>,
-            timestamp: i64,
-        }
-        let invalid_chain = || Error::Conflict("audit chain or payload mismatch".into());
-        let mut scanned = start.map(|state| state.count).unwrap_or(0);
-        let mut after = start.map(|state| state.watermark).unwrap_or(0);
-        let mut previous = start.map(|state| state.digest.clone()).unwrap_or_default();
-        let mut tail_previous = start
-            .map(|state| state.previous.clone())
-            .unwrap_or_default();
-        let mut witnesses = start
-            .map(|state| state.witnesses.clone())
-            .unwrap_or_default();
-        let mut service_facts = Vec::new();
-        let mut previous_row: Option<(i64, String, evo_core::Role, String, String, String)> = None;
-        loop {
-            // Only bounded metadata is fetched in a page. Payload allocation
-            // is checked against the actual row's byte length; chunks prevent
-            // the driver from first allocating an unchecked whole payload.
-            let rows = sqlx::query(
-                "SELECT seq,typeof(payload) AS payload_type,length(CAST(payload AS BLOB)) AS payload_bytes,substr(previous_hash,1,65) AS previous_hash,length(CAST(previous_hash AS BLOB)) AS previous_bytes,substr(digest,1,65) AS digest,length(CAST(digest AS BLOB)) AS digest_bytes FROM audit WHERE namespace=? AND seq>? AND seq<=? ORDER BY seq LIMIT 64",
-            )
-            .bind(ctx.namespace())
-            .bind(after)
-            .bind(watermark)
-            .fetch_all(&mut *self.tx)
-            .await
-            .map_err(internal)?;
-            if rows.is_empty() {
-                break;
-            }
-            for row in rows {
-                let sequence: i64 = row.try_get("seq").map_err(internal)?;
-                let payload_type: String = row.try_get("payload_type").map_err(internal)?;
-                let payload_bytes: i64 = row.try_get("payload_bytes").map_err(internal)?;
-                let prev: String = row.try_get("previous_hash").map_err(internal)?;
-                let prev_bytes: i64 = row.try_get("previous_bytes").map_err(internal)?;
-                let digest: String = row.try_get("digest").map_err(internal)?;
-                let digest_bytes: i64 = row.try_get("digest_bytes").map_err(internal)?;
-                if sequence <= after
-                    || sequence > watermark
-                    || scanned >= count
-                    || payload_type != "text"
-                    || payload_bytes <= 0
-                    || prev_bytes != i64::try_from(prev.len()).map_err(internal)?
-                    || prev != previous
-                    || digest_bytes != 64
-                    || digest.len() != 64
-                    || !digest
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                {
-                    return Err(invalid_chain());
-                }
-                let payload_len = usize::try_from(payload_bytes).map_err(|_| invalid_chain())?;
-                let prefix_len = previous.len().checked_add(1).ok_or_else(invalid_chain)?;
-                let capacity = prefix_len
-                    .checked_add(payload_len)
-                    .ok_or_else(invalid_chain)?;
-                let mut authenticated = Vec::new();
-                // This bound is the actual finite payload plus its hash prefix,
-                // not an invented maximum number of historic audit events.
-                authenticated.try_reserve_exact(capacity).map_err(|_| {
-                    Error::Conflict("audit payload cannot fit available addressable memory".into())
-                })?;
-                authenticated.extend_from_slice(previous.as_bytes());
-                authenticated.push(b'\n');
-                let mut offset = 0_usize;
-                while offset < payload_len {
-                    let length = (payload_len - offset).min(8192);
-                    let chunk: Vec<u8> = sqlx::query_scalar(
-                        "SELECT substr(CAST(payload AS BLOB),?,?) FROM audit WHERE namespace=? AND seq=?",
-                    )
-                    .bind(i64::try_from(offset).map_err(internal)?.checked_add(1).ok_or_else(invalid_chain)?)
-                    .bind(i64::try_from(length).map_err(internal)?)
-                    .bind(ctx.namespace())
-                    .bind(sequence)
-                    .fetch_optional(&mut *self.tx)
-                    .await
-                    .map_err(internal)?
-                    .ok_or_else(invalid_chain)?;
-                    if chunk.len() != length {
-                        return Err(invalid_chain());
-                    }
-                    authenticated.extend_from_slice(&chunk);
-                    offset = offset.checked_add(length).ok_or_else(invalid_chain)?;
-                }
-                if authenticated.len() != capacity || hash(&authenticated) != digest {
-                    return Err(invalid_chain());
-                }
-                let raw_payload = &authenticated[prefix_len..];
-                if raw_payload
-                    .iter()
-                    .copied()
-                    .find(|byte| !matches!(*byte, b' ' | b'\t' | b'\n' | b'\r'))
-                    != Some(b'{')
-                {
-                    return Err(invalid_chain());
-                }
-                let payload: AuditPayload<'_> =
-                    serde_json::from_slice(raw_payload).map_err(|_| invalid_chain())?;
-                if payload.timestamp < 0 || identifier(payload.actor.as_ref()).is_err() {
-                    return Err(invalid_chain());
-                }
-                match subject {
-                    AuditReadSubject::RoleWitness { .. } => {
-                        witnesses.insert(
-                            (
-                                role_cache_key(payload.role),
-                                payload.operation.as_ref().to_owned(),
-                            ),
-                            payload.entity.as_ref().to_owned(),
-                        );
-                    }
-                    AuditReadSubject::ServiceFacts { run_id }
-                        if payload.operation == "service.success_fact.v1" =>
-                    {
-                        let fact: ServiceSuccessFactV1 = serde_json::from_value(
-                            lifecycle::parse_strict_json(payload.entity.as_ref())
-                                .map_err(|_| invalid_chain())?,
-                        )
-                        .map_err(|_| invalid_chain())?;
-                        let prior = previous_row.as_ref().ok_or_else(invalid_chain)?;
-                        if fact.schema_version != "rsia.service_success_fact.v1"
-                            || payload.role != evo_core::Role::Agent
-                            || fact.role != payload.role
-                            || prior.2 != payload.role
-                            || prior.3 != payload.actor.as_ref()
-                            || fact.sequence
-                                != u64::try_from(prior.0).map_err(|_| invalid_chain())?
-                            || fact.audit_digest != prior.1
-                            || fact.kind != prior.4
-                            || fact.subject_id != prior.5
-                            || !matches!(
-                                fact.kind.as_str(),
-                                "service.prepare" | "service.feedback" | "service.propose"
-                            )
-                            || identifier(&fact.run_id).is_err()
-                            || identifier(&fact.subject_id).is_err()
-                            || (fact.kind == "service.prepare" && fact.subject_id != fact.run_id)
-                        {
-                            return Err(invalid_chain());
-                        }
-                        if fact.run_id == *run_id {
-                            if service_facts.len() >= 10_000 {
-                                return Err(Error::Invalid(
-                                    "service fact capture exceeds the event bound".into(),
-                                ));
-                            }
-                            service_facts.push((payload.actor.to_string(), fact));
-                        }
-                    }
-                    AuditReadSubject::ServiceFacts { .. } => {}
-                }
-                if matches!(subject, AuditReadSubject::ServiceFacts { .. }) {
-                    previous_row = Some((
-                        sequence,
-                        digest.clone(),
-                        payload.role,
-                        payload.actor.into_owned(),
-                        payload.operation.into_owned(),
-                        payload.entity.into_owned(),
-                    ));
-                }
-                tail_previous = prev;
-                previous = digest;
-                after = sequence;
-                scanned = scanned.checked_add(1).ok_or_else(invalid_chain)?;
-            }
-        }
-        if scanned != count || after != watermark {
-            return Err(invalid_chain());
-        }
-        Ok((
-            AuditWalkState {
-                count,
-                watermark,
-                digest: previous,
-                previous: tail_previous,
-                witnesses,
-            },
-            service_facts,
-        ))
-    }
-
     pub async fn audit(&mut self, ctx: &Context, operation: &str, entity: &str) -> Result<()> {
-        self.append_audit(ctx, operation, entity).await?;
+        self.append_audit(ctx, operation, entity, None).await?;
+        Ok(())
+    }
+
+    /// Appends an audit row optionally carrying multi-identity Host attribution
+    /// metadata while keeping the kernel `Context` actor unchanged (plan2:AM-42,
+    /// plan2:MT-14). Single-identity calls (`None`) emit the exact 5-key baseline
+    /// payload.
+    pub async fn audit_with_host_attribution(
+        &mut self,
+        ctx: &Context,
+        operation: &str,
+        entity: &str,
+        attribution: Option<&evo_core::HostAttribution>,
+    ) -> Result<()> {
+        self.append_audit(ctx, operation, entity, attribution)
+            .await?;
         Ok(())
     }
 
@@ -5904,7 +6392,7 @@ impl Session {
         identifier(run_id)?;
         identifier(subject_id)?;
         let operation = kind.operation();
-        let (sequence, digest) = self.append_audit(ctx, operation, subject_id).await?;
+        let (sequence, digest) = self.append_audit(ctx, operation, subject_id, None).await?;
         let fact = ServiceSuccessFactV1 {
             schema_version: "rsia.service_success_fact.v1".into(),
             run_id: run_id.into(),
@@ -5923,7 +6411,12 @@ impl Session {
         ctx: &Context,
         operation: &str,
         entity: &str,
+        attribution: Option<&evo_core::HostAttribution>,
     ) -> Result<(i64, String)> {
+        if let Some(attr) = attribution {
+            ctx.require(&[evo_core::Role::Host])?;
+            attr.validate()?;
+        }
         let timestamp = self.clock.seconds()?;
         let prev: Option<String> = sqlx::query_scalar(
             "SELECT digest FROM audit WHERE namespace=? ORDER BY seq DESC LIMIT 1",
@@ -5933,8 +6426,22 @@ impl Session {
         .await
         .map_err(internal)?;
         let prev = prev.unwrap_or_default();
-        let payload=json!({"actor":ctx.actor(),"role":ctx.role(),"operation":operation,"entity":entity,"timestamp":timestamp}).to_string();
+        let payload = match attribution {
+            None => json!({"actor":ctx.actor(),"role":ctx.role(),"operation":operation,"entity":entity,"timestamp":timestamp}).to_string(),
+            Some(attr) => json!({
+                "actor": ctx.actor(),
+                "role": ctx.role(),
+                "operation": operation,
+                "entity": entity,
+                "timestamp": timestamp,
+                "actor_host": attr.actor_host,
+                "actor_host_class": attr.actor_host_class,
+                "source_ingress": attr.source_ingress
+            })
+            .to_string(),
+        };
         let digest = hash(format!("{prev}\n{payload}").as_bytes());
+        ensure_level0_revoke_watermark_for_write(&mut self.tx, ctx.namespace()).await?;
         let inserted = sqlx::query(
             "INSERT INTO audit(namespace,payload,previous_hash,digest) VALUES(?,?,?,?)",
         )
@@ -9166,21 +9673,31 @@ mod owned_config_workspace {
             }
         }
     }
+    /// The UID of a process that may own a workspace.
+    #[cfg(unix)]
+    fn workspace_uid() -> WsResult<u32> {
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+            return Err(OwnedWorkspaceError::Unsupported("platform"));
+        }
+        let uid = rustix::process::getuid().as_raw();
+        let effective = rustix::process::geteuid().as_raw();
+        #[cfg(test)]
+        let (uid, effective) = test_uids(uid, effective)?;
+        if uid == 0 || uid != effective {
+            return Err(OwnedWorkspaceError::Unsupported(
+                "real/effective UID must match and be nonzero",
+            ));
+        }
+        Ok(uid)
+    }
     #[cfg(unix)]
     impl OwnedConfigWorkspace {
+        /// Whether [`Self::create`] accepts this process's platform and UIDs.
+        pub fn process_is_supported() -> bool {
+            workspace_uid().is_ok()
+        }
         pub fn create(case: GeneratedConfigCase) -> WsResult<Self> {
-            if !cfg!(any(target_os = "macos", target_os = "linux")) {
-                return Err(OwnedWorkspaceError::Unsupported("platform"));
-            }
-            let uid = rustix::process::getuid().as_raw();
-            let effective = rustix::process::geteuid().as_raw();
-            #[cfg(test)]
-            let (uid, effective) = test_uids(uid, effective)?;
-            if uid == 0 || uid != effective {
-                return Err(OwnedWorkspaceError::Unsupported(
-                    "real/effective UID must match and be nonzero",
-                ));
-            }
+            let uid = workspace_uid()?;
             let budget = preflight(&case)?;
             if budget.payload > 262_144
                 || budget.directories > 50
@@ -9248,6 +9765,9 @@ mod owned_config_workspace {
     }
     #[cfg(not(unix))]
     impl OwnedConfigWorkspace {
+        pub fn process_is_supported() -> bool {
+            false
+        }
         pub fn create(_case: GeneratedConfigCase) -> WsResult<Self> {
             Err(OwnedWorkspaceError::Unsupported("platform"))
         }
@@ -9979,6 +10499,58 @@ mod owned_config_workspace {
                 json!({"layout":descriptor,"error":format!("{error:?}"),"production_os_events_added":0,"injected":true,"actual_16_file_FS_creation_claim":false}),
             );
             error
+        }
+
+        #[test]
+        fn the_process_answer_is_the_one_create_gives() {
+            isolated(
+                "owned_config_workspace::tests::the_process_answer_is_the_one_create_gives",
+                &["injected_uid_pairs"],
+                |case| {
+                    complete_health();
+                    let other = rustix::process::getuid().as_raw().max(1);
+                    for (real, effective, accepted) in [
+                        (0, 0, false),
+                        (0, 1000, false),
+                        (1000, 0, false),
+                        (1000, 1001, false),
+                        (1000, 1000, true),
+                        (65534, 65534, true),
+                        (other, other, true),
+                    ] {
+                        let inject = || {
+                            H2_HOOKS.with(|h| {
+                                h.borrow_mut().push_back((
+                                    HookPoint::UidPolicy,
+                                    TestAction::Uids { real, effective },
+                                ))
+                            })
+                        };
+                        inject();
+                        assert_eq!(
+                            OwnedConfigWorkspace::process_is_supported(),
+                            accepted,
+                            "{real} {effective}"
+                        );
+                        inject();
+                        // Past the UID check a foreign UID may still fail on
+                        // the directories it would not own.
+                        let created = OwnedConfigWorkspace::create(generated());
+                        let refused = matches!(
+                            created,
+                            Err(OwnedWorkspaceError::Unsupported(
+                                "real/effective UID must match and be nonzero"
+                            ))
+                        );
+                        assert_eq!(!refused, accepted, "{real} {effective}");
+                        if let Ok(workspace) = created {
+                            workspace.finish().unwrap();
+                        }
+                        H2_HOOKS.with(|h| assert!(h.borrow().is_empty()));
+                    }
+                    report(case, json!({"answers_agree":true}));
+                },
+            );
         }
 
         #[test]
@@ -11306,5 +11878,275 @@ mod q03_publication_tests {
         let derived: Value = next.need(&admin, "artifact", "derived").await.unwrap();
         assert_eq!(derived["created_at"], valid_now);
         next.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn development_control_result_validation_and_formal_host_instance_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("dev-ctl.sqlite3"))
+            .await
+            .unwrap();
+        let ns_a = Context::new("ns-a", "admin", Role::Admin).unwrap();
+        let ns_b = Context::new("ns-b", "admin", Role::Admin).unwrap();
+
+        let digest = "a".repeat(64);
+        let base_job = |operation: &str, state: ManagementJobState, control_id: &str, d: &str| {
+            json!({
+                "id": "management-job-000000000000000000000001",
+                "schema_version": MANAGEMENT_JOB_V2_SCHEMA,
+                "operation": operation,
+                "request_key": "rk-1",
+                "payload_digest": "b".repeat(64),
+                "owner_actor": "admin",
+                "owner_role": "admin",
+                "state": state,
+                "step": "development_control_registered",
+                "private_input_ref": "management-input-000000000000000000000001",
+                "result": {
+                    "result": "development_control_registered",
+                    "control_id": control_id,
+                    "control_digest": d
+                },
+                "error_code": null,
+                "cancel_requested": false,
+                "lease_token": null,
+                "lease_until": 0,
+                "generation": 1,
+                "diagnostics": [],
+                "created_at": 1,
+                "finished_at": 2
+            })
+        };
+        assert!(
+            management_job_from_value(base_job(
+                "development.control.register",
+                ManagementJobState::Succeeded,
+                "ctrl-1",
+                &digest
+            ))
+            .is_ok()
+        );
+        // Wrong operation, non-succeeded state, invalid id, invalid digest must fail.
+        assert!(
+            management_job_from_value(base_job(
+                "optimization.step",
+                ManagementJobState::Succeeded,
+                "ctrl-1",
+                &digest
+            ))
+            .is_err()
+        );
+        assert!(
+            management_job_from_value(base_job(
+                "development.control.register",
+                ManagementJobState::Failed,
+                "ctrl-1",
+                &digest
+            ))
+            .is_err()
+        );
+        assert!(
+            management_job_from_value(base_job(
+                "development.control.register",
+                ManagementJobState::Succeeded,
+                "bad id!",
+                &digest
+            ))
+            .is_err()
+        );
+        assert!(
+            management_job_from_value(base_job(
+                "development.control.register",
+                ManagementJobState::Succeeded,
+                "ctrl-1",
+                "not-a-sha256"
+            ))
+            .is_err()
+        );
+
+        let mut s = store.session().await.unwrap();
+        assert_eq!(
+            s.count_formal_host_registrations_instance().await.unwrap(),
+            0
+        );
+        s.put(
+            &ns_b,
+            "artifact",
+            "host-v1",
+            ns_b.actor(),
+            &json!({"schema_version": "rsia.registered_formal_host.v1", "id": "host-v1"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.count_formal_host_registrations_instance().await.unwrap(),
+            1
+        );
+        s.put(
+            &ns_a,
+            "artifact",
+            "host-v3-redacted",
+            ns_a.actor(),
+            &json!({
+                "schema_version": "rsia.redacted.v1",
+                "original_schema": "rsia.registered_formal_host.v3",
+                "id": "host-v3-redacted"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.count_formal_host_registrations_instance().await.unwrap(),
+            2
+        );
+        s.put(
+            &ns_a,
+            "artifact",
+            "unrelated-redacted",
+            ns_a.actor(),
+            &json!({
+                "schema_version": "rsia.redacted.v1",
+                "original_schema": "rsia.other.v1",
+                "id": "unrelated-redacted"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.count_formal_host_registrations_instance().await.unwrap(),
+            2
+        );
+        s.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_surface_prefix_schema_count_and_result_binding_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("host-cert.sqlite3"))
+            .await
+            .unwrap();
+        let admin_a = Context::new("ns-a", "admin", Role::Admin).unwrap();
+        let admin_b = Context::new("ns-b", "admin", Role::Admin).unwrap();
+        let mut session = store.session().await.unwrap();
+        session
+            .put(
+                &admin_a,
+                "artifact",
+                "hostcert-claude-code-2.1-1",
+                admin_a.actor(),
+                &json!({"schema": "rsia.host_certification.v1", "id": "hostcert-claude-code-2.1-1"}),
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &admin_a,
+                "artifact",
+                "hostcert-claude-code-2.2-1",
+                admin_a.actor(),
+                &json!({"schema": "rsia.host_certification.v1", "id": "hostcert-claude-code-2.2-1"}),
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &admin_b,
+                "artifact",
+                "hostcert-claude-code-2.1-1",
+                admin_b.actor(),
+                &json!({"schema": "rsia.host_certification.v1", "id": "hostcert-claude-code-2.1-1"}),
+            )
+            .await
+            .unwrap();
+        session
+            .audit(&admin_a, "host_surface.register", "surf-1")
+            .await
+            .unwrap();
+        session
+            .audit(&admin_a, "host_surface.register", "surf-2")
+            .await
+            .unwrap();
+        session
+            .audit(&admin_a, "host_surface.register", "surf-1")
+            .await
+            .unwrap();
+        let matched = session
+            .artifacts_with_id_prefix(&admin_a, "hostcert-claude-code-2.1-")
+            .await
+            .unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].0, "hostcert-claude-code-2.1-1");
+        let total = session
+            .count_artifacts_by_schema_field_instance(&admin_a, "rsia.host_certification.v1")
+            .await
+            .unwrap();
+        assert_eq!(total, 3);
+        let seqs = session
+            .host_surface_register_first_seqs(&admin_a)
+            .await
+            .unwrap();
+        assert!(seqs["surf-1"] < seqs["surf-2"]);
+        for idx in 1..=1_005usize {
+            let id = format!("hostcert-page-1.0-{idx:04}");
+            session
+                .put(
+                    &admin_a,
+                    "artifact",
+                    &id,
+                    admin_a.actor(),
+                    &json!({"schema": "rsia.host_certification.v1", "id": id}),
+                )
+                .await
+                .unwrap();
+        }
+        let paged = session
+            .artifacts_with_id_prefix(&admin_a, "hostcert-page-1.0-")
+            .await
+            .unwrap();
+        assert_eq!(paged.len(), 1_005);
+        assert_eq!(paged[0].0, "hostcert-page-1.0-0001");
+        assert_eq!(paged[1_004].0, "hostcert-page-1.0-1005");
+        session.commit().await.unwrap();
+
+        let job = ManagementJobV2 {
+            id: "management-job-host-surface".into(),
+            schema_version: MANAGEMENT_JOB_V2_SCHEMA.into(),
+            operation: "host_surface.register".into(),
+            request_key: "req-1".into(),
+            payload_digest: "a".repeat(64),
+            owner_actor: "admin".into(),
+            owner_role: Role::Admin,
+            private_input_ref: "management-input-host-surface".into(),
+            state: ManagementJobState::Succeeded,
+            step: "host_surface_registered".into(),
+            created_at: 1,
+            finished_at: Some(2),
+            generation: 1,
+            lease_token: None,
+            lease_until: 0,
+            cancel_requested: false,
+            cancel_arrival: None,
+            result: Some(ManagementResultV2::HostSurface(
+                ManagementHostSurfaceResultV2::HostSurfaceRegistered {
+                    surface_id: "surf-1".into(),
+                    host: "claude-code".into(),
+                    host_version: "2.1.3".into(),
+                    manifest_digest: "b".repeat(64),
+                    certification_id: Some("hostcert-claude-code-2.1-1".into()),
+                },
+            )),
+            error_code: None,
+            pending_terminal_state: None,
+            diagnostics: Vec::new(),
+            optimization: None,
+            backup: None,
+            routing_policy_digest: None,
+            routing_model_digest: None,
+            development_control_id: None,
+        };
+        assert!(host_surface_result_binding_is_valid(&job));
+        let mut wrong_op = job.clone();
+        wrong_op.operation = "service.register".into();
+        assert!(!host_surface_result_binding_is_valid(&wrong_op));
     }
 }

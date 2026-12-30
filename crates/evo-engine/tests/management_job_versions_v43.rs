@@ -2,7 +2,9 @@
 //! qualified producer rows; the local fixture restores selected rows only,
 //! not a native database image or Current authority.
 use evo_core::{Context, Error, Role};
-use evo_engine::dispatch::{ManagementDispatcher, ManagementJobState, VersionedManagementJob};
+use evo_engine::dispatch::{
+    ManagementDispatcher, ManagementJobState, VersionedManagementJob, ViewContext,
+};
 use evo_storage::{Store, decode_management_job, sqlx};
 use serde_json::{Value, json};
 
@@ -200,6 +202,20 @@ async fn legacy(case: &str) -> Fixture {
             LEGACY_CONTROL_AUDIT.len()
         );
     }
+    // plan2:D-119: raw-SQL legacy fixture rows must carry their pre-upgrade
+    // level-0 revoke watermark before subsequent Phase-2 writes run.
+    sqlx::query(
+        "INSERT OR IGNORE INTO revoke_watermark(namespace,seq,digest)
+         SELECT DISTINCT namespace, 0, ? FROM (
+             SELECT namespace FROM objects
+             UNION SELECT namespace FROM audit
+             UNION SELECT namespace FROM root_budget_namespaces
+         )",
+    )
+    .bind(evo_storage::ZERO_WATERMARK_DIGEST)
+    .execute(&pool)
+    .await
+    .unwrap();
     pool.close().await;
     Fixture {
         _dir: dir,
@@ -673,14 +689,24 @@ mod replay_compatibility {
         panic!("actual exploration registration job did not complete");
     }
     pub(super) async fn verify_bindings() {
-        for legacy in [true, false] {
+        #[derive(Clone, Copy)]
+        enum BindingCase {
+            LegacyV1,
+            LegacyV2NoFinishedAt,
+            CurrentV2,
+        }
+        for case in [
+            BindingCase::LegacyV1,
+            BindingCase::LegacyV2NoFinishedAt,
+            BindingCase::CurrentV2,
+        ] {
             let fixture = setup().await;
             let id = add_original(
                 &fixture,
-                if legacy {
-                    "legacy-original"
-                } else {
-                    "current-original"
+                match case {
+                    BindingCase::LegacyV1 => "legacy-v1-original",
+                    BindingCase::LegacyV2NoFinishedAt => "legacy-v2-original",
+                    BindingCase::CurrentV2 => "current-original",
                 },
             )
             .await;
@@ -695,18 +721,57 @@ mod replay_compatibility {
                 current,
                 evo_storage::VersionedManagementJob::V2(_)
             ));
-            if legacy {
-                // A named compatible projection of a real producer is distinct
-                // from the qualified historical byte constants tested above.
-                let mut value: serde_json::Value = serde_json::from_str(&row.body).unwrap();
-                value["schema_version"] = serde_json::json!("rsia.management_job.v1");
-                assert!(matches!(
-                    evo_storage::decode_management_job(&value.to_string()).unwrap(),
-                    evo_storage::VersionedManagementJob::V1(_)
-                ));
-                s.put(&fixture.admin, "job", &id, fixture.admin.actor(), &value)
-                    .await
-                    .unwrap();
+            assert!(
+                current.finished_at().is_some(),
+                "newly completed v2 job must record finished_at"
+            );
+            match case {
+                BindingCase::LegacyV1 => {
+                    // A named compatible projection of a real producer is distinct
+                    // from the qualified historical byte constants tested above;
+                    // v1 jobs never carried the v2-only `finished_at` field.
+                    let mut value: serde_json::Value = serde_json::from_str(&row.body).unwrap();
+                    value["schema_version"] = serde_json::json!("rsia.management_job.v1");
+                    assert!(
+                        value
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("finished_at")
+                            .is_some()
+                    );
+                    let decoded = evo_storage::decode_management_job(&value.to_string()).unwrap();
+                    assert!(matches!(
+                        decoded,
+                        evo_storage::VersionedManagementJob::V1(_)
+                    ));
+                    assert_eq!(decoded.finished_at(), None);
+                    s.put(&fixture.admin, "job", &id, fixture.admin.actor(), &value)
+                        .await
+                        .unwrap();
+                }
+                BindingCase::LegacyV2NoFinishedAt => {
+                    // Historical terminal v2 records stored before `finished_at`
+                    // existed must decode cleanly without `management_job_invalid_shape`
+                    // and read `finished_at == None`.
+                    let mut value: serde_json::Value = serde_json::from_str(&row.body).unwrap();
+                    assert!(
+                        value
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("finished_at")
+                            .is_some()
+                    );
+                    let decoded = evo_storage::decode_management_job(&value.to_string()).unwrap();
+                    assert!(matches!(
+                        decoded,
+                        evo_storage::VersionedManagementJob::V2(_)
+                    ));
+                    assert_eq!(decoded.finished_at(), None);
+                    s.put(&fixture.admin, "job", &id, fixture.admin.actor(), &value)
+                        .await
+                        .unwrap();
+                }
+                BindingCase::CurrentV2 => {}
             }
             s.commit().await.unwrap();
             let path = fixture.path();
@@ -723,14 +788,113 @@ mod replay_compatibility {
                 .unwrap()
                 .unwrap();
             s.commit().await.unwrap();
-            assert_eq!(
-                evo_storage::decode_management_job(&row.body)
-                    .unwrap()
-                    .identity()
-                    .id,
-                id
-            );
+            let reloaded = evo_storage::decode_management_job(&row.body).unwrap();
+            assert_eq!(reloaded.identity().id, id);
+            match case {
+                BindingCase::LegacyV1 | BindingCase::LegacyV2NoFinishedAt => {
+                    assert_eq!(reloaded.finished_at(), None);
+                }
+                BindingCase::CurrentV2 => {
+                    assert!(reloaded.finished_at().is_some());
+                }
+            }
             fixture.store.close().await;
         }
     }
+}
+
+#[tokio::test]
+async fn legacy_terminated_v1_and_v2_jobs_without_finished_at_decode_and_read_none() {
+    // 1. Historical v1 terminal job decodes with finished_at == None and reads null in view.jobs.list.
+    let fx = legacy("world_terminal_suffix").await;
+    let v1_id = fx.sample["job_id"].as_str().unwrap().to_owned();
+    let v1_raw = body(&fx, "job", &v1_id).await;
+    assert!(!v1_raw.contains("finished_at"));
+    let v1_decoded = decode_management_job(&v1_raw).unwrap();
+    assert!(matches!(v1_decoded, VersionedManagementJob::V1(_)));
+    assert_eq!(v1_decoded.finished_at(), None);
+
+    // 2. Historical v2 terminal jobs (all four terminal states) stored without
+    //    `finished_at` must decode without `management_job_invalid_shape`,
+    //    re-serialize without `finished_at`, and read `finished_at == None`
+    //    across `status`, `cancel`, and `view.jobs.list`.
+    let base: Value = serde_json::from_str(&queued_raw()).unwrap();
+    let mut v2_ids = Vec::new();
+    {
+        let mut s = fx.store.session().await.unwrap();
+        for (idx, (state, err)) in [
+            ("succeeded", None),
+            ("failed", Some("worker_failed")),
+            ("cancelled", Some("cancelled")),
+            ("blocked", Some("execution_provider_unconfigured")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut v = base.clone();
+            let op = v["operation"].as_str().unwrap().to_owned();
+            let rk = format!("legacy-v2-term-{idx}");
+            let digest = evo_core::hash(
+                format!("{}\0{}\0{}\0{}", fx.ctx.namespace(), fx.ctx.actor(), op, rk).as_bytes(),
+            );
+            let id = format!("management-job-{}", &digest[..24]);
+            let input_id = format!("management-input-{}", &digest[..24]);
+            v["id"] = json!(id);
+            v["schema_version"] = json!("rsia.management_job.v2");
+            v["request_key"] = json!(rk);
+            v["private_input_ref"] = json!(input_id);
+            v["state"] = json!(state);
+            v["step"] = json!(state);
+            v["error_code"] = match err {
+                Some(code) => json!(code),
+                None => Value::Null,
+            };
+            assert!(v.get("finished_at").is_none());
+            let encoded = v.to_string();
+            let decoded = decode_management_job(&encoded)
+                .expect("historical terminated v2 job without finished_at must decode");
+            assert!(matches!(decoded, VersionedManagementJob::V2(_)));
+            assert_eq!(decoded.finished_at(), None);
+            let reencoded = serde_json::to_string(&decoded).unwrap();
+            assert!(
+                !reencoded.contains("finished_at"),
+                "re-serialized legacy v2 job must omit finished_at: {reencoded}"
+            );
+            s.put(&fx.ctx, "job", &id, fx.ctx.actor(), &decoded)
+                .await
+                .unwrap();
+            v2_ids.push(id);
+        }
+        s.commit().await.unwrap();
+    }
+
+    let dispatcher = ManagementDispatcher::new(fx.store.clone(), vec![fx.ctx.clone()]).unwrap();
+    for id in &v2_ids {
+        let st = dispatcher.status(&fx.ctx, id).await.unwrap();
+        assert_eq!(st.finished_at(), None);
+        let cancelled = dispatcher.cancel(&fx.ctx, id).await.unwrap();
+        assert_eq!(cancelled.finished_at(), None);
+        assert!(!body(&fx, "job", id).await.contains("finished_at"));
+    }
+
+    let vctx = ViewContext::new("n").unwrap();
+    let req = json!({"page_size": 20});
+    let req_bytes = serde_json::to_vec(&req).unwrap().len();
+    let listed = dispatcher
+        .execute_view(&vctx, "view.jobs.list", &req, req_bytes)
+        .await
+        .unwrap();
+    let items = listed["items"].as_array().unwrap();
+    for id in std::iter::once(&v1_id).chain(v2_ids.iter()) {
+        let row = items
+            .iter()
+            .find(|item| item["job_id"].as_str() == Some(id.as_str()))
+            .unwrap_or_else(|| panic!("expected job {id} in view.jobs.list: {listed}"));
+        assert_eq!(
+            row["finished_at"],
+            Value::Null,
+            "historical terminated job {id} must report finished_at: null"
+        );
+    }
+    fx.store.close().await;
 }

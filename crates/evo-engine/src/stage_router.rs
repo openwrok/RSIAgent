@@ -5,8 +5,8 @@
 //! slot of its own stage unchanged: a stage without a service is refused before
 //! anything is reserved, and no failure is retried or moved to another service.
 use crate::broker::{
-    BrokerConfig, BudgetPortBinding, ManagementOptimizationModelPort, PersistentModelBroker,
-    retired_service_refusal,
+    BudgetPortBinding, LiveCapConfig, ManagementOptimizationModelPort, PersistentModelBroker,
+    release_retired_reservation, retired_service_refusal,
 };
 use crate::dispatch::ManagementOptimizationClaim;
 use crate::model::{
@@ -21,7 +21,7 @@ use evo_core::optimization::{ModelRequest, ModelStage};
 use evo_core::routing::{
     RoutingPolicy, RoutingStage, ServicePrice, StageRoute, model_digest, price_set_version,
 };
-use evo_core::{Error, Result};
+use evo_core::{Context, Error, Result, Role};
 use evo_storage::Store;
 use evo_storage::routing::ServiceRegistration;
 use serde::Deserialize;
@@ -36,7 +36,6 @@ const CURRENCY: &str = "USD";
 pub struct StageBrokerAccount {
     pub billing_scope: String,
     pub actor: String,
-    pub max_cost_micros: i64,
     pub lease_seconds: i64,
 }
 
@@ -74,6 +73,9 @@ impl<T> Slot<T> {
 }
 
 pub struct StageBrokerRouter {
+    store: Store,
+    billing_scope: String,
+    actor: String,
     reflection: Slot,
     merge: Slot,
     ranking: Slot,
@@ -155,15 +157,14 @@ impl StageBrokerRouter {
                 Slot::Retired => return Ok(Slot::Retired),
                 Slot::Ready(transport) => transport,
             };
-            let config = BrokerConfig {
+            let config = LiveCapConfig {
                 billing_scope: account.billing_scope.clone(),
                 actor: account.actor.clone(),
                 currency: CURRENCY.into(),
                 pricing_version: pricing_version.clone(),
-                max_cost_micros: account.max_cost_micros,
                 lease_seconds: account.lease_seconds,
             };
-            PersistentModelBroker::new(store.clone(), transport, config)
+            PersistentModelBroker::with_live_cap(store.clone(), transport, config)
                 .map(|broker| Slot::Ready(Arc::new(broker)))
         };
         let reflection = slot(RoutingStage::Reflection)?;
@@ -194,6 +195,9 @@ impl StageBrokerRouter {
             }
         }
         Ok(Self {
+            store,
+            billing_scope: account.billing_scope,
+            actor: account.actor,
             reflection,
             merge,
             ranking,
@@ -252,6 +256,16 @@ impl StageBrokerRouter {
             ModelStage::Rank => &self.ranking,
             ModelStage::Consolidate => &self.consolidation,
         }
+    }
+
+    /// The answer of a slot without a broker. A retired one first releases what
+    /// was reserved on its service and never sent.
+    async fn refuse(&self, slot: &Slot, request: &ModelRequest) -> Result<ModelResponse> {
+        if matches!(slot, Slot::Retired) {
+            let ctx = Context::new(&request.namespace, self.actor.clone(), Role::Host)?;
+            release_retired_reservation(&self.store, &ctx, &self.billing_scope, request).await?;
+        }
+        Ok(slot.refusal(&request.request_id))
     }
 
     /// The root every slot charges, read through the reflection slot.
@@ -342,21 +356,21 @@ impl ModelPort for StageBrokerRouter {
     async fn dispatch(&self, request: ModelRequest) -> Result<ModelResponse> {
         match self.slot(request.stage) {
             Slot::Ready(broker) => broker.dispatch(request).await,
-            other => Ok(other.refusal(&request.request_id)),
+            other => self.refuse(other, &request).await,
         }
     }
 
     async fn dispatch_bound(&self, bound: BoundModelRequest) -> Result<ModelResponse> {
         match self.slot(bound.request.stage) {
             Slot::Ready(broker) => broker.dispatch_bound(bound).await,
-            other => Ok(other.refusal(&bound.request.request_id)),
+            other => self.refuse(other, &bound.request).await,
         }
     }
 
     async fn dispatch_compiler_bound(&self, bound: ReadBoundModelRequest) -> Result<ModelResponse> {
         match self.slot(bound.request.stage) {
             Slot::Ready(broker) => broker.dispatch_compiler_bound(bound).await,
-            other => Ok(other.refusal(&bound.request.request_id)),
+            other => self.refuse(other, &bound.request).await,
         }
     }
 
@@ -371,7 +385,7 @@ impl ModelPort for StageBrokerRouter {
                     .dispatch_compiler_bound_with_development_control(bound, selector)
                     .await
             }
-            other => Ok(other.refusal(&bound.request.request_id)),
+            other => self.refuse(other, &bound.request).await,
         }
     }
 }

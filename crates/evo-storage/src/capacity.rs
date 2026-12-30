@@ -7,6 +7,7 @@ use crate::{Session, internal};
 use evo_core::capacity::CapacityItem;
 use evo_core::{ArtifactKind, CandidateState, Result};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sqlx::{Row, Sqlite, Transaction, sqlite::SqliteRow};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -124,7 +125,10 @@ fn judge(
     }
     for Proof { event, details } in proofs {
         if event == "content_redacted" {
-            let details = crate::lifecycle::parse_strict_json(details)?;
+            // Details that do not parse prove nothing.
+            let Ok(details) = crate::lifecycle::parse_strict_json(details) else {
+                continue;
+            };
             if value["original_kind"].as_str() != Some(kind)
                 || details["original_digest"] != value["original_digest"]
             {
@@ -141,7 +145,9 @@ fn judge(
             let original_kind = value["original_schema"]
                 .as_str()
                 .and_then(crate::lifecycle::e16_schema_kind);
-            let details = crate::lifecycle::parse_strict_json(details)?;
+            let Ok(details) = crate::lifecycle::parse_strict_json(details) else {
+                continue;
+            };
             if kind != "artifact"
                 || metadata.len() != 9
                 || original_kind.is_none()
@@ -224,6 +230,40 @@ pub(crate) async fn lawfully_redacted(
 /// Namespace, kind and id.
 type Node = (String, String, String);
 
+/// The rows of a query whose every result is a JSON array of rows: stepping
+/// through them one by one costs more than the query itself.
+async fn batched<T: DeserializeOwned>(
+    tx: &mut Transaction<'_, Sqlite>,
+    query: String,
+    bound: Option<String>,
+) -> Result<Vec<T>> {
+    // Audited: every query is built in this module from constants alone.
+    let mut statement = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(query));
+    if let Some(bound) = bound {
+        statement = statement.bind(bound);
+    }
+    let mut rows = Vec::new();
+    for batch in statement.fetch_all(&mut **tx).await.map_err(internal)? {
+        rows.extend(serde_json::from_str::<Vec<T>>(&batch).map_err(internal)?);
+    }
+    Ok(rows)
+}
+
+/// The proving events of the nodes bound as a JSON array, each found by node.
+fn proof_events_query() -> String {
+    format!(
+        "SELECT json_group_array(json_array(e.namespace,e.job_id,e.node_kind,e.node_id,e.event_kind,e.details))
+         FROM json_each(?) n
+         CROSS JOIN revoke_cleanup_events e ON e.namespace=n.value->>0
+              AND e.node_kind=n.value->>1 AND e.node_id=n.value->>2
+         CROSS JOIN revoke_cleanup_frontier f ON f.namespace=e.namespace AND f.job_id=e.job_id
+              AND f.node_kind=e.node_kind AND f.node_id=e.node_id
+         WHERE f.expanded=1 AND {}
+         GROUP BY e.seq/64",
+        proving_events!()
+    )
+}
+
 /// What `lawfully_redacted` reads, for all of `nodes` together. Each completed
 /// job is checked against its tombstone once, and the events are read in one
 /// pass, so the cost does not grow with the number of nodes times events.
@@ -261,33 +301,16 @@ async fn proofs(
         }
     }
     let wanted = serde_json::to_string(nodes).map_err(internal)?;
-    let rows = sqlx::query(concat!(
-        "SELECT e.namespace,e.job_id,e.node_kind,e.node_id,e.event_kind,e.details
-         FROM revoke_cleanup_events e
-         CROSS JOIN revoke_cleanup_frontier f ON f.namespace=e.namespace AND f.job_id=e.job_id
-              AND f.node_kind=e.node_kind AND f.node_id=e.node_id
-         WHERE f.expanded=1 AND ",
-        proving_events!(),
-        " AND (e.namespace,e.node_kind,e.node_id) IN
-              (SELECT value->>0,value->>1,value->>2 FROM json_each(?))"
-    ))
-    .bind(wanted)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(internal)?;
-    for row in rows {
-        let text = |column| row.try_get::<String, _>(column).map_err(internal);
-        let namespace = text("namespace")?;
-        if !jobs.contains(&(namespace.clone(), text("job_id")?)) {
+    type Event = (String, String, String, String, String, String);
+    let events: Vec<Event> = batched(tx, proof_events_query(), Some(wanted)).await?;
+    for (namespace, job, node_kind, node_id, event, details) in events {
+        if !jobs.contains(&(namespace.clone(), job)) {
             continue;
         }
         proofs
-            .entry((namespace, text("node_kind")?, text("node_id")?))
+            .entry((namespace, node_kind, node_id))
             .or_default()
-            .push(Proof {
-                event: text("event_kind")?,
-                details: text("details")?,
-            });
+            .push(Proof { event, details });
     }
     Ok(proofs)
 }
@@ -366,18 +389,19 @@ impl Occupant {
     }
 }
 
+/// Namespace, kind, id, owner and body of a row of `objects`.
+type Stored = (String, String, String, String, String);
+
 /// The occupant each stored row is, in order, or `None` once a lawful cleanup
 /// redacted it.
 async fn occupy(
     tx: &mut Transaction<'_, Sqlite>,
-    rows: &[SqliteRow],
+    rows: Vec<Stored>,
 ) -> Result<Vec<Option<Occupant>>> {
     let mut parsed = Vec::with_capacity(rows.len());
-    for row in rows {
-        let text = |column| row.try_get::<String, _>(column).map_err(internal);
-        let node = (text("namespace")?, text("kind")?, text("id")?);
-        let value = crate::lifecycle::parse_strict_json(&text("body")?).ok();
-        parsed.push((node, text("owner")?, value));
+    for (namespace, kind, id, owner, body) in rows {
+        let value = crate::lifecycle::parse_strict_json(&body).ok();
+        parsed.push(((namespace, kind, id), owner, value));
     }
     let redactions: Vec<&Node> = parsed
         .iter()
@@ -410,25 +434,24 @@ async fn occupy(
 /// redacted it. Only the selected rows are read and parsed.
 async fn occupants(tx: &mut Transaction<'_, Sqlite>, filter: &str) -> Result<Vec<Occupant>> {
     // Audited: every `filter` is built in this module from constants alone.
-    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT namespace,kind,id,owner,body FROM objects WHERE {filter}"
     )))
     .fetch_all(&mut **tx)
     .await
     .map_err(internal)?;
-    Ok(occupy(tx, &rows).await?.into_iter().flatten().collect())
+    Ok(occupy(tx, rows).await?.into_iter().flatten().collect())
 }
 
 /// The stored rows of the identities `query` names, read in one statement.
-async fn indexed_rows(tx: &mut Transaction<'_, Sqlite>, query: String) -> Result<Vec<SqliteRow>> {
-    // Audited: every query is built in this module from constants alone.
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT o.namespace,o.kind,o.id,o.owner,o.body FROM ({query}) i CROSS JOIN objects o \
-         ON o.namespace=i.namespace AND o.kind=i.kind AND o.id=i.id"
-    )))
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(internal)
+/// The batches by rowid keep every result well inside SQLite's length limit.
+async fn indexed_rows(tx: &mut Transaction<'_, Sqlite>, query: String) -> Result<Vec<Stored>> {
+    let query = format!(
+        "SELECT json_group_array(json_array(o.namespace,o.kind,o.id,o.owner,o.body)) \
+         FROM ({query}) i CROSS JOIN objects o \
+         ON o.namespace=i.namespace AND o.kind=i.kind AND o.id=i.id GROUP BY o.rowid/64"
+    );
+    batched(tx, query, None).await
 }
 
 /// The identities `query` names whose stored rows still occupy, with their kind.
@@ -437,13 +460,13 @@ async fn read_indexed(
     query: String,
 ) -> Result<Vec<(String, Occupant)>> {
     let rows = indexed_rows(tx, query).await?;
-    let mut occupants = Vec::with_capacity(rows.len());
-    for (row, occupant) in rows.iter().zip(occupy(tx, &rows).await?) {
-        if let Some(occupant) = occupant {
-            occupants.push((row.try_get("kind").map_err(internal)?, occupant));
-        }
-    }
-    Ok(occupants)
+    let kinds: Vec<String> = rows.iter().map(|row| row.1.clone()).collect();
+    let occupants = occupy(tx, rows).await?;
+    Ok(kinds
+        .into_iter()
+        .zip(occupants)
+        .filter_map(|(kind, occupant)| Some((kind, occupant?)))
+        .collect())
 }
 
 async fn count(tx: &mut Transaction<'_, Sqlite>, query: String) -> Result<u64> {
@@ -474,28 +497,96 @@ fn run_marked_query() -> String {
 }
 
 /// Unmarked event objects.
-fn event_count_query() -> String {
+fn event_count_query_with(index_hint: &str) -> String {
     format!(
         "SELECT COALESCE(SUM(kind='event' AND ({MARKER})=0),0) \
-         FROM objects INDEXED BY objects_capacity_event WHERE {EVENT_PREDICATE}"
+         FROM objects {index_hint} WHERE {EVENT_PREDICATE}"
     )
+}
+
+fn event_count_query() -> String {
+    event_count_query_with("INDEXED BY objects_capacity_event")
 }
 
 /// The rows of the event index that need their body: import results, and
 /// marked event objects.
-fn event_read_query() -> String {
+fn event_read_query_with(index_hint: &str) -> String {
     format!(
-        "SELECT namespace,kind,id FROM objects INDEXED BY objects_capacity_event \
+        "SELECT namespace,kind,id FROM objects {index_hint} \
          WHERE {EVENT_PREDICATE} GROUP BY namespace,id,kind \
          HAVING kind='artifact' OR MAX({MARKER})=1"
     )
 }
 
-fn skill_query() -> String {
+fn event_read_query() -> String {
+    event_read_query_with("INDEXED BY objects_capacity_event")
+}
+
+fn skill_query_with(index_hint: &str) -> String {
     format!(
         "SELECT namespace,kind,id,{MARKER} AS marked,{STAGED} AS staged \
+         FROM objects {index_hint} WHERE {SKILL_PREDICATE}"
+    )
+}
+
+fn skill_query() -> String {
+    skill_query_with("INDEXED BY objects_capacity_skill")
+}
+
+/// Index-only counts of rows carrying the `rsia.redacted.v1` marker in the
+/// three capacity partial indexes (plan2:D-104, plan2:A1-20).
+///
+/// Computed from covering index scans without reading object bodies or proving
+/// cleanups. Used for health warnings; never refuses admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MarkedCapacityRows {
+    pub runs: u64,
+    pub events: u64,
+    pub skills: u64,
+}
+
+/// Rows carrying the redaction marker in the run capacity index (covering index only).
+fn run_marked_count_query() -> String {
+    format!(
+        "SELECT COALESCE(SUM(({MARKER})=1),0) \
+         FROM objects INDEXED BY objects_capacity_run WHERE {RUN_PREDICATE}"
+    )
+}
+
+/// Rows carrying the redaction marker in the event capacity index (covering index only).
+fn event_marked_count_query() -> String {
+    format!(
+        "SELECT COALESCE(SUM(({MARKER})=1),0) \
+         FROM objects INDEXED BY objects_capacity_event WHERE {EVENT_PREDICATE}"
+    )
+}
+
+/// Rows carrying the redaction marker in the skill capacity index (covering index only).
+fn skill_marked_count_query() -> String {
+    format!(
+        "SELECT COALESCE(SUM(({MARKER})=1),0) \
          FROM objects INDEXED BY objects_capacity_skill WHERE {SKILL_PREDICATE}"
     )
+}
+
+/// Exact SQL statements used by [`marked_rows`] so `EXPLAIN QUERY PLAN` tests
+/// verify every cleared-row health count uses its covering capacity index.
+pub(crate) fn marked_rows_explain_sqls() -> [(&'static str, String); 3] {
+    [
+        ("capacity_runs_marked_count", run_marked_count_query()),
+        ("capacity_events_marked_count", event_marked_count_query()),
+        ("capacity_skills_marked_count", skill_marked_count_query()),
+    ]
+}
+
+/// Read the index-only count of marked (`rsia.redacted.v1`) rows in all three
+/// capacity partial indexes inside an existing SQLite transaction.
+pub(crate) async fn marked_rows(tx: &mut Transaction<'_, Sqlite>) -> Result<MarkedCapacityRows> {
+    Ok(MarkedCapacityRows {
+        runs: count(tx, run_marked_count_query()).await?,
+        events: count(tx, event_marked_count_query()).await?,
+        skills: count(tx, skill_marked_count_query()).await?,
+    })
 }
 
 /// Every identity in the run index, marked or not: never fewer than `runs`.
@@ -513,8 +604,21 @@ fn skill_bound_query() -> String {
     )
 }
 
+/// Exact SQL statements used by [`runs`], [`events`], and [`skills`] so
+/// `EXPLAIN QUERY PLAN` tests verify every capacity count uses its index
+/// (`plan2:H3-03`).
+pub(crate) fn instance_capacity_explain_sqls() -> [(&'static str, String); 5] {
+    [
+        ("capacity_runs_count", run_count_query()),
+        ("capacity_runs_marked", run_marked_query()),
+        ("capacity_events_count", event_count_query()),
+        ("capacity_events_read", event_read_query()),
+        ("capacity_skills", skill_query()),
+    ]
+}
+
 /// Service and source runs, one per identity.
-async fn runs(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+pub(crate) async fn runs(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
     let mut used = count(tx, run_count_query()).await?;
     let marked: BTreeSet<_> = read_indexed(tx, run_marked_query())
         .await?
@@ -593,9 +697,13 @@ fn row_class(item: CapacityItem) -> Option<String> {
 
 /// Event objects plus the events every import result version declares. A
 /// result whose count is unreadable occupies one event.
-async fn events(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
-    let mut used = count(tx, event_count_query()).await?;
-    for (kind, row) in read_indexed(tx, event_read_query()).await? {
+async fn events_with_queries(
+    tx: &mut Transaction<'_, Sqlite>,
+    count_query: String,
+    read_query: String,
+) -> Result<u64> {
+    let mut used = count(tx, count_query).await?;
+    for (kind, row) in read_indexed(tx, read_query).await? {
         let declared = if kind == "event" {
             1
         } else {
@@ -606,6 +714,21 @@ async fn events(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
         used = used.saturating_add(declared);
     }
     Ok(used)
+}
+
+pub(crate) async fn events(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+    events_with_queries(tx, event_count_query(), event_read_query()).await
+}
+
+/// Count Event occupancy without Phase-2 partial indexes (used on Phase-1 databases).
+pub(crate) async fn count_events_unindexed(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+    events_with_queries(tx, event_count_query_with(""), event_read_query_with("")).await
+}
+
+/// Count ExternalService occupancy without Phase-2 partial indexes.
+pub(crate) async fn count_external_services(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+    let filter = row_class(CapacityItem::ExternalService).ok_or(evo_core::Error::Internal)?;
+    Ok(occupants(tx, &filter).await?.len() as u64)
 }
 
 /// The stored row `namespace`/`kind`/`id`.
@@ -637,6 +760,8 @@ async fn cleared_non_skill_proposals(
         .iter()
         .filter_map(|(node, occupant)| Some((node, occupant.as_ref()?.value.as_ref()?)))
         .filter(|(node, value)| {
+            // No other kind reaches here in this shape: the skill index takes a
+            // marked artifact only by an original schema that is not null.
             node.1 == "candidate" && non_skill_proposal_placeholder(&node.2, value)
         })
         .collect();
@@ -659,40 +784,36 @@ async fn cleared_non_skill_proposals(
 /// Skill births: Skill candidates (never Improver ones), release candidates
 /// and staged Skill packages. A staged projection proven by its edge from a
 /// Current release candidate is the same Skill.
-async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
-    // Audited: the query is built in this module from constants alone.
-    let rows = sqlx::query(sqlx::AssertSqlSafe(skill_query()))
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(internal)?;
+async fn skills_with_query(tx: &mut Transaction<'_, Sqlite>, base: String) -> Result<u64> {
+    let rows: Vec<(String, String, String, i64, Option<i64>)> = batched(
+        tx,
+        format!(
+            "SELECT json_group_array(json_array(namespace,kind,id,marked,staged)) FROM ({base})"
+        ),
+        None,
+    )
+    .await?;
     // Marked rows and staged packages are judged by their bodies, together.
     let bodies = indexed_rows(
         tx,
         format!(
-            "SELECT namespace,kind,id FROM ({}) WHERE marked OR (kind='artifact' AND staged)",
-            skill_query()
+            "SELECT namespace,kind,id FROM ({base}) WHERE marked OR (kind='artifact' AND staged)",
         ),
     )
     .await?;
-    let mut judged = HashMap::<Node, Option<Occupant>>::new();
-    for (row, occupant) in bodies.iter().zip(occupy(tx, &bodies).await?) {
-        let text = |column| row.try_get::<String, _>(column).map_err(internal);
-        judged.insert((text("namespace")?, text("kind")?, text("id")?), occupant);
-    }
+    let nodes: Vec<Node> = bodies
+        .iter()
+        .map(|row| (row.0.clone(), row.1.clone(), row.2.clone()))
+        .collect();
+    let mut judged: HashMap<Node, Option<Occupant>> =
+        nodes.into_iter().zip(occupy(tx, bodies).await?).collect();
     let cleared = cleared_non_skill_proposals(tx, &judged).await?;
     let mut ids = BTreeSet::new();
     let mut unmarked_releases = BTreeSet::new();
     let mut staged = Vec::new();
-    for row in rows {
-        let namespace: String = row.try_get("namespace").map_err(internal)?;
-        let kind: String = row.try_get("kind").map_err(internal)?;
-        let id: String = row.try_get("id").map_err(internal)?;
-        let marked: bool = row.try_get("marked").map_err(internal)?;
-        let is_staged = kind == "artifact"
-            && row
-                .try_get::<Option<bool>, _>("staged")
-                .map_err(internal)?
-                .unwrap_or(false);
+    for (namespace, kind, id, marked, staged_package) in rows {
+        let marked = marked != 0;
+        let is_staged = kind == "artifact" && staged_package.is_some_and(|s| s != 0);
         let occupant = if marked || is_staged {
             let node = (namespace.clone(), kind.clone(), id.clone());
             let Some(occupant) = judged.remove(&node).flatten() else {
@@ -735,6 +856,15 @@ async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
         }
     }
     Ok(ids.len() as u64)
+}
+
+pub(crate) async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+    skills_with_query(tx, skill_query()).await
+}
+
+/// Count Skill occupancy without Phase-2 partial indexes (used on Phase-1 databases).
+pub(crate) async fn count_skills_unindexed(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+    skills_with_query(tx, skill_query_with("")).await
 }
 
 /// Materialized nodes plus claimed dispatches whose node is not written yet.
@@ -1253,6 +1383,12 @@ impl Session {
           AND json_extract(o.body,'$.record_kind')='learner_state_v2' AND json_type(f.value,'$.record_id')='text'")
           .bind(ctx.namespace()).fetch_all(&mut *self.tx).await.map_err(internal)?;
         Ok(ids.into_iter().collect())
+    }
+
+    /// Index-only count of rows carrying the `rsia.redacted.v1` marker in the
+    /// run, event, and skill capacity partial indexes (plan2:D-104, plan2:A1-20).
+    pub async fn marked_capacity_rows(&mut self) -> Result<MarkedCapacityRows> {
+        marked_rows(&mut self.tx).await
     }
 
     /// Aggregate counts only; this grants no cross-namespace content access.

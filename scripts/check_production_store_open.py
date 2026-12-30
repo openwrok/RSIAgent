@@ -14,13 +14,76 @@ CHAR_START = re.compile("'(?:\\\\(?:u\\{[0-9a-fA-F]+\\}|x[0-9a-fA-F]{2}|.)|[^'\\
 
 SITES = {
     ("apps/rsia/src/main.rs", "bootstrap"): 1,
+    ("apps/rsia/src/main.rs", "upgrade_snapshot"): 1,
     ("crates/evo-engine/src/bin/formal_local_host.rs", "run"): 1,
     ("crates/evo-engine/src/formal_authority.rs", "serve_owned"): 1,
+    # The benchmark's own temporary database, never a data directory.
+    ("apps/rsia-bench/src/capacity.rs", "fresh_store"): 1,
+}
+
+NON_MIGRATING_OPENERS = {
+    ("crates/evo-storage/src/upgrade_snapshot.rs", "open_upgrade_database"),
 }
 
 
 def blank(text: str) -> str:
     return "".join("\n" if c == "\n" else " " for c in text)
+
+
+def strip_comments(text: str) -> str:
+    """Blank // and nested /* */ comments while preserving string/char literals and offsets."""
+    out = list(text)
+    i = 0
+    while i < len(text):
+        end = None
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            if end < 0:
+                end = len(text)
+            out[i:end] = blank(text[i:end])
+            i = end
+        elif text.startswith("/*", i):
+            depth, cursor = 1, i + 2
+            while cursor < len(text) and depth:
+                if text.startswith("/*", cursor):
+                    depth += 1
+                    cursor += 2
+                elif text.startswith("*/", cursor):
+                    depth -= 1
+                    cursor += 2
+                else:
+                    cursor += 1
+            if depth:
+                raise ValueError("unterminated block comment")
+            out[i:cursor] = blank(text[i:cursor])
+            i = cursor
+        else:
+            raw = RAW_START.match(text, i)
+            if raw:
+                delimiter = '"' + raw.group(1)
+                stop = text.find(delimiter, raw.end())
+                if stop < 0:
+                    raise ValueError("unterminated raw string")
+                i = stop + len(delimiter)
+            elif text[i] == '"':
+                cursor = i + 1
+                while cursor < len(text):
+                    if text[cursor] == "\\":
+                        cursor += 2
+                    elif text[cursor] == '"':
+                        end = cursor + 1
+                        break
+                    else:
+                        cursor += 1
+                if end is None:
+                    raise ValueError("unterminated string")
+                i = end
+            elif text[i] == "'":
+                char = CHAR_START.match(text, i)
+                i = char.end() if char else i + 1
+            else:
+                i += 1
+    return "".join(out)
 
 
 def lexical_code(text: str) -> str:
@@ -113,6 +176,10 @@ def functions(code: str) -> list[tuple[str, int, int]]:
     return result
 
 
+def text_of(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
 def check_tree(root: Path) -> list[str]:
     errors = []
     counts = {site: 0 for site in SITES}
@@ -133,8 +200,43 @@ def check_tree(root: Path) -> list[str]:
             names.update(re.findall(r"\btype\s+([A-Za-z_]\w*)\s*=\s*(?:[A-Za-z_]\w*\s*::\s*)*" + name + r"\s*;", joined))
         if names == previous: break
     regex = r"\b(" + "|".join(sorted(names)) + r")\s*(?:>\s*)?::\s*open\b"
+    non_mig_names = {"open_upgrade_database"}
+    while True:
+        previous = set(non_mig_names)
+        for name in previous:
+            non_mig_names.update(re.findall(r"\b" + name + r"\s+as\s+([A-Za-z_]\w*)", joined))
+        if non_mig_names == previous: break
+    non_mig_regex = r"\b(" + "|".join(sorted(non_mig_names)) + r")\b"
+    non_mig_defs = []
     for relative, code in contents.items():
         spans = functions(code)
+        for name, start, end in spans:
+            if name in non_mig_names:
+                non_mig_defs.append((relative, name, code[start:end]))
+        for match in re.finditer(non_mig_regex, code):
+            # Ignore `use ...::open_upgrade_database` import paths and the single definition header.
+            line_start = code.rfind("\n", 0, match.start()) + 1
+            line_prefix = code[line_start:match.start()]
+            if re.search(r"\b(?:pub\s+)?use\b", line_prefix) or re.search(r"\bfn\s+$", line_prefix):
+                continue
+            owners = [(name, start, end) for name, start, end in spans if start < match.start() < end]
+            owner = min(owners, key=lambda x: x[2]-x[1]) if owners else ("<outside function>", 0, len(code))
+            key = (relative, owner[0])
+            if match.group(1) != "open_upgrade_database" or key != ("apps/rsia/src/main.rs", "upgrade_snapshot") or not re.match(r"\s*\(", code[match.end():]):
+                errors.append(f"{relative}:{owner[0]}: unregistered or aliased open_upgrade_database")
+                continue
+            counts[key] += 1
+            body = code[owner[1]:owner[2]]
+            offset = match.start() - owner[1]
+            gate = re.search(r"\bmount_gate\s*\(\s*&db_path\s*,\s*None\s*\)", body)
+            if gate is None or gate.start() >= offset:
+                errors.append(f"{relative}:{owner[0]}: open_upgrade_database precedes shared mount_gate")
+            if len(re.findall(r"\b_data_lock\b", body)) != 1:
+                errors.append(f"{relative}:{owner[0]}: _data_lock must remain held to function return")
+            if gate is not None and body[:gate.start()].count("{") - body[:gate.start()].count("}") != 1:
+                errors.append(f"{relative}:{owner[0]}: _data_lock must be owned by the function scope")
+            if not re.search(r"\bhandle\s*\.\s*close\s*\(\s*\)\s*\.\s*await", body[offset:]):
+                errors.append(f"{relative}:{owner[0]}: missing handle.close().await before guard release")
         for match in re.finditer(regex, code):
             owners = [(name, start, end) for name, start, end in spans if start < match.start() < end]
             owner = min(owners, key=lambda x: x[2]-x[1]) if owners else ("<outside function>",0,len(code))
@@ -144,6 +246,19 @@ def check_tree(root: Path) -> list[str]:
             counts[key] += 1
             body = code[owner[1]:owner[2]]
             offset = match.start() - owner[1]
+            if relative == "apps/rsia-bench/src/capacity.rs":
+                uncommented = strip_comments(text_of(root / relative))
+                normalized_code = re.sub(r"\s+", "", code)
+                normalized_body = re.sub(r"\s+", "", body)
+                normalized_raw_body = re.sub(r"\s+", "", uncommented[owner[1]:owner[2]])
+                temporary_code = 'letdirectory=tempfile::tempdir().map_err(failed)?;letstore=Store::open(&directory.path().join()).await?;'
+                temporary_raw = 'letdirectory=tempfile::tempdir().map_err(failed)?;letstore=Store::open(&directory.path().join("rsia.sqlite3")).await?;'
+                if (
+                    "asyncfnfresh_store()->" not in normalized_code
+                    or temporary_code not in normalized_body
+                    or temporary_raw not in normalized_raw_body
+                ):
+                    errors.append(f"{relative}:{owner[0]}: benchmark may open only its own temporary database")
             if relative.endswith("formal_local_host.rs"):
                 gate = re.search(r"\bmount_gate\s*\(", body)
                 if gate is None or gate.start() >= offset:
@@ -226,6 +341,12 @@ def check_tree(root: Path) -> list[str]:
         body = re.sub(r"\s+", "", open_bodies[0])
         if ".connect_lazy_with(opts)" not in body or closing not in body:
             errors.append("Store::open must await pool close on connection or migration error")
+    if len(non_mig_defs) != 1 or (non_mig_defs[0][0], non_mig_defs[0][1]) not in NON_MIGRATING_OPENERS:
+        errors.append("storage must have one reviewed open_upgrade_database implementation")
+    else:
+        nm_body = re.sub(r"\s+", "", non_mig_defs[0][2])
+        if ".create_if_missing(false)" not in nm_body or ".read_only(true)" not in nm_body or "migrate!" in nm_body:
+            errors.append("open_upgrade_database must be read-only, non-creating, and non-migrating")
     return errors
 
 
@@ -236,7 +357,7 @@ def main() -> int:
     errors = check_tree(args.repo_root)
     for error in errors: print(error)
     if errors: return 1
-    print("PRODUCTION_STORE_OPEN_OK sites=3 shared_lock=true")
+    print(f"PRODUCTION_STORE_OPEN_OK sites={len(SITES)} shared_lock=true")
     return 0
 
 if __name__ == "__main__": raise SystemExit(main())

@@ -248,6 +248,7 @@ async fn assert_object_schema_and_constraints(connection: &mut SqliteConnection)
     assert_eq!(
         added.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(),
         [
+            "objects_capacity_archive",
             "objects_capacity_event",
             "objects_capacity_run",
             "objects_capacity_skill",
@@ -318,6 +319,7 @@ async fn seed_historical_facts(connection: &mut SqliteConnection) {
         INSERT INTO audit(seq,namespace,payload,previous_hash,digest) VALUES(27,'legacy-a',' { "event" : "old" , "timestamp" : 1 } ','previous','digest');
         INSERT INTO dependencies VALUES('legacy-a','artifact','last','run','shared');
         INSERT INTO revoke_watermark VALUES('legacy-a',9,'watermark');
+        INSERT INTO revoke_watermark VALUES('legacy-b',0,'0000000000000000000000000000000000000000000000000000000000000000');
         INSERT INTO replay_worlds VALUES('legacy-a','world',1,' { "sealed" : true } ');
         INSERT INTO skill_fts(namespace,candidate_id,tokens) VALUES('legacy-a','shared','old tokens');
         INSERT INTO root_budgets(billing_scope,root_budget_id,authorizing_namespace,currency,pricing_version,payment_subject,authorization_receipt_digest,per_call_cap_micros,total_limit_micros,spent_micros,reserved_micros,created_at)
@@ -497,8 +499,8 @@ async fn historical_sqlx_ledger_upgrades_without_changing_rows_order_or_other_fa
         .cloned()
         .collect();
     assert_eq!(historical_indexes, before.object_indexes);
-    // 0009 adds exactly its six indexes on `objects`, and its new tables are empty.
-    assert_eq!(after.object_indexes.len(), historical_indexes.len() + 6);
+    // 0009 adds exactly its seven indexes on `objects`, and its new tables are empty.
+    assert_eq!(after.object_indexes.len(), historical_indexes.len() + 7);
     let memory_rows: Vec<_> = after
         .unrelated_rows
         .iter()

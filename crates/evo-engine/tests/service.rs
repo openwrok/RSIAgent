@@ -560,6 +560,12 @@ fn seed_run(id: &str) -> Run {
         status: "prepared".into(),
         source: "trusted_host_snapshot".into(),
         created_at: 1,
+        host_class: None,
+        ingress: None,
+        host_registration: None,
+        session_id: None,
+        host_model: None,
+        eval_arm_sha256: None,
     }
 }
 
