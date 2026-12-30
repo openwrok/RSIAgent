@@ -39,6 +39,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -1907,10 +1908,28 @@ class TwoArmRunner:
                         f"{overlap}; resume is not enabled"
                     )
 
+    def _parse_test_command_argv(
+        self, subtask_id: str, test_command: str | Sequence[str]
+    ) -> list[str]:
+        if isinstance(test_command, str):
+            try:
+                argv = shlex.split(test_command)
+            except ValueError as exc:
+                raise PreDispatchCheckError(
+                    f"subtask {subtask_id!r} has invalid test_command syntax: {exc}"
+                ) from exc
+        else:
+            argv = list(test_command)
+        if not argv or not all(type(arg) is str and bool(arg) and "\x00" not in arg for arg in argv):
+            raise PreDispatchCheckError(
+                f"subtask {subtask_id!r} test_command must be a non-empty sequence of non-empty strings"
+            )
+        return argv
+
     def _verify_hidden_paths_disjoint_from_mounts(
         self, plan: Sequence[ArmRunSpec]
     ) -> None:
-        """Refuse run_all if any hidden test or expected answer overlaps any sandbox mount source."""
+        """Preflight grader test_command[0] availability/mounts and refuse hidden-path mount overlaps."""
         mount_sources: list[tuple[str, Path]] = [
             ("eval_root", self.eval_root),
             ("shared_host_config_dir", self.shared_host_config_dir),
@@ -1922,8 +1941,54 @@ class TwoArmRunner:
         ]
         if self.bwrap_executor_argv is not None:
             mount_sources.append(("bwrap_executor_argv[0]", Path(self.bwrap_executor_argv[0])))
+
+        seen_cmd0s: set[str] = set()
         for spec_idx, spec in enumerate(plan):
             mount_sources.append((f"plan[{spec_idx}].repo_source", Path(spec.repo_source)))
+            for subtask in spec.subtasks:
+                if subtask.test_command is None:
+                    continue
+                cmd_argv = self._parse_test_command_argv(
+                    subtask.subtask_id, subtask.test_command
+                )
+                cmd0 = cmd_argv[0]
+                if cmd0 in seen_cmd0s:
+                    continue
+                seen_cmd0s.add(cmd0)
+                if grader_mod._is_in_tree_relative_command(cmd0):
+                    # In-tree relative script belongs to submission or hidden tests inside /workspace.
+                    continue
+                if os.path.isabs(cmd0):
+                    resolved_cmd0 = bwrap_mod.resolve_sandbox_executable(cmd0)
+                    if not os.path.isfile(resolved_cmd0):
+                        raise PreDispatchCheckError(
+                            f"subtask {subtask.subtask_id!r} test_command[0] does not exist on host: "
+                            f"{cmd0!r} (resolved={resolved_cmd0!r})"
+                        )
+                    for m_label, mp in bwrap_mod.collect_sandbox_ro_mount_sources(
+                        self.bwrap_extra_ro_paths,
+                        python_executable=None,
+                        command_argv=[cmd0],
+                    ):
+                        mount_sources.append((f"test_command({cmd0}):{m_label}", mp))
+                elif "/" not in cmd0 and cmd0 not in (".", ".."):
+                    found_bare = shutil.which(cmd0, path=bwrap_mod.DEFAULT_PATH_ENV)
+                    if found_bare is None:
+                        raise PreDispatchCheckError(
+                            f"subtask {subtask.subtask_id!r} bare test_command[0] {cmd0!r} not found "
+                            f"in sandbox PATH ({bwrap_mod.DEFAULT_PATH_ENV})"
+                        )
+                    for m_label, mp in bwrap_mod.collect_sandbox_ro_mount_sources(
+                        self.bwrap_extra_ro_paths,
+                        python_executable=None,
+                        command_argv=[cmd0],
+                    ):
+                        mount_sources.append((f"test_command({cmd0}):{m_label}", mp))
+                else:
+                    raise PreDispatchCheckError(
+                        f"subtask {subtask.subtask_id!r} test_command[0] is not a valid absolute, "
+                        f"bare, or in-tree relative command: {cmd0!r}"
+                    )
 
         for spec in plan:
             for subtask in spec.subtasks:
