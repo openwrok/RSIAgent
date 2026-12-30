@@ -851,8 +851,10 @@ async fn phase_two_names_are_refused_over_http_without_writing() {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{}", op.name);
             let code = if op.plane == Plane::Dispatch {
                 wired_plane += 1;
+                // A wired command refuses the empty body at its own parser.
                 match op.name {
-                    "development.edit_template.register"
+                    "service.routing.bind"
+                    | "development.edit_template.register"
                     | "development.improver_patch.register"
                     | "optimization.source_selection.grant" => "invalid_input",
                     _ => "management_operation_not_wired",

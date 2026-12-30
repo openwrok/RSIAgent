@@ -650,6 +650,8 @@ pub(super) async fn management_control_in_session(
         manifest: record.manifest()?,
         id: record.id,
         namespace: record.namespace,
+        executor_actor: record.executor_actor,
+        grader_actor: record.grader_actor,
         proposer_actor: record.proposer_actor,
         billing_scope: record.billing_scope,
         root_budget_id: record.root_budget_id,

@@ -11969,6 +11969,31 @@ print(json.dumps(result,sort_keys=True))
         }
         store.close().await;
     }
+
+    #[test]
+    fn protected_diagnostic_codes_preserve_evaluator_selection_and_zero_skill_codes() {
+        let mut job = ag129_unit_job(ManagementJobState::Blocked);
+        push_diagnostic(&mut job, "development_runner_identity_only", 1);
+        push_diagnostic(&mut job, ZERO_SKILL_MISSING_CODE, 2);
+        for index in 0..DIAGNOSTIC_LIMIT {
+            push_diagnostic(
+                &mut job,
+                &format!("non_protected_probe_{index}"),
+                3 + index as i64,
+            );
+        }
+        assert_eq!(job.diagnostics.len(), DIAGNOSTIC_LIMIT);
+        assert!(
+            job.diagnostics
+                .iter()
+                .any(|entry| entry.code == "development_runner_identity_only")
+        );
+        assert!(
+            job.diagnostics
+                .iter()
+                .any(|entry| entry.code == ZERO_SKILL_MISSING_CODE)
+        );
+    }
 }
 
 #[cfg(test)]
