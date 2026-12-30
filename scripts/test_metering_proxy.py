@@ -3255,6 +3255,96 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
             self.assertEqual(errs8, [])
             self.assertEqual(unreg_8, 1)
 
+        # 4) unregister_proxy runs BEFORE clearing _registered_with_gate:
+        #    if unregister_proxy is interrupted on first close(), the listening socket is already
+        #    closed AND a subsequent close() retries unregister_proxy.
+        unreg_retry = 0
+
+        class _FlakyUnregGate:
+            budget_line = "B-01"
+
+            def register_proxy(self, _pid: str) -> None:
+                return None
+
+            def unregister_proxy(self, _pid: str) -> None:
+                nonlocal unreg_retry
+                unreg_retry += 1
+                if unreg_retry == 1:
+                    raise KeyboardInterrupt("simulated interrupt during unregister_proxy")
+
+            def before_forward(self, ctx: Any) -> Any:
+                return self.mp_ref.PreForwardDecision(allowed=True, token="tok")
+
+            def after_settle(self, ctx: Any, token: str, **kwargs: Any) -> None:
+                return None
+
+        g_ur = _FlakyUnregGate()
+        g_ur.mp_ref = self.mp  # type: ignore[attr-defined]
+        p_ur = self._start_h_proxy(up, gate=g_ur)
+        port_ur = p_ur.port
+        with self.assertRaises(KeyboardInterrupt):
+            p_ur.close()
+        self.assertEqual(unreg_retry, 1)
+        self.assertIsNone(p_ur._server)
+        self.assertTrue(p_ur._registered_with_gate)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port_ur), timeout=1.0).close()
+
+        # Retry close() must call unregister_proxy again and then clear _registered_with_gate.
+        p_ur.close()
+        self.assertEqual(unreg_retry, 2)
+        self.assertFalse(p_ur._registered_with_gate)
+        # Third close() must not unregister again.
+        p_ur.close()
+        self.assertEqual(unreg_retry, 2)
+
+        # 5) _thread.join() runs BEFORE clearing _thread:
+        #    if join() is interrupted on first close(), _thread remains set and unregister_proxy
+        #    has not run yet; a subsequent close() retries join(), clears _thread, and unregisters once.
+        unreg_join = 0
+
+        class _JoinGate:
+            budget_line = "B-01"
+
+            def register_proxy(self, _pid: str) -> None:
+                return None
+
+            def unregister_proxy(self, _pid: str) -> None:
+                nonlocal unreg_join
+                unreg_join += 1
+
+            def before_forward(self, ctx: Any) -> Any:
+                return self.mp_ref.PreForwardDecision(allowed=True, token="tok")
+
+            def after_settle(self, ctx: Any, token: str, **kwargs: Any) -> None:
+                return None
+
+        g_jn = _JoinGate()
+        g_jn.mp_ref = self.mp  # type: ignore[attr-defined]
+        p_jn = self._start_h_proxy(up, gate=g_jn)
+        assert p_jn._thread is not None
+        real_join = p_jn._thread.join
+        join_calls = 0
+
+        def _flaky_join(timeout: float | None = None) -> None:
+            nonlocal join_calls
+            join_calls += 1
+            if join_calls == 1:
+                raise KeyboardInterrupt("simulated interrupt during thread.join")
+            real_join(timeout=timeout)
+
+        p_jn._thread.join = _flaky_join  # type: ignore[method-assign]
+        with self.assertRaises(KeyboardInterrupt):
+            p_jn.close()
+        self.assertEqual(join_calls, 1)
+        self.assertIsNotNone(p_jn._thread)
+        self.assertEqual(unreg_join, 0)
+
+        p_jn.close()
+        self.assertEqual(join_calls, 2)
+        self.assertIsNone(p_jn._thread)
+        self.assertEqual(unreg_join, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

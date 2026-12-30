@@ -709,12 +709,16 @@ def _truncate_regular_fsync(path: Path, new_size: int) -> None:
 
 LEGACY_LEDGER_MESSAGE = (
     "ledger written by an older version without WAL limit_sha256 "
-    "(not corrupted; no in-place migration is provided; "
-    "start under a new registration directory)"
+    "(not corrupted; no in-place migration is provided; this version cannot open it; "
+    "spend recorded in it still counts against its authorization)"
 )
 
 
-class _LegacyWalFormatError(ValueError):
+def _legacy_ledger_error_message(config: HardStopConfig) -> str:
+    return f"{LEGACY_LEDGER_MESSAGE}; {_manual_remediation_hint(config)}"
+
+
+class _MissingLimitDigestError(ValueError):
     """Internal marker raised when a valid WAL header/open_seq entry lacks limit_sha256."""
 
 
@@ -733,7 +737,7 @@ def _validate_wal_entry(obj: Any) -> None:
         if not _is_pos_int(obj.get("authorization_seq")):
             raise ValueError("invalid authorization_seq in WAL header")
         if "limit_sha256" not in obj:
-            raise _LegacyWalFormatError(LEGACY_LEDGER_MESSAGE)
+            raise _MissingLimitDigestError("missing limit_sha256 in WAL header")
         if type(obj["limit_sha256"]) is not str or _HEX64_RE.fullmatch(obj["limit_sha256"]) is None:
             raise ValueError("invalid limit_sha256 in WAL header")
         return
@@ -746,7 +750,7 @@ def _validate_wal_entry(obj: Any) -> None:
         if not _is_pos_int(obj.get("authorization_seq")):
             raise ValueError("invalid authorization_seq in WAL open_seq")
         if "limit_sha256" not in obj:
-            raise _LegacyWalFormatError(LEGACY_LEDGER_MESSAGE)
+            raise _MissingLimitDigestError("missing limit_sha256 in WAL open_seq")
         if type(obj["limit_sha256"]) is not str or _HEX64_RE.fullmatch(obj["limit_sha256"]) is None:
             raise ValueError("invalid limit_sha256 in WAL open_seq")
         return
@@ -864,8 +868,6 @@ def _inspect_jsonl_tail(
     for idx, raw_line in enumerate(raw_lines[:-1], 1):
         try:
             valid_rows.append(_parse_single_jsonl_line(raw_line, validator))
-        except _LegacyWalFormatError as exc:
-            raise LedgerDamagedError(f"{path.name}:{idx}: {exc}") from exc
         except (UnicodeDecodeError, ValueError) as exc:
             raise LedgerDamagedError(f"{path.name}:{idx}: mid-file corruption: {exc}") from exc
 
@@ -873,16 +875,6 @@ def _inspect_jsonl_tail(
     prefix_len = sum(len(line) + 1 for line in raw_lines[:-1])
     try:
         last_obj = _parse_single_jsonl_line(last_line, validator)
-    except _LegacyWalFormatError as exc:
-        if has_trailing_nl:
-            raise LedgerDamagedError(f"{path.name}:{len(raw_lines)}: {exc}") from exc
-        return _TailInspection(
-            rows=valid_rows,
-            tail_state="unparseable",
-            last_parsed=None,
-            prefix_len=prefix_len,
-            raw=raw,
-        )
     except (UnicodeDecodeError, ValueError):
         return _TailInspection(
             rows=valid_rows,
@@ -892,6 +884,103 @@ def _inspect_jsonl_tail(
             raw=raw,
         )
 
+    if has_trailing_nl:
+        valid_rows.append(last_obj)
+        return _TailInspection(
+            rows=valid_rows,
+            tail_state="clean",
+            last_parsed=None,
+            prefix_len=len(raw),
+            raw=raw,
+        )
+    return _TailInspection(
+        rows=valid_rows,
+        tail_state="complete_no_nl",
+        last_parsed=last_obj,
+        prefix_len=prefix_len,
+        raw=raw,
+    )
+
+
+def _inspect_wal_tail(path: Path, *, config: HardStopConfig) -> _TailInspection:
+    """Read-only whole-file WAL inspection; reports older-version ONLY when every header/open_seq lacks limit_sha256."""
+    try:
+        raw = _read_regular_bytes(path)
+    except OSError as exc:
+        raise LedgerDamagedError(f"cannot read {path.name}: {exc}") from exc
+    if not raw:
+        return _TailInspection(rows=[], tail_state="clean", last_parsed=None, prefix_len=0, raw=raw)
+
+    has_trailing_nl = raw.endswith(b"\n")
+    raw_lines = raw.split(b"\n")[:-1] if has_trailing_nl else raw.split(b"\n")
+
+    valid_rows: list[dict[str, Any]] = []
+    with_digest_count = 0
+    missing_digest_lines: list[tuple[int, str]] = []
+    mid_corrupt_lines: list[tuple[int, str]] = []
+
+    for idx, raw_line in enumerate(raw_lines[:-1], 1):
+        try:
+            obj = _parse_single_jsonl_line(raw_line, _validate_wal_entry)
+        except _MissingLimitDigestError as exc:
+            missing_digest_lines.append((idx, str(exc)))
+        except (UnicodeDecodeError, ValueError) as exc:
+            mid_corrupt_lines.append((idx, str(exc)))
+        else:
+            if obj.get("op") in ("header", "open_seq"):
+                with_digest_count += 1
+            valid_rows.append(obj)
+
+    last_line = raw_lines[-1]
+    last_idx = len(raw_lines)
+    prefix_len = sum(len(line) + 1 for line in raw_lines[:-1])
+    last_obj: dict[str, Any] | None = None
+    last_error: str | None = None
+    try:
+        last_obj = _parse_single_jsonl_line(last_line, _validate_wal_entry)
+    except _MissingLimitDigestError as exc:
+        if has_trailing_nl:
+            missing_digest_lines.append((last_idx, str(exc)))
+        else:
+            last_error = str(exc)
+    except (UnicodeDecodeError, ValueError) as exc:
+        last_error = str(exc)
+    else:
+        if last_obj.get("op") in ("header", "open_seq"):
+            with_digest_count += 1
+
+    if mid_corrupt_lines:
+        idx, detail = mid_corrupt_lines[0]
+        raise LedgerDamagedError(f"{path.name}:{idx}: mid-file corruption: {detail}")
+
+    if missing_digest_lines:
+        if last_error is not None:
+            if has_trailing_nl:
+                raise LedgerDamagedError(f"{path.name}:{last_idx}: {last_error}")
+            idx, detail = missing_digest_lines[0]
+            raise LedgerDamagedError(
+                f"{path.name}:{idx}: corrupted WAL: {detail} (file also has trailing corruption)"
+            )
+        if with_digest_count == 0:
+            raise LedgerDamagedError(f"{path.name}: {_legacy_ledger_error_message(config)}")
+        idx, detail = missing_digest_lines[0]
+        raise LedgerDamagedError(
+            f"{path.name}:{idx}: corrupted WAL: {detail} "
+            "(mixed with entries that include limit_sha256)"
+        )
+
+    if last_error is not None:
+        if has_trailing_nl and "limit_sha256" in last_error:
+            raise LedgerDamagedError(f"{path.name}:{last_idx}: {last_error}")
+        return _TailInspection(
+            rows=valid_rows,
+            tail_state="unparseable",
+            last_parsed=None,
+            prefix_len=prefix_len,
+            raw=raw,
+        )
+
+    assert last_obj is not None
     if has_trailing_nl:
         valid_rows.append(last_obj)
         return _TailInspection(
@@ -946,34 +1035,65 @@ def load_dispatch_rows(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _detect_legacy_wal_without_limit_digest(path: Path) -> str | None:
-    """Read-only check returning LEGACY_LEDGER_MESSAGE when a regular WAL has a pre-digest header/open_seq."""
+def _detect_legacy_wal_without_limit_digest(
+    path: Path, *, config: HardStopConfig
+) -> str | None:
+    """Read-only whole-file check returning older-version message ONLY when every header/open_seq lacks limit_sha256."""
     if not path.exists() or path.is_symlink() or not path.is_file():
         return None
     try:
         raw = _read_regular_bytes(path)
     except (OSError, LedgerDamagedError):
         return None
-    if not raw:
+    if not raw or not raw.endswith(b"\n"):
         return None
     raw_lines = raw.split(b"\n")[:-1]
-    for idx, raw_line in enumerate(raw_lines, 1):
+    with_digest_count = 0
+    missing_digest_count = 0
+    for raw_line in raw_lines:
         try:
-            _parse_single_jsonl_line(raw_line, _validate_wal_entry)
-        except _LegacyWalFormatError as exc:
-            return f"{path.name}:{idx}: {exc}"
+            obj = _parse_single_jsonl_line(raw_line, _validate_wal_entry)
+        except _MissingLimitDigestError:
+            missing_digest_count += 1
         except (UnicodeDecodeError, ValueError):
-            continue
+            return None
+        else:
+            if obj.get("op") in ("header", "open_seq"):
+                with_digest_count += 1
+    if missing_digest_count > 0 and with_digest_count == 0:
+        return f"{path.name}: {_legacy_ledger_error_message(config)}"
     return None
 
 
-def _load_wal_strict(path: Path) -> list[dict[str, Any]]:
+def _load_wal_strict(
+    path: Path, *, config: HardStopConfig | None = None
+) -> list[dict[str, Any]]:
     rows = _load_jsonl_strict(path)
+    with_digest_count = 0
+    missing_digest_lines: list[tuple[int, str]] = []
     for idx, entry in enumerate(rows, 1):
         try:
             _validate_wal_entry(entry)
+        except _MissingLimitDigestError as exc:
+            missing_digest_lines.append((idx, str(exc)))
         except ValueError as exc:
             raise LedgerDamagedError(f"{path.name}:{idx}: {exc}") from exc
+        else:
+            if entry.get("op") in ("header", "open_seq"):
+                with_digest_count += 1
+    if missing_digest_lines:
+        if with_digest_count == 0:
+            msg = (
+                _legacy_ledger_error_message(config)
+                if config is not None
+                else LEGACY_LEDGER_MESSAGE
+            )
+            raise LedgerDamagedError(f"{path.name}: {msg}")
+        idx, detail = missing_digest_lines[0]
+        raise LedgerDamagedError(
+            f"{path.name}:{idx}: corrupted WAL: {detail} "
+            "(mixed with entries that include limit_sha256)"
+        )
     return rows
 
 
@@ -1704,8 +1824,8 @@ class HardStopDispatchLedger:
                 if raw_i.endswith(b"\n"):
                     try:
                         hdr = _parse_single_jsonl_line(non_empty[0], _validate_wal_entry)
-                    except _LegacyWalFormatError as exc:
-                        return False, str(exc), None
+                    except _MissingLimitDigestError:
+                        return False, _legacy_ledger_error_message(config), None
                     except (UnicodeDecodeError, ValueError) as exc:
                         return False, f"inflight.jsonl header invalid: {exc}", None
                     if (
@@ -1903,7 +2023,9 @@ class HardStopDispatchLedger:
                     "initialize_new refused: interrupted zero-spend initialization detected "
                     f"({why}); call HardStopDispatchLedger.resume_interrupted_init(config) to complete initialization"
                 )
-            legacy_msg = _detect_legacy_wal_without_limit_digest(config.inflight_log_path)
+            legacy_msg = _detect_legacy_wal_without_limit_digest(
+                config.inflight_log_path, config=config
+            )
             if legacy_msg is not None:
                 raise LedgerStateError(f"initialize_new refused: {legacy_msg}")
             raise LedgerStateError(
@@ -1998,7 +2120,9 @@ class HardStopDispatchLedger:
         # Validate zero-spend provability before creating a missing lock file (preserves disk bytes on refusal!).
         pre_provable, pre_why, _ = cls._can_prove_interrupted_zero_spend_init(config)
         if not pre_provable:
-            legacy_msg = _detect_legacy_wal_without_limit_digest(config.inflight_log_path)
+            legacy_msg = _detect_legacy_wal_without_limit_digest(
+                config.inflight_log_path, config=config
+            )
             if legacy_msg is not None:
                 raise LedgerDamagedError(f"resume_interrupted_init refused: {legacy_msg}")
             raise LedgerDamagedError(
@@ -2465,7 +2589,7 @@ class HardStopDispatchLedger:
             # Strict read ONLY — never modify or repair prior authorization files!
             try:
                 rows = load_dispatch_rows(d_file)
-                wal_entries = _load_wal_strict(i_file)
+                wal_entries = _load_wal_strict(i_file, config=self.config)
             except LedgerDamagedError as exc:
                 self._fail_damaged_locked(str(exc))
 
@@ -2598,6 +2722,11 @@ class HardStopDispatchLedger:
                         "recover refused: interrupted zero-spend initialization detected "
                         f"({why}); call HardStopDispatchLedger.resume_interrupted_init(config)"
                     )
+                legacy_msg = _detect_legacy_wal_without_limit_digest(
+                    self.config.inflight_log_path, config=self.config
+                )
+                if legacy_msg is not None:
+                    self._fail_damaged_locked(legacy_msg)
                 self._fail_damaged_locked(
                     f"init sentinel present but zero prior spend cannot be proven ({why}); "
                     f"manual remediation required: {_manual_remediation_hint(self.config)}"
@@ -2621,7 +2750,7 @@ class HardStopDispatchLedger:
             # PHASE 1: Read-only inspection (ZERO disk writes until every precondition succeeds!).
             try:
                 d_insp = _inspect_jsonl_tail(d_path, validator=validate_dispatch_row)
-                i_insp = _inspect_jsonl_tail(i_path, validator=_validate_wal_entry)
+                i_insp = _inspect_wal_tail(i_path, config=self.config)
             except LedgerDamagedError as exc:
                 self._fail_damaged_locked(str(exc))
 
@@ -2673,6 +2802,11 @@ class HardStopDispatchLedger:
                     )
                 if i_insp.tail_state != "clean":
                     expected_open_seq_body = self._wal_open_seq_line_bytes(expected_limit_sha)[:-1]
+                    head = b'{"authorization_seq":%d,' % self.config.authorization_seq
+                    if not expected_open_seq_body.startswith(head):
+                        raise AssertionError(
+                            "expected_open_seq_body must start with authorization_seq head prefix"
+                        )
                     tail_bytes = i_insp.raw[i_insp.prefix_len :]
                     if (
                         i_insp.raw.endswith(b"\n")
@@ -2682,6 +2816,12 @@ class HardStopDispatchLedger:
                         self._fail_damaged_locked(
                             "prior authorization inflight.jsonl has a non-open_seq torn tail; "
                             "refusing to repair prior authorization during handoff"
+                        )
+                    if not tail_bytes.startswith(head):
+                        self._fail_damaged_locked(
+                            "prior authorization inflight.jsonl torn tail is too short to identify "
+                            "its writer; verify prior spend against provider usage before remediation: "
+                            f"{_manual_remediation_hint(self.config)}"
                         )
 
             # Every existing dispatch row MUST be backed by its WAL entry.
