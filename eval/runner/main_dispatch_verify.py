@@ -93,6 +93,20 @@ dispatch_ledger = _load_sibling("rsia_dispatch_ledger", "dispatch_ledger.py")
 metering_proxy = _load_sibling("rsia_metering_proxy", "metering_proxy.py")
 
 
+def _active_metering_proxy() -> Any:
+    """Return the active sibling metering_proxy module if reloaded in sys.modules."""
+    candidate = sys.modules.get("rsia_metering_proxy")
+    if candidate is not None and candidate is not metering_proxy:
+        cand_file = getattr(candidate, "__file__", None)
+        if cand_file:
+            try:
+                if Path(cand_file).resolve() == (Path(__file__).resolve().parent / "metering_proxy.py").resolve():
+                    return candidate
+            except OSError:
+                pass
+    return metering_proxy
+
+
 def _dispatch_ledger_classes(attr_name: str) -> tuple[type, ...]:
     """Return all loaded classes named attr_name from sibling dispatch_ledger.py."""
     target = (Path(__file__).resolve().parent / "dispatch_ledger.py").resolve()
@@ -1044,7 +1058,7 @@ class GuardedDispatchGate:
         with self._guard_lock:
             if not self._verified:
                 if self._refusal_error is not None:
-                    return metering_proxy.PreForwardDecision(
+                    return _active_metering_proxy().PreForwardDecision(
                         allowed=False,
                         http_status=self._refusal_status,
                         reason=self._refusal_reason,
@@ -1070,7 +1084,7 @@ class GuardedDispatchGate:
                     self._refusal_error = exc
                     self._refusal_reason = "main_dispatch_unreadable"
                     self._refusal_status = 403
-                    return metering_proxy.PreForwardDecision(
+                    return _active_metering_proxy().PreForwardDecision(
                         allowed=False,
                         http_status=403,
                         reason=self._refusal_reason,
@@ -1079,7 +1093,7 @@ class GuardedDispatchGate:
                     self._refusal_error = exc
                     self._refusal_reason = "main_dispatch_mismatch"
                     self._refusal_status = 403
-                    return metering_proxy.PreForwardDecision(
+                    return _active_metering_proxy().PreForwardDecision(
                         allowed=False,
                         http_status=403,
                         reason=self._refusal_reason,
@@ -1088,7 +1102,7 @@ class GuardedDispatchGate:
                     self._refusal_error = exc
                     self._refusal_reason = "main_dispatch_verify_error"
                     self._refusal_status = 503
-                    return metering_proxy.PreForwardDecision(
+                    return _active_metering_proxy().PreForwardDecision(
                         allowed=False,
                         http_status=503,
                         reason=self._refusal_reason,

@@ -1511,6 +1511,24 @@ def _is_loopback_ip_literal(host: str) -> bool:
         return False
 
 
+def _pre_forward_decision_classes() -> tuple[type, ...]:
+    """Return all loaded PreForwardDecision classes originating from this metering_proxy.py."""
+    target = Path(__file__).resolve()
+    classes: list[type] = [PreForwardDecision]
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == target:
+                cls = getattr(mod, "PreForwardDecision", None)
+                if isinstance(cls, type) and cls not in classes:
+                    classes.append(cls)
+        except OSError:
+            continue
+    return tuple(classes)
+
+
 def _guarded_dispatch_gate_classes() -> tuple[type, ...]:
     """Return all loaded GuardedDispatchGate classes originating from sibling main_dispatch_verify.py."""
     target = (Path(__file__).resolve().parent / "main_dispatch_verify.py").resolve()
@@ -2451,7 +2469,7 @@ class MeteringProxyServer:
                     close_conn=True,
                 )
                 return
-            if not isinstance(gate_decision, PreForwardDecision):
+            if not isinstance(gate_decision, _pre_forward_decision_classes()):
                 with self._lock:
                     arm = self._get_or_create_arm_locked(arm_run_id)
                     arm.escalations.append(
