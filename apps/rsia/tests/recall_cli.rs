@@ -79,6 +79,45 @@ fn recall_cli_dispatches_before_clap_and_never_exits_with_code_2() {
         );
     }
 
+    // Invalid generic stdin must return exit 1 (never 2) with empty stdout even when
+    // `governance/memory-tripwire.toml` is absent (plan2:D-121, plan2:RV-72).
+    {
+        use std::io::Write;
+        let mut child_bad = Command::new(rsia_bin())
+            .current_dir(std::env::temp_dir())
+            .args([
+                "recall",
+                "--endpoint",
+                "http://127.0.0.1:1",
+                "--token-file",
+                "/tmp/nonexistent-recall-tok",
+                "--tool",
+                "generic",
+                "--part",
+                "all",
+                "--state-dir",
+                "/tmp/nonexistent-recall-state",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rsia recall invalid generic");
+        child_bad
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"schema":"rsia.hook_input.v1","unexpected_key":1}"#)
+            .unwrap();
+        let out_bad = child_bad.wait_with_output().unwrap();
+        assert_eq!(out_bad.status.code(), Some(1));
+        assert!(out_bad.stdout.is_empty());
+        let stderr_bad = String::from_utf8_lossy(&out_bad.stderr);
+        let parsed: serde_json::Value = serde_json::from_str(stderr_bad.trim())
+            .unwrap_or_else(|e| panic!("expected JSON stderr, got {stderr_bad:?}: {e}"));
+        assert_eq!(parsed["status"], "failed");
+    }
+
     // Valid generic input with absent default governance/memory-tripwire.toml fails closed with exit 0
     // and empty stdout (never transmit unredacted goal).
     let valid_hook_input = format!(

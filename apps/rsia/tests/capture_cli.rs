@@ -23,7 +23,15 @@ fn run_rsia_capture(
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn rsia capture");
-    child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(err) = stdin.write_all(stdin_bytes)
+    {
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "unexpected stdin write error: {err}"
+        );
+    }
     let out = child.wait_with_output().expect("wait rsia capture");
     (
         out.status.code().unwrap_or(-1),
@@ -92,6 +100,27 @@ fn capture_cli_dispatches_before_clap_never_exits_2_and_fails_closed_without_tri
     let (code, stdout, _) = run_rsia_capture(&["--totally-unknown-flag"], b"{}", &work);
     assert_eq!(code, 1);
     assert!(stdout.is_empty());
+
+    // Invalid generic stdin must return exit 1 (never 2) with empty stdout and JSON status line
+    // even when `governance/memory-tripwire.toml` is absent (plan2:D-121, plan2:RV-72).
+    let (code, stdout, stderr) = run_rsia_capture(
+        &[
+            "--tool",
+            "generic",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ],
+        br#"{"schema":"rsia.hook_event.v1","unexpected_key":true}"#,
+        &work,
+    );
+    assert_eq!(
+        code, 1,
+        "invalid generic hook event must exit 1; stderr={stderr}"
+    );
+    assert!(stdout.is_empty());
+    let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|e| panic!("expected JSON stderr, got {stderr:?}: {e}"));
+    assert_eq!(parsed["status"], "failed");
 
     // Valid args with missing `governance/memory-tripwire.toml` -> fail closed with exit 0!
     let (code, stdout, stderr) = run_rsia_capture(

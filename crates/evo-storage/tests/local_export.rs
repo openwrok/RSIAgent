@@ -1203,6 +1203,7 @@ async fn seed_running_job(
         generation,
         diagnostics: Vec::new(),
         created_at: evo_core::now().unwrap(),
+        finished_at: None,
         cancel_arrival: None,
         pending_terminal_state: None,
         optimization: None,
