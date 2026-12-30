@@ -3,6 +3,9 @@
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
+#[path = "support/model_answer.rs"]
+mod model_answer;
+
 use evo_core::capacity::{CapacityConflict, CapacityItem};
 use evo_core::contract::{
     CapabilityLevel, HostCapabilities, HostSurfaceClassificationV2, HostSurfaceRegistrationV2,
@@ -2771,7 +2774,7 @@ mod monitoring {
                     },
                 },
             };
-            let output = serde_json::to_string(&vec![suggestion]).unwrap();
+            let output = crate::model_answer::model_answer(&request, &[suggestion]);
             Ok(ModelResponse::Completed {
                 request_id: request.request_id,
                 response_id: format!("fixture-response-{id}"),

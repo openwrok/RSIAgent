@@ -150,6 +150,15 @@ impl HostService {
         let operation = config.operation(&request);
         // Held until this function returns on any path.
         let _inflight = self.begin_inflight_prepare()?;
+        let run_id = stable_id(
+            "run",
+            &[
+                caller.namespace(),
+                caller.actor(),
+                config.run_component(),
+                &request.request_key,
+            ],
+        );
         {
             let mut session = self.store.session().await?;
             if let Some(existing) = session
@@ -183,18 +192,10 @@ impl HostService {
             // refuse here, before the run snapshot is frozen, so a refused
             // prepare writes nothing at all.
             self.admit_new_run(&mut session).await?;
+            refuse_trusted_run_id(&mut session, caller, &run_id).await?;
             session.commit().await?;
         }
 
-        let run_id = stable_id(
-            "run",
-            &[
-                caller.namespace(),
-                caller.actor(),
-                config.run_component(),
-                &request.request_key,
-            ],
-        );
         let snapshot = match config.original {
             PrepareConfigOriginal::Complete(c) => {
                 ReleaseStore::prepare_complete_run(
@@ -305,6 +306,8 @@ impl HostService {
             // bound does not see them: re-admit in the session that inserts
             // the run, which is the authoritative count-then-insert.
             self.admit_new_run(&mut session).await?;
+            // Likewise: a trace may have been stored since the first check.
+            refuse_trusted_run_id(&mut session, caller, &run_id).await?;
             session
                 .put(
                     caller,
@@ -468,9 +471,9 @@ impl HostService {
         ensure_unique(&request.evidence_refs, "duplicate evidence reference")?;
         ensure_unique(&request.dependencies, "duplicate dependency")?;
         for evidence_id in &request.evidence_refs {
-            let feedback = session
-                .get::<FeedbackRecord>(caller, "feedback", evidence_id)
-                .await?;
+            let feedback =
+                live_record::<FeedbackRecord>(&mut session, caller, "feedback", evidence_id)
+                    .await?;
             let Some(feedback) = feedback else {
                 if request.kind == evo_core::ArtifactKind::Skill {
                     reject_tool_only_skill_evidence(
@@ -491,7 +494,10 @@ impl HostService {
             }
         }
         for dependency_id in &request.dependencies {
-            let dependency: Candidate = session.need(caller, "candidate", dependency_id).await?;
+            let dependency =
+                live_record::<Candidate>(&mut session, caller, "candidate", dependency_id)
+                    .await?
+                    .ok_or(Error::NotFound)?;
             caller.owns(&dependency.owner)?;
             if matches!(
                 dependency.state,
@@ -958,6 +964,27 @@ fn project_current_skill_material(
     }])
 }
 
+/// A feedback or candidate record to build on. The placeholder that a
+/// revocation cleanup left in its place is refused by name, to its owner only.
+async fn live_record<T: serde::de::DeserializeOwned>(
+    session: &mut Session,
+    caller: &Context,
+    kind: &str,
+    id: &str,
+) -> Result<Option<T>> {
+    let Some(row) = session.object_row(caller, kind, id).await? else {
+        return Ok(None);
+    };
+    let value: Value = serde_json::from_str(&row.body).map_err(|_| Error::Internal)?;
+    if value["schema_version"] == "rsia.redacted.v1" {
+        caller.owns(&row.owner)?;
+        return Err(Error::Conflict(format!("{kind} {id} was revoked")));
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(|_| Error::Internal)
+}
+
 async fn owned_value<T>(
     caller: &Context,
     session: &mut evo_storage::Session,
@@ -1021,6 +1048,25 @@ impl OwnedRecord for Improvement {
     fn owner(&self) -> &str {
         &self.owner
     }
+}
+
+/// A service run and a trusted run are both revocation sources, whose tombstone
+/// is keyed by id alone: never create the second one under an id (plan2:D-104).
+async fn refuse_trusted_run_id(session: &mut Session, caller: &Context, id: &str) -> Result<()> {
+    if session
+        .registered_revocable_source(
+            caller,
+            evo_core::evidence::RevocableSourceKind::TrustedRun,
+            id,
+        )
+        .await?
+    {
+        return Err(Error::Conflict(format!(
+            "service run {id} cannot be created: a run already has this id \
+             (a revocation tombstone is keyed by id)"
+        )));
+    }
+    Ok(())
 }
 
 fn stable_id(prefix: &str, parts: &[&str]) -> String {

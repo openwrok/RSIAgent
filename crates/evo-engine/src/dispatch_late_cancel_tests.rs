@@ -38,7 +38,7 @@ fn d(label: &str) -> String {
     hash(label.as_bytes())
 }
 
-mod compiler_fixture {
+pub(super) mod compiler_fixture {
     use crate::formal_authority::{
         CompilerInputRequest, EmptyRootAuthorization, FormalRegistry, FrozenCompilerProfile,
         HOST_SCHEMA, PROFILE_SCHEMA, PROVIDER_SCHEMA, ROOT_SCHEMA, RegisteredExternalProvider,
@@ -1442,12 +1442,16 @@ fn running_job(id: &str) -> ManagementJobV2 {
             code: "original-diagnostic".into(),
             observed_generation: 6,
             recorded_at: 2,
+            ledger: None,
         }],
         created_at: 1,
         cancel_arrival: None,
         pending_terminal_state: None,
         optimization: None,
         backup: None,
+        routing_policy_digest: None,
+        routing_model_digest: None,
+        development_control_id: None,
     }
 }
 

@@ -15,6 +15,9 @@
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
+#[path = "support/model_answer.rs"]
+mod model_answer;
+
 use async_trait::async_trait;
 use evo_core::contract::{HostCapabilities, ImproverPatch, Profile, SkillSnapshot};
 use evo_core::evidence::{
@@ -224,7 +227,7 @@ impl ModelPort for EditingFixtureModelPort {
                 },
             },
         };
-        let output = serde_json::to_string(&vec![suggestion]).unwrap();
+        let output = crate::model_answer::model_answer(&request, &[suggestion]);
         Ok(ModelResponse::Completed {
             request_id: request.request_id,
             response_id: format!("fixture-response-{id}"),
@@ -1003,7 +1006,7 @@ async fn legacy_step_prepared_cleanup_preserves_only_redacted_history() {
     )
     .await;
     assert!(
-        matches!(direct, Err(Error::Invalid(reason)) if reason == "only a strict E16 import_source artifact is a revocable source")
+        matches!(direct, Err(Error::Invalid(reason)) if reason == "only a strict E16 import_source artifact or a service run is a revocable source")
     );
 
     // Exercise cleanup through one of its original trusted-run dependencies.

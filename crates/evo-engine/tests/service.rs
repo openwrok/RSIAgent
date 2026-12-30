@@ -16,6 +16,7 @@ use evo_engine::release_store::{
 };
 use evo_engine::service::{CompleteHostPrepareConfig, HostPrepareConfig, HostService};
 use evo_storage::Store;
+use evo_storage::lifecycle::{CleanupState, LifecycleStore, TypedObjectRef};
 use serde_json::json;
 
 fn context(actor: &str, role: Role) -> Context {
@@ -775,4 +776,344 @@ async fn inflight_prepare_slots_refuse_the_sixth_prepare_and_release_on_every_pa
     assert_eq!(service.inflight_prepare(), MAX_PREPARE - 1);
     drop(guards);
     assert_eq!(service.inflight_prepare(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// One revocable source per id: a service run and a trusted run (plan2:A1-19)
+// ---------------------------------------------------------------------------
+
+fn trace_authority(id: &str) -> StoredTraceAuthority {
+    StoredTraceAuthority {
+        schema_version: "rsia.optimization.source.v1".into(),
+        record: StoredRunRecord {
+            id: id.into(),
+            body: id.as_bytes().to_vec(),
+            parent_family: "family-a".into(),
+            task_origin: TaskOrigin::TrustedRun,
+            execution_attestation: ExecutionAttestation::TrustedHost,
+            purpose: Purpose::Development,
+        },
+        trace: OptimizationTrace {
+            run_id: id.into(),
+            parent_family: "family-a".into(),
+            source_digest: hash(id.as_bytes()),
+            purpose: Purpose::Development,
+            outcome: TraceOutcome::Success,
+            diagnosis: None,
+            excerpt: id.into(),
+            seed: 1,
+        },
+        excerpt_start: 0,
+        excerpt_end: id.len(),
+    }
+}
+
+fn keyed_prepare(request_key: &str) -> Prepare {
+    Prepare {
+        request_key: request_key.into(),
+        goal: "task".into(),
+        capabilities: vec![],
+    }
+}
+
+/// Every row of every table.
+fn tables(dir: &std::path::Path) -> serde_json::Value {
+    let output = std::process::Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(
+            r#"
+import json,sqlite3,sys
+c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+out={}
+for (name,) in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+    out[name]=sorted(repr(r) for r in c.execute('SELECT * FROM "'+name+'"'))
+print(json.dumps(out))
+"#,
+        )
+        .arg(dir.join("service.sqlite3"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// The revocation status of the namespace still answers for another source.
+async fn assert_source_live(service: &HostService, id: &str) {
+    let mut session = service.store().session().await.unwrap();
+    assert!(
+        session
+            .revocation_sources_live(&context("admin", Role::Admin), &[("run".into(), id.into())])
+            .await
+            .unwrap()
+    );
+    session.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_trace_cannot_be_stored_under_the_id_of_a_service_run() {
+    let (dir, service, host, config) = setup().await;
+    let agent = context("agent-a", Role::Agent);
+    let prepared = service
+        .prepare_complete(&agent, keyed_prepare("run-first"), &config)
+        .await
+        .unwrap();
+    let id = prepared.run.id.clone();
+    // A different id passes.
+    service
+        .record_trace(&host, &trace_authority("other-source"))
+        .await
+        .unwrap();
+
+    let before = tables(dir.path());
+    let refused = service.record_trace(&host, &trace_authority(&id)).await;
+    match refused {
+        Err(Error::Conflict(message)) => assert_eq!(
+            message,
+            format!(
+                "run {id} cannot be stored: a service run already has this id \
+                 (a revocation tombstone is keyed by id)"
+            )
+        ),
+        other => panic!("expected a Conflict, got {other:?}"),
+    }
+    assert_eq!(tables(dir.path()), before);
+    assert_source_live(&service, "other-source").await;
+    let replay = service
+        .prepare_complete(&agent, keyed_prepare("run-first"), &config)
+        .await
+        .unwrap();
+    assert_eq!(replay.run.id, id);
+}
+
+#[tokio::test]
+async fn prepare_cannot_create_a_service_run_under_the_id_of_a_trusted_run() {
+    let (dir, service, host, config) = setup().await;
+    let agent = context("agent-a", Role::Agent);
+    // The id prepare derives for this caller and key with a complete config.
+    let id = format!(
+        "run-{}",
+        &hash(
+            ["tenant-a", "agent-a", "prepare.v3", "trace-first"]
+                .join("\0")
+                .as_bytes()
+        )[..24]
+    );
+    service
+        .record_trace(&host, &trace_authority(&id))
+        .await
+        .unwrap();
+
+    let before = tables(dir.path());
+    let refused = service
+        .prepare_complete(&agent, keyed_prepare("trace-first"), &config)
+        .await;
+    match refused {
+        Err(Error::Conflict(message)) => assert_eq!(
+            message,
+            format!(
+                "service run {id} cannot be created: a run already has this id \
+                 (a revocation tombstone is keyed by id)"
+            )
+        ),
+        other => panic!("expected a Conflict, got {other:?}"),
+    }
+    // No run, edge, idempotency row or snapshot binding.
+    assert_eq!(tables(dir.path()), before);
+    assert_source_live(&service, &id).await;
+
+    // A different id passes, and its replay answers.
+    let first = service
+        .prepare_complete(&agent, keyed_prepare("another-key"), &config)
+        .await
+        .unwrap();
+    assert_ne!(first.run.id, id);
+    let replay = service
+        .prepare_complete(&agent, keyed_prepare("another-key"), &config)
+        .await
+        .unwrap();
+    assert_eq!(replay.run.id, first.run.id);
+}
+
+const DETAILS: &str = "details-marker-91c4";
+const CONTENT: &str = "content-marker-55de";
+
+fn marked_feedback(key: &str, run: &Run) -> Feedback {
+    Feedback {
+        request_key: key.into(),
+        run_id: run.id.clone(),
+        outcome: Outcome::Failure,
+        details: DETAILS.into(),
+        failure_class: evo_core::FailureClass::Reasoning,
+    }
+}
+
+fn marked_proposal(key: &str, run: &Run) -> Proposal {
+    Proposal {
+        request_key: key.into(),
+        run_id: run.id.clone(),
+        kind: ArtifactKind::Skill,
+        parent_snapshot: run.snapshot_id.clone(),
+        hypothesis: "hypothesis".into(),
+        applicability: "reference host".into(),
+        counterexample: "other host".into(),
+        content: CONTENT.into(),
+        evidence_refs: vec![],
+        required_capabilities: vec![],
+        dependencies: vec![],
+    }
+}
+
+/// A run with one feedback and one proposal built on it, then revoked and
+/// cleaned: the run, the feedback id and the candidate id.
+async fn revoked_run_with_records(
+    service: &HostService,
+    config: &CompleteHostPrepareConfig,
+) -> (Run, String, String) {
+    let agent = context("agent-a", Role::Agent);
+    let admin = context("admin", Role::Admin);
+    let run = service
+        .prepare_complete(&agent, keyed_prepare("revoked-run"), config)
+        .await
+        .unwrap()
+        .run;
+    let feedback = service
+        .feedback(&agent, marked_feedback("feedback-1", &run))
+        .await
+        .unwrap();
+    let mut proposal = marked_proposal("proposal-1", &run);
+    proposal.evidence_refs = vec![feedback.id.clone()];
+    let candidate = service.propose(&agent, proposal).await.unwrap();
+    let source = TypedObjectRef {
+        kind: "artifact".into(),
+        id: run.id.clone(),
+    };
+    let mut status = LifecycleStore::begin_revoke(&admin, service.store(), source, "test", 100)
+        .await
+        .unwrap();
+    for now in 101..140 {
+        if matches!(status.state, CleanupState::Complete | CleanupState::Failed) {
+            break;
+        }
+        status = LifecycleStore::cleanup_step(&admin, service.store(), &status.job_id, 128, now)
+            .await
+            .unwrap();
+    }
+    assert_eq!(status.state, CleanupState::Complete, "{status:?}");
+    (run, feedback.id, candidate.id)
+}
+
+/// The tables that hold `marker`.
+fn holding(dir: &std::path::Path, marker: &str) -> Vec<String> {
+    tables(dir)
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, rows)| rows.to_string().contains(marker))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn revoking_a_run_clears_its_feedback_and_proposal_everywhere() {
+    let (dir, service, _host, config) = setup().await;
+    let (_run, feedback, candidate) = revoked_run_with_records(&service, &config).await;
+    for marker in [DETAILS, CONTENT] {
+        assert_eq!(
+            holding(dir.path(), marker),
+            Vec::<String>::new(),
+            "{marker}"
+        );
+    }
+    for (actor, role) in [("agent-a", Role::Agent), ("admin", Role::Admin)] {
+        for (kind, id) in [
+            (EntityKind::Feedback, &feedback),
+            (EntityKind::Candidate, &candidate),
+        ] {
+            let request = Inspect {
+                kind,
+                id: id.clone(),
+            };
+            let result = service.inspect(&context(actor, role), request).await;
+            assert!(matches!(result, Err(Error::NotFound)), "{id}: {result:?}");
+        }
+    }
+}
+
+async fn refuses_without_writes(
+    dir: &std::path::Path,
+    service: &HostService,
+    proposal: Proposal,
+    expected: String,
+) {
+    let before = tables(dir);
+    match service
+        .propose(&context("agent-a", Role::Agent), proposal)
+        .await
+    {
+        Err(Error::Conflict(message)) => assert_eq!(message, expected),
+        other => panic!("expected a Conflict, got {other:?}"),
+    }
+    assert_eq!(tables(dir), before);
+}
+
+#[tokio::test]
+async fn propose_refuses_revoked_feedback_as_evidence() {
+    let (dir, service, _host, config) = setup().await;
+    let agent = context("agent-a", Role::Agent);
+    let (_run, feedback, _candidate) = revoked_run_with_records(&service, &config).await;
+    let live = service
+        .prepare_complete(&agent, keyed_prepare("live-run"), &config)
+        .await
+        .unwrap()
+        .run;
+    let mut proposal = marked_proposal("proposal-2", &live);
+    proposal.evidence_refs = vec![feedback.clone()];
+    refuses_without_writes(
+        dir.path(),
+        &service,
+        proposal.clone(),
+        format!("feedback {feedback} was revoked"),
+    )
+    .await;
+
+    // Another agent is not told that the id exists.
+    let other = context("agent-b", Role::Agent);
+    let theirs = service
+        .prepare_complete(&other, keyed_prepare("their-run"), &config)
+        .await
+        .unwrap()
+        .run;
+    let mut foreign = marked_proposal("proposal-3", &theirs);
+    foreign.evidence_refs = vec![feedback];
+    let result = service.propose(&other, foreign).await;
+    assert!(matches!(result, Err(Error::NotFound)), "{result:?}");
+
+    proposal.evidence_refs = vec![];
+    service.propose(&agent, proposal).await.unwrap();
+}
+
+#[tokio::test]
+async fn propose_refuses_a_revoked_candidate_as_dependency() {
+    let (dir, service, _host, config) = setup().await;
+    let agent = context("agent-a", Role::Agent);
+    let (_run, _feedback, candidate) = revoked_run_with_records(&service, &config).await;
+    let live = service
+        .prepare_complete(&agent, keyed_prepare("live-run"), &config)
+        .await
+        .unwrap()
+        .run;
+    let mut proposal = marked_proposal("proposal-2", &live);
+    proposal.dependencies = vec![candidate.clone()];
+    refuses_without_writes(
+        dir.path(),
+        &service,
+        proposal,
+        format!("candidate {candidate} was revoked"),
+    )
+    .await;
 }
