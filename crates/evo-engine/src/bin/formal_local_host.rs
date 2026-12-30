@@ -3889,4 +3889,449 @@ mod local_host_execution_client_tests {
 
         println!("{DONE}");
     }
+
+    #[tokio::test]
+    async fn lc_05_client_authority_uid_zero_leak_ancestor_and_lock_release_status() {
+        const CHILD: &str = "RSIA_FLH_LC05_CHILD";
+        const WORKER_CLIENT_SOCK: &str = "RSIA_FLH_LC05_CLIENT_SOCK";
+        const SOCKET_KEY: &str = "RSIA_FLH_LC05_SOCKET_KEY";
+        const SERVING_KEY: &str = "RSIA_FLH_LC05_SERVING_KEY";
+        const WORKER_KEY: &str = "RSIA_FLH_LC05_WORKER_KEY";
+        const METER_KEY: &str = "RSIA_FLH_LC05_METER_KEY";
+        const SOCKET_SECRET: &str = "flh-lc05-socket-secret-32-bytes-00001";
+        const SERVING_SECRET: &str = "flh-lc05-serving-secret-32-bytes-0001";
+        const WORKER_SECRET: &str = "flh-lc05-worker-secret-32-bytes-00001";
+        const METER_SECRET: &str = "flh-lc05-meter-secret-32-bytes-000001";
+        const DONE: &str = "FLH-LC05-OK";
+
+        // Distinct-PID child mode used to issue real Unix-socket exchanges against live serve_owned:
+        // 1) Status as UID_ENGINE (worker UID, not Host/Evaluator/Admin) -> formal_peer_role_mismatch.
+        // 2) StageByReference as UID_ENGINE (Role::Worker) -> passes SO_PEERCRED & reaches registration_not_latest.
+        if let Ok(sock_path) = std::env::var(WORKER_CLIENT_SOCK) {
+            let uid = current_euid();
+            for _ in 0..100 {
+                if std::path::Path::new(&sock_path).exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let status_err = operator(
+                sock_path.clone(),
+                uid,
+                Some(WORKER_KEY.into()),
+                None,
+                None,
+                FormalOperatorCommand::Status {
+                    ticket_id: None,
+                    pointer_profile_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            let status_json = match status_err {
+                HostFailure::CodedOperatorRefusal(refusal) => refusal.to_client_refusal(),
+                other => {
+                    panic!("expected CodedOperatorRefusal formal_peer_role_mismatch, got {other:?}")
+                }
+            };
+            let stage_err = operator(
+                sock_path,
+                uid,
+                Some(WORKER_KEY.into()),
+                None,
+                None,
+                FormalOperatorCommand::StageByReference {
+                    request: evo_engine::formal_authority::StageByReferenceRequest {
+                        schema_version: evo_engine::formal_authority::STAGE_BY_REFERENCE_SCHEMA
+                            .into(),
+                        candidate_id: "missing-cand-flh".into(),
+                        bundle_digest: evo_core::hash(b"missing-bundle-flh"),
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+            let stage_json = match stage_err {
+                HostFailure::CodedOperatorRefusal(refusal) => refusal.to_client_refusal(),
+                other => {
+                    panic!("expected CodedOperatorRefusal registration_not_latest, got {other:?}")
+                }
+            };
+            println!(
+                "CHILD_EXCHANGES={}",
+                serde_json::json!({"status": status_json, "stage": stage_json})
+            );
+            return;
+        }
+
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "local_host_execution_client_tests::lc_05_client_authority_uid_zero_leak_ancestor_and_lock_release_status",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env(SOCKET_KEY, SOCKET_SECRET)
+                .env(SERVING_KEY, SERVING_SECRET)
+                .env(WORKER_KEY, WORKER_SECRET)
+                .env(METER_KEY, METER_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use tokio::io::AsyncReadExt;
+        let uid = current_euid();
+        let wrong_authority_uid = uid.wrapping_add(1);
+        let cwd = std::env::current_dir().unwrap();
+
+        // 1) Client-side authority UID verification sends ZERO bytes (zero credential leakage)
+        //    across all four client modes when peer_cred().uid() != expected_authority_uid.
+        let rogue_sock = cwd.join("rogue-auth.sock");
+        let listener = tokio::net::UnixListener::bind(&rogue_sock).unwrap();
+        let rogue_server = tokio::spawn(async move {
+            let mut received_per_conn = Vec::new();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                buf.truncate(n);
+                received_per_conn.push(buf);
+                drop(stream);
+            }
+            received_per_conn
+        });
+
+        let op_err = operator(
+            rogue_sock.to_string_lossy().into_owned(),
+            wrong_authority_uid,
+            Some(SOCKET_KEY.into()),
+            None,
+            None,
+            FormalOperatorCommand::Status {
+                ticket_id: None,
+                pointer_profile_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(op_err, HostFailure::Engine(Error::Forbidden)),
+            "operator wrong authority UID must fail Forbidden, got {op_err:?}"
+        );
+
+        let mut stderr = Vec::new();
+        let exec_err = execute_task_inner(
+            ExecuteTaskInput {
+                socket: rogue_sock.to_string_lossy().into_owned(),
+                expected_authority_uid: wrong_authority_uid,
+                credential_environment_key: SOCKET_KEY.into(),
+                forbidden_secret_environment_keys: vec![],
+                ticket_id: "ticket-rogue".into(),
+                target_id: "target-rogue".into(),
+                side: evo_engine::streaming_evaluator::ExecutionSide::Candidate,
+                mandatory_context: "ctx".into(),
+                task_input_utf8: "input".into(),
+                max_cost_micros: 10,
+                lease_seconds: 3_600,
+            },
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+            &mut stderr,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(exec_err, HostFailure::Engine(Error::Forbidden)),
+            "execute_task wrong authority UID must fail Forbidden, got {exec_err:?}"
+        );
+
+        let grade_err = grade_target_inner(
+            GradeTargetInput {
+                socket: rogue_sock.to_string_lossy().into_owned(),
+                expected_authority_uid: wrong_authority_uid,
+                credential_environment_key: SOCKET_KEY.into(),
+                ticket_id: "ticket-rogue".into(),
+                target_id: "target-rogue".into(),
+            },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(grade_err, HostFailure::Engine(Error::Forbidden)),
+            "grade_target wrong authority UID must fail Forbidden, got {grade_err:?}"
+        );
+
+        let mut cost_stderr = Vec::new();
+        let cost_err = capture_and_record_cost_inner(
+            CaptureAndRecordCostInput {
+                socket: rogue_sock.to_string_lossy().into_owned(),
+                expected_authority_uid: wrong_authority_uid,
+                credential_environment_key: SOCKET_KEY.into(),
+                forbidden_secret_environment_keys: vec![],
+                ticket_id: "ticket-rogue".into(),
+                profile_registration_id: "prof-rogue".into(),
+            },
+            Duration::ZERO,
+            None,
+            &mut cost_stderr,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(cost_err, HostFailure::Engine(Error::Forbidden)),
+            "capture_and_record_cost wrong authority UID must fail Forbidden, got {cost_err:?}"
+        );
+
+        let received_per_conn = rogue_server.await.unwrap();
+        assert_eq!(received_per_conn.len(), 4);
+        for (idx, bytes) in received_per_conn.iter().enumerate() {
+            assert!(
+                bytes.is_empty(),
+                "client mode #{idx} must transmit 0 bytes on authority UID mismatch, got {} bytes",
+                bytes.len()
+            );
+        }
+        let _ = std::fs::remove_file(&rogue_sock);
+
+        // 2) Authority (serve_owned) rejects insecure grandparent ancestor before opening DB,
+        //    rejects .rsia.lock conflict with zero DB files created, and after lock release
+        //    serves a real distinct-PID worker Status over the live Unix socket (plan2:LC-05(3)).
+        use evo_core::contract::{
+            HostCapabilities, SYSTEM_SNAPSHOT_SCHEMA_V3, SystemSnapshotV3, TOOL_SOURCE_SCHEMA,
+            ToolSourceV1,
+        };
+        use evo_engine::data_directory_lock::DataDirectoryLock;
+        use evo_engine::formal_authority::{
+            HOST_SCHEMA_V3, LoadedRegisteredFormalHost, PRINCIPALS_SCHEMA, RegisteredFormalHostV3,
+            RegisteredPrincipal, RegisteredPrincipalSet, ServingPrincipal,
+        };
+        let self_obs = observe_current_formal_client_self().unwrap();
+        let mut other_uids = (30_001_u32..).filter(|u| *u != uid);
+        let (host_uid, grader_uid, admin_uid) = (
+            other_uids.next().unwrap(),
+            other_uids.next().unwrap(),
+            other_uids.next().unwrap(),
+        );
+        let mut principals = RegisteredPrincipalSet {
+            id: String::new(),
+            schema_version: PRINCIPALS_SCHEMA.into(),
+            namespace: "ns-lc05".into(),
+            host_registration_id: String::new(),
+            version: 1,
+            host: RegisteredPrincipal {
+                uid: host_uid,
+                actor: "formal-host".into(),
+                principal: evo_core::hash(b"lc05-provider-principal"),
+                credential_digest: evo_core::hash(SOCKET_SECRET.as_bytes()),
+            },
+            grader: RegisteredPrincipal {
+                uid: grader_uid,
+                actor: "formal-grader".into(),
+                principal: evo_core::hash(b"lc05-grader-principal"),
+                credential_digest: evo_core::hash(b"lc05-grader-secret-32-bytes-00001"),
+            },
+            administrator: RegisteredPrincipal {
+                uid: admin_uid,
+                actor: "formal-admin".into(),
+                principal: evo_core::hash(b"lc05-admin-principal"),
+                credential_digest: evo_core::hash(b"lc05-admin-secret-32-bytes-000001"),
+            },
+            worker: RegisteredPrincipal {
+                uid,
+                actor: "formal-worker".into(),
+                principal: evo_core::hash(b"lc05-worker-principal"),
+                credential_digest: evo_core::hash(WORKER_SECRET.as_bytes()),
+            },
+        };
+        let cred_binding = principals.credential_binding_digest_v2().unwrap();
+        let mut v3_host = RegisteredFormalHostV3 {
+            id: String::new(),
+            schema_version: HOST_SCHEMA_V3.into(),
+            namespace: "ns-lc05".into(),
+            host_id: "formal-local-host".into(),
+            host_version: "3.0.0".into(),
+            code_digest: evo_core::hash(b"lc05-host-bin"),
+            grader_code_digest: evo_core::hash(b"lc05-grader-bin"),
+            host_uid,
+            grader_uid,
+            administrator_uid: admin_uid,
+            host_workspace: "/tmp/lc05-host-ws".into(),
+            grader_workspace: "/tmp/lc05-grader-ws".into(),
+            grader_credential_environment_key: "RSIA_UNUSED_GRADER_KEY".into(),
+            host_principal: principals.host.principal.clone(),
+            grader_principal: principals.grader.principal.clone(),
+            administrator_principal: principals.administrator.principal.clone(),
+            worker_principal: principals.worker.principal.clone(),
+            credential_binding_digest: cred_binding,
+            isolated_workspace_digest: evo_core::hash(b"lc05-host-ws-digest"),
+            grader_workspace_digest: evo_core::hash(b"lc05-grader-ws-digest"),
+            snapshot: SystemSnapshotV3 {
+                schema_version: SYSTEM_SNAPSHOT_SCHEMA_V3.into(),
+                profile_id: "profile-lc05".into(),
+                host_id: "formal-local-host".into(),
+                host_version: "3.0.0".into(),
+                model_id: "model-lc05".into(),
+                tools: vec![],
+                mandatory_context_digest: evo_core::hash(b"lc05-mandatory"),
+                tool_source: ToolSourceV1 {
+                    schema_version: TOOL_SOURCE_SCHEMA.into(),
+                    domain: "registered_chat_wire_v1_adapter".into(),
+                    producer_id: "evo-engine.RegisteredExternalTransport".into(),
+                    producer_version: "rsia.chat_wire_v1.native_tool_contract.v1".into(),
+                    definitions: vec![],
+                },
+            },
+            capabilities: HostCapabilities {
+                available: Default::default(),
+                granted: Default::default(),
+            },
+            host_surface_digest: evo_core::hash(b"lc05-surface"),
+            adapter_digest: evo_core::hash(b"lc05-adapter"),
+            authorized_by: "formal-admin".into(),
+            serving_principal: ServingPrincipal {
+                uid,
+                actor: "formal-serving".into(),
+                code_digest: self_obs.code_digest,
+                workspace: self_obs.workspace,
+                principal: evo_core::hash(SERVING_SECRET.as_bytes()),
+                credential_environment_key: SERVING_KEY.into(),
+            },
+        };
+        v3_host.id = v3_host.recompute_id().unwrap();
+        principals.host_registration_id = v3_host.id.clone();
+        principals.id = format!("formal-principals-{}", v3_host.id);
+        principals.validate_serving_host(&v3_host).unwrap();
+        let loaded_host = LoadedRegisteredFormalHost::from(v3_host);
+
+        let data_dir = cwd.join("lc05-data");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&data_dir)
+            .unwrap();
+        let db_path = data_dir.join("formal.sqlite3");
+
+        // Insecure grandparent refused before DB or lock creation.
+        let bad_gp = cwd.join("lc05-bad-gp");
+        std::fs::create_dir(&bad_gp).unwrap();
+        let bad_sock_dir = bad_gp.join("sock-0750");
+        std::fs::create_dir(&bad_sock_dir).unwrap();
+        std::fs::set_permissions(&bad_sock_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::set_permissions(&bad_gp, std::fs::Permissions::from_mode(0o752)).unwrap();
+        let bad_anc_err = tokio::time::timeout(
+            Duration::from_secs(5),
+            authority(
+                db_path.to_string_lossy().into_owned(),
+                loaded_host.clone(),
+                principals.clone(),
+                bad_sock_dir
+                    .join("formal.sock")
+                    .to_string_lossy()
+                    .into_owned(),
+                1,
+            ),
+        )
+        .await
+        .expect("bad ancestor must fail immediately without binding socket")
+        .unwrap_err();
+        assert!(matches!(bad_anc_err, Error::Forbidden));
+        assert!(!db_path.exists());
+        assert!(!data_dir.join(".rsia.lock").exists());
+        std::fs::set_permissions(&bad_gp, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Clean socket dir + lock conflict -> zero DB creation -> release -> distinct-PID Status ok.
+        let sock_dir = cwd.join("lc05-clean-sock");
+        std::fs::DirBuilder::new()
+            .mode(0o750)
+            .create(&sock_dir)
+            .unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let live_sock = sock_dir.join("formal.sock");
+
+        let hold = DataDirectoryLock::acquire(&db_path).unwrap();
+        let lock_err = authority(
+            db_path.to_string_lossy().into_owned(),
+            loaded_host.clone(),
+            principals.clone(),
+            live_sock.to_string_lossy().into_owned(),
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(!matches!(lock_err, Error::Internal));
+        assert!(!db_path.exists());
+        assert!(!live_sock.exists());
+        drop(hold);
+
+        let exe = std::env::current_exe().unwrap();
+        let sock_arg = live_sock.to_string_lossy().into_owned();
+        let child_task = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "local_host_execution_client_tests::lc_05_client_authority_uid_zero_leak_ancestor_and_lock_release_status",
+                    "--nocapture",
+                ])
+                .env(WORKER_CLIENT_SOCK, &sock_arg)
+                .env(WORKER_KEY, WORKER_SECRET)
+                .output()
+                .unwrap()
+        });
+        let run = authority(
+            db_path.to_string_lossy().into_owned(),
+            loaded_host,
+            principals,
+            live_sock.to_string_lossy().into_owned(),
+            2,
+        )
+        .await
+        .unwrap();
+        let child_out = child_task.await.unwrap();
+        assert!(
+            child_out.status.success(),
+            "distinct-PID client exchange failed: {} {}",
+            String::from_utf8_lossy(&child_out.stdout),
+            String::from_utf8_lossy(&child_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&child_out.stdout);
+        let line = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("CHILD_EXCHANGES="))
+            .expect("missing CHILD_EXCHANGES line");
+        let parsed: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            parsed["status"]["details"]["error_code"],
+            "formal_peer_role_mismatch"
+        );
+        assert_eq!(
+            parsed["stage"]["details"]["error_code"],
+            "formal_state_conflict"
+        );
+        assert_eq!(
+            parsed["stage"]["details"]["state"],
+            "registration_not_latest"
+        );
+        assert_eq!(run["refused"], json!(2));
+        assert!(!live_sock.exists());
+        let relock = DataDirectoryLock::acquire(&db_path).unwrap();
+        drop(relock);
+
+        println!("{DONE}");
+    }
 }

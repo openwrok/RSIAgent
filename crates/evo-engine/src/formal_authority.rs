@@ -23209,25 +23209,111 @@ struct OwnedPrincipalAuthority {
     store: Store,
     _data_lock: crate::data_directory_lock::DataDirectoryLock,
 }
+fn serving_socket_ancestor_permitted(owner: u32, mode: u32, serving_uid: u32) -> bool {
+    (owner == 0 || owner == serving_uid)
+        && (mode & 0o022 == 0 || (owner == 0 && mode & 0o1000 != 0))
+}
+
+fn validate_serving_socket_ancestors(abs_parent: &std::path::Path, serving_uid: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+    if !abs_parent.is_absolute()
+        || abs_parent
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(Error::Forbidden);
+    }
+    let components: Vec<Component<'_>> = abs_parent
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    if components.len() < 2 {
+        return Err(Error::Forbidden);
+    }
+    // Walk every lexical prefix strictly above abs_parent up to '/'.
+    for len in 1..components.len() {
+        let prefix: std::path::PathBuf = components[..len].iter().collect();
+        let anc_meta = std::fs::symlink_metadata(&prefix).map_err(|_| Error::Forbidden)?;
+        if anc_meta.file_type().is_symlink() {
+            // Only root-owned OS directory symlinks (e.g., /var -> private/var or /var/run -> /run)
+            // are allowed; every non-root symlink along the path is refused.
+            if anc_meta.uid() != 0 {
+                return Err(Error::Forbidden);
+            }
+            let target_meta = std::fs::metadata(&prefix).map_err(|_| Error::Forbidden)?;
+            if !target_meta.is_dir()
+                || !serving_socket_ancestor_permitted(
+                    target_meta.uid(),
+                    target_meta.mode(),
+                    serving_uid,
+                )
+            {
+                return Err(Error::Forbidden);
+            }
+        } else if !anc_meta.is_dir()
+            || !serving_socket_ancestor_permitted(anc_meta.uid(), anc_meta.mode(), serving_uid)
+        {
+            return Err(Error::Forbidden);
+        }
+    }
+    // Canonicalize once and verify the real parent and every real ancestor up to '/'.
+    let real_parent = std::fs::canonicalize(abs_parent).map_err(|_| Error::Forbidden)?;
+    let real_parent_meta = std::fs::symlink_metadata(&real_parent).map_err(|_| Error::Forbidden)?;
+    if !real_parent_meta.is_dir()
+        || real_parent_meta.uid() != serving_uid
+        || (real_parent_meta.mode() & 0o7777) != 0o750
+    {
+        return Err(Error::Forbidden);
+    }
+    for anc in real_parent.ancestors().skip(1) {
+        let anc_meta = std::fs::symlink_metadata(anc).map_err(|_| Error::Forbidden)?;
+        if !anc_meta.is_dir()
+            || !serving_socket_ancestor_permitted(anc_meta.uid(), anc_meta.mode(), serving_uid)
+        {
+            return Err(Error::Forbidden);
+        }
+    }
+    Ok(())
+}
+
 fn validate_serving_socket_parent(
     host: &LoadedRegisteredFormalHost,
     socket: &std::path::Path,
 ) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     if let Some(serving_host) = host.serving() {
+        let serving_uid = serving_host.serving_principal.uid;
+        if !matches!(
+            socket.components().next_back(),
+            Some(std::path::Component::Normal(_))
+        ) || socket
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(Error::Forbidden);
+        }
         let parent = socket.parent().ok_or(Error::Forbidden)?;
         if parent.as_os_str().is_empty() {
             return Err(Error::Forbidden);
         }
-        let metadata = std::fs::symlink_metadata(parent).map_err(|_| Error::Forbidden)?;
+        let abs_parent = if parent.is_absolute() {
+            parent.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|_| Error::Forbidden)?
+                .join(parent)
+        };
+        let metadata = std::fs::symlink_metadata(&abs_parent).map_err(|_| Error::Forbidden)?;
         if !metadata.is_dir()
-            || metadata.uid() != serving_host.serving_principal.uid
+            || metadata.uid() != serving_uid
             || (metadata.mode() & 0o7777) != 0o750
             || socket.exists()
             || std::fs::symlink_metadata(socket).is_ok()
         {
             return Err(Error::Forbidden);
         }
+        validate_serving_socket_ancestors(&abs_parent, serving_uid)?;
         return Ok(());
     }
     let parent = socket.parent().ok_or(Error::Forbidden)?;
@@ -68770,6 +68856,825 @@ print(n)
 
         mock_task.abort();
         fx_v2.owner().store.close().await;
+        println!("{DONE}");
+    }
+}
+
+#[cfg(test)]
+mod lc_05_and_socket_ancestor_tests {
+    use super::*;
+    use crate::data_directory_lock::DataDirectoryLock;
+    use crate::formal_authority::h2_12_e2e_part1_tests::{
+        assert_bare_coded, assert_state_conflict_coded, build_h2_12_bootstrapped_fixture,
+        persistent_db_snapshot, send_owned_cmd,
+    };
+    use crate::formal_authority::serving_witness_observation_tests::{
+        valid_v2_host_and_set, valid_v3_host_and_set,
+    };
+    use serde_json::json;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn python_bin() -> &'static str {
+        if std::process::Command::new("python3.12")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            "python3.12"
+        } else {
+            "python3"
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_serve_owned_ancestor_chain_validation_and_v2_unchanged() {
+        const CHILD: &str = "RSIA_LC05_ANCESTOR_CHILD";
+        const SERVING_KEY: &str = "RSIA_TEST_LC05_ANCESTOR_SERVING_KEY";
+        const SERVING_SECRET: &str = "serving-lc05-ancestor-secret-32-bytes!";
+        const GRADER_KEY: &str = "RSIA_TEST_LC05_ANCESTOR_GRADER_KEY";
+        const GRADER_SECRET: &str = "grader-lc05-ancestor-secret-32-bytes!!";
+        const DONE: &str = "LC05-ANCESTOR-OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::lc_05_and_socket_ancestor_tests::v3_serve_owned_ancestor_chain_validation_and_v2_unchanged",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .env(GRADER_KEY, GRADER_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let (left, _right) = tokio::net::UnixStream::pair().unwrap();
+        let self_peer = crate::executor::observe_kernel_peer(&left).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let exe_digest = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+
+        let (v3_host, v3_set) = valid_v3_host_and_set(
+            self_peer.uid(),
+            exe_digest.clone(),
+            cwd.to_string_lossy().into_owned(),
+            SERVING_KEY,
+            SERVING_SECRET,
+        );
+        let loaded_v3: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&v3_host).unwrap()).unwrap();
+
+        let data_dir = cwd.join("data-anc-v3");
+        std::fs::create_dir(&data_dir).unwrap();
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db_v3 = data_dir.join("db.sqlite3");
+
+        // 1) Clean 3-level ancestor hierarchy passes validation and live serve_owned
+        //    (keep segment names compact so sun_path stays well under macOS's 104-byte limit).
+        let clean_gp = cwd.join("g");
+        std::fs::create_dir(&clean_gp).unwrap();
+        std::fs::set_permissions(&clean_gp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let clean_mid = clean_gp.join("m");
+        std::fs::create_dir(&clean_mid).unwrap();
+        std::fs::set_permissions(&clean_mid, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let clean_sock_dir = clean_mid.join("s");
+        std::fs::create_dir(&clean_sock_dir).unwrap();
+        std::fs::set_permissions(&clean_sock_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        validate_serving_socket_parent(&loaded_v3, &clean_sock_dir.join("f.sock")).unwrap();
+
+        // 1b) Exhaustive ancestor ownership and mode policy matrix (covers simulated root,
+        //     serving UID, and foreign UIDs that unprivileged CI cannot chown).
+        let sim_serving_uid = 1001u32;
+        let sim_foreign_uid = 1002u32;
+        // Root-owned ancestors: non-writable and root-sticky (/tmp) allowed; non-sticky writable refused.
+        for mode in [0o0700u32, 0o0750, 0o0755, 0o1755, 0o1777] {
+            assert!(
+                serving_socket_ancestor_permitted(0, mode, sim_serving_uid),
+                "root ancestor mode {mode:o} should be permitted"
+            );
+        }
+        for mode in [0o0770u32, 0o0775, 0o0752, 0o0757, 0o0777] {
+            assert!(
+                !serving_socket_ancestor_permitted(0, mode, sim_serving_uid),
+                "root non-sticky writable ancestor mode {mode:o} must be refused"
+            );
+        }
+        // Serving-UID-owned ancestors: non-group/other-writable allowed; writable or sticky-writable refused.
+        for mode in [0o0700u32, 0o0750, 0o0755, 0o1755] {
+            assert!(
+                serving_socket_ancestor_permitted(sim_serving_uid, mode, sim_serving_uid),
+                "serving-owned ancestor mode {mode:o} should be permitted"
+            );
+        }
+        for mode in [0o0770u32, 0o0775, 0o0752, 0o0757, 0o0777, 0o1777] {
+            assert!(
+                !serving_socket_ancestor_permitted(sim_serving_uid, mode, sim_serving_uid),
+                "serving-owned writable ancestor mode {mode:o} must be refused"
+            );
+        }
+        // Foreign-UID-owned ancestors: refused regardless of permissions.
+        for mode in [0o0700u32, 0o0750, 0o0755, 0o1755, 0o1777] {
+            assert!(
+                !serving_socket_ancestor_permitted(sim_foreign_uid, mode, sim_serving_uid),
+                "foreign-owned ancestor mode {mode:o} must be refused"
+            );
+        }
+
+        // 2) Grandparent (1 level above parent) world-writable, group-writable, or non-root sticky
+        //    is refused by both validate_serving_socket_parent and serve_owned before opening DB or lock.
+        for (label, mode) in [
+            ("0752", 0o752u32),
+            ("0757", 0o757u32),
+            ("0777", 0o777u32),
+            ("0770", 0o770u32),
+            ("0775", 0o775u32),
+            ("1777", 0o1777u32),
+        ] {
+            let bad_gp = cwd.join(format!("bad-gp-{label}"));
+            std::fs::create_dir(&bad_gp).unwrap();
+            let ok_parent = bad_gp.join("sock-0750");
+            std::fs::create_dir(&ok_parent).unwrap();
+            std::fs::set_permissions(&ok_parent, std::fs::Permissions::from_mode(0o750)).unwrap();
+            std::fs::set_permissions(&bad_gp, std::fs::Permissions::from_mode(mode)).unwrap();
+            let sock = ok_parent.join("formal.sock");
+            assert!(
+                matches!(
+                    validate_serving_socket_parent(&loaded_v3, &sock),
+                    Err(Error::Forbidden)
+                ),
+                "V3 must refuse grandparent mode {label}"
+            );
+            let err = PrincipalAuthorityService::serve_owned(
+                db_v3.clone(),
+                loaded_v3.clone(),
+                v3_set.clone(),
+                sock.clone(),
+                1,
+            )
+            .await;
+            assert!(
+                matches!(err, Err(Error::Forbidden)),
+                "V3 serve_owned must refuse grandparent mode {label}, got {err:?}"
+            );
+            assert!(!sock.exists());
+            assert!(
+                !db_v3.exists(),
+                "serve_owned must not create DB on bad grandparent {label}"
+            );
+            assert!(
+                !data_dir.join(".rsia.lock").exists(),
+                "serve_owned must not acquire lock on bad grandparent {label}"
+            );
+            std::fs::set_permissions(&bad_gp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // 3) Great-grandparent (2 levels above parent) with bad mode is refused even when
+        //    grandparent is 0700 and immediate parent is 0750.
+        for (label, mode) in [("0752", 0o752u32), ("0770", 0o770u32), ("1777", 0o1777u32)] {
+            let bad_ggp = cwd.join(format!("bad-ggp-{label}"));
+            std::fs::create_dir(&bad_ggp).unwrap();
+            let ok_gp = bad_ggp.join("gp-0700");
+            std::fs::create_dir(&ok_gp).unwrap();
+            std::fs::set_permissions(&ok_gp, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let ok_parent = ok_gp.join("sock-0750");
+            std::fs::create_dir(&ok_parent).unwrap();
+            std::fs::set_permissions(&ok_parent, std::fs::Permissions::from_mode(0o750)).unwrap();
+            std::fs::set_permissions(&bad_ggp, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(
+                    validate_serving_socket_parent(&loaded_v3, &ok_parent.join("formal.sock")),
+                    Err(Error::Forbidden)
+                ),
+                "V3 must refuse great-grandparent mode {label}"
+            );
+            std::fs::set_permissions(&bad_ggp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // 4) Non-root symlink at an intermediate ancestor is refused even if target tree is clean.
+        let link_gp = cwd.join("link-gp");
+        std::os::unix::fs::symlink(&clean_mid, &link_gp).unwrap();
+        assert!(
+            matches!(
+                validate_serving_socket_parent(&loaded_v3, &link_gp.join("s/f.sock")),
+                Err(Error::Forbidden)
+            ),
+            "V3 must refuse non-root symlink ancestor"
+        );
+
+        // 5) Path traversal through '..' is refused.
+        let traversal_sock = clean_mid.join("..").join("m").join("s").join("f.sock");
+        assert!(
+            matches!(
+                validate_serving_socket_parent(&loaded_v3, &traversal_sock),
+                Err(Error::Forbidden)
+            ),
+            "V3 must refuse '..' traversal in socket path"
+        );
+
+        // 6) Relative socket path checks cwd ancestors too: unsafe cwd refuses, clean cwd passes.
+        let unsafe_cwd = cwd.join("unsafe-cwd-0777");
+        std::fs::create_dir(&unsafe_cwd).unwrap();
+        let rel_sock_dir = unsafe_cwd.join("rel-sock-0750");
+        std::fs::create_dir(&rel_sock_dir).unwrap();
+        std::fs::set_permissions(&rel_sock_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::set_permissions(&unsafe_cwd, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::env::set_current_dir(&unsafe_cwd).unwrap();
+        let rel_res = validate_serving_socket_parent(
+            &loaded_v3,
+            std::path::Path::new("rel-sock-0750/formal.sock"),
+        );
+        std::env::set_current_dir(&cwd).unwrap();
+        std::fs::set_permissions(&unsafe_cwd, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(rel_res, Err(Error::Forbidden)),
+            "V3 must refuse relative socket path under unsafe cwd"
+        );
+
+        // 7) Live serve_owned succeeds on clean 3-level hierarchy, binds 0660, cleans up socket.
+        let live_sock = clean_sock_dir.join("l.sock");
+        let sock_client = live_sock.clone();
+        let expected_serving_uid = self_peer.uid();
+        let client_task = tokio::spawn(async move {
+            for _ in 0..100 {
+                if let Ok(stream) = tokio::net::UnixStream::connect(&sock_client).await {
+                    let meta = std::fs::metadata(&sock_client).unwrap();
+                    assert_eq!(meta.mode() & 0o777, 0o660);
+                    let peer = stream.peer_cred().unwrap();
+                    assert_eq!(peer.uid(), expected_serving_uid);
+                    drop(stream);
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("timed out connecting to clean-ancestor V3 serve_owned socket");
+        });
+        let run = PrincipalAuthorityService::serve_owned(
+            db_v3.clone(),
+            loaded_v3.clone(),
+            v3_set.clone(),
+            live_sock.clone(),
+            1,
+        )
+        .await
+        .unwrap();
+        client_task.await.unwrap();
+        assert_eq!(run["refused"], json!(1));
+        assert!(!live_sock.exists());
+
+        // 8) V2 control: remains byte-for-byte unchanged (0700 parent under 0777 grandparent still allowed).
+        let (v2_host, _v2_set) = valid_v2_host_and_set(
+            self_peer.uid(),
+            exe_digest,
+            cwd.to_string_lossy().into_owned(),
+            GRADER_KEY,
+            GRADER_SECRET,
+        );
+        let loaded_v2: LoadedRegisteredFormalHost = v2_host.into();
+        let v2_gp = cwd.join("v2-gp-0777");
+        std::fs::create_dir(&v2_gp).unwrap();
+        let v2_parent = v2_gp.join("v2-sock-0700");
+        std::fs::create_dir(&v2_parent).unwrap();
+        std::fs::set_permissions(&v2_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&v2_gp, std::fs::Permissions::from_mode(0o777)).unwrap();
+        validate_serving_socket_parent(&loaded_v2, &v2_parent.join("v2.sock")).unwrap();
+        std::fs::set_permissions(&v2_gp, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        println!("{DONE}");
+    }
+
+    #[tokio::test]
+    async fn lc_05_single_owner_sites_lock_conflict_and_four_uid_peercred_isolation() {
+        const CHILD: &str = "RSIA_LC05_SUITE_CHILD";
+        const SERVING_KEY: &str = "RSIA_TEST_LC05_SUITE_SERVING_KEY";
+        const SERVING_SECRET: &str = "serving-lc05-suite-secret-32-bytes!!!!";
+        const DONE: &str = "LC05-SUITE-OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::lc_05_and_socket_ancestor_tests::lc_05_single_owner_sites_lock_conflict_and_four_uid_peercred_isolation",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let cwd = std::env::current_dir().unwrap();
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let script = repo_root.join("scripts/check_production_store_open.py");
+        let py = python_bin();
+
+        // -----------------------------------------------------------------
+        // plan2:LC-05(1) & (2): Closed production Store::open inventory + CLI negative checks.
+        // -----------------------------------------------------------------
+        {
+            let ok_out = std::process::Command::new(py)
+                .arg(&script)
+                .arg("--repo-root")
+                .arg(repo_root)
+                .output()
+                .unwrap();
+            assert!(
+                ok_out.status.success(),
+                "check_production_store_open.py failed: {} {}",
+                String::from_utf8_lossy(&ok_out.stdout),
+                String::from_utf8_lossy(&ok_out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&ok_out.stdout).trim(),
+                "PRODUCTION_STORE_OPEN_OK sites=3 shared_lock=true"
+            );
+
+            // Copy the six inspected production files into a temporary tree to test CLI exit != 0.
+            let tmp_repo = cwd.join("lc05-sites-copy");
+            let inspected = [
+                "apps/rsia/src/main.rs",
+                "crates/evo-engine/src/bin/formal_local_host.rs",
+                "crates/evo-engine/src/formal_authority.rs",
+                "crates/evo-engine/src/data_directory_lock.rs",
+                "crates/evo-storage/src/lib.rs",
+                "apps/rsia-bench/src/capacity.rs",
+            ];
+            for rel in inspected {
+                let dst = tmp_repo.join(rel);
+                std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                std::fs::copy(repo_root.join(rel), &dst).unwrap();
+            }
+            let baseline_copy = std::process::Command::new(py)
+                .arg(&script)
+                .arg("--repo-root")
+                .arg(&tmp_repo)
+                .output()
+                .unwrap();
+            assert!(baseline_copy.status.success());
+
+            // Negative (a): remove a registered site (serve_owned Store::open) -> exit != 0.
+            let auth_copy = tmp_repo.join("crates/evo-engine/src/formal_authority.rs");
+            let auth_orig = std::fs::read_to_string(&auth_copy).unwrap();
+            let serve_idx = auth_orig.find("pub async fn serve_owned").unwrap();
+            let auth_mut = format!(
+                "{}{}",
+                &auth_orig[..serve_idx],
+                auth_orig[serve_idx..].replacen(
+                    "let store = Store::open(&database).await?;",
+                    "let store = other_open(&database).await?;",
+                    1
+                )
+            );
+            assert_ne!(auth_mut, auth_orig);
+            std::fs::write(&auth_copy, &auth_mut).unwrap();
+            let rm_serve = std::process::Command::new(py)
+                .arg(&script)
+                .arg("--repo-root")
+                .arg(&tmp_repo)
+                .output()
+                .unwrap();
+            assert!(
+                !rm_serve.status.success(),
+                "removing serve_owned site must exit non-zero"
+            );
+            std::fs::write(&auth_copy, &auth_orig).unwrap();
+
+            // Negative (b): remove a registered site (CLI bootstrap Store::open) -> exit != 0.
+            let cli_copy = tmp_repo.join("apps/rsia/src/main.rs");
+            let cli_orig = std::fs::read_to_string(&cli_copy).unwrap();
+            let cli_mut = cli_orig.replacen("Store::open(", "other_open(", 1);
+            assert_ne!(cli_mut, cli_orig);
+            std::fs::write(&cli_copy, &cli_mut).unwrap();
+            let rm_cli = std::process::Command::new(py)
+                .arg(&script)
+                .arg("--repo-root")
+                .arg(&tmp_repo)
+                .output()
+                .unwrap();
+            assert!(
+                !rm_cli.status.success(),
+                "removing bootstrap site must exit non-zero"
+            );
+            std::fs::write(&cli_copy, &cli_orig).unwrap();
+
+            // Negative (c): add unregistered Store::open in forbidden module -> exit != 0.
+            let rogue = tmp_repo.join("crates/evo-engine/src/rogue_open.rs");
+            std::fs::write(&rogue, "async fn rogue(p: &std::path::Path) { let _ = evo_storage::Store::open(p).await; }\n").unwrap();
+            let add_rogue = std::process::Command::new(py)
+                .arg(&script)
+                .arg("--repo-root")
+                .arg(&tmp_repo)
+                .output()
+                .unwrap();
+            assert!(
+                !add_rogue.status.success(),
+                "adding unregistered Store::open must exit non-zero"
+            );
+            std::fs::remove_file(&rogue).unwrap();
+
+            // Negative (d): add forbidden mount_gate in formal_local_host.rs -> exit != 0.
+            let flh_copy = tmp_repo.join("crates/evo-engine/src/bin/formal_local_host.rs");
+            let flh_orig = std::fs::read_to_string(&flh_copy).unwrap();
+            std::fs::write(
+                &flh_copy,
+                format!(
+                    "{flh_orig}\nasync fn rogue_mount(p: &std::path::Path) {{ let _ = evo_engine::data_directory_lock::mount_gate(p, None).await; }}\n"
+                ),
+            )
+            .unwrap();
+            let add_mount = std::process::Command::new(py)
+                .arg(&script)
+                .arg("--repo-root")
+                .arg(&tmp_repo)
+                .output()
+                .unwrap();
+            assert!(
+                !add_mount.status.success(),
+                "adding mount_gate in formal_local_host.rs must exit non-zero"
+            );
+            std::fs::write(&flh_copy, &flh_orig).unwrap();
+        }
+
+        // -----------------------------------------------------------------
+        // plan2:LC-05(3): .rsia.lock conflict leaves persistent DB snapshot
+        // byte-for-byte unchanged, then lock release allows serve_owned to
+        // acquire the lock, serve a real Unix socket frame, and release lock.
+        // -----------------------------------------------------------------
+        let mut fx = build_h2_12_bootstrapped_fixture(
+            &cwd,
+            "lc05",
+            "default:reference-host:http",
+            SERVING_KEY,
+            SERVING_SECRET,
+            "lc05",
+        )
+        .await;
+        fx.stop_authority().await;
+
+        {
+            let lock = DataDirectoryLock::acquire(&fx.db_path).unwrap();
+            let before_snap = persistent_db_snapshot(&fx.db_path);
+            let sock_dir = cwd.join("lc05-sock-0750");
+            std::fs::create_dir(&sock_dir).unwrap();
+            std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+            let sock_path = sock_dir.join("formal.sock");
+
+            // Competing serve_owned is refused on .rsia.lock WouldBlock with 0 DB mutations.
+            let conflict_err = PrincipalAuthorityService::serve_owned(
+                fx.db_path.clone(),
+                fx.loaded.clone(),
+                fx.set.clone(),
+                sock_path.clone(),
+                1,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                !matches!(conflict_err, Error::Internal),
+                "lock conflict must return structured rejection, got {conflict_err:?}"
+            );
+            assert!(
+                !sock_path.exists(),
+                "socket must not bind under lock conflict"
+            );
+            assert_eq!(
+                persistent_db_snapshot(&fx.db_path),
+                before_snap,
+                "lock conflict must leave persistent DB snapshot unchanged"
+            );
+
+            // Release the competing lock (maint window step 1), then serve_owned acquires and serves.
+            drop(lock);
+            let sock_client = sock_path.clone();
+            let expected_uid = fx.host.serving_principal.uid;
+            let admin_secret = fx.admin_secret.to_string();
+            let client = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                for _ in 0..100 {
+                    if let Ok(mut stream) = tokio::net::UnixStream::connect(&sock_client).await {
+                        let peer = stream.peer_cred().unwrap();
+                        assert_eq!(peer.uid(), expected_uid);
+                        // Connecting as current process UID (which is UID_ENGINE != UID_ADMIN)
+                        // for an Admin command must return wire formal_peer_role_mismatch.
+                        let payload = serde_json::to_vec(&json!({
+                            "credential": admin_secret,
+                            "command": { "operation": "bootstrap" }
+                        }))
+                        .unwrap();
+                        stream
+                            .write_u32(u32::try_from(payload.len()).unwrap())
+                            .await
+                            .unwrap();
+                        stream.write_all(&payload).await.unwrap();
+                        let len = stream.read_u32().await.unwrap() as usize;
+                        let mut buf = vec![0u8; len];
+                        stream.read_exact(&mut buf).await.unwrap();
+                        return buf;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                panic!("timed out connecting to serve_owned after lock release");
+            });
+            let summary = PrincipalAuthorityService::serve_owned(
+                fx.db_path.clone(),
+                fx.loaded.clone(),
+                fx.set.clone(),
+                sock_path.clone(),
+                1,
+            )
+            .await
+            .unwrap();
+            let wire_resp = client.await.unwrap();
+            assert_eq!(summary["refused"], json!(1));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&wire_resp).unwrap(),
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_peer_role_mismatch"
+                    }
+                })
+            );
+            assert!(!sock_path.exists());
+            assert_eq!(
+                persistent_db_snapshot(&fx.db_path),
+                before_snap,
+                "formal_peer_role_mismatch over live socket must write 0 rows"
+            );
+            // Lock cleanly released after finite drain so serve can restart (maint window step 4).
+            let relock = DataDirectoryLock::acquire(&fx.db_path).unwrap();
+            drop(relock);
+        }
+
+        // -----------------------------------------------------------------
+        // plan2:LC-05(4): All 4 principals (UID_ENGINE, UID_HOST, UID_GRADER,
+        // UID_ADMIN) must be pairwise distinct (all 6 duplicate pairs rejected),
+        // and simulated SO_PEERCRED mismatches across all 4 principals + a 5th
+        // UID are rejected with formal_peer_role_mismatch and 0 writes.
+        // -----------------------------------------------------------------
+        {
+            let engine_uid = fx.host.serving_principal.uid;
+            let host_uid = fx.host.host_uid;
+            let grader_uid = fx.host.grader_uid;
+            let admin_uid = fx.host.administrator_uid;
+            let distinct: std::collections::BTreeSet<u32> =
+                [engine_uid, host_uid, grader_uid, admin_uid]
+                    .into_iter()
+                    .collect();
+            assert_eq!(
+                distinct.len(),
+                4,
+                "all 4 formal principals must have distinct UIDs"
+            );
+
+            // Test every one of the C(4,2) = 6 duplicate UID pairs.
+            for pair_label in [
+                "engine==host",
+                "engine==grader",
+                "engine==admin",
+                "host==grader",
+                "host==admin",
+                "grader==admin",
+            ] {
+                let mut h = fx.host.clone();
+                let mut s = fx.set.clone();
+                match pair_label {
+                    "engine==host" => {
+                        h.host_uid = engine_uid;
+                        s.host.uid = engine_uid;
+                    }
+                    "engine==grader" => {
+                        h.grader_uid = engine_uid;
+                        s.grader.uid = engine_uid;
+                    }
+                    "engine==admin" => {
+                        h.administrator_uid = engine_uid;
+                        s.administrator.uid = engine_uid;
+                    }
+                    "host==grader" => {
+                        h.grader_uid = host_uid;
+                        s.grader.uid = host_uid;
+                    }
+                    "host==admin" => {
+                        h.administrator_uid = host_uid;
+                        s.administrator.uid = host_uid;
+                    }
+                    "grader==admin" => {
+                        h.administrator_uid = grader_uid;
+                        s.administrator.uid = grader_uid;
+                    }
+                    _ => unreachable!(),
+                }
+                h.credential_binding_digest = s.credential_binding_digest_v2().unwrap();
+                h.id = h.recompute_id().unwrap();
+                s.host_registration_id = h.id.clone();
+                s.id = format!("formal-principals-{}", h.id);
+                assert!(
+                    s.validate_serving_host(&h).is_err(),
+                    "duplicate principal UID pair {pair_label} must be rejected"
+                );
+            }
+
+            // Simulated 4-UID SO_PEERCRED matrix on live framed authority handler.
+            fx.start_authority().await;
+            let before_matrix = persistent_db_snapshot(&fx.db_path);
+            let foreign_uid = [engine_uid, host_uid, grader_uid, admin_uid]
+                .into_iter()
+                .max()
+                .unwrap()
+                + 99;
+            let foreign_peer =
+                crate::executor::ObservedPeerIdentity::for_test(foreign_uid, 0, Some(91_009));
+            let engine_other_pid =
+                crate::executor::ObservedPeerIdentity::for_test(engine_uid, 0, Some(91_010));
+
+            let prep_exec_cmd = FormalOperatorCommand::PrepareExecution {
+                ticket_id: "ticket-missing".into(),
+                target_id: "t1".into(),
+                side: crate::streaming_evaluator::ExecutionSide::Candidate,
+                mandatory_context: "ctx".into(),
+                task_input_utf8: "in".into(),
+                max_cost_micros: 10,
+                lease_seconds: 3_600,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+            };
+            let prep_grade_cmd = FormalOperatorCommand::PrepareGrade {
+                ticket_id: "ticket-missing".into(),
+                target_id: "t1".into(),
+            };
+            let seal_cmd = FormalOperatorCommand::SealBudget {
+                ticket_id: "ticket-missing".into(),
+                reason: "lc05".into(),
+            };
+            let status_cmd = FormalOperatorCommand::Status {
+                ticket_id: None,
+                pointer_profile_id: None,
+            };
+
+            let mismatch_cases: Vec<(
+                &str,
+                crate::executor::ObservedPeerIdentity,
+                &str,
+                FormalOperatorCommand,
+            )> = vec![
+                (
+                    "host_uid_on_grader_cmd",
+                    fx.host_peer.clone(),
+                    fx.grader_secret,
+                    prep_grade_cmd.clone(),
+                ),
+                (
+                    "host_uid_on_admin_cmd",
+                    fx.host_peer.clone(),
+                    fx.admin_secret,
+                    seal_cmd.clone(),
+                ),
+                (
+                    "grader_uid_on_host_cmd",
+                    fx.grader_peer.clone(),
+                    fx.host_secret,
+                    prep_exec_cmd.clone(),
+                ),
+                (
+                    "grader_uid_on_admin_cmd",
+                    fx.grader_peer.clone(),
+                    fx.admin_secret,
+                    seal_cmd.clone(),
+                ),
+                (
+                    "admin_uid_on_host_cmd",
+                    fx.admin_peer.clone(),
+                    fx.host_secret,
+                    prep_exec_cmd.clone(),
+                ),
+                (
+                    "admin_uid_on_grader_cmd",
+                    fx.admin_peer.clone(),
+                    fx.grader_secret,
+                    prep_grade_cmd.clone(),
+                ),
+                (
+                    "engine_uid_on_host_cmd",
+                    engine_other_pid.clone(),
+                    fx.host_secret,
+                    prep_exec_cmd.clone(),
+                ),
+                (
+                    "engine_uid_on_grader_cmd",
+                    engine_other_pid.clone(),
+                    fx.grader_secret,
+                    prep_grade_cmd.clone(),
+                ),
+                (
+                    "engine_uid_on_admin_cmd",
+                    engine_other_pid.clone(),
+                    fx.admin_secret,
+                    seal_cmd.clone(),
+                ),
+                (
+                    "worker_uid_on_status_cmd",
+                    fx.worker_peer.clone(),
+                    fx.worker_secret,
+                    status_cmd.clone(),
+                ),
+                (
+                    "foreign_uid_on_status",
+                    foreign_peer.clone(),
+                    fx.admin_secret,
+                    status_cmd.clone(),
+                ),
+                (
+                    "foreign_uid_on_host_cmd",
+                    foreign_peer.clone(),
+                    fx.host_secret,
+                    prep_exec_cmd,
+                ),
+                (
+                    "foreign_uid_on_grader_cmd",
+                    foreign_peer.clone(),
+                    fx.grader_secret,
+                    prep_grade_cmd,
+                ),
+                (
+                    "foreign_uid_on_admin_cmd",
+                    foreign_peer,
+                    fx.admin_secret,
+                    seal_cmd,
+                ),
+            ];
+            for (label, peer, secret, cmd) in mismatch_cases {
+                let (res, raw) = send_owned_cmd(fx.owner(), peer, secret, cmd).await;
+                assert!(
+                    res.is_err(),
+                    "{label} must fail with formal_peer_role_mismatch"
+                );
+                assert_bare_coded(&raw, "formal_peer_role_mismatch");
+            }
+            assert_eq!(
+                persistent_db_snapshot(&fx.db_path),
+                before_matrix,
+                "all SO_PEERCRED mismatches must write 0 rows"
+            );
+
+            // Positive controls: Host, Grader, and Admin succeed on Status with matching UIDs;
+            // Worker passes SO_PEERCRED authentication on StageByReference (reaches business check
+            // candidate_absent rather than formal_peer_role_mismatch).
+            for (label, peer, secret) in [
+                ("host_status", fx.host_peer.clone(), fx.host_secret),
+                ("grader_status", fx.grader_peer.clone(), fx.grader_secret),
+                ("admin_status", fx.admin_peer.clone(), fx.admin_secret),
+            ] {
+                let (res, _raw) =
+                    send_owned_cmd(fx.owner(), peer, secret, status_cmd.clone()).await;
+                let ok = res.unwrap_or_else(|e| panic!("{label} should succeed, got {e:?}"));
+                assert_eq!(ok["serving_principal_uid"], json!(engine_uid));
+            }
+            let (worker_res, worker_raw) = send_owned_cmd(
+                fx.owner(),
+                fx.worker_peer.clone(),
+                fx.worker_secret,
+                FormalOperatorCommand::StageByReference {
+                    request: StageByReferenceRequest {
+                        schema_version: STAGE_BY_REFERENCE_SCHEMA.into(),
+                        candidate_id: "missing-cand-lc05".into(),
+                        bundle_digest: hash(b"missing-bundle-lc05"),
+                    },
+                },
+            )
+            .await;
+            assert!(worker_res.is_err());
+            assert_state_conflict_coded(&worker_raw, "candidate_absent");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before_matrix);
+            fx.stop_authority().await;
+        }
+
         println!("{DONE}");
     }
 }
