@@ -16,11 +16,13 @@ use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 
 /// Maximum newline-delimited JSON-RPC frame accepted on bridge stdin (64 KiB),
 /// matching `evo-mcp`.
@@ -206,15 +208,10 @@ impl BridgeServer {
             return first.into_tool_result();
         }
 
-        let Some(refreshed) = refresh_active_bank_epoch(
-            &self.client,
-            &self.startup.endpoint,
-            &self.startup.token,
-            &bank_id,
-        )
-        .await
-        else {
-            return first.into_tool_result();
+        let refreshed = match refresh_active_bank_epoch(&self.client, &self.startup, &bank_id).await
+        {
+            Ok(bank) => bank,
+            Err(err) => return structured_error(err.code(), None),
         };
 
         self.update_active_bank(refreshed.clone());
@@ -386,7 +383,8 @@ enum PumpOutcome {
 }
 
 /// Serves a [`BridgeServer`] over arbitrary async streams through a bounded
-/// duplicate-key-rejecting line pump (plan2:MT-07, plan2:MT-09).
+/// duplicate-key-rejecting line pump that rejects duplicate in-flight JSON-RPC
+/// request IDs before forwarding to the MCP service (plan2:MT-07, plan2:MT-09).
 ///
 /// # Errors
 ///
@@ -395,18 +393,43 @@ enum PumpOutcome {
 pub async fn serve_bridge_strict<R, W>(
     server: BridgeServer,
     reader: R,
-    writer: W,
+    mut writer: W,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + Send + Unpin + 'static,
 {
+    let in_flight_ids: Arc<Mutex<HashSet<Value>>> = Arc::new(Mutex::new(HashSet::new()));
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = out_rx.recv().await {
+            writer.write_all(&frame).await?;
+            writer.flush().await?;
+        }
+        writer.shutdown().await?;
+        Ok::<(), std::io::Error>(())
+    });
+
+    let (rmcp_read, rmcp_write) = tokio::io::duplex(MAX_TOOL_RESPONSE_BYTES + 64 * 1024);
+    let resp_in_flight = in_flight_ids.clone();
+    let resp_out_tx = out_tx.clone();
+    let response_pump = tokio::spawn(async move {
+        pump_outgoing_responses(rmcp_read, resp_in_flight, resp_out_tx).await
+    });
+
     let (validated_reader, validated_writer) = tokio::io::duplex(MCP_MAX_FRAME_BYTES + 1);
-    let pump = tokio::spawn(pump_strict_frames(reader, validated_writer));
-    let service = match server.serve((validated_reader, writer)).await {
+    let pump = tokio::spawn(pump_strict_frames(
+        reader,
+        validated_writer,
+        in_flight_ids,
+        out_tx,
+    ));
+    let service = match server.serve((validated_reader, rmcp_write)).await {
         Ok(service) => service,
         Err(error) => {
             let pump_outcome = pump.await??;
+            let _ = response_pump.await;
+            let _ = writer_task.await;
             if pump_outcome == PumpOutcome::EmptyEof {
                 return Ok(());
             }
@@ -416,6 +439,8 @@ where
     let (pump_result, service_result) = tokio::join!(pump, service.waiting());
     let _ = pump_result??;
     service_result?;
+    response_pump.await??;
+    writer_task.await??;
     Ok(())
 }
 
@@ -481,7 +506,12 @@ impl BridgeRunError {
     }
 }
 
-async fn pump_strict_frames<R, W>(reader: R, mut writer: W) -> std::io::Result<PumpOutcome>
+async fn pump_strict_frames<R, W>(
+    reader: R,
+    mut writer: W,
+    in_flight_ids: Arc<Mutex<HashSet<Value>>>,
+    out_tx: mpsc::UnboundedSender<Vec<u8>>,
+) -> std::io::Result<PumpOutcome>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -526,10 +556,80 @@ where
         }
         reject_duplicate_json_keys(line)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        let parsed: Value = serde_json::from_slice(line)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         saw_frame = true;
+
+        if let Some(obj) = parsed.as_object() {
+            if obj.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
+                && let Some(req_id) = obj.get("params").and_then(|p| p.get("requestId"))
+            {
+                in_flight_ids
+                    .lock()
+                    .expect("bridge in_flight_ids lock poisoned")
+                    .remove(req_id);
+            } else if obj.contains_key("method")
+                && let Some(req_id) = obj.get("id")
+                && !req_id.is_null()
+            {
+                let inserted = in_flight_ids
+                    .lock()
+                    .expect("bridge in_flight_ids lock poisoned")
+                    .insert(req_id.clone());
+                if !inserted {
+                    let mut err_bytes = serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32600,
+                            "message": "duplicate in-flight request id"
+                        }
+                    }))
+                    .map_err(std::io::Error::other)?;
+                    err_bytes.push(b'\n');
+                    let _ = out_tx.send(err_bytes);
+                    frame.clear();
+                    continue;
+                }
+            }
+        }
+
         writer.write_all(line).await?;
         writer.write_all(b"\n").await?;
         writer.flush().await?;
         frame.clear();
+    }
+}
+
+async fn pump_outgoing_responses<R>(
+    reader: R,
+    in_flight_ids: Arc<Mutex<HashSet<Value>>>,
+    out_tx: mpsc::UnboundedSender<Vec<u8>>,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::with_capacity(8 * 1024);
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(trimmed)
+            && (obj.contains_key("result") || obj.contains_key("error"))
+            && let Some(req_id) = obj.get("id")
+        {
+            in_flight_ids
+                .lock()
+                .expect("bridge in_flight_ids lock poisoned")
+                .remove(req_id);
+        }
+        if out_tx.send(line.clone()).is_err() {
+            return Ok(());
+        }
     }
 }

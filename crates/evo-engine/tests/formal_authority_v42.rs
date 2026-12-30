@@ -333,3 +333,50 @@ async fn copied_public_principal_body_or_admin_alias_does_not_authenticate_forma
     s.commit().await.unwrap();
     store.close().await;
 }
+
+/// A formal dispatch carries no job claim, so a job's group is closed to it.
+#[tokio::test]
+async fn a_formal_dispatch_cannot_name_a_jobs_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("db")).await.unwrap();
+    let broker = PersistentModelBroker::new(
+        store.clone(),
+        LabeledTransport,
+        BrokerConfig {
+            billing_scope: "billing".into(),
+            actor: "host".into(),
+            currency: "USD".into(),
+            pricing_version: "v1".into(),
+            max_cost_micros: 1,
+            lease_seconds: 60,
+        },
+    )
+    .unwrap();
+    let identity = "0".repeat(64);
+    let mut request = labeled_request();
+    request.task.ticket_id = format!("management-episode-{identity}");
+    let refused = broker.dispatch_formal_task("n", request.clone()).await;
+    assert!(
+        matches!(&refused, Err(Error::Conflict(code)) if code == "management_job_group_requires_claim"),
+        "{refused:?}"
+    );
+    let ctx = Context::new("n", "host", Role::Host).unwrap();
+    let call_id = format!(
+        "formal-call-{}",
+        &hash(request.task.request_digest.as_bytes())[..32]
+    );
+    assert!(
+        store
+            .budget_call(&ctx, "billing", &call_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // One digit short of a job identity: the next check is the one that answers.
+    request.task.ticket_id = format!("management-episode-{}", &identity[1..]);
+    assert!(matches!(
+        broker.dispatch_formal_task("n", request).await,
+        Err(Error::Forbidden)
+    ));
+    store.close().await;
+}
