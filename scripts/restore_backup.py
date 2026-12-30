@@ -633,6 +633,7 @@ UNCOMPARED_STORED_SCHEMAS = (
     "rsia.environment_signature.v1",
     "rsia.delivery_surface.v1",
     "rsia.delivery_surface_selection.v1",
+    "rsia.host_certification.v1",
 )
 
 def protected_facts(con,namespaces):

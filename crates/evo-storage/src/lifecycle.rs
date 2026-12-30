@@ -4128,6 +4128,12 @@ async fn cleanup_node_content(
     let schema = value
         .get("schema_version")
         .and_then(|v| v.as_str())
+        .or_else(|| {
+            value
+                .get("schema")
+                .and_then(|v| v.as_str())
+                .filter(|s| *s == "rsia.host_certification.v1")
+        })
         .unwrap_or("");
     let record_kind = value
         .get("record_kind")
@@ -4282,6 +4288,9 @@ async fn cleanup_node_content(
         // Delivery surface records and current-pointer selections record serve
         // configuration identity, not source-derived content; keep across revocations.
         ("artifact", "rsia.delivery_surface.v1" | "rsia.delivery_surface_selection.v1", _) => true,
+        // Host certifications record admin-witnessed host eligibility metadata,
+        // not source-derived content; keep across revocations.
+        ("artifact", "rsia.host_certification.v1", _) => true,
         // Monitoring facts that are scope management, accounting or results: the
         // consolidation scope index, the terminal run record (outcome and the
         // budget call ids it reconciles) and an environment-drift invalidation

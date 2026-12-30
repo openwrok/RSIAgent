@@ -315,6 +315,7 @@ pub const DELIVERY_SURFACE_SELECTIONS_CAPACITY_NAME: &str = "delivery_surface_se
 pub const MAX_FORMAL_REGISTRATION_VERSIONS: u64 = 1_000;
 pub const MAX_META_HOLDOUTS: u64 = 10;
 pub const MAX_HOST_CERTIFICATIONS: u64 = 100;
+pub const HOST_CERTIFICATIONS_CAPACITY_NAME: &str = "host_certifications";
 pub const MAX_ROUTING_POLICIES: u64 = 1_000;
 pub const MAX_ROUTING_BINDINGS: u64 = 10_000;
 pub const MAX_ACTIVE_MODEL_SERVICES: u64 = 1_000;
