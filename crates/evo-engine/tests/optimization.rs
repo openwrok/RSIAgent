@@ -1813,9 +1813,10 @@ async fn exercise_missing_watermark<'a>(make_request: impl Fn() -> OptimizationS
     // First real write wrote the level-0 row (plan2:D-119); delete it directly
     // to exercise missing-watermark refusal without auto-recreation.
     {
-        let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
-            .await
-            .unwrap();
+        let pool =
+            evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+                .await
+                .unwrap();
         evo_storage::sqlx::query("DELETE FROM revoke_watermark WHERE namespace='tenant'")
             .execute(&pool)
             .await

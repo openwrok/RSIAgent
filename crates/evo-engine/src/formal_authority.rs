@@ -4464,8 +4464,8 @@ pub async fn resolve_compiler_inputs(
         .watermark(ctx)
         .await?
         .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
-    let sequence = u64::try_from(watermark.0)
-        .map_err(|_| Error::Conflict("unknown watermark".into()))?;
+    let sequence =
+        u64::try_from(watermark.0).map_err(|_| Error::Conflict("unknown watermark".into()))?;
     if selection.schema_version != "rsia.formal_profile_selection.v1"
         || selection.profile_id != request.profile.id
         || selection.registration_digest != fingerprint(&profile)?
@@ -9285,8 +9285,8 @@ pub(crate) async fn resolve_current_compiler_inputs_inner(
         let watermark = crate::boxed(|| s.watermark(ctx))
             .await?
             .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
-        let sequence = u64::try_from(watermark.0)
-            .map_err(|_| Error::Conflict("unknown watermark".into()))?;
+        let sequence =
+            u64::try_from(watermark.0).map_err(|_| Error::Conflict("unknown watermark".into()))?;
         if selection.schema_version != "rsia.formal_profile_selection.v1"
             || selection.profile_id != request.profile.id
             || selection.registration_digest != fingerprint(&profile)?

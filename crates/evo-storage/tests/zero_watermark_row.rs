@@ -34,10 +34,7 @@ fn dir_snapshot(root: &Path) -> BTreeMap<String, String> {
 
 fn phase1_migrator() -> Migrator {
     let mut migrations = sqlx::migrate!("./migrations");
-    migrations
-        .migrations
-        .to_mut()
-        .retain(|m| m.version <= 8);
+    migrations.migrations.to_mut().retain(|m| m.version <= 8);
     assert_eq!(
         migrations.iter().map(|m| m.version).collect::<Vec<_>>(),
         vec![1, 2, 4, 5, 6, 7, 8]
@@ -188,8 +185,16 @@ async fn first_real_write_creates_level_zero_row_across_write_points() {
     // 6. Direct helper idempotence (`insert_level0_revoke_watermark`).
     store.close().await;
     let mut conn = open_raw(&path, false).await;
-    assert!(insert_level0_revoke_watermark(&mut conn, "ns-backfill").await.unwrap());
-    assert!(!insert_level0_revoke_watermark(&mut conn, "ns-backfill").await.unwrap());
+    assert!(
+        insert_level0_revoke_watermark(&mut conn, "ns-backfill")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !insert_level0_revoke_watermark(&mut conn, "ns-backfill")
+            .await
+            .unwrap()
+    );
     conn.close().await.unwrap();
 
     // 7. Reopening a Phase-2 DB (including unread namespaces) succeeds cleanly.
@@ -299,11 +304,12 @@ async fn deleting_watermark_row_with_existing_state_refuses_write_without_auto_b
             matches!(err, Error::Conflict(ref msg) if msg.contains("missing source revoke watermark")),
             "{state_kind}: {err:?}"
         );
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM revoke_watermark WHERE namespace=?")
-            .bind(&ns)
-            .fetch_one(&mut conn)
-            .await
-            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM revoke_watermark WHERE namespace=?")
+                .bind(&ns)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
         assert_eq!(count, 0, "{state_kind}");
         conn.close().await.unwrap();
     }
@@ -319,10 +325,12 @@ async fn pre_migration_missing_watermark_refuses_with_zero_writes_and_unchanged_
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rsia.sqlite3");
         let mut conn = open_raw(&path, true).await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA journal_mode = {journal_mode}")))
-            .execute(&mut conn)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA journal_mode = {journal_mode}"
+        )))
+        .execute(&mut conn)
+        .await
+        .unwrap();
         phase1_migrator().run(&mut conn).await.unwrap();
         match state_kind {
             "objects" => {
@@ -402,7 +410,11 @@ async fn pre_migration_missing_watermark_refuses_with_zero_writes_and_unchanged_
 
         // After backfilling the level-0 row via the shared helper, Store::open upgrades cleanly.
         let mut backfill = open_raw(&path, false).await;
-        assert!(insert_level0_revoke_watermark(&mut backfill, "legacy").await.unwrap());
+        assert!(
+            insert_level0_revoke_watermark(&mut backfill, "legacy")
+                .await
+                .unwrap()
+        );
         backfill.close().await.unwrap();
 
         let opened = Store::open(&path).await.unwrap();

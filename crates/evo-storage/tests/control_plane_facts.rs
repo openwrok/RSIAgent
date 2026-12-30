@@ -137,7 +137,11 @@ async fn facts_cover_watermarks_tombstones_protected_objects_and_root_budget_row
 
     let facts = read_control_plane_facts(&path).await.unwrap();
     assert_eq!(
-        facts.namespaces.iter().map(String::as_str).collect::<Vec<_>>(),
+        facts
+            .namespaces
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
         vec!["n", "unmarked"]
     );
     assert_eq!(facts.watermarks.len(), 1);

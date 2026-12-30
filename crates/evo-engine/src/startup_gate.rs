@@ -898,11 +898,7 @@ fn compare_facts(
                     mark.seq
                 ));
             }
-            if anchor
-                .tombstones
-                .keys()
-                .any(|(tomb_ns, _)| tomb_ns == ns)
-            {
+            if anchor.tombstones.keys().any(|(tomb_ns, _)| tomb_ns == ns) {
                 return Err(format!(
                     "namespace added after the backup has a tombstone at revocation level 0 (namespace {ns}); {RERUN}"
                 ));

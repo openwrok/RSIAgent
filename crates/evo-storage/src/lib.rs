@@ -3750,14 +3750,13 @@ pub async fn insert_level0_revoke_watermark(
     conn: &mut sqlx::SqliteConnection,
     namespace: &str,
 ) -> Result<bool> {
-    let res = sqlx::query(
-        "INSERT OR IGNORE INTO revoke_watermark(namespace,seq,digest) VALUES(?,0,?)",
-    )
-    .bind(namespace)
-    .bind(ZERO_WATERMARK_DIGEST)
-    .execute(conn)
-    .await
-    .map_err(internal)?;
+    let res =
+        sqlx::query("INSERT OR IGNORE INTO revoke_watermark(namespace,seq,digest) VALUES(?,0,?)")
+            .bind(namespace)
+            .bind(ZERO_WATERMARK_DIGEST)
+            .execute(conn)
+            .await
+            .map_err(internal)?;
     Ok(res.rows_affected() == 1)
 }
 

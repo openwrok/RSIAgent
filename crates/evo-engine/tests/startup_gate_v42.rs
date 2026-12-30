@@ -2432,8 +2432,16 @@ async fn a_new_level_zero_namespace_recorded_in_v3_receipt_is_admitted() {
             .unwrap();
     assert_eq!(receipt["schema_version"], RESTORE_RECEIPT_SCHEMA);
     assert_eq!(receipt["new_namespaces"], json!(["alpha", "zeta"]));
-    assert!(receipt["trusted_anchor"]["watermarks"].get("alpha").is_none());
-    assert!(receipt["trusted_anchor"]["watermarks"].get("zeta").is_none());
+    assert!(
+        receipt["trusted_anchor"]["watermarks"]
+            .get("alpha")
+            .is_none()
+    );
+    assert!(
+        receipt["trusted_anchor"]["watermarks"]
+            .get("zeta")
+            .is_none()
+    );
 
     let data = restored.join("rsia.sqlite3");
     let decision = StartupGate::new(&data, Some(&anchor))

@@ -407,10 +407,9 @@ async fn fresh_instance_first_compile_succeeds_at_level_zero_and_missing_waterma
     {
         let mut session = store.session().await.unwrap();
         let req = request(&f);
-        let err = resolve_compiler_inputs(&mut session, &worker, &req)
-            .await
-            .err()
-            .expect("missing watermark must fail even at revoke_watermark == 0");
+        let Err(err) = resolve_compiler_inputs(&mut session, &worker, &req).await else {
+            panic!("missing watermark must fail even at revoke_watermark == 0");
+        };
         assert!(
             matches!(err, evo_core::Error::Conflict(ref msg) if msg.contains("missing source revoke watermark")),
             "{err:?}"
