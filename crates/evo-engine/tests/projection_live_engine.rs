@@ -1889,3 +1889,591 @@ async fn formal_local_host_writes_keep_projections_complete_without_backfill() {
     assert_eq!(bf.reports.source, 2);
     store.close().await;
 }
+
+impl ParityHarness {
+    async fn attach_holdout_source(&self, tag: &str, holdout_source_run_id: &str) {
+        let src = authority(
+            holdout_source_run_id,
+            &format!("holdout source for holdout-{tag}"),
+        );
+        store_trace_authority(&self.store, &self.host, &src)
+            .await
+            .unwrap();
+        let holdout_sid = format!(
+            "e05-{}",
+            fingerprint(&("protected_holdout_v41", format!("holdout-{tag}"))).unwrap()
+        );
+        let mut session = self.store.session().await.unwrap();
+        session
+            .put_edge(
+                &self.admin,
+                "artifact",
+                &holdout_sid,
+                "run",
+                holdout_source_run_id,
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    async fn record_active_release(
+        &self,
+        release_id: &str,
+        candidate: &CurrentReleaseCandidateRecord,
+        report_id: &str,
+    ) {
+        let report_sid = format!(
+            "e05-{}",
+            fingerprint(&("formal_evaluation_v2", report_id)).unwrap()
+        );
+        let mut session = self.store.session().await.unwrap();
+        session
+            .put(
+                &self.admin,
+                "release",
+                release_id,
+                self.admin.actor(),
+                &json!({
+                    "schema_version": "rsia.persistent_release.v1",
+                    "id": release_id,
+                    "candidate_id": candidate.id,
+                    "bundle_digest": candidate.bundle_digest,
+                    "environment_digest": candidate.environment_digest,
+                    "profile_id": candidate.profile_id,
+                    "parent_digest": candidate.parent_digest,
+                    "report_id": report_id,
+                    "state": "active",
+                }),
+            )
+            .await
+            .unwrap();
+        session
+            .put_edge(
+                &self.admin,
+                "release",
+                release_id,
+                "artifact",
+                &candidate.id,
+            )
+            .await
+            .unwrap();
+        session
+            .put_edge(&self.admin, "release", release_id, "artifact", &report_sid)
+            .await
+            .unwrap();
+        session
+            .sync_candidate_projection_state(&self.admin, &candidate.id)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+}
+
+/// Differential live-vs-backfill matrix across 2 revocation scopes (candidate source
+/// vs holdout-only source) x 2 release states (without vs with active release), where
+/// every candidate also has an EarlyStopped or Invalid report in addition to its
+/// CompleteBatch report. After cleanup reaches Complete, clearing both projection
+/// tables and running backfill must produce identical `(state, report_id, report_digest)`
+/// for every still-parseable source row (plan2:AM-40, plan2:A1-16).
+#[tokio::test]
+async fn differential_live_vs_backfill_across_revocation_and_release_matrix() {
+    #[derive(Clone, Copy)]
+    enum RevokeKind {
+        CandidateSource,
+        HoldoutOnly,
+    }
+    #[derive(Clone, Copy)]
+    enum ExtraKind {
+        EarlyStopped,
+        Invalid,
+    }
+
+    let cases = [
+        (
+            "cand-no-rel",
+            RevokeKind::CandidateSource,
+            false,
+            ExtraKind::EarlyStopped,
+        ),
+        (
+            "cand-with-rel",
+            RevokeKind::CandidateSource,
+            true,
+            ExtraKind::Invalid,
+        ),
+        (
+            "holdout-no-rel",
+            RevokeKind::HoldoutOnly,
+            false,
+            ExtraKind::EarlyStopped,
+        ),
+        (
+            "holdout-with-rel",
+            RevokeKind::HoldoutOnly,
+            true,
+            ExtraKind::Invalid,
+        ),
+    ];
+
+    for (label, revoke_kind, has_active_release, extra_kind) in cases {
+        let mut h = ParityHarness::new(&format!("diff-{label}")).await;
+        let cand_id = d(&format!("cand-{label}"));
+        let cand_src = format!("src-cand-{label}");
+        let holdout_src = format!("src-holdout-{label}");
+        let cand = h
+            .stage_candidate(&cand_id, &cand_src, &format!("rule for {label}"))
+            .await;
+
+        let comp_tag = format!("comp-{label}");
+        let ticket_comp = h.issue_ticket(&comp_tag, &cand, false).await;
+        h.grade_target(&ticket_comp, "r0", "ok", "wrong").await;
+        h.grade_target(&ticket_comp, "r1", "ok", "wrong").await;
+        h.grade_target(&ticket_comp, "a0", "ok", "ok").await;
+        IndependentEvaluationControl::finalize_complete(
+            &h.evaluator,
+            &h.store,
+            &ticket_comp,
+            1_000,
+        )
+        .await
+        .unwrap();
+        h.attach_holdout_source(&comp_tag, &holdout_src).await;
+
+        let extra_tag = format!("extra-{label}");
+        let ticket_extra = match extra_kind {
+            ExtraKind::EarlyStopped => {
+                let tid = h.issue_ticket(&extra_tag, &cand, true).await;
+                h.grade_target(&tid, "a0", "wrong", "ok").await;
+                let st = IndependentEvaluationControl::status(&h.evaluator, &h.store, &tid)
+                    .await
+                    .unwrap();
+                assert_eq!(st.ticket.lifecycle, TicketLifecycle::EarlyStopped);
+                tid
+            }
+            ExtraKind::Invalid => {
+                let tid = h.issue_ticket(&extra_tag, &cand, false).await;
+                IndependentEvaluationControl::invalidate(
+                    &h.evaluator,
+                    &h.store,
+                    &tid,
+                    "environment_mismatch",
+                    1_050,
+                )
+                .await
+                .unwrap();
+                tid
+            }
+        };
+
+        if has_active_release {
+            h.record_active_release(&format!("rel-{label}"), &cand, &ticket_comp)
+                .await;
+        }
+
+        let target_run = match revoke_kind {
+            RevokeKind::CandidateSource => cand_src.as_str(),
+            RevokeKind::HoldoutOnly => holdout_src.as_str(),
+        };
+        h.revoke_and_complete(target_run).await;
+
+        let (live_cands, live_reps) = snapshot_projections(&h.path).await;
+        let expected_cand_state = match (revoke_kind, has_active_release) {
+            (RevokeKind::CandidateSource, _) => "revoked",
+            (RevokeKind::HoldoutOnly, true) => "approved",
+            (RevokeKind::HoldoutOnly, false) => "pending",
+        };
+        let expected_extra_state = match revoke_kind {
+            RevokeKind::CandidateSource => "revoked",
+            RevokeKind::HoldoutOnly => "active",
+        };
+        let live_cand = &live_cands[&("n".into(), cand_id.clone())];
+        assert_eq!(
+            live_cand.state, expected_cand_state,
+            "case {label}: unexpected live candidate state"
+        );
+        assert_eq!(
+            live_cand.report_id.as_deref(),
+            Some(ticket_comp.as_str()),
+            "case {label}: candidate report_id must remain CompleteBatch report"
+        );
+        assert_eq!(
+            live_reps[&("n".into(), ticket_comp.clone())].state,
+            "revoked",
+            "case {label}: CompleteBatch report must be revoked"
+        );
+        assert_eq!(
+            live_reps[&("n".into(), ticket_extra.clone())].state,
+            expected_extra_state,
+            "case {label}: unexpected extra report state"
+        );
+
+        // Clear BOTH projection tables and backfill on the exact same database.
+        {
+            let mut conn = raw(&h.path).await;
+            sqlx::query("DELETE FROM view_candidate_index")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM view_report_index")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        backfill_projections(&h.store).await.unwrap();
+        let (bf_cands, bf_reps) = snapshot_projections(&h.path).await;
+
+        // For every row whose source object is still parseable (present in backfill),
+        // `(state, report_id, report_digest)` must equal the live row before clearing.
+        for (key, bf_row) in &bf_cands {
+            let live_row = &live_cands[key];
+            assert_eq!(
+                (
+                    live_row.state.as_str(),
+                    live_row.report_id.as_deref(),
+                    live_row.report_digest.as_deref()
+                ),
+                (
+                    bf_row.state.as_str(),
+                    bf_row.report_id.as_deref(),
+                    bf_row.report_digest.as_deref()
+                ),
+                "case {label}: live vs backfill candidate mismatch for {key:?}"
+            );
+        }
+        match revoke_kind {
+            RevokeKind::CandidateSource => {
+                assert!(
+                    bf_cands.is_empty(),
+                    "case {label}: redacted candidate is unparseable for backfill"
+                );
+            }
+            RevokeKind::HoldoutOnly => {
+                assert_eq!(
+                    bf_cands.len(),
+                    1,
+                    "case {label}: unredacted candidate must be backfilled"
+                );
+            }
+        }
+        assert_eq!(
+            bf_reps.len(),
+            2,
+            "case {label}: both reports stay parseable"
+        );
+        for (key, bf_row) in &bf_reps {
+            let live_row = &live_reps[key];
+            assert_eq!(
+                (live_row.state.as_str(), live_row.report_digest.as_str()),
+                (bf_row.state.as_str(), bf_row.report_digest.as_str()),
+                "case {label}: live vs backfill report mismatch for {key:?}"
+            );
+        }
+        h.store.close().await;
+    }
+}
+
+/// An already-revoked report projection row overwritten during engine re-derivation
+/// or re-judging must remain `revoked` (plan2:AM-40, plan2:D-74).
+#[tokio::test]
+async fn revoked_report_row_remains_revoked_across_engine_rewrite_and_recompute() {
+    let mut h = ParityHarness::new("t2-engine-rewrite").await;
+    let cand_id = d("cand-t2-engine");
+    let cand = h
+        .stage_candidate(&cand_id, "src-t2-engine", "t2 rewrite rule")
+        .await;
+    let ticket_id = h.issue_ticket("t2-engine", &cand, false).await;
+    h.grade_target(&ticket_id, "r0", "ok", "wrong").await;
+    h.grade_target(&ticket_id, "r1", "ok", "wrong").await;
+    h.grade_target(&ticket_id, "a0", "ok", "ok").await;
+    IndependentEvaluationControl::finalize_complete(&h.evaluator, &h.store, &ticket_id, 1_000)
+        .await
+        .unwrap();
+
+    // Compute the exact derived report id first on an identical call by inspecting what
+    // recompute produces, or pre-seed a `revoked` row for an invalidation overwrite.
+    let ticket_inv = h.issue_ticket("t2-inv", &cand, false).await;
+    {
+        let mut session = h.store.session().await.unwrap();
+        session
+            .project_report_recorded(
+                &h.admin,
+                &evo_storage::projection::ReportProjectionInput {
+                    report_id: &ticket_inv,
+                    report_digest: &d("prior-digest"),
+                    record_kind: "formal_evaluation_v2",
+                    report_kind: evo_storage::projection::ReportKind::Formal,
+                    verdict: "early_stopped",
+                    grader_isolation: None,
+                    applicable_config_json: "null",
+                    model_unverified: false,
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    {
+        let mut conn = raw(&h.path).await;
+        sqlx::query(
+            "UPDATE view_report_index SET state='revoked'
+             WHERE namespace='n' AND report_id=?",
+        )
+        .bind(&ticket_inv)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    // Engine overwrite via `invalidate` (with no tombstone on sources) must keep `revoked`.
+    IndependentEvaluationControl::invalidate(
+        &h.evaluator,
+        &h.store,
+        &ticket_inv,
+        "environment_mismatch",
+        1_100,
+    )
+    .await
+    .unwrap();
+    let inv_view =
+        IndependentEvaluationControl::verified_report_view(&h.admin, &h.store, &ticket_inv)
+            .await
+            .unwrap();
+    let (_, reps_after_inv) = snapshot_projections(&h.path).await;
+    let inv_row = &reps_after_inv[&("n".into(), ticket_inv.clone())];
+    assert_eq!(inv_row.state, "revoked");
+    assert_eq!(inv_row.verdict, "invalid");
+    assert_eq!(inv_row.report_digest, inv_view.report_digest);
+
+    // Also verify `recompute_judgment` rewriting a pre-existing `revoked` derived row
+    // keeps `state = 'revoked'`. First run recompute to obtain the deterministic derived id,
+    // reset only the derived artifact object while leaving its projection row marked `revoked`,
+    // then run `recompute_judgment` again.
+    let derived_id =
+        IndependentEvaluationControl::recompute_judgment(&h.evaluator, &h.store, &ticket_id)
+            .await
+            .unwrap();
+    let derived_sid = format!(
+        "e05-{}",
+        fingerprint(&("formal_evaluation_v2", &derived_id)).unwrap()
+    );
+    {
+        let mut conn = raw(&h.path).await;
+        sqlx::query(
+            "UPDATE view_report_index SET state='revoked', report_digest=?
+             WHERE namespace='n' AND report_id=?",
+        )
+        .bind(d("stale-derived-digest"))
+        .bind(&derived_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM objects WHERE namespace='n' AND kind='artifact' AND id=?")
+            .bind(&derived_sid)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "DELETE FROM dependencies WHERE namespace='n' AND src_kind='artifact' AND src_id=?",
+        )
+        .bind(&derived_sid)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    let derived_id_2 =
+        IndependentEvaluationControl::recompute_judgment(&h.evaluator, &h.store, &ticket_id)
+            .await
+            .unwrap();
+    assert_eq!(derived_id_2, derived_id);
+    let derived_view =
+        IndependentEvaluationControl::verified_report_view(&h.admin, &h.store, &derived_id)
+            .await
+            .unwrap();
+    let (_, reps_after_recompute) = snapshot_projections(&h.path).await;
+    let derived_row = &reps_after_recompute[&("n".into(), derived_id)];
+    assert_eq!(derived_row.state, "revoked");
+    assert_eq!(derived_row.report_digest, derived_view.report_digest);
+    h.store.close().await;
+}
+
+/// Cleaning a current `rsia.formal_evaluation.v3` formal report directly (with neither
+/// its ticket nor its candidate in the revocation closure) must mark its
+/// `view_report_index` row `revoked` via the `rsia.formal_evaluation.v3` branch of
+/// `report_id_from_envelope` (plan2:AM-40, plan2:D-74).
+#[tokio::test]
+async fn revoking_current_v3_formal_report_marks_report_row_revoked() {
+    let mut h = ParityHarness::new("t5-v3-report-revoke").await;
+    let cand_id = d("cand-t5-v3");
+    let cand = h
+        .stage_candidate(&cand_id, "src-t5-cand", "t5 v3 rule")
+        .await;
+    let ticket_id = h.issue_ticket("t5-v3", &cand, false).await;
+    h.grade_target(&ticket_id, "r0", "ok", "wrong").await;
+    h.grade_target(&ticket_id, "r1", "ok", "wrong").await;
+    h.grade_target(&ticket_id, "a0", "ok", "ok").await;
+    IndependentEvaluationControl::finalize_complete(&h.evaluator, &h.store, &ticket_id, 1_000)
+        .await
+        .unwrap();
+
+    // Confirm the stored report is truly `rsia.formal_evaluation.v3`.
+    let report_sid = format!(
+        "e05-{}",
+        fingerprint(&("formal_evaluation_v2", &ticket_id)).unwrap()
+    );
+    let report_body: String = {
+        let mut conn = raw(&h.path).await;
+        sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+        )
+        .bind(&report_sid)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+    };
+    let report_json: serde_json::Value = serde_json::from_str(&report_body).unwrap();
+    assert_eq!(
+        report_json["payload"]["schema_version"],
+        "rsia.formal_evaluation.v3"
+    );
+
+    // Attach a dedicated run ONLY to the `rsia.formal_evaluation.v3` report artifact so
+    // neither the evaluation ticket nor the candidate enters the revocation closure.
+    let report_only_run = authority("run-v3-report-only", "direct v3 report source");
+    store_trace_authority(&h.store, &h.host, &report_only_run)
+        .await
+        .unwrap();
+    {
+        let mut session = h.store.session().await.unwrap();
+        session
+            .put_edge(
+                &h.admin,
+                "artifact",
+                &report_sid,
+                "run",
+                "run-v3-report-only",
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    let (cands_before, reps_before) = snapshot_projections(&h.path).await;
+    assert_eq!(
+        cands_before[&("n".into(), cand_id.clone())].state,
+        "pending"
+    );
+    assert_eq!(
+        reps_before[&("n".into(), ticket_id.clone())].state,
+        "active"
+    );
+
+    h.revoke_and_complete("run-v3-report-only").await;
+
+    // Report artifact is preserved (still `rsia.formal_evaluation.v3`) and its row is `revoked`,
+    // while the candidate row (outside the closure) stays `pending`.
+    let report_body_after: String = {
+        let mut conn = raw(&h.path).await;
+        sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+        )
+        .bind(&report_sid)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+    };
+    assert_eq!(report_body_after, report_body);
+    let (cands_after, reps_after) = snapshot_projections(&h.path).await;
+    assert_eq!(reps_after[&("n".into(), ticket_id)].state, "revoked");
+    assert_eq!(cands_after[&("n".into(), cand_id)].state, "pending");
+    h.store.close().await;
+}
+
+/// Recomputing judgment attaches the exact derived `report_id` and `report_digest`
+/// to the candidate named by the ticket's `candidate_dependency_binding`, leaving
+/// unrelated candidate rows untouched (plan2:AM-40, plan2:D-74).
+#[tokio::test]
+async fn recompute_judgment_attaches_derived_report_to_bound_candidate() {
+    let mut h = ParityHarness::new("t6-recompute-bound").await;
+    let bound_cand_id = d("cand-t6-bound");
+    let other_cand_id = d("cand-t6-other");
+    let bound_cand = h
+        .stage_candidate(&bound_cand_id, "src-t6-bound", "t6 bound rule")
+        .await;
+    let _other_cand = h
+        .stage_candidate(&other_cand_id, "src-t6-other", "t6 unrelated rule")
+        .await;
+
+    let ticket_id = h.issue_ticket("t6-bound", &bound_cand, false).await;
+    let issued = IndependentEvaluationControl::status(&h.evaluator, &h.store, &ticket_id)
+        .await
+        .unwrap();
+    let binding = issued
+        .ticket
+        .candidate_dependency_binding
+        .as_ref()
+        .expect("ticket must carry candidate_dependency_binding");
+    assert_eq!(binding.candidate_id, bound_cand_id);
+
+    h.grade_target(&ticket_id, "r0", "ok", "wrong").await;
+    h.grade_target(&ticket_id, "r1", "ok", "wrong").await;
+    h.grade_target(&ticket_id, "a0", "ok", "ok").await;
+    IndependentEvaluationControl::finalize_complete(&h.evaluator, &h.store, &ticket_id, 1_000)
+        .await
+        .unwrap();
+    let orig_view =
+        IndependentEvaluationControl::verified_report_view(&h.admin, &h.store, &ticket_id)
+            .await
+            .unwrap();
+
+    let (cands_before, _) = snapshot_projections(&h.path).await;
+    assert_eq!(
+        cands_before[&("n".into(), bound_cand_id.clone())]
+            .report_id
+            .as_deref(),
+        Some(ticket_id.as_str())
+    );
+    assert_eq!(
+        cands_before[&("n".into(), bound_cand_id.clone())]
+            .report_digest
+            .as_deref(),
+        Some(orig_view.report_digest.as_str())
+    );
+    assert_eq!(
+        cands_before[&("n".into(), other_cand_id.clone())].report_id,
+        None
+    );
+
+    let derived_id =
+        IndependentEvaluationControl::recompute_judgment(&h.evaluator, &h.store, &ticket_id)
+            .await
+            .unwrap();
+    assert_ne!(derived_id, ticket_id);
+    let derived_view =
+        IndependentEvaluationControl::verified_report_view(&h.admin, &h.store, &derived_id)
+            .await
+            .unwrap();
+
+    let (cands_after, reps_after) = snapshot_projections(&h.path).await;
+    assert_eq!(
+        cands_after[&("n".into(), bound_cand_id.clone())]
+            .report_id
+            .as_deref(),
+        Some(derived_id.as_str())
+    );
+    assert_eq!(
+        cands_after[&("n".into(), bound_cand_id)]
+            .report_digest
+            .as_deref(),
+        Some(derived_view.report_digest.as_str())
+    );
+    assert_eq!(
+        cands_after[&("n".into(), other_cand_id)].report_id,
+        None,
+        "unrelated candidate row must remain untouched"
+    );
+    assert_eq!(
+        reps_after[&("n".into(), derived_id)].report_digest,
+        derived_view.report_digest
+    );
+    h.store.close().await;
+}

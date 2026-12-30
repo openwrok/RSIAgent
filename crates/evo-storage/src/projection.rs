@@ -1439,6 +1439,15 @@ pub(crate) fn report_id_from_envelope(record_kind: &str, value: &Value) -> Optio
 
 /// Marks a candidate's projection row (and any report row attached to it) as
 /// `revoked` inside the revocation cleanup transaction (plan2:AM-40, plan2:D-74).
+///
+/// Called only when the candidate node itself is cleaned (redacted or revisited
+/// as already redacted), never when a preserved release enters the closure from
+/// a non-candidate source (such as a holdout-only revocation), matching backfill
+/// semantics (`plan2:A1-16`). Between `begin_revoke` (tombstone write) and
+/// cleanup completion, `view_candidate_index.state` keeps its pre-revocation
+/// value; `state` is a read-only projection column and is never a revocation
+/// gate (authoritative revocation checks always read tombstones and upstream
+/// closures).
 pub(crate) async fn mark_candidate_projection_revoked(
     tx: &mut Transaction<'_, Sqlite>,
     namespace: &str,

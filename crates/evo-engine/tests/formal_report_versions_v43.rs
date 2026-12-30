@@ -1581,6 +1581,16 @@ async fn current_diagnostic_semantics_do_not_grant_promotion_authority() {
     assert_eq!(payload["judgment"], source["payload"]["result"]);
     preserves_old_facts(&before, &image(&fx.db_path));
     let stable = image(&fx.db_path);
+    // Recomputing judgment must attach the newly derived report_id to the candidate row.
+    let recomputed_candidates = table(&stable, "view_candidate_index")["rows"]
+        .as_array()
+        .unwrap();
+    assert_eq!(recomputed_candidates.len(), 1);
+    assert_eq!(
+        recomputed_candidates[0][1][2],
+        hex_text(&current_digest("candidate"))
+    );
+    assert_eq!(recomputed_candidates[0][1][6], hex_text(&derived));
     assert_eq!(
         IndependentEvaluationControl::recompute_judgment(&fx.evaluator, &fx.store, &derived)
             .await
@@ -1657,20 +1667,29 @@ async fn current_diagnostic_semantics_do_not_grant_promotion_authority() {
     assert_eq!(redacted["schema_version"], "rsia.redacted.v1");
     assert_eq!(redacted["original_digest"], hash(derived_body.as_bytes()));
     assert_eq!(redacted["metadata"]["source_ticket_id"], fx.ticket_id);
+    let redacted_candidate: Value = session
+        .need(&admin, "artifact", &current_digest("candidate"))
+        .await
+        .unwrap();
+    assert_eq!(redacted_candidate["schema_version"], "rsia.redacted.v1");
     session.commit().await.unwrap();
     let after_cleanup = image(&fx.db_path);
     assert!(after_cleanup["calls"] == before["calls"]);
-    // Revocation cleanup must mark candidate, original report, and derived judgment rows revoked.
-    for row in table(&after_cleanup, "view_candidate_index")["rows"]
+    // Candidate projection row is marked revoked because the candidate's own source
+    // (`formal-fixture-source`) was revoked and the candidate node itself was redacted.
+    let cleaned_candidates = table(&after_cleanup, "view_candidate_index")["rows"]
         .as_array()
-        .unwrap()
-    {
-        assert_eq!(
-            row[1][10],
-            hex_text("revoked"),
-            "candidate projection row not marked revoked: {row:?}"
-        );
-    }
+        .unwrap();
+    assert_eq!(cleaned_candidates.len(), 1);
+    assert_eq!(
+        cleaned_candidates[0][1][2],
+        hex_text(&current_digest("candidate"))
+    );
+    assert_eq!(
+        cleaned_candidates[0][1][10],
+        hex_text("revoked"),
+        "candidate whose own source was revoked must be marked revoked: {cleaned_candidates:?}"
+    );
     let cleaned_reports = table(&after_cleanup, "view_report_index")["rows"]
         .as_array()
         .unwrap();

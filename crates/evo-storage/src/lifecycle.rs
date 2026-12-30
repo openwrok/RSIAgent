@@ -4537,12 +4537,6 @@ async fn cleanup_node_content(
         {
             crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), &report_id)
                 .await?;
-        } else if node.kind == "release"
-            && schema == "rsia.persistent_release.v1"
-            && let Some(candidate_id) = value["candidate_id"].as_str()
-        {
-            crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), candidate_id)
-                .await?;
         }
         return Ok(());
     }

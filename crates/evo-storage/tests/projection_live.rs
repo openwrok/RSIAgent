@@ -625,7 +625,9 @@ async fn revocation_cleanup_marks_candidate_and_report_projections_revoked_atomi
     assert_eq!(bf.candidates.projected, 0);
     assert_eq!(bf.reports.projected, 0);
 
-    // Preserved release node reached by revocation also marks its candidate projection revoked.
+    // Preserved release node reached by revoking a non-candidate source does NOT
+    // mark its candidate projection revoked: candidate state stays `approved`
+    // unless the candidate node itself is cleaned (matches backfill semantics).
     let f2 = fixture().await;
     {
         let mut session = f2.store.session().await.unwrap();
@@ -703,7 +705,7 @@ async fn revocation_cleanup_marks_candidate_and_report_projections_revoked_atomi
             "unexpected cleanup state: {step:?}"
         );
     }
-    assert_eq!(candidate_rows(&f2.path).await[0].3, "revoked");
+    assert_eq!(candidate_rows(&f2.path).await[0].3, "approved");
 }
 
 async fn finish_cleanup(store: &Store, admin: &Context, job_id: &str, now: i64) {
@@ -1414,4 +1416,447 @@ async fn revocation_updates_are_scoped_by_namespace_and_id_and_cover_redacted_re
     );
     assert_eq!(rep_states[&("ns-a".into(), "rep-other".into())], "active");
     assert_eq!(rep_states[&("ns-b".into(), "rep-pre-red".into())], "active");
+}
+
+#[tokio::test]
+async fn revoked_formal_report_stays_revoked_when_rewritten() {
+    let f = fixture().await;
+    let d1 = hex("revoked-formal-d1");
+    let d2 = hex("revoked-formal-d2");
+
+    // Insert an active formal report row with NO upstream tombstone, then mark the
+    // projection row `revoked` directly so `report_is_revoked_in_tx` returns false
+    // on rewrite. Rewriting the formal row must preserve `state = 'revoked'`, `seq`,
+    // and `created_at_ms` while updating digest and verdict.
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .project_report_recorded(
+                &f.admin,
+                &ReportProjectionInput {
+                    report_id: "rep-formal-rewrite",
+                    report_digest: &d1,
+                    record_kind: "formal_evaluation_v2",
+                    report_kind: ReportKind::Formal,
+                    verdict: "early_stopped",
+                    grader_isolation: None,
+                    applicable_config_json: "null",
+                    model_unverified: false,
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let before = report_rows(&f.path).await;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].6, "active");
+    let orig_seq = before[0].1;
+    let orig_ts = before[0].7;
+
+    {
+        let mut conn = raw(&f.path).await;
+        sqlx::query(
+            "UPDATE view_report_index SET state='revoked'
+             WHERE namespace='ns-a' AND report_id='rep-formal-rewrite'",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .project_report_recorded(
+                &f.admin,
+                &ReportProjectionInput {
+                    report_id: "rep-formal-rewrite",
+                    report_digest: &d2,
+                    record_kind: "formal_evaluation_v2",
+                    report_kind: ReportKind::Formal,
+                    verdict: "improved",
+                    grader_isolation: Some("distinct_uid"),
+                    applicable_config_json: "null",
+                    model_unverified: true,
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    let after = report_rows(&f.path).await;
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        (
+            after[0].1,
+            after[0].2.as_str(),
+            after[0].3.as_str(),
+            after[0].5.as_str(),
+            after[0].6.as_str(),
+            after[0].7
+        ),
+        (
+            orig_seq,
+            "rep-formal-rewrite",
+            d2.as_str(),
+            "improved",
+            "revoked",
+            orig_ts
+        )
+    );
+}
+
+#[tokio::test]
+async fn tombstone_before_cleanup_marks_new_report_revoked_for_ticket_and_candidate_sources() {
+    let f = fixture().await;
+    let now = evo_core::now().unwrap();
+    let p = hex("p-t3");
+    let b = hex("b-t3");
+    let m = hex("m-t3");
+
+    // Case 1: ONLY the ticket's upstream source has a tombstone (cleanup has NOT run).
+    // Candidate has no revoked source/edge and stays `pending`; report object has no
+    // direct edge to the revoked run. Only the ticket root check in `report_is_revoked_in_tx`
+    // can discover the tombstone.
+    let ticket_only_id = "ticket-upstream-only";
+    let ticket_only_sid = envelope_storage_id("evaluation_ticket_v2", ticket_only_id);
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .put(
+                &f.admin,
+                "run",
+                "run-ticket-only-rev",
+                f.admin.actor(),
+                &json!({"id": "run-ticket-only-rev", "goal": "holdout-seed"}),
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &f.admin,
+                "run",
+                "run-cand-clean",
+                f.admin.actor(),
+                &json!({"id": "run-cand-clean", "goal": "clean-seed"}),
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &f.admin,
+                "artifact",
+                "cand-clean-t3",
+                f.admin.actor(),
+                &json!({
+                    "id": "cand-clean-t3",
+                    "schema_version": "rsia.release_candidate.v2",
+                    "bundle_digest": b,
+                    "sources": [{"kind": "run", "id": "run-cand-clean", "content_digest": hex("c-clean")}],
+                }),
+            )
+            .await
+            .unwrap();
+        session
+            .put_edge(
+                &f.admin,
+                "artifact",
+                "cand-clean-t3",
+                "run",
+                "run-cand-clean",
+            )
+            .await
+            .unwrap();
+        session
+            .project_candidate_staged(
+                &f.admin,
+                &CandidateProjectionInput {
+                    candidate_id: "cand-clean-t3",
+                    parent_digest: &p,
+                    bundle_digest: &b,
+                    edit_manifest_digest: &m,
+                    profile_id: "default",
+                    proposer_actor: "worker",
+                },
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &f.admin,
+                "artifact",
+                &ticket_only_sid,
+                f.admin.actor(),
+                &json!({
+                    "schema_version": "rsia.typed_artifact_envelope.v1",
+                    "id": ticket_only_sid,
+                    "record_kind": "evaluation_ticket_v2",
+                    "payload": {
+                        "id": ticket_only_id,
+                        "candidate_digest": "cand-clean-t3",
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        // Only the ticket links to the revoked run; neither candidate nor report has that edge.
+        session
+            .put_edge(
+                &f.admin,
+                "artifact",
+                &ticket_only_sid,
+                "run",
+                "run-ticket-only-rev",
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    LifecycleStore::begin_revoke(
+        &f.admin,
+        &f.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "run-ticket-only-rev".into(),
+        },
+        "ticket_upstream_only_tombstone",
+        now,
+    )
+    .await
+    .unwrap();
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .project_report_recorded(
+                &f.admin,
+                &ReportProjectionInput {
+                    report_id: ticket_only_id,
+                    report_digest: &hex("rd-t3-ticket"),
+                    record_kind: "formal_evaluation_v2",
+                    report_kind: ReportKind::Formal,
+                    verdict: "invalid",
+                    grader_isolation: None,
+                    applicable_config_json: "null",
+                    model_unverified: false,
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let rows = report_rows(&f.path).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].2.as_str(), rows[0].6.as_str()),
+        (ticket_only_id, "revoked")
+    );
+    // Candidate row remains `pending` before cleanup (and its own source was not revoked).
+    assert_eq!(candidate_rows(&f.path).await[0].3, "pending");
+
+    // Case 2: ONLY a source listed in the candidate JSON `sources` array has a tombstone
+    // (cleanup has NOT run). There is NO dependency edge from report, ticket, or candidate
+    // to that run, and the candidate projection row is still `pending`. Only the candidate
+    // `sources` inspection in `report_is_revoked_in_tx` can discover the tombstone.
+    let ticket_src_id = "ticket-cand-sources-only";
+    let ticket_src_sid = envelope_storage_id("evaluation_ticket_v2", ticket_src_id);
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .put(
+                &f.admin,
+                "run",
+                "run-cand-sources-only-rev",
+                f.admin.actor(),
+                &json!({"id": "run-cand-sources-only-rev", "goal": "cand-json-source"}),
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &f.admin,
+                "artifact",
+                "cand-sources-only-t3",
+                f.admin.actor(),
+                &json!({
+                    "id": "cand-sources-only-t3",
+                    "schema_version": "rsia.release_candidate.v2",
+                    "bundle_digest": b,
+                    "sources": [{
+                        "kind": "run",
+                        "id": "run-cand-sources-only-rev",
+                        "content_digest": hex("c-src-only"),
+                    }],
+                }),
+            )
+            .await
+            .unwrap();
+        // Deliberately NO dependency edge to `run-cand-sources-only-rev`.
+        session
+            .project_candidate_staged(
+                &f.admin,
+                &CandidateProjectionInput {
+                    candidate_id: "cand-sources-only-t3",
+                    parent_digest: &p,
+                    bundle_digest: &b,
+                    edit_manifest_digest: &m,
+                    profile_id: "default",
+                    proposer_actor: "worker",
+                },
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &f.admin,
+                "artifact",
+                &ticket_src_sid,
+                f.admin.actor(),
+                &json!({
+                    "schema_version": "rsia.typed_artifact_envelope.v1",
+                    "id": ticket_src_sid,
+                    "record_kind": "evaluation_ticket_v2",
+                    "payload": {
+                        "id": ticket_src_id,
+                        "candidate_digest": "cand-sources-only-t3",
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    LifecycleStore::begin_revoke(
+        &f.admin,
+        &f.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "run-cand-sources-only-rev".into(),
+        },
+        "candidate_sources_only_tombstone",
+        now,
+    )
+    .await
+    .unwrap();
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .project_report_recorded(
+                &f.admin,
+                &ReportProjectionInput {
+                    report_id: ticket_src_id,
+                    report_digest: &hex("rd-t3-sources"),
+                    record_kind: "formal_evaluation_v2",
+                    report_kind: ReportKind::Formal,
+                    verdict: "invalid",
+                    grader_isolation: None,
+                    applicable_config_json: "null",
+                    model_unverified: false,
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let rows = report_rows(&f.path).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[1].2.as_str(), rows[1].6.as_str()),
+        (ticket_src_id, "revoked")
+    );
+    assert_eq!(candidate_rows(&f.path).await[1].3, "pending");
+}
+
+#[tokio::test]
+async fn sync_candidate_projection_state_scopes_to_named_candidate() {
+    let f = fixture().await;
+    let p = hex("p-t4");
+    let b = hex("b-t4");
+    let m = hex("m-t4");
+
+    {
+        let mut session = f.store.session().await.unwrap();
+        for cand_id in ["cand-sync-a", "cand-sync-b"] {
+            session
+                .project_candidate_staged(
+                    &f.admin,
+                    &CandidateProjectionInput {
+                        candidate_id: cand_id,
+                        parent_digest: &p,
+                        bundle_digest: &b,
+                        edit_manifest_digest: &m,
+                        profile_id: "default",
+                        proposer_actor: "worker",
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        // cand-sync-a has only a rolled-back release -> should compute `superseded`.
+        // cand-sync-b has an active release -> should compute `approved`.
+        session
+            .put(
+                &f.admin,
+                "release",
+                "rel-sync-a",
+                f.admin.actor(),
+                &json!({
+                    "schema_version": "rsia.persistent_release.v1",
+                    "id": "rel-sync-a",
+                    "candidate_id": "cand-sync-a",
+                    "state": "rolled_back",
+                }),
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &f.admin,
+                "release",
+                "rel-sync-b",
+                f.admin.actor(),
+                &json!({
+                    "schema_version": "rsia.persistent_release.v1",
+                    "id": "rel-sync-b",
+                    "candidate_id": "cand-sync-b",
+                    "state": "active",
+                }),
+            )
+            .await
+            .unwrap();
+        // Sync ONLY cand-sync-a: its SELECT must ignore rel-sync-b (`active`) and its
+        // UPDATE must leave cand-sync-b at `pending`.
+        session
+            .sync_candidate_projection_state(&f.admin, "cand-sync-a")
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    let states: std::collections::BTreeMap<String, String> = candidate_rows(&f.path)
+        .await
+        .into_iter()
+        .map(|(_, _, id, st, _, _)| (id, st))
+        .collect();
+    assert_eq!(states["cand-sync-a"], "superseded");
+    assert_eq!(states["cand-sync-b"], "pending");
+
+    // Now sync ONLY cand-sync-b: cand-sync-b becomes `approved`, cand-sync-a stays `superseded`.
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .sync_candidate_projection_state(&f.admin, "cand-sync-b")
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    let states: std::collections::BTreeMap<String, String> = candidate_rows(&f.path)
+        .await
+        .into_iter()
+        .map(|(_, _, id, st, _, _)| (id, st))
+        .collect();
+    assert_eq!(states["cand-sync-a"], "superseded");
+    assert_eq!(states["cand-sync-b"], "approved");
 }
