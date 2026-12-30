@@ -5348,26 +5348,265 @@ pub fn observe_formal_client_self(
     })
 }
 
-fn json_contains_any_secret(value: &Value, forbidden_secrets: &[&str]) -> bool {
-    match value {
-        Value::String(s) => forbidden_secrets
-            .iter()
-            .any(|secret| !secret.is_empty() && s.contains(*secret)),
-        Value::Array(items) => items
-            .iter()
-            .any(|item| json_contains_any_secret(item, forbidden_secrets)),
-        Value::Object(map) => map.iter().any(|(k, v)| {
-            forbidden_secrets
-                .iter()
-                .any(|secret| !secret.is_empty() && k.contains(*secret))
-                || json_contains_any_secret(v, forbidden_secrets)
-        }),
-        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+const MAX_SECRET_SCAN_JSON_DEPTH: usize = 4;
+
+fn validate_forbidden_secrets_list(forbidden_secrets: &[&str]) -> Result<()> {
+    if forbidden_secrets.is_empty() || forbidden_secrets.iter().any(|s| s.is_empty()) {
+        return Err(Error::Forbidden);
+    }
+    Ok(())
+}
+
+fn text_contains_any_secret(text: &str, forbidden_secrets: &[&str]) -> bool {
+    forbidden_secrets
+        .iter()
+        .any(|secret| text.contains(*secret))
+}
+
+struct JsonSyntaxOnlySeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for JsonSyntaxOnlySeed {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(JsonSyntaxOnlyVisitor)
     }
 }
 
+struct JsonSyntaxOnlyVisitor;
+
+impl<'de> serde::de::Visitor<'de> for JsonSyntaxOnlyVisitor {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _v: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _v: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _v: f64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _v: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<(), A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element_seed(JsonSyntaxOnlySeed)?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<(), A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while map.next_key_seed(JsonSyntaxOnlySeed)?.is_some() {
+            map.next_value_seed(JsonSyntaxOnlySeed)?;
+        }
+        Ok(())
+    }
+}
+
+fn is_valid_json_container_or_string(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if !matches!(trimmed.as_bytes().first(), Some(b'{' | b'[' | b'"')) {
+        return false;
+    }
+    let mut de = serde_json::Deserializer::from_str(text);
+    serde::de::DeserializeSeed::deserialize(JsonSyntaxOnlySeed, &mut de)
+        .and_then(|()| de.end())
+        .is_ok()
+}
+
+struct JsonSecretScanSeed<'a> {
+    forbidden_secrets: &'a [&'a str],
+    depth: usize,
+    forbidden: &'a mut bool,
+}
+
+impl<'de, 'a> serde::de::DeserializeSeed<'de> for JsonSecretScanSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(JsonSecretScanVisitor {
+            forbidden_secrets: self.forbidden_secrets,
+            depth: self.depth,
+            forbidden: self.forbidden,
+        })
+    }
+}
+
+struct JsonSecretScanVisitor<'a> {
+    forbidden_secrets: &'a [&'a str],
+    depth: usize,
+    forbidden: &'a mut bool,
+}
+
+impl<'a> JsonSecretScanVisitor<'a> {
+    fn inspect_string<E: serde::de::Error>(&mut self, s: &str) -> std::result::Result<(), E> {
+        if scan_json_text_for_secrets(s, self.depth + 1, self.forbidden_secrets).is_err() {
+            *self.forbidden = true;
+            return Err(E::custom("forbidden"));
+        }
+        Ok(())
+    }
+}
+
+impl<'de, 'a> serde::de::Visitor<'de> for JsonSecretScanVisitor<'a> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _v: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _v: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _v: f64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(mut self, v: &str) -> std::result::Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        self.inspect_string(v)
+    }
+    fn visit_string<E>(mut self, v: String) -> std::result::Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        self.inspect_string(&v)
+    }
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<(), A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq
+            .next_element_seed(JsonSecretScanSeed {
+                forbidden_secrets: self.forbidden_secrets,
+                depth: self.depth,
+                forbidden: self.forbidden,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<(), A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        // Streaming MapAccess inspects every key and value token in order,
+        // including shadowed duplicate keys that a Map/Value would discard.
+        while map
+            .next_key_seed(JsonSecretScanSeed {
+                forbidden_secrets: self.forbidden_secrets,
+                depth: self.depth,
+                forbidden: self.forbidden,
+            })?
+            .is_some()
+        {
+            map.next_value_seed(JsonSecretScanSeed {
+                forbidden_secrets: self.forbidden_secrets,
+                depth: self.depth,
+                forbidden: self.forbidden,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Recursively scans JSON text token-by-token (keys and values, including every
+/// occurrence of duplicate keys) for plaintext secret echoes up to depth 4.
+/// Numbers, booleans, and null are skipped.
+fn scan_json_text_for_secrets(text: &str, depth: usize, forbidden_secrets: &[&str]) -> Result<()> {
+    if text_contains_any_secret(text, forbidden_secrets) {
+        return Err(Error::Forbidden);
+    }
+    if depth == 0 {
+        let mut de = serde_json::Deserializer::from_str(text);
+        let mut forbidden = false;
+        let parsed = serde::de::DeserializeSeed::deserialize(
+            JsonSecretScanSeed {
+                forbidden_secrets,
+                depth: 0,
+                forbidden: &mut forbidden,
+            },
+            &mut de,
+        )
+        .and_then(|()| de.end());
+        if forbidden {
+            return Err(Error::Forbidden);
+        }
+        if parsed.is_err() {
+            return Err(Error::Conflict(
+                "provider response is not valid JSON".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let trimmed = text.trim_start();
+    if !matches!(trimmed.as_bytes().first(), Some(b'{' | b'[' | b'"')) {
+        return Ok(());
+    }
+    if depth >= MAX_SECRET_SCAN_JSON_DEPTH {
+        if is_valid_json_container_or_string(text) {
+            return Err(Error::Forbidden);
+        }
+        return Ok(());
+    }
+    let mut de = serde_json::Deserializer::from_str(text);
+    let mut forbidden = false;
+    let _ = serde::de::DeserializeSeed::deserialize(
+        JsonSecretScanSeed {
+            forbidden_secrets,
+            depth,
+            forbidden: &mut forbidden,
+        },
+        &mut de,
+    )
+    .and_then(|()| de.end());
+    if forbidden {
+        return Err(Error::Forbidden);
+    }
+    Ok(())
+}
+
 /// Verifies raw provider response bytes stay within the 2 MiB JSON bound and
-/// never leak provider or meter secrets (raw or JSON-escaped) (plan2:D-113, plan2:D-121).
+/// never echo plaintext provider or meter secrets (including JSON-escaped keys,
+/// shadowed duplicate keys, and nested JSON strings up to depth 4)
+/// (plan2:D-113, plan2:D-121).
 pub fn validate_submitted_provider_response_bytes(
     bytes: &[u8],
     forbidden_secrets: &[&str],
@@ -5379,17 +5618,8 @@ pub fn validate_submitted_provider_response_bytes(
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| Error::Conflict("provider response is not valid UTF-8".into()))?;
-    if forbidden_secrets
-        .iter()
-        .any(|secret| !secret.is_empty() && text.contains(*secret))
-    {
-        return Err(Error::Forbidden);
-    }
-    let parsed: Value = serde_json::from_slice(bytes)
-        .map_err(|_| Error::Conflict("provider response is not valid JSON".into()))?;
-    if json_contains_any_secret(&parsed, forbidden_secrets) {
-        return Err(Error::Forbidden);
-    }
+    validate_forbidden_secrets_list(forbidden_secrets)?;
+    scan_json_text_for_secrets(text, 0, forbidden_secrets)?;
     Ok(text.to_owned())
 }
 
@@ -25139,6 +25369,141 @@ mod extract_request_and_host_self_observe_tests {
             )
             .is_err()
         );
+
+        // Streaming token scanner checks (plan2:D-113, plan2:D-121): duplicate keys,
+        // key names, JSON escapes, nested JSON depth limit 4, empty secrets list/entry.
+        let slash_secret = "slash-secret/part-a/part-b-32-bytes!";
+        let secrets = [provider_secret, meter_secret, slash_secret];
+        let esc_first = |s: &str| {
+            let b = s.as_bytes()[0];
+            format!("\\u{:04x}{}", b, &s[1..])
+        };
+        let esc_all = |s: &str| {
+            s.bytes()
+                .map(|b| format!("\\u{:04x}", b))
+                .collect::<String>()
+        };
+
+        // Duplicate keys: shadowed first value, reversed order, and first key name.
+        let dup_first_val = format!(r#"{{"id":"{}","id":"x"}}"#, esc_first(meter_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(dup_first_val.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let dup_second_val = format!(r#"{{"id":"x","id":"{}"}}"#, esc_first(meter_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(dup_second_val.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let dup_first_key = format!(r#"{{"{}":"1","id":"2","id":"3"}}"#, esc_first(meter_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(dup_first_key.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+
+        // T2: key name containing raw secret and \uXXXX-escaped secret.
+        let raw_key = format!(r#"{{"{provider_secret}":"v"}}"#);
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(raw_key.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let esc_key = format!(r#"{{"{}":"v"}}"#, esc_first(provider_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(esc_key.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+
+        // T3: value with all-\uXXXX escape, single-char \uXXXX escape, and \/ escape.
+        let val_all_esc = format!(r#"{{"v":"{}"}}"#, esc_all(provider_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(val_all_esc.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let val_one_esc = format!(r#"{{"v":"{}"}}"#, esc_first(provider_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(val_one_esc.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let slash_escaped = slash_secret.replace('/', r"\/");
+        let val_slash_esc = format!(r#"{{"v":"{slash_escaped}"}}"#);
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(val_slash_esc.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+
+        // T4: nested JSON-in-string (1 layer with re-escaped secret -> Forbidden;
+        //     5 layers -> Forbidden; 3 layers clean -> Ok).
+        let inner_escaped_json = format!(r#"{{"msg":"{}"}}"#, esc_first(meter_secret));
+        let nested_1_leak = serde_json::json!({ "error": inner_escaped_json }).to_string();
+        assert!(!nested_1_leak.contains(meter_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(nested_1_leak.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let wrap_layers = |layers: usize, leaf: &str| -> String {
+            let mut cur = serde_json::json!({ "msg": leaf }).to_string();
+            for i in 0..layers {
+                cur = serde_json::json!({ format!("l{i}"): cur }).to_string();
+            }
+            cur
+        };
+        let nested_3_clean = wrap_layers(3, "clean-leaf");
+        assert_eq!(
+            validate_submitted_provider_response_bytes(nested_3_clean.as_bytes(), &secrets)
+                .unwrap(),
+            nested_3_clean
+        );
+        let nested_4_over_depth = wrap_layers(4, "clean-leaf");
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(nested_4_over_depth.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let nested_5_over_depth = wrap_layers(5, "clean-leaf");
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(nested_5_over_depth.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+
+        // T5: array, deep object, and clean payload with duplicate keys (allowed).
+        let in_array = format!(r#"{{"arr":[1,true,null,["{}"]]}}"#, esc_first(meter_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(in_array.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let in_deep_obj = format!(
+            r#"{{"a":{{"b":{{"c":{{"d":"{}"}}}}}}}}"#,
+            esc_first(provider_secret)
+        );
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(in_deep_obj.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let clean_dup_keys =
+            br#"{"id":"first","id":"second","choices":[{"message":{"content":"ok"}}]}"#;
+        assert_eq!(
+            validate_submitted_provider_response_bytes(clean_dup_keys, &secrets).unwrap(),
+            std::str::from_utf8(clean_dup_keys).unwrap()
+        );
+
+        // T6: empty forbidden_secrets list or list containing an empty string -> Forbidden.
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(ok_body, &[]),
+            Err(Error::Forbidden)
+        ));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(ok_body, &[provider_secret, ""]),
+            Err(Error::Forbidden)
+        ));
+        // Order preserved: >2 MiB and invalid UTF-8 still return Conflict with fixed message.
+        let oversize_err =
+            validate_submitted_provider_response_bytes(&oversize, &secrets).unwrap_err();
+        assert!(matches!(oversize_err, Error::Conflict(_)));
+        let bad_utf8_err =
+            validate_submitted_provider_response_bytes(&[0xff, 0xfe], &secrets).unwrap_err();
+        assert!(matches!(bad_utf8_err, Error::Conflict(_)));
+        let bad_json_err =
+            validate_submitted_provider_response_bytes(b"{not-json", &secrets).unwrap_err();
+        assert!(matches!(bad_json_err, Error::Conflict(_)));
     }
 
     #[tokio::test]
@@ -26417,6 +26782,63 @@ mod extract_request_and_host_self_observe_tests {
                 input_artifact_id: "in-1".into(),
             },
         };
+        // T7: Host peer UID != set.host.uid must be refused with zero writes
+        // (cap_obj_wrong_uid carries matching uid so only cap.peer.uid() != set.host.uid guards it).
+        {
+            let wrong_host_uid = v3_set.host.uid.wrapping_add(77);
+            let wrong_uid_peer =
+                crate::executor::ObservedPeerIdentity::for_test(wrong_host_uid, 100, Some(7101));
+            let cap_obj_wrong_uid = FormalTransportCapability {
+                sampling_authority: ProviderSamplingAuthority::LegacyUnboundSampling,
+                provider_id: prov_v3.id.clone(),
+                provider_digest: fingerprint(&frozen_prov).unwrap(),
+                host_id: loaded_v3.id.clone(),
+                host_digest: fingerprint(&loaded_v3).unwrap(),
+                pid: 7101,
+                uid: wrong_host_uid,
+            };
+            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let objects_before = {
+                let mut s = store.session().await.unwrap();
+                let count = s
+                    .object_rows_page(&admin_ctx, "artifact", None)
+                    .await
+                    .unwrap()
+                    .len();
+                let wrong_uid_res = OPERATOR_CREDENTIAL
+                    .scope(
+                        make_host_cap(wrong_uid_peer, Some(valid_report.clone())),
+                        cap_obj_wrong_uid.validate_in_session(&mut s, &host_ctx, &formal_req),
+                    )
+                    .await;
+                assert!(
+                    matches!(wrong_uid_res, Err(Error::Forbidden)),
+                    "validate_in_session must refuse peer uid != set.host.uid, got {wrong_uid_res:?}"
+                );
+                assert_eq!(
+                    s.object_rows_page(&admin_ctx, "artifact", None)
+                        .await
+                        .unwrap()
+                        .len(),
+                    count,
+                    "validate_in_session peer uid refusal must write zero objects"
+                );
+                count
+            };
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_before,
+                "validate_in_session peer uid refusal must write zero audit rows"
+            );
+            let mut s = store.session().await.unwrap();
+            assert_eq!(
+                s.object_rows_page(&admin_ctx, "artifact", None)
+                    .await
+                    .unwrap()
+                    .len(),
+                objects_before
+            );
+        }
         {
             let mut s = store.session().await.unwrap();
             OPERATOR_CREDENTIAL
