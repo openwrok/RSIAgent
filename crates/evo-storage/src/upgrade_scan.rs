@@ -3,8 +3,11 @@
 //!
 //! Opens the database strictly read-only without running migrations, without
 //! calling `Store::open`, and without creating sidecar files when an unopened
-//! WAL database has no `-wal` or `-shm`. All detected hard blockers and
-//! advisories are collected in a single pass instead of stopping at the first.
+//! WAL database has no `-wal` or `-shm`. When an uncheckpointed `-wal` is
+//! present, read-only SQLite access leaves the main database file and `-wal`
+//! unchanged, while SQLite itself may create or update `-shm`. All detected
+//! hard blockers and advisories are collected in a single pass instead of
+//! stopping at the first.
 
 use crate::capacity::{count_events_unindexed, count_external_services, count_skills_unindexed};
 use crate::lifecycle::{is_unopened_wal_database, parse_strict_json};
@@ -473,7 +476,7 @@ pub async fn scan_upgrade_directory_with_options(
             report
                 .hard_blockers
                 .push(UpgradeHardBlocker::DatabaseMissingOrInvalid {
-                    detail: format!("cannot stat {}: {error}", db_path.display()),
+                    detail: format!("cannot stat {}: {}", db_path.display(), error.kind()),
                 });
             return report;
         }
@@ -493,7 +496,11 @@ pub async fn scan_upgrade_directory_with_options(
             report
                 .hard_blockers
                 .push(UpgradeHardBlocker::DatabaseOpenFailed {
-                    detail: format!("cannot open {} read-only: {error}", db_path.display()),
+                    detail: format!(
+                        "cannot open {} read-only: {}",
+                        db_path.display(),
+                        format_sqlx_error(&error)
+                    ),
                 });
             return report;
         }
@@ -541,7 +548,10 @@ pub async fn scan_upgrade_connection_with_options(
         report
             .hard_blockers
             .push(UpgradeHardBlocker::DatabaseOpenFailed {
-                detail: format!("cannot enforce PRAGMA query_only=ON: {error}"),
+                detail: format!(
+                    "cannot enforce PRAGMA query_only=ON: {}",
+                    format_sqlx_error(&error)
+                ),
             });
         return report;
     }
@@ -562,11 +572,11 @@ pub async fn scan_upgrade_connection_with_options(
                         .into(),
                 });
         }
-        Err(error) => {
+        Err(_) => {
             report
                 .hard_blockers
                 .push(UpgradeHardBlocker::OccurrenceTimeColumnInvalid {
-                    detail: format!("occurrence-time floor check failed: {error}"),
+                    detail: "occurrence-time floor check failed: storage read error".into(),
                 });
         }
     }
@@ -577,7 +587,10 @@ pub async fn scan_upgrade_connection_with_options(
             report
                 .hard_blockers
                 .push(UpgradeHardBlocker::DatabaseOpenFailed {
-                    detail: format!("cannot begin read transaction: {error}"),
+                    detail: format!(
+                        "cannot begin read transaction: {}",
+                        format_sqlx_error(&error)
+                    ),
                 });
             return report;
         }
@@ -649,7 +662,10 @@ fn check_restore_admission(data_dir: &Path) -> std::result::Result<(), String> {
     match fs::symlink_metadata(&receipt_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
-            return Err(format!("cannot inspect {RESTORE_RECEIPT_FILE}: {error}"));
+            return Err(format!(
+                "cannot inspect {RESTORE_RECEIPT_FILE}: {}",
+                error.kind()
+            ));
         }
         Ok(meta) if !meta.is_file() => {
             return Err(format!("{RESTORE_RECEIPT_FILE} is not a regular file"));
@@ -668,7 +684,10 @@ fn check_restore_admission(data_dir: &Path) -> std::result::Result<(), String> {
             );
         }
         Err(error) => {
-            return Err(format!("cannot inspect {RESTORE_ADMISSION_FILE}: {error}"));
+            return Err(format!(
+                "cannot inspect {RESTORE_ADMISSION_FILE}: {}",
+                error.kind()
+            ));
         }
         Ok(meta) if !meta.is_file() => {
             return Err(format!("{RESTORE_ADMISSION_FILE} is not a regular file"));
@@ -680,49 +699,100 @@ fn check_restore_admission(data_dir: &Path) -> std::result::Result<(), String> {
     let admission_text = std::str::from_utf8(&admission_bytes)
         .map_err(|_| format!("{RESTORE_ADMISSION_FILE} is not valid UTF-8"))?;
     let value = parse_strict_json(admission_text)
-        .map_err(|error| format!("{RESTORE_ADMISSION_FILE} is invalid JSON: {error}"))?;
+        .map_err(|_| format!("{RESTORE_ADMISSION_FILE} failed strict JSON parsing"))?;
+    let Some(obj) = value.as_object() else {
+        return Err(format!("{RESTORE_ADMISSION_FILE} is not a JSON object"));
+    };
 
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct AdmissionFields {
-        schema_version: String,
-        receipt_sha256: String,
-        #[allow(dead_code)]
-        anchor_path_local_only: String,
-        #[allow(dead_code)]
-        verified_facts_digest: String,
-        #[allow(dead_code)]
-        namespaces: Vec<String>,
-        admitted_at: i64,
-        scope: String,
+    const ALLOWED_ADMISSION_FIELDS: &[&str] = &[
+        "schema_version",
+        "receipt_sha256",
+        "anchor_path_local_only",
+        "verified_facts_digest",
+        "namespaces",
+        "admitted_at",
+        "scope",
+    ];
+    for key in obj.keys() {
+        if !ALLOWED_ADMISSION_FIELDS.contains(&key.as_str()) {
+            return Err(format!("{RESTORE_ADMISSION_FILE} has unexpected field"));
+        }
     }
 
-    let admission: AdmissionFields = serde_json::from_value(value)
-        .map_err(|error| format!("{RESTORE_ADMISSION_FILE} has invalid shape: {error}"))?;
-    if admission.schema_version != RESTORE_ADMISSION_SCHEMA {
+    let schema_version = match obj.get("schema_version") {
+        Some(Value::String(s)) => s.as_str(),
+        _ => {
+            return Err(format!(
+                "{RESTORE_ADMISSION_FILE} has invalid field schema_version"
+            ));
+        }
+    };
+    let adm_receipt_sha256 = match obj.get("receipt_sha256") {
+        Some(Value::String(s)) => s.as_str(),
+        _ => {
+            return Err(format!(
+                "{RESTORE_ADMISSION_FILE} has invalid field receipt_sha256"
+            ));
+        }
+    };
+    if !matches!(obj.get("anchor_path_local_only"), Some(Value::String(_))) {
+        return Err(format!(
+            "{RESTORE_ADMISSION_FILE} has invalid field anchor_path_local_only"
+        ));
+    }
+    if !matches!(obj.get("verified_facts_digest"), Some(Value::String(_))) {
+        return Err(format!(
+            "{RESTORE_ADMISSION_FILE} has invalid field verified_facts_digest"
+        ));
+    }
+    match obj.get("namespaces") {
+        Some(Value::Array(items)) if items.iter().all(Value::is_string) => {}
+        _ => {
+            return Err(format!(
+                "{RESTORE_ADMISSION_FILE} has invalid field namespaces"
+            ));
+        }
+    }
+    let admitted_at = match obj.get("admitted_at").and_then(Value::as_i64) {
+        Some(ts) => ts,
+        None => {
+            return Err(format!(
+                "{RESTORE_ADMISSION_FILE} has invalid field admitted_at"
+            ));
+        }
+    };
+    let scope = match obj.get("scope") {
+        Some(Value::String(s)) => s.as_str(),
+        _ => {
+            return Err(format!("{RESTORE_ADMISSION_FILE} has invalid field scope"));
+        }
+    };
+
+    if schema_version != RESTORE_ADMISSION_SCHEMA {
         return Err(format!(
             "{RESTORE_ADMISSION_FILE} has unexpected schema_version"
         ));
     }
-    if admission.scope != RESTORE_RECEIPT_SCOPE {
+    if scope != RESTORE_RECEIPT_SCOPE {
         return Err(format!("{RESTORE_ADMISSION_FILE} has unexpected scope"));
     }
-    if admission.admitted_at < 0 {
+    if admitted_at < 0 {
         return Err(format!("{RESTORE_ADMISSION_FILE} has negative admitted_at"));
     }
-    if admission.receipt_sha256 != receipt_sha256 {
+    if adm_receipt_sha256 != receipt_sha256 {
         return Err("restore.admission.json receipt_sha256 does not match restore.json".into());
     }
     Ok(())
 }
 
 fn read_small_regular(path: &Path, label: &str) -> std::result::Result<Vec<u8>, String> {
-    let mut file = fs::File::open(path).map_err(|e| format!("cannot open {label}: {e}"))?;
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("cannot open {label}: {}", e.kind()))?;
     let mut buf = Vec::new();
     file.by_ref()
         .take(MAX_RECEIPT_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("cannot read {label}: {e}"))?;
+        .map_err(|e| format!("cannot read {label}: {}", e.kind()))?;
     if buf.len() as u64 > MAX_RECEIPT_BYTES {
         return Err(format!("{label} exceeds {MAX_RECEIPT_BYTES} bytes"));
     }
@@ -825,7 +895,10 @@ async fn check_integrity(tx: &mut Transaction<'_, Sqlite>, report: &mut UpgradeS
             report
                 .hard_blockers
                 .push(UpgradeHardBlocker::IntegrityCheckFailed {
-                    detail: format!("PRAGMA integrity_check failed: {error}"),
+                    detail: format!(
+                        "PRAGMA integrity_check failed: {}",
+                        format_sqlx_error(&error)
+                    ),
                 });
         }
     }
@@ -860,7 +933,10 @@ async fn check_foreign_keys(tx: &mut Transaction<'_, Sqlite>, report: &mut Upgra
                 .hard_blockers
                 .push(UpgradeHardBlocker::ForeignKeyCheckFailed {
                     violation_count: 1,
-                    sample: vec![format!("PRAGMA foreign_key_check failed: {error}")],
+                    sample: vec![format!(
+                        "PRAGMA foreign_key_check failed: {}",
+                        format_sqlx_error(&error)
+                    )],
                 });
         }
     }
@@ -901,7 +977,10 @@ async fn check_phase1_migrations(
             report
                 .hard_blockers
                 .push(UpgradeHardBlocker::MigrationLedgerMismatch {
-                    detail: format!("cannot read _sqlx_migrations: {error}"),
+                    detail: format!(
+                        "cannot read _sqlx_migrations: {}",
+                        format_sqlx_error(&error)
+                    ),
                     installed_versions: Vec::new(),
                     expected_versions,
                 });
@@ -918,7 +997,10 @@ async fn check_phase1_migrations(
                 report
                     .hard_blockers
                     .push(UpgradeHardBlocker::MigrationLedgerMismatch {
-                        detail: format!("invalid _sqlx_migrations.version: {error}"),
+                        detail: format!(
+                            "invalid _sqlx_migrations.version: {}",
+                            format_sqlx_error(&error)
+                        ),
                         installed_versions,
                         expected_versions,
                     });
@@ -931,7 +1013,10 @@ async fn check_phase1_migrations(
                 report
                     .hard_blockers
                     .push(UpgradeHardBlocker::MigrationLedgerMismatch {
-                        detail: format!("invalid _sqlx_migrations.checksum: {error}"),
+                        detail: format!(
+                            "invalid _sqlx_migrations.checksum: {}",
+                            format_sqlx_error(&error)
+                        ),
                         installed_versions,
                         expected_versions,
                     });
@@ -944,7 +1029,10 @@ async fn check_phase1_migrations(
                 report
                     .hard_blockers
                     .push(UpgradeHardBlocker::MigrationLedgerMismatch {
-                        detail: format!("invalid _sqlx_migrations.success: {error}"),
+                        detail: format!(
+                            "invalid _sqlx_migrations.success: {}",
+                            format_sqlx_error(&error)
+                        ),
                         installed_versions,
                         expected_versions,
                     });
@@ -1194,21 +1282,7 @@ async fn verify_namespace_audit_chain_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     namespace: &str,
 ) -> std::result::Result<usize, String> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct AuditPayload<'a> {
-        #[serde(borrow)]
-        actor: std::borrow::Cow<'a, str>,
-        #[allow(dead_code)]
-        role: Role,
-        #[allow(dead_code)]
-        #[serde(borrow)]
-        operation: std::borrow::Cow<'a, str>,
-        #[allow(dead_code)]
-        #[serde(borrow)]
-        entity: std::borrow::Cow<'a, str>,
-        timestamp: i64,
-    }
+    const ALLOWED_AUDIT_FIELDS: &[&str] = &["actor", "role", "operation", "entity", "timestamp"];
 
     let mut previous = String::new();
     let mut last_seq: i64 = 0;
@@ -1226,20 +1300,20 @@ async fn verify_namespace_audit_chain_in_tx(
 
         let seq: i64 = row
             .try_get("seq")
-            .map_err(|e| format!("invalid audit seq: {e}"))?;
+            .map_err(|e| format!("invalid audit seq: {}", format_sqlx_error(&e)))?;
         cursor = Some(seq);
         let payload_type: String = row
             .try_get("payload_type")
-            .map_err(|e| format!("invalid audit payload type: {e}"))?;
+            .map_err(|e| format!("invalid audit payload type: {}", format_sqlx_error(&e)))?;
         let payload_blob: Vec<u8> = row
             .try_get("payload_blob")
-            .map_err(|e| format!("invalid audit payload blob: {e}"))?;
+            .map_err(|e| format!("invalid audit payload blob: {}", format_sqlx_error(&e)))?;
         let prev: String = row
             .try_get("previous_hash")
-            .map_err(|e| format!("invalid audit previous_hash: {e}"))?;
+            .map_err(|e| format!("invalid audit previous_hash: {}", format_sqlx_error(&e)))?;
         let digest: String = row
             .try_get("digest")
-            .map_err(|e| format!("invalid audit digest: {e}"))?;
+            .map_err(|e| format!("invalid audit digest: {}", format_sqlx_error(&e)))?;
 
         if seq <= last_seq || payload_type != "text" || payload_blob.is_empty() {
             return Err(format!(
@@ -1263,9 +1337,45 @@ async fn verify_namespace_audit_chain_in_tx(
         if hash(&authenticated) != digest {
             return Err(format!("audit digest mismatch at seq={seq}"));
         }
-        let payload: AuditPayload<'_> = serde_json::from_slice(&payload_blob)
-            .map_err(|error| format!("audit payload parse failed at seq={seq}: {error}"))?;
-        if payload.timestamp < 0 || identifier(payload.actor.as_ref()).is_err() {
+        let payload_text = std::str::from_utf8(&payload_blob)
+            .map_err(|_| format!("audit payload is not valid UTF-8 at seq={seq}"))?;
+        let payload_value = parse_strict_json(payload_text)
+            .map_err(|_| format!("audit payload failed strict JSON parsing at seq={seq}"))?;
+        let Some(obj) = payload_value.as_object() else {
+            return Err(format!("audit payload is not a JSON object at seq={seq}"));
+        };
+        for key in obj.keys() {
+            if !ALLOWED_AUDIT_FIELDS.contains(&key.as_str()) {
+                return Err(format!("audit payload has unexpected field at seq={seq}"));
+            }
+        }
+        let actor = match obj.get("actor") {
+            Some(Value::String(s)) => s.as_str(),
+            _ => return Err(format!("audit payload invalid field actor at seq={seq}")),
+        };
+        let role_ok = obj
+            .get("role")
+            .is_some_and(|v| serde_json::from_value::<Role>(v.clone()).is_ok());
+        if !role_ok {
+            return Err(format!("audit payload invalid field role at seq={seq}"));
+        }
+        if !matches!(obj.get("operation"), Some(Value::String(_))) {
+            return Err(format!(
+                "audit payload invalid field operation at seq={seq}"
+            ));
+        }
+        if !matches!(obj.get("entity"), Some(Value::String(_))) {
+            return Err(format!("audit payload invalid field entity at seq={seq}"));
+        }
+        let timestamp = match obj.get("timestamp").and_then(Value::as_i64) {
+            Some(ts) => ts,
+            None => {
+                return Err(format!(
+                    "audit payload invalid field timestamp at seq={seq}"
+                ));
+            }
+        };
+        if timestamp < 0 || identifier(actor).is_err() {
             return Err(format!(
                 "audit payload invalid actor or timestamp at seq={seq}"
             ));
@@ -1381,6 +1491,8 @@ async fn next_open_budget_call_row(
                  WHERE state = 'dispatched'
                     OR (state = 'uncertain' AND dispatch_id IS NOT NULL AND execution_closed = 0)
                     OR (state = 'finalized' AND execution_closed = 0)
+                    OR typeof(state) <> 'text'
+                    OR state NOT IN ('reserved','dispatched','uncertain','finalized','released','cancelled')
                  ORDER BY rowid ASC LIMIT 1",
             )
             .fetch_optional(&mut **tx)
@@ -1395,7 +1507,9 @@ async fn next_open_budget_call_row(
                  FROM root_budget_calls
                  WHERE (state = 'dispatched'
                     OR (state = 'uncertain' AND dispatch_id IS NOT NULL AND execution_closed = 0)
-                    OR (state = 'finalized' AND execution_closed = 0))
+                    OR (state = 'finalized' AND execution_closed = 0)
+                    OR typeof(state) <> 'text'
+                    OR state NOT IN ('reserved','dispatched','uncertain','finalized','released','cancelled'))
                    AND rowid > ?
                  ORDER BY rowid ASC LIMIT 1",
             )
@@ -1493,6 +1607,17 @@ async fn check_open_budget_executions(
                 continue;
             }
         };
+        if !matches!(state.as_str(), "dispatched" | "uncertain" | "finalized") {
+            push_read_failure(
+                report,
+                "open_budget_executions",
+                "root_budget_calls",
+                None,
+                Some(format!("scope:{billing_scope}/call:{call_id}")),
+                "column state has unrecognized budget call state",
+            );
+            continue;
+        }
         open_calls.push((billing_scope, call_id, state));
     }
 
@@ -2075,12 +2200,35 @@ struct ParsedFormalReport {
     candidate_bundle_digest: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParsedReleaseState {
+    Approved,
+    Canary,
+    Active,
+    Superseded,
+    RolledBack,
+    Revoked,
+}
+
+impl ParsedReleaseState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Canary => "canary",
+            Self::Active => "active",
+            Self::Superseded => "superseded",
+            Self::RolledBack => "rolled_back",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
 struct ParsedRelease {
     profile_id: String,
     candidate_id: String,
     bundle_digest: String,
     environment_digest: String,
-    state: String,
+    state: ParsedReleaseState,
 }
 
 struct ParsedPointer {
@@ -2427,204 +2575,254 @@ async fn scan_objects_streaming(
                 .insert((ns.clone(), id.clone()));
         }
 
-        match (kind.as_str(), schema) {
-            (
-                "artifact" | "candidate",
-                RELEASE_CANDIDATE_V1_SCHEMA | RELEASE_CANDIDATE_V2_SCHEMA,
-            ) => {
-                if let Some(bundle_digest) = value.get("bundle_digest").and_then(Value::as_str) {
+        // Confirmation-list family parsing: candidates, tickets, formal reports,
+        // releases, and pointers fail closed with `UnparseableObjectRecord` when
+        // missing required fields, wrong field types, or unrecognized versions.
+        // Unrelated artifacts are skipped cleanly.
+        let mut record_unparseable = |check: &str, detail: String| {
+            if missing_watermark_set.contains(&ns) {
+                ns_hard_refused.insert(ns.clone());
+            }
+            summary
+                .unparseable_objects
+                .insert((ns.clone(), kind.clone(), id.clone()));
+            report
+                .hard_blockers
+                .push(UpgradeHardBlocker::UnparseableObjectRecord {
+                    check: check.to_owned(),
+                    namespace: ns.clone(),
+                    kind: kind.clone(),
+                    id: id.clone(),
+                    detail,
+                });
+        };
+
+        let is_candidate_family = kind == "candidate"
+            || (kind == "artifact" && schema.starts_with("rsia.release_candidate."));
+        let is_release_family = kind == "release"
+            || (kind == "artifact" && schema.starts_with("rsia.persistent_release."));
+        let is_pointer_family = kind == "pointer"
+            || (kind == "artifact" && schema.starts_with("rsia.profile_pointer."));
+        let is_bare_ticket_family =
+            kind == "artifact" && schema.starts_with("rsia.evaluation_ticket.");
+        let is_bare_report_family = kind == "artifact"
+            && (schema.starts_with("rsia.formal_evaluation.")
+                || schema.starts_with("rsia.formal_judgment."));
+        let is_envelope_family =
+            kind == "artifact" && schema.starts_with("rsia.typed_artifact_envelope.");
+        let has_family_record_kind_with_non_string_schema = kind == "artifact"
+            && value.get("schema_version").is_some_and(|v| !v.is_string())
+            && value
+                .get("record_kind")
+                .and_then(Value::as_str)
+                .is_some_and(|rk| {
+                    rk.starts_with("evaluation_ticket")
+                        || rk.starts_with("formal_evaluation")
+                        || rk.starts_with("formal_judgment")
+                });
+
+        if is_candidate_family {
+            match parse_candidate_row(&value) {
+                Ok(bundle_digest) => {
                     summary
                         .candidates_by_bundle
-                        .entry((ns, bundle_digest.to_owned()))
+                        .entry((ns, bundle_digest))
                         .or_insert_with(|| id);
                 }
+                Err(detail) => record_unparseable("confirmation_candidates", detail),
             }
-            ("artifact", TYPED_ARTIFACT_ENVELOPE_SCHEMA) => {
-                let record_kind = value
-                    .get("record_kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let payload = &value["payload"];
-                if record_kind == EVALUATION_TICKET_RECORD_KIND {
-                    if let Some(ticket) = parse_ticket_payload(&id, payload) {
-                        summary
-                            .tickets
-                            .insert((ns, ticket.ticket_id.clone()), ticket);
-                    }
-                } else if record_kind == FORMAL_EVALUATION_RECORD_KIND
-                    && let Some(parsed) = parse_formal_report_payload(payload)
-                {
-                    summary
-                        .reports_by_ticket
-                        .insert((ns.clone(), parsed.ticket_id.clone()));
-                    summary.reports.push((ns, parsed));
-                }
-            }
-            ("release", PERSISTENT_RELEASE_SCHEMA) => {
-                let release_id = value
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&id)
-                    .to_owned();
-                let profile_id = value
-                    .get("profile_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let candidate_id = value
-                    .get("candidate_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let bundle_digest = value
-                    .get("bundle_digest")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let environment_digest = value
-                    .get("environment_digest")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let report_id = value
-                    .get("report_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let state = value
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                if !candidate_id.is_empty() {
+        } else if is_release_family {
+            match parse_release_row(&value) {
+                Ok((release_id, parsed, report_id)) => {
                     summary
                         .releases_by_candidate
-                        .insert((ns.clone(), candidate_id.clone()));
+                        .insert((ns.clone(), parsed.candidate_id.clone()));
+                    if let Some(report_id) = report_id {
+                        summary.releases_by_report.insert((ns.clone(), report_id));
+                    }
+                    summary.releases.insert((ns, release_id), parsed);
                 }
-                if !report_id.is_empty() {
-                    summary
-                        .releases_by_report
-                        .insert((ns.clone(), report_id.clone()));
-                }
-                summary.releases.insert(
-                    (ns, release_id),
-                    ParsedRelease {
-                        profile_id,
-                        candidate_id,
-                        bundle_digest,
-                        environment_digest,
-                        state,
-                    },
-                );
+                Err(detail) => record_unparseable("confirmation_releases", detail),
             }
-            ("pointer", PROFILE_POINTER_SCHEMA) => {
-                if let (Some(profile_id), Some(active_release_id)) = (
-                    value
-                        .get("profile_id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty()),
-                    value
-                        .get("active_release_id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty()),
-                ) {
-                    let pointer_id = value
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&id)
-                        .to_owned();
+        } else if is_pointer_family {
+            match parse_pointer_row(&value) {
+                Ok(Some(ptr)) => {
                     summary
                         .pointer_for_release
-                        .entry((ns.clone(), active_release_id.to_owned()))
-                        .or_insert_with(|| pointer_id.clone());
-                    summary.active_pointers.push((
-                        ns,
-                        ParsedPointer {
-                            pointer_id,
-                            profile_id: profile_id.to_owned(),
-                            active_release_id: active_release_id.to_owned(),
+                        .entry((ns.clone(), ptr.active_release_id.clone()))
+                        .or_insert_with(|| ptr.pointer_id.clone());
+                    summary.active_pointers.push((ns, ptr));
+                }
+                Ok(None) => {}
+                Err(detail) => record_unparseable("confirmation_pointers", detail),
+            }
+        } else if is_bare_ticket_family {
+            record_unparseable(
+                "confirmation_tickets",
+                "unrecognized value for field schema_version".into(),
+            );
+        } else if is_bare_report_family {
+            record_unparseable(
+                "confirmation_reports",
+                "unrecognized value for field schema_version".into(),
+            );
+        } else if has_family_record_kind_with_non_string_schema {
+            record_unparseable(
+                "confirmation_envelope",
+                "invalid type for field schema_version".into(),
+            );
+        } else if is_envelope_family {
+            if schema != TYPED_ARTIFACT_ENVELOPE_SCHEMA {
+                record_unparseable(
+                    "confirmation_envelope",
+                    "unrecognized value for field schema_version".into(),
+                );
+            } else {
+                let Some(obj) = value.as_object() else {
+                    record_unparseable(
+                        "confirmation_envelope",
+                        "record body is not a JSON object".into(),
+                    );
+                    continue;
+                };
+                match require_non_empty_str(obj, "record_kind", "record_kind") {
+                    Err(detail) => record_unparseable("confirmation_envelope", detail),
+                    Ok(EVALUATION_TICKET_RECORD_KIND) => match obj.get("payload") {
+                        Some(payload) => match parse_ticket_payload(&id, payload) {
+                            Ok(ticket) => {
+                                summary
+                                    .tickets
+                                    .insert((ns, ticket.ticket_id.clone()), ticket);
+                            }
+                            Err(detail) => record_unparseable("confirmation_tickets", detail),
                         },
-                    ));
+                        None => record_unparseable(
+                            "confirmation_tickets",
+                            "missing required field payload".into(),
+                        ),
+                    },
+                    Ok(rk) if rk.starts_with("evaluation_ticket") => record_unparseable(
+                        "confirmation_tickets",
+                        "unrecognized value for field record_kind".into(),
+                    ),
+                    Ok(FORMAL_EVALUATION_RECORD_KIND) => match obj.get("payload") {
+                        Some(payload) => match parse_formal_report_payload(payload) {
+                            Ok(parsed) => {
+                                summary
+                                    .reports_by_ticket
+                                    .insert((ns.clone(), parsed.ticket_id.clone()));
+                                summary.reports.push((ns, parsed));
+                            }
+                            Err(detail) => record_unparseable("confirmation_reports", detail),
+                        },
+                        None => record_unparseable(
+                            "confirmation_reports",
+                            "missing required field payload".into(),
+                        ),
+                    },
+                    Ok(rk)
+                        if rk.starts_with("formal_evaluation")
+                            || rk.starts_with("formal_judgment") =>
+                    {
+                        record_unparseable(
+                            "confirmation_reports",
+                            "unrecognized value for field record_kind".into(),
+                        );
+                    }
+                    Ok(_) => {
+                        // Non-confirmation typed_artifact_envelope record_kind: skip cleanly.
+                    }
                 }
             }
-            ("artifact", AUTHENTICATED_BUNDLE_V3_SCHEMA) => {
-                if let Some(bundle_digest) = value
-                    .get("bundle")
-                    .and_then(|b| b.get("digest"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    && let Some(tool_source) = value
-                        .get("original_baseline")
-                        .and_then(|b| b.get("system_snapshot"))
-                        .and_then(|s| s.get("tool_source"))
-                        .filter(|ts| ts.is_object())
-                {
-                    let ts_summary =
-                        summarize_tool_source(tool_source, &ns, &format!("{kind}:{id}"), report);
-                    summary
-                        .bundle_tool_sources
-                        .entry((ns, bundle_digest.to_owned()))
-                        .or_insert(ts_summary);
-                }
-            }
-            ("artifact", PROFILE_SELECTION_SCHEMA) => {
-                if let (Some(profile_id), Some(registration_id)) = (
-                    value
-                        .get("profile_id")
+        } else {
+            match (kind.as_str(), schema) {
+                ("artifact", AUTHENTICATED_BUNDLE_V3_SCHEMA) => {
+                    if let Some(bundle_digest) = value
+                        .get("bundle")
+                        .and_then(|b| b.get("digest"))
                         .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty()),
-                    value
-                        .get("registration_id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty()),
-                ) {
-                    summary
-                        .profile_selections_by_id
-                        .insert((ns.clone(), id), registration_id.to_owned());
-                    summary
-                        .profile_selections
-                        .insert((ns, profile_id.to_owned()), registration_id.to_owned());
+                        .filter(|s| !s.is_empty())
+                        && let Some(tool_source) = value
+                            .get("original_baseline")
+                            .and_then(|b| b.get("system_snapshot"))
+                            .and_then(|s| s.get("tool_source"))
+                            .filter(|ts| ts.is_object())
+                    {
+                        let ts_summary = summarize_tool_source(
+                            tool_source,
+                            &ns,
+                            &format!("{kind}:{id}"),
+                            report,
+                        );
+                        summary
+                            .bundle_tool_sources
+                            .entry((ns, bundle_digest.to_owned()))
+                            .or_insert(ts_summary);
+                    }
                 }
-            }
-            ("artifact", FROZEN_PROFILE_V1_SCHEMA | FROZEN_PROFILE_V2_SCHEMA) => {
-                if value
-                    .get("resource_instrumentation_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-                {
-                    summary
-                        .frozen_profiles_with_meter
-                        .insert((ns.clone(), id.clone()));
-                }
-                if schema == FROZEN_PROFILE_V2_SCHEMA
-                    && let Some(tool_source) = value
-                        .get("system_snapshot")
-                        .and_then(|s| s.get("tool_source"))
-                        .filter(|ts| ts.is_object())
-                {
-                    let ts_summary =
-                        summarize_tool_source(tool_source, &ns, &format!("{kind}:{id}"), report);
-                    summary
-                        .frozen_profile_tool_sources_by_id
-                        .insert((ns.clone(), id), ts_summary.clone());
-                    if let (Some(profile_id), Some(env_digest)) = (
+                ("artifact", PROFILE_SELECTION_SCHEMA) => {
+                    if let (Some(profile_id), Some(registration_id)) = (
                         value
                             .get("profile_id")
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty()),
                         value
-                            .get("environment_digest")
+                            .get("registration_id")
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty()),
                     ) {
                         summary
-                            .frozen_profile_tool_sources_by_env
-                            .entry((ns, profile_id.to_owned(), env_digest.to_owned()))
-                            .or_insert(ts_summary);
+                            .profile_selections_by_id
+                            .insert((ns.clone(), id), registration_id.to_owned());
+                        summary
+                            .profile_selections
+                            .insert((ns, profile_id.to_owned()), registration_id.to_owned());
                     }
                 }
+                ("artifact", FROZEN_PROFILE_V1_SCHEMA | FROZEN_PROFILE_V2_SCHEMA) => {
+                    if value
+                        .get("resource_instrumentation_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        summary
+                            .frozen_profiles_with_meter
+                            .insert((ns.clone(), id.clone()));
+                    }
+                    if schema == FROZEN_PROFILE_V2_SCHEMA
+                        && let Some(tool_source) = value
+                            .get("system_snapshot")
+                            .and_then(|s| s.get("tool_source"))
+                            .filter(|ts| ts.is_object())
+                    {
+                        let ts_summary = summarize_tool_source(
+                            tool_source,
+                            &ns,
+                            &format!("{kind}:{id}"),
+                            report,
+                        );
+                        summary
+                            .frozen_profile_tool_sources_by_id
+                            .insert((ns.clone(), id), ts_summary.clone());
+                        if let (Some(profile_id), Some(env_digest)) = (
+                            value
+                                .get("profile_id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty()),
+                            value
+                                .get("environment_digest")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty()),
+                        ) {
+                            summary
+                                .frozen_profile_tool_sources_by_env
+                                .entry((ns, profile_id.to_owned(), env_digest.to_owned()))
+                                .or_insert(ts_summary);
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 
@@ -2747,18 +2945,18 @@ fn finalize_lifecycle_and_tool_confirmations(
     // Category 3 (Approved/Canary not activated) & Category 4 (Active formal release).
     let mut emitted_active = BTreeSet::<(String, String)>::new();
     for ((ns, release_id), release) in &summary.releases {
-        match release.state.as_str() {
-            "approved" | "canary" => {
+        match release.state {
+            ParsedReleaseState::Approved | ParsedReleaseState::Canary => {
                 out.push(UpgradeConfirmationItem::ReleaseUnactivated {
                     namespace: ns.clone(),
                     release_id: release_id.clone(),
                     profile_id: release.profile_id.clone(),
                     candidate_id: release.candidate_id.clone(),
-                    state: release.state.clone(),
+                    state: release.state.as_str().to_owned(),
                     consequence: INVALIDATED_AFTER_REGISTRATION_APPEND_CONSEQUENCE.into(),
                 });
             }
-            "active" => {
+            ParsedReleaseState::Active => {
                 emitted_active.insert((ns.clone(), release_id.clone()));
                 out.push(UpgradeConfirmationItem::ActiveFormalRelease {
                     namespace: ns.clone(),
@@ -2771,7 +2969,9 @@ fn finalize_lifecycle_and_tool_confirmations(
                     consequence: ACTIVE_RELEASE_CONSEQUENCE.into(),
                 });
             }
-            _ => {}
+            ParsedReleaseState::Superseded
+            | ParsedReleaseState::RolledBack
+            | ParsedReleaseState::Revoked => {}
         }
     }
     for (ns, ptr) in &summary.active_pointers {
@@ -2926,94 +3126,240 @@ fn finalize_lifecycle_and_tool_confirmations(
     }
 }
 
-fn parse_ticket_payload(physical_id: &str, payload: &Value) -> Option<ParsedTicket> {
-    let schema = payload.get("schema_version").and_then(Value::as_str)?;
+fn require_non_empty_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    field: &str,
+    field_path: &str,
+) -> std::result::Result<&'a str, String> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Err(format!("missing required field {field_path}")),
+        Some(Value::String(s)) if !s.is_empty() => Ok(s.as_str()),
+        Some(Value::String(_)) => Err(format!("empty string for field {field_path}")),
+        Some(_) => Err(format!("invalid type for field {field_path}")),
+    }
+}
+
+fn optional_non_empty_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    field: &str,
+    field_path: &str,
+) -> std::result::Result<Option<&'a str>, String> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.as_str())),
+        Some(Value::String(_)) => Err(format!("empty string for field {field_path}")),
+        Some(_) => Err(format!("invalid type for field {field_path}")),
+    }
+}
+
+fn optional_present_non_empty_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    field: &str,
+    field_path: &str,
+) -> std::result::Result<Option<&'a str>, String> {
+    match obj.get(field) {
+        None => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.as_str())),
+        Some(Value::String(_)) => Err(format!("empty string for field {field_path}")),
+        Some(_) => Err(format!("invalid type for field {field_path}")),
+    }
+}
+
+fn parse_candidate_row(value: &Value) -> std::result::Result<String, String> {
+    let Some(obj) = value.as_object() else {
+        return Err("record body is not a JSON object".into());
+    };
+    let schema = require_non_empty_str(obj, "schema_version", "schema_version")?;
+    if !matches!(
+        schema,
+        RELEASE_CANDIDATE_V1_SCHEMA | RELEASE_CANDIDATE_V2_SCHEMA
+    ) {
+        return Err("unrecognized value for field schema_version".into());
+    }
+    let _id = require_non_empty_str(obj, "id", "id")?;
+    let bundle_digest = require_non_empty_str(obj, "bundle_digest", "bundle_digest")?;
+    Ok(bundle_digest.to_owned())
+}
+
+fn parse_release_row(
+    value: &Value,
+) -> std::result::Result<(String, ParsedRelease, Option<String>), String> {
+    let Some(obj) = value.as_object() else {
+        return Err("record body is not a JSON object".into());
+    };
+    let schema = require_non_empty_str(obj, "schema_version", "schema_version")?;
+    if schema != PERSISTENT_RELEASE_SCHEMA {
+        return Err("unrecognized value for field schema_version".into());
+    }
+    let release_id = require_non_empty_str(obj, "id", "id")?.to_owned();
+    let profile_id = require_non_empty_str(obj, "profile_id", "profile_id")?.to_owned();
+    let candidate_id = require_non_empty_str(obj, "candidate_id", "candidate_id")?.to_owned();
+    let state_str = require_non_empty_str(obj, "state", "state")?;
+    let state = match state_str {
+        "approved" => ParsedReleaseState::Approved,
+        "canary" => ParsedReleaseState::Canary,
+        "active" => ParsedReleaseState::Active,
+        "superseded" => ParsedReleaseState::Superseded,
+        "rolled_back" => ParsedReleaseState::RolledBack,
+        "revoked" => ParsedReleaseState::Revoked,
+        _ => return Err("unrecognized value for field state".into()),
+    };
+    let bundle_digest = optional_present_non_empty_str(obj, "bundle_digest", "bundle_digest")?
+        .unwrap_or_default()
+        .to_owned();
+    let environment_digest =
+        optional_present_non_empty_str(obj, "environment_digest", "environment_digest")?
+            .unwrap_or_default()
+            .to_owned();
+    let report_id =
+        optional_present_non_empty_str(obj, "report_id", "report_id")?.map(str::to_owned);
+    Ok((
+        release_id,
+        ParsedRelease {
+            profile_id,
+            candidate_id,
+            bundle_digest,
+            environment_digest,
+            state,
+        },
+        report_id,
+    ))
+}
+
+fn parse_pointer_row(value: &Value) -> std::result::Result<Option<ParsedPointer>, String> {
+    let Some(obj) = value.as_object() else {
+        return Err("record body is not a JSON object".into());
+    };
+    let schema = require_non_empty_str(obj, "schema_version", "schema_version")?;
+    if schema != PROFILE_POINTER_SCHEMA {
+        return Err("unrecognized value for field schema_version".into());
+    }
+    let pointer_id = require_non_empty_str(obj, "id", "id")?.to_owned();
+    let profile_id = require_non_empty_str(obj, "profile_id", "profile_id")?.to_owned();
+    let active_release_id = match obj.get("active_release_id") {
+        None => return Err("missing required field active_release_id".into()),
+        Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(Value::String(_)) => return Err("empty string for field active_release_id".into()),
+        Some(_) => return Err("invalid type for field active_release_id".into()),
+    };
+    Ok(Some(ParsedPointer {
+        pointer_id,
+        profile_id,
+        active_release_id,
+    }))
+}
+
+fn parse_ticket_payload(
+    physical_id: &str,
+    payload: &Value,
+) -> std::result::Result<ParsedTicket, String> {
+    let Some(obj) = payload.as_object() else {
+        return Err("invalid type for field payload".into());
+    };
+    let schema = require_non_empty_str(obj, "schema_version", "payload.schema_version")?;
     if !matches!(
         schema,
         EVALUATION_TICKET_V2_SCHEMA | EVALUATION_TICKET_V3_SCHEMA | EVALUATION_TICKET_V4_SCHEMA
     ) {
-        return None;
+        return Err("unrecognized value for field payload.schema_version".into());
     }
-    let ticket_id = payload
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())?
-        .to_owned();
-    let lifecycle = payload
-        .get("lifecycle")
-        .and_then(Value::as_str)
-        .unwrap_or("<unknown>")
-        .to_owned();
-    let candidate_id = payload
-        .get("candidate_dependency_binding")
-        .and_then(|b| b.get("candidate_id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let candidate_digest = payload
-        .get("candidate_digest")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let candidate_bundle_digest = payload
-        .get("candidate_bundle_digest")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    Some(ParsedTicket {
+    let ticket_id = require_non_empty_str(obj, "id", "payload.id")?.to_owned();
+    let lifecycle = require_non_empty_str(obj, "lifecycle", "payload.lifecycle")?;
+    if !matches!(
+        lifecycle,
+        "reserved"
+            | "running"
+            | "ready_for_final"
+            | "stop_requested"
+            | "draining"
+            | "early_stopped"
+            | "complete_batch"
+            | "invalid"
+    ) {
+        return Err("unrecognized value for field payload.lifecycle".into());
+    }
+    let candidate_id = match obj.get("candidate_dependency_binding") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(binding)) => optional_non_empty_str(
+            binding,
+            "candidate_id",
+            "payload.candidate_dependency_binding.candidate_id",
+        )?
+        .map(str::to_owned),
+        Some(_) => {
+            return Err("invalid type for field payload.candidate_dependency_binding".into());
+        }
+    };
+    let candidate_digest =
+        optional_non_empty_str(obj, "candidate_digest", "payload.candidate_digest")?
+            .map(str::to_owned);
+    let candidate_bundle_digest = optional_non_empty_str(
+        obj,
+        "candidate_bundle_digest",
+        "payload.candidate_bundle_digest",
+    )?
+    .map(str::to_owned);
+    Ok(ParsedTicket {
         physical_id: physical_id.to_owned(),
         ticket_id,
-        lifecycle,
+        lifecycle: lifecycle.to_owned(),
         candidate_id,
         candidate_digest,
         candidate_bundle_digest,
     })
 }
 
-fn parse_formal_report_payload(payload: &Value) -> Option<ParsedFormalReport> {
-    let (report_id, ticket_id, inner) = match payload.get("schema_version").and_then(Value::as_str)
-    {
-        None => {
-            let tid = payload
-                .get("ticket_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())?
-                .to_owned();
-            (tid.clone(), tid, payload)
-        }
-        Some(FORMAL_EVALUATION_V3_SCHEMA) => {
-            let result = payload.get("result")?;
-            let tid = result
-                .get("ticket_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())?
-                .to_owned();
-            (tid.clone(), tid, result)
-        }
-        Some(FORMAL_JUDGMENT_V1_SCHEMA) => {
-            let judgment = payload.get("judgment")?;
-            let rid = payload
-                .get("report_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())?
-                .to_owned();
-            let tid = payload
-                .get("source_ticket_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())?
-                .to_owned();
-            (rid, tid, judgment)
-        }
-        Some(_) => return None,
+fn parse_formal_report_payload(payload: &Value) -> std::result::Result<ParsedFormalReport, String> {
+    let Some(obj) = payload.as_object() else {
+        return Err("invalid type for field payload".into());
     };
-    let variant = inner.get("variant").and_then(Value::as_str)?;
+    let (report_id, ticket_id, inner_obj, inner_prefix) = match obj.get("schema_version") {
+        None => {
+            let tid = require_non_empty_str(obj, "ticket_id", "payload.ticket_id")?.to_owned();
+            (tid.clone(), tid, obj, "payload")
+        }
+        Some(Value::String(schema)) if schema == FORMAL_EVALUATION_V3_SCHEMA => {
+            let Some(result) = obj.get("result").and_then(Value::as_object) else {
+                return Err(match obj.get("result") {
+                    None | Some(Value::Null) => "missing required field payload.result".into(),
+                    Some(_) => "invalid type for field payload.result".into(),
+                });
+            };
+            let tid =
+                require_non_empty_str(result, "ticket_id", "payload.result.ticket_id")?.to_owned();
+            (tid.clone(), tid, result, "payload.result")
+        }
+        Some(Value::String(schema)) if schema == FORMAL_JUDGMENT_V1_SCHEMA => {
+            let Some(judgment) = obj.get("judgment").and_then(Value::as_object) else {
+                return Err(match obj.get("judgment") {
+                    None | Some(Value::Null) => "missing required field payload.judgment".into(),
+                    Some(_) => "invalid type for field payload.judgment".into(),
+                });
+            };
+            let rid = require_non_empty_str(obj, "report_id", "payload.report_id")?.to_owned();
+            let tid = require_non_empty_str(obj, "source_ticket_id", "payload.source_ticket_id")?
+                .to_owned();
+            (rid, tid, judgment, "payload.judgment")
+        }
+        Some(Value::String(_)) => {
+            return Err("unrecognized value for field payload.schema_version".into());
+        }
+        Some(_) => {
+            return Err("invalid type for field payload.schema_version".into());
+        }
+    };
+    let variant_path = format!("{inner_prefix}.variant");
+    let variant = require_non_empty_str(inner_obj, "variant", &variant_path)?;
+    if !matches!(variant, "complete_batch" | "early_stopped" | "invalid") {
+        return Err(format!("unrecognized value for field {variant_path}"));
+    }
     let is_complete_batch = variant == "complete_batch";
-    let candidate_bundle_digest = inner
-        .get("candidate_bundle_digest")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    Some(ParsedFormalReport {
+    let digest_path = format!("{inner_prefix}.candidate_bundle_digest");
+    let candidate_bundle_digest =
+        optional_non_empty_str(inner_obj, "candidate_bundle_digest", &digest_path)?
+            .map(str::to_owned);
+    Ok(ParsedFormalReport {
         report_id,
         ticket_id,
         is_complete_batch,
