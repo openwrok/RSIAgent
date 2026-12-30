@@ -226,6 +226,7 @@ RE_PORT_DECIMAL = re.compile(r"^[1-9][0-9]{0,4}$", re.ASCII)
 VERSION_FORBIDDEN_CHARS = set("*^~><=|,?[]{}()")
 PILOT_TAG_PREFIX = "eval-config-gate0-"
 PILOT_TAG_SUFFIX = "-pilot"
+MAIN_TAG_SUFFIX = "-main"
 
 CANONICAL_CLASS_ORDER = tuple(f"R-{i}" for i in range(1, 21))
 CLASS_RANK = {cls: idx for idx, cls in enumerate(CANONICAL_CLASS_ORDER)}
@@ -743,19 +744,21 @@ class _GitCommitReader:
             return None
         return res.stdout
 
-    def list_pilot_tags(self) -> list[tuple[int, str]] | None:
-        """Return sorted list of ``(timestamp_unix, tag_name)`` for Gate 0 pilot tags."""
+    def _list_gate0_tags(
+        self, suffix: str, *, allow_creator_fallback: bool = True
+    ) -> list[tuple[int | None, str]] | None:
+        """Return sorted list of ``(timestamp_unix, tag_name)`` for Gate 0 tags with suffix."""
         res = _run_git(
             self.repo_root,
             [
                 "for-each-ref",
                 "--format=%(refname:short)\t%(taggerdate:unix)\t%(creatordate:unix)",
-                f"refs/tags/{PILOT_TAG_PREFIX}*{PILOT_TAG_SUFFIX}",
+                f"refs/tags/{PILOT_TAG_PREFIX}*{suffix}",
             ],
         )
         if res.returncode != 0:
             return None
-        tags: list[tuple[int, str]] = []
+        tags: list[tuple[int | None, str]] = []
         text = res.stdout.decode("utf-8", errors="replace")
         for line in text.splitlines():
             if not line:
@@ -766,19 +769,39 @@ class _GitCommitReader:
             tag_name, tagger_ts, creator_ts = fields
             if not (
                 tag_name.startswith(PILOT_TAG_PREFIX)
-                and tag_name.endswith(PILOT_TAG_SUFFIX)
+                and tag_name.endswith(suffix)
             ):
                 continue
-            ts_str = tagger_ts.strip() or creator_ts.strip()
-            if not ts_str:
-                return None
-            try:
-                ts = int(ts_str)
-            except ValueError:
-                return None
+            tagger_clean = tagger_ts.strip()
+            if tagger_clean:
+                try:
+                    ts: int | None = int(tagger_clean)
+                except ValueError:
+                    return None
+            elif allow_creator_fallback:
+                creator_clean = creator_ts.strip()
+                if not creator_clean:
+                    return None
+                try:
+                    ts = int(creator_clean)
+                except ValueError:
+                    return None
+            else:
+                ts = None
             tags.append((ts, tag_name))
-        tags.sort(key=lambda item: (item[0], item[1]))
+        tags.sort(key=lambda item: (-1 if item[0] is None else item[0], item[1]))
         return tags
+
+    def list_pilot_tags(self) -> list[tuple[int, str]] | None:
+        """Return sorted list of ``(timestamp_unix, tag_name)`` for Gate 0 pilot tags."""
+        tags = self._list_gate0_tags(PILOT_TAG_SUFFIX, allow_creator_fallback=True)
+        if tags is None:
+            return None
+        return [(int(ts), name) for ts, name in tags if ts is not None]
+
+    def list_main_tags(self) -> list[tuple[int | None, str]] | None:
+        """Return sorted list of ``(taggerdate_unix_or_None, tag_name)`` for Gate 0 main tags."""
+        return self._list_gate0_tags(MAIN_TAG_SUFFIX, allow_creator_fallback=False)
 
     def resolve_tag_tree(self, tag_name: str) -> str | None:
         commit_res = _run_git(
@@ -1695,6 +1718,82 @@ def _check_r8(doc: dict[str, Any], errors: list[dict[str, str]]) -> None:
         )
 
 
+def _check_r9_main_tag_attempt_index(
+    doc: dict[str, Any],
+    git_reader: _GitCommitReader,
+    errors: list[dict[str, str]],
+) -> None:
+    """Enforce attempt_index == 1 + prior Gate 0 main tags (plan2:D-52, plan2:RV-109)."""
+    attempt_index = doc["attempt_index"]
+    reg_id = doc["registration_id"]
+    main_tags = git_reader.list_main_tags()
+    if main_tags is None:
+        _add_error(
+            errors,
+            "R-9",
+            "attempt_index",
+            "unable to inspect eval-config-gate0-*-main Git tags",
+        )
+        return
+
+    parsed_tags: list[tuple[int, str]] = []
+    for ts, tag_name in main_tags:
+        tag_reg = tag_name[len(PILOT_TAG_PREFIX) : -len(MAIN_TAG_SUFFIX)]
+        if not _is_valid_registration_id(tag_reg):
+            _add_error(
+                errors,
+                "R-9",
+                "attempt_index",
+                f"main tag {tag_name!r} has invalid registration_id",
+            )
+            return
+        if ts is None:
+            _add_error(
+                errors,
+                "R-9",
+                "attempt_index",
+                f"main tag {tag_name!r} has no taggerdate (lightweight tag); cannot determine creation order",
+            )
+            return
+        parsed_tags.append((ts, tag_name))
+
+    own_main_tag = f"{PILOT_TAG_PREFIX}{reg_id}{MAIN_TAG_SUFFIX}"
+    own_ts: int | None = None
+    for ts, tag_name in parsed_tags:
+        if tag_name == own_main_tag:
+            own_ts = ts
+            break
+
+    if own_ts is None:
+        prior_count = len(parsed_tags)
+    else:
+        tied = [
+            tag_name
+            for ts, tag_name in parsed_tags
+            if tag_name != own_main_tag and ts == own_ts
+        ]
+        if tied:
+            _add_error(
+                errors,
+                "R-9",
+                "attempt_index",
+                f"ambiguous main-tag timestamp tie at {own_ts} between own tag {own_main_tag!r} and {tied[0]!r}",
+            )
+            return
+        prior_count = sum(
+            1 for ts, tag_name in parsed_tags if tag_name != own_main_tag and ts < own_ts
+        )
+
+    expected_attempt = 1 + prior_count
+    if attempt_index != expected_attempt:
+        _add_error(
+            errors,
+            "R-9",
+            "attempt_index",
+            f"attempt_index ({attempt_index}) must equal 1 + prior main tags ({expected_attempt})",
+        )
+
+
 def _check_r9(
     doc: dict[str, Any],
     git_reader: _GitCommitReader,
@@ -1725,6 +1824,8 @@ def _check_r9(
             "attempt_index",
             f"attempt_index ({attempt_index}) > max_attempts_M ({max_attempts}) with exploratory=false",
         )
+
+    _check_r9_main_tag_attempt_index(doc, git_reader, errors)
 
     pilot_tags = git_reader.list_pilot_tags()
     if pilot_tags is None:

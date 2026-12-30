@@ -429,11 +429,12 @@ async fn unverifiable_closures_stay_closed_even_if_the_watermark_advanced_elsewh
 
 #[tokio::test]
 async fn a_missing_watermark_cannot_be_inferred_from_the_install() {
+    use evo_storage::sqlx::Connection;
+
     let f = Fixture::new().await;
     let isolated = tempfile::tempdir().unwrap();
-    let store = Store::open(&isolated.path().join("no-watermark.sqlite3"))
-        .await
-        .unwrap();
+    let db_path = isolated.path().join("no-watermark.sqlite3");
+    let store = Store::open(&db_path).await.unwrap();
     let current = f.get("artifact", &f.install_id).await.unwrap();
     let mut session = store.session().await.unwrap();
     session
@@ -446,8 +447,25 @@ async fn a_missing_watermark_cannot_be_inferred_from_the_install() {
         )
         .await
         .unwrap();
-    assert!(session.watermark(&f.admin).await.unwrap().is_none());
+    assert_eq!(
+        session.watermark(&f.admin).await.unwrap(),
+        Some((0, evo_storage::ZERO_WATERMARK_DIGEST.to_owned()))
+    );
     session.commit().await.unwrap();
+    // Simulate a legacy or damaged store that lacks a revoke_watermark row.
+    let url = format!("sqlite://{}", db_path.display());
+    let mut raw = evo_storage::sqlx::SqliteConnection::connect(&url)
+        .await
+        .unwrap();
+    evo_storage::sqlx::query("DELETE FROM revoke_watermark WHERE namespace = ?")
+        .bind(f.admin.namespace())
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    raw.close().await.unwrap();
+    let mut check = store.session().await.unwrap();
+    assert!(check.watermark(&f.admin).await.unwrap().is_none());
+    check.commit().await.unwrap();
     let result = PersistentSeedStore::stage_reset_to_baseline(
         &f.admin,
         &store,
@@ -503,4 +521,125 @@ async fn an_incomplete_environment_closure_cannot_authorize_a_managed_reset_afte
     assert_eq!(status["committed_side_effects"], json!([]));
     assert_eq!(f.business_shape().await, before);
     f.store.close().await;
+}
+
+/// plan2:D-119: a seed installed against a real level-0 watermark row satisfies
+/// all five reset rules via both the direct store API and `seed.reset_stage`.
+#[tokio::test]
+async fn level_zero_install_reset_stage_covers_all_five_watermark_cases() {
+    use evo_storage::sqlx::Connection;
+
+    // 1. Level-0 install + unrelated revocation -> reset succeeds and stamps seq 1.
+    {
+        let f = Fixture::new_level_zero().await;
+        let install = f.get("artifact", &f.install_id).await.unwrap();
+        assert_eq!(install["revoke_watermark"], 0);
+        let stamp = revoke_unrelated(&f, "unrelated-at-zero").await;
+        assert_eq!(stamp, 1);
+        let job = f
+            .run_job(
+                "seed.reset_stage",
+                reset_payload("level0-unrelated", &f.install_id, RUN_ID),
+            )
+            .await;
+        assert_eq!(job["state"], "succeeded", "{job}");
+        let staged = f
+            .get("artifact", &staged_id("level0-unrelated"))
+            .await
+            .unwrap();
+        assert_eq!(staged["revoke_watermark"], 1);
+        assert_eq!(staged["payload"]["state"], "staged");
+        f.store.close().await;
+    }
+
+    // 2. Level-0 install + source in closure revoked -> refused.
+    {
+        let f = Fixture::new_level_zero().await;
+        f.revoke_run("seed-source").await;
+        let before = f.business_shape().await;
+        assert!(public_reset(&f, "level0-revoked-pub").await.is_err());
+        let err = f
+            .submit(
+                "seed.reset_stage",
+                reset_payload("level0-revoked", &f.install_id, RUN_ID),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Conflict(ref msg) if msg.contains("seed-source")),
+            "{err:?}"
+        );
+        assert_eq!(f.business_shape().await, before);
+        f.store.close().await;
+    }
+
+    // 3. Level-0 install + missing revoke_watermark row -> refused.
+    {
+        let f = Fixture::new_level_zero().await;
+        let url = format!("sqlite://{}", f.database.display());
+        let mut raw = evo_storage::sqlx::SqliteConnection::connect(&url)
+            .await
+            .unwrap();
+        evo_storage::sqlx::query("DELETE FROM revoke_watermark WHERE namespace = ?")
+            .bind(f.admin.namespace())
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        raw.close().await.unwrap();
+        let before = f.business_shape().await;
+        let pub_err = public_reset(&f, "level0-missing-pub").await.unwrap_err();
+        assert!(
+            matches!(pub_err, Error::Conflict(ref msg) if msg.contains("missing current revocation watermark")),
+            "{pub_err:?}"
+        );
+        let mgmt_err = f
+            .submit(
+                "seed.reset_stage",
+                reset_payload("level0-missing", &f.install_id, RUN_ID),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(mgmt_err, Error::Conflict(_)), "{mgmt_err:?}");
+        assert_eq!(f.business_shape().await, before);
+        f.store.close().await;
+    }
+
+    // 4. Recorded watermark > current watermark (recorded 1 while current is 0) -> refused.
+    {
+        let f = Fixture::new_level_zero().await;
+        let mut future = f.get("artifact", &f.install_id).await.unwrap();
+        future["revoke_watermark"] = json!(1);
+        f.put("artifact", &f.install_id, &future).await;
+        let before = f.business_shape().await;
+        assert!(public_reset(&f, "level0-future-pub").await.is_err());
+        let job = f
+            .run_job(
+                "seed.reset_stage",
+                reset_payload("level0-future", &f.install_id, RUN_ID),
+            )
+            .await;
+        assert_eq!(job["state"], "failed", "{job}");
+        assert_eq!(f.business_shape().await, before);
+        f.store.close().await;
+    }
+
+    // 5. Level-0 install with empty source_refs -> refused even after unrelated revocation.
+    {
+        let f = Fixture::new_level_zero().await;
+        let mut empty_sources = f.get("artifact", &f.install_id).await.unwrap();
+        empty_sources["source_refs"] = json!([]);
+        f.put("artifact", &f.install_id, &empty_sources).await;
+        revoke_unrelated(&f, "unrelated-empty-sources").await;
+        let before = f.business_shape().await;
+        assert!(public_reset(&f, "level0-empty-pub").await.is_err());
+        let job = f
+            .run_job(
+                "seed.reset_stage",
+                reset_payload("level0-empty", &f.install_id, RUN_ID),
+            )
+            .await;
+        assert_eq!(job["state"], "failed", "{job}");
+        assert_eq!(f.business_shape().await, before);
+        f.store.close().await;
+    }
 }

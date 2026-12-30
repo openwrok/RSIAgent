@@ -48,6 +48,26 @@ This has been tested for `backup.create` and restore only; that it also unblocks
 - **Nothing expires.** Each `evo_prepare` stores one run and each skill proposal one skill. A skill cannot be revoked or deleted by itself. Runs stored by `evo_prepare`, runs recorded by the host (`/v1/host/trace`) and imported sources can be revoked; they, and records derived from them, give up their places once cleanup is `complete`. A skill proposal is the exception: cleanup clears its text, but it keeps its skill place. Only a skill proposal does: a proposal of another kind takes no skill place, neither before cleanup nor once it is `complete`. An instance that holds 1,000 runs refuses new ones until a cleanup frees a place; otherwise the only way on is a new instance with a new data directory. Plan for this.
 - **Management jobs run out too.** Every management operation accepted with a new `request_key` stores one job record, including each `cleanup.continue` call, and the record is never released. After 10,000 of them the instance refuses every new management job (`item`: `management_job_records`). Sending an earlier `request_key` again, reading a job and cancelling a job still work. The shipped programs can then no longer revoke a source on this instance: stop the service if the source must not be used, and continue on a new instance. A custom host can still revoke through the library function `LifecycleStore::begin_revoke` and clear the text with `LifecycleStore::cleanup_step`, which store no job record. Do not call `cleanup.continue` or `backup.create` in an unbounded loop.
 - **No automatic retirement of skills.** The runtime computes no usefulness score and does not retire or prune skills.
+- **Admission write-lock latency when cleared rows accumulate.** Cleanup replaces revoked rows in place with `rsia.redacted.v1` markers; those marked rows remain in the capacity partial indexes. As long as occupied rows plus marked rows stay below an item's limit, admission is answered by an index bound in under 1 ms. Once occupied plus marked rows reach the limit **and** marked cleared rows exceed the per-item threshold `K`, every subsequent admission must verify cleanup proofs inside the write lock, which increases write-lock hold time and reduces write throughput. Capacity counts remain exact, and exceeding `K` emits a health warning only (it never refuses admission). **There is no in-place command or cleanup path to remove or shrink marked cleared rows**; starting with zero cleared rows requires a new instance with a new data directory.
+  - **Authoritative threshold `K`:** **TBD** (must be measured on the authoritative reference environment with `rsia-bench capacity` before a threshold value is pinned; do not treat the development-machine measurements below as the authoritative `K`).
+  - **Measured admission latency inside the write lock** (`rsia-bench capacity`, release build, 500 admissions per row, two runs on a shared non-reference machine):
+
+  | Item | Occupied | Cleared | P50 (ms) | P99 (ms) |
+  |---|---:|---:|---:|---:|
+  | runs | 10,000 | 0 | 4.0 / 4.6 | 5.7 / 7.5 |
+  | runs | 10,000 | 1 | 4.2 / 4.7 | 8.1 / 7.2 |
+  | runs | 10,000 | 100 | 6.3 / 7.4 | 10.0 / 11.0 |
+  | runs | 10,000 | 200 | 7.4 / 8.5 | 14.2 / 11.7 |
+  | runs | 10,000 | 500 | 10.6 / 12.0 | 13.9 / 16.2 |
+  | runs | 10,000 | 1,000 | 15.8 / 17.7 | 20.6 / 22.3 |
+  | runs | 10,000 | 2,000 | 27.1 / 28.2 | 35.4 / 36.0 |
+  | runs (bound fits) | 500 | 499 | 0.1 / 0.1 | 0.3 / 0.2 |
+  | skills (bound fits) | 900 | 0 | 0.0 / 0.0 | 0.1 / 0.1 |
+  | skills | 900 | 101 | 2.5 / 2.7 | 3.2 / 3.3 |
+  | skills | 900 | 400 | 6.4 / 6.5 | 7.9 / 8.5 |
+  | skills | 900 | 1,000 | 14.9 / 13.5 | 18.6 / 22.2 |
+  | skills (bound fits) | 500 | 499 | 0.1 / 0.0 | 0.1 / 0.1 |
+
 - **No verified benefit from application records.** The runtime stores which skills the host reports as offered, attached and used. It does not record a verified benefit for them.
 
 ## Revocation cleanup
@@ -140,6 +160,7 @@ These items concern the shipped programs too.
   If the service is stopped, this query leaves an empty `rsia.sqlite3-wal` and a `rsia.sqlite3-shm` behind. Start and stop the service once before you copy the directory. Do not run it in a backup directory.
 
 - **A profile in the older `v1` format does not show where its release was evaluated.** The operator commands still accept `rsia.frozen_compiler_profile.v1`. Its `environment_digest` is not compared with the registered host; it is taken on the administrator's word. Such a release can be delivered in an environment in which it was never evaluated, and its evaluation report says nothing about that environment. Register new hosts and profiles in the `v2` formats only.
+- **Upgrading to an identities file changes the active `profile_id` pointer without error.** When `rsia serve` runs with an identities file, callers resolve `<base>:<host_class>:<ingress>` (for example, `default:<host_class>:<ingress>`) rather than `default`. Releases activated earlier under `default` are no longer served and no error is returned; after upgrading, re-activate the release under each new `<base>:<host_class>:<ingress>` pointer.
 
 ### After revocation, activation or rollback
 
@@ -176,3 +197,9 @@ These items concern the shipped programs too.
 - **Optimization calls outside formal evaluation** can still be compiled by another build on an old profile, and a custom host can run them through its own model transport. Their results cannot get a ticket, so check the build before you spend money.
 - **A repeated command is refused as `forbidden` although the credential is right.** Often nothing is damaged: the answer is the same when an id is sent again with different content, and when `bootstrap` is repeated after the authority program was restarted. If the first command succeeded, do not repeat it. Otherwise the record that the first command stored may be damaged; it is not replaced. Send the command again with a new id. The id of a host or profile in the `v2` format is computed from the record, so it changes only when the record changes. For `freeze_profile` use a new `profile_id` as well, or the existing releases stop; a new `profile_id` also needs a new host registration (see the host item above). Whatever names the old id must also be made again with the new one: a profile names its host and provider, an evaluation names its candidate.
 - **Damage from repeated commands in earlier builds is not repaired.** If an earlier build ran the same registration command twice, what depended on the first run stays unusable. Restore a backup taken before the repeat, if the restore accepts it (this path has not been tested), or promote a new, different candidate. After such a promotion the earlier releases stay unreadable and cannot be rollback targets.
+
+## Phase 2 additions
+
+- **Replay economic experiments still require a non-zero revocation watermark (custom hosts; plan2:D-119).** Even though newly written namespaces now initialize a level-0 revocation watermark row (`seq = 0`), `crates/evo-core/src/replay_economics.rs` continues to reject `source_watermark == 0` until the replay economic experiment contract is updated in a later release.
+- **Backups whose namespaces hold state without a revocation watermark are refused before restore writes anything (`plan2:D-119`, `plan2:A1-21`).** If a backup contains any namespace with persisted state (`objects`, `audit`, or `root_budget_namespaces`) and no `revoke_watermark` row, `scripts/restore_backup.py` refuses before creating the target directory (even if the trusted database already has a level-0 watermark row for that namespace) and lists the affected namespaces, because Phase-2 `Store::open` refuses to start on such a database. To recover from such an older backup, restore it with the older script and older program that produced the backup, start and stop that older service cleanly once, upgrade with `rsia upgrade-snapshot`, and then make a fresh backup.
+- **Unversioned referenced `profile_id` registrations cannot append newer versions in place (`plan2:D-124`, `plan2:UV-38`, `plan2:UV-39`).** A `profile_id` that has no `rsia.formal_registration_version.v1` record and already has a staged candidate, evaluation ticket, evaluation report, release, or profile pointer cannot have a newer profile version appended: `freeze_profile` returns `formal_state_conflict` with `details.state = "profile_append_unsupported"`, writes nothing, and leaves existing releases unaffected and deliverable. To upgrade, register a new `profile_id` using the seven steps in [Registrations and builds](#registrations-and-builds). To return to the old release, switch the host back to requesting the old `profile_id`. Because `rsia serve` defaults to the fixed `profile_id` `default`, a namespace whose `default` already holds a referenced unversioned registration must switch to a new namespace to adopt a versioned registration chain.
