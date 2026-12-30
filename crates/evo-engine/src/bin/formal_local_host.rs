@@ -5,13 +5,19 @@ use evo_core::{Context, Error, Result, Role};
 use evo_engine::broker::{BrokerConfig, PersistentModelBroker};
 use evo_engine::data_directory_lock::mount_gate;
 use evo_engine::formal_authority::{
-    CommitExecutionOutcome, FormalAuthorityIssuer, FormalOperatorCommand, FormalOperatorRefusal,
-    FormalStateConflictState, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES,
-    MAX_DEFAULT_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, PrepareExecutionResponse,
+    CaptureCostResponse, CommitExecutionOutcome, CommitGradeResponse, FormalAuthorityIssuer,
+    FormalOperatorCommand, FormalOperatorRefusal, FormalStateConflictState, HostMeterFailureKind,
+    MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES, MAX_DEFAULT_REQUEST_FRAME_BYTES,
+    MAX_RESPONSE_FRAME_BYTES, PrepareExecutionResponse, PrepareGradeResponse, RecordCostResponse,
     RegisteredExternalProviderV3, RegisteredExternalTransport, TypedContentRef,
-    build_registered_chat_http_request_v3, format_call_uncertain_reconciliation_line,
+    build_registered_chat_http_request_v3, fetch_host_meter_response,
+    format_call_uncertain_reconciliation_line, format_host_meter_failure_stderr_line,
     observe_current_formal_client_self, prepare_formal_task, project_formal_chat_v1,
     read_registered_provider_credential_v3, validate_submitted_provider_response_bytes,
+};
+#[cfg(test)]
+use evo_engine::formal_authority::{
+    HOST_METER_MAX_BODY_BYTES, HostMeterClientError, validate_host_meter_response_bytes,
 };
 use evo_engine::streaming_evaluator::{
     BrokerTaskView, ExecutionSide, GraderReceiptRequest, IndependentEvaluationControl,
@@ -71,6 +77,29 @@ enum Command {
         task_input_utf8: String,
         max_cost_micros: i64,
         lease_seconds: i64,
+    },
+    /// Pure-socket Grader confirmation client (plan2:AM-43, plan2:D-113):
+    /// PrepareGrade (read-only, score-free) -> CommitGrade (live self-observed
+    /// process identity, score-free; authority computes scores inside data_dir).
+    GradeTarget {
+        socket: String,
+        expected_authority_uid: u32,
+        credential_environment_key: String,
+        ticket_id: String,
+        target_id: String,
+    },
+    /// Pure-socket Host resource-metering client (plan2:AM-43, plan2:D-113,
+    /// plan2:D-121): CaptureCost -> local meter HTTP fetch (120s, 512 KiB,
+    /// secret leak guard, single-line sanitized stderr on failure with zero
+    /// RecordCost) -> RecordCost.
+    CaptureAndRecordCost {
+        socket: String,
+        expected_authority_uid: u32,
+        credential_environment_key: String,
+        #[serde(default)]
+        forbidden_secret_environment_keys: Vec<String>,
+        ticket_id: String,
+        profile_registration_id: String,
     },
     Execute {
         database: String,
@@ -281,6 +310,42 @@ async fn run() -> std::result::Result<serde_json::Value, HostFailure> {
         })
         .await;
     }
+    if let Command::GradeTarget {
+        socket,
+        expected_authority_uid,
+        credential_environment_key,
+        ticket_id,
+        target_id,
+    } = command
+    {
+        return grade_target(GradeTargetInput {
+            socket,
+            expected_authority_uid,
+            credential_environment_key,
+            ticket_id,
+            target_id,
+        })
+        .await;
+    }
+    if let Command::CaptureAndRecordCost {
+        socket,
+        expected_authority_uid,
+        credential_environment_key,
+        forbidden_secret_environment_keys,
+        ticket_id,
+        profile_registration_id,
+    } = command
+    {
+        return capture_and_record_cost(CaptureAndRecordCostInput {
+            socket,
+            expected_authority_uid,
+            credential_environment_key,
+            forbidden_secret_environment_keys,
+            ticket_id,
+            profile_registration_id,
+        })
+        .await;
+    }
     let (database, namespace, actor, role) = match &command {
         Command::Execute {
             database,
@@ -315,7 +380,9 @@ async fn run() -> std::result::Result<serde_json::Value, HostFailure> {
         Command::Fixture { .. }
         | Command::Authority { .. }
         | Command::Operator { .. }
-        | Command::ExecuteTask { .. } => {
+        | Command::ExecuteTask { .. }
+        | Command::GradeTarget { .. }
+        | Command::CaptureAndRecordCost { .. } => {
             return Err(HostFailure::Engine(Error::Internal));
         }
     };
@@ -457,7 +524,9 @@ async fn execute(ctx: &Context, store: &Store, command: Command) -> Result<serde
         Command::Fixture { .. }
         | Command::Authority { .. }
         | Command::Operator { .. }
-        | Command::ExecuteTask { .. } => Err(Error::Internal),
+        | Command::ExecuteTask { .. }
+        | Command::GradeTarget { .. }
+        | Command::CaptureAndRecordCost { .. } => Err(Error::Internal),
     }
 }
 
@@ -974,6 +1043,305 @@ async fn execute_task(
         &mut stderr_lines,
     )
     .await;
+    for line in stderr_lines {
+        eprintln!("{line}");
+    }
+    result
+}
+
+struct GradeTargetInput {
+    socket: String,
+    expected_authority_uid: u32,
+    credential_environment_key: String,
+    ticket_id: String,
+    target_id: String,
+}
+
+async fn grade_target_inner(
+    input: GradeTargetInput,
+    connect_backoff: Duration,
+) -> std::result::Result<serde_json::Value, HostFailure> {
+    let socket_credential = read_socket_credential_from_env(&input.credential_environment_key)?;
+    // Self-observe running Grader process (never copy code digest or workspace from config).
+    let self_report = observe_current_formal_client_self()?;
+
+    // Phase 1: PrepareGrade (read-only, score-free) over Unix socket.
+    let prepare_cmd = FormalOperatorCommand::PrepareGrade {
+        ticket_id: input.ticket_id.clone(),
+        target_id: input.target_id.clone(),
+    };
+    let prepare_envelope = operator_exchange_with_credential(
+        &input.socket,
+        input.expected_authority_uid,
+        &socket_credential,
+        &prepare_cmd,
+        connect_backoff,
+    )
+    .await?;
+    let prep_value = prepare_envelope
+        .get("value")
+        .cloned()
+        .ok_or(Error::Internal)?;
+    let prep: PrepareGradeResponse =
+        serde_json::from_value(prep_value).map_err(|_| Error::Internal)?;
+    prep.validate_shape()?;
+
+    // Phase 2: CommitGrade (score-free confirmation) over Unix socket.
+    let commit_cmd = FormalOperatorCommand::CommitGrade {
+        ticket_id: input.ticket_id,
+        target_id: input.target_id,
+        candidate_execution_receipt_id: prep.candidate_execution_receipt_id,
+        baseline_execution_receipt_id: prep.baseline_execution_receipt_id,
+        client_code_digest: self_report.code_digest,
+        client_workspace: self_report.workspace,
+    };
+    let commit_envelope = operator_exchange_with_credential(
+        &input.socket,
+        input.expected_authority_uid,
+        &socket_credential,
+        &commit_cmd,
+        connect_backoff,
+    )
+    .await?;
+    let commit_value = commit_envelope
+        .get("value")
+        .cloned()
+        .ok_or(Error::Internal)?;
+    let commit_resp: CommitGradeResponse =
+        serde_json::from_value(commit_value).map_err(|_| Error::Internal)?;
+    commit_resp.validate_shape()?;
+    Ok(commit_envelope)
+}
+
+async fn grade_target(
+    input: GradeTargetInput,
+) -> std::result::Result<serde_json::Value, HostFailure> {
+    grade_target_inner(input, AUTHORITY_CONNECT_BACKOFF).await
+}
+
+struct CaptureAndRecordCostInput {
+    socket: String,
+    expected_authority_uid: u32,
+    credential_environment_key: String,
+    forbidden_secret_environment_keys: Vec<String>,
+    ticket_id: String,
+    profile_registration_id: String,
+}
+
+#[cfg(test)]
+async fn fetch_host_meter_response_loopback_for_test(
+    ticket_id: &str,
+    capture: &CaptureCostResponse,
+    endpoint_override: &str,
+    timeout: Duration,
+    meter_credential: Option<&str>,
+    forbidden_secrets: &[&str],
+    now_unix_seconds: i64,
+) -> std::result::Result<String, HostMeterClientError> {
+    let make_err = |kind: HostMeterFailureKind| HostMeterClientError {
+        kind,
+        stderr_line: format_host_meter_failure_stderr_line(
+            ticket_id,
+            &capture.request_digest,
+            now_unix_seconds,
+            kind,
+        ),
+    };
+    let Some(credential) = meter_credential else {
+        return Err(make_err(
+            HostMeterFailureKind::MeterCredentialMissingOrDigestMismatch,
+        ));
+    };
+    if credential.is_empty()
+        || evo_core::hash(credential.as_bytes()) != capture.meter.credential_principal
+    {
+        return Err(make_err(
+            HostMeterFailureKind::MeterCredentialMissingOrDigestMismatch,
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|_| make_err(HostMeterFailureKind::ConnectFailed))?;
+    let mut response = client
+        .post(endpoint_override)
+        .bearer_auth(credential)
+        .json(&serde_json::json!({
+            "request": &capture.request,
+            "request_digest": &capture.request_digest,
+        }))
+        .send()
+        .await
+        .map_err(|err| {
+            if err.is_timeout() {
+                make_err(HostMeterFailureKind::Timeout)
+            } else {
+                make_err(HostMeterFailureKind::ConnectFailed)
+            }
+        })?;
+    if !response.status().is_success() {
+        return Err(make_err(HostMeterFailureKind::HttpNon2xx));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        if err.is_timeout() {
+            make_err(HostMeterFailureKind::Timeout)
+        } else {
+            make_err(HostMeterFailureKind::ConnectFailed)
+        }
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > HOST_METER_MAX_BODY_BYTES {
+            return Err(make_err(HostMeterFailureKind::BodyOverLimit));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let mut all_secrets = Vec::with_capacity(forbidden_secrets.len() + 1);
+    all_secrets.extend_from_slice(forbidden_secrets);
+    all_secrets.push(credential);
+    validate_host_meter_response_bytes(&bytes, &all_secrets).map_err(make_err)
+}
+
+async fn capture_and_record_cost_inner(
+    input: CaptureAndRecordCostInput,
+    connect_backoff: Duration,
+    #[cfg(test)] test_meter_override: Option<(&str, Duration)>,
+    stderr_sink: &mut Vec<String>,
+) -> std::result::Result<serde_json::Value, HostFailure> {
+    let socket_credential = read_socket_credential_from_env(&input.credential_environment_key)?;
+    let mut extra_forbidden_secrets = Vec::new();
+    for env_key in &input.forbidden_secret_environment_keys {
+        evo_core::identifier(env_key)?;
+        if let Ok(val) = std::env::var(env_key)
+            && !val.is_empty()
+        {
+            extra_forbidden_secrets.push(val);
+        }
+    }
+    // Self-observe running Host process (never copy code digest or workspace from config).
+    let self_report = observe_current_formal_client_self()?;
+
+    // Phase 1: CaptureCost (read-only) over Unix socket.
+    let capture_cmd = FormalOperatorCommand::CaptureCost {
+        ticket_id: input.ticket_id.clone(),
+        profile_registration_id: input.profile_registration_id.clone(),
+        client_code_digest: self_report.code_digest.clone(),
+        client_workspace: self_report.workspace.clone(),
+    };
+    let capture_envelope = operator_exchange_with_credential(
+        &input.socket,
+        input.expected_authority_uid,
+        &socket_credential,
+        &capture_cmd,
+        connect_backoff,
+    )
+    .await?;
+    let capture_value = capture_envelope
+        .get("value")
+        .cloned()
+        .ok_or(Error::Internal)?;
+    let capture: CaptureCostResponse =
+        serde_json::from_value(capture_value).map_err(|_| Error::Internal)?;
+    capture.validate_shape()?;
+
+    // Phase 2: Query registered resource meter locally from Host process (120s, 512 KiB).
+    // On ANY failure: emit exactly one sanitized stderr line, send ZERO RecordCost, exit non-zero!
+    let now_unix_seconds = evo_core::now()?;
+    let meter_credential = std::env::var(&capture.meter.credential_environment_key).ok();
+    if meter_credential.as_deref() == Some(socket_credential.as_str()) {
+        stderr_sink.push(format_host_meter_failure_stderr_line(
+            &input.ticket_id,
+            &capture.request_digest,
+            now_unix_seconds,
+            HostMeterFailureKind::MeterCredentialMissingOrDigestMismatch,
+        ));
+        return Err(Error::Forbidden.into());
+    }
+    let mut forbidden_refs: Vec<&str> = Vec::with_capacity(1 + extra_forbidden_secrets.len());
+    forbidden_refs.push(socket_credential.as_str());
+    for secret in &extra_forbidden_secrets {
+        forbidden_refs.push(secret.as_str());
+    }
+    #[cfg(test)]
+    let meter_result = match test_meter_override {
+        Some((endpoint_override, timeout)) => {
+            fetch_host_meter_response_loopback_for_test(
+                &input.ticket_id,
+                &capture,
+                endpoint_override,
+                timeout,
+                meter_credential.as_deref(),
+                &forbidden_refs,
+                now_unix_seconds,
+            )
+            .await
+        }
+        None => {
+            fetch_host_meter_response(
+                &input.ticket_id,
+                &capture,
+                meter_credential.as_deref(),
+                &forbidden_refs,
+                now_unix_seconds,
+            )
+            .await
+        }
+    };
+    #[cfg(not(test))]
+    let meter_result = fetch_host_meter_response(
+        &input.ticket_id,
+        &capture,
+        meter_credential.as_deref(),
+        &forbidden_refs,
+        now_unix_seconds,
+    )
+    .await;
+
+    let meter_response_utf8 = match meter_result {
+        Ok(body) => body,
+        Err(err) => {
+            stderr_sink.push(err.stderr_line);
+            return Err(Error::Forbidden.into());
+        }
+    };
+
+    // Phase 3: RecordCost over Unix socket (up to 2 MiB frame bound).
+    let record_cmd = FormalOperatorCommand::RecordCost {
+        ticket_id: input.ticket_id,
+        profile_registration_id: input.profile_registration_id,
+        meter_response_utf8,
+        client_code_digest: self_report.code_digest,
+        client_workspace: self_report.workspace,
+    };
+    let record_envelope = operator_exchange_with_credential(
+        &input.socket,
+        input.expected_authority_uid,
+        &socket_credential,
+        &record_cmd,
+        connect_backoff,
+    )
+    .await?;
+    let record_value = record_envelope
+        .get("value")
+        .cloned()
+        .ok_or(Error::Internal)?;
+    let record_resp: RecordCostResponse =
+        serde_json::from_value(record_value).map_err(|_| Error::Internal)?;
+    record_resp.validate_shape()?;
+    Ok(record_envelope)
+}
+
+async fn capture_and_record_cost(
+    input: CaptureAndRecordCostInput,
+) -> std::result::Result<serde_json::Value, HostFailure> {
+    let mut stderr_lines = Vec::new();
+    #[cfg(test)]
+    let result =
+        capture_and_record_cost_inner(input, AUTHORITY_CONNECT_BACKOFF, None, &mut stderr_lines)
+            .await;
+    #[cfg(not(test))]
+    let result =
+        capture_and_record_cost_inner(input, AUTHORITY_CONNECT_BACKOFF, &mut stderr_lines).await;
     for line in stderr_lines {
         eprintln!("{line}");
     }
@@ -2000,6 +2368,1068 @@ mod local_host_execution_client_tests {
             assert_eq!(rec["registered_cost_micros"], 4500);
             assert!(!stderr[0].contains("private-output-never-printed"));
             assert!(!stderr[0].contains(PROVIDER_SECRET));
+        }
+
+        println!("{DONE}");
+    }
+
+    #[tokio::test]
+    async fn grade_target_and_seal_budget_e2e_client_flows() {
+        const CHILD: &str = "RSIA_LOCAL_HOST_GRADE_CLIENT_CHILD";
+        const GRADER_KEY: &str = "RSIA_TEST_GRADE_CLIENT_SOCK_KEY";
+        const GRADER_SECRET: &str = "grader-socket-bearer-secret-32-bytes!";
+        const ADMIN_KEY: &str = "RSIA_TEST_SEAL_CLIENT_SOCK_KEY";
+        const ADMIN_SECRET: &str = "admin-socket-bearer-secret-32-bytes!!";
+        const DONE: &str = "LOCAL-HOST-GRADE-SEAL-CLIENT-OK";
+
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "local_host_execution_client_tests::grade_target_and_seal_budget_e2e_client_flows",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env(GRADER_KEY, GRADER_SECRET)
+                .env(ADMIN_KEY, ADMIN_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let uid = current_euid();
+        let cwd = std::env::current_dir().unwrap();
+        let expected_self = observe_current_formal_client_self().unwrap();
+
+        let prep_grade_value = json!({
+            "candidate_execution_receipt_id": "exec-cand-1",
+            "baseline_execution_receipt_id": "exec-base-1",
+            "candidate_output_digest": evo_core::hash(b"cand-out"),
+            "baseline_output_digest": evo_core::hash(b"base-out"),
+            "grader_digest": evo_core::hash(b"grader-spec"),
+        });
+
+        // 1) Happy path GradeTarget (both Some(grade_capture_id) and ProgramFixture null grade_capture_id).
+        for (tag, capture_id, lifecycle) in [
+            (
+                "external",
+                json!("formal-grade-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                "ready_for_final",
+            ),
+            ("fixture", Value::Null, "running"),
+        ] {
+            let sock = cwd.join(format!("g1-{tag}.sock"));
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let prep_v = prep_grade_value.clone();
+            let commit_v = json!({
+                "status": "complete",
+                "value": {
+                    "grader_receipt_id": "formal-grader-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "grade_capture_id": capture_id,
+                    "ticket_lifecycle": lifecycle,
+                }
+            });
+            let server = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let req1 = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
+                    .await;
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let req2 = read_one_framed_json(&mut s2, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s2, &commit_v).await;
+                (req1, req2)
+            });
+
+            let out = grade_target_inner(
+                GradeTargetInput {
+                    socket: sock.to_string_lossy().into_owned(),
+                    expected_authority_uid: uid,
+                    credential_environment_key: GRADER_KEY.into(),
+                    ticket_id: "ticket-grade-1".into(),
+                    target_id: "target-grade-1".into(),
+                },
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+            let (req1, req2) = server.await.unwrap();
+            assert_eq!(req1["credential"], GRADER_SECRET);
+            assert_eq!(req1["command"]["operation"], "prepare_grade");
+            assert_eq!(req2["credential"], GRADER_SECRET);
+            assert_eq!(req2["command"]["operation"], "commit_grade");
+            assert_eq!(
+                req2["command"]["candidate_execution_receipt_id"],
+                "exec-cand-1"
+            );
+            assert_eq!(
+                req2["command"]["baseline_execution_receipt_id"],
+                "exec-base-1"
+            );
+            assert_eq!(
+                req2["command"]["client_code_digest"],
+                expected_self.code_digest
+            );
+            assert_eq!(req2["command"]["client_workspace"], expected_self.workspace);
+            // Score-free contract: neither CommitGrade request nor response carries score keys.
+            let req2_str = serde_json::to_string(&req2).unwrap();
+            assert!(!req2_str.contains("score"));
+            assert_eq!(out["value"]["ticket_lifecycle"], lifecycle);
+            assert_eq!(out["value"]["grade_capture_id"], capture_id);
+        }
+
+        // 2) PrepareGrade coded refusal stops immediately -> ZERO CommitGrade sent!
+        {
+            let sock = cwd.join("g2.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let commits_seen = Arc::new(AtomicUsize::new(0));
+            let commits_seen_c = commits_seen.clone();
+            let server = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _req1 = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(
+                    &mut s1,
+                    &json!({
+                        "status": "refused",
+                        "error": {
+                            "schema_version": "rsia.formal_operator_refusal.v1",
+                            "code": "formal_state_conflict",
+                            "details": {"state": "running"}
+                        }
+                    }),
+                )
+                .await;
+                if let Ok(Ok((_s2, _))) =
+                    tokio::time::timeout(Duration::from_millis(80), listener.accept()).await
+                {
+                    commits_seen_c.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let err = grade_target_inner(
+                GradeTargetInput {
+                    socket: sock.to_string_lossy().into_owned(),
+                    expected_authority_uid: uid,
+                    credential_environment_key: GRADER_KEY.into(),
+                    ticket_id: "ticket-grade-2".into(),
+                    target_id: "target-grade-2".into(),
+                },
+                Duration::ZERO,
+            )
+            .await
+            .unwrap_err();
+            server.await.unwrap();
+            assert_eq!(commits_seen.load(Ordering::SeqCst), 0);
+            match err {
+                HostFailure::CodedOperatorRefusal(refusal) => {
+                    assert_eq!(
+                        refusal.to_client_refusal(),
+                        json!({
+                            "status": "refused",
+                            "reason": "conflict",
+                            "details": {"error_code": "formal_state_conflict", "state": "running"}
+                        })
+                    );
+                }
+                other => panic!("expected coded running conflict, got {other:?}"),
+            }
+        }
+
+        // 3) CommitGrade coded refusals (formal_grader_not_independent, invalid) + invalid CommitGrade response shape.
+        for (tag, err_wire, expected_client) in [
+            (
+                "not-indep",
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_grader_not_independent"
+                    }
+                }),
+                json!({
+                    "status": "refused",
+                    "reason": "conflict",
+                    "details": {"error_code": "formal_grader_not_independent"}
+                }),
+            ),
+            (
+                "invalid",
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_state_conflict",
+                        "details": {"state": "invalid"}
+                    }
+                }),
+                json!({
+                    "status": "refused",
+                    "reason": "conflict",
+                    "details": {"error_code": "formal_state_conflict", "state": "invalid"}
+                }),
+            ),
+        ] {
+            let sock = cwd.join(format!("g3-{tag}.sock"));
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let prep_v = prep_grade_value.clone();
+            let server = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
+                    .await;
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s2, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s2, &err_wire).await;
+            });
+            let err = grade_target_inner(
+                GradeTargetInput {
+                    socket: sock.to_string_lossy().into_owned(),
+                    expected_authority_uid: uid,
+                    credential_environment_key: GRADER_KEY.into(),
+                    ticket_id: "ticket-grade-3".into(),
+                    target_id: "target-grade-3".into(),
+                },
+                Duration::ZERO,
+            )
+            .await
+            .unwrap_err();
+            server.await.unwrap();
+            match err {
+                HostFailure::CodedOperatorRefusal(refusal) => {
+                    assert_eq!(refusal.to_client_refusal(), expected_client);
+                }
+                other => panic!("expected coded refusal for {tag}, got {other:?}"),
+            }
+        }
+
+        // 4) Missing socket on GradeTarget yields AuthorityUnavailable; malformed PrepareGradeResponse refuses with 0 CommitGrade.
+        {
+            let sock = cwd.join("g-badprep.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let server = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(
+                    &mut s1,
+                    &json!({
+                        "status": "complete",
+                        "value": {
+                            "candidate_execution_receipt_id": "exec-cand-1",
+                            "baseline_execution_receipt_id": "exec-base-1",
+                            "candidate_output_digest": "not-hex64",
+                            "baseline_output_digest": evo_core::hash(b"base-out"),
+                            "grader_digest": evo_core::hash(b"grader-spec"),
+                        }
+                    }),
+                )
+                .await;
+            });
+            let bad_prep_err = grade_target_inner(
+                GradeTargetInput {
+                    socket: sock.to_string_lossy().into_owned(),
+                    expected_authority_uid: uid,
+                    credential_environment_key: GRADER_KEY.into(),
+                    ticket_id: "ticket-grade-badprep".into(),
+                    target_id: "target-grade-badprep".into(),
+                },
+                Duration::ZERO,
+            )
+            .await
+            .unwrap_err();
+            server.await.unwrap();
+            assert!(
+                matches!(bad_prep_err, HostFailure::Engine(Error::Invalid(_))),
+                "malformed PrepareGradeResponse must be rejected before CommitGrade, got {bad_prep_err:?}"
+            );
+        }
+        // 4b) Malformed CommitGradeResponse (invalid ticket_lifecycle) is rejected by validate_shape.
+        {
+            let sock = cwd.join("g-badcommit.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let prep_v = prep_grade_value.clone();
+            let server = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_v}))
+                    .await;
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s2, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(
+                    &mut s2,
+                    &json!({
+                        "status": "complete",
+                        "value": {
+                            "grader_receipt_id": "bad receipt id with spaces",
+                            "grade_capture_id": null,
+                            "ticket_lifecycle": "running"
+                        }
+                    }),
+                )
+                .await;
+            });
+            let bad_commit_err = grade_target_inner(
+                GradeTargetInput {
+                    socket: sock.to_string_lossy().into_owned(),
+                    expected_authority_uid: uid,
+                    credential_environment_key: GRADER_KEY.into(),
+                    ticket_id: "ticket-grade-badcommit".into(),
+                    target_id: "target-grade-badcommit".into(),
+                },
+                Duration::ZERO,
+            )
+            .await
+            .unwrap_err();
+            server.await.unwrap();
+            assert!(
+                matches!(bad_commit_err, HostFailure::Engine(Error::Invalid(_))),
+                "malformed CommitGradeResponse must fail validate_shape, got {bad_commit_err:?}"
+            );
+        }
+        let missing = cwd.join("g-missing.sock");
+        let err = grade_target_inner(
+            GradeTargetInput {
+                socket: missing.to_string_lossy().into_owned(),
+                expected_authority_uid: uid,
+                credential_environment_key: GRADER_KEY.into(),
+                ticket_id: "ticket-grade-4".into(),
+                target_id: "target-grade-4".into(),
+            },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HostFailure::AuthorityUnavailable));
+
+        // 5) SealBudget via Command::Operator (happy path + root_unresolved coded refusal).
+        {
+            let sock = cwd.join("seal.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let server = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let req1 = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                assert_eq!(req1["command"]["operation"], "seal_budget");
+                assert_eq!(req1["credential"], ADMIN_SECRET);
+                write_one_framed_json(
+                    &mut s1,
+                    &json!({
+                        "status": "complete",
+                        "value": {
+                            "sealed_at": 100,
+                            "snapshot_digest": evo_core::hash(b"snap"),
+                            "monetary_complete": true,
+                            "call_count": 2
+                        }
+                    }),
+                )
+                .await;
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let _req2 = read_one_framed_json(&mut s2, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(
+                    &mut s2,
+                    &json!({
+                        "status": "refused",
+                        "error": {
+                            "schema_version": "rsia.formal_operator_refusal.v1",
+                            "code": "formal_state_conflict",
+                            "details": {"state": "root_unresolved"}
+                        }
+                    }),
+                )
+                .await;
+            });
+            let seal_cmd = FormalOperatorCommand::SealBudget {
+                ticket_id: "ticket-seal-1".into(),
+                reason: "episode-complete".into(),
+            };
+            let ok = operator(
+                sock.to_string_lossy().into_owned(),
+                uid,
+                Some(ADMIN_KEY.into()),
+                None,
+                None,
+                seal_cmd.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ok["value"]["monetary_complete"], true);
+
+            let err = operator(
+                sock.to_string_lossy().into_owned(),
+                uid,
+                Some(ADMIN_KEY.into()),
+                None,
+                None,
+                seal_cmd,
+            )
+            .await
+            .unwrap_err();
+            server.await.unwrap();
+            match err {
+                HostFailure::CodedOperatorRefusal(refusal) => {
+                    assert_eq!(
+                        refusal.to_client_refusal(),
+                        json!({
+                            "status": "refused",
+                            "reason": "conflict",
+                            "details": {"error_code": "formal_state_conflict", "state": "root_unresolved"}
+                        })
+                    );
+                }
+                other => panic!("expected root_unresolved, got {other:?}"),
+            }
+        }
+
+        println!("{DONE}");
+    }
+
+    #[tokio::test]
+    async fn capture_and_record_cost_e2e_happy_path_all_meter_failures_and_refusals() {
+        const CHILD: &str = "RSIA_LOCAL_HOST_COST_CLIENT_CHILD";
+        const SOCKET_KEY: &str = "RSIA_TEST_COST_CLIENT_SOCK_KEY";
+        const SOCKET_SECRET: &str = "host-cost-socket-bearer-secret-32b!!";
+        const METER_KEY: &str = "RSIA_TEST_COST_CLIENT_METER_KEY";
+        const METER_SECRET: &str = "meter-bearer-secret-must-never-leak!";
+        const WRONG_METER_KEY: &str = "RSIA_TEST_COST_CLIENT_WRONG_METER";
+        const WRONG_METER_SECRET: &str = "wrong-meter-bearer-secret-32-bytes!!";
+        const PROV_KEY: &str = "RSIA_TEST_COST_CLIENT_PROV_KEY";
+        const PROV_SECRET: &str = "provider-api-secret-cost-guard-32b!!";
+        const DONE: &str = "LOCAL-HOST-COST-CLIENT-OK";
+
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "local_host_execution_client_tests::capture_and_record_cost_e2e_happy_path_all_meter_failures_and_refusals",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env(SOCKET_KEY, SOCKET_SECRET)
+                .env(METER_KEY, METER_SECRET)
+                .env(WRONG_METER_KEY, WRONG_METER_SECRET)
+                .env(PROV_KEY, PROV_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let uid = current_euid();
+        let cwd = std::env::current_dir().unwrap();
+        let expected_self = observe_current_formal_client_self().unwrap();
+
+        let make_capture_value = |ticket_id: &str, meter_env_key: &str, meter_principal: &str| {
+            let request_obj = json!({
+                "schema_version": "rsia.episode_resource_measurement_request.v1",
+                "namespace": "ns-cost-client",
+                "ticket_id": ticket_id,
+                "episode_id": "attempt-cost-1",
+                "billing_scope": "billing-cost-1",
+                "root_budget_id": "root-cost-1",
+                "root_snapshot_digest": evo_core::hash(b"root-snap"),
+                "host_registration_id": "formal-host-v3-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "call_count": 2,
+                "dispatch_group_count": 1,
+                "stage_totals": [],
+            });
+            let req_digest = evo_core::canonical_fingerprint(&request_obj).unwrap();
+            json!({
+                "request": request_obj,
+                "request_digest": req_digest,
+                "meter": {
+                    "id": "meter-client-1",
+                    "endpoint": "https://meter.fixture.invalid/v1/measure",
+                    "credential_environment_key": meter_env_key,
+                    "credential_principal": meter_principal,
+                    "instrumentation_code_digest": evo_core::hash(b"meter-code"),
+                }
+            })
+        };
+        let meter_principal = evo_core::hash(METER_SECRET.as_bytes());
+        let ok_record_envelope = |ticket_id: &str| {
+            json!({
+                "status": "complete",
+                "value": {
+                    "episode_cost_id": format!("formal-cost-{ticket_id}"),
+                    "measurement_source_ids": [
+                        format!("formal-meter-{ticket_id}-cpu"),
+                        format!("formal-meter-{ticket_id}-storage"),
+                        format!("formal-meter-{ticket_id}-history"),
+                        format!("formal-meter-{ticket_id}-human"),
+                        format!("formal-meter-{ticket_id}-gray_release"),
+                    ]
+                }
+            })
+        };
+        let make_input = |sock: &std::path::Path, ticket_id: &str| CaptureAndRecordCostInput {
+            socket: sock.to_string_lossy().into_owned(),
+            expected_authority_uid: uid,
+            credential_environment_key: SOCKET_KEY.into(),
+            forbidden_secret_environment_keys: vec![PROV_KEY.into()],
+            ticket_id: ticket_id.into(),
+            profile_registration_id: "profile-reg-1".into(),
+        };
+
+        // 1) Happy path CaptureAndRecordCost (including a ~350 KiB valid JSON with quotes so
+        //    escaped RecordCost frame stays <= 2 MiB; verifies meter gets ONLY meter secret and
+        //    authority gets ONLY socket secret + live self-observation!).
+        {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let meter_body = json!({
+                "schema_version": "rsia.episode_resource_measurements.v1",
+                "id": "meter-resp-1",
+                "pad": "q".repeat(350_000),
+            })
+            .to_string();
+            let meter_body_c = meter_body.clone();
+            let meter_srv = tokio::spawn(async move {
+                let (mut s, _) = tcp.accept().await.unwrap();
+                let mut buf = vec![0u8; 64 * 1024];
+                let n = s.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                assert!(req_text.contains(&format!("Bearer {METER_SECRET}")));
+                assert!(!req_text.contains(SOCKET_SECRET));
+                assert!(!req_text.contains(PROV_SECRET));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    meter_body_c.len(),
+                    meter_body_c
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            });
+            let sock = cwd.join("mc1.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let cap_v = make_capture_value("ticket-cost-1", METER_KEY, &meter_principal);
+            let rec_v = ok_record_envelope("ticket-cost-1");
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let req1 = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": cap_v}))
+                    .await;
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let req2 = read_one_framed_json(
+                    &mut s2,
+                    evo_engine::formal_authority::MAX_RECORD_COST_REQUEST_FRAME_BYTES,
+                )
+                .await;
+                write_one_framed_json(&mut s2, &rec_v).await;
+                (req1, req2)
+            });
+
+            let url = format!("http://{addr}/v1/measure");
+            let mut stderr = Vec::new();
+            let out = capture_and_record_cost_inner(
+                make_input(&sock, "ticket-cost-1"),
+                Duration::ZERO,
+                Some((&url, Duration::from_secs(5))),
+                &mut stderr,
+            )
+            .await
+            .unwrap();
+            let (req1, req2) = auth.await.unwrap();
+            meter_srv.await.unwrap();
+            assert_eq!(out["value"]["episode_cost_id"], "formal-cost-ticket-cost-1");
+            assert_eq!(req1["command"]["operation"], "capture_cost");
+            assert_eq!(
+                req1["command"]["client_code_digest"],
+                expected_self.code_digest
+            );
+            assert_eq!(req1["command"]["client_workspace"], expected_self.workspace);
+            assert_eq!(req2["command"]["operation"], "record_cost");
+            assert_eq!(
+                req2["command"]["client_code_digest"],
+                expected_self.code_digest
+            );
+            assert_eq!(req2["command"]["client_workspace"], expected_self.workspace);
+            assert_eq!(
+                req2["command"]["meter_response_utf8"].as_str(),
+                Some(meter_body.as_str())
+            );
+            assert!(!serde_json::to_string(&req2).unwrap().contains(METER_SECRET));
+            assert!(stderr.is_empty());
+        }
+
+        // 2) CaptureCost coded refusal (profile_registration_mismatch) -> ZERO meter HTTP hits, ZERO RecordCost!
+        {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let meter_hits = Arc::new(AtomicUsize::new(0));
+            let meter_hits_c = meter_hits.clone();
+            let meter_srv = tokio::spawn(async move {
+                if let Ok(Ok((_s, _))) =
+                    tokio::time::timeout(Duration::from_millis(80), tcp.accept()).await
+                {
+                    meter_hits_c.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let sock = cwd.join("mc2.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let rec_hits = Arc::new(AtomicUsize::new(0));
+            let rec_hits_c = rec_hits.clone();
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(
+                    &mut s1,
+                    &json!({
+                        "status": "refused",
+                        "error": {
+                            "schema_version": "rsia.formal_operator_refusal.v1",
+                            "code": "formal_state_conflict",
+                            "details": {"state": "profile_registration_mismatch"}
+                        }
+                    }),
+                )
+                .await;
+                if let Ok(Ok((_s2, _))) =
+                    tokio::time::timeout(Duration::from_millis(80), listener.accept()).await
+                {
+                    rec_hits_c.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let url = format!("http://{addr}/v1/measure");
+            let mut stderr = Vec::new();
+            let err = capture_and_record_cost_inner(
+                make_input(&sock, "ticket-cost-2"),
+                Duration::ZERO,
+                Some((&url, Duration::from_secs(5))),
+                &mut stderr,
+            )
+            .await
+            .unwrap_err();
+            auth.await.unwrap();
+            meter_srv.await.unwrap();
+            assert_eq!(meter_hits.load(Ordering::SeqCst), 0);
+            assert_eq!(rec_hits.load(Ordering::SeqCst), 0);
+            assert!(stderr.is_empty());
+            match err {
+                HostFailure::CodedOperatorRefusal(refusal) => {
+                    assert_eq!(
+                        refusal.to_client_refusal(),
+                        json!({
+                            "status": "refused",
+                            "reason": "conflict",
+                            "details": {
+                                "error_code": "formal_state_conflict",
+                                "state": "profile_registration_mismatch"
+                            }
+                        })
+                    );
+                }
+                other => panic!("expected profile_registration_mismatch, got {other:?}"),
+            }
+        }
+
+        // 3) ALL meter failure classes -> ZERO RecordCost sent, Forbidden (exit 2), exact 1 sanitized stderr line
+        //    containing ZERO body text and ZERO secrets!
+        #[derive(Clone, Copy)]
+        enum MeterFault {
+            MissingEnv,
+            SocketCredAlias,
+            WrongDigest,
+            Non2xx,
+            Timeout,
+            Over512KiB,
+            NotJson,
+            RawProviderSecret,
+            RawSocketSecret,
+            EscapedMeterSecretInId,
+        }
+        let faults = [
+            (
+                "missing_env",
+                MeterFault::MissingEnv,
+                "meter_credential_missing_or_digest_mismatch",
+            ),
+            (
+                "alias",
+                MeterFault::SocketCredAlias,
+                "meter_credential_missing_or_digest_mismatch",
+            ),
+            (
+                "wrong_digest",
+                MeterFault::WrongDigest,
+                "meter_credential_missing_or_digest_mismatch",
+            ),
+            ("non2xx", MeterFault::Non2xx, "http_non_2xx"),
+            ("timeout", MeterFault::Timeout, "timeout"),
+            ("over512k", MeterFault::Over512KiB, "body_over_524288_bytes"),
+            ("not_json", MeterFault::NotJson, "body_not_json"),
+            (
+                "raw_prov_secret",
+                MeterFault::RawProviderSecret,
+                "body_contains_provider_key_or_meter_credential",
+            ),
+            (
+                "raw_sock_secret",
+                MeterFault::RawSocketSecret,
+                "body_contains_provider_key_or_meter_credential",
+            ),
+            (
+                "esc_meter_id",
+                MeterFault::EscapedMeterSecretInId,
+                "body_contains_provider_key_or_meter_credential",
+            ),
+        ];
+        for (tag, fault, expected_kind) in faults {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let meter_srv = tokio::spawn(async move {
+                match fault {
+                    MeterFault::MissingEnv
+                    | MeterFault::SocketCredAlias
+                    | MeterFault::WrongDigest => {}
+                    MeterFault::Non2xx => {
+                        let (mut s, _) = tcp.accept().await.unwrap();
+                        let mut buf = vec![0u8; 32 * 1024];
+                        let _ = s.read(&mut buf).await;
+                        let body = "secret-error-body-must-not-appear";
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                    MeterFault::Timeout => {
+                        let (mut s, _) = tcp.accept().await.unwrap();
+                        let mut buf = vec![0u8; 32 * 1024];
+                        let _ = s.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        drop(s);
+                    }
+                    MeterFault::Over512KiB => {
+                        let (mut s, _) = tcp.accept().await.unwrap();
+                        let mut buf = vec![0u8; 32 * 1024];
+                        let _ = s.read(&mut buf).await;
+                        // Advertise 10 MiB, write 512 KiB + 1024 bytes, and hold open until
+                        // the client aborts on the streaming chunk limit (not on timeout).
+                        let prefix = format!("{{\"pad\":\"{}", "x".repeat(512 * 1024 + 1024));
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            10 * 1024 * 1024
+                        );
+                        let _ = s.write_all(header.as_bytes()).await;
+                        let _ = s.write_all(prefix.as_bytes()).await;
+                        let mut drain = [0u8; 16];
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(400), s.read(&mut drain))
+                                .await;
+                        drop(s);
+                    }
+                    MeterFault::NotJson => {
+                        let (mut s, _) = tcp.accept().await.unwrap();
+                        let mut buf = vec![0u8; 32 * 1024];
+                        let _ = s.read(&mut buf).await;
+                        let body = "not-json-raw-sentinel";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                    MeterFault::RawProviderSecret => {
+                        let (mut s, _) = tcp.accept().await.unwrap();
+                        let mut buf = vec![0u8; 32 * 1024];
+                        let _ = s.read(&mut buf).await;
+                        let body =
+                            json!({"id": "m1", "note": format!("oops {PROV_SECRET}")}).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                    MeterFault::RawSocketSecret => {
+                        let (mut s, _) = tcp.accept().await.unwrap();
+                        let mut buf = vec![0u8; 32 * 1024];
+                        let _ = s.read(&mut buf).await;
+                        let body = json!({"id": "m2", "note": format!("oops {SOCKET_SECRET}")})
+                            .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                    MeterFault::EscapedMeterSecretInId => {
+                        let (mut s, _) = tcp.accept().await.unwrap();
+                        let mut buf = vec![0u8; 32 * 1024];
+                        let _ = s.read(&mut buf).await;
+                        let body = r#"{"id":"\u006deter-bearer-secret-must-never-leak!"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                }
+            });
+
+            let (env_key, principal) = match fault {
+                MeterFault::MissingEnv => (
+                    "RSIA_TEST_COST_NONEXISTENT_METER_KEY",
+                    meter_principal.clone(),
+                ),
+                MeterFault::SocketCredAlias => {
+                    (SOCKET_KEY, evo_core::hash(SOCKET_SECRET.as_bytes()))
+                }
+                MeterFault::WrongDigest => (WRONG_METER_KEY, meter_principal.clone()),
+                _ => (METER_KEY, meter_principal.clone()),
+            };
+            let tid = format!("ticket-fault-{tag}");
+            let cap_v = make_capture_value(&tid, env_key, &principal);
+            let sock = cwd.join("mf.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let rec_hits = Arc::new(AtomicUsize::new(0));
+            let rec_hits_c = rec_hits.clone();
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": cap_v}))
+                    .await;
+                if let Ok(Ok((_s2, _))) =
+                    tokio::time::timeout(Duration::from_millis(80), listener.accept()).await
+                {
+                    rec_hits_c.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let url = format!("http://{addr}/v1/measure");
+            let timeout = match fault {
+                MeterFault::Timeout => Duration::from_millis(60),
+                MeterFault::Over512KiB => Duration::from_millis(200),
+                _ => Duration::from_secs(5),
+            };
+            let mut stderr = Vec::new();
+            let err = capture_and_record_cost_inner(
+                make_input(&sock, &tid),
+                Duration::ZERO,
+                Some((&url, timeout)),
+                &mut stderr,
+            )
+            .await
+            .unwrap_err();
+            auth.await.unwrap();
+            meter_srv.await.unwrap();
+            assert!(
+                matches!(err, HostFailure::Engine(Error::Forbidden)),
+                "{tag}: meter failure must fail Forbidden, got {err:?}"
+            );
+            assert_eq!(
+                rec_hits.load(Ordering::SeqCst),
+                0,
+                "{tag}: meter failure must send ZERO RecordCost"
+            );
+            assert_eq!(stderr.len(), 1, "{tag}: expected exact 1 stderr line");
+            assert!(
+                stderr[0].contains(&format!("failure_kind={expected_kind}")),
+                "{tag}: stderr line was {}",
+                stderr[0]
+            );
+            assert!(stderr[0].contains(&format!("ticket_id={tid}")));
+            assert!(!stderr[0].contains('\n'));
+            assert!(!stderr[0].contains(METER_SECRET));
+            assert!(!stderr[0].contains(PROV_SECRET));
+            assert!(!stderr[0].contains(SOCKET_SECRET));
+            assert!(!stderr[0].contains("secret-error-body-must-not-appear"));
+            assert!(!stderr[0].contains("not-json-raw-sentinel"));
+        }
+
+        // 4) RecordCost coded refusal (formal_idempotency_conflict) propagates exact client JSON.
+        {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let meter_srv = tokio::spawn(async move {
+                let (mut s, _) = tcp.accept().await.unwrap();
+                let mut buf = vec![0u8; 32 * 1024];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"id":"m-idem"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+            let sock = cwd.join("mc4.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let cap_v = make_capture_value("ticket-cost-idem", METER_KEY, &meter_principal);
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": cap_v}))
+                    .await;
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(
+                    &mut s2,
+                    evo_engine::formal_authority::MAX_RECORD_COST_REQUEST_FRAME_BYTES,
+                )
+                .await;
+                write_one_framed_json(
+                    &mut s2,
+                    &json!({
+                        "status": "refused",
+                        "error": {
+                            "schema_version": "rsia.formal_operator_refusal.v1",
+                            "code": "formal_idempotency_conflict"
+                        }
+                    }),
+                )
+                .await;
+            });
+            let url = format!("http://{addr}/v1/measure");
+            let mut stderr = Vec::new();
+            let err = capture_and_record_cost_inner(
+                make_input(&sock, "ticket-cost-idem"),
+                Duration::ZERO,
+                Some((&url, Duration::from_secs(5))),
+                &mut stderr,
+            )
+            .await
+            .unwrap_err();
+            auth.await.unwrap();
+            meter_srv.await.unwrap();
+            assert!(stderr.is_empty());
+            match err {
+                HostFailure::CodedOperatorRefusal(refusal) => {
+                    assert_eq!(
+                        refusal.to_client_refusal(),
+                        json!({
+                            "status": "refused",
+                            "reason": "conflict",
+                            "details": {"error_code": "formal_idempotency_conflict"}
+                        })
+                    );
+                }
+                other => panic!("expected formal_idempotency_conflict, got {other:?}"),
+            }
+        }
+
+        // 5) Malformed CaptureCostResponse (non-https meter endpoint) fails validate_shape before contacting meter.
+        {
+            let sock = cwd.join("mc5.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let mut bad_cap = make_capture_value("ticket-cost-badcap", METER_KEY, &meter_principal);
+            bad_cap["meter"]["endpoint"] = json!("http://insecure.meter.invalid/v1/measure");
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": bad_cap}))
+                    .await;
+            });
+            let mut stderr = Vec::new();
+            let err = capture_and_record_cost_inner(
+                make_input(&sock, "ticket-cost-badcap"),
+                Duration::ZERO,
+                Some(("http://127.0.0.1:1/v1/measure", Duration::from_secs(1))),
+                &mut stderr,
+            )
+            .await
+            .unwrap_err();
+            auth.await.unwrap();
+            assert!(
+                matches!(err, HostFailure::Engine(Error::Invalid(_))),
+                "malformed CaptureCostResponse must fail validate_shape before meter call, got {err:?}"
+            );
+            assert!(stderr.is_empty());
+        }
+
+        // 6) Malformed RecordCostResponse (4 measurement_source_ids instead of 5) fails validate_shape.
+        {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let meter_srv = tokio::spawn(async move {
+                let (mut s, _) = tcp.accept().await.unwrap();
+                let mut buf = vec![0u8; 32 * 1024];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"id":"m-badrec"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+            let sock = cwd.join("mc6.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let cap_v = make_capture_value("ticket-cost-badrec", METER_KEY, &meter_principal);
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": cap_v}))
+                    .await;
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let _ = read_one_framed_json(
+                    &mut s2,
+                    evo_engine::formal_authority::MAX_RECORD_COST_REQUEST_FRAME_BYTES,
+                )
+                .await;
+                write_one_framed_json(
+                    &mut s2,
+                    &json!({
+                        "status": "complete",
+                        "value": {
+                            "episode_cost_id": "formal-cost-badrec",
+                            "measurement_source_ids": ["s1", "s2", "s3", "s4"]
+                        }
+                    }),
+                )
+                .await;
+            });
+            let url = format!("http://{addr}/v1/measure");
+            let mut stderr = Vec::new();
+            let err = capture_and_record_cost_inner(
+                make_input(&sock, "ticket-cost-badrec"),
+                Duration::ZERO,
+                Some((&url, Duration::from_secs(5))),
+                &mut stderr,
+            )
+            .await
+            .unwrap_err();
+            auth.await.unwrap();
+            meter_srv.await.unwrap();
+            assert!(
+                matches!(err, HostFailure::Engine(Error::Invalid(_))),
+                "malformed RecordCostResponse must fail validate_shape, got {err:?}"
+            );
+            assert!(stderr.is_empty());
         }
 
         println!("{DONE}");
