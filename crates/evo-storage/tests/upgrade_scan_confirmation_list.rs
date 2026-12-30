@@ -1592,3 +1592,342 @@ async fn confirmation_list_sha256_is_deterministic_and_enforces_exact_accept_lis
     assert!(clean_report.confirmation_accepted(None));
     let _ = hash(b"ok");
 }
+
+#[tokio::test]
+async fn duplicate_key_strict_parse_failures_hard_block_instead_of_dropping_confirmations() {
+    let fix = Phase1Fixture::new().await;
+    let mut conn = fix.open_rw().await;
+    fix.insert_watermark(&mut conn, "ns_a", 0, &"0".repeat(64))
+        .await;
+
+    // Exact review repro: approved release with duplicate "state":"approved" key
+    sqlx::query(
+        "INSERT INTO objects(namespace, kind, id, owner, body)
+         VALUES('ns_a', 'release', 'rel-dup', 'admin',
+           '{\"id\":\"rel-dup\",\"schema_version\":\"rsia.persistent_release.v1\",\"candidate_id\":\"c1\",\"profile_id\":\"p1\",\"state\":\"approved\",\"state\":\"approved\"}')",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("insert duplicate-key release");
+
+    // Duplicate-key JSON in artifact, candidate, pointer, and run (out-edge scan)
+    sqlx::query(
+        "INSERT INTO objects(namespace, kind, id, owner, body)
+         VALUES('ns_a', 'artifact', 'art-dup', 'admin', '{\"id\":\"art-dup\",\"k\":1,\"k\":2}')",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("insert duplicate-key artifact");
+    sqlx::query(
+        "INSERT INTO objects(namespace, kind, id, owner, body)
+         VALUES('ns_a', 'candidate', 'cand-dup', 'admin', '{\"id\":\"cand-dup\",\"k\":1,\"k\":2}')",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("insert duplicate-key candidate");
+    sqlx::query(
+        "INSERT INTO objects(namespace, kind, id, owner, body)
+         VALUES('ns_a', 'pointer', 'ptr-dup', 'admin', '{\"id\":\"ptr-dup\",\"k\":1,\"k\":2}')",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("insert duplicate-key pointer");
+    sqlx::query(
+        "INSERT INTO objects(namespace, kind, id, owner, body)
+         VALUES('ns_a', 'run', 'run-dup', 'admin', '{\"id\":\"run-dup\",\"k\":1,\"k\":2}')",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("insert duplicate-key run");
+    fix.close_clean(conn).await;
+
+    let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+    let serialized = serde_json::to_value(&report).expect("serialize");
+    let blockers = serialized["hard_blockers"].as_array().expect("blockers");
+
+    for (kind, id) in [
+        ("release", "rel-dup"),
+        ("artifact", "art-dup"),
+        ("candidate", "cand-dup"),
+        ("pointer", "ptr-dup"),
+        ("run", "run-dup"),
+    ] {
+        assert!(
+            blockers.iter().any(|b| {
+                b["code"] == "unparseable_object_record"
+                    && b["namespace"] == "ns_a"
+                    && b["kind"] == kind
+                    && b["id"] == id
+            }),
+            "duplicate-key {kind}/{id} must hard-block instead of skipping: {serialized}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unresolved_pointer_tool_source_and_pointer_active_backfill_are_listed() {
+    let fix = Phase1Fixture::new().await;
+    let mut conn = fix.open_rw().await;
+    fix.insert_watermark(&mut conn, "ns_a", 0, &"0".repeat(64))
+        .await;
+
+    // 1. Pointer whose release exists with state != "active" (tests :1909 backfill branch!)
+    //    AND whose tool_source is completely absent (tests unresolved source listing!).
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "release",
+        "rel-backfill-active",
+        &json!({
+            "id": "rel-backfill-active",
+            "schema_version": "rsia.persistent_release.v1",
+            "candidate_id": "cand-bf",
+            "profile_id": "p-bf",
+            "bundle_digest": "a".repeat(64),
+            "environment_digest": "b".repeat(64),
+            "state": "approved",
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "pointer",
+        "profile-pointer-p-bf",
+        &json!({
+            "id": "profile-pointer-p-bf",
+            "schema_version": "rsia.profile_pointer.v1",
+            "profile_id": "p-bf",
+            "active_release_id": "rel-backfill-active",
+            "active_bundle_digest": "a".repeat(64),
+            "epoch": 1,
+        }),
+    )
+    .await;
+
+    // 2. Active pointer whose stored tool_source has a domain NOT in current_tool_sources
+    let b_unknown = "c".repeat(64);
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "release",
+        "rel-unknown-dom",
+        &json!({
+            "id": "rel-unknown-dom",
+            "schema_version": "rsia.persistent_release.v1",
+            "candidate_id": "cand-ud",
+            "profile_id": "p-ud",
+            "bundle_digest": b_unknown,
+            "environment_digest": "d".repeat(64),
+            "state": "active",
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "pointer",
+        "profile-pointer-p-ud",
+        &json!({
+            "id": "profile-pointer-p-ud",
+            "schema_version": "rsia.profile_pointer.v1",
+            "profile_id": "p-ud",
+            "active_release_id": "rel-unknown-dom",
+            "active_bundle_digest": b_unknown,
+            "epoch": 1,
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "fprof-ud",
+        &json!({
+            "id": "fprof-ud",
+            "schema_version": "rsia.frozen_compiler_profile.v2",
+            "profile_id": "p-ud",
+            "environment_digest": "d".repeat(64),
+            "system_snapshot": {
+                "schema_version": "rsia.system_snapshot.v3",
+                "tool_source": {
+                    "schema_version": TOOL_SOURCE_SCHEMA,
+                    "domain": "custom_retired_domain",
+                    "producer_id": "custom",
+                    "producer_version": "v1",
+                    "definitions": []
+                }
+            }
+        }),
+    )
+    .await;
+
+    // 3. Pointer referencing a redacted release must NOT emit ActiveFormalRelease or ToolDefinitionChanged
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "release",
+        "rel-redacted",
+        &json!({"id": "rel-redacted", "schema_version": "rsia.redacted.v1"}),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "pointer",
+        "profile-pointer-p-red",
+        &json!({
+            "id": "profile-pointer-p-red",
+            "schema_version": "rsia.profile_pointer.v1",
+            "profile_id": "p-red",
+            "active_release_id": "rel-redacted",
+            "active_bundle_digest": "e".repeat(64),
+            "epoch": 1,
+        }),
+    )
+    .await;
+    fix.close_clean(conn).await;
+
+    let options = UpgradeScanOptions {
+        now_ms: Some(FIXED_NOW_MS),
+        current_tool_sources: vec![
+            http_tool_source("PrepareV2"),
+            mcp_tool_source("v2 prepare"),
+            registered_chat_wire_v1_tool_source(),
+        ],
+    };
+    let report = scan_upgrade_directory_with_options(fix.path(), &options).await;
+    assert!(report.hard_blockers.is_empty(), "{report:?}");
+
+    // Pointer backfill active check (:1909)
+    assert!(
+        report.confirmation_list.iter().any(|item| matches!(
+            item,
+            UpgradeConfirmationItem::ActiveFormalRelease { release_id, pointer_id, .. }
+            if release_id == "rel-backfill-active"
+                && pointer_id.as_deref() == Some("profile-pointer-p-bf")
+        )),
+        "pointer pointing to non-active release must backfill ActiveFormalRelease: {report:?}"
+    );
+    assert!(
+        !report.confirmation_list.iter().any(|item| matches!(
+            item,
+            UpgradeConfirmationItem::ActiveFormalRelease { release_id, .. }
+            if release_id == "rel-redacted"
+        )),
+        "redacted release must not emit ActiveFormalRelease: {report:?}"
+    );
+
+    // Unresolved tool source (missing profile/bundle)
+    assert!(
+        report.confirmation_list.iter().any(|item| matches!(
+            item,
+            UpgradeConfirmationItem::ToolDefinitionChanged { pointer_id, consequence, .. }
+            if pointer_id == "profile-pointer-p-bf"
+                && consequence.to_lowercase().contains("could not be resolved")
+        )),
+        "missing tool source on active pointer must be listed: {report:?}"
+    );
+
+    // Unresolved tool source (domain not in current_tool_sources)
+    assert!(
+        report.confirmation_list.iter().any(|item| matches!(
+            item,
+            UpgradeConfirmationItem::ToolDefinitionChanged { pointer_id, domain, consequence, .. }
+            if pointer_id == "profile-pointer-p-ud"
+                && domain == "custom_retired_domain"
+                && consequence.to_lowercase().contains("could not be resolved")
+        )),
+        "domain absent from current_tool_sources must be listed: {report:?}"
+    );
+
+    // Redacted release pointer must not emit ToolDefinitionChanged
+    assert!(
+        !report.confirmation_list.iter().any(|item| matches!(
+            item,
+            UpgradeConfirmationItem::ToolDefinitionChanged { pointer_id, .. }
+            if pointer_id == "profile-pointer-p-red"
+        )),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
+async fn body_response_and_payload_scans_stream_without_fetch_all() {
+    // 1. Source-level guard: no SQL query reading body, response, or payload in
+    //    upgrade_scan.rs may use `.fetch_all(`.
+    let source = include_str!("../src/upgrade_scan.rs");
+    let code_only: String = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut cursor = 0usize;
+    while let Some(rel) = code_only[cursor..].find(".fetch_all(") {
+        let pos = cursor + rel;
+        let window_start = code_only[..pos]
+            .rfind("sqlx::query")
+            .unwrap_or(pos.saturating_sub(400));
+        let snippet = &code_only[window_start..pos];
+        for forbidden_col in ["body", "response", "payload"] {
+            assert!(
+                !snippet.contains(forbidden_col),
+                "upgrade_scan.rs must not use fetch_all on {forbidden_col} column:\n{snippet}"
+            );
+        }
+        cursor = pos + ".fetch_all(".len();
+    }
+
+    // 2. Functional streaming verification across multiple large objects,
+    //    idempotency responses, and audit rows.
+    let fix = Phase1Fixture::new().await;
+    let mut conn = fix.open_rw().await;
+    let pad = "p".repeat(128 * 1024);
+    for i in 0..4 {
+        fix.insert_object(
+            &mut conn,
+            "ns_stream",
+            "artifact",
+            &format!("big-{i}"),
+            &json!({
+                "id": format!("big-{i}"),
+                "pad": pad,
+                "watermark": if i == 2 { Value::Null } else { json!(0) },
+            }),
+        )
+        .await;
+    }
+    fix.insert_idempotency(
+        &mut conn,
+        "ns_stream",
+        "admin-s",
+        "op.big",
+        "rk-big",
+        &json!({"pad": pad, "revoke_watermark": null}),
+    )
+    .await;
+    fix.close_clean(conn).await;
+
+    let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+    assert!(report.hard_blockers.is_empty(), "{report:?}");
+    let null_refs: Vec<(&str, &str)> = report
+        .confirmation_list
+        .iter()
+        .filter_map(|item| match item {
+            UpgradeConfirmationItem::NullWatermarkRecord {
+                source_table,
+                record_ref,
+                ..
+            } => Some((source_table.as_str(), record_ref.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        null_refs,
+        vec![
+            ("idempotency", "admin-s:op.big:rk-big"),
+            ("objects", "artifact:big-2"),
+        ],
+        "{report:?}"
+    );
+}

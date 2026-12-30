@@ -66,6 +66,7 @@ const INVALIDATED_AFTER_REGISTRATION_APPEND_CONSEQUENCE: &str = "Invalidated aft
 const TICKET_INCOMPLETE_CONSEQUENCE: &str = "Evaluation quota already spent and non-refundable; invalidated after upgrade and registration version append; must be re-evaluated and re-approved under the new build.";
 const ACTIVE_RELEASE_CONSEQUENCE: &str = "Cannot roll back to the old release after upgrade until append-only registration versioning lands.";
 const TOOL_DEFINITION_CHANGED_CONSEQUENCE: &str = "Tool definitions changed in this upgrade; this pointer must be re-promoted once after upgrade and cannot roll back to the old release.";
+const TOOL_DEFINITION_SOURCE_UNRESOLVED_CONSEQUENCE: &str = "Tool definition source could not be resolved for this active pointer; verify tool definitions and plan to re-promote once after upgrade (cannot roll back to the old release).";
 const NULL_WATERMARK_CONSEQUENCE: &str = "Record holds a null watermark/revoke_watermark field in a namespace missing a revoke_watermark row; review before backfilling a level-0 watermark.";
 const PINNED_SOURCE_RUN_OUT_EDGE_CONSEQUENCE: &str = "Candidate, ticket, or binding pinning a source run outgoing edge will mismatch under the stop-at-source-run rule and must be regenerated after upgrade.";
 
@@ -368,6 +369,22 @@ pub enum UpgradeHardBlocker {
         namespace: String,
         id: String,
     },
+    ScanReadFailed {
+        check: String,
+        table: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        record_ref: Option<String>,
+        detail: String,
+    },
+    UnparseableObjectRecord {
+        check: String,
+        namespace: String,
+        kind: String,
+        id: String,
+        detail: String,
+    },
 }
 
 /// External-services slot summary (`plan2:AM-59`, `plan2:D-119`). Advisory only.
@@ -569,22 +586,59 @@ pub async fn scan_upgrade_connection_with_options(
     check_integrity(&mut tx, &mut report).await;
     check_foreign_keys(&mut tx, &mut report).await;
 
-    let tables = existing_tables(&mut tx).await;
+    let tables = existing_tables(&mut tx, &mut report).await;
     check_phase1_migrations(&mut tx, &tables, &mut report).await;
-    let missing_watermark_namespaces =
-        check_watermarks_and_backfill_criteria(&mut tx, &tables, &mut report).await;
-    check_non_terminal_management_jobs(&mut tx, &tables, &mut report).await;
-    check_open_budget_executions(&mut tx, &tables, &mut report).await;
-    check_run_service_run_collisions(&mut tx, &tables, &mut report).await;
-    check_external_services_and_capacity_full(&mut tx, &tables, &mut report).await;
-    check_confirmation_items(
+
+    let (missing_watermark_namespaces, watermark_read_failed, mut ns_hard_refused) =
+        collect_missing_watermark_namespaces_and_non_object_checks(&mut tx, &tables, &mut report)
+            .await;
+    let missing_watermark_set: BTreeSet<String> =
+        missing_watermark_namespaces.iter().cloned().collect();
+
+    let (objects_summary, objects_unknown_ns_read_failed) = scan_objects_streaming(
         &mut tx,
         &tables,
-        &missing_watermark_namespaces,
-        &options.current_tool_sources,
+        &missing_watermark_set,
+        &mut ns_hard_refused,
         &mut report,
     )
     .await;
+
+    let idempotency_unknown_ns_read_failed = scan_idempotency_null_watermarks_streaming(
+        &mut tx,
+        &tables,
+        &missing_watermark_set,
+        &mut ns_hard_refused,
+        &mut report,
+    )
+    .await;
+
+    if !watermark_read_failed
+        && !objects_unknown_ns_read_failed
+        && !idempotency_unknown_ns_read_failed
+    {
+        for ns in &missing_watermark_namespaces {
+            if !ns_hard_refused.contains(ns) {
+                report.namespaces_needing_level0_watermark.push(ns.clone());
+            }
+        }
+    }
+
+    check_open_budget_executions(&mut tx, &tables, &mut report).await;
+    check_run_service_run_collisions(
+        &mut tx,
+        &tables,
+        &objects_summary.unparseable_objects,
+        &mut report,
+    )
+    .await;
+    check_external_services_and_capacity_full(&mut tx, &tables, &objects_summary, &mut report)
+        .await;
+    finalize_lifecycle_and_tool_confirmations(
+        &objects_summary,
+        &options.current_tool_sources,
+        &mut report,
+    );
 
     let _ = tx.rollback().await;
     report
@@ -675,13 +729,82 @@ fn read_small_regular(path: &Path, label: &str) -> std::result::Result<Vec<u8>, 
     Ok(buf)
 }
 
-async fn existing_tables(tx: &mut Transaction<'_, Sqlite>) -> BTreeSet<String> {
-    sqlx::query_scalar::<_, String>("SELECT name FROM sqlite_schema WHERE type='table'")
+fn format_sqlx_error(error: &sqlx::Error) -> String {
+    match error {
+        sqlx::Error::Decode(_) => {
+            "column decode failed (invalid UTF-8 or unexpected column type)".into()
+        }
+        sqlx::Error::Database(db) => {
+            format!(
+                "database error ({})",
+                db.code().as_deref().unwrap_or("unknown")
+            )
+        }
+        _ => "query execution failed".into(),
+    }
+}
+
+fn push_read_failure(
+    report: &mut UpgradeScanReport,
+    check: &str,
+    table: &str,
+    namespace: Option<String>,
+    record_ref: Option<String>,
+    detail: impl Into<String>,
+) {
+    report
+        .hard_blockers
+        .push(UpgradeHardBlocker::ScanReadFailed {
+            check: check.to_owned(),
+            table: table.to_owned(),
+            namespace,
+            record_ref,
+            detail: detail.into(),
+        });
+}
+
+fn decode_text_blob_column(
+    row: &sqlx::sqlite::SqliteRow,
+    type_col: &str,
+    blob_col: &str,
+    logical_col: &str,
+) -> std::result::Result<String, String> {
+    let col_type: String = row
+        .try_get(type_col)
+        .map_err(|_| format!("cannot read SQLite storage type of column {logical_col}"))?;
+    if col_type != "text" {
+        return Err(format!(
+            "column {logical_col} has non-text SQLite storage type {col_type}"
+        ));
+    }
+    let bytes: Vec<u8> = row
+        .try_get(blob_col)
+        .map_err(|_| format!("cannot read bytes of column {logical_col}"))?;
+    String::from_utf8(bytes)
+        .map_err(|_| format!("column {logical_col} contains invalid UTF-8 bytes"))
+}
+
+async fn existing_tables(
+    tx: &mut Transaction<'_, Sqlite>,
+    report: &mut UpgradeScanReport,
+) -> BTreeSet<String> {
+    match sqlx::query_scalar::<_, String>("SELECT name FROM sqlite_schema WHERE type='table'")
         .fetch_all(&mut **tx)
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect()
+    {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(error) => {
+            push_read_failure(
+                report,
+                "existing_tables",
+                "sqlite_schema",
+                None,
+                None,
+                format_sqlx_error(&error),
+            );
+            BTreeSet::new()
+        }
+    }
 }
 
 async fn check_integrity(tx: &mut Transaction<'_, Sqlite>, report: &mut UpgradeScanReport) {
@@ -802,8 +925,32 @@ async fn check_phase1_migrations(
                 return;
             }
         };
-        let checksum: Vec<u8> = row.try_get("checksum").unwrap_or_default();
-        let ok: bool = row.try_get::<i64, _>("ok").unwrap_or(0) == 1;
+        let checksum: Vec<u8> = match row.try_get("checksum") {
+            Ok(v) => v,
+            Err(error) => {
+                report
+                    .hard_blockers
+                    .push(UpgradeHardBlocker::MigrationLedgerMismatch {
+                        detail: format!("invalid _sqlx_migrations.checksum: {error}"),
+                        installed_versions,
+                        expected_versions,
+                    });
+                return;
+            }
+        };
+        let ok: bool = match row.try_get::<i64, _>("ok") {
+            Ok(v) => v == 1,
+            Err(error) => {
+                report
+                    .hard_blockers
+                    .push(UpgradeHardBlocker::MigrationLedgerMismatch {
+                        detail: format!("invalid _sqlx_migrations.success: {error}"),
+                        installed_versions,
+                        expected_versions,
+                    });
+                return;
+            }
+        };
         installed_versions.push(version);
         installed_map.insert(version, (checksum, ok));
     }
@@ -860,34 +1007,58 @@ async fn check_phase1_migrations(
     }
 }
 
-async fn check_watermarks_and_backfill_criteria(
+async fn collect_missing_watermark_namespaces_and_non_object_checks(
     tx: &mut Transaction<'_, Sqlite>,
     tables: &BTreeSet<String>,
     report: &mut UpgradeScanReport,
-) -> Vec<String> {
+) -> (Vec<String>, bool, BTreeSet<String>) {
     let mut active_namespaces = BTreeSet::<String>::new();
+    let mut read_failed = false;
     for table in ["objects", "audit", "root_budget_namespaces"] {
         if !tables.contains(table) {
             continue;
         }
         // Audited: `table` is selected strictly from the constant array above.
-        if let Ok(rows) = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        match sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
             "SELECT DISTINCT namespace FROM {table}"
         )))
         .fetch_all(&mut **tx)
         .await
         {
-            active_namespaces.extend(rows);
+            Ok(rows) => active_namespaces.extend(rows),
+            Err(error) => {
+                read_failed = true;
+                push_read_failure(
+                    report,
+                    "active_namespaces",
+                    table,
+                    None,
+                    None,
+                    format_sqlx_error(&error),
+                );
+            }
         }
     }
 
     let existing_watermarks: BTreeSet<String> = if tables.contains("revoke_watermark") {
-        sqlx::query_scalar::<_, String>("SELECT namespace FROM revoke_watermark")
+        match sqlx::query_scalar::<_, String>("SELECT namespace FROM revoke_watermark")
             .fetch_all(&mut **tx)
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect()
+        {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(error) => {
+                read_failed = true;
+                push_read_failure(
+                    report,
+                    "existing_watermarks",
+                    "revoke_watermark",
+                    None,
+                    None,
+                    format_sqlx_error(&error),
+                );
+                BTreeSet::new()
+            }
+        }
     } else {
         BTreeSet::new()
     };
@@ -896,26 +1067,38 @@ async fn check_watermarks_and_backfill_criteria(
         .difference(&existing_watermarks)
         .cloned()
         .collect();
+    let mut ns_hard_refused = BTreeSet::<String>::new();
 
     for ns in &missing {
-        let mut ns_hard_refused = false;
-
         // Hard refusal 1: revocation tombstone in this namespace.
         if tables.contains("objects") {
-            let has_tombstone: i64 = sqlx::query_scalar(
+            match sqlx::query_scalar::<_, i64>(
                 "SELECT EXISTS(SELECT 1 FROM objects WHERE namespace=? AND kind='tombstone')",
             )
             .bind(ns)
             .fetch_one(&mut **tx)
             .await
-            .unwrap_or(1);
-            if has_tombstone != 0 {
-                ns_hard_refused = true;
-                report
-                    .hard_blockers
-                    .push(UpgradeHardBlocker::MissingWatermarkHasTombstone {
-                        namespace: ns.clone(),
-                    });
+            {
+                Ok(has_tombstone) if has_tombstone != 0 => {
+                    ns_hard_refused.insert(ns.clone());
+                    report
+                        .hard_blockers
+                        .push(UpgradeHardBlocker::MissingWatermarkHasTombstone {
+                            namespace: ns.clone(),
+                        });
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    ns_hard_refused.insert(ns.clone());
+                    push_read_failure(
+                        report,
+                        "missing_watermark_tombstone",
+                        "objects",
+                        Some(ns.clone()),
+                        None,
+                        format_sqlx_error(&error),
+                    );
+                }
             }
         }
 
@@ -930,19 +1113,32 @@ async fn check_watermarks_and_backfill_criteria(
                 continue;
             }
             // Audited: `cleanup_table` comes strictly from the constant array above.
-            let present: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            match sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
                 "SELECT EXISTS(SELECT 1 FROM {cleanup_table} WHERE namespace=?)"
             )))
             .bind(ns)
             .fetch_one(&mut **tx)
             .await
-            .unwrap_or(1);
-            if present != 0 {
-                cleanup_tables.push(cleanup_table.to_owned());
+            {
+                Ok(present) if present != 0 => {
+                    cleanup_tables.push(cleanup_table.to_owned());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    ns_hard_refused.insert(ns.clone());
+                    push_read_failure(
+                        report,
+                        "missing_watermark_cleanup",
+                        cleanup_table,
+                        Some(ns.clone()),
+                        None,
+                        format_sqlx_error(&error),
+                    );
+                }
             }
         }
         if !cleanup_tables.is_empty() {
-            ns_hard_refused = true;
+            ns_hard_refused.insert(ns.clone());
             report
                 .hard_blockers
                 .push(UpgradeHardBlocker::MissingWatermarkHasCleanupRows {
@@ -951,69 +1147,11 @@ async fn check_watermarks_and_backfill_criteria(
                 });
         }
 
-        // Hard refusal 3: `objects.body` top-level `schema_version == "rsia.redacted.v1"`
-        // (strictly `objects` only, never `root_budget_calls`).
-        if tables.contains("objects") {
-            let candidates: Vec<String> = sqlx::query_scalar(
-                "SELECT body FROM objects WHERE namespace=? AND body LIKE '%rsia.redacted.v1%'",
-            )
-            .bind(ns)
-            .fetch_all(&mut **tx)
-            .await
-            .unwrap_or_default();
-            let has_redacted = candidates.iter().any(|raw| {
-                parse_strict_json(raw).ok().is_some_and(|value| {
-                    value
-                        .as_object()
-                        .and_then(|obj| obj.get("schema_version"))
-                        .and_then(Value::as_str)
-                        == Some(REDACTED_SCHEMA)
-                })
-            });
-            if has_redacted {
-                ns_hard_refused = true;
-                report
-                    .hard_blockers
-                    .push(UpgradeHardBlocker::MissingWatermarkHasRedactedObject {
-                        namespace: ns.clone(),
-                    });
-            }
-        }
-
-        // Hard refusal 4: succeeded `source.revoke` management job in this namespace.
-        if tables.contains("objects") {
-            let rows: Vec<(String, String)> = sqlx::query_as(
-                "SELECT id, body FROM objects WHERE namespace=? AND kind='job' ORDER BY id",
-            )
-            .bind(ns)
-            .fetch_all(&mut **tx)
-            .await
-            .unwrap_or_default();
-            let mut revoke_jobs = Vec::new();
-            for (job_id, raw) in rows {
-                if let Some((op, state)) = parse_management_job_op_and_state(&raw)
-                    && op == SOURCE_REVOKE_OPERATION
-                    && state == "succeeded"
-                {
-                    revoke_jobs.push(job_id);
-                }
-            }
-            if !revoke_jobs.is_empty() {
-                ns_hard_refused = true;
-                report.hard_blockers.push(
-                    UpgradeHardBlocker::MissingWatermarkHasSucceededRevokeJob {
-                        namespace: ns.clone(),
-                        job_ids: revoke_jobs,
-                    },
-                );
-            }
-        }
-
         // Hard refusal 5: audit chain verification failed in this namespace.
         if tables.contains("audit")
             && let Err(detail) = verify_namespace_audit_chain_in_tx(tx, ns).await
         {
-            ns_hard_refused = true;
+            ns_hard_refused.insert(ns.clone());
             report
                 .hard_blockers
                 .push(UpgradeHardBlocker::MissingWatermarkAuditChainInvalid {
@@ -1021,18 +1159,41 @@ async fn check_watermarks_and_backfill_criteria(
                     detail,
                 });
         }
-
-        if !ns_hard_refused {
-            report.namespaces_needing_level0_watermark.push(ns.clone());
-        }
     }
-    missing
+
+    (missing, read_failed, ns_hard_refused)
+}
+
+async fn next_audit_row(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    after_seq: Option<i64>,
+) -> std::result::Result<Option<sqlx::sqlite::SqliteRow>, sqlx::Error> {
+    match after_seq {
+        None => sqlx::query(
+            "SELECT seq, typeof(payload) AS payload_type, CAST(payload AS BLOB) AS payload_blob,
+                        previous_hash, digest
+                 FROM audit WHERE namespace=? ORDER BY seq ASC LIMIT 1",
+        )
+        .bind(namespace)
+        .fetch_optional(&mut **tx)
+        .await,
+        Some(cursor) => sqlx::query(
+            "SELECT seq, typeof(payload) AS payload_type, CAST(payload AS BLOB) AS payload_blob,
+                        previous_hash, digest
+                 FROM audit WHERE namespace=? AND seq > ? ORDER BY seq ASC LIMIT 1",
+        )
+        .bind(namespace)
+        .bind(cursor)
+        .fetch_optional(&mut **tx)
+        .await,
+    }
 }
 
 async fn verify_namespace_audit_chain_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     namespace: &str,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<usize, String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct AuditPayload<'a> {
@@ -1049,22 +1210,24 @@ async fn verify_namespace_audit_chain_in_tx(
         timestamp: i64,
     }
 
-    let rows = sqlx::query(
-        "SELECT seq, typeof(payload) AS payload_type, CAST(payload AS BLOB) AS payload_blob,
-                previous_hash, digest
-         FROM audit WHERE namespace=? ORDER BY seq",
-    )
-    .bind(namespace)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(|error| format!("cannot read audit rows: {error}"))?;
-
     let mut previous = String::new();
     let mut last_seq: i64 = 0;
-    for row in rows {
+    let mut cursor: Option<i64> = None;
+    let mut rows_fetched = 0usize;
+
+    loop {
+        let Some(row) = next_audit_row(tx, namespace, cursor)
+            .await
+            .map_err(|error| format!("cannot read audit rows: {}", format_sqlx_error(&error)))?
+        else {
+            break;
+        };
+        rows_fetched += 1;
+
         let seq: i64 = row
             .try_get("seq")
             .map_err(|e| format!("invalid audit seq: {e}"))?;
+        cursor = Some(seq);
         let payload_type: String = row
             .try_get("payload_type")
             .map_err(|e| format!("invalid audit payload type: {e}"))?;
@@ -1110,70 +1273,135 @@ async fn verify_namespace_audit_chain_in_tx(
         previous = digest;
         last_seq = seq;
     }
-    Ok(())
+    Ok(rows_fetched)
 }
 
-fn parse_management_job_op_and_state(raw: &str) -> Option<(String, String)> {
-    let value = match parse_strict_json(raw) {
-        Ok(value) => value,
-        Err(_) => {
-            return (raw.contains(MANAGEMENT_JOB_V1_SCHEMA)
-                || raw.contains(MANAGEMENT_JOB_V2_SCHEMA))
-            .then(|| ("<unparseable>".to_owned(), "<unparseable>".to_owned()));
-        }
-    };
-    let obj = value.as_object()?;
-    let schema = obj.get("schema_version").and_then(Value::as_str)?;
-    if schema != MANAGEMENT_JOB_V1_SCHEMA && schema != MANAGEMENT_JOB_V2_SCHEMA {
-        return None;
-    }
-    let operation = obj
-        .get("operation")
-        .and_then(Value::as_str)
-        .unwrap_or("<unknown>")
-        .to_owned();
-    let state = obj
-        .get("state")
-        .and_then(Value::as_str)
-        .unwrap_or("<unknown>")
-        .to_owned();
-    Some((operation, state))
+enum ParsedJobRow {
+    Management { operation: String, state: String },
+    Redacted,
+    LegacyValidationJob,
+    Invalid { detail: String },
 }
 
-async fn check_non_terminal_management_jobs(
-    tx: &mut Transaction<'_, Sqlite>,
-    tables: &BTreeSet<String>,
-    report: &mut UpgradeScanReport,
-) {
-    if !tables.contains("objects") {
-        return;
-    }
-    let rows: Vec<(String, String, String)> = match sqlx::query_as(
-        "SELECT namespace, id, body FROM objects WHERE kind='job' ORDER BY namespace, id",
-    )
-    .fetch_all(&mut **tx)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(_) => return,
-    };
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyPhase1ValidationJob {
+    #[allow(dead_code)]
+    id: String,
+    #[allow(dead_code)]
+    owner: String,
+    #[allow(dead_code)]
+    run_id: String,
+    #[allow(dead_code)]
+    state: evo_core::JobState,
+    #[allow(dead_code)]
+    lease_token: Option<String>,
+    #[allow(dead_code)]
+    lease_until: i64,
+    #[allow(dead_code)]
+    deadline: i64,
+    #[allow(dead_code)]
+    attempts: u32,
+    #[allow(dead_code)]
+    improver_version: String,
+    #[allow(dead_code)]
+    task_snapshot: String,
+    #[allow(dead_code)]
+    result_ids: Vec<String>,
+    #[allow(dead_code)]
+    error_code: Option<String>,
+}
 
-    for (namespace, job_id, raw) in rows {
-        let Some((operation, state)) = parse_management_job_op_and_state(&raw) else {
-            continue;
+fn classify_job_row(value: &Value) -> ParsedJobRow {
+    let Some(obj) = value.as_object() else {
+        return ParsedJobRow::Invalid {
+            detail: "job body is not a JSON object".into(),
         };
-        if !matches!(
-            state.as_str(),
-            "succeeded" | "failed" | "cancelled" | "blocked"
-        ) {
-            report
-                .hard_blockers
-                .push(UpgradeHardBlocker::NonTerminalManagementJob {
-                    namespace,
-                    job_id,
-                    operation,
-                    state,
-                });
+    };
+    match obj.get("schema_version") {
+        Some(Value::String(schema)) if schema == REDACTED_SCHEMA => ParsedJobRow::Redacted,
+        Some(Value::String(schema))
+            if schema == MANAGEMENT_JOB_V1_SCHEMA || schema == MANAGEMENT_JOB_V2_SCHEMA =>
+        {
+            let Some(operation) = obj
+                .get("operation")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return ParsedJobRow::Invalid {
+                    detail: "management job is missing non-empty string operation".into(),
+                };
+            };
+            let Some(state) = obj
+                .get("state")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return ParsedJobRow::Invalid {
+                    detail: "management job is missing non-empty string state".into(),
+                };
+            };
+            ParsedJobRow::Management {
+                operation: operation.to_owned(),
+                state: state.to_owned(),
+            }
+        }
+        Some(Value::String(_)) => ParsedJobRow::Invalid {
+            detail: "job row has unrecognized schema_version".into(),
+        },
+        Some(_) => ParsedJobRow::Invalid {
+            detail: "job row has non-string schema_version".into(),
+        },
+        None => {
+            if serde_json::from_value::<LegacyPhase1ValidationJob>(value.clone()).is_ok() {
+                ParsedJobRow::LegacyValidationJob
+            } else {
+                ParsedJobRow::Invalid {
+                    detail:
+                        "job row has no schema_version and does not match Phase-1 validation job"
+                            .into(),
+                }
+            }
+        }
+    }
+}
+
+async fn next_open_budget_call_row(
+    tx: &mut Transaction<'_, Sqlite>,
+    after_rowid: Option<i64>,
+) -> std::result::Result<Option<sqlx::sqlite::SqliteRow>, sqlx::Error> {
+    match after_rowid {
+        None => {
+            sqlx::query(
+                "SELECT rowid,
+                        typeof(billing_scope) AS scope_type, CAST(billing_scope AS BLOB) AS scope_blob,
+                        typeof(call_id) AS call_type, CAST(call_id AS BLOB) AS call_blob,
+                        typeof(state) AS state_type, CAST(state AS BLOB) AS state_blob
+                 FROM root_budget_calls
+                 WHERE state = 'dispatched'
+                    OR (state = 'uncertain' AND dispatch_id IS NOT NULL AND execution_closed = 0)
+                    OR (state = 'finalized' AND execution_closed = 0)
+                 ORDER BY rowid ASC LIMIT 1",
+            )
+            .fetch_optional(&mut **tx)
+            .await
+        }
+        Some(cursor) => {
+            sqlx::query(
+                "SELECT rowid,
+                        typeof(billing_scope) AS scope_type, CAST(billing_scope AS BLOB) AS scope_blob,
+                        typeof(call_id) AS call_type, CAST(call_id AS BLOB) AS call_blob,
+                        typeof(state) AS state_type, CAST(state AS BLOB) AS state_blob
+                 FROM root_budget_calls
+                 WHERE (state = 'dispatched'
+                    OR (state = 'uncertain' AND dispatch_id IS NOT NULL AND execution_closed = 0)
+                    OR (state = 'finalized' AND execution_closed = 0))
+                   AND rowid > ?
+                 ORDER BY rowid ASC LIMIT 1",
+            )
+            .bind(cursor)
+            .fetch_optional(&mut **tx)
+            .await
         }
     }
 }
@@ -1188,22 +1416,88 @@ async fn check_open_budget_executions(
     }
     // Exact union of the three open-execution states from plan2:D-119 #5
     // (including formal execution calls whose lease has not expired).
-    let rows: Vec<(String, String, String)> = match sqlx::query_as(
-        "SELECT billing_scope, call_id, state
-         FROM root_budget_calls
-         WHERE state = 'dispatched'
-            OR (state = 'uncertain' AND dispatch_id IS NOT NULL AND execution_closed = 0)
-            OR (state = 'finalized' AND execution_closed = 0)
-         ORDER BY billing_scope, call_id",
-    )
-    .fetch_all(&mut **tx)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(_) => return,
-    };
+    let mut cursor: Option<i64> = None;
+    let mut open_calls = Vec::<(String, String, String)>::new();
+    loop {
+        let row = match next_open_budget_call_row(tx, cursor).await {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(error) => {
+                push_read_failure(
+                    report,
+                    "open_budget_executions",
+                    "root_budget_calls",
+                    None,
+                    None,
+                    format_sqlx_error(&error),
+                );
+                break;
+            }
+        };
+        let rowid: i64 = match row.try_get("rowid") {
+            Ok(id) => id,
+            Err(error) => {
+                push_read_failure(
+                    report,
+                    "open_budget_executions",
+                    "root_budget_calls",
+                    None,
+                    None,
+                    format_sqlx_error(&error),
+                );
+                break;
+            }
+        };
+        cursor = Some(rowid);
 
-    for (billing_scope, call_id, state) in rows {
+        let billing_scope =
+            match decode_text_blob_column(&row, "scope_type", "scope_blob", "billing_scope") {
+                Ok(v) => v,
+                Err(detail) => {
+                    push_read_failure(
+                        report,
+                        "open_budget_executions",
+                        "root_budget_calls",
+                        None,
+                        Some(format!("rowid:{rowid}")),
+                        detail,
+                    );
+                    continue;
+                }
+            };
+        let call_id = match decode_text_blob_column(&row, "call_type", "call_blob", "call_id") {
+            Ok(v) => v,
+            Err(detail) => {
+                push_read_failure(
+                    report,
+                    "open_budget_executions",
+                    "root_budget_calls",
+                    None,
+                    Some(format!("scope:{billing_scope}/rowid:{rowid}")),
+                    detail,
+                );
+                continue;
+            }
+        };
+        let state = match decode_text_blob_column(&row, "state_type", "state_blob", "state") {
+            Ok(v) => v,
+            Err(detail) => {
+                push_read_failure(
+                    report,
+                    "open_budget_executions",
+                    "root_budget_calls",
+                    None,
+                    Some(format!("scope:{billing_scope}/call:{call_id}")),
+                    detail,
+                );
+                continue;
+            }
+        };
+        open_calls.push((billing_scope, call_id, state));
+    }
+
+    open_calls.sort();
+    for (billing_scope, call_id, state) in open_calls {
         report
             .hard_blockers
             .push(UpgradeHardBlocker::OpenBudgetExecution {
@@ -1214,54 +1508,204 @@ async fn check_open_budget_executions(
     }
 }
 
+async fn next_run_collision_candidate_row(
+    tx: &mut Transaction<'_, Sqlite>,
+    after_rowid: Option<i64>,
+) -> std::result::Result<Option<sqlx::sqlite::SqliteRow>, sqlx::Error> {
+    match after_rowid {
+        None => {
+            sqlx::query(
+                "SELECT r.rowid AS r_rowid,
+                        typeof(r.namespace) AS ns_type, CAST(r.namespace AS BLOB) AS ns_blob,
+                        typeof(r.id) AS id_type, CAST(r.id AS BLOB) AS id_blob,
+                        typeof(a.body) AS body_type, CAST(a.body AS BLOB) AS body_blob
+                 FROM objects r
+                 JOIN objects a
+                   ON a.namespace = r.namespace AND a.kind = 'artifact' AND a.id = r.id
+                 WHERE r.kind = 'run'
+                 ORDER BY r.rowid ASC LIMIT 1",
+            )
+            .fetch_optional(&mut **tx)
+            .await
+        }
+        Some(cursor) => {
+            sqlx::query(
+                "SELECT r.rowid AS r_rowid,
+                        typeof(r.namespace) AS ns_type, CAST(r.namespace AS BLOB) AS ns_blob,
+                        typeof(r.id) AS id_type, CAST(r.id AS BLOB) AS id_blob,
+                        typeof(a.body) AS body_type, CAST(a.body AS BLOB) AS body_blob
+                 FROM objects r
+                 JOIN objects a
+                   ON a.namespace = r.namespace AND a.kind = 'artifact' AND a.id = r.id
+                 WHERE r.kind = 'run' AND r.rowid > ?
+                 ORDER BY r.rowid ASC LIMIT 1",
+            )
+            .bind(cursor)
+            .fetch_optional(&mut **tx)
+            .await
+        }
+    }
+}
+
 async fn check_run_service_run_collisions(
     tx: &mut Transaction<'_, Sqlite>,
     tables: &BTreeSet<String>,
+    already_unparseable: &BTreeSet<(String, String, String)>,
     report: &mut UpgradeScanReport,
 ) {
     if !tables.contains("objects") || !tables.contains("dependencies") {
         return;
     }
-    let candidates: Vec<(String, String, String)> = match sqlx::query_as(
-        "SELECT r.namespace, r.id, a.body
-         FROM objects r
-         JOIN objects a
-           ON a.namespace = r.namespace AND a.kind = 'artifact' AND a.id = r.id
-         WHERE r.kind = 'run'
-         ORDER BY r.namespace, r.id",
-    )
-    .fetch_all(&mut **tx)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(_) => return,
-    };
 
-    for (namespace, id, artifact_body) in candidates {
-        let Ok(artifact_value) = parse_strict_json(&artifact_body) else {
-            continue;
+    let mut cursor: Option<i64> = None;
+    let mut collisions = Vec::<(String, String)>::new();
+    loop {
+        let row = match next_run_collision_candidate_row(tx, cursor).await {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(error) => {
+                push_read_failure(
+                    report,
+                    "run_service_run_collisions",
+                    "objects",
+                    None,
+                    None,
+                    format_sqlx_error(&error),
+                );
+                break;
+            }
         };
-        let is_service_run = valid_service_run_source(tx, &namespace, &id, &artifact_value)
-            .await
-            .unwrap_or(false);
+        let rowid: i64 = match row.try_get("r_rowid") {
+            Ok(id) => id,
+            Err(error) => {
+                push_read_failure(
+                    report,
+                    "run_service_run_collisions",
+                    "objects",
+                    None,
+                    None,
+                    format_sqlx_error(&error),
+                );
+                break;
+            }
+        };
+        cursor = Some(rowid);
+
+        let namespace = match decode_text_blob_column(&row, "ns_type", "ns_blob", "namespace") {
+            Ok(v) => v,
+            Err(detail) => {
+                push_read_failure(
+                    report,
+                    "run_service_run_collisions",
+                    "objects",
+                    None,
+                    Some(format!("rowid:{rowid}")),
+                    detail,
+                );
+                continue;
+            }
+        };
+        let id = match decode_text_blob_column(&row, "id_type", "id_blob", "id") {
+            Ok(v) => v,
+            Err(detail) => {
+                push_read_failure(
+                    report,
+                    "run_service_run_collisions",
+                    "objects",
+                    Some(namespace),
+                    Some(format!("rowid:{rowid}")),
+                    detail,
+                );
+                continue;
+            }
+        };
+        let artifact_body = match decode_text_blob_column(&row, "body_type", "body_blob", "body") {
+            Ok(v) => v,
+            Err(detail) => {
+                push_read_failure(
+                    report,
+                    "run_service_run_collisions",
+                    "objects",
+                    Some(namespace),
+                    Some(format!("artifact:{id}")),
+                    detail,
+                );
+                continue;
+            }
+        };
+        let artifact_value = match parse_strict_json(&artifact_body) {
+            Ok(value) => value,
+            Err(_) => {
+                if !already_unparseable.contains(&(
+                    namespace.clone(),
+                    "artifact".into(),
+                    id.clone(),
+                )) {
+                    report
+                        .hard_blockers
+                        .push(UpgradeHardBlocker::UnparseableObjectRecord {
+                            check: "run_service_run_collisions".into(),
+                            namespace,
+                            kind: "artifact".into(),
+                            id,
+                            detail: "artifact body failed strict JSON parsing".into(),
+                        });
+                }
+                continue;
+            }
+        };
+        let is_service_run =
+            match valid_service_run_source(tx, &namespace, &id, &artifact_value).await {
+                Ok(v) => v,
+                Err(_) => {
+                    push_read_failure(
+                        report,
+                        "run_service_run_collisions.service_run",
+                        "objects",
+                        Some(namespace),
+                        Some(format!("artifact:{id}")),
+                        "failed to check service-run dependency source",
+                    );
+                    continue;
+                }
+            };
         if !is_service_run {
             continue;
         }
         let is_trusted_run =
-            registered_source_in_tx(tx, &namespace, RevocableSourceKind::TrustedRun, &id)
+            match registered_source_in_tx(tx, &namespace, RevocableSourceKind::TrustedRun, &id)
                 .await
-                .unwrap_or(false);
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    push_read_failure(
+                        report,
+                        "run_service_run_collisions.trusted_run",
+                        "objects",
+                        Some(namespace),
+                        Some(format!("run:{id}")),
+                        "failed to check trusted-run source registration",
+                    );
+                    continue;
+                }
+            };
         if is_trusted_run {
-            report
-                .hard_blockers
-                .push(UpgradeHardBlocker::RunServiceRunIdCollision { namespace, id });
+            collisions.push((namespace, id));
         }
+    }
+
+    collisions.sort();
+    for (namespace, id) in collisions {
+        report
+            .hard_blockers
+            .push(UpgradeHardBlocker::RunServiceRunIdCollision { namespace, id });
     }
 }
 
 async fn check_external_services_and_capacity_full(
     tx: &mut Transaction<'_, Sqlite>,
     tables: &BTreeSet<String>,
+    summary: &ObjectsScanSummary,
     report: &mut UpgradeScanReport,
 ) {
     if !tables.contains("objects") {
@@ -1269,264 +1713,311 @@ async fn check_external_services_and_capacity_full(
     }
 
     // 1. External services headroom (limit = 50) + expected upgrade demand per
-    //    active formal release pointer.
+    //    active formal release pointer (computed from already-streamed metadata).
     let limit = CapacityItem::ExternalService.limit();
-    if let Ok(used) = count_external_services(tx).await {
-        let remaining = limit.saturating_sub(used);
-        let expected = estimate_external_services_needed(tx).await;
-        let shortage_advisory = (remaining < expected).then(|| {
-            format!(
-                "external_services remaining ({remaining}) is below expected upgrade demand ({expected}) against limit {limit}"
-            )
-        });
-        report.external_services = Some(ExternalServicesHeadroom {
-            used,
-            remaining,
-            limit,
-            expected,
-            shortage_advisory,
-        });
+    match count_external_services(tx).await {
+        Ok(used) => {
+            let remaining = limit.saturating_sub(used);
+            let expected = estimate_external_services_needed(summary);
+            let shortage_advisory = (remaining < expected).then(|| {
+                format!(
+                    "external_services remaining ({remaining}) is below expected upgrade demand ({expected}) against limit {limit}"
+                )
+            });
+            report.external_services = Some(ExternalServicesHeadroom {
+                used,
+                remaining,
+                limit,
+                expected,
+                shortage_advisory,
+            });
+        }
+        Err(_) => {
+            push_read_failure(
+                report,
+                "external_services_count",
+                "objects",
+                None,
+                None,
+                "failed to count external services",
+            );
+        }
     }
 
     // 2. Event and Skill capacity-full advisories (plan2:D-119 #5, plan2:A1-21).
     let event_limit = CapacityItem::Event.limit();
-    if let Ok(event_used) = count_events_unindexed(tx).await
-        && event_used >= event_limit
-    {
-        report.capacity_full_advisories.push(CapacityFullAdvisory {
-            item: "Event".into(),
-            used: event_used,
-            limit: event_limit,
-            upgrade_effect: "This upgrade will not allow the instance to accept new runs.".into(),
-            remediation: "Event has no archive path; free slots by revoking unused event/import sources and running revocation cleanup to completion, or migrate to a new instance if slots cannot be freed.".into(),
-        });
+    match count_events_unindexed(tx).await {
+        Ok(event_used) if event_used >= event_limit => {
+            report.capacity_full_advisories.push(CapacityFullAdvisory {
+                item: "Event".into(),
+                used: event_used,
+                limit: event_limit,
+                upgrade_effect: "This upgrade will not allow the instance to accept new runs."
+                    .into(),
+                remediation: "Event has no archive path; free slots by revoking unused event/import sources and running revocation cleanup to completion, or migrate to a new instance if slots cannot be freed.".into(),
+            });
+        }
+        Ok(_) => {}
+        Err(_) => {
+            push_read_failure(
+                report,
+                "event_capacity_count",
+                "objects",
+                None,
+                None,
+                "failed to count event capacity",
+            );
+        }
     }
 
     let skill_limit = CapacityItem::Skill.limit();
-    if let Ok(skill_used) = count_skills_unindexed(tx).await
-        && skill_used >= skill_limit
-    {
-        report.capacity_full_advisories.push(CapacityFullAdvisory {
-            item: "Skill".into(),
-            used: skill_used,
-            limit: skill_limit,
-            upgrade_effect: "This upgrade will not allow the instance to accept new runs.".into(),
-            remediation: "Skill has no archive path; free slots by revoking unused skill sources and running revocation cleanup to completion, or migrate to a new instance if slots cannot be freed.".into(),
-        });
+    match count_skills_unindexed(tx).await {
+        Ok(skill_used) if skill_used >= skill_limit => {
+            report.capacity_full_advisories.push(CapacityFullAdvisory {
+                item: "Skill".into(),
+                used: skill_used,
+                limit: skill_limit,
+                upgrade_effect: "This upgrade will not allow the instance to accept new runs."
+                    .into(),
+                remediation: "Skill has no archive path; free slots by revoking unused skill sources and running revocation cleanup to completion, or migrate to a new instance if slots cannot be freed.".into(),
+            });
+        }
+        Ok(_) => {}
+        Err(_) => {
+            push_read_failure(
+                report,
+                "skill_capacity_count",
+                "objects",
+                None,
+                None,
+                "failed to count skill capacity",
+            );
+        }
     }
 }
 
-async fn estimate_external_services_needed(tx: &mut Transaction<'_, Sqlite>) -> u64 {
-    let pointers: Vec<(String, String)> = match sqlx::query_as(
-        "SELECT namespace, body FROM objects WHERE kind='pointer' ORDER BY namespace, id",
-    )
-    .fetch_all(&mut **tx)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(_) => return 0,
-    };
-
+fn estimate_external_services_needed(summary: &ObjectsScanSummary) -> u64 {
     let mut expected = 0u64;
-    for (namespace, raw) in pointers {
-        let Ok(value) = parse_strict_json(&raw) else {
-            continue;
-        };
-        if value.get("schema_version").and_then(Value::as_str) != Some(PROFILE_POINTER_SCHEMA) {
-            continue;
-        }
-        let Some(active_release_id) = value
-            .get("active_release_id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        else {
-            continue;
-        };
-        let Some(profile_id) = value
-            .get("profile_id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        else {
-            continue;
-        };
-        // Verify the active release record exists and is not redacted.
-        let release_raw: Option<String> = sqlx::query_scalar(
-            "SELECT body FROM objects WHERE namespace=? AND kind='release' AND id=?",
-        )
-        .bind(&namespace)
-        .bind(active_release_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .ok()
-        .flatten();
-        let release_active = release_raw.as_deref().is_some_and(|raw| {
-            parse_strict_json(raw).ok().is_some_and(|v| {
-                v.get("schema_version").and_then(Value::as_str) != Some(REDACTED_SCHEMA)
-            })
-        });
-        if !release_active {
+    for (namespace, ptr) in &summary.active_pointers {
+        if !summary
+            .non_redacted_releases
+            .contains(&(namespace.clone(), ptr.active_release_id.clone()))
+        {
             continue;
         }
-
         // +1 provider registration for every pointer with an active formal release.
         expected = expected.saturating_add(1);
 
         // +1 meter registration when that pointer's frozen profile carries
         // `resource_instrumentation_id`.
-        if profile_has_resource_meter(tx, &namespace, profile_id).await {
+        let selection_id = format!("formal-profile-{}", ptr.profile_id);
+        if let Some(registration_id) = summary
+            .profile_selections_by_id
+            .get(&(namespace.clone(), selection_id))
+            && summary
+                .frozen_profiles_with_meter
+                .contains(&(namespace.clone(), registration_id.clone()))
+        {
             expected = expected.saturating_add(1);
         }
     }
     expected
 }
 
-async fn profile_has_resource_meter(
+async fn next_idempotency_row(
     tx: &mut Transaction<'_, Sqlite>,
-    namespace: &str,
-    profile_id: &str,
-) -> bool {
-    let selection_id = format!("formal-profile-{profile_id}");
-    let selection_raw: Option<String> = sqlx::query_scalar(
-        "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
-    )
-    .bind(namespace)
-    .bind(&selection_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .ok()
-    .flatten();
-    let Some(registration_id) = selection_raw.as_deref().and_then(|raw| {
-        let value = parse_strict_json(raw).ok()?;
-        (value.get("schema_version").and_then(Value::as_str) == Some(PROFILE_SELECTION_SCHEMA))
-            .then(|| {
-                value
-                    .get("registration_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .flatten()
-    }) else {
-        return false;
-    };
-
-    let profile_raw: Option<String> = sqlx::query_scalar(
-        "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
-    )
-    .bind(namespace)
-    .bind(&registration_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .ok()
-    .flatten();
-    profile_raw.as_deref().is_some_and(|raw| {
-        parse_strict_json(raw).ok().is_some_and(|value| {
-            matches!(
-                value.get("schema_version").and_then(Value::as_str),
-                Some(FROZEN_PROFILE_V1_SCHEMA | FROZEN_PROFILE_V2_SCHEMA)
-            ) && value
-                .get("resource_instrumentation_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| !id.is_empty())
-        })
-    })
-}
-
-async fn check_confirmation_items(
-    tx: &mut Transaction<'_, Sqlite>,
-    tables: &BTreeSet<String>,
-    missing_watermark_namespaces: &[String],
-    current_tool_sources: &[ToolSourceV1],
-    report: &mut UpgradeScanReport,
-) {
-    // Category 6: null watermark/revoke_watermark in objects.body & idempotency.response
-    // for namespaces missing a revoke_watermark row.
-    collect_null_watermark_records(
-        tx,
-        tables,
-        missing_watermark_namespaces,
-        &mut report.confirmation_list,
-    )
-    .await;
-
-    // Categories 1..5: evaluation tickets, reported candidates, unactivated releases,
-    // active formal releases, and tool-definition changes on active pointers.
-    collect_lifecycle_and_tool_confirmations(
-        tx,
-        tables,
-        current_tool_sources,
-        &mut report.confirmation_list,
-    )
-    .await;
-
-    // Pinned source-run outgoing edges in stored typed closures and dependency
-    // binding node tables (`plan2:D-119`).
-    collect_pinned_source_run_out_edges(tx, tables, &mut report.confirmation_list).await;
-
-    report.confirmation_list.sort();
-    report.confirmation_list.dedup();
-    report.confirmation_list_sha256 = confirmation_list_digest(&report.confirmation_list)
-        .ok()
-        .flatten();
-}
-
-async fn collect_null_watermark_records(
-    tx: &mut Transaction<'_, Sqlite>,
-    tables: &BTreeSet<String>,
-    missing_watermark_namespaces: &[String],
-    out: &mut Vec<UpgradeConfirmationItem>,
-) {
-    for ns in missing_watermark_namespaces {
-        if tables.contains("objects") {
-            let rows: Vec<(String, String, String)> = sqlx::query_as(
-                "SELECT kind, id, body FROM objects WHERE namespace=? ORDER BY kind, id",
+    after_rowid: Option<i64>,
+) -> std::result::Result<Option<sqlx::sqlite::SqliteRow>, sqlx::Error> {
+    match after_rowid {
+        None => {
+            sqlx::query(
+                "SELECT rowid,
+                        typeof(namespace) AS ns_type, CAST(namespace AS BLOB) AS ns_blob,
+                        typeof(actor) AS actor_type, CAST(actor AS BLOB) AS actor_blob,
+                        typeof(operation) AS op_type, CAST(operation AS BLOB) AS op_blob,
+                        typeof(request_key) AS rk_type, CAST(request_key AS BLOB) AS rk_blob,
+                        typeof(response) AS resp_type, CAST(response AS BLOB) AS resp_blob
+                 FROM idempotency ORDER BY rowid ASC LIMIT 1",
             )
-            .bind(ns)
-            .fetch_all(&mut **tx)
+            .fetch_optional(&mut **tx)
             .await
-            .unwrap_or_default();
-            for (kind, id, raw) in rows {
-                if let Ok(value) = serde_json::from_str::<Value>(&raw) {
-                    let mut paths = Vec::new();
-                    collect_null_watermark_paths(&value, "$", 0, &mut paths);
-                    for field_path in paths {
-                        out.push(UpgradeConfirmationItem::NullWatermarkRecord {
-                            namespace: ns.clone(),
-                            source_table: "objects".into(),
-                            record_ref: format!("{kind}:{id}"),
-                            field_path,
-                            consequence: NULL_WATERMARK_CONSEQUENCE.into(),
-                        });
-                    }
-                }
-            }
         }
-
-        if tables.contains("idempotency") {
-            let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-                "SELECT actor, operation, request_key, response FROM idempotency
-                 WHERE namespace=? ORDER BY actor, operation, request_key",
+        Some(cursor) => {
+            sqlx::query(
+                "SELECT rowid,
+                        typeof(namespace) AS ns_type, CAST(namespace AS BLOB) AS ns_blob,
+                        typeof(actor) AS actor_type, CAST(actor AS BLOB) AS actor_blob,
+                        typeof(operation) AS op_type, CAST(operation AS BLOB) AS op_blob,
+                        typeof(request_key) AS rk_type, CAST(request_key AS BLOB) AS rk_blob,
+                        typeof(response) AS resp_type, CAST(response AS BLOB) AS resp_blob
+                 FROM idempotency WHERE rowid > ? ORDER BY rowid ASC LIMIT 1",
             )
-            .bind(ns)
-            .fetch_all(&mut **tx)
+            .bind(cursor)
+            .fetch_optional(&mut **tx)
             .await
-            .unwrap_or_default();
-            for (actor, operation, request_key, raw) in rows {
-                if let Ok(value) = serde_json::from_str::<Value>(&raw) {
-                    let mut paths = Vec::new();
-                    collect_null_watermark_paths(&value, "$", 0, &mut paths);
-                    for field_path in paths {
-                        out.push(UpgradeConfirmationItem::NullWatermarkRecord {
-                            namespace: ns.clone(),
-                            source_table: "idempotency".into(),
-                            record_ref: format!("{actor}:{operation}:{request_key}"),
-                            field_path,
-                            consequence: NULL_WATERMARK_CONSEQUENCE.into(),
-                        });
-                    }
-                }
-            }
         }
     }
+}
+
+async fn scan_idempotency_null_watermarks_streaming(
+    tx: &mut Transaction<'_, Sqlite>,
+    tables: &BTreeSet<String>,
+    missing_watermark_set: &BTreeSet<String>,
+    ns_hard_refused: &mut BTreeSet<String>,
+    report: &mut UpgradeScanReport,
+) -> bool {
+    if !tables.contains("idempotency") || missing_watermark_set.is_empty() {
+        return false;
+    }
+
+    let mut cursor: Option<i64> = None;
+    let mut unknown_ns_read_failed = false;
+
+    loop {
+        let row = match next_idempotency_row(tx, cursor).await {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(error) => {
+                unknown_ns_read_failed = true;
+                push_read_failure(
+                    report,
+                    "null_watermark_idempotency",
+                    "idempotency",
+                    None,
+                    None,
+                    format_sqlx_error(&error),
+                );
+                break;
+            }
+        };
+        let rowid: i64 = match row.try_get("rowid") {
+            Ok(id) => id,
+            Err(error) => {
+                unknown_ns_read_failed = true;
+                push_read_failure(
+                    report,
+                    "null_watermark_idempotency",
+                    "idempotency",
+                    None,
+                    None,
+                    format_sqlx_error(&error),
+                );
+                break;
+            }
+        };
+        cursor = Some(rowid);
+
+        let ns = match decode_text_blob_column(&row, "ns_type", "ns_blob", "namespace") {
+            Ok(v) => v,
+            Err(detail) => {
+                unknown_ns_read_failed = true;
+                push_read_failure(
+                    report,
+                    "null_watermark_idempotency",
+                    "idempotency",
+                    None,
+                    Some(format!("rowid:{rowid}")),
+                    detail,
+                );
+                continue;
+            }
+        };
+        if !missing_watermark_set.contains(&ns) {
+            continue;
+        }
+        let actor = match decode_text_blob_column(&row, "actor_type", "actor_blob", "actor") {
+            Ok(v) => v,
+            Err(detail) => {
+                ns_hard_refused.insert(ns.clone());
+                push_read_failure(
+                    report,
+                    "null_watermark_idempotency",
+                    "idempotency",
+                    Some(ns),
+                    Some(format!("rowid:{rowid}")),
+                    detail,
+                );
+                continue;
+            }
+        };
+        let operation = match decode_text_blob_column(&row, "op_type", "op_blob", "operation") {
+            Ok(v) => v,
+            Err(detail) => {
+                ns_hard_refused.insert(ns.clone());
+                push_read_failure(
+                    report,
+                    "null_watermark_idempotency",
+                    "idempotency",
+                    Some(ns),
+                    Some(format!("{actor}:rowid:{rowid}")),
+                    detail,
+                );
+                continue;
+            }
+        };
+        let request_key = match decode_text_blob_column(&row, "rk_type", "rk_blob", "request_key") {
+            Ok(v) => v,
+            Err(detail) => {
+                ns_hard_refused.insert(ns.clone());
+                push_read_failure(
+                    report,
+                    "null_watermark_idempotency",
+                    "idempotency",
+                    Some(ns),
+                    Some(format!("{actor}:{operation}:rowid:{rowid}")),
+                    detail,
+                );
+                continue;
+            }
+        };
+        let record_ref = format!("{actor}:{operation}:{request_key}");
+        let raw = match decode_text_blob_column(&row, "resp_type", "resp_blob", "response") {
+            Ok(v) => v,
+            Err(detail) => {
+                ns_hard_refused.insert(ns.clone());
+                push_read_failure(
+                    report,
+                    "null_watermark_idempotency",
+                    "idempotency",
+                    Some(ns),
+                    Some(record_ref),
+                    detail,
+                );
+                continue;
+            }
+        };
+        let value = match parse_strict_json(&raw) {
+            Ok(v) => v,
+            Err(_) => {
+                ns_hard_refused.insert(ns.clone());
+                report
+                    .hard_blockers
+                    .push(UpgradeHardBlocker::UnparseableObjectRecord {
+                        check: "null_watermark_idempotency".into(),
+                        namespace: ns,
+                        kind: "idempotency".into(),
+                        id: record_ref,
+                        detail: "response failed strict JSON parsing".into(),
+                    });
+                continue;
+            }
+        };
+        let mut paths = Vec::new();
+        collect_null_watermark_paths(&value, "$", 0, &mut paths);
+        for field_path in paths {
+            report
+                .confirmation_list
+                .push(UpgradeConfirmationItem::NullWatermarkRecord {
+                    namespace: ns.clone(),
+                    source_table: "idempotency".into(),
+                    record_ref: record_ref.clone(),
+                    field_path,
+                    consequence: NULL_WATERMARK_CONSEQUENCE.into(),
+                });
+        }
+    }
+
+    unknown_ns_read_failed
 }
 
 fn collect_null_watermark_paths(
@@ -1598,53 +2089,342 @@ struct ParsedPointer {
     active_release_id: String,
 }
 
-async fn collect_lifecycle_and_tool_confirmations(
+#[derive(Clone)]
+struct ParsedToolSourceSummary {
+    domain: Option<String>,
+    digest: Option<String>,
+}
+
+#[derive(Default)]
+struct ObjectsScanSummary {
+    rows_fetched: usize,
+    tickets: BTreeMap<(String, String), ParsedTicket>,
+    reports: Vec<(String, ParsedFormalReport)>,
+    reports_by_ticket: BTreeSet<(String, String)>,
+    redacted_candidates: BTreeSet<(String, String)>,
+    redacted_releases: BTreeSet<(String, String)>,
+    non_redacted_releases: BTreeSet<(String, String)>,
+    candidates_by_bundle: BTreeMap<(String, String), String>,
+    releases: BTreeMap<(String, String), ParsedRelease>,
+    releases_by_candidate: BTreeSet<(String, String)>,
+    releases_by_report: BTreeSet<(String, String)>,
+    active_pointers: Vec<(String, ParsedPointer)>,
+    pointer_for_release: BTreeMap<(String, String), String>,
+    bundle_tool_sources: BTreeMap<(String, String), ParsedToolSourceSummary>,
+    profile_selections: BTreeMap<(String, String), String>,
+    profile_selections_by_id: BTreeMap<(String, String), String>,
+    frozen_profiles_with_meter: BTreeSet<(String, String)>,
+    frozen_profile_tool_sources_by_id: BTreeMap<(String, String), ParsedToolSourceSummary>,
+    frozen_profile_tool_sources_by_env: BTreeMap<(String, String, String), ParsedToolSourceSummary>,
+    unparseable_objects: BTreeSet<(String, String, String)>,
+}
+
+fn summarize_tool_source(
+    tool_source: &Value,
+    ns: &str,
+    record_ref: &str,
+    report: &mut UpgradeScanReport,
+) -> ParsedToolSourceSummary {
+    let domain = tool_source
+        .get("domain")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let digest = match canonical_fingerprint(tool_source) {
+        Ok(d) => Some(d),
+        Err(_) => {
+            push_read_failure(
+                report,
+                "tool_source_fingerprint",
+                "objects",
+                Some(ns.to_owned()),
+                Some(record_ref.to_owned()),
+                "failed to fingerprint stored tool_source",
+            );
+            None
+        }
+    };
+    ParsedToolSourceSummary { domain, digest }
+}
+
+async fn next_object_row(
+    tx: &mut Transaction<'_, Sqlite>,
+    after_rowid: Option<i64>,
+) -> std::result::Result<Option<sqlx::sqlite::SqliteRow>, sqlx::Error> {
+    match after_rowid {
+        None => {
+            sqlx::query(
+                "SELECT rowid,
+                        typeof(namespace) AS ns_type, CAST(namespace AS BLOB) AS ns_blob,
+                        typeof(kind) AS kind_type, CAST(kind AS BLOB) AS kind_blob,
+                        typeof(id) AS id_type, CAST(id AS BLOB) AS id_blob,
+                        typeof(body) AS body_type, CAST(body AS BLOB) AS body_blob
+                 FROM objects ORDER BY rowid ASC LIMIT 1",
+            )
+            .fetch_optional(&mut **tx)
+            .await
+        }
+        Some(cursor) => {
+            sqlx::query(
+                "SELECT rowid,
+                        typeof(namespace) AS ns_type, CAST(namespace AS BLOB) AS ns_blob,
+                        typeof(kind) AS kind_type, CAST(kind AS BLOB) AS kind_blob,
+                        typeof(id) AS id_type, CAST(id AS BLOB) AS id_blob,
+                        typeof(body) AS body_type, CAST(body AS BLOB) AS body_blob
+                 FROM objects WHERE rowid > ? ORDER BY rowid ASC LIMIT 1",
+            )
+            .bind(cursor)
+            .fetch_optional(&mut **tx)
+            .await
+        }
+    }
+}
+
+async fn scan_objects_streaming(
     tx: &mut Transaction<'_, Sqlite>,
     tables: &BTreeSet<String>,
-    current_tool_sources: &[ToolSourceV1],
-    out: &mut Vec<UpgradeConfirmationItem>,
-) {
+    missing_watermark_set: &BTreeSet<String>,
+    ns_hard_refused: &mut BTreeSet<String>,
+    report: &mut UpgradeScanReport,
+) -> (ObjectsScanSummary, bool) {
+    let mut summary = ObjectsScanSummary::default();
     if !tables.contains("objects") {
-        return;
+        return (summary, false);
     }
 
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT namespace, kind, id, body FROM objects
-         WHERE kind IN ('artifact', 'candidate', 'release', 'pointer')
-         ORDER BY namespace, kind, id",
-    )
-    .fetch_all(&mut **tx)
-    .await
-    .unwrap_or_default();
+    let mut cursor: Option<i64> = None;
+    let mut unknown_ns_read_failed = false;
+    let mut missing_wm_redacted = BTreeSet::<String>::new();
+    let mut missing_wm_revoke_jobs = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut non_terminal_jobs = Vec::<(String, String, String, String)>::new();
 
-    let mut tickets = BTreeMap::<(String, String), ParsedTicket>::new();
-    let mut reports = Vec::<(String, ParsedFormalReport)>::new();
-    let mut reports_by_ticket = BTreeSet::<(String, String)>::new();
-    let mut redacted_candidates = BTreeSet::<(String, String)>::new();
-    let mut candidates_by_bundle = BTreeMap::<(String, String), String>::new();
-    let mut releases = BTreeMap::<(String, String), ParsedRelease>::new();
-    let mut releases_by_candidate = BTreeSet::<(String, String)>::new();
-    let mut releases_by_report = BTreeSet::<(String, String)>::new();
-    let mut active_pointers = Vec::<(String, ParsedPointer)>::new();
-    let mut pointer_for_release = BTreeMap::<(String, String), String>::new();
-    let mut bundle_tool_sources = BTreeMap::<(String, String), Value>::new();
-    let mut profile_selections = BTreeMap::<(String, String), String>::new();
-    let mut frozen_profile_tool_sources_by_id = BTreeMap::<(String, String), Value>::new();
-    let mut frozen_profile_tool_sources_by_env = BTreeMap::<(String, String, String), Value>::new();
-
-    for (ns, kind, id, raw) in rows {
-        let Ok(value) = parse_strict_json(&raw) else {
-            continue;
+    loop {
+        let row = match next_object_row(tx, cursor).await {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(error) => {
+                unknown_ns_read_failed = true;
+                push_read_failure(
+                    report,
+                    "objects_scan",
+                    "objects",
+                    None,
+                    None,
+                    format_sqlx_error(&error),
+                );
+                break;
+            }
         };
+        summary.rows_fetched += 1;
+
+        let rowid: i64 = match row.try_get("rowid") {
+            Ok(id) => id,
+            Err(error) => {
+                unknown_ns_read_failed = true;
+                push_read_failure(
+                    report,
+                    "objects_scan",
+                    "objects",
+                    None,
+                    None,
+                    format_sqlx_error(&error),
+                );
+                break;
+            }
+        };
+        cursor = Some(rowid);
+
+        let ns = match decode_text_blob_column(&row, "ns_type", "ns_blob", "namespace") {
+            Ok(v) => v,
+            Err(detail) => {
+                unknown_ns_read_failed = true;
+                push_read_failure(
+                    report,
+                    "objects_scan",
+                    "objects",
+                    None,
+                    Some(format!("rowid:{rowid}")),
+                    detail,
+                );
+                continue;
+            }
+        };
+        let kind = match decode_text_blob_column(&row, "kind_type", "kind_blob", "kind") {
+            Ok(v) => v,
+            Err(detail) => {
+                if missing_watermark_set.contains(&ns) {
+                    ns_hard_refused.insert(ns.clone());
+                }
+                push_read_failure(
+                    report,
+                    "objects_scan",
+                    "objects",
+                    Some(ns),
+                    Some(format!("rowid:{rowid}")),
+                    detail,
+                );
+                continue;
+            }
+        };
+        let id = match decode_text_blob_column(&row, "id_type", "id_blob", "id") {
+            Ok(v) => v,
+            Err(detail) => {
+                if missing_watermark_set.contains(&ns) {
+                    ns_hard_refused.insert(ns.clone());
+                }
+                push_read_failure(
+                    report,
+                    "objects_scan",
+                    "objects",
+                    Some(ns),
+                    Some(format!("{kind}:rowid:{rowid}")),
+                    detail,
+                );
+                continue;
+            }
+        };
+        let raw = match decode_text_blob_column(&row, "body_type", "body_blob", "body") {
+            Ok(v) => v,
+            Err(detail) => {
+                if missing_watermark_set.contains(&ns) {
+                    ns_hard_refused.insert(ns.clone());
+                }
+                push_read_failure(
+                    report,
+                    "objects_scan",
+                    "objects",
+                    Some(ns),
+                    Some(format!("{kind}:{id}")),
+                    detail,
+                );
+                continue;
+            }
+        };
+
+        let value = match parse_strict_json(&raw) {
+            Ok(v) => v,
+            Err(_) => {
+                if missing_watermark_set.contains(&ns) {
+                    ns_hard_refused.insert(ns.clone());
+                }
+                summary
+                    .unparseable_objects
+                    .insert((ns.clone(), kind.clone(), id.clone()));
+                report
+                    .hard_blockers
+                    .push(UpgradeHardBlocker::UnparseableObjectRecord {
+                        check: "objects_scan".into(),
+                        namespace: ns,
+                        kind,
+                        id,
+                        detail: "body failed strict JSON parsing".into(),
+                    });
+                continue;
+            }
+        };
+        drop(raw);
+
         let schema = value
             .get("schema_version")
             .and_then(Value::as_str)
             .unwrap_or_default();
+
+        // Missing-watermark Hard Refusal 3 (`rsia.redacted.v1`) and Category 6
+        // (`watermark` / `revoke_watermark` == null).
+        if missing_watermark_set.contains(&ns) {
+            if schema == REDACTED_SCHEMA {
+                ns_hard_refused.insert(ns.clone());
+                missing_wm_redacted.insert(ns.clone());
+            }
+            let mut paths = Vec::new();
+            collect_null_watermark_paths(&value, "$", 0, &mut paths);
+            for field_path in paths {
+                report
+                    .confirmation_list
+                    .push(UpgradeConfirmationItem::NullWatermarkRecord {
+                        namespace: ns.clone(),
+                        source_table: "objects".into(),
+                        record_ref: format!("{kind}:{id}"),
+                        field_path,
+                        consequence: NULL_WATERMARK_CONSEQUENCE.into(),
+                    });
+            }
+        }
+
+        // Management job checks (Hard Refusal 4 + non-terminal management jobs).
+        if kind == "job" {
+            match classify_job_row(&value) {
+                ParsedJobRow::Management { operation, state } => {
+                    if missing_watermark_set.contains(&ns)
+                        && operation == SOURCE_REVOKE_OPERATION
+                        && state == "succeeded"
+                    {
+                        ns_hard_refused.insert(ns.clone());
+                        missing_wm_revoke_jobs
+                            .entry(ns.clone())
+                            .or_default()
+                            .insert(id.clone());
+                    }
+                    if !matches!(
+                        state.as_str(),
+                        "succeeded" | "failed" | "cancelled" | "blocked"
+                    ) {
+                        non_terminal_jobs.push((ns.clone(), id.clone(), operation, state));
+                    }
+                }
+                ParsedJobRow::Redacted | ParsedJobRow::LegacyValidationJob => {}
+                ParsedJobRow::Invalid { detail } => {
+                    if missing_watermark_set.contains(&ns) {
+                        ns_hard_refused.insert(ns.clone());
+                    }
+                    summary
+                        .unparseable_objects
+                        .insert((ns.clone(), kind.clone(), id.clone()));
+                    report
+                        .hard_blockers
+                        .push(UpgradeHardBlocker::UnparseableObjectRecord {
+                            check: "management_jobs".into(),
+                            namespace: ns.clone(),
+                            kind: kind.clone(),
+                            id: id.clone(),
+                            detail,
+                        });
+                }
+            }
+        }
+
+        // Pinned source-run outgoing edges across all non-tombstone non-redacted objects.
+        if kind != "tombstone" && schema != REDACTED_SCHEMA {
+            let envelope_record_kind = (schema == TYPED_ARTIFACT_ENVELOPE_SCHEMA)
+                .then(|| value.get("record_kind").and_then(Value::as_str))
+                .flatten();
+            collect_pinned_source_run_out_edges_in_value(
+                &ns,
+                &kind,
+                &id,
+                envelope_record_kind,
+                &value,
+                &mut report.confirmation_list,
+            );
+        }
+
+        // Lifecycle, active pointer, external-service meter, and tool-source metadata.
         if schema == REDACTED_SCHEMA {
-            if matches!(kind.as_str(), "artifact" | "candidate") {
-                redacted_candidates.insert((ns, id));
+            match kind.as_str() {
+                "artifact" | "candidate" => {
+                    summary.redacted_candidates.insert((ns, id));
+                }
+                "release" => {
+                    summary.redacted_releases.insert((ns, id));
+                }
+                _ => {}
             }
             continue;
+        }
+        if kind == "release" {
+            summary
+                .non_redacted_releases
+                .insert((ns.clone(), id.clone()));
         }
 
         match (kind.as_str(), schema) {
@@ -1653,9 +2433,10 @@ async fn collect_lifecycle_and_tool_confirmations(
                 RELEASE_CANDIDATE_V1_SCHEMA | RELEASE_CANDIDATE_V2_SCHEMA,
             ) => {
                 if let Some(bundle_digest) = value.get("bundle_digest").and_then(Value::as_str) {
-                    candidates_by_bundle
-                        .entry((ns.clone(), bundle_digest.to_owned()))
-                        .or_insert_with(|| id.clone());
+                    summary
+                        .candidates_by_bundle
+                        .entry((ns, bundle_digest.to_owned()))
+                        .or_insert_with(|| id);
                 }
             }
             ("artifact", TYPED_ARTIFACT_ENVELOPE_SCHEMA) => {
@@ -1666,13 +2447,17 @@ async fn collect_lifecycle_and_tool_confirmations(
                 let payload = &value["payload"];
                 if record_kind == EVALUATION_TICKET_RECORD_KIND {
                     if let Some(ticket) = parse_ticket_payload(&id, payload) {
-                        tickets.insert((ns, ticket.ticket_id.clone()), ticket);
+                        summary
+                            .tickets
+                            .insert((ns, ticket.ticket_id.clone()), ticket);
                     }
                 } else if record_kind == FORMAL_EVALUATION_RECORD_KIND
                     && let Some(parsed) = parse_formal_report_payload(payload)
                 {
-                    reports_by_ticket.insert((ns.clone(), parsed.ticket_id.clone()));
-                    reports.push((ns, parsed));
+                    summary
+                        .reports_by_ticket
+                        .insert((ns.clone(), parsed.ticket_id.clone()));
+                    summary.reports.push((ns, parsed));
                 }
             }
             ("release", PERSISTENT_RELEASE_SCHEMA) => {
@@ -1712,12 +2497,16 @@ async fn collect_lifecycle_and_tool_confirmations(
                     .unwrap_or_default()
                     .to_owned();
                 if !candidate_id.is_empty() {
-                    releases_by_candidate.insert((ns.clone(), candidate_id.clone()));
+                    summary
+                        .releases_by_candidate
+                        .insert((ns.clone(), candidate_id.clone()));
                 }
                 if !report_id.is_empty() {
-                    releases_by_report.insert((ns.clone(), report_id.clone()));
+                    summary
+                        .releases_by_report
+                        .insert((ns.clone(), report_id.clone()));
                 }
-                releases.insert(
+                summary.releases.insert(
                     (ns, release_id),
                     ParsedRelease {
                         profile_id,
@@ -1744,10 +2533,11 @@ async fn collect_lifecycle_and_tool_confirmations(
                         .and_then(Value::as_str)
                         .unwrap_or(&id)
                         .to_owned();
-                    pointer_for_release
+                    summary
+                        .pointer_for_release
                         .entry((ns.clone(), active_release_id.to_owned()))
                         .or_insert_with(|| pointer_id.clone());
-                    active_pointers.push((
+                    summary.active_pointers.push((
                         ns,
                         ParsedPointer {
                             pointer_id,
@@ -1769,9 +2559,12 @@ async fn collect_lifecycle_and_tool_confirmations(
                         .and_then(|s| s.get("tool_source"))
                         .filter(|ts| ts.is_object())
                 {
-                    bundle_tool_sources
+                    let ts_summary =
+                        summarize_tool_source(tool_source, &ns, &format!("{kind}:{id}"), report);
+                    summary
+                        .bundle_tool_sources
                         .entry((ns, bundle_digest.to_owned()))
-                        .or_insert_with(|| tool_source.clone());
+                        .or_insert(ts_summary);
                 }
             }
             ("artifact", PROFILE_SELECTION_SCHEMA) => {
@@ -1785,18 +2578,35 @@ async fn collect_lifecycle_and_tool_confirmations(
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty()),
                 ) {
-                    profile_selections
+                    summary
+                        .profile_selections_by_id
+                        .insert((ns.clone(), id), registration_id.to_owned());
+                    summary
+                        .profile_selections
                         .insert((ns, profile_id.to_owned()), registration_id.to_owned());
                 }
             }
-            ("artifact", FROZEN_PROFILE_V2_SCHEMA) => {
-                if let Some(tool_source) = value
-                    .get("system_snapshot")
-                    .and_then(|s| s.get("tool_source"))
-                    .filter(|ts| ts.is_object())
+            ("artifact", FROZEN_PROFILE_V1_SCHEMA | FROZEN_PROFILE_V2_SCHEMA) => {
+                if value
+                    .get("resource_instrumentation_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
                 {
-                    frozen_profile_tool_sources_by_id
-                        .insert((ns.clone(), id.clone()), tool_source.clone());
+                    summary
+                        .frozen_profiles_with_meter
+                        .insert((ns.clone(), id.clone()));
+                }
+                if schema == FROZEN_PROFILE_V2_SCHEMA
+                    && let Some(tool_source) = value
+                        .get("system_snapshot")
+                        .and_then(|s| s.get("tool_source"))
+                        .filter(|ts| ts.is_object())
+                {
+                    let ts_summary =
+                        summarize_tool_source(tool_source, &ns, &format!("{kind}:{id}"), report);
+                    summary
+                        .frozen_profile_tool_sources_by_id
+                        .insert((ns.clone(), id), ts_summary.clone());
                     if let (Some(profile_id), Some(env_digest)) = (
                         value
                             .get("profile_id")
@@ -1807,9 +2617,10 @@ async fn collect_lifecycle_and_tool_confirmations(
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty()),
                     ) {
-                        frozen_profile_tool_sources_by_env
+                        summary
+                            .frozen_profile_tool_sources_by_env
                             .entry((ns, profile_id.to_owned(), env_digest.to_owned()))
-                            .or_insert_with(|| tool_source.clone());
+                            .or_insert(ts_summary);
                     }
                 }
             }
@@ -1817,13 +2628,50 @@ async fn collect_lifecycle_and_tool_confirmations(
         }
     }
 
+    for ns in missing_wm_redacted {
+        report
+            .hard_blockers
+            .push(UpgradeHardBlocker::MissingWatermarkHasRedactedObject { namespace: ns });
+    }
+    for (ns, job_ids) in missing_wm_revoke_jobs {
+        report
+            .hard_blockers
+            .push(UpgradeHardBlocker::MissingWatermarkHasSucceededRevokeJob {
+                namespace: ns,
+                job_ids: job_ids.into_iter().collect(),
+            });
+    }
+    non_terminal_jobs.sort();
+    for (namespace, job_id, operation, state) in non_terminal_jobs {
+        report
+            .hard_blockers
+            .push(UpgradeHardBlocker::NonTerminalManagementJob {
+                namespace,
+                job_id,
+                operation,
+                state,
+            });
+    }
+
+    (summary, unknown_ns_read_failed)
+}
+
+fn finalize_lifecycle_and_tool_confirmations(
+    summary: &ObjectsScanSummary,
+    current_tool_sources: &[ToolSourceV1],
+    report: &mut UpgradeScanReport,
+) {
+    let out = &mut report.confirmation_list;
+
     // Category 1: issued evaluation ticket not completed.
-    for ((ns, ticket_id), ticket) in &tickets {
+    for ((ns, ticket_id), ticket) in &summary.tickets {
         let terminal_lifecycle = matches!(
             ticket.lifecycle.as_str(),
             "complete_batch" | "early_stopped" | "invalid"
         );
-        let has_report = reports_by_ticket.contains(&(ns.clone(), ticket_id.clone()));
+        let has_report = summary
+            .reports_by_ticket
+            .contains(&(ns.clone(), ticket_id.clone()));
         if !terminal_lifecycle || !has_report {
             out.push(UpgradeConfirmationItem::IssuedEvaluationTicketIncomplete {
                 namespace: ns.clone(),
@@ -1836,48 +2684,69 @@ async fn collect_lifecycle_and_tool_confirmations(
     }
 
     // Category 2: reported candidate (CompleteBatch formal report) not approved.
-    for (ns, report) in &reports {
-        if !report.is_complete_batch {
+    for (ns, formal_report) in &summary.reports {
+        if !formal_report.is_complete_batch {
             continue;
         }
-        if releases_by_report.contains(&(ns.clone(), report.report_id.clone())) {
+        if summary
+            .releases_by_report
+            .contains(&(ns.clone(), formal_report.report_id.clone()))
+        {
             continue;
         }
-        let ticket = tickets.get(&(ns.clone(), report.ticket_id.clone()));
+        let ticket = summary
+            .tickets
+            .get(&(ns.clone(), formal_report.ticket_id.clone()));
         let candidate_id = ticket
             .and_then(|t| t.candidate_id.clone())
             .or_else(|| {
-                report
+                formal_report
                     .candidate_bundle_digest
                     .as_ref()
-                    .and_then(|d| candidates_by_bundle.get(&(ns.clone(), d.clone())).cloned())
+                    .and_then(|d| {
+                        summary
+                            .candidates_by_bundle
+                            .get(&(ns.clone(), d.clone()))
+                            .cloned()
+                    })
             })
             .or_else(|| {
                 ticket
                     .and_then(|t| t.candidate_bundle_digest.as_ref())
-                    .and_then(|d| candidates_by_bundle.get(&(ns.clone(), d.clone())).cloned())
+                    .and_then(|d| {
+                        summary
+                            .candidates_by_bundle
+                            .get(&(ns.clone(), d.clone()))
+                            .cloned()
+                    })
             })
             .or_else(|| ticket.and_then(|t| t.candidate_digest.clone()))
-            .unwrap_or_else(|| report.ticket_id.clone());
+            .unwrap_or_else(|| formal_report.ticket_id.clone());
 
-        if redacted_candidates.contains(&(ns.clone(), candidate_id.clone())) {
+        if summary
+            .redacted_candidates
+            .contains(&(ns.clone(), candidate_id.clone()))
+        {
             continue;
         }
-        if releases_by_candidate.contains(&(ns.clone(), candidate_id.clone())) {
+        if summary
+            .releases_by_candidate
+            .contains(&(ns.clone(), candidate_id.clone()))
+        {
             continue;
         }
         out.push(UpgradeConfirmationItem::ReportedCandidateUnapproved {
             namespace: ns.clone(),
             candidate_id,
-            report_id: report.report_id.clone(),
-            ticket_id: report.ticket_id.clone(),
+            report_id: formal_report.report_id.clone(),
+            ticket_id: formal_report.ticket_id.clone(),
             consequence: INVALIDATED_AFTER_REGISTRATION_APPEND_CONSEQUENCE.into(),
         });
     }
 
     // Category 3 (Approved/Canary not activated) & Category 4 (Active formal release).
     let mut emitted_active = BTreeSet::<(String, String)>::new();
-    for ((ns, release_id), release) in &releases {
+    for ((ns, release_id), release) in &summary.releases {
         match release.state.as_str() {
             "approved" | "canary" => {
                 out.push(UpgradeConfirmationItem::ReleaseUnactivated {
@@ -1895,7 +2764,8 @@ async fn collect_lifecycle_and_tool_confirmations(
                     namespace: ns.clone(),
                     profile_id: release.profile_id.clone(),
                     release_id: release_id.clone(),
-                    pointer_id: pointer_for_release
+                    pointer_id: summary
+                        .pointer_for_release
                         .get(&(ns.clone(), release_id.clone()))
                         .cloned(),
                     consequence: ACTIVE_RELEASE_CONSEQUENCE.into(),
@@ -1904,9 +2774,9 @@ async fn collect_lifecycle_and_tool_confirmations(
             _ => {}
         }
     }
-    for (ns, ptr) in &active_pointers {
+    for (ns, ptr) in &summary.active_pointers {
         let key = (ns.clone(), ptr.active_release_id.clone());
-        if releases.contains_key(&key) && emitted_active.insert(key) {
+        if summary.releases.contains_key(&key) && emitted_active.insert(key) {
             out.push(UpgradeConfirmationItem::ActiveFormalRelease {
                 namespace: ns.clone(),
                 profile_id: ptr.profile_id.clone(),
@@ -1917,61 +2787,141 @@ async fn collect_lifecycle_and_tool_confirmations(
         }
     }
 
-    // Category 5: active pointers whose stored tool definitions differ from this build.
-    if !current_tool_sources.is_empty() {
-        let current_by_domain: BTreeMap<&str, String> = current_tool_sources
-            .iter()
-            .filter_map(|source| {
-                let value = serde_json::to_value(source).ok()?;
-                let digest = canonical_fingerprint(&value).ok()?;
-                Some((source.domain.as_str(), digest))
-            })
-            .collect();
+    // Category 5: active pointers whose stored tool definitions differ from this
+    // build, or whose tool definition source or domain cannot be resolved.
+    let mut current_by_domain = BTreeMap::<&str, String>::new();
+    let mut current_source_errors = Vec::<String>::new();
+    for source in current_tool_sources {
+        match serde_json::to_value(source).and_then(|v| {
+            canonical_fingerprint(&v)
+                .map_err(|_| serde_json::Error::io(std::io::Error::other("fp")))
+        }) {
+            Ok(digest) => {
+                current_by_domain.insert(source.domain.as_str(), digest);
+            }
+            Err(_) => {
+                current_source_errors.push(source.domain.clone());
+            }
+        }
+    }
 
-        for (ns, ptr) in &active_pointers {
-            let Some(release) = releases.get(&(ns.clone(), ptr.active_release_id.clone())) else {
-                continue;
-            };
-            let stored_tool_source = bundle_tool_sources
-                .get(&(ns.clone(), release.bundle_digest.clone()))
-                .or_else(|| {
-                    profile_selections
-                        .get(&(ns.clone(), ptr.profile_id.clone()))
-                        .and_then(|reg_id| {
-                            frozen_profile_tool_sources_by_id.get(&(ns.clone(), reg_id.clone()))
-                        })
-                })
-                .or_else(|| {
-                    frozen_profile_tool_sources_by_env.get(&(
+    for (ns, ptr) in &summary.active_pointers {
+        let release_key = (ns.clone(), ptr.active_release_id.clone());
+        if summary.redacted_releases.contains(&release_key) {
+            continue;
+        }
+        let release = summary.releases.get(&release_key);
+        let stored_summary = release
+            .and_then(|r| {
+                summary
+                    .bundle_tool_sources
+                    .get(&(ns.clone(), r.bundle_digest.clone()))
+            })
+            .or_else(|| {
+                summary
+                    .profile_selections
+                    .get(&(ns.clone(), ptr.profile_id.clone()))
+                    .and_then(|reg_id| {
+                        summary
+                            .frozen_profile_tool_sources_by_id
+                            .get(&(ns.clone(), reg_id.clone()))
+                    })
+            })
+            .or_else(|| {
+                release.and_then(|r| {
+                    summary.frozen_profile_tool_sources_by_env.get(&(
                         ns.clone(),
                         ptr.profile_id.clone(),
-                        release.environment_digest.clone(),
+                        r.environment_digest.clone(),
                     ))
-                });
-            let Some(stored_tool_source) = stored_tool_source else {
-                continue;
-            };
-            let Some(domain) = stored_tool_source.get("domain").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(current_digest) = current_by_domain.get(domain) else {
-                continue;
-            };
-            let Ok(stored_digest) = canonical_fingerprint(stored_tool_source) else {
-                continue;
-            };
-            if &stored_digest != current_digest {
+                })
+            });
+
+        match stored_summary {
+            Some(ParsedToolSourceSummary {
+                domain: Some(domain),
+                digest: Some(stored_digest),
+            }) => match current_by_domain.get(domain.as_str()) {
+                Some(current_digest) if stored_digest != current_digest => {
+                    out.push(UpgradeConfirmationItem::ToolDefinitionChanged {
+                        namespace: ns.clone(),
+                        pointer_id: ptr.pointer_id.clone(),
+                        profile_id: ptr.profile_id.clone(),
+                        release_id: ptr.active_release_id.clone(),
+                        domain: domain.clone(),
+                        stored_tool_source_digest: stored_digest.clone(),
+                        current_tool_source_digest: current_digest.clone(),
+                        consequence: TOOL_DEFINITION_CHANGED_CONSEQUENCE.into(),
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    out.push(UpgradeConfirmationItem::ToolDefinitionChanged {
+                        namespace: ns.clone(),
+                        pointer_id: ptr.pointer_id.clone(),
+                        profile_id: ptr.profile_id.clone(),
+                        release_id: ptr.active_release_id.clone(),
+                        domain: domain.clone(),
+                        stored_tool_source_digest: stored_digest.clone(),
+                        current_tool_source_digest: "<unresolved>".into(),
+                        consequence: TOOL_DEFINITION_SOURCE_UNRESOLVED_CONSEQUENCE.into(),
+                    });
+                }
+            },
+            Some(ParsedToolSourceSummary { domain, digest }) => {
                 out.push(UpgradeConfirmationItem::ToolDefinitionChanged {
                     namespace: ns.clone(),
                     pointer_id: ptr.pointer_id.clone(),
                     profile_id: ptr.profile_id.clone(),
                     release_id: ptr.active_release_id.clone(),
-                    domain: domain.to_owned(),
-                    stored_tool_source_digest: stored_digest,
-                    current_tool_source_digest: current_digest.clone(),
-                    consequence: TOOL_DEFINITION_CHANGED_CONSEQUENCE.into(),
+                    domain: domain.clone().unwrap_or_else(|| "<unresolved>".into()),
+                    stored_tool_source_digest: digest
+                        .clone()
+                        .unwrap_or_else(|| "<unresolved>".into()),
+                    current_tool_source_digest: "<unresolved>".into(),
+                    consequence: TOOL_DEFINITION_SOURCE_UNRESOLVED_CONSEQUENCE.into(),
                 });
             }
+            None => {
+                out.push(UpgradeConfirmationItem::ToolDefinitionChanged {
+                    namespace: ns.clone(),
+                    pointer_id: ptr.pointer_id.clone(),
+                    profile_id: ptr.profile_id.clone(),
+                    release_id: ptr.active_release_id.clone(),
+                    domain: "<unresolved>".into(),
+                    stored_tool_source_digest: "<unresolved>".into(),
+                    current_tool_source_digest: "<unresolved>".into(),
+                    consequence: TOOL_DEFINITION_SOURCE_UNRESOLVED_CONSEQUENCE.into(),
+                });
+            }
+        }
+    }
+
+    for bad_domain in current_source_errors {
+        push_read_failure(
+            report,
+            "current_tool_sources",
+            "options",
+            None,
+            Some(bad_domain),
+            "failed to fingerprint current tool source",
+        );
+    }
+
+    report.confirmation_list.sort();
+    report.confirmation_list.dedup();
+    match confirmation_list_digest(&report.confirmation_list) {
+        Ok(digest) => report.confirmation_list_sha256 = digest,
+        Err(_) => {
+            report.confirmation_list_sha256 = None;
+            push_read_failure(
+                report,
+                "confirmation_list_digest",
+                "memory",
+                None,
+                None,
+                "failed to compute confirmation list SHA-256",
+            );
         }
     }
 }
@@ -2069,46 +3019,6 @@ fn parse_formal_report_payload(payload: &Value) -> Option<ParsedFormalReport> {
         is_complete_batch,
         candidate_bundle_digest,
     })
-}
-
-async fn collect_pinned_source_run_out_edges(
-    tx: &mut Transaction<'_, Sqlite>,
-    tables: &BTreeSet<String>,
-    out: &mut Vec<UpgradeConfirmationItem>,
-) {
-    if !tables.contains("objects") {
-        return;
-    }
-
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT namespace, kind, id, body FROM objects
-         WHERE kind <> 'tombstone'
-         ORDER BY namespace, kind, id",
-    )
-    .fetch_all(&mut **tx)
-    .await
-    .unwrap_or_default();
-
-    for (ns, kind, id, raw) in rows {
-        let Ok(value) = parse_strict_json(&raw) else {
-            continue;
-        };
-        if value.get("schema_version").and_then(Value::as_str) == Some(REDACTED_SCHEMA) {
-            continue;
-        }
-        let envelope_record_kind = (value.get("schema_version").and_then(Value::as_str)
-            == Some(TYPED_ARTIFACT_ENVELOPE_SCHEMA))
-        .then(|| value.get("record_kind").and_then(Value::as_str))
-        .flatten();
-        collect_pinned_source_run_out_edges_in_value(
-            &ns,
-            &kind,
-            &id,
-            envelope_record_kind,
-            &value,
-            out,
-        );
-    }
 }
 
 fn collect_pinned_source_run_out_edges_in_value(
@@ -2211,5 +3121,74 @@ fn collect_pinned_source_run_out_edges_in_value(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn streaming_object_and_audit_scanners_fetch_one_row_per_step() {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(":memory:")
+            .connect()
+            .await
+            .expect("in-memory sqlite");
+        sqlx::query(
+            "CREATE TABLE objects(namespace TEXT, kind TEXT, id TEXT, owner TEXT, body TEXT)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, namespace TEXT, payload TEXT, previous_hash TEXT, digest TEXT)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        for i in 0..5 {
+            sqlx::query("INSERT INTO objects VALUES('ns_s', 'artifact', ?, 'admin', ?)")
+                .bind(format!("a-{i}"))
+                .bind(format!(r#"{{"id":"a-{i}"}}"#))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        let mut prev = String::new();
+        for seq in 1..=3 {
+            let payload = format!(
+                r#"{{"actor":"admin","role":"admin","operation":"op","entity":"e{seq}","timestamp":1}}"#
+            );
+            let digest = hash(format!("{prev}\n{payload}").as_bytes());
+            sqlx::query("INSERT INTO audit(seq, namespace, payload, previous_hash, digest) VALUES(?, 'ns_s', ?, ?, ?)")
+                .bind(seq)
+                .bind(&payload)
+                .bind(&prev)
+                .bind(&digest)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            prev = digest;
+        }
+
+        let mut tx = conn.begin().await.unwrap();
+        let tables: BTreeSet<String> = ["objects".into(), "audit".into()].into_iter().collect();
+        let missing: BTreeSet<String> = ["ns_s".into()].into_iter().collect();
+        let mut refused = BTreeSet::new();
+        let mut report = UpgradeScanReport::default();
+
+        let (summary, unknown_err) =
+            scan_objects_streaming(&mut tx, &tables, &missing, &mut refused, &mut report).await;
+        assert!(!unknown_err);
+        assert_eq!(summary.rows_fetched, 5);
+        assert!(report.hard_blockers.is_empty(), "{report:?}");
+
+        let audit_fetched = verify_namespace_audit_chain_in_tx(&mut tx, "ns_s")
+            .await
+            .expect("valid audit chain");
+        assert_eq!(audit_fetched, 3);
+        tx.rollback().await.unwrap();
     }
 }
