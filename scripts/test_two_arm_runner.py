@@ -1397,6 +1397,68 @@ class RunnerAuditContractTests(unittest.TestCase):
                     self.assertEqual(summary["outcomes"][0]["invalid_reason"], "")
                     self.assertFalse(summary["halted_unconfirmed_cleanup"])
 
+                    # 1b) Non-empty spawn_errno_name (even if outcome.passed were True) -> task failure (y=0,
+                    #     passed=False, invalid_reason=""), ZERO reruns, and spawn_errno_name persisted in outcomes.jsonl!
+                    spawn_attempts: list[int] = []
+
+                    def exec_spawn(ctx: Any) -> Any:
+                        spawn_attempts.append(ctx.attempt_no)
+                        return self.runner.ExecutorSessionResult(transcript="ok", elapsed_ms=10)
+
+                    def fake_spawn_errno_grade(**kwargs: Any) -> Any:
+                        return self.runner.grader_mod.GradeOutcome(
+                            passed=True,  # runner MUST still force passed=False when spawn_errno_name is set
+                            returncode=126,
+                            duration_ms=5,
+                            rejected_reason="",
+                            skipped_entries=0,
+                            spawn_errno_name="ENOEXEC",
+                        )
+
+                    outcomes_spawn_path = tmp / "outcomes-spawn.jsonl"
+                    runner_spawn = self.runner.TwoArmRunner(
+                        registration_id="reg-audit-grader",
+                        level="gate0",
+                        eval_root=tmp / "eval-root-spawn",
+                        outcomes_path=outcomes_spawn_path,
+                        transcript_manifest_path=tmp / "manifest-spawn.json",
+                        registration_repo_root=REPO_ROOT,
+                        registration_commit=_repo_head_sha(REPO_ROOT),
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=proxy_factory,
+                        arm_loopback_port=18991,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=10_000_000,
+                        price_snapshot=_sample_price_snapshot(),
+                        executor_fn=exec_spawn,
+                    )
+                    plan_spawn = [
+                        self.runner.ArmRunSpec(
+                            "syn/r", "c-spawn", "Mem-Min", 0, repo_src, base_commit, tuple(tasks)
+                        )
+                    ]
+                    with mock.patch.object(
+                        self.runner.grader_mod, "grade_worktree_copy", side_effect=fake_spawn_errno_grade
+                    ):
+                        summary_spawn = runner_spawn.run_all(plan_spawn)
+                    self.assertEqual(spawn_attempts, [0, 0, 0])
+                    self.assertFalse(summary_spawn["halted_unconfirmed_cleanup"])
+                    persisted_row = json.loads(outcomes_spawn_path.read_text(encoding="utf-8").strip())
+                    self.assertEqual(persisted_row["y"], 0)
+                    self.assertEqual(persisted_row["invalid_reason"], "")
+                    self.assertEqual(self.runner.validate_outcome_row(persisted_row, level="gate0"), [])
+                    self.assertEqual(len(persisted_row["subtasks"]), 3)
+                    for st in persisted_row["subtasks"]:
+                        self.assertFalse(st["passed"])
+                        self.assertEqual(st["spawn_errno_name"], "ENOEXEC")
+                    # validate_outcome_row rejects a subtask with non-empty spawn_errno_name and passed=True.
+                    bad_row = json.loads(json.dumps(persisted_row))
+                    bad_row["subtasks"][0]["passed"] = True
+                    self.assertNotEqual(self.runner.validate_outcome_row(bad_row, level="gate0"), [])
+
                     # 2) GraderCleanupError -> infra_failure, ZERO reruns, halts subsequent arms immediately.
                     arms_started: list[str] = []
 
