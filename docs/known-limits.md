@@ -16,6 +16,7 @@ These can lose data, or block an instance, a namespace or a rollback for good.
 - **Do not issue evaluation tickets you cannot run.** A ticket is the permission to run one evaluation on protected test tasks, and issuing it uses them up. See [What can be evaluated](#what-can-be-evaluated).
 - **Keep the old authority program while you may need to roll back.** A new build cannot roll back releases approved under the old one. See [Registrations and builds](#registrations-and-builds).
 - **Do not activate a release under the `profile_id` `default` in a namespace that `rsia serve` or `rsia mcp` uses.** If the release was registered in the current formats, these programs then refuse every new `evo_prepare` call in that namespace, and no command takes the activation back. See [Delivering a release](#delivering-a-release).
+- **Do not configure two `host` entries with different `host_class` values in one identities file until host scoping is implemented, because one host can read run snapshots belonging to agents of another `host_class`.**
 
 ## Who is affected
 
@@ -94,6 +95,7 @@ Read this section before you rely on any backup. `restore_backup.py` accepts a b
 - **`backup.create` can fail on a normal service.** It fails with a conflict if any namespace that holds data has never had a revocation. A new service is in that state. See [the throwaway revocation](#start-each-namespace-with-one-throwaway-revocation).
 - **A `backup.create` backup cannot be restored against its own source.** With the source's live database as the trusted database, the restore is refused, because the record of the backup job itself differs. Do not count on such a backup. Stop the service and copy the whole data directory instead.
 - **How to stop.** Stop the service with SIGTERM or Ctrl-C and check that no `rsia.sqlite3-wal` is left. If one is left (after a crash), start and stop the service once, then copy. Without that file a copy of the database misses the latest data, including revocations.
+- **Stopping can wait without end.** A client that has sent only part of a request (its headers or its body) and then stays silent keeps the service from exiting until that client disconnects. If the service is still there 30 seconds after SIGTERM, end it with SIGKILL, start the same version again on the same data directory, wait until it answers, and stop it normally before you copy anything. A SIGKILL after 30 seconds of waiting was tried on a later development build, where no answered write was lost; it was not tried on v1.0.1.
 - **No tool turns a stopped copy into a restorable backup.** You have to write the backup manifest and the revoke delta file yourself. The formats are defined by [restore_backup.py](../scripts/restore_backup.py). List every file under `blobs/` with its size and SHA-256; the script does not notice a blob you leave out. Take the watermarks from the copied database. Leave `.rsia.lock`, `backups/`, `rsia.sqlite3-wal` and `rsia.sqlite3-shm` out. Do not copy the example in `smoke_cli.py`: it is a test that writes to its source database and lists no blobs.
 
 ### Restoring

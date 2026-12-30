@@ -59,6 +59,7 @@ README.zh-TW.md	crates/evo-storage  單寫者持久化（凍結遷移 0001..0008
 README.zh-TW.md	| **`rsia-v1.0-kernel`** | **A-0a** | **已發行（`97d4c050`，4/4 遠端 CI 全綠）** | 第一期受控進化核心、凍結遷移 `0001..0008`、`pending_recheck = 0`、5 項容量項閉環、`HS01–HS04 / HS07 / HS08`、`V	0001..0008
 README.zh-TW.md	| **`rsia-v2.0-memory`** | **A-1 / A-2** | 須先通過 Gate 0 | 預設層級動態記憶底座（`0009`）、`PrepareV2`、執行時期記憶槽、自然鍵作用域晉升、`rsia-checkpoint` 與萬級種子決定性模擬（DST）。 |	0009
 apps/rsia/src/main.rs	if !evo_storage::PLAN2_MIGRATIONS_FROZEN {	PLAN2_MIGRATIONS_FROZEN
+apps/rsia/tests/identities_serve_v1.rs	let warning_prefix = if evo_storage::PLAN2_MIGRATIONS_FROZEN {	PLAN2_MIGRATIONS_FROZEN
 crates/evo-engine/tests/complete_batch_statistics_binding_v42.rs	assert_eq!(before["tables"].as_array().unwrap().len(), 41);	["tables"].as_array().unwrap().len()
 crates/evo-engine/tests/early_stop_certificate_binding_v42.rs	/// Takes out what 0009 adds: every named object once, the new tables empty,	0009
 crates/evo-engine/tests/early_stop_certificate_binding_v42.rs	assert_eq!(before["tables"].as_array().unwrap().len(), 41);	["tables"].as_array().unwrap().len()
