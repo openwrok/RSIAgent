@@ -79,6 +79,61 @@ pub struct ServiceRetirement {
     service_id: String,
 }
 
+impl ServiceRegisterRequest {
+    pub fn request_key(&self) -> &str {
+        match self {
+            Self::Register(description) => &description.request_key,
+            Self::Retire(retirement) => &retirement.request_key,
+        }
+    }
+
+    pub fn request_sha256(&self) -> &str {
+        match self {
+            Self::Register(description) => &description.request_sha256,
+            Self::Retire(retirement) => &retirement.request_sha256,
+        }
+    }
+
+    pub fn service_id(&self) -> &str {
+        match self {
+            Self::Register(description) => &description.service_id,
+            Self::Retire(retirement) => &retirement.service_id,
+        }
+    }
+}
+
+impl ServiceDescription {
+    pub fn request_key(&self) -> &str {
+        &self.request_key
+    }
+
+    pub fn request_sha256(&self) -> &str {
+        &self.request_sha256
+    }
+
+    pub fn service_id(&self) -> &str {
+        &self.service_id
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.parent_billing_scope.is_some()
+    }
+}
+
+impl ServiceRetirement {
+    pub fn request_key(&self) -> &str {
+        &self.request_key
+    }
+
+    pub fn request_sha256(&self) -> &str {
+        &self.request_sha256
+    }
+
+    pub fn service_id(&self) -> &str {
+        &self.service_id
+    }
+}
+
 fn invalid() -> Error {
     Error::Invalid("invalid_input".into())
 }
@@ -406,6 +461,11 @@ pub fn smoke_billing_scope(
 ) -> Result<String> {
     let digest = canonical_fingerprint(&[namespace, actor, request_key])?;
     Ok(format!("smoke:{service_id}:{}", &digest[..16]))
+}
+
+/// Deterministic budget call id for a one-off smoke billing scope.
+pub fn smoke_call_id(billing_scope: &str) -> String {
+    format!("smoke-call-{}", &hash(billing_scope.as_bytes())[..32])
 }
 
 /// The estimated cost of one smoke request, never below one (plan2:RV-130).
@@ -785,7 +845,6 @@ pub async fn run_remote_smoke_registration(
     request: &ServiceRegisterRequest,
     transport: &dyn SmokeTransport,
 ) -> Result<()> {
-    let spec = smoke_request_spec(ctx.namespace(), request)?;
     let start_now = store.now()?;
     let root = {
         let mut session = store.session().await?;
@@ -793,13 +852,31 @@ pub async fn run_remote_smoke_registration(
         session.commit().await?;
         root
     };
+    execute_opened_smoke_root(store, ctx, request, &root, transport)
+        .await
+        .map(|_| ())
+}
+
+/// Runs steps 2..5 of a remote smoke test after TX 1 has already committed
+/// `root` (plan2:AM-38, plan2:H2-09). Returns the derived registration record
+/// on success.
+pub(crate) async fn execute_opened_smoke_root(
+    store: &Store,
+    ctx: &Context,
+    request: &ServiceRegisterRequest,
+    root: &RootBudgetRecord,
+    transport: &dyn SmokeTransport,
+) -> Result<RegistrationRecord> {
+    let (description, _) = smoked(request)?;
+    let record = registration_record(ctx.namespace(), description, &transport_code_digest())?;
+    let spec = smoke_request_spec(ctx.namespace(), request)?;
     if transport.prepare(&spec).is_err() {
         abort_unsent_smoke(store, ctx, request).await?;
         return Err(Error::Conflict("smoke_failed".into()));
     }
 
     let scope_digest = hash(root.billing_scope.as_bytes());
-    let call_id = format!("smoke-call-{}", &scope_digest[..32]);
+    let call_id = smoke_call_id(&root.billing_scope);
     let dispatch_group_id = format!("smoke-group-{}", &scope_digest[..32]);
     let lease_seconds = i64::try_from(spec.timeout_ms.div_ceil(1_000))
         .unwrap_or(600)
@@ -897,7 +974,7 @@ pub async fn run_remote_smoke_registration(
                 )
                 .await?;
             match finished {
-                SmokeFinishOutcome::Registered => Ok(()),
+                SmokeFinishOutcome::Registered => Ok(record),
                 SmokeFinishOutcome::Failed => Err(Error::Conflict("smoke_failed".into())),
                 SmokeFinishOutcome::Uncertain => Err(Error::Conflict("smoke_uncertain".into())),
             }

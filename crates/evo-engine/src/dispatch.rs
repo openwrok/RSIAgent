@@ -116,7 +116,9 @@ fn required_management_role(ctx: &Context, operation: &str) -> Result<()> {
         | "cleanup.continue"
         // C_probe_compose enable/disable facts are Admin-only (§6.7.5 Q-46).
         | "development.probe_compose.enable"
-        | "development.probe_compose.disable" => ctx.require(&[Role::Admin]),
+        | "development.probe_compose.disable"
+        // Model service registration/retirement is Admin-only (plan2:AM-38).
+        | "service.register" => ctx.require(&[Role::Admin]),
         op if memory_records_archive::OPERATIONS.contains(&op) => {
             memory_records_archive::dispatch(ctx, op)
         }
@@ -624,6 +626,13 @@ struct ExportAttemptManagementRequest {
     export_id: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceRegisterManagementRequest {
+    pub request_key: String,
+    pub payload: Value,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case", tag = "operation")]
 enum ParsedRequest {
@@ -660,6 +669,7 @@ enum ParsedRequest {
     CleanupContinue(Box<CleanupContinueManagementRequest>),
     DevelopmentProbeComposeEnable(Box<DevelopmentProbeComposeEnableRequest>),
     DevelopmentProbeComposeDisable(Box<DevelopmentProbeComposeDisableRequest>),
+    ServiceRegister(Box<ServiceRegisterManagementRequest>),
 }
 
 impl<'de> Deserialize<'de> for ParsedRequest {
@@ -707,6 +717,7 @@ impl<'de> Deserialize<'de> for ParsedRequest {
             CleanupContinue(Box<CleanupContinueManagementRequest>),
             DevelopmentProbeComposeEnable(Box<DevelopmentProbeComposeEnableRequest>),
             DevelopmentProbeComposeDisable(Box<DevelopmentProbeComposeDisableRequest>),
+            ServiceRegister(Box<ServiceRegisterManagementRequest>),
         }
         Ok(
             match serde_json::from_value::<Other>(value).map_err(serde::de::Error::custom)? {
@@ -744,6 +755,17 @@ impl<'de> Deserialize<'de> for ParsedRequest {
                 Other::DevelopmentProbeComposeDisable(value) => {
                     Self::DevelopmentProbeComposeDisable(value)
                 }
+                Other::ServiceRegister(value) => {
+                    let parsed =
+                        crate::service_registration::parse_service_register_request(&value.payload)
+                            .map_err(serde::de::Error::custom)?;
+                    if parsed.request_key() != value.request_key {
+                        return Err(serde::de::Error::custom(
+                            "service.register request_key mismatch",
+                        ));
+                    }
+                    Self::ServiceRegister(value)
+                }
             },
         )
     }
@@ -759,6 +781,7 @@ pub struct ManagementDispatcher {
     /// The largest job record a ledger closing may write: the store's bound.
     record_limit: usize,
     command_config: CommandConfig,
+    smoke_transport: Arc<dyn crate::service_registration::SmokeTransport>,
 }
 
 /// Where a claimed step takes its runtime from.
@@ -820,7 +843,18 @@ impl ManagementDispatcher {
                 .map(|runtime| Arc::new(OptimizationSource::Fixed(Box::new(runtime)))),
             record_limit: JOB_RECORD_LIMIT,
             command_config: CommandConfig::default(),
+            smoke_transport: Arc::new(crate::service_registration::BoundedChatSmokeTransport::new()),
         })
+    }
+
+    /// Replaces the smoke transport used by non-loopback `service.register`
+    /// jobs (plan2:H2-09). Production defaults to `BoundedChatSmokeTransport`.
+    pub fn with_smoke_transport(
+        mut self,
+        transport: Arc<dyn crate::service_registration::SmokeTransport>,
+    ) -> Self {
+        self.smoke_transport = transport;
+        self
     }
 
     /// Each step runs on the routing policy bound when it was accepted, built
@@ -1266,6 +1300,7 @@ impl ManagementDispatcher {
         let control = WorkerControl::new();
         let worker_control = control.clone();
         let optimization_runtime = self.optimization_runtime.clone();
+        let smoke_transport = self.smoke_transport.clone();
         let mut handle = tokio::spawn(async move {
             let request =
                 match crate::boxed(|| load_private_request(&worker_ctx, &store, &worker_job)).await
@@ -1292,6 +1327,7 @@ impl ManagementDispatcher {
                     request,
                     &worker_control,
                     optimization_runtime.as_deref(),
+                    smoke_transport.as_ref(),
                 )
             })
             .await
@@ -1713,6 +1749,7 @@ impl ParsedRequest {
             Self::CleanupContinue(request) => &request.request_key,
             Self::DevelopmentProbeComposeEnable(request) => &request.request_key,
             Self::DevelopmentProbeComposeDisable(request) => &request.request_key,
+            Self::ServiceRegister(request) => &request.request_key,
         }
     }
 }
@@ -2946,6 +2983,7 @@ async fn execute_request(
     request: ParsedRequest,
     control: &WorkerControl,
     optimization_runtime: Option<&OptimizationSource>,
+    smoke_transport: &dyn crate::service_registration::SmokeTransport,
 ) -> Result<ObservedWorkerExit> {
     let mut job = claimed.clone();
     let result = match request {
@@ -3116,6 +3154,19 @@ async fn execute_request(
         ParsedRequest::DevelopmentProbeComposeDisable(request) => {
             return crate::boxed(|| {
                 run_probe_compose_disable(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
+        }
+        ParsedRequest::ServiceRegister(request) => {
+            return crate::boxed(|| {
+                run_service_register(
+                    ctx,
+                    store,
+                    claimed.clone(),
+                    *request,
+                    control,
+                    smoke_transport,
+                )
             })
             .await;
         }
@@ -3816,6 +3867,195 @@ async fn trace_export_abort_in_session(
 /// the audit row, committed together exactly once. A business refusal rolls all
 /// of it back; only the already-terminal job reconciliation records the
 /// refusal.
+fn service_register_error_code(error: &Error) -> &'static str {
+    match error {
+        Error::Conflict(code) => match code.as_str() {
+            "service_already_registered" => "service_already_registered",
+            "service_already_retired" => "service_already_retired",
+            "routing_capacity_exceeded" => "routing_capacity_exceeded",
+            "smoke_budget_refused" => "smoke_budget_refused",
+            "smoke_parent_exhausted" => "smoke_parent_exhausted",
+            "smoke_failed" => "smoke_failed",
+            "smoke_uncertain" => "smoke_uncertain",
+            _ => "conflict",
+        },
+        other => error_code(other),
+    }
+}
+
+fn service_register_failed_outcome(error: &Error) -> JobOutcome {
+    JobOutcome {
+        state: ManagementJobState::Failed,
+        step: "service_register_failed".into(),
+        result: None,
+        error_code: Some(service_register_error_code(error).into()),
+    }
+}
+
+async fn run_service_register(
+    ctx: &Context,
+    store: &Store,
+    claimed: ManagementJobV2,
+    request: ServiceRegisterManagementRequest,
+    control: &WorkerControl,
+    smoke_transport: &dyn crate::service_registration::SmokeTransport,
+) -> Result<ObservedWorkerExit> {
+    use crate::service_registration::{
+        ServiceRegisterRequest, apply_loopback_request, begin_smoke_test,
+        execute_opened_smoke_root, parse_service_register_request, registration_record,
+        transport_code_digest,
+    };
+
+    let parsed = parse_service_register_request(&request.payload)?;
+    match &parsed {
+        ServiceRegisterRequest::Retire(retirement) => {
+            let mut session = store.session().await?;
+            let finished = async {
+                let mut current =
+                    begin_management_step(ctx, &mut session, &claimed, control).await?;
+                let now_ms = store.now_millis()?;
+                apply_loopback_request(&mut session, ctx, &parsed, now_ms).await?;
+                let stored = session
+                    .registration_by_request_key(
+                        ctx,
+                        retirement.service_id(),
+                        2,
+                        retirement.request_key(),
+                        retirement.request_sha256(),
+                    )
+                    .await?
+                    .ok_or(Error::Internal)?;
+                let outcome = JobOutcome {
+                    state: ManagementJobState::Succeeded,
+                    step: "service_retired".into(),
+                    result: Some(ManagementResultV2::ServiceRegistration(
+                        ManagementServiceRegistrationResultV2::ServiceRetired {
+                            service_id: retirement.service_id().to_owned(),
+                            revision: 2,
+                            registration_digest: stored.registration_digest,
+                        },
+                    )),
+                    error_code: None,
+                };
+                apply_completed_outcome(&mut current, &outcome)?;
+                session
+                    .put(ctx, "job", &current.id, ctx.actor(), &current)
+                    .await?;
+                session
+                    .audit(ctx, "management.job.finish", &current.id)
+                    .await?;
+                Ok::<JobOutcome, Error>(outcome)
+            }
+            .await;
+            match finished {
+                Ok(outcome) => {
+                    session.commit().await?;
+                    Ok(ObservedWorkerExit::Completed(outcome))
+                }
+                Err(error @ (Error::ClockRegressed | Error::Internal)) => Err(error),
+                Err(error) => Ok(ObservedWorkerExit::BeforeCommitFailed(
+                    service_register_failed_outcome(&error),
+                )),
+            }
+        }
+        ServiceRegisterRequest::Register(description) if !description.is_remote() => {
+            let mut session = store.session().await?;
+            let finished = async {
+                let mut current =
+                    begin_management_step(ctx, &mut session, &claimed, control).await?;
+                let now_ms = store.now_millis()?;
+                apply_loopback_request(&mut session, ctx, &parsed, now_ms).await?;
+                let record =
+                    registration_record(ctx.namespace(), description, &transport_code_digest())?;
+                let outcome = JobOutcome {
+                    state: ManagementJobState::Succeeded,
+                    step: "service_registered".into(),
+                    result: Some(ManagementResultV2::ServiceRegistration(
+                        ManagementServiceRegistrationResultV2::ServiceRegistered {
+                            service_id: description.service_id().to_owned(),
+                            revision: 1,
+                            registration_digest: record.registration_digest,
+                            model_digest: record.model_digest,
+                            pricing_version: record.pricing_version,
+                            smoke_billing_scope: None,
+                        },
+                    )),
+                    error_code: None,
+                };
+                apply_completed_outcome(&mut current, &outcome)?;
+                session
+                    .put(ctx, "job", &current.id, ctx.actor(), &current)
+                    .await?;
+                session
+                    .audit(ctx, "management.job.finish", &current.id)
+                    .await?;
+                Ok::<JobOutcome, Error>(outcome)
+            }
+            .await;
+            match finished {
+                Ok(outcome) => {
+                    session.commit().await?;
+                    Ok(ObservedWorkerExit::Completed(outcome))
+                }
+                Err(error @ (Error::ClockRegressed | Error::Internal)) => Err(error),
+                Err(error) => Ok(ObservedWorkerExit::BeforeCommitFailed(
+                    service_register_failed_outcome(&error),
+                )),
+            }
+        }
+        ServiceRegisterRequest::Register(description) => {
+            // TX 1 verifies the job lease fence and cancellation atomically
+            // with opening the one-off smoke root (plan2:AM-38, plan2:H2-09).
+            let opened = {
+                let mut session = store.session().await?;
+                let step = async {
+                    begin_management_step(ctx, &mut session, &claimed, control).await?;
+                    let start_now = store.now()?;
+                    begin_smoke_test(&mut session, ctx, &parsed, start_now).await
+                }
+                .await;
+                match step {
+                    Ok(root) => {
+                        session.commit().await?;
+                        Ok(root)
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+            let root = match opened {
+                Ok(root) => root,
+                Err(error @ (Error::ClockRegressed | Error::Internal)) => return Err(error),
+                Err(error) => {
+                    return Ok(ObservedWorkerExit::BeforeCommitFailed(
+                        service_register_failed_outcome(&error),
+                    ));
+                }
+            };
+            match execute_opened_smoke_root(store, ctx, &parsed, &root, smoke_transport).await {
+                Ok(record) => Ok(ObservedWorkerExit::Completed(JobOutcome {
+                    state: ManagementJobState::Succeeded,
+                    step: "service_registered".into(),
+                    result: Some(ManagementResultV2::ServiceRegistration(
+                        ManagementServiceRegistrationResultV2::ServiceRegistered {
+                            service_id: description.service_id().to_owned(),
+                            revision: 1,
+                            registration_digest: record.registration_digest,
+                            model_digest: record.model_digest,
+                            pricing_version: record.pricing_version,
+                            smoke_billing_scope: Some(root.billing_scope),
+                        },
+                    )),
+                    error_code: None,
+                })),
+                Err(error @ (Error::ClockRegressed | Error::Internal)) => Err(error),
+                Err(error) => Ok(ObservedWorkerExit::Completed(
+                    service_register_failed_outcome(&error),
+                )),
+            }
+        }
+    }
+}
+
 async fn run_budget_root_authorize(
     ctx: &Context,
     store: &Store,
@@ -5540,6 +5780,14 @@ fn validate_request_authority(ctx: &Context, request: &ParsedRequest) -> Result<
         ParsedRequest::TraceExportPublish(request) => {
             ctx.require(&[Role::Admin])?;
             validate_trace_export_publish_request(request)?;
+        }
+        ParsedRequest::ServiceRegister(request) => {
+            ctx.require(&[Role::Admin])?;
+            let parsed =
+                crate::service_registration::parse_service_register_request(&request.payload)?;
+            if parsed.request_key() != request.request_key {
+                return Err(Error::Invalid("invalid_input".into()));
+            }
         }
         _ => {}
     }
@@ -7733,6 +7981,106 @@ async fn consumer_progress(
             }
         }
         ParsedRequest::OptimizationStep(_) | ParsedRequest::BackupCreate(_) => Err(Error::Internal),
+        ParsedRequest::ServiceRegister(request) => {
+            use crate::service_registration::{
+                ServiceRegisterRequest, parse_service_register_request, registration_record,
+                smoke_billing_scope, smoke_call_id, transport_code_digest,
+            };
+            let parsed = parse_service_register_request(&request.payload)?;
+            let mut session = store.session().await?;
+            match &parsed {
+                ServiceRegisterRequest::Retire(retirement) => {
+                    let stored = session
+                        .registration_by_request_key(
+                            ctx,
+                            retirement.service_id(),
+                            2,
+                            retirement.request_key(),
+                            retirement.request_sha256(),
+                        )
+                        .await?;
+                    session.commit().await?;
+                    match stored {
+                        Some(stored) => Ok(ConsumerProgress::Committed(Box::new(JobOutcome {
+                            state: ManagementJobState::Succeeded,
+                            step: "service_retired".into(),
+                            result: Some(ManagementResultV2::ServiceRegistration(
+                                ManagementServiceRegistrationResultV2::ServiceRetired {
+                                    service_id: retirement.service_id().to_owned(),
+                                    revision: 2,
+                                    registration_digest: stored.registration_digest,
+                                },
+                            )),
+                            error_code: None,
+                        }))),
+                        None => Ok(ConsumerProgress::NotCommitted),
+                    }
+                }
+                ServiceRegisterRequest::Register(description) => {
+                    let stored = session
+                        .registration_by_request_key(
+                            ctx,
+                            description.service_id(),
+                            1,
+                            description.request_key(),
+                            description.request_sha256(),
+                        )
+                        .await?;
+                    if let Some(stored) = stored {
+                        let scope = if description.is_remote() {
+                            Some(smoke_billing_scope(
+                                ctx.namespace(),
+                                ctx.actor(),
+                                description.service_id(),
+                                description.request_key(),
+                            )?)
+                        } else {
+                            None
+                        };
+                        let derived = registration_record(
+                            ctx.namespace(),
+                            description,
+                            &transport_code_digest(),
+                        )?;
+                        session.commit().await?;
+                        return Ok(ConsumerProgress::Committed(Box::new(JobOutcome {
+                            state: ManagementJobState::Succeeded,
+                            step: "service_registered".into(),
+                            result: Some(ManagementResultV2::ServiceRegistration(
+                                ManagementServiceRegistrationResultV2::ServiceRegistered {
+                                    service_id: description.service_id().to_owned(),
+                                    revision: 1,
+                                    registration_digest: stored.registration_digest,
+                                    model_digest: stored.model_digest,
+                                    pricing_version: derived.pricing_version,
+                                    smoke_billing_scope: scope,
+                                },
+                            )),
+                            error_code: None,
+                        })));
+                    }
+                    if description.is_remote() {
+                        let scope = smoke_billing_scope(
+                            ctx.namespace(),
+                            ctx.actor(),
+                            description.service_id(),
+                            description.request_key(),
+                        )?;
+                        let call_id = smoke_call_id(&scope);
+                        let call = session.budget_call(ctx, &scope, &call_id).await?;
+                        session.commit().await?;
+                        if call.is_some_and(|call| {
+                            call.state == evo_storage::budget::BudgetCallState::Dispatched
+                        }) {
+                            return Ok(ConsumerProgress::Unknown);
+                        }
+                    } else {
+                        session.commit().await?;
+                    }
+                    Ok(ConsumerProgress::NotCommitted)
+                }
+            }
+        }
         ParsedRequest::Blocked(request) => {
             if record.identity().operation != "meta.start"
                 || request.schema_version != "rsia.management.meta_start.v1"
@@ -8233,6 +8581,289 @@ impl ManagementDispatcher {
         }
     }
 
+    /// Reconciles `service.register` on worker exit or restart without ever
+    /// re-sending a smoke request or re-deducting the parent budget
+    /// (plan2:AM-38, plan2:H2-09).
+    async fn finish_service_register(
+        &self,
+        ctx: &Context,
+        claimed: &ManagementJobV2,
+        observed: &ObservedWorkerExit,
+    ) -> Result<Option<ManagementJobState>> {
+        use crate::service_registration::{
+            ServiceRegisterRequest, SmokeOutcome, abort_smoke_test, finish_smoke_test,
+            parse_service_register_request, registration_record, smoke_billing_scope,
+            smoke_call_id, transport_code_digest,
+        };
+        use evo_storage::budget::{BudgetCallFence, BudgetCallState};
+
+        if matches!(
+            observed,
+            ObservedWorkerExit::BeforeConsumerFailed(_)
+                | ObservedWorkerExit::BeforeCommitFailed(_)
+                | ObservedWorkerExit::NeverStarted
+        ) {
+            return Ok(None);
+        }
+        let ParsedRequest::ServiceRegister(request) =
+            (match load_private_request(ctx, &self.store, claimed).await {
+                Ok(req) => req,
+                Err(InputFault::Other(error @ (Error::ClockRegressed | Error::Internal))) => {
+                    return Err(error);
+                }
+                Err(_) => return Ok(None),
+            })
+        else {
+            return Ok(None);
+        };
+        let parsed = parse_service_register_request(&request.payload)?;
+        let ServiceRegisterRequest::Register(description) = &parsed else {
+            return Ok(None);
+        };
+        if !description.is_remote() {
+            return Ok(None);
+        }
+        let scope = smoke_billing_scope(
+            ctx.namespace(),
+            ctx.actor(),
+            description.service_id(),
+            description.request_key(),
+        )?;
+        let call_id = smoke_call_id(&scope);
+
+        let (stored_row, root, call) = {
+            let mut session = self.store.session().await?;
+            let stored = session
+                .registration_by_request_key(
+                    ctx,
+                    description.service_id(),
+                    1,
+                    description.request_key(),
+                    description.request_sha256(),
+                )
+                .await?;
+            let root = session.root_budget(ctx, &scope).await?;
+            let call = session.budget_call(ctx, &scope, &call_id).await?;
+            session.commit().await?;
+            (stored, root, call)
+        };
+
+        if let Some(stored) = stored_row {
+            if let Some(call) = &call
+                && !call.execution_closed
+                && let Some(dispatch_id) = &call.dispatch_id
+            {
+                let close_now = self.store.now()?;
+                self.store
+                    .close_budget_call_execution(
+                        ctx,
+                        &scope,
+                        &call_id,
+                        dispatch_id,
+                        "smoke_registered_recovery",
+                        close_now,
+                    )
+                    .await?;
+            }
+            let derived =
+                registration_record(ctx.namespace(), description, &transport_code_digest())?;
+            let outcome = JobOutcome {
+                state: ManagementJobState::Succeeded,
+                step: "service_registered".into(),
+                result: Some(ManagementResultV2::ServiceRegistration(
+                    ManagementServiceRegistrationResultV2::ServiceRegistered {
+                        service_id: description.service_id().to_owned(),
+                        revision: 1,
+                        registration_digest: stored.registration_digest,
+                        model_digest: stored.model_digest,
+                        pricing_version: derived.pricing_version,
+                        smoke_billing_scope: Some(scope),
+                    },
+                )),
+                error_code: None,
+            };
+            let mut session = self.store.session().await?;
+            let actual = load_job_record_in_session(ctx, &mut session, &claimed.id).await?;
+            if is_terminal(actual.identity().state) {
+                let state = actual.identity().state;
+                session.commit().await?;
+                return Ok(Some(state));
+            }
+            let mut current = actual.into_unfinished_v2()?;
+            if !same_claim_fields(&current, claimed) {
+                return Err(Error::Conflict("management job lease fence changed".into()));
+            }
+            apply_completed_outcome(&mut current, &outcome)?;
+            session
+                .put(ctx, "job", &current.id, ctx.actor(), &current)
+                .await?;
+            session
+                .audit(ctx, "management.job.finish", &current.id)
+                .await?;
+            let state = current.state;
+            session.commit().await?;
+            return Ok(Some(state));
+        }
+
+        let Some(root) = root else {
+            return Ok(None);
+        };
+
+        let mut inferred_code = "smoke_failed";
+        let mut was_dispatched_at_recovery = false;
+        match call {
+            None => {
+                if !root.stopped {
+                    let abort_now = self.store.now()?;
+                    let mut session = self.store.session().await?;
+                    abort_smoke_test(&mut session, ctx, &parsed, None, abort_now).await?;
+                    session.commit().await?;
+                }
+            }
+            Some(call) => match call.state {
+                BudgetCallState::Reserved => {
+                    let abort_now = self.store.now()?;
+                    let fence = BudgetCallFence {
+                        billing_scope: call.billing_scope.clone(),
+                        call_id: call.call_id.clone(),
+                        actual_input_digest: call.actual_input_digest.clone(),
+                        lease_token: call.lease_token.clone(),
+                        lease_epoch: call.lease_epoch,
+                        now: abort_now,
+                    };
+                    let mut session = self.store.session().await?;
+                    abort_smoke_test(&mut session, ctx, &parsed, Some(&fence), abort_now).await?;
+                    session.commit().await?;
+                }
+                BudgetCallState::Dispatched => {
+                    was_dispatched_at_recovery = true;
+                    inferred_code = "smoke_uncertain";
+                    let end_now = self.store.now()?;
+                    let end_now_ms = self.store.now_millis()?;
+                    let fence = BudgetCallFence {
+                        billing_scope: call.billing_scope.clone(),
+                        call_id: call.call_id.clone(),
+                        actual_input_digest: call.actual_input_digest.clone(),
+                        lease_token: call.lease_token.clone(),
+                        lease_epoch: call.lease_epoch,
+                        now: end_now,
+                    };
+                    let mut session = self.store.session().await?;
+                    finish_smoke_test(
+                        &mut session,
+                        ctx,
+                        &parsed,
+                        &fence,
+                        &SmokeOutcome::Uncertain,
+                        end_now_ms,
+                    )
+                    .await?;
+                    session.commit().await?;
+                    if let Some(dispatch_id) = &call.dispatch_id {
+                        self.store
+                            .close_budget_call_execution(
+                                ctx,
+                                &scope,
+                                &call_id,
+                                dispatch_id,
+                                "smoke_uncertain_recovery",
+                                end_now,
+                            )
+                            .await?;
+                    }
+                }
+                BudgetCallState::Uncertain => {
+                    inferred_code = "smoke_uncertain";
+                    if !call.execution_closed
+                        && let Some(dispatch_id) = &call.dispatch_id
+                    {
+                        let close_now = self.store.now()?;
+                        self.store
+                            .close_budget_call_execution(
+                                ctx,
+                                &scope,
+                                &call_id,
+                                dispatch_id,
+                                "smoke_uncertain_recovery",
+                                close_now,
+                            )
+                            .await?;
+                    }
+                }
+                BudgetCallState::Finalized
+                | BudgetCallState::Cancelled
+                | BudgetCallState::Released => {
+                    if matches!(
+                        call.state,
+                        BudgetCallState::Cancelled | BudgetCallState::Released
+                    ) && !root.stopped
+                    {
+                        let abort_now = self.store.now()?;
+                        let mut session = self.store.session().await?;
+                        abort_smoke_test(&mut session, ctx, &parsed, None, abort_now).await?;
+                        session.commit().await?;
+                    }
+                    if !call.execution_closed
+                        && let Some(dispatch_id) = &call.dispatch_id
+                    {
+                        let close_now = self.store.now()?;
+                        self.store
+                            .close_budget_call_execution(
+                                ctx,
+                                &scope,
+                                &call_id,
+                                dispatch_id,
+                                "smoke_failed_recovery",
+                                close_now,
+                            )
+                            .await?;
+                    }
+                }
+            },
+        }
+
+        let final_code = if !was_dispatched_at_recovery
+            && let ObservedWorkerExit::Completed(outcome) = observed
+            && outcome.state == ManagementJobState::Failed
+            && let Some(code) = &outcome.error_code
+        {
+            code.clone()
+        } else {
+            inferred_code.to_owned()
+        };
+
+        let mut session = self.store.session().await?;
+        let actual = load_job_record_in_session(ctx, &mut session, &claimed.id).await?;
+        if is_terminal(actual.identity().state) {
+            let state = actual.identity().state;
+            session.commit().await?;
+            return Ok(Some(state));
+        }
+        let mut current = actual.into_unfinished_v2()?;
+        if !same_claim_fields(&current, claimed) {
+            return Err(Error::Conflict("management job lease fence changed".into()));
+        }
+        if current.cancel_requested {
+            current.cancel_arrival = Some(ManagementCancelArrival::AfterSideEffect);
+        }
+        current.state = ManagementJobState::Failed;
+        current.step = "service_register_failed".into();
+        current.result = None;
+        current.error_code = Some(final_code);
+        current.pending_terminal_state = None;
+        current.lease_token = None;
+        current.lease_until = 0;
+        session
+            .put(ctx, "job", &current.id, ctx.actor(), &current)
+            .await?;
+        session
+            .audit(ctx, "management.job.finish", &current.id)
+            .await?;
+        let state = current.state;
+        session.commit().await?;
+        Ok(Some(state))
+    }
+
     async fn finish_observed_worker(
         &self,
         ctx: &Context,
@@ -8265,6 +8896,11 @@ impl ManagementDispatcher {
                     if outcome.state != ManagementJobState::Failed
             )
             && let Some(state) = self.finish_export_complete(ctx, claimed, observed).await?
+        {
+            return Ok(state);
+        }
+        if claimed.operation == "service.register"
+            && let Some(state) = self.finish_service_register(ctx, claimed, observed).await?
         {
             return Ok(state);
         }
@@ -8869,7 +9505,12 @@ async fn cancel_job_atomic(
             || (matches!(
                 saved.operation.as_str(),
                 "development.probe_compose.enable" | "development.probe_compose.disable"
-            ) && matches!(saved.result, Some(ManagementResultV2::ProbeCompose(_)))))
+            ) && matches!(saved.result, Some(ManagementResultV2::ProbeCompose(_))))
+            || (saved.operation == "service.register"
+                && matches!(
+                    saved.result,
+                    Some(ManagementResultV2::ServiceRegistration(_))
+                )))
     {
         let mut job = saved.clone();
         now()?;
@@ -9284,6 +9925,15 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
                 ));
             }
         },
+        "service.register" => {
+            let parsed = crate::service_registration::parse_service_register_request(&payload)?;
+            return Ok(ParsedRequest::ServiceRegister(Box::new(
+                ServiceRegisterManagementRequest {
+                    request_key: parsed.request_key().to_owned(),
+                    payload,
+                },
+            )));
+        }
         "meta.start" => {
             ParsedRequest::Blocked(serde_json::from_value(payload).map_err(|_| invalid())?)
         }
@@ -9330,6 +9980,7 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
         ParsedRequest::CleanupContinue(request) => &request.schema_version,
         ParsedRequest::DevelopmentProbeComposeEnable(request) => &request.schema_version,
         ParsedRequest::DevelopmentProbeComposeDisable(request) => &request.schema_version,
+        ParsedRequest::ServiceRegister(_) => unreachable!("service.register returns early"),
     };
     if actual != &expected {
         return Err(Error::Invalid(
@@ -9576,6 +10227,7 @@ async fn private_dependencies(
                 crate::trace_export::trace_export_record_id(&request.export_id)?,
             ));
         }
+        ParsedRequest::ServiceRegister(_) => {}
     }
     dependencies.sort();
     dependencies.dedup();
@@ -10502,6 +11154,48 @@ impl ManagementDispatcher {
         if job.operation == "backup.create" {
             fee_knowledge = ManagementFeeKnowledge::KnownNone;
             pending_fees = Some(Vec::new());
+        }
+        if job.operation == "service.register"
+            && let Ok(ParsedRequest::ServiceRegister(req)) =
+                load_private_request_record(ctx, &self.store, record).await
+            && let Ok(crate::service_registration::ServiceRegisterRequest::Register(description)) =
+                crate::service_registration::parse_service_register_request(&req.payload)
+            && description.is_remote()
+        {
+            let scope = crate::service_registration::smoke_billing_scope(
+                ctx.namespace(),
+                ctx.actor(),
+                description.service_id(),
+                description.request_key(),
+            )?;
+            let call_id = crate::service_registration::smoke_call_id(&scope);
+            let mut session = self.store.session().await?;
+            let call = session.budget_call(ctx, &scope, &call_id).await?;
+            session.commit().await?;
+            if let Some(call) = call {
+                let is_pending = matches!(
+                    call.state,
+                    evo_storage::budget::BudgetCallState::Reserved
+                        | evo_storage::budget::BudgetCallState::Dispatched
+                        | evo_storage::budget::BudgetCallState::Uncertain
+                );
+                let view = ManagementFeeCallView {
+                    billing_scope: call.billing_scope,
+                    call_id: call.call_id,
+                    state: call.state,
+                    actual_cost_micros: call.actual_cost_micros,
+                    reserved_micros: call.reserved_micros,
+                    actual_currency: call.actual_currency,
+                    actual_pricing_version: call.actual_pricing_version,
+                    execution_closed: call.execution_closed,
+                };
+                pending_fees = Some(if is_pending {
+                    vec![view.clone()]
+                } else {
+                    Vec::new()
+                });
+                fee_knowledge = ManagementFeeKnowledge::TrustedCalls(vec![view]);
+            }
         }
         Ok(project_management_status(
             record,

@@ -231,6 +231,11 @@ async fn submit_stays_fail_closed_with_zero_writes_for_registered_but_unimplemen
                 ("development.probe_compose.enable" | "development.probe_compose.disable", _) => {
                     "invalid management payload"
                 }
+                // service.register migrated from the unwired set to its strict
+                // field parser (plan2:AM-38): this boundary payload carries an
+                // unknown schema_version key and misses required fields, so it
+                // is refused before any session with zero writes.
+                ("service.register", _) => "invalid_input",
                 // monitoring.environment.record stays unwired in this
                 // drift-only range: its Host entry and same-session registered
                 // control source are not implemented here.
