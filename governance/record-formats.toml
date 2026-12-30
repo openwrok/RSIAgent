@@ -469,6 +469,11 @@ name = "rsia.host_capability_surface.v1"
 reason = "the digest input of the host capability surface projection; never stored"
 anchor = "plan2:AM-41"
 
+[[not_a_format_added]]
+name = "rsia.identities.v1"
+reason = "local startup identity configuration file read by rsia serve; never stored in SQLite"
+anchor = "plan2:AM-22"
+
 [[format]]
 schema = "rsia.release_candidate.v3"
 kind = "artifact"
