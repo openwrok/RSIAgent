@@ -25,6 +25,62 @@ def blank(text: str) -> str:
     return "".join("\n" if c == "\n" else " " for c in text)
 
 
+def strip_comments(text: str) -> str:
+    """Blank // and nested /* */ comments while preserving string/char literals and offsets."""
+    out = list(text)
+    i = 0
+    while i < len(text):
+        end = None
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            if end < 0:
+                end = len(text)
+            out[i:end] = blank(text[i:end])
+            i = end
+        elif text.startswith("/*", i):
+            depth, cursor = 1, i + 2
+            while cursor < len(text) and depth:
+                if text.startswith("/*", cursor):
+                    depth += 1
+                    cursor += 2
+                elif text.startswith("*/", cursor):
+                    depth -= 1
+                    cursor += 2
+                else:
+                    cursor += 1
+            if depth:
+                raise ValueError("unterminated block comment")
+            out[i:cursor] = blank(text[i:cursor])
+            i = cursor
+        else:
+            raw = RAW_START.match(text, i)
+            if raw:
+                delimiter = '"' + raw.group(1)
+                stop = text.find(delimiter, raw.end())
+                if stop < 0:
+                    raise ValueError("unterminated raw string")
+                i = stop + len(delimiter)
+            elif text[i] == '"':
+                cursor = i + 1
+                while cursor < len(text):
+                    if text[cursor] == "\\":
+                        cursor += 2
+                    elif text[cursor] == '"':
+                        end = cursor + 1
+                        break
+                    else:
+                        cursor += 1
+                if end is None:
+                    raise ValueError("unterminated string")
+                i = end
+            elif text[i] == "'":
+                char = CHAR_START.match(text, i)
+                i = char.end() if char else i + 1
+            else:
+                i += 1
+    return "".join(out)
+
+
 def lexical_code(text: str) -> str:
     out = list(text)
     i = 0
@@ -151,9 +207,17 @@ def check_tree(root: Path) -> list[str]:
             body = code[owner[1]:owner[2]]
             offset = match.start() - owner[1]
             if relative == "apps/rsia-bench/src/capacity.rs":
-                normalized = re.sub(r"\s+", "", text_of(root / relative))
-                temporary = 'letdirectory=tempfile::tempdir().map_err(failed)?;letstore=Store::open(&directory.path().join("rsia.sqlite3")).await?;'
-                if "asyncfnfresh_store()->" not in normalized or temporary not in normalized:
+                uncommented = strip_comments(text_of(root / relative))
+                normalized_code = re.sub(r"\s+", "", code)
+                normalized_body = re.sub(r"\s+", "", body)
+                normalized_raw_body = re.sub(r"\s+", "", uncommented[owner[1]:owner[2]])
+                temporary_code = 'letdirectory=tempfile::tempdir().map_err(failed)?;letstore=Store::open(&directory.path().join()).await?;'
+                temporary_raw = 'letdirectory=tempfile::tempdir().map_err(failed)?;letstore=Store::open(&directory.path().join("rsia.sqlite3")).await?;'
+                if (
+                    "asyncfnfresh_store()->" not in normalized_code
+                    or temporary_code not in normalized_body
+                    or temporary_raw not in normalized_raw_body
+                ):
                     errors.append(f"{relative}:{owner[0]}: benchmark may open only its own temporary database")
             if relative.endswith("formal_local_host.rs"):
                 gate = re.search(r"\bmount_gate\s*\(", body)

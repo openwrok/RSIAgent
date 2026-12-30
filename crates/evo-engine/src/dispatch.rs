@@ -785,6 +785,7 @@ mod ledger_mismatch {
 const RECORD_TOO_LARGE_CODE: &str = "management_record_too_large";
 const LEDGER_MISSING_CODE: &str = "ledger_call_missing";
 const FOREIGN_LEDGER_CODE: &str = "foreign_ledger_call";
+const ZERO_SKILL_MISSING_CODE: &str = "zero_skill_bundle_missing";
 
 impl ManagementDispatcher {
     pub fn new(store: Store, trusted_contexts: Vec<Context>) -> Result<Self> {
@@ -2131,6 +2132,8 @@ fn protected_diagnostic_code(code: &str) -> bool {
             | "blocked_partial_commit"
             | "management_worker_exited"
             | "optimization_backend_unconfigured"
+            | "development_runner_identity_only"
+            | ZERO_SKILL_MISSING_CODE
             | "routing_service_code_changed"
             | SOURCE_REVOKED_CODE
             | RECORD_TOO_LARGE_CODE
@@ -3198,14 +3201,20 @@ async fn run_optimization_management(
         },
         _ => None,
     };
-    let Some(runtime) = runtime else {
-        job.state = ManagementJobState::Blocked;
-        job.step = "optimization_backend_unconfigured".into();
-        job.error_code = Some("optimization_backend_unconfigured".into());
-        return Ok(());
+    let (runtime, evaluator, inputs, budget) = match crate::boxed(|| {
+        prepare_optimization(ctx, store, &job.id, &request, runtime)
+    })
+    .await?
+    {
+        Ok(prepared) => prepared,
+        // Nothing has been reserved or sent.
+        Err(code) => {
+            job.state = ManagementJobState::Blocked;
+            job.step = code.into();
+            job.error_code = Some(code.into());
+            return Ok(());
+        }
     };
-    let (inputs, budget) =
-        crate::boxed(|| runtime.resolve_inputs(ctx, store, &job.id, &request)).await?;
     let claim = Arc::new(ManagementOptimizationClaim {
         caller: ctx.clone(),
         job: job.clone(),
@@ -3216,7 +3225,8 @@ async fn run_optimization_management(
         routing_policy_digest: runtime.routing_policy_digest().map(str::to_owned),
         routing_model_digest: runtime.routing_model_digest().map(str::to_owned),
     });
-    let (completed, compiled) = crate::boxed(|| runtime.run_claimed(store, claim, &inputs)).await?;
+    let (completed, compiled) =
+        crate::boxed(|| runtime.run_claimed(store, claim, &inputs, &evaluator)).await?;
     let outcome = optimization_terminal_outcome(&completed, &compiled)?;
     job.state = outcome.state;
     job.step = outcome.step;
@@ -3224,6 +3234,56 @@ async fn run_optimization_management(
     job.error_code = outcome.error_code;
 
     Ok(())
+}
+
+type PreparedOptimization<'a> = (
+    &'a crate::optimization::ManagementOptimizationRuntime,
+    crate::development::JobEvaluator,
+    crate::optimization::OptimizationStepOwnedInputs,
+    crate::broker::BudgetPortBinding,
+);
+
+/// Everything a step needs before its first reservation, or the code it is
+/// blocked with when it cannot have it.
+async fn prepare_optimization<'a>(
+    ctx: &Context,
+    store: &Store,
+    job_id: &str,
+    request: &OptimizationStepManagementRequest,
+    runtime: Option<&'a crate::optimization::ManagementOptimizationRuntime>,
+) -> Result<std::result::Result<PreparedOptimization<'a>, &'static str>> {
+    let Some(runtime) = runtime else {
+        return Ok(Err("optimization_backend_unconfigured"));
+    };
+    // The route is judged first: it needs nothing beyond the job and its policy.
+    let evaluator =
+        match crate::boxed(|| runtime.job_evaluator(&request.development_control_id)).await? {
+            Ok(evaluator) => evaluator,
+            Err(code) => return Ok(Err(code)),
+        };
+    match crate::boxed(|| runtime.resolve_inputs(ctx, store, job_id, request, &evaluator.control))
+        .await
+    {
+        Err(Error::Conflict(code)) if code == ZERO_SKILL_MISSING_CODE => {
+            Ok(Err(ZERO_SKILL_MISSING_CODE))
+        }
+        resolved => {
+            let (inputs, budget) = resolved?;
+            Ok(Ok((runtime, evaluator, inputs, budget)))
+        }
+    }
+}
+
+/// Whether `job` was blocked before it reserved anything.
+fn blocked_before_reservation(job: &ManagementJobV2) -> bool {
+    job.state == ManagementJobState::Blocked
+        && matches!(
+            job.step.as_str(),
+            "optimization_backend_unconfigured"
+                | "development_runner_identity_only"
+                | ZERO_SKILL_MISSING_CODE
+        )
+        && job.error_code.as_deref() == Some(job.step.as_str())
 }
 
 fn execution_outcome(mut job: ManagementJobV2, result: Result<()>) -> Result<JobOutcome> {
@@ -6012,9 +6072,7 @@ async fn optimization_live_accounting_in_session(
                 && job.generation == 0
                 && job.lease_token.is_none()
                 && job.step == "cancelled_before_claim")
-            || (job.state == ManagementJobState::Blocked
-                && job.step == "optimization_backend_unconfigured"
-                && job.error_code.as_deref() == Some("optimization_backend_unconfigured"));
+            || blocked_before_reservation(job);
         return Ok(before.then(|| OptimizationAccounting {
             known_none: true,
             ..unregistered_accounting(rows)
@@ -11287,6 +11345,31 @@ print(json.dumps(result,sort_keys=True))
             assert_eq!(reloaded.finished_at, Some(pinned));
         }
         store.close().await;
+    }
+
+    #[test]
+    fn protected_diagnostic_codes_preserve_evaluator_selection_and_zero_skill_codes() {
+        let mut job = ag129_unit_job(ManagementJobState::Blocked);
+        push_diagnostic(&mut job, "development_runner_identity_only", 1);
+        push_diagnostic(&mut job, ZERO_SKILL_MISSING_CODE, 2);
+        for index in 0..DIAGNOSTIC_LIMIT {
+            push_diagnostic(
+                &mut job,
+                &format!("non_protected_probe_{index}"),
+                3 + index as i64,
+            );
+        }
+        assert_eq!(job.diagnostics.len(), DIAGNOSTIC_LIMIT);
+        assert!(
+            job.diagnostics
+                .iter()
+                .any(|entry| entry.code == "development_runner_identity_only")
+        );
+        assert!(
+            job.diagnostics
+                .iter()
+                .any(|entry| entry.code == ZERO_SKILL_MISSING_CODE)
+        );
     }
 }
 
