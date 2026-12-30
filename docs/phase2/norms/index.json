@@ -522,13 +522,13 @@
       ],
       "files": [
         "n6-control-plane/schemas/edit-suggestions.output.schema.json",
+        "n6-control-plane/vectors/output-contract.json",
         "n6-control-plane/operations.json",
         "n6-control-plane/schemas/ranking.output.schema.json"
       ],
       "status": "partial",
       "pending": [
         "n6:n6-operations",
-        "n6:output-contract-text",
         "n6:ranking-contract-text"
       ]
     },
@@ -1631,16 +1631,6 @@
       ],
       "package": "n10b-meta-trial",
       "id": "improver-output-contract-text"
-    },
-    {
-      "task": [
-        "H-2"
-      ],
-      "acceptance": [
-        "H2-13"
-      ],
-      "package": "n6-control-plane",
-      "id": "output-contract-text"
     },
     {
       "task": [

@@ -4361,6 +4361,11 @@ async fn cleanup_node_content(
         // redacted below), so a job survives a source revocation. Revocation must
         // not erase a performed action.
         ("job", "rsia.management_job.v1" | "rsia.management_job.v2", _) => true,
+        (
+            "artifact",
+            "rsia.registered_formal_host.v3" | "rsia.formal_principal_set_observation.v2",
+            _,
+        ) => true,
         _ => false,
     };
     let redact = match schema {

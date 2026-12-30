@@ -400,6 +400,11 @@ reason = "description file of one code task in a pool; not a stored record"
 anchor = "plan2:D-80"
 
 [[not_a_format_added]]
+name = "rsia.development_step_control_id.v1"
+reason = "digest input of the step control record id (rsia.development_step_control.v1); not a stored record"
+anchor = "plan2:D-123"
+
+[[not_a_format_added]]
 name = "rsia.funnel_registration.v1"
 reason = "registration file committed to the repository; not a stored record"
 anchor = "plan2:P2-1"
@@ -464,6 +469,11 @@ name = "rsia.host_capability_surface.v1"
 reason = "the digest input of the host capability surface projection; never stored"
 anchor = "plan2:AM-41"
 
+[[not_a_format_added]]
+name = "rsia.identities.v1"
+reason = "local startup identity configuration file read by rsia serve; never stored in SQLite"
+anchor = "plan2:AM-22"
+
 [[format]]
 schema = "rsia.release_candidate.v3"
 kind = "artifact"
@@ -508,6 +518,16 @@ capacity = "management_job_records"
 counted_as = "rsia.management_job.v2"
 cleanup = "keep_metadata"
 occurrence_time = ""
+[format.named_only]
+reason = "the record type and its checks exist; nothing writes or reads it yet"
+anchor = "plan2:D-123"
+pattern = 'rsia\.development_step_control\.v1|\bSTEP_CONTROL_SCHEMA\b|\bDevelopmentStepControlV1\b'
+[format.named_only.sites]
+"crates/evo-engine/src/step_control.rs::build" = 1
+"crates/evo-engine/src/step_control.rs::const STEP_CONTROL_SCHEMA" = 1
+"crates/evo-engine/src/step_control.rs::impl DevelopmentStepControlV1" = 1
+"crates/evo-engine/src/step_control.rs::struct DevelopmentStepControlV1" = 1
+"crates/evo-engine/src/step_control.rs::validate" = 1
 
 [[format]]
 schema = "rsia.model_projection_control.v1"
@@ -525,18 +545,7 @@ class = "stored"
 capacity = "external_services"
 counted_as = "rsia.registered_external_provider.v3"
 cleanup = "keep_metadata"
-occurrence_time = ""
-[format.named_only]
-reason = "the record type and its checks exist; nothing writes it and the host reader refuses it"
-anchor = "plan2:D-113"
-pattern = 'rsia\.registered_formal_host\.v3|\bHOST_SCHEMA_V3\b|\bRegisteredFormalHostV3\b'
-[format.named_only.sites]
-"crates/evo-engine/src/formal_authority.rs::const HOST_SCHEMA_V3" = 1
-"crates/evo-engine/src/formal_authority.rs::impl RegisteredFormalHostV3" = 1
-"crates/evo-engine/src/formal_authority.rs::recompute_id" = 1
-"crates/evo-engine/src/formal_authority.rs::struct RegisteredFormalHostV3" = 1
-"crates/evo-engine/src/formal_authority.rs::validate_content" = 1
-"crates/evo-engine/src/formal_authority.rs::validate_serving_host" = 1
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.host_certification.v1"
@@ -635,7 +644,7 @@ class = "stored"
 capacity = "external_services"
 counted_as = "rsia.registered_external_provider.v3"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.instance_kind.v1"
@@ -858,26 +867,24 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::authenticate_current_control_registration" = 2
 "crates/evo-engine/src/formal_authority.rs::bind_control_principals" = 1
 "crates/evo-engine/src/formal_authority.rs::bind_release_principal" = 1
-"crates/evo-engine/src/formal_authority.rs::bootstrap_complete" = 10
+"crates/evo-engine/src/formal_authority.rs::bootstrap_complete" = 21
+"crates/evo-engine/src/formal_authority.rs::build_independent_grade_capture" = 29
 "crates/evo-engine/src/formal_authority.rs::capture_episode_cost" = 2
-"crates/evo-engine/src/formal_authority.rs::capture_independent_grade" = 12
-"crates/evo-engine/src/formal_authority.rs::check_provider_source_scope" = 5
-"crates/evo-engine/src/formal_authority.rs::complete_authority_material_in_session" = 5
+"crates/evo-engine/src/formal_authority.rs::check_provider_source_scope" = 7
+"crates/evo-engine/src/formal_authority.rs::complete_authority_material_in_session" = 6
 "crates/evo-engine/src/formal_authority.rs::credential_binding_digest_v2" = 1
 "crates/evo-engine/src/formal_authority.rs::execute" = 5
 "crates/evo-engine/src/formal_authority.rs::from_original" = 6
-"crates/evo-engine/src/formal_authority.rs::issue_complete_authority_in_session" = 2
-"crates/evo-engine/src/formal_authority.rs::new" = 2
-"crates/evo-engine/src/formal_authority.rs::persist_principal_action" = 2
-"crates/evo-engine/src/formal_authority.rs::preflight_current_candidate_principal" = 3
+"crates/evo-engine/src/formal_authority.rs::new" = 3
+"crates/evo-engine/src/formal_authority.rs::persist_principal_action" = 3
+"crates/evo-engine/src/formal_authority.rs::preflight_current_candidate_principal" = 9
 "crates/evo-engine/src/formal_authority.rs::principal" = 1
 "crates/evo-engine/src/formal_authority.rs::principal_set" = 4
 "crates/evo-engine/src/formal_authority.rs::process_principal" = 4
 "crates/evo-engine/src/formal_authority.rs::record_episode_cost_in_session" = 2
-"crates/evo-engine/src/formal_authority.rs::record_grader_action" = 5
-"crates/evo-engine/src/formal_authority.rs::record_operator_action" = 5
-"crates/evo-engine/src/formal_authority.rs::require_principal_action" = 2
-"crates/evo-engine/src/formal_authority.rs::serve_owned" = 1
+"crates/evo-engine/src/formal_authority.rs::record_grader_action" = 13
+"crates/evo-engine/src/formal_authority.rs::record_operator_action" = 6
+"crates/evo-engine/src/formal_authority.rs::require_principal_action" = 1
 "crates/evo-engine/src/formal_authority.rs::shared_fields" = 6
 "crates/evo-engine/src/formal_authority.rs::struct IndependentGradeCapture" = 5
 "crates/evo-engine/src/formal_authority.rs::struct PrincipalSetObservation" = 4
@@ -892,6 +899,10 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::validate_optimizer_in_session" = 2
 "crates/evo-engine/src/formal_authority.rs::validate_pairing" = 3
 "crates/evo-engine/src/formal_authority.rs::validate_serving_host" = 1
+"crates/evo-engine/src/formal_authority.rs::validate_serving_socket_parent" = 1
+"crates/evo-engine/src/formal_authority.rs::validate_shape" = 1
+"crates/evo-engine/src/formal_authority.rs::verify_issue_authority_principal_and_pids" = 3
+"crates/evo-engine/src/formal_authority.rs::verify_per_target_grader_pid_independence" = 4
 
 # Code that lists which kinds of source can be revoked (plan2:D-90).
 [[inventory]]
@@ -993,6 +1004,10 @@ pattern = '''ResolvedBundleV3\b|AuthenticatedBundleRecordV3\b|BUNDLE_COMPILER_VE
 "crates/evo-storage/src/lifecycle.rs::cleanup_node_content" = 2
 "crates/evo-storage/src/lifecycle.rs::redacts_content" = 2
 "crates/evo-storage/src/lifecycle.rs::redact_candidate_bundle" = 2
+"crates/evo-storage/src/projection.rs::classify" = 1
+"crates/evo-storage/src/projection.rs::const CANDIDATE_V2" = 1
+"crates/evo-storage/src/projection.rs::parts" = 1
+"crates/evo-storage/src/projection.rs::top" = 1
 
 # Counts of registered names written into the catalog and its tests (plan2:D-90).
 [[inventory]]
