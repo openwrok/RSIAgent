@@ -41,7 +41,7 @@ DEFAULT_CANARY_PROBE_OUT_TOKENS = 2_000  # plan2:D-105, plan2:D-121
 DEFAULT_WALL_CLOCK_LIMIT_MS = 3_600_000  # plan2:RV-104 (provisional 60 min)
 DEFAULT_PILOT_INPUT_TOKEN_CAP = 3_000_000  # plan2:P0-6
 DEFAULT_PILOT_OUTPUT_TOKEN_CAP = 80_000  # plan2:P0-6
-MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB (initial value)
 MAX_RESPONSE_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB
 CLIENT_SOCKET_TIMEOUT_SECS = 30.0
 
@@ -1477,6 +1477,7 @@ class ArmMeteringState:
     sessions_ms: list[tuple[int, int]] = field(default_factory=list)
     active_session_start_ms: int | None = None
     escalations: list[dict[str, Any]] = field(default_factory=list)
+    gate_refusals: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -1509,6 +1510,55 @@ def _is_loopback_ip_literal(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _pre_forward_decision_classes() -> tuple[type, ...]:
+    """Return all loaded PreForwardDecision classes originating from this metering_proxy.py."""
+    target = Path(__file__).resolve()
+    classes: list[type] = [PreForwardDecision]
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == target:
+                cls = getattr(mod, "PreForwardDecision", None)
+                if isinstance(cls, type) and cls not in classes:
+                    classes.append(cls)
+        except OSError:
+            continue
+    return tuple(classes)
+
+
+def _guarded_dispatch_gate_classes() -> tuple[type, ...]:
+    """Return all loaded GuardedDispatchGate classes originating from sibling main_dispatch_verify.py."""
+    target = (Path(__file__).resolve().parent / "main_dispatch_verify.py").resolve()
+    classes: list[type] = []
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == target:
+                cls = getattr(mod, "GuardedDispatchGate", None)
+                if isinstance(cls, type) and cls not in classes:
+                    classes.append(cls)
+        except OSError:
+            continue
+    if not classes:
+        spec = importlib.util.spec_from_file_location("rsia_main_dispatch_verify", target)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            prev, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+            try:
+                sys.modules["rsia_main_dispatch_verify"] = mod
+                spec.loader.exec_module(mod)
+            finally:
+                sys.dont_write_bytecode = prev
+            cls = getattr(mod, "GuardedDispatchGate", None)
+            if isinstance(cls, type):
+                classes.append(cls)
+    return tuple(classes)
 
 
 def _parse_host_header(raw_host: str, *, default_port: int) -> tuple[str, int]:
@@ -1635,10 +1685,16 @@ class MeteringProxyServer:
         self._model_scheme, self._model_host, self._model_port, self._model_path = (
             _parse_http_url(config.model_endpoint)
         )
-        if self._model_scheme == "http" and not _is_loopback_ip_literal(self._model_host):
-            raise ValueError(
-                "plaintext http:// model_endpoint is forbidden for non-loopback hosts"
-            )
+        if not _is_loopback_ip_literal(self._model_host):
+            if self._model_scheme == "http":
+                raise ValueError(
+                    "plaintext http:// model_endpoint is forbidden for non-loopback hosts"
+                )
+            gate_classes = _guarded_dispatch_gate_classes()
+            if not gate_classes or not isinstance(config.dispatch_gate, gate_classes):
+                raise ValueError(
+                    "non-loopback model_endpoint requires dispatch_gate to be a GuardedDispatchGate"
+                )
         self._allow_hosts, self._allow_host_ports = _normalize_allowlist(
             config.network_allowlist
         )
@@ -1666,6 +1722,79 @@ class MeteringProxyServer:
     @property
     def bound_context(self) -> BoundDispatchContext:
         return self._bound_context
+
+    @property
+    def upstream_is_loopback(self) -> bool:
+        """Return True iff the configured model_endpoint host is a loopback IP literal."""
+        return _is_loopback_ip_literal(self._model_host)
+
+    def dispatch_stop_status(self, arm_run_id: str | None = None) -> dict[str, Any]:
+        """Read-only snapshot of ledger hard-stop state and per-arm dispatch-gate refusals.
+
+        Reads ledger stopped/stop_reason under the ledger lock (when backed by a
+        HardStopDispatchLedger or GuardedDispatchGate). gate_refusals includes ONLY
+        refusals produced by dispatch_gate.before_forward (disallowed decision,
+        raised exception, or invalid return type), never pre-gate proxy request checks.
+        """
+        target_id = self._resolve_arm_id_arg(arm_run_id)
+        gate = self.config.dispatch_gate
+        snap_fn = getattr(gate, "ledger_stop_snapshot", None)
+        if callable(snap_fn):
+            ledger_stopped, stop_reason = snap_fn()
+            ledger_stopped = bool(ledger_stopped)
+        else:
+            inner = getattr(gate, "_inner_gate", gate)
+            inner_lock = getattr(inner, "_lock", None)
+            if inner_lock is not None and hasattr(inner, "stopped"):
+                with inner_lock:
+                    ledger_stopped = bool(inner.stopped)
+                    stop_reason = getattr(inner, "stop_reason", None)
+            else:
+                ledger_stopped = bool(getattr(inner, "stopped", False))
+                stop_reason = getattr(inner, "stop_reason", None)
+        with self._lock:
+            state = self._get_or_create_arm_locked(target_id)
+            refusals = [
+                {
+                    "http_status": int(item["http_status"]),
+                    "reason": str(item["reason"]),
+                    "layers_hit": [int(x) for x in item["layers_hit"]],
+                }
+                for item in state.gate_refusals
+            ]
+        return {
+            "ledger_stopped": ledger_stopped,
+            "stop_reason": stop_reason,
+            "gate_refusals": refusals,
+        }
+
+    def recorded_arm_run_ids(self) -> frozenset[str]:
+        """Return all arm_run_id values recorded in the backing dispatch ledger (if any)."""
+        gate = self.config.dispatch_gate
+        rec_fn = getattr(gate, "recorded_arm_run_ids", None)
+        if callable(rec_fn):
+            return frozenset(rec_fn())
+        inner = getattr(gate, "_inner_gate", gate)
+        inner_lock = getattr(inner, "_lock", None)
+        if inner_lock is not None and hasattr(inner, "_rows"):
+            with inner_lock:
+                ids: set[str] = set()
+                for row in getattr(inner, "_rows", ()):
+                    val = row.get("arm_run_id") if isinstance(row, Mapping) else None
+                    if isinstance(val, str) and val:
+                        ids.add(val)
+                for row in getattr(inner, "_prior_external_rows", ()):
+                    val = row.get("arm_run_id") if isinstance(row, Mapping) else None
+                    if isinstance(val, str) and val:
+                        ids.add(val)
+                inflight = getattr(inner, "_inflight", None)
+                if isinstance(inflight, Mapping):
+                    for entry in inflight.values():
+                        val = getattr(entry, "arm_run_id", None)
+                        if isinstance(val, str) and val:
+                            ids.add(val)
+                return frozenset(ids)
+        return frozenset()
 
     def _resolve_arm_id_arg(self, arm_run_id: str | None) -> str:
         if arm_run_id is None:
@@ -1734,6 +1863,14 @@ class MeteringProxyServer:
                 sessions_ms=list(state.sessions_ms),
                 active_session_start_ms=state.active_session_start_ms,
                 escalations=list(state.escalations),
+                gate_refusals=[
+                    {
+                        "http_status": int(item["http_status"]),
+                        "reason": str(item["reason"]),
+                        "layers_hit": [int(x) for x in item["layers_hit"]],
+                    }
+                    for item in state.gate_refusals
+                ],
             )
 
     @property
@@ -2389,6 +2526,21 @@ class MeteringProxyServer:
                         close_conn=True,
                     )
                     return
+                if (
+                    declared_max_out is not None
+                    and declared_max_out > self.config.profile_max_output_tokens
+                ):
+                    self._write_json(
+                        handler,
+                        400,
+                        {
+                            "error": "declared_output_exceeds_profile",
+                            "declared_max_output_tokens": declared_max_out,
+                            "profile_max_output_tokens": self.config.profile_max_output_tokens,
+                        },
+                        close_conn=True,
+                    )
+                    return
                 reserve_u = compute_general_reserve(
                     self.config.prices,
                     len(raw_body),
@@ -2407,6 +2559,13 @@ class MeteringProxyServer:
                     arm.escalations.append(
                         {"reason": "dispatch_gate_error", "detail": str(exc)}
                     )
+                    arm.gate_refusals.append(
+                        {
+                            "http_status": 503,
+                            "reason": "dispatch_gate_error",
+                            "layers_hit": [],
+                        }
+                    )
                 self._write_json(
                     handler,
                     503,
@@ -2414,13 +2573,20 @@ class MeteringProxyServer:
                     close_conn=True,
                 )
                 return
-            if not isinstance(gate_decision, PreForwardDecision):
+            if not isinstance(gate_decision, _pre_forward_decision_classes()):
                 with self._lock:
                     arm = self._get_or_create_arm_locked(arm_run_id)
                     arm.escalations.append(
                         {
                             "reason": "dispatch_gate_invalid_decision",
                             "got_type": type(gate_decision).__name__,
+                        }
+                    )
+                    arm.gate_refusals.append(
+                        {
+                            "http_status": 503,
+                            "reason": "dispatch_gate_invalid_decision",
+                            "layers_hit": [],
                         }
                     )
                 self._write_json(
@@ -2431,18 +2597,27 @@ class MeteringProxyServer:
                 )
                 return
             if not gate_decision.allowed:
-                layers_hit = gate_decision.layers_hit
-                if 3 in layers_hit:
-                    with self._lock:
-                        arm = self._get_or_create_arm_locked(arm_run_id)
+                layers_hit = [int(x) for x in gate_decision.layers_hit]
+                reason = str(gate_decision.reason or "dispatch_refused")
+                http_status = int(gate_decision.http_status)
+                with self._lock:
+                    arm = self._get_or_create_arm_locked(arm_run_id)
+                    arm.gate_refusals.append(
+                        {
+                            "http_status": http_status,
+                            "reason": reason,
+                            "layers_hit": list(layers_hit),
+                        }
+                    )
+                    if 3 in layers_hit:
                         if arm.truncation_reason == "none":
                             arm.truncation_reason = "truncated_cost_cap"
                             arm.y_forced = 0
                 self._write_json(
                     handler,
-                    gate_decision.http_status,
+                    http_status,
                     {
-                        "error": gate_decision.reason or "dispatch_refused",
+                        "error": reason,
                         "layers_hit": list(layers_hit),
                     },
                 )
