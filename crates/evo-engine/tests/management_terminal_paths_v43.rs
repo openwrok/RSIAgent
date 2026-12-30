@@ -56,8 +56,11 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     (
         "dispatch.rs",
         "run_optimization_management",
-        2,
-        AfterClosing("worker outcome, persisted only by finish_observed_worker"),
+        3,
+        AfterClosing(
+            "worker outcome, persisted only by finish_observed_worker; a route that cannot be \
+             built ends here",
+        ),
     ),
     (
         "dispatch.rs",
@@ -314,6 +317,14 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
         "recover_export_complete",
         2,
         Unrelated("export.complete only"),
+    ),
+    (
+        "dispatch.rs",
+        "route_of_another_build",
+        1,
+        AfterClosing(
+            "the outcome of a restarted step, handed to finish_observed_worker ahead of the closing",
+        ),
     ),
     (
         "dispatch.rs",
