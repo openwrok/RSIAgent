@@ -1452,6 +1452,83 @@ time.sleep(60)
                         )
                         self.assertEqual(raw.returncode, 1)
 
+    def test_timeout_error_is_not_infrastructure_isolation_error(self) -> None:
+        import json as _json
+
+        # BwrapTimeoutError represents wall-clock truncation after command launch (y=0),
+        # never an infrastructure failure (must NOT inherit from BwrapIsolationError).
+        self.assertTrue(issubclass(self.bi.BwrapTimeoutError, Exception))
+        self.assertFalse(issubclass(self.bi.BwrapTimeoutError, self.bi.BwrapIsolationError))
+        self.assertFalse(issubclass(self.bi.BwrapTimeoutError, self.bi.BwrapCleanupError))
+        self.assertTrue(issubclass(self.bi.BwrapCleanupError, self.bi.BwrapIsolationError))
+
+        class _TimedOutSup:
+            pid = 99998
+            returncode = 0
+
+            def __enter__(self) -> _TimedOutSup:
+                return self
+
+            def __exit__(self, *_a: Any) -> None:
+                return None
+
+            def communicate(self, input: bytes, timeout: float | None = None) -> tuple[bytes, None]:
+                return (
+                    _json.dumps(
+                        {
+                            "timed_out": True,
+                            "returncode": -1,
+                            "duration_ms": 1200,
+                            "cleanup_confirmed": True,
+                            "bridge_started": True,
+                        }
+                    ).encode("utf-8")
+                    + b"\n",
+                    None,
+                )
+
+        with (
+            mock.patch.object(self.bi.sys, "platform", "linux"),
+            mock.patch.object(self.bi.os, "getuid", return_value=1000),
+            mock.patch.object(self.bi.os, "geteuid", return_value=1000),
+            mock.patch.object(self.bi, "key_filter", return_value=self.bi.key_filter("x86_64")),
+            mock.patch.object(self.bi.subprocess, "Popen", return_value=_TimedOutSup()),
+        ):
+            caught_isolation = False
+            caught_timeout = False
+            try:
+                self.bi.run_raw_bwrap_supervised(
+                    ["/usr/bin/bwrap", "--", "/usr/bin/python3", "-c", "pass"],
+                    timeout_secs=1.0,
+                    require_bridge_status=True,
+                )
+            except self.bi.BwrapIsolationError:
+                caught_isolation = True
+            except self.bi.BwrapTimeoutError as exc:
+                caught_timeout = True
+                self.assertNotIsInstance(exc, self.bi.BwrapIsolationError)
+            self.assertFalse(caught_isolation, "timeout must not be caught by BwrapIsolationError")
+            self.assertTrue(caught_timeout, "timeout must raise BwrapTimeoutError")
+
+        # Host startup self-check timing out is still a host infrastructure failure.
+        with (
+            mock.patch.object(self.bi.sys, "platform", "linux"),
+            mock.patch.object(self.bi.os, "getuid", return_value=1000),
+            mock.patch.object(self.bi.os, "geteuid", return_value=1000),
+            mock.patch.object(
+                self.bi,
+                "validate_bwrap_binary",
+                return_value=(Path("/usr/bin/bwrap"), "bubblewrap 0.9.0", "a" * 64),
+            ),
+            mock.patch.object(
+                self.bi,
+                "run_raw_bwrap_supervised",
+                side_effect=self.bi.BwrapTimeoutError("self-check timed out"),
+            ),
+        ):
+            with self.assertRaisesRegex(self.bi.BwrapIsolationError, "timed out"):
+                self.bi.self_check_bwrap(Path("/usr/bin/bwrap"))
+
 
 if __name__ == "__main__":
     unittest.main()

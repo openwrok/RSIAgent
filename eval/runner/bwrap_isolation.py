@@ -25,7 +25,8 @@ for evaluation arm runs without root privileges:
     raises ``BwrapCleanupError`` so the runner halts subsequent arm runs.
 
 Python 3.12 standard library only. Covers plan2:P0-5, plan2:D-44, plan2:D-80,
-plan2:D-85, plan2:D-96, plan2:D-121, plan2:RV-101, and plan2:LC-02a.
+plan2:D-85, plan2:D-96, plan2:D-116, plan2:D-121, plan2:RV-101, plan2:RV-104,
+and plan2:LC-02a.
 """
 
 from __future__ import annotations
@@ -707,8 +708,13 @@ class BwrapIsolationError(Exception):
     """Raised whenever bwrap isolation cannot be established or verified (fail-closed)."""
 
 
-class BwrapTimeoutError(BwrapIsolationError):
-    """Raised when a sandboxed command exceeds timeout_secs."""
+class BwrapTimeoutError(Exception):
+    """Raised when a sandboxed command exceeds timeout_secs.
+
+    Wall-clock truncation (truncated_wall_clock, y = 0 per plan2:D-116 and
+    plan2:RV-104), NOT an infrastructure failure; intentionally does not
+    inherit from BwrapIsolationError.
+    """
 
 
 class BwrapCleanupError(BwrapIsolationError):
@@ -1248,8 +1254,9 @@ def run_raw_bwrap_supervised(
       - When ``require_bridge_status=True``, startup failures (bwrap or bridge
         failing before the target command execs) raise ``BwrapIsolationError``
         rather than returning ``returncode=1``.
-      - Unconfirmed teardown raises ``BwrapCleanupError``; timeout raises
-        ``BwrapTimeoutError``.
+      - Unconfirmed teardown raises ``BwrapCleanupError`` (infrastructure
+        failure); timeout after command launch raises ``BwrapTimeoutError``
+        (wall-clock truncation, not ``BwrapIsolationError``).
     """
     _require_linux()
     _require_non_root()
@@ -1369,6 +1376,8 @@ def self_check_bwrap(bwrap_path: Path = DEFAULT_BWRAP_PATH) -> BwrapEnvironmentR
         res = run_raw_bwrap_supervised(argv, timeout_secs=15.0)
     except BwrapIsolationError:
         raise
+    except BwrapTimeoutError as exc:
+        raise BwrapIsolationError(f"bwrap self-check timed out: {exc}") from exc
     except OSError as exc:
         raise BwrapIsolationError(f"bwrap self-check execution failed: {exc}") from exc
 
