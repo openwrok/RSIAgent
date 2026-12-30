@@ -1017,32 +1017,11 @@ async fn candidate_views_zero_leak_on_revocation_and_conflict_on_tamper_or_missi
         .unwrap();
     }
 
-    // Seed view_candidate_index rows for cand-revoked and cand-live (both still pending).
+    // stage_current_bundle live-projects all four staged candidates into view_candidate_index
+    // as pending (`plan2:A1-16`, `plan2:D-82`). Open a read-write pool for tamper checks below.
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
         .await
         .unwrap();
-    for (seq, cid, bundle) in [
-        (1i64, &rev_cid, &rev_bundle),
-        (2i64, &live_cid, &live_bundle),
-    ] {
-        sqlx::query(
-            "INSERT INTO view_candidate_index
-             (namespace, seq, candidate_id, parent_digest, bundle_digest, edit_manifest_digest,
-              report_id, report_digest, profile_id, proposer_actor, state, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, 'proposer-1', 'pending', ?8)",
-        )
-        .bind(NS)
-        .bind(seq)
-        .bind(cid)
-        .bind(&bundle.parent_digest)
-        .bind(&bundle.digest)
-        .bind(d(&format!("em-{cid}")))
-        .bind(profile_id)
-        .bind(1_700_000_000_000 + seq * 1_000)
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
 
     // Revoke rev_src AND unrelated_src (before cleanup runs).
     let rev_job = LifecycleStore::begin_revoke(
@@ -1219,5 +1198,150 @@ async fn candidate_views_zero_leak_on_revocation_and_conflict_on_tamper_or_missi
     assert_eq!(live_entry, &json!({"id": live_cid, "state": "revoked"}));
 
     pool.close().await;
+    store.close().await;
+}
+
+#[tokio::test]
+async fn candidate_diff_requires_admin_witness_on_formal_parent_even_with_valid_empty_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("formal_parent_witness.sqlite3");
+    let store = Store::open(&db_path).await.unwrap();
+    let dispatcher =
+        ManagementDispatcher::new(store.clone(), vec![ctx("admin-1", Role::Admin)]).unwrap();
+
+    let admin = ctx("admin-1", Role::Admin);
+    let proposer = ctx("proposer-1", Role::Worker);
+    let profile_id = "profile-fp-witness";
+    let env_digest = system(profile_id).digest().unwrap();
+
+    let skill = SkillSnapshot {
+        content: "Witness-checked skill.\n".into(),
+        applicability: "Only when formal_parent is witnessed.".into(),
+        counterexample: String::new(),
+        required_capabilities: vec![],
+        dependencies: vec![],
+    };
+    let profile_stub = Profile {
+        id: profile_id.into(),
+        evolution_enabled: true,
+        parent_digest: d("unused"),
+        baseline_digest: d("unused"),
+    };
+    let bundle: ResolvedBundleV3 = trusted_compiler_inputs::bundle_content_current(
+        CompileParts {
+            profile: &profile_stub,
+            parent: &skill,
+            baseline: &SkillSnapshot::empty(),
+            parent_strategy: &Strategy::default(),
+            baseline_strategy: &Strategy::default(),
+            skill_patch: &SkillPatch::default(),
+            improver_patch: &ImproverPatch::default(),
+            caps: &HostCapabilities {
+                available: BTreeSet::new(),
+                granted: BTreeSet::new(),
+            },
+            revoked: &BTreeSet::new(),
+        },
+        NS,
+        &env_digest,
+    )
+    .unwrap();
+
+    let fixture = trusted_compiler_inputs::inputs(
+        NS,
+        profile_id,
+        SkillSnapshot::empty(),
+        Strategy::default(),
+        HostCapabilities {
+            available: BTreeSet::new(),
+            granted: BTreeSet::new(),
+        },
+        &env_digest,
+    );
+    let empty_root = fixture.root.clone();
+    let root_id = empty_root.id.clone();
+    assert_eq!(empty_root.digest().unwrap(), bundle.parent_digest);
+    let parent_sel = json!({
+        "id": bundle.parent_digest,
+        "schema_version": "rsia.formal_parent_selection.v1",
+        "authority": { "EmptyRoot": { "id": root_id } },
+    });
+    let cand_id = "cand-fp-witness-check";
+    let cand_record = CurrentReleaseCandidateRecord {
+        id: cand_id.into(),
+        schema_version: RELEASE_CANDIDATE_SCHEMA_V2.into(),
+        bundle: bundle.clone(),
+        bundle_digest: bundle.digest.clone(),
+        environment_digest: env_digest,
+        profile_id: profile_id.into(),
+        parent_digest: bundle.parent_digest.clone(),
+        proposer_actor: proposer.actor().into(),
+        sources: vec![],
+        revoke_watermark: 0,
+    };
+
+    let mut s = store.session().await.unwrap();
+    s.put(&admin, "artifact", &root_id, admin.actor(), &empty_root)
+        .await
+        .unwrap();
+    write_admin_witness(&mut s, &admin, "artifact", &root_id, &empty_root).await;
+    s.put(
+        &admin,
+        "formal_parent",
+        &bundle.parent_digest,
+        admin.actor(),
+        &parent_sel,
+    )
+    .await
+    .unwrap();
+    s.put(
+        &proposer,
+        "artifact",
+        cand_id,
+        proposer.actor(),
+        &cand_record,
+    )
+    .await
+    .unwrap();
+    s.commit().await.unwrap();
+
+    // Without formal_parent's own Admin witness, view.candidate.diff MUST fail with 409 Conflict.
+    let err = call_view(
+        &dispatcher,
+        NS,
+        "view.candidate.diff",
+        json!({"candidate_id": cand_id}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(_)),
+        "missing formal_parent witness must return Conflict: {err:?}"
+    );
+
+    // Adding ONLY the formal_parent Admin witness makes the exact same request succeed.
+    let mut s = store.session().await.unwrap();
+    write_admin_witness(
+        &mut s,
+        &admin,
+        "formal_parent",
+        &bundle.parent_digest,
+        &parent_sel,
+    )
+    .await;
+    s.commit().await.unwrap();
+
+    let ok = call_view(
+        &dispatcher,
+        NS,
+        "view.candidate.diff",
+        json!({"candidate_id": cand_id}),
+    )
+    .await
+    .unwrap();
+    assert_candidate_diff_schema(&ok);
+    assert_eq!(ok["candidate_id"], cand_id);
+    assert_eq!(ok["bundle_digest"], bundle.digest);
+
     store.close().await;
 }

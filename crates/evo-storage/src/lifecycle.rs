@@ -4369,7 +4369,10 @@ async fn cleanup_node_content(
             ) {
                 let digest = value["metadata"]["bundle_digest"].as_str();
                 Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
+                crate::projection::mark_candidate_revoked_in_tx(tx, ctx.namespace(), &node.id)
+                    .await?;
             }
+            crate::projection::mark_report_revoked_in_tx(tx, ctx.namespace(), &value).await?;
             return Ok(());
         }
         // Only complete native Host authorities qualify, bound to this closure node.
@@ -4515,6 +4518,12 @@ async fn cleanup_node_content(
         .await;
     }
     if preserve {
+        if node.kind == "artifact"
+            && schema == "rsia.typed_artifact_envelope.v1"
+            && record_kind == "formal_evaluation_v2"
+        {
+            crate::projection::mark_report_revoked_in_tx(tx, ctx.namespace(), &value).await?;
+        }
         insert_cleanup_event(
             tx,
             ctx.namespace(),
@@ -4558,6 +4567,7 @@ async fn cleanup_node_content(
     ) {
         let digest = value["bundle_digest"].as_str();
         Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
+        crate::projection::mark_candidate_revoked_in_tx(tx, ctx.namespace(), &node.id).await?;
     }
     Ok(())
 }
@@ -6628,6 +6638,7 @@ async fn redact_formal_judgment_derived(
     .execute(&mut **tx)
     .await
     .map_err(internal)?;
+    crate::projection::mark_report_revoked_in_tx(tx, ctx.namespace(), value).await?;
     insert_cleanup_event(
         tx,
         ctx.namespace(),

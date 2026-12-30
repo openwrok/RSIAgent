@@ -2004,6 +2004,12 @@ async fn write_release_content(
     session
         .put(ctx, "release", &release.id, ctx.actor(), release)
         .await?;
+    evo_storage::projection::sync_candidate_state_from_releases_in_session(
+        session,
+        ctx,
+        &release.candidate_id,
+    )
+    .await?;
     crate::formal_authority::write_content_witness(session, ctx, "release", &release.id, release)
         .await
 }
@@ -3880,6 +3886,7 @@ impl ReleaseStore {
         session
             .put(ctx, "artifact", &candidate.id, ctx.actor(), &candidate)
             .await?;
+        evo_storage::projection::project_candidate_in_session(session, ctx, &candidate.id).await?;
         for source in &candidate.sources {
             session
                 .put_edge(ctx, "artifact", &candidate.id, &source.kind, &source.id)

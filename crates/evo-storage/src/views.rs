@@ -812,7 +812,7 @@ impl ReadOnlyTx {
             explain_sql(
                 &mut self.tx,
                 FINDING_BUDGET_UNCERTAIN_SQL,
-                &[BindVal::Text("scope-000")],
+                &[BindVal::Text("scope-000"), BindVal::Text(&self.namespace)],
             )
             .await?,
         ));
@@ -2082,7 +2082,7 @@ const WEEK_MS: i128 = 7 * DAY_MS;
 
 const FINDING_BUDGET_SCOPES_SQL: &str = "SELECT billing_scope FROM root_budget_namespaces WHERE namespace = ?1 ORDER BY billing_scope ASC";
 const FINDING_BUDGET_ROOT_PK_SQL: &str = "SELECT billing_scope, root_budget_id, total_limit_micros, spent_micros, reserved_micros, stopped, created_at FROM root_budgets WHERE billing_scope = ?1";
-const FINDING_BUDGET_UNCERTAIN_SQL: &str = "SELECT call_id, dispatched_at FROM root_budget_calls INDEXED BY root_budget_calls_active WHERE billing_scope = ?1 AND state = 'uncertain' LIMIT 64";
+const FINDING_BUDGET_UNCERTAIN_SQL: &str = "SELECT call_id, dispatched_at FROM root_budget_calls INDEXED BY root_budget_calls_active WHERE billing_scope = ?1 AND state = 'uncertain' AND namespace = ?2 LIMIT 64";
 const FINDING_CANDIDATE_STALE_SQL: &str = "SELECT candidate_id, created_at_ms FROM view_candidate_index WHERE namespace = ?1 AND state = 'pending' AND created_at_ms <= ?2 ORDER BY created_at_ms ASC, seq ASC LIMIT 64";
 const FINDING_RELEASES_PAGE_SQL: &str = "SELECT id, body FROM objects WHERE namespace = ?1 AND kind = 'release' ORDER BY id ASC LIMIT 1000";
 const FINDING_RELEASES_HAS_MORE_SQL: &str =
@@ -2327,6 +2327,7 @@ pub(crate) async fn collect_findings_inputs_in_tx(
         if budget_unreconciled.len() < FINDING_CANDIDATE_CAP {
             let calls = sqlx::query(FINDING_BUDGET_UNCERTAIN_SQL)
                 .bind(scope)
+                .bind(namespace)
                 .fetch_all(&mut **tx)
                 .await
                 .map_err(internal)?;
