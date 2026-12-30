@@ -116,6 +116,7 @@ PYTHON_PATHS = (
     'scripts/test_pool_digest.py',
     'scripts/test_restore_backup.py',
     'scripts/test_runner_contract.py',
+    'scripts/test_runner_resume_and_prod_entry.py',
     'scripts/test_runner_sandbox.py',
     'scripts/test_sampler_sha256_rank.py',
     'scripts/test_signflip_descriptive.py',
