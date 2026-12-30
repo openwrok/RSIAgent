@@ -323,6 +323,17 @@ async fn async_main(command: Command) -> Result<()> {
             let mounted_store = service.store().clone();
             let serving: Result<()> = async {
                 gate.admit()?;
+                // Backfill projection tables before recovering or binding the HTTP port
+                // (`plan2:A1-16`, `plan2:D-82`, `plan2:D-104`, `plan2:D-114`).
+                let backfill = evo_storage::projection::backfill_projections(service.store())
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                for line in backfill
+                    .log_lines()
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?
+                {
+                    eprintln!("{line}");
+                }
                 // The lock proves the previous process and its executions ended; only
                 // here, before anything dispatches, may its calls be closed as such.
                 // Formal task executions run in the Host process, so those still
