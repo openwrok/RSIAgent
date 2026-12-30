@@ -13773,7 +13773,7 @@ pub(crate) mod current_source_test_support {
     /// and every provider registered before the change has to be registered
     /// again.
     const SEND_SOURCE_DIGEST: &str =
-        "27a6838d592dd5b9dfa6a752e4f68ef045f86809971a43164dc78946e0c5d7e0";
+        "9dd90c02ef67b04fe80437404a92afe9e2b6b65482a1cac99c7753dae55e758f";
 
     /// The same record as a build with another transport digest writes it.
     fn with_transport_digest(
