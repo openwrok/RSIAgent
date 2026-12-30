@@ -2483,10 +2483,15 @@ async fn v3_new_namespaces_are_independently_verified_and_strictly_parsed() {
 
     // 1. Anchor mutations after restore: even though the receipt lists "ghost",
     //    StartupGate re-verifies "ghost" independently from the anchor.
-    let anchor_cases: [(&str, &str, &str); 5] = [
+    let anchor_cases: [(&str, &str, &str); 6] = [
         (
             "ghost-seq-1",
             "UPDATE revoke_watermark SET seq=1, digest='1111111111111111111111111111111111111111111111111111111111111111' WHERE namespace='ghost'",
+            "not at revocation level 0",
+        ),
+        (
+            "ghost-seq-0-nonzero-digest",
+            "UPDATE revoke_watermark SET seq=0, digest='1111111111111111111111111111111111111111111111111111111111111111' WHERE namespace='ghost'",
             "not at revocation level 0",
         ),
         (
@@ -2615,8 +2620,56 @@ async fn v2_restore_receipt_remains_strictly_parsed_and_enforces_v2_rules() {
     )
     .await;
 
+    // 2b. Valid v2 receipt also rejects a new anchor namespace that has objects
+    //     but NO revoke_watermark row (`actual_new` path in compare_facts).
+    let anchor_with_unwatermarked = fixture.independent_anchor("v2-ghost-unwatermarked");
+    sql(
+        &anchor_with_unwatermarked,
+        "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ghost-no-wm','run','r1','host','{\"id\":\"r1\"}')",
+    );
+    expect_quarantine(
+        &fixture.with_anchor(&anchor_with_unwatermarked),
+        &fixture.restored,
+        "trusted anchor advanced since restore (new namespace(s): ghost-no-wm)",
+    )
+    .await;
+
     // 3. Valid v2 receipt with matching anchor is admitted cleanly.
     let decision = fixture.with_anchor(&fixture.live).evaluate().await.unwrap();
     assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
     decision.admit().unwrap();
+}
+
+/// plan2:D-119 / plan2:LC-07: if a restored data directory holds a namespace
+/// without a watermark row and the trusted anchor later recorded a revocation
+/// (non-level-0 watermark) for that namespace, `StartupGate` must quarantine.
+#[tokio::test]
+async fn v3_unwatermarked_backup_namespace_revoked_later_is_quarantined() {
+    let fixture = Fixture::new().await;
+    // Place an ordinary (unprotected) run in an unwatermarked namespace in both
+    // the restored DB and the anchor so `actual_new` is empty and protected
+    // facts remain identical.
+    let insert_unwatermarked = "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('legacy-no-wm','run','r1','host','{\"id\":\"r1\"}')";
+    sql(&fixture.data, insert_unwatermarked);
+
+    for (label, wm_sql) in [
+        (
+            "revoked-seq-1",
+            "INSERT INTO revoke_watermark(namespace,seq,digest) VALUES('legacy-no-wm',1,'1111111111111111111111111111111111111111111111111111111111111111')",
+        ),
+        (
+            "seq-0-nonzero-digest",
+            "INSERT INTO revoke_watermark(namespace,seq,digest) VALUES('legacy-no-wm',0,'2222222222222222222222222222222222222222222222222222222222222222')",
+        ),
+    ] {
+        let anchor = fixture.independent_anchor(label);
+        sql(&anchor, insert_unwatermarked);
+        sql(&anchor, wm_sql);
+        expect_quarantine(
+            &fixture.with_anchor(&anchor),
+            &fixture.restored,
+            "namespace without a watermark in the backup was revoked later (namespace legacy-no-wm)",
+        )
+        .await;
+    }
 }

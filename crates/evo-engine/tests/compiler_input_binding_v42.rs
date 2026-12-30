@@ -417,3 +417,60 @@ async fn fresh_instance_first_compile_succeeds_at_level_zero_and_missing_waterma
     }
     store.close().await;
 }
+
+/// plan2:D-119: `resolve_current_compiler_inputs` (the v2/current compiler
+/// input path) also succeeds at level 0 and refuses when the `revoke_watermark`
+/// row is deleted even with `request.revoke_watermark == 0`.
+#[tokio::test]
+async fn current_compiler_inputs_succeed_at_level_zero_and_refuse_missing_watermark() {
+    use evo_engine::formal_authority::resolve_current_compiler_inputs;
+    use evo_storage::sqlx::Connection;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("fresh-current-compile.sqlite3");
+    let store = Store::open(&db_path).await.unwrap();
+    let worker = Context::new("n", "worker", Role::Worker).unwrap();
+    let f = fixture();
+    trusted_compiler_inputs::install(&store, &f).await.unwrap();
+
+    let mut req = request(&f);
+    req.expected_parent_strategy_digest = None;
+    assert_eq!(req.revoke_watermark, 0);
+
+    // Level-0 watermark row established by installation admits current resolution.
+    {
+        let mut session = store.session().await.unwrap();
+        let inputs = resolve_current_compiler_inputs(&mut session, &worker, &req)
+            .await
+            .unwrap();
+        assert_eq!(
+            inputs.binding().watermark,
+            Some((0, evo_storage::ZERO_WATERMARK_DIGEST.to_owned()))
+        );
+        session.commit().await.unwrap();
+    }
+
+    // Deleting the watermark row causes `resolve_current_compiler_inputs` to
+    // refuse even when `request.revoke_watermark == 0` (never defaulting to 0).
+    let url = format!("sqlite://{}", db_path.display());
+    let mut raw = evo_storage::sqlx::SqliteConnection::connect(&url)
+        .await
+        .unwrap();
+    evo_storage::sqlx::query("DELETE FROM revoke_watermark WHERE namespace = 'n'")
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    raw.close().await.unwrap();
+
+    {
+        let mut session = store.session().await.unwrap();
+        let Err(err) = resolve_current_compiler_inputs(&mut session, &worker, &req).await else {
+            panic!("resolve_current_compiler_inputs must fail when watermark is missing at 0");
+        };
+        assert!(
+            matches!(err, evo_core::Error::Conflict(ref msg) if msg.contains("missing source revoke watermark")),
+            "{err:?}"
+        );
+    }
+    store.close().await;
+}

@@ -3746,6 +3746,20 @@ pub const ZERO_WATERMARK_DIGEST: &str =
 /// absent (`plan2:D-119`, `plan2:A1-21`). Returns `true` if a row was inserted.
 /// Shared by write-path initialization and offline pre-upgrade backfill
 /// (`rsia upgrade-snapshot`).
+///
+/// # Caller preconditions
+///
+/// This helper performs only `INSERT OR IGNORE` and does **not** check prior
+/// revocation history. Before backfilling an existing namespace that already
+/// holds persisted state without a `revoke_watermark` row, the caller **must**
+/// verify that all three of the following are absent for that namespace
+/// (failing closed if any exist):
+///
+/// 1. Tombstone objects (`objects` rows with `kind = 'tombstone'`).
+/// 2. Cleanup-table rows (`revoke_cleanup_jobs`, `revoke_cleanup_frontier`,
+///    and `revoke_cleanup_events`).
+/// 3. Management/revocation jobs (`objects` rows with `kind = 'job'`, such as
+///    `source.revoke` or `cleanup.continue` jobs).
 pub async fn insert_level0_revoke_watermark(
     conn: &mut sqlx::SqliteConnection,
     namespace: &str,
@@ -3761,8 +3775,12 @@ pub async fn insert_level0_revoke_watermark(
 }
 
 /// Ensure `namespace` has a `revoke_watermark` row before a real write in the
-/// same transaction (`plan2:D-119`, `plan2:A1-21`).
+/// same write transaction (`plan2:D-119`, `plan2:A1-21`).
 ///
+/// - Refuses immediately (never silently returning `Ok(())` or auto-committing)
+///   if `conn` is not inside an active writable transaction (including outside
+///   any transaction, under `PRAGMA query_only = ON`, or on a read-only
+///   connection).
 /// - If a watermark row already exists: returns `Ok(())`.
 /// - If absent and `namespace` has no state in `objects`, `audit`, or
 ///   `root_budget_namespaces`: inserts the level-0 row via
@@ -3774,6 +3792,34 @@ pub async fn ensure_level0_revoke_watermark_for_write(
     conn: &mut sqlx::SqliteConnection,
     namespace: &str,
 ) -> Result<()> {
+    // Reject autocommit connections (must already be inside an active
+    // transaction; works for both `sqlx::Transaction` and raw `BEGIN`).
+    match sqlx::query("BEGIN").execute(&mut *conn).await {
+        Ok(_) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            return Err(Error::Conflict(
+                "level-0 revoke watermark write requires an active write transaction".into(),
+            ));
+        }
+        Err(error) if error.to_string().contains("within a transaction") => {}
+        Err(error) => return Err(internal(error)),
+    }
+    let query_only: i64 = sqlx::query_scalar("PRAGMA query_only")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(internal)?;
+    if query_only != 0 {
+        return Err(Error::Conflict(
+            "level-0 revoke watermark write requires a writable transaction".into(),
+        ));
+    }
+    // Verify write capability (and upgrade a deferred transaction) before any
+    // early-return `SELECT`, so read-only connections fail instead of silently
+    // succeeding when a watermark row already exists.
+    sqlx::query("UPDATE revoke_watermark SET seq = seq WHERE 0")
+        .execute(&mut *conn)
+        .await
+        .map_err(internal)?;
     let exists: Option<i64> =
         sqlx::query_scalar("SELECT 1 FROM revoke_watermark WHERE namespace=?")
             .bind(namespace)

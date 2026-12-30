@@ -2,7 +2,12 @@
 //! write refusal, and pre-migration zero-write gate (plan2:D-119, plan2:A1-21).
 
 use evo_core::{Context, Error, Role, hash};
-use evo_storage::budget::RootBudgetAuthorization;
+use evo_storage::budget::{
+    BudgetArtifact, BudgetCallReservation, BudgetStage, RootBudgetAuthorization,
+};
+use evo_storage::lifecycle::TypedObjectRef;
+use evo_storage::memory::banks::{CreateBankRequest, DataUse, InstanceKind};
+use evo_storage::typed_budget::{E16_BUDGET_REQUEST_SCHEMA, E16BudgetRequest};
 use evo_storage::{
     Store, ZERO_WATERMARK_DIGEST, ensure_level0_revoke_watermark_for_write,
     insert_level0_revoke_watermark,
@@ -294,16 +299,21 @@ async fn deleting_watermark_row_with_existing_state_refuses_write_without_auto_b
             "{state_kind}: audit must not auto-backfill"
         );
 
-        // Direct `ensure_level0_revoke_watermark_for_write` MUST also fail without inserting.
+        // Direct `ensure_level0_revoke_watermark_for_write` inside a write
+        // transaction MUST also fail without inserting.
         store.close().await;
         let mut conn = open_raw(&path, false).await;
-        let err = ensure_level0_revoke_watermark_for_write(&mut conn, &ns)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, Error::Conflict(ref msg) if msg.contains("missing source revoke watermark")),
-            "{state_kind}: {err:?}"
-        );
+        {
+            let mut tx = conn.begin().await.unwrap();
+            let err = ensure_level0_revoke_watermark_for_write(&mut tx, &ns)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Conflict(ref msg) if msg.contains("missing source revoke watermark")),
+                "{state_kind}: {err:?}"
+            );
+            tx.rollback().await.unwrap();
+        }
         let count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM revoke_watermark WHERE namespace=?")
                 .bind(&ns)
@@ -499,4 +509,383 @@ async fn fresh_phase2_database_with_empty_or_read_only_namespaces_is_not_falsely
         vec![("written".to_owned(), 0, ZERO_WATERMARK_DIGEST.to_owned())]
     );
     reopened3.close().await;
+}
+
+/// plan2:D-119 / plan2:A1-21: creating a memory bank alone (with no prior
+/// writes in the namespace) atomically initializes the level-0 revoke watermark
+/// row via `Session::audit` in the same transaction; deleting the watermark
+/// afterward refuses subsequent bank creation with zero bank rows added.
+#[tokio::test]
+async fn creating_a_memory_bank_alone_initializes_level_zero_watermark() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rsia.sqlite3");
+    let store = Store::open(&path).await.unwrap();
+    let admin = ctx("ns-bank", "admin", Role::Admin);
+    assert_eq!(watermark_of(&store, "ns-bank").await, None);
+
+    {
+        let mut session = store.session().await.unwrap();
+        let created = session
+            .create_memory_bank(
+                &admin,
+                InstanceKind::PersistentDev,
+                &CreateBankRequest {
+                    request_key: "bank-create-1".into(),
+                    repo_id: "repo-1".into(),
+                    bank_label: "main".into(),
+                    data_use: DataUse::Development,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!created.replayed);
+        session.commit().await.unwrap();
+    }
+    assert_eq!(
+        watermark_of(&store, "ns-bank").await,
+        Some((0, ZERO_WATERMARK_DIGEST.to_owned()))
+    );
+
+    // Deleting the watermark while the bank/audit state exists refuses a second
+    // bank creation and rolls back cleanly without inserting a bank or watermark.
+    delete_watermark(&path, "ns-bank").await;
+    {
+        let mut session = store.session().await.unwrap();
+        let err = session
+            .create_memory_bank(
+                &admin,
+                InstanceKind::PersistentDev,
+                &CreateBankRequest {
+                    request_key: "bank-create-2".into(),
+                    repo_id: "repo-2".into(),
+                    bank_label: "second".into(),
+                    data_use: DataUse::Development,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, evo_storage::memory::error::MemoryError::Store(Error::Conflict(ref msg)) if msg.contains("missing source revoke watermark")),
+            "{err:?}"
+        );
+        // Drop rolls back the transaction (including the INSERT INTO memory_banks).
+    }
+    assert_eq!(watermark_of(&store, "ns-bank").await, None);
+    store.close().await;
+    let mut raw = open_raw(&path, false).await;
+    let bank_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_banks WHERE namespace='ns-bank'")
+            .fetch_one(&mut raw)
+            .await
+            .unwrap();
+    assert_eq!(bank_count, 1);
+    raw.close().await.unwrap();
+}
+
+/// plan2:D-119: `ensure_level0_revoke_watermark_for_write` must refuse loudly
+/// (never silently succeeding or auto-committing) whenever `conn` is not inside
+/// an active writable transaction: outside any transaction, inside a
+/// `PRAGMA query_only = ON` transaction, or on a `read_only(true)` connection —
+/// even when the namespace already holds a watermark row.
+#[tokio::test]
+async fn ensure_level0_revoke_watermark_for_write_refuses_outside_write_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rsia.sqlite3");
+    let store = Store::open(&path).await.unwrap();
+    {
+        let mut session = store.session().await.unwrap();
+        let existing = ctx("ns-existing", "host", Role::Host);
+        session
+            .put(
+                &existing,
+                "run",
+                "r1",
+                existing.actor(),
+                &json!({"id":"r1"}),
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    store.close().await;
+
+    // 1. Autocommit connection (no active transaction): refuses for BOTH a
+    //    fresh namespace (without inserting) and an already-watermarked one.
+    let mut conn = open_raw(&path, false).await;
+    for ns in ["ns-fresh", "ns-existing"] {
+        let err = ensure_level0_revoke_watermark_for_write(&mut conn, ns)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Conflict(ref msg) if msg.contains("active write transaction")),
+            "autocommit {ns}: {err:?}"
+        );
+    }
+    let fresh_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM revoke_watermark WHERE namespace='ns-fresh'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(fresh_count, 0, "autocommit must not insert a watermark row");
+
+    // 2. Active transaction with `PRAGMA query_only = ON`: refuses both fresh
+    //    and already-watermarked namespaces.
+    sqlx::query("PRAGMA query_only = ON")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    {
+        let mut tx = conn.begin().await.unwrap();
+        for ns in ["ns-fresh", "ns-existing"] {
+            let err = ensure_level0_revoke_watermark_for_write(&mut tx, ns)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Conflict(ref msg) if msg.contains("writable transaction")),
+                "query_only {ns}: {err:?}"
+            );
+        }
+        tx.rollback().await.unwrap();
+    }
+    sqlx::query("PRAGMA query_only = OFF")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    // 3. Raw SQL `BEGIN IMMEDIATE` write transaction succeeds and participates
+    //    in rollback atomically.
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    ensure_level0_revoke_watermark_for_write(&mut conn, "ns-raw-tx")
+        .await
+        .unwrap();
+    sqlx::query("ROLLBACK").execute(&mut conn).await.unwrap();
+    let rolled_back: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM revoke_watermark WHERE namespace='ns-raw-tx'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(rolled_back, 0);
+    conn.close().await.unwrap();
+
+    // 4. `read_only(true)` connection inside `conn.begin()` refuses even when
+    //    the namespace already has a watermark row.
+    let mut ro = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(&path)
+            .read_only(true)
+            .foreign_keys(true),
+    )
+    .await
+    .unwrap();
+    let mut ro_tx = ro.begin().await.unwrap();
+    assert!(
+        ensure_level0_revoke_watermark_for_write(&mut ro_tx, "ns-existing")
+            .await
+            .is_err(),
+        "read-only connection must fail even if watermark row exists"
+    );
+    ro_tx.rollback().await.unwrap();
+    ro.close().await.unwrap();
+}
+
+/// plan2:D-119: direct object-inserting budget call reference writers
+/// (`budget.rs` legacy `rsia.budget_call_ref.v1` and `typed_budget.rs` E16
+/// `rsia.budget_call_e16_ref.v1`) must enforce `ensure_level0_revoke_watermark_for_write`
+/// inside their transaction so deleting the namespace watermark refuses both
+/// reservations atomically with zero objects or calls persisted.
+#[tokio::test]
+async fn budget_call_ref_and_e16_ref_writes_enforce_level_zero_watermark() {
+    // 1. Legacy `rsia.budget_call_ref.v1` writer (`budget.rs`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-ref.sqlite3");
+        let store = Store::open(&path).await.unwrap();
+        let admin = ctx("n", "admin", Role::Admin);
+        let host = ctx("n", "host", Role::Host);
+        store
+            .authorize_root_budget(
+                &admin,
+                &RootBudgetAuthorization {
+                    root_budget_id: "root-legacy".into(),
+                    billing_scope: "scope-legacy".into(),
+                    allowed_namespaces: vec!["n".into()],
+                    currency: "USD".into(),
+                    pricing_version: "pv1".into(),
+                    payment_subject: "owner".into(),
+                    authorization_receipt_digest: hash(b"auth-legacy"),
+                    per_call_cap_micros: 100,
+                    total_limit_micros: 1000,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &admin,
+                "run",
+                "R",
+                admin.actor(),
+                &json!({"id": "R", "schema_version": "test.root_run.v1"}),
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+        delete_watermark(&path, "n").await;
+        let input = BudgetArtifact::from_serializable(
+            "rsia.model_request.artifact.v1",
+            &json!({"request_id": "call-legacy", "source_closure": ["R"], "input": []}),
+        )
+        .unwrap();
+        let err = store
+            .reserve_budget_call_with_sources(
+                &host,
+                &BudgetCallReservation {
+                    billing_scope: "scope-legacy".into(),
+                    call_id: "call-legacy".into(),
+                    dispatch_group_id: "group-legacy".into(),
+                    stage: BudgetStage::Reflection,
+                    actual_input_digest: input.digest.clone(),
+                    request_artifact: Some(input),
+                    max_cost_micros: 20,
+                    lease_token: "lease-legacy".into(),
+                    lease_until: 1000,
+                    now: 2,
+                },
+                &["R".into()],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Conflict(ref msg) if msg.contains("missing source revoke watermark")),
+            "legacy budget_call_ref must refuse missing watermark: {err:?}"
+        );
+        store.close().await;
+        let mut raw = open_raw(&path, false).await;
+        let calls: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM root_budget_calls")
+            .fetch_one(&mut raw)
+            .await
+            .unwrap();
+        let refs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM objects WHERE namespace='n' AND kind='artifact' AND id LIKE 'budget-ref-%'",
+        )
+        .fetch_one(&mut raw)
+        .await
+        .unwrap();
+        assert_eq!((calls, refs), (0, 0));
+        raw.close().await.unwrap();
+    }
+
+    // 2. E16 `rsia.budget_call_e16_ref.v1` writer (`typed_budget.rs`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("e16-ref.sqlite3");
+        let store = Store::open(&path).await.unwrap();
+        let admin = ctx("n", "import-admin", Role::Admin);
+        let host = ctx("n", "host", Role::Host);
+        store
+            .authorize_root_budget(
+                &admin,
+                &RootBudgetAuthorization {
+                    root_budget_id: "root-e16".into(),
+                    billing_scope: "scope-e16".into(),
+                    allowed_namespaces: vec!["n".into()],
+                    currency: "USD".into(),
+                    pricing_version: "pv1".into(),
+                    payment_subject: "owner".into(),
+                    authorization_receipt_digest: hash(b"auth-e16"),
+                    per_call_cap_micros: 100,
+                    total_limit_micros: 1000,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let source_body = json!({
+            "schema_version": "rsia.e16.import_source.v1",
+            "id": "S",
+            "namespace": "n",
+            "owner_actor": "import-admin",
+            "request_key": "request-S",
+            "input_digest": hash(b"S"),
+            "created_at": 1,
+            "updated_at": 1,
+            "source_refs": [],
+            "revoke_watermark": 0,
+            "payload": {"status": "prepared", "raw_blob_digest": null}
+        });
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(&admin, "artifact", "S", admin.actor(), &source_body)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        let refs = store
+            .snapshot_e16_budget_sources(
+                &host,
+                &[TypedObjectRef {
+                    kind: "artifact".into(),
+                    id: "S".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        let input =
+            BudgetArtifact::from_serializable("test.input.v1", &json!({"content": "e16-request"}))
+                .unwrap();
+        let request = E16BudgetRequest {
+            schema_version: E16_BUDGET_REQUEST_SCHEMA.into(),
+            namespace: "n".into(),
+            billing_scope: "scope-e16".into(),
+            call_id: "call-e16".into(),
+            object_refs: refs,
+            input_artifact: input.clone(),
+        }
+        .artifact()
+        .unwrap();
+
+        delete_watermark(&path, "n").await;
+        let err = store
+            .reserve_e16_budget_call(
+                &host,
+                &BudgetCallReservation {
+                    billing_scope: "scope-e16".into(),
+                    call_id: "call-e16".into(),
+                    dispatch_group_id: "group-e16".into(),
+                    stage: BudgetStage::Reflection,
+                    actual_input_digest: input.digest,
+                    request_artifact: Some(request),
+                    max_cost_micros: 20,
+                    lease_token: "lease-e16".into(),
+                    lease_until: 1000,
+                    now: 2,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Conflict(ref msg) if msg.contains("missing source revoke watermark")),
+            "E16 budget_call_ref must refuse missing watermark: {err:?}"
+        );
+        store.close().await;
+        let mut raw = open_raw(&path, false).await;
+        let calls: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM root_budget_calls")
+            .fetch_one(&mut raw)
+            .await
+            .unwrap();
+        let refs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM objects WHERE namespace='n' AND kind='artifact' AND id LIKE 'e16-budget-ref-%'",
+        )
+        .fetch_one(&mut raw)
+        .await
+        .unwrap();
+        assert_eq!((calls, refs), (0, 0));
+        raw.close().await.unwrap();
+    }
 }
