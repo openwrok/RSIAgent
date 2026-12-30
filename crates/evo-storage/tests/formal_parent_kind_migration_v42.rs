@@ -248,6 +248,7 @@ async fn assert_object_schema_and_constraints(connection: &mut SqliteConnection)
     assert_eq!(
         added.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(),
         [
+            "objects_capacity_archive",
             "objects_capacity_event",
             "objects_capacity_run",
             "objects_capacity_skill",
@@ -497,8 +498,8 @@ async fn historical_sqlx_ledger_upgrades_without_changing_rows_order_or_other_fa
         .cloned()
         .collect();
     assert_eq!(historical_indexes, before.object_indexes);
-    // 0009 adds exactly its six indexes on `objects`, and its new tables are empty.
-    assert_eq!(after.object_indexes.len(), historical_indexes.len() + 6);
+    // 0009 adds exactly its seven indexes on `objects`, and its new tables are empty.
+    assert_eq!(after.object_indexes.len(), historical_indexes.len() + 7);
     let memory_rows: Vec<_> = after
         .unrelated_rows
         .iter()
