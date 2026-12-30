@@ -970,7 +970,7 @@ async fn advisories_cover_external_services_event_skill_full_and_clock_without_b
         "profile_id": "p1", "active_release_id": "rel-1", "active_bundle_digest": "a".repeat(64), "epoch": 1
     })).await;
     fix.insert_object(&mut conn, "ns_a", "release", "rel-1", &json!({
-        "id": "rel-1", "schema_version": "rsia.persistent_release.v1", "profile_id": "p1", "state": "active"
+        "id": "rel-1", "schema_version": "rsia.persistent_release.v1", "candidate_id": "cand-1", "profile_id": "p1", "state": "active"
     })).await;
     fix.insert_object(
         &mut conn,
@@ -1000,7 +1000,7 @@ async fn advisories_cover_external_services_event_skill_full_and_clock_without_b
         "profile_id": "p2", "active_release_id": "rel-2", "active_bundle_digest": "c".repeat(64), "epoch": 1
     })).await;
     fix.insert_object(&mut conn, "ns_a", "release", "rel-2", &json!({
-        "id": "rel-2", "schema_version": "rsia.persistent_release.v1", "profile_id": "p2", "state": "active"
+        "id": "rel-2", "schema_version": "rsia.persistent_release.v1", "candidate_id": "cand-2", "profile_id": "p2", "state": "active"
     })).await;
     fix.insert_object(
         &mut conn,
@@ -1051,9 +1051,15 @@ async fn advisories_cover_external_services_event_skill_full_and_clock_without_b
     .await;
 
     // Skill cap reached (1,000 release candidates)
+    let skill_bundle_digest = "e".repeat(64);
     for i in 0..1000 {
-        sqlx::query("INSERT INTO objects(namespace, kind, id, owner, body) VALUES('ns_a', 'artifact', ?, 'admin', '{\"schema_version\":\"rsia.release_candidate.v2\"}')")
-            .bind(format!("rc-{i}"))
+        let rc_id = format!("rc-{i}");
+        let rc_body = format!(
+            "{{\"id\":\"{rc_id}\",\"schema_version\":\"rsia.release_candidate.v2\",\"bundle_digest\":\"{skill_bundle_digest}\"}}"
+        );
+        sqlx::query("INSERT INTO objects(namespace, kind, id, owner, body) VALUES('ns_a', 'artifact', ?, 'admin', ?)")
+            .bind(&rc_id)
+            .bind(&rc_body)
             .execute(&mut conn).await.unwrap();
     }
 
@@ -1769,6 +1775,691 @@ async fn mutation_guards_cover_audit_prev_actor_ts_failed_migration_admission_fi
             fs::metadata(&iso_wal).unwrap().modified().unwrap(),
             wal_mtime_before,
             "-wal mtime changed during read-only WAL scan"
+        );
+    }
+}
+
+#[tokio::test]
+async fn audit_and_admission_parse_errors_never_leak_payload_values() {
+    // 1. Audit payload parse errors across bad field type, bad role, and unknown extra field
+    //    must name the fixed reason + field without leaking any payload value.
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+
+        let bad_cases = [
+            (
+                "ns_audit_bad_ts",
+                json!({
+                    "actor": "service-admin",
+                    "role": "admin",
+                    "operation": "host.register",
+                    "entity": "e1",
+                    "timestamp": "CANARY_AUDIT_TS_98765",
+                }),
+                "timestamp",
+            ),
+            (
+                "ns_audit_bad_role",
+                json!({
+                    "actor": "service-admin",
+                    "role": "CANARY_AUDIT_ROLE_55555",
+                    "operation": "host.register",
+                    "entity": "e1",
+                    "timestamp": FIXED_TS_S,
+                }),
+                "role",
+            ),
+            (
+                "ns_audit_extra_key",
+                json!({
+                    "actor": "service-admin",
+                    "role": "admin",
+                    "operation": "host.register",
+                    "entity": "e1",
+                    "timestamp": FIXED_TS_S,
+                    "CANARY_EXTRA_KEY_43210": "CANARY_EXTRA_VAL_43210",
+                }),
+                "unexpected field",
+            ),
+        ];
+
+        for (idx, (ns, payload_val, _)) in bad_cases.iter().enumerate() {
+            let payload = serde_json::to_string(payload_val).unwrap();
+            let digest = hash(format!("\n{payload}").as_bytes());
+            sqlx::query(
+                "INSERT INTO audit(namespace, seq, payload, previous_hash, digest)
+                 VALUES(?, ?, ?, '', ?)",
+            )
+            .bind(ns)
+            .bind((idx + 1) as i64)
+            .bind(&payload)
+            .bind(&digest)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        for (ns, _, expected_field) in &bad_cases {
+            assert!(
+                report.hard_blockers.iter().any(|b| matches!(
+                    b,
+                    UpgradeHardBlocker::MissingWatermarkAuditChainInvalid { namespace, detail }
+                    if namespace == ns && detail.contains(expected_field)
+                )),
+                "expected audit invalid detail naming `{expected_field}` for {ns}: {report:?}"
+            );
+        }
+        let report_json = serde_json::to_string(&report).unwrap();
+        for canary in [
+            "CANARY_AUDIT_TS_98765",
+            "CANARY_AUDIT_ROLE_55555",
+            "CANARY_EXTRA_KEY_43210",
+            "CANARY_EXTRA_VAL_43210",
+        ] {
+            assert!(
+                !report_json.contains(canary),
+                "audit payload canary `{canary}` leaked into report: {report_json}"
+            );
+        }
+    }
+
+    // 2. restore.admission.json invalid shape / invalid JSON must not leak values into detail.
+    for (label, admission_bytes, expected_substr, canary) in [
+        (
+            "bad_shape_type",
+            serde_json::to_vec(&json!({
+                "schema_version": "rsia.restore_admission.v1",
+                "receipt_sha256": "0".repeat(64),
+                "anchor_path_local_only": "/tmp/anchor.sqlite3",
+                "verified_facts_digest": "0".repeat(64),
+                "namespaces": [],
+                "admitted_at": "CANARY_ADMISSION_VAL_11111",
+                "scope": "local_only_not_for_export",
+            }))
+            .unwrap(),
+            "admitted_at",
+            "CANARY_ADMISSION_VAL_11111",
+        ),
+        (
+            "bad_json_syntax",
+            br#"{"schema_version":"CANARY_ADMISSION_JSON_22222","bad":"#.to_vec(),
+            "strict JSON",
+            "CANARY_ADMISSION_JSON_22222",
+        ),
+    ] {
+        let fix = Phase1Fixture::new().await;
+        let receipt = br#"{"schema_version":"rsia.restore_receipt.v2"}"#;
+        let receipt_path = fix.path().join("restore.json");
+        fs::write(&receipt_path, receipt).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let adm_path = fix.path().join("restore.admission.json");
+        fs::write(&adm_path, &admission_bytes).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&adm_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::RestoreNotAdmitted { detail }
+                if detail.contains(expected_substr)
+            )),
+            "case={label} report={report:?}"
+        );
+        let report_json = serde_json::to_string(&report).unwrap();
+        assert!(
+            !report_json.contains(canary),
+            "case={label} leaked canary `{canary}`: {report_json}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_error_branches_idempotency_bad_json_and_negative_rowid_first_page() {
+    // 1. Budget state decode failure (invalid UTF-8 state column in root_budget_calls).
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_watermark(&mut conn, "ns_b", 0, &"0".repeat(64))
+            .await;
+        fix.insert_budget_root(&mut conn, "scope-bad-state", "ns_b")
+            .await;
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO root_budget_calls(
+                billing_scope, call_id, dispatch_group_id, namespace, stage,
+                actual_input_digest, reserved_micros, state, lease_token, lease_epoch,
+                lease_until, execution_closed, created_at
+             ) VALUES('scope-bad-state', 'c-bad-state', 'dg-1', 'ns_b', 'eval',
+                      ?, 100, CAST(X'ff' AS TEXT), 'lt', 1, 1, 0, ?)",
+        )
+        .bind("a".repeat(64))
+        .bind(FIXED_TS_S)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::ScanReadFailed { check, table, detail, .. }
+                if check == "open_budget_executions"
+                    && table == "root_budget_calls"
+                    && detail.contains("state")
+            )),
+            "budget state decode error must hard-block: {report:?}"
+        );
+    }
+
+    // 2. Budget query failure (root_budget_calls missing execution_closed column).
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        sqlx::query("DROP TABLE root_budget_calls")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE root_budget_calls(billing_scope TEXT, call_id TEXT)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::ScanReadFailed { check, table, .. }
+                if check == "open_budget_executions" && table == "root_budget_calls"
+            )),
+            "budget query failure must hard-block: {report:?}"
+        );
+    }
+
+    // 3. active_namespaces read failure must emit ScanReadFailed and suppress level-0 watermark.
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_object(
+            &mut conn,
+            "ns_clean",
+            "artifact",
+            "a1",
+            &json!({"id": "a1"}),
+        )
+        .await;
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO root_budget_namespaces(billing_scope, namespace)
+             VALUES('s1', CAST(X'ff' AS TEXT))",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::ScanReadFailed { check, table, .. }
+                if check == "active_namespaces" && table == "root_budget_namespaces"
+            )),
+            "active_namespaces read failure must hard-block: {report:?}"
+        );
+        assert!(
+            report.namespaces_needing_level0_watermark.is_empty(),
+            "level-0 watermark list must stay empty when active_namespaces read fails: {report:?}"
+        );
+    }
+
+    // 4. revoke_watermark table read failure must emit ScanReadFailed and suppress level-0 watermark.
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_object(
+            &mut conn,
+            "ns_clean",
+            "artifact",
+            "a1",
+            &json!({"id": "a1"}),
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO revoke_watermark(namespace, seq, digest)
+             VALUES(CAST(X'ff' AS TEXT), 0, ?)",
+        )
+        .bind("0".repeat(64))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::ScanReadFailed { check, table, .. }
+                if check == "existing_watermarks" && table == "revoke_watermark"
+            )),
+            "revoke_watermark read failure must hard-block: {report:?}"
+        );
+        assert!(
+            report.namespaces_needing_level0_watermark.is_empty(),
+            "level-0 watermark list must stay empty when revoke_watermark read fails: {report:?}"
+        );
+    }
+
+    // 5. Audit row read failures (query error + column decode error) must hard-block and suppress level-0.
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_object(
+            &mut conn,
+            "ns_audit_qerr",
+            "artifact",
+            "a1",
+            &json!({"id": "a1"}),
+        )
+        .await;
+        sqlx::query("DROP TABLE audit")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE audit(seq INTEGER PRIMARY KEY, namespace TEXT)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::MissingWatermarkAuditChainInvalid { namespace, detail }
+                if namespace == "ns_audit_qerr" && detail.contains("cannot read audit rows")
+            )),
+            "audit query read failure must hard-block: {report:?}"
+        );
+        assert!(
+            !report
+                .namespaces_needing_level0_watermark
+                .iter()
+                .any(|ns| ns == "ns_audit_qerr"),
+            "{report:?}"
+        );
+    }
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        let payload = serde_json::to_string(&json!({
+            "actor": "service-admin",
+            "role": "admin",
+            "operation": "host.register",
+            "entity": "e1",
+            "timestamp": FIXED_TS_S,
+        }))
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO audit(namespace, seq, payload, previous_hash, digest)
+             VALUES('ns_audit_col', 1, ?, CAST(X'ff' AS TEXT), ?)",
+        )
+        .bind(&payload)
+        .bind("0".repeat(64))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::MissingWatermarkAuditChainInvalid { namespace, detail }
+                if namespace == "ns_audit_col" && detail.contains("previous_hash")
+            )),
+            "audit column decode error must hard-block: {report:?}"
+        );
+        assert!(
+            !report
+                .namespaces_needing_level0_watermark
+                .iter()
+                .any(|ns| ns == "ns_audit_col"),
+            "{report:?}"
+        );
+    }
+
+    // 6. service_run check read failure (dependencies table missing src_kind column).
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_watermark(&mut conn, "ns_sr", 0, &"0".repeat(64))
+            .await;
+        fix.insert_object(
+            &mut conn,
+            "ns_sr",
+            "run",
+            "coll-sr",
+            &valid_trusted_run_body("coll-sr"),
+        )
+        .await;
+        fix.insert_object(
+            &mut conn,
+            "ns_sr",
+            "artifact",
+            "coll-sr",
+            &valid_service_run_body("coll-sr", "snap-1"),
+        )
+        .await;
+        sqlx::query("DROP TABLE dependencies")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE dependencies(namespace TEXT)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::ScanReadFailed { check, table, .. }
+                if check == "run_service_run_collisions.service_run" && table == "objects"
+            )),
+            "service_run query failure must hard-block: {report:?}"
+        );
+    }
+
+    // 7. idempotency read failure (unknown namespace & query failure) must prevent
+    //    ANY namespace from being offered for level-0 watermark backfill.
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_object(
+            &mut conn,
+            "ns_clean_1",
+            "artifact",
+            "a1",
+            &json!({"id": "a1"}),
+        )
+        .await;
+        fix.insert_object(
+            &mut conn,
+            "ns_clean_2",
+            "artifact",
+            "a2",
+            &json!({"id": "a2"}),
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO idempotency(namespace, actor, operation, request_key, payload_hash, subject_id, response, redacted)
+             VALUES(CAST(X'ff' AS TEXT), 'admin', 'op', 'rk1', ?, 's1', '{\"ok\":1}', 0)",
+        )
+        .bind("a".repeat(64))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::ScanReadFailed { check, table, .. }
+                if check == "null_watermark_idempotency" && table == "idempotency"
+            )),
+            "idempotency unknown-ns read failure must hard-block: {report:?}"
+        );
+        assert!(
+            report.namespaces_needing_level0_watermark.is_empty(),
+            "level-0 backfill must be suppressed after idempotency read failure: {report:?}"
+        );
+    }
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_object(
+            &mut conn,
+            "ns_clean_q",
+            "artifact",
+            "a1",
+            &json!({"id": "a1"}),
+        )
+        .await;
+        sqlx::query("DROP TABLE idempotency")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE idempotency(namespace TEXT)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::ScanReadFailed { check, table, .. }
+                if check == "null_watermark_idempotency" && table == "idempotency"
+            )),
+            "idempotency query failure must hard-block: {report:?}"
+        );
+        assert!(
+            report.namespaces_needing_level0_watermark.is_empty(),
+            "level-0 backfill must be suppressed after idempotency query failure: {report:?}"
+        );
+    }
+
+    // 8. idempotency bad JSON (duplicate keys) must hard-block and suppress level-0 watermark.
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_object(
+            &mut conn,
+            "ns_bad_idem_json",
+            "artifact",
+            "a1",
+            &json!({"id": "a1"}),
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO idempotency(namespace, actor, operation, request_key, payload_hash, subject_id, response, redacted)
+             VALUES('ns_bad_idem_json', 'admin', 'op', 'rk-dup', ?, 's1', '{\"k\":1,\"k\":2}', 0)",
+        )
+        .bind("a".repeat(64))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::UnparseableObjectRecord { check, namespace, kind, .. }
+                if check == "null_watermark_idempotency"
+                    && namespace == "ns_bad_idem_json"
+                    && kind == "idempotency"
+            )),
+            "duplicate-key idempotency response must hard-block: {report:?}"
+        );
+        assert!(
+            !report
+                .namespaces_needing_level0_watermark
+                .iter()
+                .any(|ns| ns == "ns_bad_idem_json"),
+            "ns_bad_idem_json must not receive level-0 watermark: {report:?}"
+        );
+    }
+
+    // 9. Negative rowid rows in ALL four rowid-paginated first-page queries
+    //    (objects, idempotency, root_budget_calls, run-collision join) so adding
+    //    `rowid >= 0` or starting cursor at 0 turns RED immediately.
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_watermark(&mut conn, "ns_neg", 0, &"0".repeat(64))
+            .await;
+
+        // objects negative rowid: non-terminal management job + positive benign row
+        sqlx::query(
+            "INSERT INTO objects(rowid, namespace, kind, id, owner, body)
+             VALUES(-10, 'ns_neg', 'job', 'j-neg-rowid', 'admin', ?)",
+        )
+        .bind(
+            serde_json::to_string(&valid_management_job(
+                "j-neg-rowid",
+                "meta.start",
+                "running",
+            ))
+            .unwrap(),
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO objects(rowid, namespace, kind, id, owner, body)
+             VALUES(5, 'ns_neg', 'artifact', 'benign-pos', 'admin', '{\"id\":\"benign-pos\"}')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        // run-collision join negative rowid on run + artifact
+        sqlx::query(
+            "INSERT INTO objects(rowid, namespace, kind, id, owner, body)
+             VALUES(-20, 'ns_neg', 'run', 'neg-coll-1', 'admin', ?)",
+        )
+        .bind(serde_json::to_string(&valid_trusted_run_body("neg-coll-1")).unwrap())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO objects(rowid, namespace, kind, id, owner, body)
+             VALUES(-19, 'ns_neg', 'artifact', 'neg-coll-1', 'admin', ?)",
+        )
+        .bind(serde_json::to_string(&valid_service_run_body("neg-coll-1", "snap-neg")).unwrap())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO objects(rowid, namespace, kind, id, owner, body)
+             VALUES(6, 'ns_neg', 'artifact', 'snap-neg', 'admin', '{\"id\":\"snap-neg\"}')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO dependencies(namespace, src_kind, src_id, dst_kind, dst_id)
+             VALUES('ns_neg', 'artifact', 'neg-coll-1', 'artifact', 'snap-neg')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        // idempotency negative rowid in missing-watermark namespace
+        sqlx::query(
+            "INSERT INTO objects(rowid, namespace, kind, id, owner, body)
+             VALUES(7, 'ns_neg_wm', 'artifact', 'ok-wm', 'admin', '{\"id\":\"ok-wm\"}')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO idempotency(rowid, namespace, actor, operation, request_key, payload_hash, subject_id, response, redacted)
+             VALUES(-10, 'ns_neg_wm', 'admin', 'op', 'rk-neg', ?, 's1', '{\"watermark\":null}', 0)",
+        )
+        .bind("a".repeat(64))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO idempotency(rowid, namespace, actor, operation, request_key, payload_hash, subject_id, response, redacted)
+             VALUES(5, 'ns_neg_wm', 'admin', 'op', 'rk-pos', ?, 's2', '{\"ok\":true}', 0)",
+        )
+        .bind("b".repeat(64))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        // root_budget_calls negative rowid open call + positive benign closed call
+        fix.insert_budget_root(&mut conn, "scope-neg", "ns_neg")
+            .await;
+        sqlx::query(
+            "INSERT INTO root_budget_calls(
+                rowid, billing_scope, call_id, dispatch_group_id, namespace, stage,
+                actual_input_digest, reserved_micros, state, lease_token, lease_epoch,
+                lease_until, dispatch_id, execution_closed, created_at
+             ) VALUES(-10, 'scope-neg', 'call-neg-rowid', 'dg-1', 'ns_neg', 'eval',
+                      ?, 100, 'dispatched', 'lt-1', 1, 1, 'disp-neg', 0, ?)",
+        )
+        .bind("a".repeat(64))
+        .bind(FIXED_TS_S)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO root_budget_calls(
+                rowid, billing_scope, call_id, dispatch_group_id, namespace, stage,
+                actual_input_digest, reserved_micros, state, lease_token, lease_epoch,
+                lease_until, execution_closed, created_at
+             ) VALUES(5, 'scope-neg', 'call-pos-closed', 'dg-1', 'ns_neg', 'eval',
+                      ?, 100, 'reserved', 'lt-2', 1, 1, 1, ?)",
+        )
+        .bind("b".repeat(64))
+        .bind(FIXED_TS_S)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::NonTerminalManagementJob { job_id, .. }
+                if job_id == "j-neg-rowid"
+            )),
+            "negative-rowid objects row must be scanned on page 1: {report:?}"
+        );
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::RunServiceRunIdCollision { id, .. }
+                if id == "neg-coll-1"
+            )),
+            "negative-rowid run-collision row must be scanned on page 1: {report:?}"
+        );
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::OpenBudgetExecution { call_id, .. }
+                if call_id == "call-neg-rowid"
+            )),
+            "negative-rowid root_budget_calls row must be scanned on page 1: {report:?}"
+        );
+        assert!(
+            report
+                .confirmation_list
+                .iter()
+                .any(|item| format!("{item:?}").contains("rk-neg")),
+            "negative-rowid idempotency row must be scanned on page 1: {report:?}"
         );
     }
 }

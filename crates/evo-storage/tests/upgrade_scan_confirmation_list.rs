@@ -1931,3 +1931,468 @@ async fn body_response_and_payload_scans_stream_without_fetch_all() {
         "{report:?}"
     );
 }
+
+#[tokio::test]
+async fn malformed_confirmation_family_rows_hard_block_while_unrelated_artifacts_skip() {
+    let fix = Phase1Fixture::new().await;
+    let mut conn = fix.open_rw().await;
+    fix.insert_watermark(&mut conn, "ns_a", 0, &"0".repeat(64))
+        .await;
+
+    // 1. Ticket family: missing id, unrecognized version (v9), unrecognized lifecycle,
+    //    unrecognized envelope record_kind, bare un-enveloped ticket schema.
+    let (id_t_noid, body_t_noid) = envelope(
+        "evaluation_ticket_v2",
+        "t-missing-id",
+        json!({
+            "schema_version": "rsia.evaluation_ticket.v4",
+            "lifecycle": "running",
+        }),
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id_t_noid, &body_t_noid)
+        .await;
+
+    let (id_t_v9, body_t_v9) = envelope(
+        "evaluation_ticket_v2",
+        "t-v9",
+        json!({
+            "schema_version": "rsia.evaluation_ticket.v9_SECRET_VER",
+            "id": "t-v9",
+            "lifecycle": "running",
+        }),
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id_t_v9, &body_t_v9)
+        .await;
+
+    let (id_t_lc, body_t_lc) = envelope(
+        "evaluation_ticket_v2",
+        "t-bad-lc",
+        json!({
+            "schema_version": "rsia.evaluation_ticket.v4",
+            "id": "t-bad-lc",
+            "lifecycle": "SECRET_BOGUS_LIFECYCLE",
+        }),
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id_t_lc, &body_t_lc)
+        .await;
+
+    let (id_t_rk, body_t_rk) = envelope(
+        "evaluation_ticket_v9",
+        "t-rk-v9",
+        json!({
+            "schema_version": "rsia.evaluation_ticket.v4",
+            "id": "t-rk-v9",
+            "lifecycle": "running",
+        }),
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id_t_rk, &body_t_rk)
+        .await;
+
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "t-bare-v9",
+        &json!({
+            "schema_version": "rsia.evaluation_ticket.v9",
+            "id": "t-bare-v9",
+            "lifecycle": "running",
+        }),
+    )
+    .await;
+
+    // 2. Formal report family: missing variant (V3 & legacy), bad variant type,
+    //    unrecognized payload schema_version (v9), missing record_kind on envelope.
+    let (id_r_novar, body_r_novar) = envelope(
+        "formal_evaluation_v2",
+        "rep-no-variant",
+        json!({
+            "schema_version": "rsia.formal_evaluation.v3",
+            "result": {
+                "ticket_id": "t-1",
+            },
+        }),
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id_r_novar, &body_r_novar)
+        .await;
+
+    let (id_r_legacy_novar, body_r_legacy_novar) = envelope(
+        "formal_evaluation_v2",
+        "rep-legacy-no-variant",
+        json!({
+            "ticket_id": "t-2",
+        }),
+    );
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        &id_r_legacy_novar,
+        &body_r_legacy_novar,
+    )
+    .await;
+
+    let (id_r_badvar, body_r_badvar) = envelope(
+        "formal_evaluation_v2",
+        "rep-bad-variant",
+        json!({
+            "schema_version": "rsia.formal_evaluation.v3",
+            "result": {
+                "ticket_id": "t-3",
+                "variant": "SECRET_BOGUS_VARIANT",
+            },
+        }),
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id_r_badvar, &body_r_badvar)
+        .await;
+
+    let (id_r_v9, body_r_v9) = envelope(
+        "formal_evaluation_v2",
+        "rep-v9",
+        json!({
+            "schema_version": "rsia.formal_evaluation.v9_SECRET_REP",
+            "result": {
+                "ticket_id": "t-4",
+                "variant": "complete_batch",
+            },
+        }),
+    );
+    fix.insert_object(&mut conn, "ns_a", "artifact", &id_r_v9, &body_r_v9)
+        .await;
+
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "env-missing-rk",
+        &json!({
+            "schema_version": "rsia.typed_artifact_envelope.v1",
+            "id": "env-missing-rk",
+            "payload": {},
+        }),
+    )
+    .await;
+
+    // 3. Release family: missing state, state=7, state=bogus, missing profile_id,
+    //    unrecognized schema_version (v9).
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "release",
+        "rel-no-state",
+        &json!({
+            "id": "rel-no-state",
+            "schema_version": "rsia.persistent_release.v1",
+            "candidate_id": "c1",
+            "profile_id": "p1",
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "release",
+        "rel-state-int",
+        &json!({
+            "id": "rel-state-int",
+            "schema_version": "rsia.persistent_release.v1",
+            "candidate_id": "c2",
+            "profile_id": "p1",
+            "state": 7,
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "release",
+        "rel-state-bogus",
+        &json!({
+            "id": "rel-state-bogus",
+            "schema_version": "rsia.persistent_release.v1",
+            "candidate_id": "c3",
+            "profile_id": "p1",
+            "state": "SECRET_BOGUS_STATE",
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "release",
+        "rel-no-profile",
+        &json!({
+            "id": "rel-no-profile",
+            "schema_version": "rsia.persistent_release.v1",
+            "candidate_id": "c4",
+            "state": "approved",
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "release",
+        "rel-v9",
+        &json!({
+            "id": "rel-v9",
+            "schema_version": "rsia.persistent_release.v9_SECRET_REL",
+            "candidate_id": "c5",
+            "profile_id": "p1",
+            "state": "approved",
+        }),
+    )
+    .await;
+
+    // 4. Pointer family: missing profile_id, active_release_id wrong type (7),
+    //    missing active_release_id, unrecognized schema_version (v9).
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "pointer",
+        "ptr-no-profile",
+        &json!({
+            "id": "ptr-no-profile",
+            "schema_version": "rsia.profile_pointer.v1",
+            "active_release_id": "rel-1",
+            "epoch": 1,
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "pointer",
+        "ptr-bad-active",
+        &json!({
+            "id": "ptr-bad-active",
+            "schema_version": "rsia.profile_pointer.v1",
+            "profile_id": "p1",
+            "active_release_id": 7,
+            "epoch": 1,
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "pointer",
+        "ptr-no-active",
+        &json!({
+            "id": "ptr-no-active",
+            "schema_version": "rsia.profile_pointer.v1",
+            "profile_id": "p1",
+            "epoch": 1,
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "pointer",
+        "ptr-v9",
+        &json!({
+            "id": "ptr-v9",
+            "schema_version": "rsia.profile_pointer.v9_SECRET_PTR",
+            "profile_id": "p1",
+            "active_release_id": "rel-1",
+            "epoch": 1,
+        }),
+    )
+    .await;
+
+    // 5. Candidate family: missing bundle_digest, wrong-type bundle_digest,
+    //    unrecognized schema_version (v9), kind='candidate' missing schema_version.
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "cand-no-digest",
+        &json!({
+            "id": "cand-no-digest",
+            "schema_version": "rsia.release_candidate.v2",
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "cand-bad-digest",
+        &json!({
+            "id": "cand-bad-digest",
+            "schema_version": "rsia.release_candidate.v2",
+            "bundle_digest": 77,
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "cand-v9",
+        &json!({
+            "id": "cand-v9",
+            "schema_version": "rsia.release_candidate.v9_SECRET_CAND",
+            "bundle_digest": "a".repeat(64),
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "candidate",
+        "cand-no-schema",
+        &json!({
+            "id": "cand-no-schema",
+            "bundle_digest": "b".repeat(64),
+        }),
+    )
+    .await;
+
+    // Counterexamples (must NEVER hard-block!): unrelated artifacts, unrelated
+    // typed_artifact_envelope record_kind, valid inactive pointer (active_release_id: null),
+    // and redacted rows across all families.
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "unrelated-plain",
+        &json!({"id": "unrelated-plain", "note": "arbitrary payload", "count": 7}),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        "unrelated-schema",
+        &json!({
+            "id": "unrelated-schema",
+            "schema_version": "rsia.unrelated_custom_artifact.v1",
+            "anything": 42,
+        }),
+    )
+    .await;
+    let (id_other_env, body_other_env) = envelope(
+        "evaluation_resource_evidence_v1",
+        "res-ev-1",
+        json!({"unrelated_field": true}),
+    );
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        &id_other_env,
+        &body_other_env,
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "pointer",
+        "ptr-valid-inactive",
+        &json!({
+            "id": "ptr-valid-inactive",
+            "schema_version": "rsia.profile_pointer.v1",
+            "profile_id": "p-inactive",
+            "active_release_id": null,
+            "active_bundle_digest": null,
+            "epoch": 0,
+        }),
+    )
+    .await;
+    for (red_kind, red_id) in [
+        ("artifact", "red-art"),
+        ("candidate", "red-cand"),
+        ("release", "red-rel"),
+        ("pointer", "red-ptr"),
+    ] {
+        fix.insert_object(
+            &mut conn,
+            "ns_a",
+            red_kind,
+            red_id,
+            &json!({"id": red_id, "schema_version": "rsia.redacted.v1"}),
+        )
+        .await;
+    }
+    fix.close_clean(conn).await;
+
+    let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+    let serialized = serde_json::to_value(&report).expect("serialize");
+    let blockers = serialized["hard_blockers"].as_array().expect("blockers");
+
+    let expected_cases: &[(&str, &str, &str)] = &[
+        ("artifact", &id_t_noid, "payload.id"),
+        ("artifact", &id_t_v9, "payload.schema_version"),
+        ("artifact", &id_t_lc, "payload.lifecycle"),
+        ("artifact", &id_t_rk, "record_kind"),
+        ("artifact", "t-bare-v9", "schema_version"),
+        ("artifact", &id_r_novar, "payload.result.variant"),
+        ("artifact", &id_r_legacy_novar, "payload.variant"),
+        ("artifact", &id_r_badvar, "payload.result.variant"),
+        ("artifact", &id_r_v9, "payload.schema_version"),
+        ("artifact", "env-missing-rk", "record_kind"),
+        ("release", "rel-no-state", "state"),
+        ("release", "rel-state-int", "state"),
+        ("release", "rel-state-bogus", "state"),
+        ("release", "rel-no-profile", "profile_id"),
+        ("release", "rel-v9", "schema_version"),
+        ("pointer", "ptr-no-profile", "profile_id"),
+        ("pointer", "ptr-bad-active", "active_release_id"),
+        ("pointer", "ptr-no-active", "active_release_id"),
+        ("pointer", "ptr-v9", "schema_version"),
+        ("artifact", "cand-no-digest", "bundle_digest"),
+        ("artifact", "cand-bad-digest", "bundle_digest"),
+        ("artifact", "cand-v9", "schema_version"),
+        ("candidate", "cand-no-schema", "schema_version"),
+    ];
+
+    for &(exp_kind, exp_id, exp_field) in expected_cases {
+        assert!(
+            blockers.iter().any(|b| {
+                b["code"] == "unparseable_object_record"
+                    && b["namespace"] == "ns_a"
+                    && b["kind"] == exp_kind
+                    && b["id"] == exp_id
+                    && b["detail"].as_str().is_some_and(|d| d.contains(exp_field))
+            }),
+            "expected UnparseableObjectRecord for ({exp_kind}, {exp_id}) naming `{exp_field}`: {serialized}"
+        );
+    }
+
+    // Counterexamples must NOT produce any hard blocker.
+    for skip_id in [
+        "unrelated-plain",
+        "unrelated-schema",
+        id_other_env.as_str(),
+        "ptr-valid-inactive",
+        "red-art",
+        "red-cand",
+        "red-rel",
+        "red-ptr",
+    ] {
+        assert!(
+            !blockers.iter().any(|b| b["id"] == skip_id),
+            "non-family/redacted row `{skip_id}` must be skipped, not hard-blocked: {serialized}"
+        );
+    }
+
+    // No field values may ever leak into detail strings.
+    let serialized_text = serialized.to_string();
+    for secret in [
+        "SECRET_VER",
+        "SECRET_BOGUS_LIFECYCLE",
+        "SECRET_BOGUS_VARIANT",
+        "SECRET_REP",
+        "SECRET_BOGUS_STATE",
+        "SECRET_REL",
+        "SECRET_PTR",
+        "SECRET_CAND",
+    ] {
+        assert!(
+            !serialized_text.contains(secret),
+            "field value `{secret}` leaked into scan report: {serialized_text}"
+        );
+    }
+}
