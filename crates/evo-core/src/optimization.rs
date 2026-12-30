@@ -284,6 +284,49 @@ pub struct TrustedSourceBinding {
     pub parent_family: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReflectionSlot {
+    Failure,
+    Success,
+    Excluded,
+}
+
+/// A batch holding more than [`MAX_TRACES_PER_BATCH`] traces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReflectionBatchOverflow {
+    pub batch: ReflectionBatchKind,
+    pub actual: usize,
+}
+
+/// The one rule for which batch a run enters, with the per-batch cap; the
+/// slots follow the input order. When both batches are over, the failure
+/// batch is reported.
+pub fn reflection_slots(
+    runs: impl IntoIterator<Item = (TraceOutcome, Option<SkillFailureKind>)>,
+) -> std::result::Result<Vec<ReflectionSlot>, ReflectionBatchOverflow> {
+    let slots: Vec<_> = runs
+        .into_iter()
+        .map(|(outcome, kind)| match (outcome, kind) {
+            (TraceOutcome::Success, _) => ReflectionSlot::Success,
+            (
+                TraceOutcome::TaskFailure,
+                Some(SkillFailureKind::ExecutionLapse | SkillFailureKind::SkillDefect),
+            ) => ReflectionSlot::Failure,
+            _ => ReflectionSlot::Excluded,
+        })
+        .collect();
+    for (batch, slot) in [
+        (ReflectionBatchKind::Failure, ReflectionSlot::Failure),
+        (ReflectionBatchKind::Success, ReflectionSlot::Success),
+    ] {
+        let actual = slots.iter().filter(|entry| **entry == slot).count();
+        if actual > MAX_TRACES_PER_BATCH {
+            return Err(ReflectionBatchOverflow { batch, actual });
+        }
+    }
+    Ok(slots)
+}
+
 pub fn build_reflection_batches(
     evidence: &EvidenceSet,
     bindings: &[TrustedSourceBinding],
@@ -304,9 +347,7 @@ pub fn build_reflection_batches(
             "trusted source binding set is incomplete".into(),
         ));
     }
-    let mut failures = Vec::new();
-    let mut successes = Vec::new();
-    let mut excluded = Vec::new();
+    let mut checked = Vec::new();
     let mut seen_runs = BTreeSet::new();
     for trace in traces {
         identifier(&trace.run_id)?;
@@ -336,23 +377,24 @@ pub fn build_reflection_batches(
         {
             return Err(Error::Forbidden);
         }
-        match trace.outcome {
-            TraceOutcome::Success => successes.push(trace),
-            TraceOutcome::TaskFailure
-                if matches!(
-                    trace.diagnosis.as_ref().map(|value| value.kind),
-                    Some(SkillFailureKind::ExecutionLapse | SkillFailureKind::SkillDefect)
-                ) =>
-            {
-                failures.push(trace)
-            }
-            _ => excluded.push(trace.run_id),
-        }
+        checked.push(trace);
     }
-    if failures.len() > MAX_TRACES_PER_BATCH || successes.len() > MAX_TRACES_PER_BATCH {
-        return Err(Error::Invalid(
-            "reflection batch exceeds eight traces".into(),
-        ));
+    let slots = reflection_slots(checked.iter().map(|trace| {
+        (
+            trace.outcome,
+            trace.diagnosis.as_ref().map(|value| value.kind),
+        )
+    }))
+    .map_err(|_| Error::Invalid("reflection batch exceeds eight traces".into()))?;
+    let mut failures = Vec::new();
+    let mut successes = Vec::new();
+    let mut excluded = Vec::new();
+    for (trace, slot) in checked.into_iter().zip(slots) {
+        match slot {
+            ReflectionSlot::Failure => failures.push(trace),
+            ReflectionSlot::Success => successes.push(trace),
+            ReflectionSlot::Excluded => excluded.push(trace.run_id),
+        }
     }
     failures.sort_by(|left, right| left.run_id.cmp(&right.run_id));
     successes.sort_by(|left, right| left.run_id.cmp(&right.run_id));
