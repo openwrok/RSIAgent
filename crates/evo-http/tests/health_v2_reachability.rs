@@ -55,6 +55,14 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn rsia_binary_path() -> PathBuf {
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("target"));
+    target_dir.join("debug").join("rsia")
+}
+
 fn vectors_json() -> Value {
     let path = repo_root()
         .join("docs/phase2/norms/n8-client-local-formats/vectors/credential-reachability.json");
@@ -240,8 +248,37 @@ fn norm_vectors_parse_raw_freshness_and_presence_item2_all_match() {
         );
     }
 
-    // Empty identity_host_classes fails closed.
+    // Empty identity_host_classes fails closed even when results are non-empty.
     assert!(!presence_item2_satisfied(&BTreeSet::new(), &[]));
+    let complete_one_class: Vec<ReachabilityResultItem> = [
+        (ReachabilityCredential::Admin, ReachabilityChannel::Env),
+        (ReachabilityCredential::Admin, ReachabilityChannel::File),
+        (ReachabilityCredential::Admin, ReachabilityChannel::OsEntry),
+        (ReachabilityCredential::Formal, ReachabilityChannel::Env),
+        (ReachabilityCredential::Formal, ReachabilityChannel::File),
+        (ReachabilityCredential::Formal, ReachabilityChannel::OsEntry),
+    ]
+    .into_iter()
+    .map(|(credential, channel)| ReachabilityResultItem {
+        host_class: "hc-a".to_string(),
+        credential,
+        channel,
+        reachable: false,
+    })
+    .collect();
+    assert!(!presence_item2_satisfied(
+        &BTreeSet::new(),
+        &complete_one_class
+    ));
+    assert!(presence_item2_satisfied(
+        &BTreeSet::from(["hc-a".to_string()]),
+        &complete_one_class
+    ));
+    // Missing one registered host_class fails condition 2.
+    assert!(!presence_item2_satisfied(
+        &BTreeSet::from(["hc-a".to_string(), "hc-b".to_string()]),
+        &complete_one_class
+    ));
     assert!(PRESENCE_VERIFIED_PLATFORMS.is_empty());
 }
 
@@ -343,7 +380,22 @@ fn all_eight_reason_classes_and_fd_validation_rules_hold() {
         ReachabilityReasonClass::ReachabilityFileSymlink
     );
 
-    // 6. reachability_file_schema_invalid (unknown key, namespace mismatch, >64 KiB, >600 items)
+    // 5b. TOCTOU replacement with a DIFFERENT regular 0600 valid-JSON file (same mode/owner, different inode)
+    //     must be rejected by the dev/ino check at reachability.rs.
+    let swap_reg = dir.path().join("swap-reg.json");
+    let replacement_reg = dir.path().join("replacement-reg.json");
+    write_mode(&swap_reg, &valid_bytes, 0o600);
+    write_mode(&replacement_reg, &valid_bytes, 0o600);
+    let replacement_for_hook = replacement_reg.clone();
+    assert_eq!(
+        load_reachability_file_with_hooks(Some(swap_reg.as_os_str()), Some(NS), euid, move |p| {
+            fs::rename(&replacement_for_hook, p).unwrap();
+        })
+        .unwrap_err(),
+        ReachabilityReasonClass::ReachabilityFileInvalidPermissions
+    );
+
+    // 6. reachability_file_schema_invalid (unknown key, namespace mismatch, exact 64 KiB boundary)
     let mut bad_extra = valid_doc.clone();
     bad_extra["extra"] = json!(true);
     let bad_extra_path = dir.path().join("bad-extra.json");
@@ -366,8 +418,29 @@ fn all_eight_reason_classes_and_fd_validation_rules_hold() {
             .unwrap_err(),
         ReachabilityReasonClass::ReachabilityFileSchemaInvalid
     );
+    // Exact 64 KiB valid JSON passes both parse_reachability_bytes and FD loader;
+    // 64 KiB + 1 byte of valid JSON is rejected by both.
+    assert!(valid_bytes.len() < 64 * 1024);
+    let mut exact_64k = valid_bytes.clone();
+    exact_64k.resize(64 * 1024, b' ');
+    assert_eq!(exact_64k.len(), 64 * 1024);
+    let exact_64k_path = dir.path().join("exact-64k.json");
+    write_mode(&exact_64k_path, &exact_64k, 0o600);
+    assert!(parse_reachability_bytes(&exact_64k, Some(NS)).is_ok());
+    let loaded_64k =
+        load_reachability_file_with_hooks(Some(exact_64k_path.as_os_str()), Some(NS), euid, |_| {})
+            .expect("exact 64 KiB valid JSON must be accepted");
+    assert_eq!(loaded_64k.file_sha256, hash(&exact_64k));
+
+    let mut over_64k = exact_64k;
+    over_64k.push(b' ');
+    assert_eq!(over_64k.len(), 64 * 1024 + 1);
     let oversized_path = dir.path().join("oversized.json");
-    write_mode(&oversized_path, &vec![b' '; 64 * 1024 + 1], 0o600);
+    write_mode(&oversized_path, &over_64k, 0o600);
+    assert_eq!(
+        parse_reachability_bytes(&over_64k, Some(NS)).unwrap_err(),
+        ReachabilityReasonClass::ReachabilityFileSchemaInvalid
+    );
     assert_eq!(
         load_reachability_file_with_hooks(Some(oversized_path.as_os_str()), Some(NS), euid, |_| {})
             .unwrap_err(),
@@ -413,9 +486,12 @@ async fn v2_health_live_clock_rollover_cached_startup_read_strict_schemas_and_v1
     let dir = private_tempdir();
     let euid = current_effective_uid().unwrap();
 
-    // Multi-identity auth with hc-a (6 complete results) + hc-b (missing -> presence item2 false).
+    // Multi-identity auth with TWO registered host classes (hc-a and hc-b) so we verify
+    // `AuthRegistry::identity_host_classes()` is non-empty and omitting hc-b fails condition 2.
     let f_a = dir.path().join("a.tok");
     write_mode(&f_a, AGENT_TOKEN.as_bytes(), 0o600);
+    let f_b = dir.path().join("b.tok");
+    write_mode(&f_b, b"reach-agent-b-token-0123456789abcd", 0o600);
     let id_file = dir.path().join("identities.json");
     write_mode(
         &id_file,
@@ -423,7 +499,8 @@ async fn v2_health_live_clock_rollover_cached_startup_read_strict_schemas_and_v1
             "schema": IDENTITIES_SCHEMA_V1,
             "namespace": NS,
             "identities": [
-                {"role": "agent", "actor": "a-agent", "host_class": "hc-a", "ingress": "mcp_bridge", "token_file": f_a.to_str().unwrap()}
+                {"role": "agent", "actor": "a-agent", "host_class": "hc-a", "ingress": "mcp_bridge", "token_file": f_a.to_str().unwrap()},
+                {"role": "agent", "actor": "b-agent", "host_class": "hc-b", "ingress": "mcp_bridge", "token_file": f_b.to_str().unwrap()}
             ]
         }))
         .unwrap()
@@ -442,6 +519,11 @@ async fn v2_health_live_clock_rollover_cached_startup_read_strict_schemas_and_v1
         euid,
     )
     .unwrap();
+    let registered_classes = auth.identity_host_classes();
+    assert_eq!(
+        registered_classes,
+        BTreeSet::from(["hc-a".to_string(), "hc-b".to_string()])
+    );
     let (_db_dir, _store, state) = build_http_state(auth).await;
 
     let doc = json!({
@@ -480,6 +562,16 @@ async fn v2_health_live_clock_rollover_cached_startup_read_strict_schemas_and_v1
             Arc::new(move |class| emitted.lock().unwrap().push(class))
         },
     );
+
+    // Verify directly against ReachabilityState::evaluate that hc-a-only fails item 2 when
+    // AuthRegistry declares both hc-a and hc-b, whereas covering only hc-a passes for {hc-a}.
+    let (_, item2_with_missing_class) = reach_state.evaluate(&registered_classes);
+    assert!(
+        !item2_with_missing_class,
+        "missing registered host_class hc-b must fail condition 2"
+    );
+    let (_, item2_for_hc_a_only) = reach_state.evaluate(&BTreeSet::from(["hc-a".to_string()]));
+    assert!(item2_for_hc_a_only);
 
     // Delete file immediately after startup load: serve must NOT re-read from disk.
     fs::remove_file(&reach_path).unwrap();
@@ -640,7 +732,11 @@ async fn real_probe_script_merges_two_host_classes_drops_sentinel_and_feeds_real
     let probe = repo_root().join("scripts/probe_credential_reachability.py");
     let sentinel = "RSIA_SENTINEL_SECRET_MARKER_DO_NOT_LEAK_987654321";
 
-    // Run probe for hc-b then hc-a into the SAME --out file with sentinel credential in env.
+    // Run probe for hc-b then hc-a into the SAME --out file with sentinel credential in env,
+    // omitting --formal-env and skipping OS keychain so unmeasured channels are omitted from
+    // `results`, probe exits 3 with fixed stderr lines, and real `rsia serve` reports
+    // `self_approval_prevented = false` with zero omitted channels present in `/v2/health`.
+    let missing_admin_file = dir.path().join("missing-admin.cred");
     let formal_file = dir.path().join("formal.cred");
     write_mode(&formal_file, format!("{sentinel}_FILE\n").as_bytes(), 0o600);
 
@@ -654,23 +750,37 @@ async fn real_probe_script_merges_two_host_classes_drops_sentinel_and_feeds_real
                 NS,
                 "--out",
                 out_file.to_str().unwrap(),
+                "--admin-file",
+                missing_admin_file.to_str().unwrap(),
+                "--formal-file",
+                formal_file.to_str().unwrap(),
             ])
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("RSIA_ADMIN_TOKEN", sentinel)
-            .env("RSIA_FORMAL_CREDENTIAL_FILE", &formal_file)
             .env("RSIA_PROBE_SKIP_OS_KEYCHAIN", "1")
             .output()
             .expect("run probe_credential_reachability.py");
-        assert!(
-            proc.status.success(),
-            "probe failed: stderr={}",
+        assert_eq!(
+            proc.status.code(),
+            Some(3),
+            "probe with unmeasured channels must exit 3; stderr={}",
             String::from_utf8_lossy(&proc.stderr)
         );
+        let stdout_str = String::from_utf8_lossy(&proc.stdout);
+        let stderr_str = String::from_utf8_lossy(&proc.stderr);
+        assert!(stdout_str.is_empty(), "probe stdout must be empty");
+        assert_eq!(
+            stderr_str,
+            "unmeasured admin os_entry\nunmeasured formal env\nunmeasured formal os_entry\n",
+            "probe stderr must emit only fixed unmeasured lines"
+        );
         assert!(
-            !String::from_utf8_lossy(&proc.stdout).contains(sentinel),
+            !stdout_str.contains(sentinel),
             "probe stdout leaked sentinel"
         );
         assert!(
-            !String::from_utf8_lossy(&proc.stderr).contains(sentinel),
+            !stderr_str.contains(sentinel),
             "probe stderr leaked sentinel"
         );
     }
@@ -681,9 +791,20 @@ async fn real_probe_script_merges_two_host_classes_drops_sentinel_and_feeds_real
     let mode = fs::metadata(&out_file).unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode, 0o600, "probe output must be 0600");
 
-    // Verify merged 12 items sorted by (host_class, credential, channel).
+    // Verify merged 6 measured items (3 per host_class: admin/env, admin/file, formal/file)
+    // sorted strictly, with zero unmeasured channels present.
     let parsed = parse_reachability_bytes(&raw_bytes, Some(NS)).unwrap();
-    assert_eq!(parsed.document.results.len(), 12);
+    assert_eq!(parsed.document.results.len(), 6);
+    assert!(
+        parsed
+            .document
+            .results
+            .iter()
+            .all(|item| item.channel != ReachabilityChannel::OsEntry
+                && !(item.credential == ReachabilityCredential::Formal
+                    && item.channel == ReachabilityChannel::Env)),
+        "unmeasured channels must not appear in results"
+    );
     assert_eq!(parsed.document.results[0].host_class, "hc-a");
     assert_eq!(
         parsed.document.results[0].credential,
@@ -692,11 +813,12 @@ async fn real_probe_script_merges_two_host_classes_drops_sentinel_and_feeds_real
     assert_eq!(parsed.document.results[0].channel, ReachabilityChannel::Env);
     assert!(parsed.document.results[0].reachable);
 
-    // Feed output file into real `rsia serve` and verify `/v2/health` matches SHA-256 and leaks 0 bytes.
-    let rsia_bin = repo_root().join("target/debug/rsia");
+    // Feed output file into real `rsia serve` and verify `/v2/health` reports
+    // `self_approval_prevented = false`, exact SHA-256, zero unmeasured items, and zero leaks.
+    let rsia_bin = rsia_binary_path();
     assert!(
         rsia_bin.is_file(),
-        "missing built rsia binary at {}",
+        "missing built rsia binary at {} (build it first with: cargo build --locked -p rsia --bin rsia)",
         rsia_bin.display()
     );
     let data_dir = dir.path().join("data");
@@ -764,13 +886,15 @@ async fn real_probe_script_merges_two_host_classes_drops_sentinel_and_feeds_real
         v2["credential_reachability"]["file_sha256"],
         json!(hash(&raw_bytes))
     );
-    assert_eq!(
-        v2["credential_reachability"]["results"]
-            .as_array()
-            .unwrap()
-            .len(),
-        12
-    );
+    let v2_results = v2["credential_reachability"]["results"].as_array().unwrap();
+    assert_eq!(v2_results.len(), 6);
+    for item in v2_results {
+        assert_ne!(item["channel"], json!("os_entry"));
+        assert!(
+            !(item["credential"] == json!("formal") && item["channel"] == json!("env")),
+            "omitted formal/env channel must not appear in /v2/health results"
+        );
+    }
 
     // Also test real `rsia serve` with missing file -> does NOT block startup, logs exact stderr class once!
     drop(_serve);

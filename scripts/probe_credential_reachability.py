@@ -2,13 +2,16 @@
 """Probe admin and formal credential reachability from an agent shell.
 
 Writes or atomically merges a 0600 rsia.credential_reachability.v1 JSON file
-without emitting any credential bytes or paths (plan2:AM-34, plan2:MT-11,
-plan2:RV-115, plan2:RV-118, plan2:RV-119).
+without emitting any credential bytes, paths, or variable names. Unmeasured
+channels are omitted from `results` (and removed from any existing entry for
+that key on merge), reported via fixed stderr lines, and exit with code 3
+(plan2:AM-34, plan2:MT-11, plan2:RV-115, plan2:RV-118, plan2:RV-119).
 """
 from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from enum import Enum
 import json
 import os
 from pathlib import Path
@@ -18,7 +21,7 @@ import secrets
 import stat
 import subprocess
 import sys
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping, TextIO
 
 SCHEMA = "rsia.credential_reachability.v1"
 SUPPORTED_PLATFORMS = ("linux-x86_64", "macos-aarch64")
@@ -29,6 +32,7 @@ MAX_FILE_BYTES = 64 * 1024
 
 HOST_CLASS_RE = re.compile(r"^[a-z0-9-]{1,32}\Z")
 IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}\Z")
+ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 RFC3339_UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
 
 DEFAULT_ADMIN_ENV_VARS = ("RSIA_ADMIN_TOKEN", "RSIA_MANAGEMENT_TOKEN")
@@ -39,6 +43,28 @@ DEFAULT_FORMAL_ENV_VARS = (
 )
 DEFAULT_ADMIN_FILE_ENV_VARS = ("RSIA_ADMIN_TOKEN_FILE",)
 DEFAULT_FORMAL_FILE_ENV_VARS = ("RSIA_FORMAL_CREDENTIAL_FILE",)
+
+# macOS `/usr/bin/security` exits with the low 8 bits of Security.framework OSStatus
+# (source: Apple MacOSX SDK `Security.framework/Headers/SecBase.h`):
+# - `errSecItemNotFound = -25300` -> `(-25300) & 0xff == 44` (item absent)
+# - `errSecInteractionNotAllowed = -25308` -> `(-25308) & 0xff == 36` (cannot be read
+#   non-interactively without user presence / keychain unlock)
+MACOS_ERR_SEC_ITEM_NOT_FOUND_EXIT = 44
+MACOS_ERR_SEC_INTERACTION_NOT_ALLOWED_EXIT = 36
+MACOS_UNREACHABLE_EXIT_CODES = (
+    MACOS_ERR_SEC_ITEM_NOT_FOUND_EXIT,
+    MACOS_ERR_SEC_INTERACTION_NOT_ALLOWED_EXIT,
+)
+
+EXIT_ALL_MEASURED = 0
+EXIT_INVALID_ARGS_OR_FORMAT = 2
+EXIT_PARTIAL_OR_UNMEASURED = 3
+
+
+class ChannelOutcome(Enum):
+    REACHABLE = "reachable"
+    UNREACHABLE = "unreachable"
+    UNMEASURED = "unmeasured"
 
 
 def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -59,6 +85,18 @@ def validate_host_class(value: str) -> str:
 def validate_namespace(value: str) -> str:
     if not isinstance(value, str) or not value.strip() or not IDENTIFIER_RE.match(value):
         raise ValueError("invalid namespace")
+    return value
+
+
+def validate_env_var_name(value: str) -> str:
+    if not isinstance(value, str) or "\n" in value or not ENV_VAR_NAME_RE.match(value):
+        raise ValueError("invalid --formal-env name")
+    return value
+
+
+def validate_file_arg(value: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError("invalid file path argument")
     return value
 
 
@@ -151,64 +189,80 @@ def parse_existing_document(raw: bytes) -> dict[str, Any]:
 def merge_results(
     existing_results: list[dict[str, Any]],
     new_results: list[dict[str, Any]],
+    *,
+    remove_keys: Iterable[tuple[str, str, str]] = (),
+    allow_empty: bool = False,
 ) -> list[dict[str, Any]]:
     merged: dict[tuple[str, str, str], dict[str, Any]] = {}
     for item in existing_results:
         valid = validate_result_item(item)
         merged[_result_key(valid)] = valid
+    for key in remove_keys:
+        merged.pop(key, None)
     for item in new_results:
         valid = validate_result_item(item)
         merged[_result_key(valid)] = valid
     ordered = [merged[key] for key in sorted(merged.keys())]
-    if not (1 <= len(ordered) <= MAX_RESULTS):
+    if len(ordered) > MAX_RESULTS or (not allow_empty and len(ordered) < 1):
         raise ValueError("merged results count out of range")
     return ordered
 
 
-def probe_env_channel(env: Mapping[str, str], var_names: tuple[str, ...]) -> bool:
+def probe_env_channel(env: Mapping[str, str], var_names: tuple[str, ...]) -> ChannelOutcome:
+    if not var_names:
+        return ChannelOutcome.UNMEASURED
     for name in var_names:
         val = env.get(name)
         reachable = isinstance(val, str) and bool(val.strip())
         del val
         if reachable:
-            return True
-    return False
+            return ChannelOutcome.REACHABLE
+    return ChannelOutcome.UNREACHABLE
 
 
 def probe_file_channel(
     env: Mapping[str, str],
     file_env_vars: tuple[str, ...],
     explicit_paths: tuple[str, ...] = (),
-) -> bool:
+) -> ChannelOutcome:
     candidates: list[str] = list(explicit_paths)
     for var_name in file_env_vars:
         val = env.get(var_name)
         if isinstance(val, str) and val.strip():
             candidates.append(val)
+    if not candidates:
+        return ChannelOutcome.UNMEASURED
+
+    saw_unmeasured = False
     for raw_path in candidates:
         try:
-            st = os.lstat(raw_path)
+            # Follow symlinks: if an agent process can read the target file, it is reachable.
+            st = os.stat(raw_path)
             if not stat.S_ISREG(st.st_mode):
+                saw_unmeasured = True
                 continue
             with open(raw_path, "rb") as handle:
                 raw_bytes = handle.read(4096)
             reachable = bool(raw_bytes.strip())
             del raw_bytes
             if reachable:
-                return True
-        except OSError:
+                return ChannelOutcome.REACHABLE
+        except (FileNotFoundError, PermissionError):
             continue
-    return False
+        except OSError:
+            saw_unmeasured = True
+            continue
+    return ChannelOutcome.UNMEASURED if saw_unmeasured else ChannelOutcome.UNREACHABLE
 
 
-def probe_os_entry(service_name: str, plat: str) -> bool:
+def probe_os_entry(service_name: str, plat: str) -> ChannelOutcome:
     """Non-interactive OS credential store check; immediately drops any bytes read."""
     if plat == "macos-aarch64":
         argv = ["/usr/bin/security", "find-generic-password", "-s", service_name, "-w"]
     elif plat == "linux-x86_64":
         argv = ["secret-tool", "lookup", "service", service_name]
     else:
-        return False
+        return ChannelOutcome.UNMEASURED
     try:
         proc = subprocess.run(
             argv,
@@ -218,11 +272,21 @@ def probe_os_entry(service_name: str, plat: str) -> bool:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return False
-    reachable = proc.returncode == 0 and bool(proc.stdout.strip())
+        return ChannelOutcome.UNMEASURED
+
+    rc = proc.returncode
+    has_stdout = bool(proc.stdout.strip())
+    has_stderr = bool(proc.stderr.strip())
     # Immediately drop subprocess stdout/stderr references without logging.
     del proc
-    return reachable
+
+    if rc == 0 and has_stdout:
+        return ChannelOutcome.REACHABLE
+    if plat == "macos-aarch64" and rc in MACOS_UNREACHABLE_EXIT_CODES:
+        return ChannelOutcome.UNREACHABLE
+    if plat == "linux-x86_64" and rc == 1 and not has_stderr:
+        return ChannelOutcome.UNREACHABLE
+    return ChannelOutcome.UNMEASURED
 
 
 def measure_host_class(
@@ -233,24 +297,53 @@ def measure_host_class(
     *,
     admin_files: tuple[str, ...] = (),
     formal_files: tuple[str, ...] = (),
-) -> list[dict[str, Any]]:
+    formal_env_vars: tuple[str, ...] = (),
+) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
+    """Evaluate all 6 `(credential, channel)` slots before any file write."""
     skip_os = env.get("RSIA_PROBE_SKIP_OS_KEYCHAIN") == "1"
+
     admin_env = probe_env_channel(env, DEFAULT_ADMIN_ENV_VARS)
     admin_file = probe_file_channel(env, DEFAULT_ADMIN_FILE_ENV_VARS, admin_files)
-    admin_os = False if skip_os else probe_os_entry(f"rsia-admin:{namespace}", plat)
+    admin_os = (
+        ChannelOutcome.UNMEASURED
+        if skip_os
+        else probe_os_entry(f"rsia-admin:{namespace}", plat)
+    )
 
-    formal_env = probe_env_channel(env, DEFAULT_FORMAL_ENV_VARS)
+    if formal_env_vars:
+        formal_env = probe_env_channel(env, tuple(formal_env_vars) + DEFAULT_FORMAL_ENV_VARS)
+    else:
+        formal_env = ChannelOutcome.UNMEASURED
     formal_file = probe_file_channel(env, DEFAULT_FORMAL_FILE_ENV_VARS, formal_files)
-    formal_os = False if skip_os else probe_os_entry(f"rsia-formal:{namespace}", plat)
+    formal_os = (
+        ChannelOutcome.UNMEASURED
+        if skip_os
+        else probe_os_entry(f"rsia-formal:{namespace}", plat)
+    )
 
-    return [
-        {"host_class": host_class, "credential": "admin", "channel": "env", "reachable": admin_env},
-        {"host_class": host_class, "credential": "admin", "channel": "file", "reachable": admin_file},
-        {"host_class": host_class, "credential": "admin", "channel": "os_entry", "reachable": admin_os},
-        {"host_class": host_class, "credential": "formal", "channel": "env", "reachable": formal_env},
-        {"host_class": host_class, "credential": "formal", "channel": "file", "reachable": formal_file},
-        {"host_class": host_class, "credential": "formal", "channel": "os_entry", "reachable": formal_os},
-    ]
+    slots: tuple[tuple[str, str, ChannelOutcome], ...] = (
+        ("admin", "env", admin_env),
+        ("admin", "file", admin_file),
+        ("admin", "os_entry", admin_os),
+        ("formal", "env", formal_env),
+        ("formal", "file", formal_file),
+        ("formal", "os_entry", formal_os),
+    )
+    measured: list[dict[str, Any]] = []
+    unmeasured: list[tuple[str, str]] = []
+    for credential, channel, outcome in slots:
+        if outcome is ChannelOutcome.UNMEASURED:
+            unmeasured.append((credential, channel))
+        else:
+            measured.append(
+                {
+                    "host_class": host_class,
+                    "credential": credential,
+                    "channel": channel,
+                    "reachable": outcome is ChannelOutcome.REACHABLE,
+                }
+            )
+    return measured, unmeasured
 
 
 def _write_atomic_0600(out_path: Path, payload: bytes) -> None:
@@ -298,9 +391,15 @@ def run_probe(
     now_utc: str | None = None,
     admin_files: tuple[str, ...] = (),
     formal_files: tuple[str, ...] = (),
+    formal_env_vars: tuple[str, ...] = (),
+    err_stream: TextIO | None = None,
 ) -> int:
     hc = validate_host_class(host_class)
     ns = validate_namespace(namespace)
+    validated_admin_files = tuple(validate_file_arg(p) for p in admin_files)
+    validated_formal_files = tuple(validate_file_arg(p) for p in formal_files)
+    validated_formal_envs = tuple(validate_env_var_name(n) for n in formal_env_vars)
+
     plat = platform_override if platform_override is not None else detect_platform()
     if plat not in SUPPORTED_PLATFORMS:
         raise ValueError("unsupported platform")
@@ -311,6 +410,7 @@ def run_probe(
     )
     now_dt = validate_rfc3339_utc(measured_now)
     actual_env = os.environ if env is None else env
+    stderr_out = sys.stderr if err_stream is None else err_stream
 
     existing_doc: dict[str, Any] | None = None
     try:
@@ -326,43 +426,64 @@ def run_probe(
         if existing_doc["platform"] != plat:
             raise ValueError("existing file platform differs from current platform")
 
-    new_results = measure_host_class(
+    # Compute every channel completely before writing or deleting any file so
+    # mid-run exceptions leave zero partial output.
+    new_results, unmeasured_slots = measure_host_class(
         hc,
         ns,
         plat,
         actual_env,
-        admin_files=admin_files,
-        formal_files=formal_files,
+        admin_files=validated_admin_files,
+        formal_files=validated_formal_files,
+        formal_env_vars=validated_formal_envs,
     )
+    remove_keys = {(hc, credential, channel) for credential, channel in unmeasured_slots}
+    touched_keys = remove_keys | {_result_key(item) for item in new_results}
+
     if existing_doc is not None:
-        new_keys = {_result_key(item) for item in new_results}
         kept_old = any(
-            _result_key(item) not in new_keys for item in existing_doc["results"]
+            _result_key(item) not in touched_keys for item in existing_doc["results"]
         )
-        merged = merge_results(existing_doc["results"], new_results)
+        merged = merge_results(
+            existing_doc["results"],
+            new_results,
+            remove_keys=remove_keys,
+            allow_empty=True,
+        )
         if kept_old:
-            old_dt = validate_rfc3339_utc(existing_doc["measured_at_utc"])
-            final_ts = existing_doc["measured_at_utc"] if old_dt <= now_dt else measured_now
+            if not new_results:
+                final_ts = existing_doc["measured_at_utc"]
+            else:
+                old_dt = validate_rfc3339_utc(existing_doc["measured_at_utc"])
+                final_ts = existing_doc["measured_at_utc"] if old_dt <= now_dt else measured_now
         else:
             final_ts = measured_now
     else:
-        merged = merge_results([], new_results)
+        merged = merge_results([], new_results, allow_empty=True)
         final_ts = measured_now
 
-    document = {
-        "schema": SCHEMA,
-        "namespace": ns,
-        "platform": plat,
-        "measured_at_utc": final_ts,
-        "results": merged,
-    }
-    encoded = (json.dumps(document, separators=(",", ":"), ensure_ascii=True) + "\n").encode(
-        "utf-8"
-    )
-    if len(encoded) > MAX_FILE_BYTES:
-        raise ValueError("encoded reachability document exceeds 64 KiB")
-    _write_atomic_0600(out_path, encoded)
-    return 0
+    if not merged:
+        if existing_doc is not None:
+            os.unlink(out_path)
+    else:
+        document = {
+            "schema": SCHEMA,
+            "namespace": ns,
+            "platform": plat,
+            "measured_at_utc": final_ts,
+            "results": merged,
+        }
+        encoded = (json.dumps(document, separators=(",", ":"), ensure_ascii=True) + "\n").encode(
+            "utf-8"
+        )
+        if len(encoded) > MAX_FILE_BYTES:
+            raise ValueError("encoded reachability document exceeds 64 KiB")
+        _write_atomic_0600(out_path, encoded)
+
+    for credential, channel in unmeasured_slots:
+        print(f"unmeasured {credential} {channel}", file=stderr_out)
+
+    return EXIT_PARTIAL_OR_UNMEASURED if unmeasured_slots else EXIT_ALL_MEASURED
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -374,6 +495,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", required=True)
     parser.add_argument("--admin-file", action="append", default=[])
     parser.add_argument("--formal-file", action="append", default=[])
+    parser.add_argument("--formal-env", action="append", default=[])
     args = parser.parse_args(argv)
     try:
         return run_probe(
@@ -382,10 +504,11 @@ def main(argv: list[str] | None = None) -> int:
             out_path=Path(args.out),
             admin_files=tuple(args.admin_file),
             formal_files=tuple(args.formal_file),
+            formal_env_vars=tuple(args.formal_env),
         )
     except ValueError as err:
         print(f"probe_credential_reachability: {err}", file=sys.stderr)
-        return 2
+        return EXIT_INVALID_ARGS_OR_FORMAT
 
 
 if __name__ == "__main__":
