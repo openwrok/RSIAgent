@@ -420,6 +420,11 @@ reason = "content of model_service_registrations table rows and preimage of the 
 anchor = "plan2:AM-38"
 
 [[not_a_format_added]]
+name = "rsia.release_candidate_id.v1"
+reason = "digest input of the step-produced release candidate id; not a stored record"
+anchor = "plan2:D-122"
+
+[[not_a_format_added]]
 name = "rsia.restore_receipt.v3"
 reason = "restore receipt file in a data directory; not a stored record"
 anchor = "plan2:D-119"
