@@ -4353,6 +4353,11 @@ async fn cleanup_node_content(
         // redacted below), so a job survives a source revocation. Revocation must
         // not erase a performed action.
         ("job", "rsia.management_job.v1" | "rsia.management_job.v2", _) => true,
+        (
+            "artifact",
+            "rsia.registered_formal_host.v3" | "rsia.formal_principal_set_observation.v2",
+            _,
+        ) => true,
         _ => false,
     };
     let redact = match (node.kind.as_str(), schema, record_kind) {
@@ -4479,6 +4484,9 @@ async fn cleanup_node_content(
         ("artifact", "rsia.practice_attempt_set.v1" | "rsia.practice_attempt_set.v2", _) => true,
         // Service Run is bare content; its strict shape bounds this case.
         ("artifact", "", _) if crate::revocation::service_run_body(&value).is_some() => true,
+        // What that run's caller reported and proposed, in the same bare form.
+        ("feedback", "", _) if service_feedback_body(&node.id, &value) => true,
+        ("candidate", "", _) if service_proposal_body(&node.id, &value) => true,
         // E03's persisted SourceSelection predates a schema field; exact fields define its shape.
         ("artifact", "", _) => value.as_object().is_some_and(|m| {
             m.len() == 4
@@ -4714,6 +4722,15 @@ pub fn redacted_object_body(
         .and_then(|value| value.as_str())
         .unwrap_or("");
     let mut metadata = minimal_metadata(value);
+    // `minimal_metadata` would keep the digest of a proposal's own text.
+    if kind == "feedback" && service_feedback_body(id, value) {
+        metadata = json!({});
+    } else if kind == "candidate"
+        && let Some(proposal_kind) = service_proposal_kind(id, value)
+    {
+        // Only a skill proposal keeps a skill place; the count reads this.
+        metadata = json!({"state": value["state"], "kind": proposal_kind});
+    }
     if schema == crate::TRACE_EXPORT_SCHEMA {
         // Ids, digests, sizes, the delivery receipt with its scope and
         // residual statement, and the observed cost: delivery and cost facts
@@ -4753,6 +4770,86 @@ pub fn redacted_object_body(
         "original_digest": evo_core::hash(body.as_bytes()),
         "metadata": metadata,
     })
+}
+
+// Strict mirrors of the stored `FeedbackRecord` and `Candidate`, which carry no
+// `schema_version`: every key must be present and no other is allowed
+// (plan2:A1-19, plan2:D-63).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct StoredFeedbackStrict {
+    id: String,
+    owner: String,
+    request: FeedbackStrict,
+    verification: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct FeedbackStrict {
+    request_key: String,
+    run_id: String,
+    outcome: evo_core::Outcome,
+    details: String,
+    failure_class: evo_core::FailureClass,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct StoredProposalStrict {
+    id: String,
+    owner: String,
+    proposal: ProposalStrict,
+    digest: String,
+    state: evo_core::CandidateState,
+    improver_version: String,
+    // Without `deserialize_with`, serde reads a missing `Option` as `None`.
+    #[serde(deserialize_with = "Option::deserialize")]
+    evaluation_id: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    approved_by: Option<String>,
+    created_at: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct ProposalStrict {
+    request_key: String,
+    run_id: String,
+    kind: evo_core::ArtifactKind,
+    parent_snapshot: String,
+    hypothesis: String,
+    applicability: String,
+    counterexample: String,
+    content: String,
+    evidence_refs: Vec<String>,
+    required_capabilities: Vec<String>,
+    dependencies: Vec<String>,
+}
+
+// serde would also read these structs from arrays, hence `is_object`.
+fn service_feedback_body(id: &str, value: &serde_json::Value) -> bool {
+    value.is_object()
+        && value["request"].is_object()
+        && StoredFeedbackStrict::deserialize(value).is_ok_and(|record| record.id == id)
+}
+
+fn service_proposal_body(id: &str, value: &serde_json::Value) -> bool {
+    service_proposal_kind(id, value).is_some()
+}
+
+fn service_proposal_kind(id: &str, value: &serde_json::Value) -> Option<evo_core::ArtifactKind> {
+    if !value.is_object() || !value["proposal"].is_object() {
+        return None;
+    }
+    StoredProposalStrict::deserialize(value)
+        .ok()
+        .filter(|record| record.id == id)
+        .map(|record| record.proposal.kind)
 }
 
 fn historical_stage_facts(value: &serde_json::Value) -> serde_json::Value {
@@ -6783,4 +6880,56 @@ fn formal_ordinary_inner_version(
             && entry.domain.14.as_deref() == certificate
             && entry.domain.16.as_deref() == route
     })
+}
+
+#[cfg(test)]
+mod service_record_shape_tests {
+    use super::{
+        StoredFeedbackStrict, StoredProposalStrict, service_feedback_body, service_proposal_body,
+    };
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+
+    fn records() -> (Value, Value) {
+        let feedback = json!({"id":"f","owner":"agent","verification":"v",
+            "request":{"request_key":"k","run_id":"r","outcome":"failure","details":"d",
+                "failure_class":"reasoning"}});
+        let proposal = json!({"id":"c","owner":"agent","digest":"d","state":"proposed",
+            "improver_version":"unavailable","evaluation_id":null,"approved_by":null,
+            "created_at":1,"proposal":{"request_key":"k","run_id":"r","kind":"skill",
+                "parent_snapshot":"s","hypothesis":"h","applicability":"a",
+                "counterexample":"c","content":"t","evidence_refs":[],
+                "required_capabilities":[],"dependencies":[]}});
+        (feedback, proposal)
+    }
+
+    #[test]
+    fn a_record_is_recognised_only_under_its_own_id() {
+        let (feedback, proposal) = records();
+        assert!(service_feedback_body("f", &feedback));
+        assert!(!service_feedback_body("other", &feedback));
+        assert!(service_proposal_body("c", &proposal));
+        assert!(!service_proposal_body("other", &proposal));
+    }
+
+    #[test]
+    fn a_string_outside_an_enum_is_not_recognised() {
+        let (mut feedback, mut proposal) = records();
+        feedback["request"]["outcome"] = json!("other");
+        proposal["state"] = json!("other");
+        assert!(!service_feedback_body("f", &feedback));
+        assert!(!service_proposal_body("c", &proposal));
+    }
+
+    #[test]
+    fn an_inner_object_given_as_an_array_is_not_recognised() {
+        let (mut feedback, mut proposal) = records();
+        // In declared order serde reads the struct from the array all the same.
+        feedback["request"] = json!(["k", "r", "failure", "d", "reasoning"]);
+        proposal["proposal"] = json!(["k", "r", "skill", "s", "h", "a", "c", "t", [], [], []]);
+        assert!(StoredFeedbackStrict::deserialize(&feedback).is_ok());
+        assert!(StoredProposalStrict::deserialize(&proposal).is_ok());
+        assert!(!service_feedback_body("f", &feedback));
+        assert!(!service_proposal_body("c", &proposal));
+    }
 }
