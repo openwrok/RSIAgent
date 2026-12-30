@@ -38186,6 +38186,164 @@ c.close()
         println!("{DONE}");
     }
 
+    /// Pins that `FormalRegistry::freeze_profile` (`freeze_profile_original`)
+    /// refuses to endorse a same-`id` profile body that was mutated in place
+    /// in SQLite: returns `Forbidden`, leaves full-database zero writes, and
+    /// does not attest the tampered body (plan2:D-124).
+    #[tokio::test]
+    async fn t6b_freeze_profile_original_refuses_tampered_same_id_preimage_with_zero_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("t6b_tampered_same_id.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let admin_v1 = Context::new("n", "t6b-admin", Role::Admin).unwrap();
+        let host_v1 = RegisteredFormalHost {
+            id: "host-t6b-v1".into(),
+            schema_version: HOST_SCHEMA.into(),
+            namespace: "n".into(),
+            host_id: "h-t6b".into(),
+            host_version: "1.0".into(),
+            code_digest: hash(b"t6b-host-code"),
+            grader_code_digest: hash(b"t6b-grader-code"),
+            host_uid: 1001,
+            grader_uid: 1002,
+            administrator_uid: 1003,
+            host_workspace: "/tmp/t6b-host".into(),
+            grader_workspace: "/tmp/t6b-grader".into(),
+            grader_credential_environment_key: "RSIA_GRADER_KEY".into(),
+            host_principal: hash(b"t6b-host-p"),
+            grader_principal: hash(b"t6b-grader-p"),
+            administrator_principal: hash(b"t6b-admin-p"),
+            worker_principal: hash(b"t6b-worker-p"),
+            credential_binding_digest: hash(b"t6b-cred-bind"),
+            isolated_workspace_digest: hash(b"t6b-iso-ws"),
+            grader_workspace_digest: hash(b"t6b-g-ws"),
+            snapshot: SystemSnapshot {
+                schema_version: "rsia.system_snapshot.v1".into(),
+                profile_id: "prof-t6b-v1".into(),
+                host_id: "h-t6b".into(),
+                host_version: "1.0".into(),
+                model_id: "m1".into(),
+                tools: vec![],
+                mandatory_context_digest: hash(b"mc"),
+            },
+            capabilities: evo_core::contract::HostCapabilities {
+                available: Default::default(),
+                granted: Default::default(),
+            },
+            host_surface_digest: hash(b"hs"),
+            adapter_digest: hash(b"ad"),
+            authorized_by: "t6b-admin".into(),
+        };
+        let prov_v1 = RegisteredExternalProvider {
+            id: "prov-t6b-v1".into(),
+            schema_version: PROVIDER_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: host_v1.id.clone(),
+            endpoint: "https://provider.invalid/v1".into(),
+            provider_model: "m1".into(),
+            model_digest: hash(b"m1"),
+            transport_code_digest: hash(b"tc"),
+            credential_environment_key: "RSIA_P".into(),
+            credential_principal: host_v1.host_principal.clone(),
+            currency: "USD".into(),
+            pricing_version: "pricing-v1".into(),
+            input_micros_per_million_tokens: 1,
+            output_micros_per_million_tokens: 1,
+            max_output_tokens: 128,
+            authorized_by: "t6b-admin".into(),
+        };
+        FormalRegistry::register_host(&admin_v1, &store, host_v1.clone())
+            .await
+            .unwrap();
+        FormalRegistry::register_provider(&admin_v1, &store, prov_v1.clone())
+            .await
+            .unwrap();
+        let prof_v1 = FrozenCompilerProfile {
+            id: "prof-reg-t6b-1".into(),
+            schema_version: PROFILE_SCHEMA.into(),
+            namespace: "n".into(),
+            profile_id: "prof-t6b-v1".into(),
+            version: 1,
+            host_registration_id: host_v1.id.clone(),
+            provider_registration_id: prov_v1.id.clone(),
+            resource_instrumentation_id: None,
+            system_snapshot: host_v1.snapshot.clone(),
+            capabilities: host_v1.capabilities.clone(),
+            environment_digest: hash(b"t6b-env"),
+            baseline_skill: SkillSnapshot::empty(),
+            baseline_strategy: Strategy::default(),
+            dependencies: vec![],
+            purpose: Purpose::Development,
+            application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+            authorized_by: "t6b-admin".into(),
+        };
+        FormalRegistry::freeze_profile(&admin_v1, &store, prof_v1.clone())
+            .await
+            .unwrap();
+
+        // Confirm initial profile verifies cleanly before in-place tampering.
+        {
+            let mut s = store.session().await.unwrap();
+            let closure = read_typed_closure(
+                &mut s,
+                &admin_v1,
+                &[("artifact".into(), prof_v1.id.clone())],
+            )
+            .await
+            .unwrap();
+            assert!(closure.nodes.iter().any(|n| n.id == prof_v1.id));
+            s.commit().await.unwrap();
+        }
+
+        // Mutate the stored profile body in place under the exact same id.
+        let mut tampered = prof_v1.clone();
+        tampered.authorized_by = "different-admin".into();
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &admin_v1,
+                "artifact",
+                &tampered.id,
+                admin_v1.actor(),
+                &tampered,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+
+        // Re-invoking freeze_profile on the mutated same-id body must return
+        // Forbidden and write nothing across all SQLite tables.
+        let dump_before = dump_sqlite_all_tables(&db_path);
+        let changed_admin = Context::new("n", "different-admin", Role::Admin).unwrap();
+        let res = FormalRegistry::freeze_profile(&changed_admin, &store, tampered.clone()).await;
+        assert!(
+            matches!(res, Err(Error::Forbidden)),
+            "expected Forbidden when freeze_profile is called on tampered same-id body, got {res:?}"
+        );
+        assert_eq!(
+            dump_sqlite_all_tables(&db_path),
+            dump_before,
+            "refused freeze_profile on tampered same-id body must leave zero writes"
+        );
+        {
+            let mut s = store.session().await.unwrap();
+            assert!(
+                read_typed_closure(
+                    &mut s,
+                    &admin_v1,
+                    &[("artifact".into(), tampered.id.clone())],
+                )
+                .await
+                .is_err(),
+                "tampered profile body must remain unattested after refused freeze_profile"
+            );
+            s.commit().await.unwrap();
+        }
+
+        store.close().await;
+    }
+
     /// T7 (plan2:UV-38): All seven commands routed directly through
     /// `PrincipalAuthorityService::execute` enforce Check 1
     /// (`registration_not_latest`) and Check 2 (`registration_stale`) / chain
