@@ -630,6 +630,11 @@ NOT_PROTECTED_SCHEMAS = (
     "rsia.delivery_surface.v1",
     "rsia.delivery_surface_selection.v1",
 )
+# These formats are restored with the database and are not compared item-by-item against the trusted store.
+UNCOMPARED_STORED_SCHEMAS = (
+    "rsia.registered_formal_host.v3",
+    "rsia.formal_principal_set_observation.v2",
+)
 
 def protected_facts(con,namespaces):
     # Conservative restore: later consumption requires a new backup; never reset a ledger.
