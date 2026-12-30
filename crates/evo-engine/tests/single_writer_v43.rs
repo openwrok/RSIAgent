@@ -44,18 +44,140 @@ fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
-fn formal(database: &Path, operation: &str) -> Output {
-    let mut command = serde_json::json!({"operation":operation,"database":database,
-        "namespace":"writer-test","actor":"grader","ticket_id":"missing-ticket"});
-    if operation == "grade" {
-        command["receipt_id"] = "missing-receipt".into();
-        command["target_id"] = "missing-target".into();
-        command["candidate_execution_receipt_id"] = "missing-candidate".into();
-        command["baseline_execution_receipt_id"] = "missing-baseline".into();
-        command["issued_at_unix_seconds"] = 1.into();
-    }
+fn formal(database: &Path, _operation: &str) -> Output {
+    use evo_core::contract::{
+        HostCapabilities, SYSTEM_SNAPSHOT_SCHEMA_V3, SystemSnapshotV3, TOOL_SOURCE_SCHEMA,
+        ToolSourceV1,
+    };
+    use evo_engine::formal_authority::{
+        HOST_SCHEMA_V3, LoadedRegisteredFormalHost, PRINCIPALS_SCHEMA, RegisteredFormalHostV3,
+        RegisteredPrincipal, RegisteredPrincipalSet, ServingPrincipal,
+    };
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    const SERVING_KEY: &str = "RSIA_SINGLE_WRITER_SERVING_KEY";
+    const SERVING_SECRET: &str = "single-writer-serving-secret-32b!!";
+    let env_dir = private_tempdir();
+    let ws = fs::canonicalize(env_dir.path()).unwrap();
+    let sock_dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o750))
+        .tempdir()
+        .unwrap();
+    fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o750)).unwrap();
+    let uid = fs::metadata(&ws).unwrap().uid();
+    let bin_digest = evo_core::hash(&fs::read(env!("CARGO_BIN_EXE_formal_local_host")).unwrap());
+    let mut other_uids = (26_001_u32..).filter(|u| *u != uid);
+    let (host_uid, grader_uid, admin_uid) = (
+        other_uids.next().unwrap(),
+        other_uids.next().unwrap(),
+        other_uids.next().unwrap(),
+    );
+    let mut principals = RegisteredPrincipalSet {
+        id: String::new(),
+        schema_version: PRINCIPALS_SCHEMA.into(),
+        namespace: "writer-test".into(),
+        host_registration_id: String::new(),
+        version: 1,
+        host: RegisteredPrincipal {
+            uid: host_uid,
+            actor: "writer-host".into(),
+            principal: evo_core::hash(b"writer-host-provider-secret"),
+            credential_digest: evo_core::hash(b"writer-host-socket-secret-32-byte"),
+        },
+        grader: RegisteredPrincipal {
+            uid: grader_uid,
+            actor: "writer-grader".into(),
+            principal: evo_core::hash(b"writer-grader-principal"),
+            credential_digest: evo_core::hash(b"writer-grader-socket-secret-32b!!"),
+        },
+        administrator: RegisteredPrincipal {
+            uid: admin_uid,
+            actor: "writer-admin".into(),
+            principal: evo_core::hash(b"writer-admin-principal"),
+            credential_digest: evo_core::hash(b"writer-admin-socket-secret-32b!!!"),
+        },
+        worker: RegisteredPrincipal {
+            uid,
+            actor: "writer-worker".into(),
+            principal: evo_core::hash(b"writer-worker-principal"),
+            credential_digest: evo_core::hash(b"writer-worker-socket-secret-32b!!"),
+        },
+    };
+    let cred_binding = principals.credential_binding_digest_v2().unwrap();
+    let mut v3 = RegisteredFormalHostV3 {
+        id: String::new(),
+        schema_version: HOST_SCHEMA_V3.into(),
+        namespace: "writer-test".into(),
+        host_id: "formal-local-host".into(),
+        host_version: "3.0.0".into(),
+        code_digest: evo_core::hash(b"writer-host-bin"),
+        grader_code_digest: evo_core::hash(b"writer-grader-bin"),
+        host_uid,
+        grader_uid,
+        administrator_uid: admin_uid,
+        host_workspace: "/tmp/writer-distinct-host-ws".into(),
+        grader_workspace: "/tmp/writer-distinct-grader-ws".into(),
+        grader_credential_environment_key: "RSIA_WRITER_UNUSED_GRADER_KEY".into(),
+        host_principal: principals.host.principal.clone(),
+        grader_principal: principals.grader.principal.clone(),
+        administrator_principal: principals.administrator.principal.clone(),
+        worker_principal: principals.worker.principal.clone(),
+        credential_binding_digest: cred_binding,
+        isolated_workspace_digest: evo_core::hash(b"writer-host-ws"),
+        grader_workspace_digest: evo_core::hash(b"writer-grader-ws"),
+        snapshot: SystemSnapshotV3 {
+            schema_version: SYSTEM_SNAPSHOT_SCHEMA_V3.into(),
+            profile_id: "writer-profile".into(),
+            host_id: "formal-local-host".into(),
+            host_version: "3.0.0".into(),
+            model_id: "writer-model".into(),
+            tools: vec![],
+            mandatory_context_digest: evo_core::hash(b"writer-mandatory"),
+            tool_source: ToolSourceV1 {
+                schema_version: TOOL_SOURCE_SCHEMA.into(),
+                domain: "registered_chat_wire_v1_adapter".into(),
+                producer_id: "evo-engine.RegisteredExternalTransport".into(),
+                producer_version: "rsia.chat_wire_v1.native_tool_contract.v1".into(),
+                definitions: vec![],
+            },
+        },
+        capabilities: HostCapabilities {
+            available: Default::default(),
+            granted: Default::default(),
+        },
+        host_surface_digest: evo_core::hash(b"writer-surface"),
+        adapter_digest: evo_core::hash(b"writer-adapter"),
+        authorized_by: "writer-admin".into(),
+        serving_principal: ServingPrincipal {
+            uid,
+            actor: "writer-serving".into(),
+            code_digest: bin_digest,
+            workspace: ws.to_string_lossy().into_owned(),
+            principal: evo_core::hash(SERVING_SECRET.as_bytes()),
+            credential_environment_key: SERVING_KEY.into(),
+        },
+    };
+    v3.id = v3.recompute_id().unwrap();
+    principals.host_registration_id = v3.id.clone();
+    principals.id = format!("formal-principals-{}", v3.id);
+    principals.validate_serving_host(&v3).unwrap();
+    let loaded = LoadedRegisteredFormalHost::from(v3);
+    // Socket path > SUN_LEN passes parent-dir checks, acquires .rsia.lock,
+    // opens/migrates SQLite, passes admission, then terminates cleanly in
+    // UnixListener::bind so Store::close and lock drop are exercised deterministically.
+    let socket = sock_dir.path().join("s".repeat(180));
+    let command = serde_json::json!({
+        "operation": "authority",
+        "database": database,
+        "host": loaded,
+        "principals": principals,
+        "socket": socket,
+        "connections": 1
+    });
     let mut child = Command::new(env!("CARGO_BIN_EXE_formal_local_host"))
+        .current_dir(&ws)
         .env_clear()
+        .env(SERVING_KEY, SERVING_SECRET)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
