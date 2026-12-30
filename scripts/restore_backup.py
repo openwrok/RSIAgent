@@ -631,6 +631,10 @@ UNCOMPARED_STORED_SCHEMAS = (
     "rsia.formal_principal_set_observation.v2",
 )
 
+def database_namespaces(con):
+    # The root_budget% tables need no entry here: protected_facts compares them whole.
+    return {row[0] for row in con.execute("SELECT namespace FROM revoke_watermark UNION SELECT namespace FROM objects")}
+
 def protected_facts(con,namespaces):
     # Conservative restore: later consumption requires a new backup; never reset a ledger.
     # The schema list below is mirrored by evo-storage lifecycle.rs (PROTECTED_SCHEMA_VERSIONS
@@ -726,9 +730,19 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
     with readonly(anchor) as trusted, readonly(database or backup/"rsia.sqlite3") as old:
         trusted.execute("BEGIN")
         verify_db_schema(trusted,current_migrations(),revocation_source=True)
-        accounting=protected_facts(trusted,base)
-        if accounting!=protected_facts(old,base):
+        backed_up=database_namespaces(old);current=database_namespaces(trusted)
+        accounting=protected_facts(trusted,backed_up|current)
+        if accounting!=protected_facts(old,backed_up|current):
             raise IsolationError("consumed query/alpha/dispatch/accounting facts changed; make a fresh backup")
+        # plan2:D-119: a namespace added after the backup passes only at revocation level 0.
+        # Code point order is UTF-8 byte order.
+        new_namespaces=sorted(current-backed_up)
+        for ns in new_namespaces:
+            mark=trusted.execute("SELECT seq,digest FROM revoke_watermark WHERE namespace=?",(ns,)).fetchone()
+            if mark is None:
+                raise IsolationError("namespace added after the backup has no revoke watermark")
+            if mark!=(0,"0"*64):
+                raise IsolationError("namespace added after the backup is not at revocation level 0; make a fresh backup")
         for entry in entries:
             ns=entry["namespace"]; seq,digest=base[ns]
             latest=trusted.execute("SELECT seq,digest FROM revoke_watermark WHERE namespace=?",(ns,)).fetchone()
@@ -760,7 +774,7 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
             replay.extend({"namespace":ns,**event} for event in expected)
     snapshot={"watermarks":latest_watermarks,"tombstones":sorted(anchored_tombstones,key=lambda row:(row[0],row[1])),"accounting":accounting}
     snapshot_bytes=json.dumps(snapshot,sort_keys=True,separators=(",",":"),default=lambda v:bytes(v).hex()).encode()
-    return replay,{"path_local_only":str(anchor.resolve()),"watermarks":latest_watermarks,
+    return replay,new_namespaces,{"path_local_only":str(anchor.resolve()),"watermarks":latest_watermarks,
         "control_plane_digest":hashlib.sha256(snapshot_bytes).hexdigest(),
         "verified_at":datetime.now(timezone.utc).isoformat(),
         "scope":"Operator designates this SQLite path as the current trusted control plane. Verification covers backup namespaces, all anchored revocations and non-rewound consumed facts at this observed snapshot. The source may carry later migrations than this program knows; what they added or changed is not compared. It cannot authenticate a stale copy falsely designated as current; administrator switching remains separate."}
@@ -866,7 +880,7 @@ def main():
                         raise IsolationError("data_directory_insecure")
                     private_metadata(info)
         manifest,raw,base=verify_manifest(backup)
-        events,anchor_receipt=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup)
+        events,new_namespaces,anchor_receipt=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup)
         temp.mkdir(mode=0o700)
         for entry in [manifest["database"],*manifest["blobs"]]:
             source=safe_member(backup,entry["path"]);target=temp/entry["path"]
@@ -888,13 +902,13 @@ def main():
         source_versions=[m["version"] for m in manifest["migrations"]]
         applied=apply_missing_migrations(temp/"rsia.sqlite3",source_versions)
         # Re-read the independent anchor immediately before applying/publishing.
-        latest_events,latest_anchor=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup,temp/"rsia.sqlite3")
-        if events!=latest_events or anchor_receipt["control_plane_digest"]!=latest_anchor["control_plane_digest"]:
+        latest_events,latest_namespaces,latest_anchor=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup,temp/"rsia.sqlite3")
+        if events!=latest_events or new_namespaces!=latest_namespaces or anchor_receipt["control_plane_digest"]!=latest_anchor["control_plane_digest"]:
             raise IsolationError("trusted anchor changed during restore")
         anchor_receipt=latest_anchor
         replay_delta(temp/"rsia.sqlite3",events)
         with os.fdopen(os.open(temp/"restore.json",os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"w") as receipt:
-            receipt.write(json.dumps({"schema_version":"rsia.restore_receipt.v2","backup_manifest_sha256":hashlib.sha256(raw).hexdigest(),"replayed_revoke_events":len(events),"isolated":False,"trusted_anchor":anchor_receipt,"receipt_scope":"local_only_not_for_export"})+"\n")
+            receipt.write(json.dumps({"schema_version":"rsia.restore_receipt.v3","backup_manifest_sha256":hashlib.sha256(raw).hexdigest(),"replayed_revoke_events":len(events),"isolated":False,"trusted_anchor":anchor_receipt,"receipt_scope":"local_only_not_for_export","new_namespaces":new_namespaces})+"\n")
             receipt.flush();os.fsync(receipt.fileno())
         if applied:
             # Operator-facing side record; restore.json and the startup gate are unchanged.
@@ -909,6 +923,9 @@ def main():
     except (IsolationError,OSError,sqlite3.Error,ValueError,KeyError,TypeError) as error:
         shutil.rmtree(temp,ignore_errors=True)
         print(f"ISOLATE {error}; not mounting",file=sys.stderr);return 1
+    for ns in new_namespaces:
+        # JSON quoting keeps any name on its own line.
+        print(f"NEW_NAMESPACE {json.dumps(ns)}")
     print(f"RESTORE_OK events={len(events)} migrations_applied={','.join(str(m['version']) for m in applied) or 'none'}");return 0
 
 if __name__=="__main__":

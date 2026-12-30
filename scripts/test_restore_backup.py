@@ -65,6 +65,7 @@ RECEIPT_KEYS = {
     "isolated",
     "trusted_anchor",
     "receipt_scope",
+    "new_namespaces",
 }
 ANCHOR_KEYS = {"path_local_only", "watermarks", "control_plane_digest", "verified_at", "scope"}
 
@@ -438,14 +439,16 @@ class UpgradeStepTests(unittest.TestCase):
 
 
 class RestoreTests(unittest.TestCase):
-    def assert_restored(self, dest, result, events, applied):
+    def assert_restored(self, dest, result, events, applied, new=()):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
-        self.assertEqual(result.stdout, f"RESTORE_OK events={events} migrations_applied={applied}\n")
+        named = "".join(f"NEW_NAMESPACE {json.dumps(namespace)}\n" for namespace in new)
+        self.assertEqual(result.stdout, f"{named}RESTORE_OK events={events} migrations_applied={applied}\n")
         receipt = json.loads((dest / "restore.json").read_text())
         self.assertEqual(set(receipt), RECEIPT_KEYS)
         self.assertEqual(set(receipt["trusted_anchor"]), ANCHOR_KEYS)
-        self.assertEqual(receipt["schema_version"], "rsia.restore_receipt.v2")
+        self.assertEqual(receipt["schema_version"], "rsia.restore_receipt.v3")
+        self.assertEqual(receipt["new_namespaces"], list(new))
         self.assertEqual(receipt["replayed_revoke_events"], events)
         self.assertIs(receipt["isolated"], False)
 
@@ -1621,7 +1624,7 @@ raise SystemExit(code)
         RestoreTests.assert_restored(self, dest, result, 0, "7,8,9,10")
         receipt = json.loads((dest / "restore.json").read_text())
         side = json.loads((dest / "restore.migrations.json").read_text())
-        self.assertEqual(receipt["schema_version"], "rsia.restore_receipt.v2")
+        self.assertEqual(receipt["schema_version"], "rsia.restore_receipt.v3")
         self.assertEqual(side["schema"], "rsia.restore_migrations.v1")
         self.assertEqual(side["source_versions"], [1, 2, 4, 5, 6])
         self.assertEqual(side["current_versions"], CURRENT)
@@ -2018,6 +2021,116 @@ class TrustedRevocationSourceTests(unittest.TestCase):
                 self.change(anchor, sql, parameters)
                 dest, result = scenario.restore(backup, anchor, f"changed-{name}")
                 RestoreTests.assert_isolated(self, scenario, dest, result, self.FACT_CHANGED)
+
+
+class NewNamespaceRestoreTests(unittest.TestCase):
+    """plan2:D-119, plan2:LC-07: namespaces the trusted database has and the backup does not."""
+
+    FACT_CHANGED = "consumed query/alpha/dispatch/accounting facts changed; make a fresh backup"
+    NO_WATERMARK = "namespace added after the backup has no revoke watermark"
+    NOT_LEVEL_0 = "namespace added after the backup is not at revocation level 0; make a fresh backup"
+    LEVEL_0 = (0, "0" * 64)
+
+    def setUp(self):
+        self.scenario = Scenario(self, CURRENT)
+        self.backup = self.scenario.backup()
+        self.anchor = self.scenario.anchor()
+
+    def add(self, path, namespace, mark=LEVEL_0, kind="artifact", body=None, sql=""):
+        con = connect(path)
+        if mark:
+            con.execute("INSERT INTO revoke_watermark VALUES(?,?,?)", (namespace, *mark))
+        con.execute(
+            "INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,?,'added','admin',?)",
+            (namespace, kind, json.dumps({"id": "added", **(body or {})})),
+        )
+        con.executescript(sql)
+        con.close()
+
+    def restore(self):
+        return self.scenario.restore(self.backup, self.anchor)
+
+    def assert_accepted(self, new):
+        dest, result = self.restore()
+        RestoreTests.assert_restored(self, dest, result, 0, "none", new)
+
+    def assert_refused(self, reason):
+        dest, result = self.restore()
+        RestoreTests.assert_isolated(self, self.scenario, dest, result, reason)
+
+    def test_no_new_namespace_is_an_empty_array(self):
+        self.assert_accepted([])
+
+    def test_a_level_0_namespace_with_ordinary_objects_is_accepted_and_named(self):
+        self.add(self.anchor, "ns-new", sql="INSERT INTO audit(namespace,payload,previous_hash,digest) VALUES('ns-new','{}','p','d');")
+        self.assert_accepted(["ns-new"])
+
+    def test_new_namespaces_are_listed_in_byte_order(self):
+        self.add(self.anchor, "ns-b")
+        self.add(self.anchor, "ns-Z")
+        con = connect(self.anchor)
+        con.execute("INSERT INTO revoke_watermark VALUES('ns-a',?,?)", self.LEVEL_0)
+        con.close()
+        self.assert_accepted(["ns-Z", "ns-a", "ns-b"])
+
+    def test_a_new_namespace_above_level_0_is_refused(self):
+        self.add(self.anchor, "ns-new", mark=(1, sha256_text("ns-new-1")))
+        self.assert_refused(self.NOT_LEVEL_0)
+
+    def test_a_new_namespace_at_seq_0_with_another_digest_is_refused(self):
+        self.add(self.anchor, "ns-new", mark=(0, sha256_text("ns-new-0")))
+        self.assert_refused(self.NOT_LEVEL_0)
+
+    def test_a_new_namespace_without_a_watermark_row_is_refused(self):
+        self.add(self.anchor, "ns-new", mark=None)
+        self.assert_refused(self.NO_WATERMARK)
+
+    def test_a_protected_kind_in_a_new_namespace_is_refused(self):
+        self.add(self.anchor, "ns-new", kind="budget")
+        self.assert_refused(self.FACT_CHANGED)
+
+    def test_a_protected_schema_in_a_new_namespace_is_refused(self):
+        self.add(self.anchor, "ns-new", body={"schema_version": "rsia.budget_call_ref.v1"})
+        self.assert_refused(self.FACT_CHANGED)
+
+    def test_a_budget_row_of_a_new_namespace_is_refused(self):
+        self.add(self.anchor, "ns-new", sql="INSERT INTO root_budget_namespaces VALUES('scope','ns-new');")
+        self.assert_refused(self.FACT_CHANGED)
+
+    def test_a_watermarked_namespace_only_in_the_backup_is_refused(self):
+        self.add(self.scenario.history, "ns-old")
+        self.backup = self.scenario.backup("with-ns-old")
+        self.assert_refused("missing or stale trusted revocation anchor")
+
+    def test_an_unwatermarked_namespace_only_in_the_backup_with_ordinary_objects_is_accepted(self):
+        self.add(self.scenario.history, "ns-old", mark=None)
+        self.backup = self.scenario.backup("with-ns-old")
+        self.assert_accepted([])
+
+    def test_an_unwatermarked_namespace_only_in_the_backup_with_a_protected_fact_is_refused(self):
+        self.add(self.scenario.history, "ns-old", mark=None, kind="budget")
+        self.backup = self.scenario.backup("with-ns-old")
+        self.assert_refused(self.FACT_CHANGED)
+
+    def test_a_namespace_that_appears_between_the_two_reads_is_refused(self):
+        dest = self.scenario.base / "restored"
+        upgrade = restore.apply_missing_migrations
+
+        def add_then_upgrade(*args):
+            self.add(self.anchor, "ns-late")
+            return upgrade(*args)
+
+        argv = [str(SCRIPT), "--backup", str(self.backup), "--dest", str(dest),
+                "--revoke-delta", str(self.scenario.delta(self.backup)),
+                "--trusted-revocations-db", str(self.anchor)]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(
+            restore, "apply_missing_migrations", add_then_upgrade
+        ), redirect_stdout(out), redirect_stderr(err):
+            code = restore.main()
+        self.assertEqual((code, out.getvalue()), (1, ""))
+        self.assertEqual(err.getvalue(), "ISOLATE trusted anchor changed during restore; not mounting\n")
+        self.assertFalse(dest.exists())
 
 
 class UncomparedStoredSchemasTests(unittest.TestCase):
