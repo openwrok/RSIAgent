@@ -552,6 +552,9 @@ impl SmokeTransport for BoundedChatSmokeTransport {
         else {
             return SmokeOutcome::Uncertain;
         };
+        if response.input_tokens == 0 {
+            return SmokeOutcome::Uncertain;
+        }
         let Ok(usage) = fingerprint(&(response.id.as_str(), &response.usage)) else {
             return SmokeOutcome::Uncertain;
         };

@@ -6467,6 +6467,24 @@ impl FormalTransportCapability {
         Ok(())
     }
 }
+fn formal_bounded_chat_call<'a>(
+    provider: &'a RegisteredExternalProvider,
+    credential: &'a str,
+    wire: &'a [u8],
+    timeout_ms: u64,
+) -> BoundedChatCall<'a> {
+    BoundedChatCall {
+        endpoint: &provider.endpoint,
+        credential,
+        wire,
+        timeout_ms,
+        expected_model: &provider.provider_model,
+        input_micros_per_million_tokens: provider.input_micros_per_million_tokens,
+        output_micros_per_million_tokens: provider.output_micros_per_million_tokens,
+        allow_empty_output: false,
+    }
+}
+
 impl RegisteredExternalTransport {
     pub async fn connect(ctx: &Context, store: &Store, registration_id: &str) -> Result<Self> {
         ctx.require(&[Role::Host])?;
@@ -6532,16 +6550,12 @@ impl RegisteredExternalTransport {
             output_tokens: out,
             actual_cost_micros,
             body,
-        } = send_bounded_chat(BoundedChatCall {
-            endpoint: &self.provider.endpoint,
-            credential: &self.credential,
-            wire: projection.wire_utf8(),
-            timeout_ms: registered_timeout_ms(&self.provider)?,
-            expected_model: &self.provider.provider_model,
-            input_micros_per_million_tokens: self.provider.input_micros_per_million_tokens,
-            output_micros_per_million_tokens: self.provider.output_micros_per_million_tokens,
-            allow_empty_output: false,
-        })
+        } = send_bounded_chat(formal_bounded_chat_call(
+            &self.provider,
+            &self.credential,
+            projection.wire_utf8(),
+            registered_timeout_ms(&self.provider)?,
+        ))
         .await?;
         let completion = crate::broker::TransportCompletion {
             response_id: id.clone(),
@@ -24614,5 +24628,170 @@ trait TestSetUidExt {
 impl TestSetUidExt for RegisteredPrincipalSet {
     fn admin_uid_for_test(&self) -> u32 {
         self.administrator.uid
+    }
+}
+
+#[cfg(test)]
+mod formal_bounded_chat_call_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    fn one_shot_http(response: String) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let seen = captured.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut bytes = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    bytes.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&bytes);
+                    let complete = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        let length = head
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        body.len() >= length
+                    });
+                    if n == 0 || complete {
+                        break;
+                    }
+                }
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&bytes).into_owned());
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (endpoint, captured)
+    }
+
+    fn fixture_provider(endpoint: String) -> RegisteredExternalProvider {
+        RegisteredExternalProvider {
+            id: "formal-provider-1".into(),
+            schema_version: PROVIDER_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: "formal-host-1".into(),
+            endpoint,
+            provider_model: "formal-model".into(),
+            model_digest: hash(b"formal-model"),
+            transport_code_digest: hash(b"transport"),
+            credential_environment_key: "FORMAL_KEY".into(),
+            credential_principal: hash(b"formal-secret-over-32-bytes-long!"),
+            currency: "USD".into(),
+            pricing_version: "pv-1".into(),
+            input_micros_per_million_tokens: 1_000_000,
+            output_micros_per_million_tokens: 2_000_000,
+            max_output_tokens: 64,
+            authorized_by: "admin".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn formal_bounded_chat_call_keeps_allow_empty_false_and_rejects_empty_responses() {
+        let projection = evo_core::model_protocol::project_formal_chat_v1(
+            "mandatory context",
+            &evo_core::contract::RunProjection {
+                bundle_digest: hash(b"bundle"),
+                instructions: vec!["be exact".into()],
+                tools: vec![],
+            },
+            "hello",
+            &evo_core::model_protocol::ChatProviderProjectionInput {
+                model_digest: hash(b"formal-model"),
+                provider_model: "formal-model".into(),
+                max_output_tokens: 64,
+                protocol_id: evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+                sampling_profile: evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+            },
+        )
+        .unwrap();
+        let expected_wire = projection.wire_utf8();
+
+        for (tag, message) in [
+            ("empty", serde_json::json!({"content": ""})),
+            ("whitespace", serde_json::json!({"content": " \n"})),
+            (
+                "null",
+                serde_json::json!({"content": serde_json::Value::Null}),
+            ),
+            ("missing", serde_json::json!({})),
+        ] {
+            let body = serde_json::json!({
+                "id": format!("chatcmpl-formal-{tag}"),
+                "model": "formal-model",
+                "choices": [{"message": message, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (endpoint, captured) = one_shot_http(resp);
+            let provider = fixture_provider(endpoint);
+            let call = formal_bounded_chat_call(&provider, "formal-secret", expected_wire, 5_000);
+            assert!(
+                !call.allow_empty_output,
+                "{tag}: formal path must pass allow_empty_output = false"
+            );
+            assert!(
+                send_bounded_chat(call).await.is_err(),
+                "{tag}: formal path must reject empty/whitespace/null/missing content"
+            );
+            let sent = captured.lock().unwrap();
+            assert_eq!(sent.len(), 1, "{tag}");
+            let (head, wire_body) = sent[0].split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("POST /v1/chat/completions "), "{tag}");
+            assert_eq!(
+                wire_body.as_bytes(),
+                expected_wire,
+                "{tag}: formal request wire bytes must remain unchanged"
+            );
+        }
+
+        // Control: non-empty content succeeds (including prompt_tokens = 0,
+        // confirming the smoke-only input_tokens == 0 rejection is not applied
+        // to formal calls) and sends exact projected wire bytes unchanged.
+        for (tag, prompt_tokens, expected_cost) in [("nonzero-in", 10, 20), ("zero-in", 0, 10)] {
+            let ok_body = serde_json::json!({
+                "id": format!("chatcmpl-formal-ok-{tag}"),
+                "model": "formal-model",
+                "choices": [{"message": {"content": "pong"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 5},
+            })
+            .to_string();
+            let ok_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+                ok_body.len()
+            );
+            let (endpoint, captured) = one_shot_http(ok_resp);
+            let provider = fixture_provider(endpoint);
+            let call = formal_bounded_chat_call(&provider, "formal-secret", expected_wire, 5_000);
+            let response = send_bounded_chat(call).await.unwrap();
+            assert_eq!(response.output, "pong", "{tag}");
+            assert_eq!(response.actual_cost_micros, expected_cost, "{tag}");
+            let sent = captured.lock().unwrap();
+            assert_eq!(sent.len(), 1, "{tag}");
+            let (head, wire_body) = sent[0].split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("POST /v1/chat/completions "), "{tag}");
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains("authorization: bearer formal-secret"),
+                "{tag}"
+            );
+            assert_eq!(wire_body.as_bytes(), expected_wire, "{tag}");
+        }
     }
 }

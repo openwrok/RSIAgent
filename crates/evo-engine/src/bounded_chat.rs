@@ -132,9 +132,12 @@ pub(crate) async fn send_bounded_chat(call: BoundedChatCall<'_>) -> Result<Bound
             .ok_or(Error::Internal)?;
         match message.get("content") {
             None | Some(Value::Null) => String::new(),
-            Some(Value::String(text)) if text.is_empty() => String::new(),
             Some(Value::String(text)) => {
-                evo_core::text(text, "actual provider output", 256 * 1024)?;
+                if text.len() > 256 * 1024 || text.contains('\0') {
+                    return Err(Error::Invalid(
+                        "actual provider output: expected text <= 262144 bytes".into(),
+                    ));
+                }
                 text.clone()
             }
             Some(_) => return Err(Error::Internal),

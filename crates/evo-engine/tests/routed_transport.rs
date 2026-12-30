@@ -629,8 +629,11 @@ fn the_credential_comes_from_the_named_variable_and_is_never_shown() {
 
 #[tokio::test]
 async fn empty_null_and_missing_content_remain_refused_for_routed_transport() {
+    use evo_core::model_protocol::{RoutedChatProjectionInput, project_routed_chat_v1};
+
     for message in [
         json!({"content": ""}),
+        json!({"content": " \n"}),
         json!({"content": Value::Null}),
         json!({}),
     ] {
@@ -642,4 +645,42 @@ async fn empty_null_and_missing_content_remain_refused_for_routed_transport() {
         });
         assert_uncertain_once(Reply::Json(body.to_string())).await;
     }
+
+    // Request wire bytes and non-empty zero-prompt-token handling remain
+    // unchanged for RoutedServiceTransport (the smoke-only input_tokens == 0
+    // check lives exclusively in BoundedChatSmokeTransport::send).
+    let zero_in_reply = json!({
+        "id": "chatcmpl-zero-in-routed",
+        "model": "fixture-model",
+        "choices": [{"message": {"content": "fixture output"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 5},
+    })
+    .to_string();
+    let fixture = Fixture::new(Reply::Json(zero_in_reply));
+    let transport = transport(&registration(&fixture.endpoint)).unwrap();
+    let req = request(transport.model_digest());
+    let expected_wire = project_routed_chat_v1(
+        &req,
+        &RoutedChatProjectionInput {
+            model_digest: transport.model_digest().to_owned(),
+            provider_model: "fixture-model".into(),
+            max_output_tokens: 64,
+            protocol_id: ModelProtocolId::ChatCompletionsNonstreamV1,
+            sampling_profile: SamplingProfile::TemperatureZeroV1,
+        },
+    )
+    .unwrap();
+    let (_dir, store, broker) = broker(transport, 10 * CAP).await;
+    let response = broker.dispatch(req).await.unwrap();
+    assert!(
+        matches!(response, ModelResponse::Completed { ref output, .. } if output == "fixture output"),
+        "{response:?}"
+    );
+    assert_eq!(fixture.count(), 1);
+    let sent = fixture.requests.lock().unwrap()[0].clone();
+    let (_, body) = sent.split_once("\r\n\r\n").unwrap();
+    assert_eq!(body.as_bytes(), expected_wire.wire_utf8());
+    let calls = calls(&store).await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].actual_cost_micros, Some(10));
 }
