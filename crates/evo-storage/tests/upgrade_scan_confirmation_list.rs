@@ -2249,10 +2249,81 @@ async fn malformed_confirmation_family_rows_hard_block_while_unrelated_artifacts
         }),
     )
     .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "candidate",
+        "cand-proposal-non-object",
+        &json!({
+            "id": "cand-proposal-non-object",
+            "proposal": 7,
+        }),
+    )
+    .await;
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "candidate",
+        "cand-unknown-schema-with-proposal",
+        &json!({
+            "id": "cand-unknown-schema-with-proposal",
+            "schema_version": "rsia.unknown_candidate.v9_SECRET_CAND2",
+            "proposal": {"kind": "skill"},
+        }),
+    )
+    .await;
 
-    // Counterexamples (must NEVER hard-block!): unrelated artifacts, unrelated
-    // typed_artifact_envelope record_kind, valid inactive pointer (active_release_id: null),
-    // and redacted rows across all families.
+    // Counterexamples (must NEVER hard-block!): ordinary Phase-1 skill proposal
+    // (`kind='candidate'`, no `schema_version`, `proposal` object), evaluation
+    // ticket issue receipt envelope (`evaluation_ticket_issue_receipt_v1`),
+    // unrelated artifacts, unrelated typed_artifact_envelope record_kind, valid
+    // inactive pointer (active_release_id: null), and redacted rows across all
+    // families.
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "candidate",
+        "ordinary-skill-proposal",
+        &json!({
+            "id": "ordinary-skill-proposal",
+            "owner": "agent-a",
+            "digest": "c".repeat(64),
+            "proposal": {
+                "request_key": "prop-1",
+                "run_id": "run-1",
+                "kind": "skill",
+                "parent_snapshot": "snap-1",
+                "hypothesis": "narrow hypothesis",
+                "applicability": "reference host",
+                "counterexample": "other hosts",
+                "content": "read higher priority config first",
+                "evidence_refs": [],
+                "dependencies": [],
+            },
+            "state": "proposed",
+            "improver_version": "unavailable",
+            "evaluation_id": null,
+            "approved_by": null,
+            "created_at": 1,
+        }),
+    )
+    .await;
+    let (id_ticket_receipt, body_ticket_receipt) = envelope(
+        "evaluation_ticket_issue_receipt_v1",
+        "t-receipt-1",
+        json!({
+            "schema_version": "rsia.evaluation_ticket_issue_receipt.v1",
+            "ticket_id": "t-1",
+        }),
+    );
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "artifact",
+        &id_ticket_receipt,
+        &body_ticket_receipt,
+    )
+    .await;
     fix.insert_object(
         &mut conn,
         "ns_a",
@@ -2346,6 +2417,12 @@ async fn malformed_confirmation_family_rows_hard_block_while_unrelated_artifacts
         ("artifact", "cand-bad-digest", "bundle_digest"),
         ("artifact", "cand-v9", "schema_version"),
         ("candidate", "cand-no-schema", "schema_version"),
+        ("candidate", "cand-proposal-non-object", "proposal"),
+        (
+            "candidate",
+            "cand-unknown-schema-with-proposal",
+            "schema_version",
+        ),
     ];
 
     for &(exp_kind, exp_id, exp_field) in expected_cases {
@@ -2361,8 +2438,11 @@ async fn malformed_confirmation_family_rows_hard_block_while_unrelated_artifacts
         );
     }
 
-    // Counterexamples must NOT produce any hard blocker.
+    // Counterexamples must NOT produce any hard blocker (and ordinary skill
+    // proposals must not enter confirmation_list either).
     for skip_id in [
+        "ordinary-skill-proposal",
+        id_ticket_receipt.as_str(),
         "unrelated-plain",
         "unrelated-schema",
         id_other_env.as_str(),
@@ -2377,6 +2457,12 @@ async fn malformed_confirmation_family_rows_hard_block_while_unrelated_artifacts
             "non-family/redacted row `{skip_id}` must be skipped, not hard-blocked: {serialized}"
         );
     }
+    assert!(
+        !serde_json::to_string(&report.confirmation_list)
+            .unwrap()
+            .contains("ordinary-skill-proposal"),
+        "ordinary skill proposal must not enter confirmation_list: {serialized}"
+    );
 
     // No field values may ever leak into detail strings.
     let serialized_text = serialized.to_string();
@@ -2389,6 +2475,7 @@ async fn malformed_confirmation_family_rows_hard_block_while_unrelated_artifacts
         "SECRET_REL",
         "SECRET_PTR",
         "SECRET_CAND",
+        "SECRET_CAND2",
     ] {
         assert!(
             !serialized_text.contains(secret),
