@@ -767,6 +767,24 @@ fn inspect_git_ref(worktree: &str, ref_name: &str) -> GitRefState {
     }
 }
 
+fn exec_delete_checkpoint_ref(worktree: &str, ref_name: &str, expected_oid: &str) -> bool {
+    let status = git_command_sanitized(worktree)
+        .args(["update-ref", "--no-deref", "-d", ref_name, expected_oid])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    matches!(status, Ok(st) if st.success())
+}
+
+fn exec_restore_checkpoint_ref(worktree: &str, ref_name: &str, old_oid: &str) -> bool {
+    let status = git_command_sanitized(worktree)
+        .args(["update-ref", "--no-deref", ref_name, old_oid, ""])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    matches!(status, Ok(st) if st.success())
+}
+
 fn safe_delete_checkpoint_ref(
     worktree: &str,
     ref_name: &str,
@@ -788,12 +806,7 @@ fn safe_delete_checkpoint_ref(
                 stderr_lines.push("checkpoint_ref_oid_mismatch".into());
                 return false;
             }
-            let status = git_command_sanitized(worktree)
-                .args(["update-ref", "--no-deref", "-d", ref_name, &actual_oid])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            matches!(status, Ok(st) if st.success())
+            exec_delete_checkpoint_ref(worktree, ref_name, &actual_oid)
         }
     }
 }
@@ -810,11 +823,7 @@ fn safe_restore_checkpoint_ref(
     }
     match inspect_git_ref(worktree, ref_name) {
         GitRefState::Absent => {
-            let _ = git_command_sanitized(worktree)
-                .args(["update-ref", "--no-deref", ref_name, old_oid, ""])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let _ = exec_restore_checkpoint_ref(worktree, ref_name, old_oid);
         }
         GitRefState::Symbolic => {
             stderr_lines.push("checkpoint_ref_symbolic_refused".into());
@@ -1676,6 +1685,9 @@ fn list_session_pending_files(paths: &StatePaths) -> Vec<(u64, PathBuf)> {
     let mut out = Vec::new();
     if let Ok(entries) = fs::read_dir(&paths.tool_dir) {
         for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
@@ -1743,6 +1755,18 @@ fn dedup_buffer_against_session_pending(
     state: &mut CaptureSessionState,
     lock_timeout: Duration,
 ) -> Result<usize, CaptureError> {
+    if list_session_pending_files(paths).is_empty() {
+        return Ok(0);
+    }
+
+    let _guard = acquire_session_lock(&paths.lock, lock_timeout)?;
+    let mut diag = Vec::new();
+    let disk_state = load_capture_state(&paths.capture_state(), &mut diag);
+    state.next_batch = state.next_batch.max(disk_state.next_batch);
+    if let Some(lt) = disk_state.last_trimmed_batch {
+        state.last_trimmed_batch = Some(state.last_trimmed_batch.map_or(lt, |cur| cur.max(lt)));
+    }
+
     let candidates: Vec<(u64, PathBuf)> = list_session_pending_files(paths)
         .into_iter()
         .filter(|(batch, _)| state.last_trimmed_batch.is_none_or(|lt| *batch > lt))
@@ -1751,17 +1775,13 @@ fn dedup_buffer_against_session_pending(
         return Ok(0);
     }
 
-    let _guard = acquire_session_lock(&paths.lock, lock_timeout)?;
     let (_, mut events) = read_buffer_bytes_and_events_unlocked(&paths.events)?;
-    if events.is_empty() {
-        return Ok(0);
-    }
-
     let mut removed = 0usize;
     let mut max_trimmed: Option<u64> = None;
+    let mut max_verified: Option<u64> = None;
 
-    for (batch, path) in candidates {
-        let Ok(Some(mut file)) = open_state_file_read_nofollow(&path) else {
+    for (batch, path) in &candidates {
+        let Ok(Some(mut file)) = open_state_file_read_nofollow(path) else {
             continue;
         };
         let mut raw = Vec::new();
@@ -1774,7 +1794,8 @@ fn dedup_buffer_against_session_pending(
         let Some(trace_events) = val.get("trace_events").and_then(Value::as_array) else {
             continue;
         };
-        if trace_events.is_empty() {
+        max_verified = Some(max_verified.map_or(*batch, |m| m.max(*batch)));
+        if events.is_empty() || trace_events.is_empty() {
             continue;
         }
         let k = trace_events.len();
@@ -1789,7 +1810,7 @@ fn dedup_buffer_against_session_pending(
                 let drop_len = drop_prefix + k;
                 events.drain(0..drop_len);
                 removed += drop_len;
-                max_trimmed = Some(max_trimmed.map_or(batch, |m| m.max(batch)));
+                max_trimmed = Some(max_trimmed.map_or(*batch, |m| m.max(*batch)));
                 break;
             }
         }
@@ -1797,9 +1818,18 @@ fn dedup_buffer_against_session_pending(
 
     if removed > 0 {
         write_remaining_events_unlocked(paths, &events)?;
-        if let Some(b) = max_trimmed {
-            state.last_trimmed_batch = Some(state.last_trimmed_batch.map_or(b, |lt| lt.max(b)));
-            state.next_batch = state.next_batch.max(b.saturating_add(1));
+    }
+
+    // Advance `last_trimmed_batch` and `next_batch` past the verified pending batches
+    // so once a pending file is resent and deleted, future events never collide on
+    // `ingest_id` or get re-deduplicated.
+    let advance_to = max_trimmed.or(max_verified);
+    if let Some(b) = advance_to {
+        let new_lt = Some(state.last_trimmed_batch.map_or(b, |lt| lt.max(b)));
+        let new_next = state.next_batch.max(b.saturating_add(1));
+        if removed > 0 || new_lt != state.last_trimmed_batch || new_next != state.next_batch {
+            state.last_trimmed_batch = new_lt;
+            state.next_batch = new_next;
             let _ = save_capture_state(&paths.capture_state(), state);
         }
     }
@@ -1902,6 +1932,8 @@ async fn resend_existing_pending_files(
     token: &str,
     requested_bank_id: Option<&str>,
     bank: &mut SelectedBank,
+    state_root: &Path,
+    tool: Tool,
     tool_dir: &Path,
     current_session_id: &SessionId,
     is_legacy_sweep: bool,
@@ -1916,6 +1948,9 @@ async fn resend_existing_pending_files(
     let mut pending_files: Vec<(SessionId, u64, PathBuf)> = Vec::new();
     if let Ok(entries) = fs::read_dir(tool_dir) {
         for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
@@ -1927,6 +1962,10 @@ async fn resend_existing_pending_files(
     }
     pending_files.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then(a.1.cmp(&b.1)));
 
+    let mut deduped_sids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut skipped_locked_sids: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+
     for (idx, (sid, batch, path)) in pending_files.iter().enumerate() {
         let is_own = sid == current_session_id;
         if Instant::now() >= deadline {
@@ -1937,6 +1976,33 @@ async fn resend_existing_pending_files(
                 current_session_transient_failed = true;
             }
             break;
+        }
+        if skipped_locked_sids.contains(sid.as_str()) {
+            continue;
+        }
+        // Single dedup entry point: before resending & deleting ANY session's pending
+        // file, acquire THAT session's own lock and deduplicate its buffer against its
+        // pending files. If its lock is contended, skip sending/deleting it.
+        if !deduped_sids.contains(sid.as_str()) {
+            let sid_paths = StatePaths::new(state_root, tool, sid);
+            let mut sid_state = load_capture_state(&sid_paths.capture_state(), stderr_lines);
+            match dedup_buffer_against_session_pending(
+                &sid_paths,
+                &mut sid_state,
+                runtime.lock_timeout,
+            ) {
+                Ok(_) => {
+                    deduped_sids.insert(sid.as_str().to_owned());
+                }
+                Err(err) => {
+                    skipped_locked_sids.insert(sid.as_str().to_owned());
+                    if is_own {
+                        stderr_lines.push(err.code().into());
+                        current_session_transient_failed = true;
+                    }
+                    continue;
+                }
+            }
         }
         let Ok(Some(mut file)) = open_state_file_read_nofollow(path) else {
             if is_own {
@@ -2033,8 +2099,9 @@ async fn resend_existing_pending_files(
 }
 
 /// Prunes unlinked event buffers (no `run_id` in recall state) older than
-/// `max_age` (default 7 days) AND deletes the pruned session's verified
-/// checkpoint refs and `.ckpt` directory (plan2:D-115).
+/// `max_age` (default 7 days), deletes their verified checkpoint refs and
+/// `.ckpt` directory, and also cleans up checkpoint-only idle sessions (never
+/// had events or sent any batch) inactive for at least `max_age` (plan2:D-115).
 pub fn prune_unlinked_buffers(
     tool_dir: &Path,
     tool: Tool,
@@ -2046,11 +2113,22 @@ pub fn prune_unlinked_buffers(
         return 0;
     };
     let mut removed = 0;
+    let mut capture_state_candidates: Vec<(SessionId, PathBuf, SystemTime)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
+        if let Some(sid_str) = name_str.strip_suffix(".capture.json") {
+            if let Ok(sid) = SessionId::parse(sid_str)
+                && let Ok(meta) = entry.metadata()
+                && meta.is_file()
+                && let Ok(modified) = meta.modified()
+            {
+                capture_state_candidates.push((sid, entry.path(), modified));
+            }
+            continue;
+        }
         let Some(sid_str) = name_str.strip_suffix(".events.jsonl") else {
             continue;
         };
@@ -2082,6 +2160,54 @@ pub fn prune_unlinked_buffers(
             removed += 1;
         }
     }
+
+    // 7-day cleanup for checkpoint-only idle sessions that never had events or sent any batch.
+    for (sid, _state_path, state_mod) in capture_state_candidates {
+        let paths = StatePaths::new(state_root, tool, &sid);
+        if fs::symlink_metadata(&paths.events).is_ok_and(|m| m.is_file() && m.len() > 0)
+            || session_has_pending_files(&paths)
+        {
+            continue;
+        }
+        let mut diag = Vec::new();
+        let mut state = load_capture_state(&paths.capture_state(), &mut diag);
+        let never_sent_batch = state.next_batch == 1 && state.last_trimmed_batch.is_none();
+        let has_ckpt = paths.checkpoint_state_dir().exists()
+            || state.pre_tree_sha.is_some()
+            || state.post_tree_sha.is_some();
+        if state.ended || !never_sent_batch || !has_ckpt {
+            continue;
+        }
+        let mut latest_mod = state_mod;
+        let ckpt_dir = paths.checkpoint_state_dir();
+        if let Ok(meta) = fs::symlink_metadata(&ckpt_dir)
+            && let Ok(m) = meta.modified()
+            && m > latest_mod
+        {
+            latest_mod = m;
+        }
+        if let Ok(ckpt_entries) = fs::read_dir(&ckpt_dir) {
+            for e in ckpt_entries.flatten() {
+                if let Ok(meta) = e.metadata()
+                    && let Ok(m) = meta.modified()
+                    && m > latest_mod
+                {
+                    latest_mod = m;
+                }
+            }
+        }
+        let age = now.duration_since(latest_mod).unwrap_or(Duration::ZERO);
+        if age < max_age {
+            continue;
+        }
+        cleanup_session_checkpoints_checked(&paths, &state, &mut diag);
+        state.pre_tree_sha = None;
+        state.post_tree_sha = None;
+        state.post_worktree_state_sha256 = None;
+        state.post_gap_reasons.clear();
+        let _ = save_capture_state(&paths.capture_state(), &state);
+    }
+
     removed
 }
 
@@ -2168,7 +2294,11 @@ fn find_oldest_legacy_session(
         let paths = StatePaths::new(state_root, tool, &sid);
         let state = load_capture_state(&paths.capture_state(), stderr_lines);
         let has_pending = session_has_pending_files(&paths);
+        // Checkpoint-only sessions that have never buffered events or sent any batch
+        // are NOT swept by the 30-minute rule (cleaned up only after 7 days of inactivity).
+        let has_prior_batch = state.next_batch > 1 || state.last_trimmed_batch.is_some();
         let has_uncleaned_ckpt = !state.ended
+            && has_prior_batch
             && (paths.checkpoint_state_dir().exists()
                 || state.pre_tree_sha.is_some()
                 || state.post_tree_sha.is_some());
@@ -2230,10 +2360,11 @@ async fn finalize_session_end(
         .flatten()
         .flatten()
         .any(|e| {
-            e.file_name()
-                .to_str()
-                .and_then(parse_pending_filename)
-                .is_some()
+            e.file_type().is_ok_and(|t| t.is_file())
+                && e.file_name()
+                    .to_str()
+                    .and_then(parse_pending_filename)
+                    .is_some()
         });
     let buffered_len =
         count_buffer_events_locked(paths, runtime.lock_timeout).map_err(|err| err.code())?;
@@ -2272,12 +2403,14 @@ async fn finalize_session_end(
 
     // Step 1: Resend any existing pending requests in this tool directory verbatim first.
     let resend = if has_any_pending {
-        resend_existing_pending_files(
+        let summary = resend_existing_pending_files(
             &client,
             endpoint,
             token.as_str(),
             opts.bank_id.as_deref(),
             &mut bank,
+            &opts.state_dir,
+            opts.tool,
             &paths.tool_dir,
             &paths.session_id,
             is_legacy_sweep,
@@ -2286,7 +2419,14 @@ async fn finalize_session_end(
             deadline,
             stderr_lines,
         )
-        .await
+        .await;
+        // Reload own state in case resend updated `last_trimmed_batch`/`next_batch`.
+        let reloaded = load_capture_state(&paths.capture_state(), stderr_lines);
+        state.next_batch = state.next_batch.max(reloaded.next_batch);
+        if let Some(lt) = reloaded.last_trimmed_batch {
+            state.last_trimmed_batch = Some(state.last_trimmed_batch.map_or(lt, |cur| cur.max(lt)));
+        }
+        summary
     } else {
         PendingResendSummary {
             current_session_transient_failed: false,
@@ -2323,6 +2463,9 @@ async fn finalize_session_end(
             state.post_tree_sha = Some(post_info.tree_sha);
             state.post_worktree_state_sha256 = post_info.worktree_state_sha256;
             state.post_gap_reasons = post_info.gap_reasons;
+            // Immediately persist the new `post` OID before diff-verify/staging so any
+            // subsequent cleanup after crash matches the ref OID and never leaks the ref.
+            let _ = save_capture_state(&paths.capture_state(), &state);
         }
 
         let mut diff_attachment = if !opts.no_diff {
@@ -3080,4 +3223,132 @@ pub async fn run_capture_cli(args: &[String]) -> i32 {
         eprintln!("{line}");
     }
     result.exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        GitRefState, exec_delete_checkpoint_ref, exec_restore_checkpoint_ref,
+        git_command_sanitized, inspect_git_ref,
+    };
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn git_ok(repo: &std::path::Path, args: &[&str]) -> String {
+        let out = git_command_sanitized(repo)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn init_two_commit_repo() -> (TempDir, String, String) {
+        let td = TempDir::new().expect("tempdir");
+        git_ok(td.path(), &["init", "-b", "main"]);
+        git_ok(td.path(), &["config", "user.name", "test"]);
+        git_ok(td.path(), &["config", "user.email", "test@example.invalid"]);
+        fs::write(td.path().join("f.txt"), "v1\n").expect("write v1");
+        git_ok(td.path(), &["add", "f.txt"]);
+        git_ok(td.path(), &["commit", "-m", "c1"]);
+        let oid1 = git_ok(td.path(), &["rev-parse", "HEAD"]);
+
+        fs::write(td.path().join("f.txt"), "v2\n").expect("write v2");
+        git_ok(td.path(), &["add", "f.txt"]);
+        git_ok(td.path(), &["commit", "-m", "c2"]);
+        let oid2 = git_ok(td.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(oid1, oid2);
+        (td, oid1, oid2)
+    }
+
+    fn git_show_ref_hash(repo: &std::path::Path, ref_name: &str) -> Option<String> {
+        let out = git_command_sanitized(repo)
+            .args(["show-ref", "--verify", "--hash", ref_name])
+            .output()
+            .expect("spawn git show-ref");
+        if out.status.success() {
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn exec_delete_and_restore_checkpoint_ref_enforce_no_deref_and_oldvalue_directly() {
+        let (td, oid1, oid2) = init_two_commit_repo();
+        let wt = td.path().to_str().expect("utf8 path");
+
+        // 1. Direct exec_delete_checkpoint_ref MUST pass `--no-deref`: deleting a
+        // symbolic ref pointing at `refs/heads/precious` must NEVER delete the branch.
+        git_ok(td.path(), &["branch", "precious", &oid1]);
+        let sym_del = "refs/rsia/checkpoints/sym-del/session/0/post";
+        git_ok(td.path(), &["symbolic-ref", sym_del, "refs/heads/precious"]);
+        let _ = exec_delete_checkpoint_ref(wt, sym_del, &oid1);
+        assert_eq!(
+            git_show_ref_hash(td.path(), "refs/heads/precious").as_deref(),
+            Some(oid1.as_str()),
+            "exec_delete_checkpoint_ref without --no-deref would delete target branch"
+        );
+
+        // 2. Direct exec_delete_checkpoint_ref MUST enforce `<expected_oid>` oldvalue:
+        // mismatched OID refuses deletion, matching OID deletes.
+        let dir_del = "refs/rsia/checkpoints/dir-del/session/0/post";
+        git_ok(td.path(), &["update-ref", dir_del, &oid1]);
+        assert!(
+            !exec_delete_checkpoint_ref(wt, dir_del, &oid2),
+            "delete with mismatched expected_oid must fail"
+        );
+        assert_eq!(
+            git_show_ref_hash(td.path(), dir_del).as_deref(),
+            Some(oid1.as_str()),
+            "ref must remain intact when expected_oid mismatches"
+        );
+        assert!(
+            exec_delete_checkpoint_ref(wt, dir_del, &oid1),
+            "delete with exact expected_oid must succeed"
+        );
+        assert_eq!(git_show_ref_hash(td.path(), dir_del), None);
+
+        // 3. Direct exec_restore_checkpoint_ref MUST enforce empty oldvalue `""`:
+        // it must refuse overwriting an existing direct ref, and succeed only when absent.
+        let dir_res = "refs/rsia/checkpoints/dir-res/session/0/post";
+        git_ok(td.path(), &["update-ref", dir_res, &oid1]);
+        assert!(
+            !exec_restore_checkpoint_ref(wt, dir_res, &oid2),
+            "restore must fail when ref already exists"
+        );
+        assert_eq!(
+            git_show_ref_hash(td.path(), dir_res).as_deref(),
+            Some(oid1.as_str()),
+            "existing direct ref must not be overwritten by restore"
+        );
+        let absent_res = "refs/rsia/checkpoints/absent-res/session/0/post";
+        assert!(
+            exec_restore_checkpoint_ref(wt, absent_res, &oid2),
+            "restore into absent ref must succeed"
+        );
+        assert_eq!(
+            git_show_ref_hash(td.path(), absent_res).as_deref(),
+            Some(oid2.as_str())
+        );
+
+        // 4. Direct exec_restore_checkpoint_ref MUST pass `--no-deref`: when pointed at a
+        // dangling symref targeting an unborn branch, it must fail and NEVER create that branch.
+        let sym_res = "refs/rsia/checkpoints/sym-res/session/0/post";
+        git_ok(td.path(), &["symbolic-ref", sym_res, "refs/heads/unborn"]);
+        assert!(
+            !exec_restore_checkpoint_ref(wt, sym_res, &oid1),
+            "restore on dangling symref must fail under --no-deref"
+        );
+        assert_eq!(
+            git_show_ref_hash(td.path(), "refs/heads/unborn"),
+            None,
+            "exec_restore_checkpoint_ref without --no-deref would create unborn branch"
+        );
+        assert_eq!(inspect_git_ref(wt, sym_res), GitRefState::Symbolic);
+    }
 }
