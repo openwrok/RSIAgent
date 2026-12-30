@@ -32,6 +32,13 @@ FORBIDDEN_PROD_SYMBOLS = re.compile(
     r"admit_patch_section_with_policy"
     r")\b"
 )
+FORBIDDEN_PROD_EXTRACT = re.compile(
+    r"(?:"
+    r"::\s*extract\b"
+    r"|(?<![.\w])extract\s*\("
+    r"|\bcandidates\s*::\s*\{[^}]*\bextract\b"
+    r")"
+)
 POLICY_FIELD_INIT = re.compile(
     r"\b(?P<field>reject_locators|reject_instructions)\s*:\s*(?P<rhs>[^,}\n;]+)"
 )
@@ -41,7 +48,7 @@ POLICY_FIELD_MUTATION = re.compile(
     r"|\blet\s+mut\s+[A-Za-z_][A-Za-z0-9_]*\s*(?::\s*AdmitPolicy\s*)?=\s*AdmitPolicy::STRICT\b)"
 )
 PUB_POLICY_DECL = re.compile(
-    r"\bpub\s+(?:struct\s+AdmitPolicy\b|fn\s+(?:extract|admit_[a-z_]+)_with_policy\b)"
+    r"\bpub\s+(?:struct\s+AdmitPolicy\b|fn\s+(?:extract|extract_with_policy|admit_[a-z_]+_with_policy)\b)"
 )
 
 # The syntax Rust `regex` and Python `re` read alike; anything else is refused.
@@ -355,6 +362,10 @@ def check_admit_policy_scope(root: Path) -> list[str]:
             if match := FORBIDDEN_PROD_SYMBOLS.search(prod_code):
                 failures.append(
                     f"{rel}: production code references test-only symbol {match.group(0)!r}"
+                )
+            if match := FORBIDDEN_PROD_EXTRACT.search(prod_code):
+                failures.append(
+                    f"{rel}: production code calls or imports test-only extract ({match.group(0)!r})"
                 )
             if TEST_ADMIT_POLICY_FEATURE in prod_code:
                 failures.append(

@@ -1807,12 +1807,20 @@ fn a_hit_on_the_whole_command_drops_the_candidate() {
     assert_eq!(got.gap_reasons, ["output_tripwire:github_token"]);
 }
 
-/// A changed byte of the rule file is a change of the schema.
+/// Verifies the draft admission notice is present and no unintended bytes
+/// changed in `governance/memory-extractor.toml` (unit test only, not a frozen
+/// guard; expected to update when draft rules change while extraction stays
+/// disabled).
 #[test]
 fn the_rule_file_is_the_reviewed_one() {
     let bytes = include_bytes!("../../../governance/memory-extractor.toml");
+    let text = std::str::from_utf8(bytes).unwrap();
+    assert!(
+        text.contains("# DRAFT / NOT FINAL:"),
+        "admission section must carry the draft notice"
+    );
     assert_eq!(
         evo_core::hash(bytes),
-        "3675d414e1c41ce8a3fc0cd33bb2e9483c68185a3a027aee2617a44a10b043dd"
+        "1df0bc8c5ef547af374d9778196385926a7a0c4d20b76e2b2a9991a04ab2a143"
     );
 }

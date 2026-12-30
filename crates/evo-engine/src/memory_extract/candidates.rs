@@ -62,21 +62,35 @@ pub struct Extraction {
     pub prepared: Prepared,
 }
 
-/// Gate extraction behind the bank's `extraction_enabled` switch (plan2:D-39).
-/// When disabled, returns `Conflict("extraction_disabled")` immediately with
-/// zero work and zero candidates.
+/// Master kill-switch for deterministic memory extraction (plan2:D-39, plan2:A1-07).
+/// Must remain `false` until the sealed `plan2:A1-07` check passes and enabling
+/// extraction is explicitly approved.
+pub const EXTRACTION_RULES_FINAL: bool = false;
+
+/// Gate extraction behind both `EXTRACTION_RULES_FINAL` and the bank's
+/// `extraction_enabled` switch (plan2:D-39, plan2:A1-07). When either is
+/// `false`, returns `Conflict("extraction_disabled")` immediately with zero
+/// work and zero candidates.
 pub fn extract_if_enabled(
     extraction_enabled: bool,
     events: &[TraceEvent],
     diff: Option<DiffInput<'_>>,
 ) -> Result<Extraction> {
-    if !extraction_enabled {
+    if !EXTRACTION_RULES_FINAL || !extraction_enabled {
+        let _ = (events, diff);
         return Err(Error::Conflict("extraction_disabled".into()));
     }
-    extract(events, diff)
+    extract_inner(events, diff, AdmitPolicy::STRICT)
 }
 
+#[cfg(feature = "test-admit-policy")]
+#[doc(hidden)]
 pub fn extract(events: &[TraceEvent], diff: Option<DiffInput<'_>>) -> Result<Extraction> {
+    extract_with_policy(events, diff, AdmitPolicy::STRICT)
+}
+
+#[cfg(all(not(feature = "test-admit-policy"), test))]
+pub(super) fn extract(events: &[TraceEvent], diff: Option<DiffInput<'_>>) -> Result<Extraction> {
     extract_with_policy(events, diff, AdmitPolicy::STRICT)
 }
 
@@ -90,7 +104,7 @@ pub fn extract_with_policy(
     extract_inner(events, diff, policy)
 }
 
-#[cfg(not(feature = "test-admit-policy"))]
+#[cfg(all(not(feature = "test-admit-policy"), test))]
 pub(super) fn extract_with_policy(
     events: &[TraceEvent],
     diff: Option<DiffInput<'_>>,

@@ -85,8 +85,34 @@ class MemoryExtractorTests(unittest.TestCase):
             self.assertTrue(extractor.check_admit_policy_scope(tmp))
             http_lib.write_text("/* block comment */ pub fn f() { let _ = extract_with_policy; }\n", encoding="utf-8")
             self.assertTrue(extractor.check_admit_policy_scope(tmp))
+            # Production code outside memory_extract calling or importing `extract` fails.
+            for bad_extract in (
+                "pub fn f() { let _ = extract(&[], None); }\n",
+                "use evo_engine::memory_extract::candidates::extract;\n",
+                "use evo_engine::memory_extract::candidates::{Candidate, extract};\n",
+                "pub fn f() { let _ = evo_engine::memory_extract::candidates::extract(&[], None); }\n",
+            ):
+                http_lib.write_text(bad_extract, encoding="utf-8")
+                self.assertTrue(extractor.check_admit_policy_scope(tmp), bad_extract)
+            # `#[cfg(test)]` calling `extract` outside memory_extract is allowed.
+            http_lib.write_text(
+                "#[cfg(test)] mod tests { fn t() { let _ = evo_engine::memory_extract::candidates::extract(&[], None); } }\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(extractor.check_admit_policy_scope(tmp), [])
             http_lib.write_text("pub fn ok() {}\n", encoding="utf-8")
             self.assertEqual(extractor.check_admit_policy_scope(tmp), [])
+
+            # Ungated `pub fn extract` inside memory_extract fails.
+            cand_rs = tmp / "crates/evo-engine/src/memory_extract/candidates.rs"
+            cand_rs.write_text("pub fn extract() {}\n", encoding="utf-8")
+            self.assertTrue(extractor.check_admit_policy_scope(tmp))
+            cand_rs.write_text(
+                '#[cfg(feature = "test-admit-policy")]\npub fn extract() {}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(extractor.check_admit_policy_scope(tmp), [])
+            cand_rs.unlink()
 
             # Enabling test-admit-policy in default features or dependencies fails.
             eng_toml = tmp / "crates/evo-engine/Cargo.toml"
