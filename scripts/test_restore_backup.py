@@ -2100,12 +2100,22 @@ class NewNamespaceRestoreTests(unittest.TestCase):
         self.add(self.anchor, "ns-new", kind="tombstone")
         self.assert_refused("namespace added after the backup has a tombstone at revocation level 0")
 
+    def _unwatermarked_backup_reason(self, *namespaces):
+        names = ", ".join(namespaces)
+        return (
+            f"backup has namespace(s) with state and no revoke watermark ({names}); "
+            "restore with the older script and program that produced this backup, "
+            "start and stop it cleanly once, upgrade with `rsia upgrade-snapshot`, "
+            "and make a fresh backup"
+        )
+
     def test_a_later_revocation_of_a_namespace_the_manifest_does_not_know_is_refused(self):
         self.add(self.scenario.history, "ns-old", mark=None)
         self.backup = self.scenario.backup("with-ns-old")
         self.add(self.anchor, "ns-old")
-        self.assert_accepted([])
-        shutil.rmtree(self.scenario.base / "restored")
+        # Even at level 0 in the trusted anchor, the backup copy itself still
+        # lacks a watermark row for ns-old and cannot boot on Phase 2.
+        self.assert_refused(self._unwatermarked_backup_reason("ns-old"))
         con = connect(self.anchor)
         con.execute("UPDATE revoke_watermark SET seq=1,digest=? WHERE namespace='ns-old'", (sha256_text("1"),))
         con.close()
@@ -2128,10 +2138,89 @@ class NewNamespaceRestoreTests(unittest.TestCase):
         self.backup = self.scenario.backup("with-ns-old")
         self.assert_refused("missing or stale trusted revocation anchor")
 
-    def test_an_unwatermarked_namespace_only_in_the_backup_with_ordinary_objects_is_accepted(self):
-        self.add(self.scenario.history, "ns-old", mark=None)
-        self.backup = self.scenario.backup("with-ns-old")
+    def test_an_unwatermarked_namespace_with_state_in_backup_is_refused_before_writing_dest(self):
+        cases = [
+            (
+                "objects",
+                "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ns-obj','artifact','a1','admin','{\"id\":\"a1\"}')",
+                ["ns-obj"],
+            ),
+            (
+                "audit",
+                "INSERT INTO audit(namespace,payload,previous_hash,digest) VALUES('ns-audit','{}','p','d')",
+                ["ns-audit"],
+            ),
+            (
+                "root_budget_namespaces",
+                "INSERT INTO root_budget_namespaces(billing_scope,namespace) VALUES('scope','ns-budget')",
+                ["ns-budget"],
+            ),
+            (
+                "multiple-sorted",
+                "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ns-z','artifact','a1','admin','{\"id\":\"a1\"}');"
+                "INSERT INTO audit(namespace,payload,previous_hash,digest) VALUES('ns-a','{}','p','d');",
+                ["ns-a", "ns-z"],
+            ),
+        ]
+        for label, sql_stmt, expected_ns in cases:
+            with self.subTest(label=label):
+                scenario = Scenario(self, CURRENT)
+                con = connect(scenario.history)
+                con.executescript(sql_stmt)
+                con.close()
+                backup = scenario.backup(f"unwatermarked-{label}")
+                anchor = scenario.anchor(f"anchor-{label}")
+                dest = scenario.base / f"dest-{label}"
+                delta = scenario.delta(backup)
+                argv = [str(SCRIPT), "--backup", str(backup), "--dest", str(dest),
+                        "--revoke-delta", str(delta), "--trusted-revocations-db", str(anchor)]
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with mock.patch.object(sys, "argv", argv), \
+                     mock.patch.object(Path, "mkdir", side_effect=AssertionError("refusal created a temporary directory")), \
+                     redirect_stdout(stdout), redirect_stderr(stderr):
+                    code = restore.main()
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(
+                    stderr.getvalue(),
+                    f"ISOLATE {self._unwatermarked_backup_reason(*expected_ns)}; not mounting\n",
+                )
+                self.assertFalse(dest.exists())
+                self.assertEqual(list(dest.parent.glob(f".{dest.name}.restore-*")), [])
+
+    def test_an_unwatermarked_namespace_without_state_in_backup_is_accepted(self):
+        # A namespace with no rows in objects/audit/root_budget_namespaces
+        # (here only an idempotency row) passes both restore and Phase-2 Store::open.
+        con = connect(self.scenario.history)
+        con.execute(
+            "INSERT INTO idempotency VALUES('ns-stateless','actor','op','k','p','s','{}',0)"
+        )
+        con.close()
+        self.backup = self.scenario.backup("with-stateless-ns")
+        self.anchor = self.scenario.anchor("anchor-stateless-ns")
         self.assert_accepted([])
+
+    def test_an_unwatermarked_namespace_with_state_in_backup_is_refused_when_anchor_has_level_0(self):
+        self.add(self.scenario.history, "ns-old", mark=None)
+        self.backup = self.scenario.backup("with-ns-old-anchor-l0")
+        self.add(self.anchor, "ns-old", mark=self.LEVEL_0)
+        dest = self.scenario.base / "refused-anchor-l0"
+        delta = self.scenario.delta(self.backup)
+        argv = [str(SCRIPT), "--backup", str(self.backup), "--dest", str(dest),
+                "--revoke-delta", str(delta), "--trusted-revocations-db", str(self.anchor)]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(Path, "mkdir", side_effect=AssertionError("refusal created a temporary directory")), \
+             redirect_stdout(stdout), redirect_stderr(stderr):
+            code = restore.main()
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(
+            stderr.getvalue(),
+            f"ISOLATE {self._unwatermarked_backup_reason('ns-old')}; not mounting\n",
+        )
+        self.assertFalse(dest.exists())
+        self.assertEqual(list(dest.parent.glob(f".{dest.name}.restore-*")), [])
 
     def test_an_unwatermarked_namespace_only_in_the_backup_with_a_protected_fact_is_refused(self):
         self.add(self.scenario.history, "ns-old", mark=None, kind="budget")

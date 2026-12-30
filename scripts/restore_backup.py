@@ -635,6 +635,20 @@ def database_namespaces(con):
     # The root_budget% tables need no entry here: protected_facts compares them whole.
     return {row[0] for row in con.execute("SELECT namespace FROM revoke_watermark UNION SELECT namespace FROM objects UNION SELECT namespace FROM audit")}
 
+def state_namespaces(con):
+    # Exact table set checked pre-migration by Phase-2 Store::open (plan2:D-119, plan2:A1-21).
+    tables = {
+        row[0]
+        for row in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('objects','audit','root_budget_namespaces')"
+        )
+    }
+    namespaces = set()
+    for table in ("objects", "audit", "root_budget_namespaces"):
+        if table in tables:
+            namespaces.update(row[0] for row in con.execute(f"SELECT DISTINCT namespace FROM {table}"))
+    return namespaces
+
 def protected_facts(con,namespaces):
     # Conservative restore: later consumption requires a new backup; never reset a ledger.
     # The schema list below is mirrored by evo-storage lifecycle.rs (PROTECTED_SCHEMA_VERSIONS
@@ -746,10 +760,23 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
             if trusted.execute("SELECT 1 FROM objects WHERE namespace=? AND kind='tombstone'",(ns,)).fetchone():
                 raise IsolationError("namespace added after the backup has a tombstone at revocation level 0")
         # The delta covers only the namespaces of the manifest: a later revocation elsewhere would be lost.
-        for ns in sorted(backed_up-base.keys()):
+        backup_state=state_namespaces(old)
+        for ns in sorted((backed_up|backup_state)-base.keys()):
             mark=trusted.execute("SELECT seq,digest FROM revoke_watermark WHERE namespace=?",(ns,)).fetchone()
             if mark not in (None,(0,"0"*64)):
                 raise IsolationError("namespace without a watermark in the backup was revoked later; make a fresh backup")
+        # Phase-2 Store::open refuses any namespace with persisted state and no
+        # revoke_watermark row; reject before writing any target files even if
+        # the trusted database already backfilled level 0.
+        unwatermarked_state=sorted(backup_state-base.keys())
+        if unwatermarked_state:
+            names=", ".join(unwatermarked_state)
+            raise IsolationError(
+                f"backup has namespace(s) with state and no revoke watermark ({names}); "
+                "restore with the older script and program that produced this backup, "
+                "start and stop it cleanly once, upgrade with `rsia upgrade-snapshot`, "
+                "and make a fresh backup"
+            )
         for entry in entries:
             ns=entry["namespace"]; seq,digest=base[ns]
             latest=trusted.execute("SELECT seq,digest FROM revoke_watermark WHERE namespace=?",(ns,)).fetchone()
