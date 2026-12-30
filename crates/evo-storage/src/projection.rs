@@ -98,6 +98,71 @@ impl BackfillReport {
         })
         .map_err(internal)
     }
+
+    /// Startup stderr lines: the summary event followed by one JSON line per
+    /// untimed projection, per report-only digest fallback, and per unknown
+    /// candidate schema version (`plan2:A1-16`, `plan2:D-104`).
+    pub fn log_lines(&self) -> Result<Vec<String>> {
+        #[derive(Serialize)]
+        struct UntimedLine<'a> {
+            event: &'static str,
+            namespace: &'a str,
+            class: &'static str,
+            id: &'a str,
+        }
+        #[derive(Serialize)]
+        struct ReportOnlyDigestLine<'a> {
+            event: &'static str,
+            namespace: &'a str,
+            report_id: &'a str,
+            reason: &'static str,
+        }
+        #[derive(Serialize)]
+        struct UnknownCandidateVersionLine<'a> {
+            event: &'static str,
+            schema_version: &'a str,
+            count: u64,
+        }
+        let mut lines = Vec::with_capacity(
+            1 + self.untimed.len()
+                + self.report_only_digests.len()
+                + self.unknown_candidate_versions.len(),
+        );
+        lines.push(self.json_line()?);
+        for item in &self.untimed {
+            lines.push(
+                serde_json::to_string(&UntimedLine {
+                    event: "projection_backfill_untimed",
+                    namespace: &item.namespace,
+                    class: item.class,
+                    id: &item.id,
+                })
+                .map_err(internal)?,
+            );
+        }
+        for item in &self.report_only_digests {
+            lines.push(
+                serde_json::to_string(&ReportOnlyDigestLine {
+                    event: "projection_backfill_report_only_digest",
+                    namespace: &item.namespace,
+                    report_id: &item.report_id,
+                    reason: item.reason,
+                })
+                .map_err(internal)?,
+            );
+        }
+        for (schema_version, &count) in &self.unknown_candidate_versions {
+            lines.push(
+                serde_json::to_string(&UnknownCandidateVersionLine {
+                    event: "projection_backfill_unknown_candidate_version",
+                    schema_version,
+                    count,
+                })
+                .map_err(internal)?,
+            );
+        }
+        Ok(lines)
+    }
 }
 
 /// Write the missing projection rows of every namespace in one transaction.

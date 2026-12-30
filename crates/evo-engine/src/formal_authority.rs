@@ -1055,6 +1055,7 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
                 | "rsia.monitoring.consolidation_staging.v1"
                 | "rsia.monitoring.consolidation_run.v1"
                 | "rsia.monitoring.environment_drift.v1"
+                | "rsia.finding_ack.v1"
                 | "rsia.authenticated_bundle.v1"
                 | "rsia.authenticated_bundle.v2"
                 | "rsia.authenticated_bundle.v3"
@@ -13096,6 +13097,9 @@ impl PrincipalAuthorityService {
 impl OwnedPrincipalAuthority {
     async fn serve(&self, path: &std::path::Path, connections: u16) -> Result<Value> {
         use std::os::unix::fs::PermissionsExt;
+        if !evo_storage::projection::projections_complete(&self.store).await? {
+            return Err(Error::Conflict("projection_backfill_required".into()));
+        }
         let listener = tokio::net::UnixListener::bind(path).map_err(|_| Error::Forbidden)?;
         let serving = async {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
