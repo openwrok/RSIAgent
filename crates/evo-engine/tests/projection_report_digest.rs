@@ -69,19 +69,44 @@ async fn external_early_stopped_row_matches_the_view() {
 
 #[tokio::test]
 async fn external_invalid_row_matches_the_view() {
+    use evo_storage::sqlx::{self, Connection, SqliteConnection, sqlite::SqliteConnectOptions};
     let meta: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/provider_other_build/meta.json")).unwrap();
     let (_directory, path) = current("ticket");
     let store = Store::open(&path).await.unwrap();
+    let ticket_id = meta["ticket_id"].as_str().unwrap();
     IndependentEvaluationControl::invalidate(
         &Context::new("n", "grader", Role::Evaluator).unwrap(),
         &store,
-        meta["ticket_id"].as_str().unwrap(),
+        ticket_id,
         "environment_mismatch",
         evo_core::now().unwrap(),
     )
     .await
     .unwrap();
+    // Live invalidation writes view_report_index immediately with the exact digest.
+    let live_view = IndependentEvaluationControl::verified_report_view(&admin(), &store, ticket_id)
+        .await
+        .unwrap();
+    {
+        let mut conn = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+        let live_digest: String = sqlx::query_scalar(
+            "SELECT report_digest FROM view_report_index WHERE namespace='n' AND report_id=?",
+        )
+        .bind(ticket_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(live_digest, live_view.report_digest);
+        // Clear view_report_index to also verify legacy backfill + untimed reporting.
+        sqlx::query("DELETE FROM view_report_index")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
     compare(&store, &path, VerifiedReportVariant::Invalid).await;
     store.close().await;
 }

@@ -984,7 +984,7 @@ async fn h1_05_revocation_sentinel_zero_leak_across_all_ten_wired_views() {
                 "{phase} {op} leaked sentinel: {serialized}"
             );
             match op {
-                "view.candidates.list" | "view.candidates.pending" => {
+                "view.candidates.list" => {
                     assert!(
                         resp["items"]
                             .as_array()
@@ -992,6 +992,24 @@ async fn h1_05_revocation_sentinel_zero_leak_across_all_ten_wired_views() {
                             .contains(&json!({"id": "cand-h1-rev", "state": "revoked"})),
                         "{phase} {op}: {resp}"
                     );
+                }
+                "view.candidates.pending" => {
+                    let items = resp["items"].as_array().unwrap();
+                    if phase == "pre-cleanup" {
+                        assert!(
+                            items.contains(&json!({"id": "cand-h1-rev", "state": "revoked"})),
+                            "{phase} {op}: {resp}"
+                        );
+                    } else {
+                        assert!(
+                            !items.iter().any(|it| {
+                                it.get("id").and_then(Value::as_str) == Some("cand-h1-rev")
+                                    || it.get("candidate_id").and_then(Value::as_str)
+                                        == Some("cand-h1-rev")
+                            }),
+                            "{phase} {op} must omit revoked candidate once cleanup updates projection: {resp}"
+                        );
+                    }
                 }
                 "view.candidate.diff" => {
                     assert_eq!(resp["candidate_id"], "cand-h1-rev");
