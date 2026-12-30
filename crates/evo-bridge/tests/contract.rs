@@ -52,6 +52,7 @@ const DUAL_RUN_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/tools/propose"),
     ("POST", "/v1/tools/inspect"),
     ("POST", "/v1/host/trace"),
+    ("POST", "/v1/host/memory/ingest_trace"),
 ];
 
 /// Routes present in the normative HTTP route table whose server-side handlers
@@ -59,7 +60,6 @@ const DUAL_RUN_ROUTES: &[(&str, &str)] = &[
 /// the mock server and probed against real `rsia serve` to assert unmounted 404
 /// so this list fails loudly the moment a route lands on the real server.
 const MOCK_ONLY_ROUTES: &[(&str, &str)] = &[
-    ("POST", "/v1/host/memory/ingest_trace"),
     ("POST", "/v1/host/memory/snapshot"),
     ("POST", "/v1/host/memory/snapshot/renew"),
     ("POST", "/v1/host/memory/promote_scope"),
@@ -1732,6 +1732,120 @@ async fn dual_run_contract_table_matches_mock_and_real_serve() {
             ),
             expected_status: 403,
             expected_error_code: Some("forbidden"),
+            response_schema: None,
+        },
+        CaseSpec {
+            name: "ingest_trace_reject_missing_token",
+            method: Method::POST,
+            path: "/v1/host/memory/ingest_trace",
+            token: None,
+            extra_headers: &[],
+            raw_body: Some("{}".into()),
+            expected_status: 401,
+            expected_error_code: Some("bearer_token_required"),
+            response_schema: None,
+        },
+        CaseSpec {
+            name: "ingest_trace_reject_agent_role",
+            method: Method::POST,
+            path: "/v1/host/memory/ingest_trace",
+            token: Some(AGENT_TOKEN),
+            extra_headers: &[],
+            raw_body: Some("{}".into()),
+            expected_status: 403,
+            expected_error_code: Some("forbidden"),
+            response_schema: None,
+        },
+        CaseSpec {
+            name: "ingest_trace_reject_empty_object",
+            method: Method::POST,
+            path: "/v1/host/memory/ingest_trace",
+            token: Some(HOST_TOKEN),
+            extra_headers: &[],
+            raw_body: Some("{}".into()),
+            expected_status: 400,
+            expected_error_code: Some("invalid_memory_ingest_trace_payload"),
+            response_schema: None,
+        },
+        CaseSpec {
+            name: "ingest_trace_reject_reserved_scope_prefix",
+            method: Method::POST,
+            path: "/v1/host/memory/ingest_trace",
+            token: Some(HOST_TOKEN),
+            extra_headers: &[],
+            raw_body: Some(
+                json!({
+                    "schema_version": "rsia.memory_ingest.v1",
+                    "bank_id": "bank_missing",
+                    "bank_epoch_id": "bep_missing",
+                    "ingest_id": "ing-dual-sess",
+                    "run_id": "run-missing",
+                    "scope_id": "sess:00000000000000000000000000000000",
+                    "role_tag": "main",
+                    "trace_events": [{
+                        "event_index": 0,
+                        "kind": "message",
+                        "role": "user",
+                        "tool_class": null,
+                        "call_id": null,
+                        "command": null,
+                        "path": null,
+                        "outcome": null,
+                        "exit_code": null,
+                        "content": "hi"
+                    }],
+                    "workspace_diff_attachment": null
+                })
+                .to_string(),
+            ),
+            expected_status: 400,
+            expected_error_code: Some("reserved_scope_prefix"),
+            response_schema: None,
+        },
+        CaseSpec {
+            name: "ingest_trace_over_64kib_bypasses_root_cap_and_hits_404",
+            method: Method::POST,
+            path: "/v1/host/memory/ingest_trace",
+            token: Some(HOST_TOKEN),
+            extra_headers: &[],
+            raw_body: Some(padded_json(
+                &json!({
+                    "schema_version": "rsia.memory_ingest.v1",
+                    "bank_id": "bank_missing",
+                    "bank_epoch_id": "bep_missing",
+                    "ingest_id": "ing-dual-65k",
+                    "run_id": "run-missing",
+                    "scope_id": "proj:demo",
+                    "role_tag": "main",
+                    "trace_events": [{
+                        "event_index": 0,
+                        "kind": "message",
+                        "role": "user",
+                        "tool_class": null,
+                        "call_id": null,
+                        "command": null,
+                        "path": null,
+                        "outcome": null,
+                        "exit_code": null,
+                        "content": "hi"
+                    }],
+                    "workspace_diff_attachment": null
+                }),
+                MAX_HTTP_BODY_BYTES + 1,
+            )),
+            expected_status: 404,
+            expected_error_code: Some("not_found"),
+            response_schema: None,
+        },
+        CaseSpec {
+            name: "ingest_trace_reject_over_2mib_json_413",
+            method: Method::POST,
+            path: "/v1/host/memory/ingest_trace",
+            token: Some(HOST_TOKEN),
+            extra_headers: &[],
+            raw_body: Some(padded_json(&json!({}), MAX_INGEST_BODY_BYTES + 1)),
+            expected_status: 413,
+            expected_error_code: Some("payload_too_large"),
             response_schema: None,
         },
     ];
@@ -3692,18 +3806,17 @@ async fn known_divergences_pin_current_real_serve_gaps() {
 
     // 2. 65,537-byte body (1 byte over 64 KiB) across all four tool routes
     //    (prepare, feedback, propose, inspect):
-    //    mock returns normative JSON 413 payload_too_large;
-    //    real currently returns non-JSON text/plain 413 "length limit exceeded".
+    //    both mock and real now return normative JSON 413 payload_too_large (plan2:A1-15).
     let over_64k = padded_prepare_json("rk-over-64k", MAX_HTTP_BODY_BYTES + 1);
     let over_64k_tool_cases = [
         (
-            "prepare_65537_bytes_mock",
+            "prepare_65537_bytes",
             "/v1/tools/prepare",
             over_64k.clone(),
             over_64k.clone(),
         ),
         (
-            "feedback_65537_bytes_mock",
+            "feedback_65537_bytes",
             "/v1/tools/feedback",
             padded_json(
                 &json!({
@@ -3725,7 +3838,7 @@ async fn known_divergences_pin_current_real_serve_gaps() {
             ),
         ),
         (
-            "propose_65537_bytes_mock",
+            "propose_65537_bytes",
             "/v1/tools/propose",
             padded_json(
                 &json!({
@@ -3755,7 +3868,7 @@ async fn known_divergences_pin_current_real_serve_gaps() {
             ),
         ),
         (
-            "inspect_65537_bytes_mock",
+            "inspect_65537_bytes",
             "/v1/tools/inspect",
             padded_json(
                 &json!({"kind": "run", "id": m_exact_run_id}),
@@ -3768,70 +3881,25 @@ async fn known_divergences_pin_current_real_serve_gaps() {
         ),
     ];
     for (case_name, path, m_body, r_body) in over_64k_tool_cases {
-        let m_over = send_case(
-            &client,
-            &mock.base_url,
-            &CaseSpec {
-                name: case_name,
-                method: Method::POST,
-                path,
-                token: Some(AGENT_TOKEN),
-                extra_headers: &[],
-                raw_body: Some(m_body),
-                expected_status: 413,
-                expected_error_code: Some("payload_too_large"),
-                response_schema: None,
-            },
-        )
-        .await;
-        assert_eq!(
-            m_over.status, 413,
-            "[{case_name}] mock body={}",
-            m_over.body
-        );
-        assert_eq!(
-            m_over.error_code.as_deref(),
-            Some("payload_too_large"),
-            "[{case_name}]"
-        );
-        errors
-            .validate_error(
-                &format!("POST {path}"),
-                m_over.status,
-                &m_over.body,
-                &schemas,
-            )
-            .unwrap();
-
-        let r_over = send_raw(
-            &client,
-            &real.base_url,
-            Method::POST,
+        let m_spec = CaseSpec {
+            name: case_name,
+            method: Method::POST,
             path,
-            Some(AGENT_TOKEN),
-            &[],
-            Some(&r_body),
-        )
-        .await;
-        assert_eq!(
-            r_over.status, 413,
-            "[{case_name}] real server must reject 65,537 B with 413"
-        );
-        assert!(
-            serde_json::from_slice::<Value>(&r_over.bytes).is_err(),
-            "[{case_name}] known divergence resolved: real server now returns JSON on 413 ({:?}); update contract test to exact parity",
-            String::from_utf8_lossy(&r_over.bytes)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&r_over.bytes),
-            "length limit exceeded",
-            "[{case_name}] real server 413 body changed from expected plain text"
-        );
+            token: Some(AGENT_TOKEN),
+            extra_headers: &[],
+            raw_body: Some(m_body),
+            expected_status: 413,
+            expected_error_code: Some("payload_too_large"),
+            response_schema: None,
+        };
+        let r_spec = m_spec.with_body(r_body);
+        let m_over = send_case(&client, &mock.base_url, &m_spec).await;
+        let r_over = send_case(&client, &real.base_url, &r_spec).await;
+        assert_case_matches(&m_spec, &m_over, &r_over, &schemas, &errors);
     }
 
     // 3. 65,537-byte body to a nonexistent route:
-    //    mock returns 404 (route check runs first);
-    //    real currently returns non-JSON 413 (RequestBodyLimitLayer wraps router).
+    //    both mock and real now return 404 (route matching runs before route-group body limits).
     let m_unmounted_over = send_raw(
         &client,
         &mock.base_url,
@@ -3857,16 +3925,8 @@ async fn known_divergences_pin_current_real_serve_gaps() {
     )
     .await;
     assert_eq!(
-        r_unmounted_over.status, 413,
-        "known divergence changed: real server no longer returns 413 before routing on /v1/does-not-exist"
-    );
-    assert!(
-        serde_json::from_slice::<Value>(&r_unmounted_over.bytes).is_err(),
-        "known divergence resolved: real server now returns JSON on unmounted 413"
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&r_unmounted_over.bytes),
-        "length limit exceeded"
+        r_unmounted_over.status, 404,
+        "real server returns 404 for unmounted route, matching mock"
     );
 
     // 4. POST /v1/tools/prepare with protocol_version: 2:
@@ -4140,43 +4200,26 @@ async fn known_divergences_pin_current_real_serve_gaps() {
         r_nul.body
     );
 
-    // >64 KiB body on POST /v1/host/trace: mock 413 JSON, real 413 plain text.
-    let m_trace_over = send_case(
-        &client,
-        &mock.base_url,
-        &CaseSpec {
-            name: "host_trace_65537_bytes_mock",
-            method: Method::POST,
-            path: "/v1/host/trace",
-            token: Some(HOST_TOKEN),
-            extra_headers: &[],
-            raw_body: Some(over_64k.clone()),
-            expected_status: 413,
-            expected_error_code: Some("payload_too_large"),
-            response_schema: None,
-        },
-    )
-    .await;
-    assert_eq!(m_trace_over.status, 413);
-    assert_eq!(
-        m_trace_over.error_code.as_deref(),
-        Some("payload_too_large")
-    );
-    let r_trace_over = send_raw(
-        &client,
-        &real.base_url,
-        Method::POST,
-        "/v1/host/trace",
-        Some(HOST_TOKEN),
-        &[],
-        Some(&over_64k),
-    )
-    .await;
-    assert_eq!(r_trace_over.status, 413);
-    assert!(serde_json::from_slice::<Value>(&r_trace_over.bytes).is_err());
-    assert_eq!(
-        String::from_utf8_lossy(&r_trace_over.bytes),
-        "length limit exceeded"
+    // >64 KiB body on POST /v1/host/trace: exact parity JSON 413 payload_too_large (plan2:A1-15).
+    let trace_over_spec = CaseSpec {
+        name: "host_trace_65537_bytes",
+        method: Method::POST,
+        path: "/v1/host/trace",
+        token: Some(HOST_TOKEN),
+        extra_headers: &[],
+        raw_body: Some(over_64k.clone()),
+        expected_status: 413,
+        expected_error_code: Some("payload_too_large"),
+        response_schema: None,
+    };
+    let m_trace_over = send_case(&client, &mock.base_url, &trace_over_spec).await;
+    let r_trace_over = send_case(&client, &real.base_url, &trace_over_spec).await;
+    assert_case_matches(
+        &trace_over_spec,
+        &m_trace_over,
+        &r_trace_over,
+        &schemas,
+        &errors,
     );
 }
 

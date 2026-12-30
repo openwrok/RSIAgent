@@ -25,6 +25,7 @@ pub mod hosts;
 pub mod import;
 pub mod lifecycle;
 pub mod memory_extract;
+pub mod memory_ingest;
 pub mod meta;
 pub mod meta_experiment;
 pub mod model;

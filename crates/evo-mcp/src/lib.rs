@@ -378,7 +378,13 @@ fn structured_error(error: Error) -> CallToolResult {
         Error::Invalid(_) => "invalid_input",
         Error::Forbidden => "forbidden",
         Error::NotFound => "not_found",
-        Error::Conflict(_) | Error::Capacity(_) => "conflict",
+        Error::Conflict(message) => {
+            match evo_core::error_codes::classify_conflict_message(message) {
+                evo_core::error_codes::ConflictClassification::Conflict(code)
+                | evo_core::error_codes::ConflictClassification::Gone(code) => code,
+            }
+        }
+        Error::Capacity(_) => "conflict",
         Error::Budget => "budget_unavailable",
         Error::Cancelled => "cancelled",
         Error::ClockRegressed => "clock_regressed",
@@ -437,5 +443,23 @@ mod tests {
             old.structured_content.unwrap(),
             json!({"error":{"code":"conflict"}})
         );
+    }
+    #[test]
+    fn allowlisted_domain_conflict_and_gone_codes_are_preserved_in_mcp() {
+        for code in [
+            "epoch_mismatch",
+            "memory_lineage_conflict",
+            "bank_archived",
+            "ingest_payload_mismatch",
+            "run_archived",
+            "recall_receipt_expired",
+        ] {
+            let result = structured_error(Error::Conflict(code.into()));
+            assert_eq!(result.is_error, Some(true));
+            assert_eq!(
+                result.structured_content.unwrap(),
+                json!({"error":{"code":code}})
+            );
+        }
     }
 }

@@ -1,0 +1,1151 @@
+//! End-to-end HTTP tests for `POST /v1/host/memory/ingest_trace`, the 2 MiB
+//! sub-router, unified 413 JSON responses, domain 409/410 code preservation,
+//! and D-38 write-lock timeout handling (plan2:A1-05, plan2:A1-11, plan2:A1-15,
+//! plan2:AM-42, plan2:D-38, plan2:D-64, plan2:RV-61, plan2:RV-69).
+
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use evo_core::contract::{CapabilityLevel, HostCapabilities, SystemSnapshot};
+use evo_core::{Context, Role, hash};
+use evo_engine::dispatch::ManagementDispatcher;
+use evo_engine::service::{CompleteHostPrepareConfig, HostPrepareConfig, HostService};
+use evo_http::{
+    AuthIdentity, AuthRegistry, GATEWAY_HOST_ACTOR, HttpState, IDENTITIES_SCHEMA_V1,
+    MAX_HTTP_BODY_BYTES, MAX_INGEST_BODY_BYTES, ServeAuthEnv, current_effective_uid,
+    load_serve_auth_registry_with_euid, router, typed_route_tool_source,
+};
+use evo_storage::Store;
+use evo_storage::memory::banks::{
+    ArchiveBankRequest, ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind,
+};
+use evo_storage::memory::ids::session_scope_id;
+use evo_storage::sqlx::{self, Connection, SqliteConnection};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tower::ServiceExt;
+
+const NS: &str = "ns_vec";
+const EVALUATOR_ACTOR: &str = "evaluator";
+const AGENT_TOKEN: &str = "INGEST-AGENT-TOKEN-0123456789";
+const HOST_CLAUDE_TOKEN: &str = "INGEST-HOST-CLAUDE-0123456789";
+const HOST_CODEX_TOKEN: &str = "INGEST-HOST-CODEX-01234567890";
+const OBSERVER_TOKEN: &str = "INGEST-OBSERVER-TOK-012345678";
+const ADMIN_TOKEN: &str = "INGEST-ADMIN-TOKEN-0123456789";
+const EVALUATOR_TOKEN: &str = "INGEST-EVAL-TOKEN-01234567890";
+const SINGLE_HOST_TOKEN: &str = "INGEST-SINGLE-HOST-0123456789";
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    db_path: PathBuf,
+    store: Store,
+    app: axum::Router,
+    bank_id: String,
+    bank_epoch_id: String,
+}
+
+fn private_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().unwrap()
+}
+
+fn write_mode_file(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn test_prepare_config() -> CompleteHostPrepareConfig {
+    let legacy = HostPrepareConfig {
+        profile_id: "default".into(),
+        system_snapshot: SystemSnapshot {
+            schema_version: "rsia.system_snapshot.v2".into(),
+            profile_id: "default".into(),
+            host_id: "reference-host".into(),
+            host_version: "1.0.0".into(),
+            model_id: "disabled".into(),
+            mandatory_context_digest: hash(b"mandatory"),
+            tools: vec![],
+        },
+        host_surface_id: "unused-surface".into(),
+        host_capabilities: HostCapabilities {
+            available: BTreeSet::new(),
+            granted: BTreeSet::new(),
+        },
+        evolution_enabled: false,
+        capability_level: CapabilityLevel::ToolOnly,
+    };
+    CompleteHostPrepareConfig::from_producer(&legacy, typed_route_tool_source().unwrap()).unwrap()
+}
+
+async fn build_multi_identity_fixture() -> Fixture {
+    let dir = private_tempdir();
+    let euid = current_effective_uid().unwrap();
+
+    let agent_file = dir.path().join("agent.tok");
+    let agent2_file = dir.path().join("agent2.tok");
+    let host_claude_file = dir.path().join("host-claude.tok");
+    let host_codex_file = dir.path().join("host-codex.tok");
+    let obs_file = dir.path().join("obs.tok");
+    write_mode_file(&agent_file, AGENT_TOKEN.as_bytes());
+    write_mode_file(&agent2_file, b"INGEST-AGENT2-TOKEN-012345678");
+    write_mode_file(&host_claude_file, HOST_CLAUDE_TOKEN.as_bytes());
+    write_mode_file(&host_codex_file, HOST_CODEX_TOKEN.as_bytes());
+    write_mode_file(&obs_file, OBSERVER_TOKEN.as_bytes());
+
+    let id_path = dir.path().join("identities.json");
+    let doc = json!({
+        "schema": IDENTITIES_SCHEMA_V1,
+        "namespace": NS,
+        "identities": [
+            {
+                "role": "agent",
+                "actor": "agent-a",
+                "token_file": agent_file.to_str().unwrap(),
+                "host_class": "claude-code",
+                "ingress": "mcp_bridge"
+            },
+            {
+                "role": "agent",
+                "actor": "agent-codex",
+                "token_file": agent2_file.to_str().unwrap(),
+                "host_class": "codex",
+                "ingress": "http"
+            },
+            {
+                "role": "host",
+                "actor": "claude-code-host",
+                "token_file": host_claude_file.to_str().unwrap(),
+                "host_class": "claude-code"
+            },
+            {
+                "role": "host",
+                "actor": "codex-host",
+                "token_file": host_codex_file.to_str().unwrap(),
+                "host_class": "codex"
+            },
+            {
+                "role": "observer",
+                "actor": "hub",
+                "token_file": obs_file.to_str().unwrap()
+            }
+        ]
+    })
+    .to_string();
+    write_mode_file(&id_path, doc.as_bytes());
+
+    let env = ServeAuthEnv {
+        identities_file: Some(id_path.as_os_str().to_owned()),
+        admin_token: Some(OsString::from(ADMIN_TOKEN)),
+        evaluator_token: Some(OsString::from(EVALUATOR_TOKEN)),
+        ..ServeAuthEnv::default()
+    };
+    let auth = load_serve_auth_registry_with_euid(&env, NS, "agent-a", EVALUATOR_ACTOR, euid)
+        .expect("load multi-identity auth registry");
+
+    let db_path = dir.path().join("rsia.sqlite3");
+    let store = Store::open(&db_path).await.unwrap();
+    let host_ctx = Context::new(NS, GATEWAY_HOST_ACTOR, Role::Host).unwrap();
+    let admin_ctx = Context::new(NS, "service-admin", Role::Admin).unwrap();
+    let eval_ctx = Context::new(NS, EVALUATOR_ACTOR, Role::Evaluator).unwrap();
+
+    let prepare_config = test_prepare_config();
+
+    let mut session = store.session().await.unwrap();
+    let created = session
+        .create_memory_bank(
+            &admin_ctx,
+            InstanceKind::PersistentDev,
+            &CreateBankRequest {
+                request_key: "bank-create".into(),
+                repo_id: "repo-demo".into(),
+                bank_label: "main".into(),
+                data_use: DataUse::Development,
+            },
+        )
+        .await
+        .unwrap();
+    session
+        .configure_memory_bank(
+            &admin_ctx,
+            &ConfigureBankRequest {
+                request_key: "bank-enable".into(),
+                bank_id: created.bank_id.clone(),
+                allow_host_scope_promotion: None,
+                extraction_enabled: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    session
+        .put(
+            &admin_ctx,
+            "artifact",
+            "run-claude-session",
+            "agent-a",
+            &json!({
+                "id": "run-claude-session",
+                "owner": "agent-a",
+                "host_class": "claude-code",
+                "ingress": "mcp_bridge",
+                "session_id": "00000000000000000000000000000000"
+            }),
+        )
+        .await
+        .unwrap();
+    session
+        .put(
+            &admin_ctx,
+            "artifact",
+            "run-claude-nosess",
+            "agent-a",
+            &json!({
+                "id": "run-claude-nosess",
+                "owner": "agent-a",
+                "host_class": "claude-code",
+                "ingress": "http"
+            }),
+        )
+        .await
+        .unwrap();
+    session
+        .put(
+            &admin_ctx,
+            "artifact",
+            "run-single-legacy",
+            "agent-a",
+            &json!({
+                "id": "run-single-legacy",
+                "owner": "agent-a"
+            }),
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+
+    let service = HostService::new(store.clone(), host_ctx).unwrap();
+    let management = ManagementDispatcher::new(store.clone(), vec![admin_ctx, eval_ctx]).unwrap();
+    let app = router(HttpState {
+        service,
+        prepare_config,
+        auth,
+        management,
+    });
+
+    Fixture {
+        _dir: dir,
+        db_path,
+        store,
+        app,
+        bank_id: created.bank_id,
+        bank_epoch_id: created.bank_epoch_id,
+    }
+}
+
+async fn send_raw(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: String,
+) -> (StatusCode, Option<String>, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(tok) = token {
+        builder = builder.header("authorization", format!("Bearer {tok}"));
+    }
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
+    }
+    let response = app
+        .clone()
+        .oneshot(builder.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        panic!(
+            "expected JSON body for {method} {uri} (status={status}), got {:?}: {e}",
+            String::from_utf8_lossy(&bytes)
+        )
+    });
+    (status, content_type, value)
+}
+
+fn sample_ingest_payload(f: &Fixture, ingest_id: &str, run_id: &str, scope_id: &str) -> Value {
+    json!({
+        "schema_version": "rsia.memory_ingest.v1",
+        "bank_id": f.bank_id,
+        "bank_epoch_id": f.bank_epoch_id,
+        "ingest_id": ingest_id,
+        "run_id": run_id,
+        "scope_id": scope_id,
+        "role_tag": "main",
+        "trace_events": [
+            {
+                "event_index": 0,
+                "kind": "tool_call",
+                "role": "assistant",
+                "tool_class": "exec",
+                "call_id": "call-1",
+                "command": "cargo test -p demo",
+                "path": null,
+                "outcome": null,
+                "exit_code": null,
+                "content": null
+            },
+            {
+                "event_index": 1,
+                "kind": "tool_result",
+                "role": null,
+                "tool_class": "exec",
+                "call_id": "call-1",
+                "command": null,
+                "path": null,
+                "outcome": "ok",
+                "exit_code": 0,
+                "content": "test result: ok. 3 passed; 0 failed"
+            }
+        ],
+        "workspace_diff_attachment": null
+    })
+}
+
+fn padded_json(value: &Value, target_bytes: usize) -> String {
+    let base = value.to_string();
+    assert!(
+        base.len() <= target_bytes,
+        "base len {} exceeds target {target_bytes}",
+        base.len()
+    );
+    let pad = target_bytes - base.len();
+    format!("{base}{}", " ".repeat(pad))
+}
+
+async fn count_rows(db_path: &Path, table: &str) -> i64 {
+    let mut conn = SqliteConnection::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn ingest_trace_2mib_subrouter_and_64kib_root_routes_return_json_413() {
+    let f = build_multi_identity_fixture().await;
+
+    // 1. 65,537 B (>64 KiB, <2 MiB) on ingest_trace -> 200 OK.
+    let over_64k = padded_json(
+        &sample_ingest_payload(&f, "ing-over-64k", "run-claude-session", "proj:a115"),
+        MAX_HTTP_BODY_BYTES + 1,
+    );
+    let (status, _, body) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        over_64k,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(body["status"], "committed");
+    assert_eq!(body["replayed"], false);
+
+    // 2. Exact 2 MiB (2,097,152 B) on ingest_trace -> 200 OK.
+    let exact_2m = padded_json(
+        &sample_ingest_payload(&f, "ing-exact-2m", "run-claude-session", "proj:a115b"),
+        MAX_INGEST_BODY_BYTES,
+    );
+    assert_eq!(exact_2m.len(), MAX_INGEST_BODY_BYTES);
+    let (status, _, body) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        exact_2m,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(body["status"], "committed");
+
+    let ingests_before = count_rows(&f.db_path, "memory_ingests").await;
+
+    // 3. 2 MiB + 1 B (2,097,153 B) on ingest_trace -> 413 JSON payload_too_large.
+    let over_2m = padded_json(
+        &sample_ingest_payload(&f, "ing-over-2m", "run-claude-session", "proj:a115c"),
+        MAX_INGEST_BODY_BYTES + 1,
+    );
+    assert_eq!(over_2m.len(), MAX_INGEST_BODY_BYTES + 1);
+    let (status, ct, body) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        over_2m,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(ct.as_deref().unwrap_or("").contains("application/json"));
+    assert_eq!(body, json!({"error": {"code": "payload_too_large"}}));
+
+    // 4. Root routes with 64 KiB + 1 B still hit the 64 KiB cap and return JSON 413.
+    let root_over_64k = padded_json(&json!({"k": "v"}), MAX_HTTP_BODY_BYTES + 1);
+    for (path, token) in [
+        ("/v1/host/trace", HOST_CLAUDE_TOKEN),
+        ("/v1/host/snapshot", HOST_CLAUDE_TOKEN),
+        ("/v1/host/application", HOST_CLAUDE_TOKEN),
+        ("/v1/manage/memory.bank.create", ADMIN_TOKEN),
+        ("/v1/manage/view.runs.list", OBSERVER_TOKEN),
+        ("/v1/tools/prepare", AGENT_TOKEN),
+    ] {
+        let (status, ct, body) = send_raw(
+            &f.app,
+            "POST",
+            path,
+            Some(token),
+            &[],
+            root_over_64k.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "path={path}");
+        assert!(
+            ct.as_deref().unwrap_or("").contains("application/json"),
+            "path={path} ct={ct:?}"
+        );
+        assert_eq!(
+            body,
+            json!({"error": {"code": "payload_too_large"}}),
+            "path={path}"
+        );
+    }
+
+    assert_eq!(
+        count_rows(&f.db_path, "memory_ingests").await,
+        ingests_before
+    );
+    assert_eq!(count_rows(&f.db_path, "root_budget_calls").await, 0);
+}
+
+#[tokio::test]
+async fn ingest_trace_auth_roles_host_scoping_and_closed_wire_validation() {
+    let f = build_multi_identity_fixture().await;
+    let valid = sample_ingest_payload(&f, "ing-auth", "run-claude-session", "proj:auth");
+
+    // 1. Missing token -> 401; invalid token -> 401; identity header -> 403.
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        None,
+        &[],
+        valid.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(b, json!({"error": {"code": "bearer_token_required"}}));
+
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some("WRONG-TOKEN-0123456789012345"),
+        &[],
+        valid.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(b, json!({"error": {"code": "invalid_bearer_token"}}));
+
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[("x-role", "host")],
+        valid.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(b, json!({"error": {"code": "identity_headers_forbidden"}}));
+
+    // 2. Non-Host tokens get 403 forbidden even on malformed JSON.
+    for token in [AGENT_TOKEN, OBSERVER_TOKEN, ADMIN_TOKEN, EVALUATOR_TOKEN] {
+        for payload in [valid.to_string(), "{malformed".into()] {
+            let (s, _, b) = send_raw(
+                &f.app,
+                "POST",
+                "/v1/host/memory/ingest_trace",
+                Some(token),
+                &[],
+                payload,
+            )
+            .await;
+            assert_eq!(s, StatusCode::FORBIDDEN);
+            assert_eq!(b, json!({"error": {"code": "forbidden"}}));
+        }
+    }
+
+    // 3. Body identity -> 403; duplicate key, unknown key, missing nullable key -> 400 payload;
+    //    reserved sess: prefix -> 400 reserved_scope_prefix; RV-69 file_change tool_class -> 400 invalid_input.
+    let mut with_actor = valid.clone();
+    with_actor["actor"] = json!("spoofed");
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        with_actor.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(b, json!({"error": {"code": "body_identity_forbidden"}}));
+
+    let mut unknown = valid.clone();
+    unknown["extra"] = json!(1);
+    let mut missing_nullable = valid.clone();
+    missing_nullable["trace_events"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("path");
+    let dup =
+        r#"{"schema_version":"rsia.memory_ingest.v1","schema_version":"rsia.memory_ingest.v1"}"#
+            .to_string();
+    for bad in [unknown.to_string(), missing_nullable.to_string(), dup] {
+        let (s, _, b) = send_raw(
+            &f.app,
+            "POST",
+            "/v1/host/memory/ingest_trace",
+            Some(HOST_CLAUDE_TOKEN),
+            &[],
+            bad,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            b,
+            json!({"error": {"code": "invalid_memory_ingest_trace_payload"}})
+        );
+    }
+
+    let mut reserved = valid.clone();
+    reserved["scope_id"] = json!("sess:00000000000000000000000000000000");
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        reserved.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(b, json!({"error": {"code": "reserved_scope_prefix"}}));
+
+    let mut bad_fc = valid.clone();
+    bad_fc["trace_events"][0]["kind"] = json!("file_change");
+    bad_fc["trace_events"][0]["tool_class"] = json!("exec");
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        bad_fc.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(b, json!({"error": {"code": "invalid_input"}}));
+
+    // 4. Unknown run, cross-host run, and host_class-less run all produce byte-identical 404 not_found.
+    let missing_run = sample_ingest_payload(&f, "ing-404-a", "run-does-not-exist", "proj:auth");
+    let legacy_run = sample_ingest_payload(&f, "ing-404-b", "run-single-legacy", "proj:auth");
+    let (s1, _, b1) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        missing_run.to_string(),
+    )
+    .await;
+    let (s2, _, b2) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CODEX_TOKEN),
+        &[],
+        valid.to_string(),
+    )
+    .await;
+    let (s3, _, b3) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        legacy_run.to_string(),
+    )
+    .await;
+    assert_eq!(
+        (s1, s2, s3),
+        (
+            StatusCode::NOT_FOUND,
+            StatusCode::NOT_FOUND,
+            StatusCode::NOT_FOUND
+        )
+    );
+    assert_eq!(b1, json!({"error": {"code": "not_found"}}));
+    assert_eq!(b1, b2);
+    assert_eq!(b1, b3);
+
+    // 5. Single-identity Host (no host_class) -> 404 not_found, zero writes.
+    let single_auth = AuthRegistry::from_plaintext(vec![(
+        SINGLE_HOST_TOKEN.into(),
+        AuthIdentity::new(NS, GATEWAY_HOST_ACTOR, Role::Host).unwrap(),
+    )])
+    .unwrap();
+    let host_ctx = Context::new(NS, GATEWAY_HOST_ACTOR, Role::Host).unwrap();
+    let admin_ctx = Context::new(NS, "service-admin", Role::Admin).unwrap();
+    let single_app = router(HttpState {
+        service: HostService::new(f.store.clone(), host_ctx).unwrap(),
+        prepare_config: test_prepare_config(),
+        auth: single_auth,
+        management: ManagementDispatcher::new(f.store.clone(), vec![admin_ctx]).unwrap(),
+    });
+    let (s4, _, b4) = send_raw(
+        &single_app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(SINGLE_HOST_TOKEN),
+        &[],
+        valid.to_string(),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::NOT_FOUND);
+    assert_eq!(b4, json!({"error": {"code": "not_found"}}));
+
+    assert_eq!(count_rows(&f.db_path, "memory_ingests").await, 0);
+    assert_eq!(count_rows(&f.db_path, "memory_records").await, 0);
+}
+
+#[tokio::test]
+async fn ingest_trace_domain_codes_replay_session_archive_revocation_and_capacity() {
+    let f = build_multi_identity_fixture().await;
+    let admin_ctx = Context::new(NS, "service-admin", Role::Admin).unwrap();
+
+    // 1. Stale bank_epoch_id -> 409 epoch_mismatch.
+    let mut stale = sample_ingest_payload(&f, "ing-ep", "run-claude-session", "@session");
+    stale["bank_epoch_id"] = json!("bep_stale");
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        stale.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(b, json!({"error": {"code": "epoch_mismatch"}}));
+
+    // 2. @session on run without session_id -> 409 session_scope_unavailable, zero writes.
+    let no_sess = sample_ingest_payload(&f, "ing-nosess", "run-claude-nosess", "@session");
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        no_sess.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(b, json!({"error": {"code": "session_scope_unavailable"}}));
+    assert_eq!(count_rows(&f.db_path, "memory_ingests").await, 0);
+
+    // 3. Valid @session ingest -> 200 committed + AM-42 attribution verified in DB.
+    let first = sample_ingest_payload(&f, "ing-sess-1", "run-claude-session", "@session");
+    let (s, _, b1) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        first.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body={b1}");
+    assert_eq!(b1["status"], "committed");
+    assert_eq!(b1["replayed"], false);
+    let want_scope = session_scope_id(NS, "agent-a", "00000000000000000000000000000000").unwrap();
+    assert_eq!(b1["records"][0]["scope_id"], want_scope);
+
+    // Verify AM-42 attribution columns in memory_ingests, memory_diff_events, and audit.
+    {
+        let mut conn = SqliteConnection::connect(&format!("sqlite://{}", f.db_path.display()))
+            .await
+            .unwrap();
+        let row: (String, String, Option<String>) = sqlx::query_as(
+            "SELECT actor_host, actor_host_class, source_ingress FROM memory_ingests WHERE ingest_id='ing-sess-1'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (
+                "claude-code-host".to_owned(),
+                "claude-code".to_owned(),
+                Some("mcp_bridge".to_owned())
+            )
+        );
+        let diff_actor: String = sqlx::query_scalar(
+            "SELECT actor FROM memory_diff_events WHERE bank_id=? ORDER BY commit_seq DESC LIMIT 1",
+        )
+        .bind(&f.bank_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(diff_actor, "claude-code-host");
+    }
+
+    // 4. Same payload replay -> 200 (replayed=true); different payload -> 409 ingest_payload_mismatch.
+    let (s, _, b_rep) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        first.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b_rep["replayed"], true);
+    assert_eq!(b_rep["records"], b1["records"]);
+
+    let mut mismatch = first.clone();
+    mismatch["role_tag"] = json!("subagent");
+    let (s, _, b_mm) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        mismatch.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(b_mm, json!({"error": {"code": "ingest_payload_mismatch"}}));
+
+    // 5. Revoked source run -> 409 source_revoked, zero writes.
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .put(
+                &admin_ctx,
+                "tombstone",
+                "run-claude-nosess",
+                "service-admin",
+                &json!({"source_id": "run-claude-nosess", "reason": "revoked"}),
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let rev_req = sample_ingest_payload(&f, "ing-revoked-run", "run-claude-nosess", "proj:rev");
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        rev_req.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(b, json!({"error": {"code": "source_revoked"}}));
+    {
+        let mut conn = SqliteConnection::connect(&format!("sqlite://{}", f.db_path.display()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "DELETE FROM objects WHERE namespace=? AND kind='tombstone' AND id='run-claude-nosess'",
+        )
+        .bind(NS)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+
+    // 5c. Message-only trace yields 200 no_candidates with zero memory_records added.
+    let msg_only = json!({
+        "schema_version": "rsia.memory_ingest.v1",
+        "bank_id": f.bank_id,
+        "bank_epoch_id": f.bank_epoch_id,
+        "ingest_id": "ing-msg-only",
+        "run_id": "run-claude-nosess",
+        "scope_id": "proj:msg",
+        "role_tag": "main",
+        "trace_events": [{
+            "event_index": 0,
+            "kind": "message",
+            "role": "assistant",
+            "tool_class": null,
+            "call_id": null,
+            "command": null,
+            "path": null,
+            "outcome": null,
+            "exit_code": null,
+            "content": "pure chat message never produces candidates"
+        }],
+        "workspace_diff_attachment": null
+    });
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        msg_only.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body={b}");
+    assert_eq!(b["status"], "no_candidates");
+    assert_eq!(b["records"], json!([]));
+
+    // 6. Active capacity full -> 409 memory_capacity_exceeded with exact details.
+    {
+        let mut conn = SqliteConnection::connect(&format!("sqlite://{}", f.db_path.display()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE memory_banks SET record_count = record_count + 2000, active_count = active_count + 2000 WHERE bank_id = ?",
+        )
+        .bind(&f.bank_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    let cap_req = sample_ingest_payload(&f, "ing-cap-full", "run-claude-nosess", "proj:cap");
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        cap_req.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(
+        b,
+        json!({
+            "error": {
+                "code": "memory_capacity_exceeded",
+                "details": {
+                    "limit_name": "active_records_shared",
+                    "used": 2000,
+                    "limit": 2000,
+                    "delta": 1
+                }
+            }
+        })
+    );
+
+    // 7. extraction_disabled -> 409 extraction_disabled; bank_archived -> 409 bank_archived.
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .configure_memory_bank(
+                &admin_ctx,
+                &ConfigureBankRequest {
+                    request_key: "bank-disable".into(),
+                    bank_id: f.bank_id.clone(),
+                    allow_host_scope_promotion: None,
+                    extraction_enabled: Some(false),
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        cap_req.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(b, json!({"error": {"code": "extraction_disabled"}}));
+
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .archive_memory_bank(
+                &admin_ctx,
+                &ArchiveBankRequest {
+                    request_key: "bank-archive".into(),
+                    bank_id: f.bank_id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        cap_req.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(b, json!({"error": {"code": "bank_archived"}}));
+    assert_eq!(count_rows(&f.db_path, "root_budget_calls").await, 0);
+}
+
+#[tokio::test]
+async fn ingest_trace_echo_truncation_diff_redaction_and_zero_budget_calls() {
+    let f = build_multi_identity_fixture().await;
+
+    // Construct > 16,384 B of valid echo spans across events.
+    let inner = "\nrecalled memory fact\n";
+    let digest = hash(inner.as_bytes());
+    let wrapper = format!(
+        "<rsia_memory_context watermark=\"rsia-derived:{digest}\">{inner}</rsia_memory_context>"
+    );
+    let mut big_content = String::new();
+    for _ in 0..160 {
+        big_content.push_str(&wrapper);
+    }
+    big_content.push_str("test result: ok. 5 passed; 0 failed");
+
+    let secret_token = "ghp_1234567890abcdef1234567890abcdef1234";
+    let raw_diff = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n fn ok() {{}}\n+// token={secret_token}\n+fn added() {{}}\n"
+    );
+    let orig_patch_sha = hash(raw_diff.as_bytes());
+
+    let req = json!({
+        "schema_version": "rsia.memory_ingest.v1",
+        "bank_id": f.bank_id,
+        "bank_epoch_id": f.bank_epoch_id,
+        "ingest_id": "ing-echo-diff",
+        "run_id": "run-claude-session",
+        "scope_id": "proj:echo",
+        "role_tag": "main",
+        "trace_events": [
+            {
+                "event_index": 0,
+                "kind": "tool_call",
+                "role": "assistant",
+                "tool_class": "exec",
+                "call_id": "c1",
+                "command": "cargo test -p demo",
+                "path": null,
+                "outcome": null,
+                "exit_code": null,
+                "content": null
+            },
+            {
+                "event_index": 1,
+                "kind": "tool_result",
+                "role": null,
+                "tool_class": "exec",
+                "call_id": "c1",
+                "command": null,
+                "path": null,
+                "outcome": "ok",
+                "exit_code": 0,
+                "content": big_content
+            },
+            {
+                "event_index": 2,
+                "kind": "file_change",
+                "role": null,
+                "tool_class": "edit",
+                "call_id": null,
+                "command": null,
+                "path": "src/lib.rs",
+                "outcome": null,
+                "exit_code": null,
+                "content": null
+            }
+        ],
+        "workspace_diff_attachment": {
+            "step_key": "step-1",
+            "turn": 0,
+            "pre_tree_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "post_tree_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "worktree_side": "none",
+            "worktree_state_sha256": null,
+            "diff": raw_diff,
+            "patch_sha256": orig_patch_sha,
+            "exact_replayable": true,
+            "gap_reasons": []
+        }
+    });
+
+    let (s, _, body) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        req.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body={body}");
+    assert_eq!(body["status"], "committed");
+    assert_eq!(body["echo_spans_truncated"], true);
+    assert!(body["thread_id"].is_string());
+    assert_eq!(body["round_seq"], 1);
+    assert!(
+        body["redactions"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|v| v.as_u64().unwrap_or(0) >= 1),
+        "expected tripwire redaction count for diff secret: {body}"
+    );
+
+    let mut conn = SqliteConnection::connect(&format!("sqlite://{}", f.db_path.display()))
+        .await
+        .unwrap();
+    let (spans_json, truncated): (String, i64) = sqlx::query_as(
+        "SELECT echo_spans_json, echo_spans_truncated FROM memory_ingests WHERE ingest_id='ing-echo-diff'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(truncated, 1);
+    assert!(spans_json.len() <= 16_384);
+    let parsed_spans: Value = serde_json::from_str(&spans_json).unwrap();
+    assert!(parsed_spans.is_array() && !parsed_spans.as_array().unwrap().is_empty());
+
+    let (exact_replayable, orig_sha, red_sha, wt_side, wt_sha, patch_blob): (
+        i64,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        Vec<u8>,
+    ) = sqlx::query_as(
+        "SELECT exact_replayable, original_patch_sha256, redacted_patch_sha256, worktree_side, worktree_state_sha256, patch_blob FROM code_rounds LIMIT 1",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(exact_replayable, 0);
+    assert_eq!(orig_sha, orig_patch_sha);
+    let red_sha = red_sha.expect("redacted_patch_sha256 must be recorded");
+    assert_eq!(red_sha, hash(&patch_blob));
+    assert_eq!(wt_side, "none");
+    assert_eq!(wt_sha, None);
+    let patch_text = String::from_utf8(patch_blob).unwrap();
+    assert!(!patch_text.contains(secret_token));
+    assert!(patch_text.contains("[REDACTED:"));
+
+    let stored_texts: Vec<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT narrative_summary, own_details FROM memory_records")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    for (s, d) in stored_texts {
+        assert!(!s.unwrap_or_default().contains(secret_token));
+        assert!(!d.unwrap_or_default().contains(secret_token));
+    }
+    assert_eq!(count_rows(&f.db_path, "root_budget_calls").await, 0);
+}
+
+#[tokio::test]
+async fn ingest_trace_http_write_lock_contention_returns_503_and_clean_replay_200() {
+    let f = build_multi_identity_fixture().await;
+    let req = sample_ingest_payload(&f, "ing-http-503", "run-claude-session", "proj:lock");
+
+    // Hold a real SQLite BEGIN IMMEDIATE lock on a separate connection across
+    // the D-38 1,200 ms hard deadline so the live HTTP handler times out with
+    // 503 extraction_budget_exceeded and zero writes.
+    let mut blocker = SqliteConnection::connect(&format!("sqlite://{}", f.db_path.display()))
+        .await
+        .unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut blocker)
+        .await
+        .unwrap();
+
+    let (status, ct, body) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        req.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body={body}");
+    assert!(ct.as_deref().unwrap_or("").contains("application/json"));
+    assert_eq!(
+        body,
+        json!({"error": {"code": "extraction_budget_exceeded"}})
+    );
+
+    sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
+    drop(blocker);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    assert_eq!(count_rows(&f.db_path, "memory_ingests").await, 0);
+    assert_eq!(count_rows(&f.db_path, "memory_records").await, 0);
+
+    // Replaying the exact same request after lock release commits cleanly once.
+    let (status, _, body) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        req.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(body["status"], "committed");
+    assert_eq!(body["replayed"], false);
+    assert_eq!(count_rows(&f.db_path, "memory_ingests").await, 1);
+    assert_eq!(count_rows(&f.db_path, "memory_records").await, 1);
+    assert_eq!(count_rows(&f.db_path, "root_budget_calls").await, 0);
+}

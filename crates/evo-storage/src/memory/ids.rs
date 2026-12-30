@@ -90,6 +90,20 @@ pub fn receipt_id(
     )
 }
 
+/// Derived session scope (`sess:<32 hex>`) from `(namespace, actor, session_id)`
+/// using the canonical `rsia.session_scope.v1` JCS preimage (plan2:D-21, plan2:D-53).
+pub fn session_scope_id(namespace: &str, actor: &str, session_id: &str) -> Result<String> {
+    derived(
+        "sess:",
+        &json!({
+            "schema": "rsia.session_scope.v1",
+            "namespace": namespace,
+            "actor": actor,
+            "session_id": session_id,
+        }),
+    )
+}
+
 /// `content_sha256` of a record body. An empty field is written as `null`; no
 /// bank, run or time enters it.
 pub fn content_sha256(
@@ -198,6 +212,26 @@ mod tests {
             )
             .unwrap();
             assert_eq!(digest, case["sha256"].as_str().unwrap(), "{}", case["name"]);
+        }
+    }
+
+    #[test]
+    fn session_scope_id_matches_norm_vectors() {
+        const SESSION_VECTORS: &str = include_str!(
+            "../../../../docs/phase2/norms/n8-client-local-formats/vectors/session-scope.json"
+        );
+        let file: Value = serde_json::from_str(SESSION_VECTORS).unwrap();
+        let cases = file["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let input = &case["input"];
+            let got = session_scope_id(
+                input["namespace"].as_str().unwrap(),
+                input["actor"].as_str().unwrap(),
+                input["session_id"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(got, case["scope_id"].as_str().unwrap());
         }
     }
 
