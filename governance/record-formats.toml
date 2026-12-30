@@ -474,6 +474,11 @@ name = "rsia.identities.v1"
 reason = "local startup identity configuration file read by rsia serve; never stored in SQLite"
 anchor = "plan2:AM-22"
 
+[[not_a_format_added]]
+name = "rsia.bench_report.v1"
+reason = "benchmark report printed by rsia-bench; never stored in SQLite"
+anchor = "plan2:D-45"
+
 [[format]]
 schema = "rsia.release_candidate.v3"
 kind = "artifact"

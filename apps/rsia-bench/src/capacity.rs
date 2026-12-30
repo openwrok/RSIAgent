@@ -57,7 +57,7 @@ fn failed(error: impl std::fmt::Display) -> Error {
 }
 
 /// A database of its own that is removed with the directory.
-async fn fresh_store() -> Result<(tempfile::TempDir, Store)> {
+pub(crate) async fn fresh_store() -> Result<(tempfile::TempDir, Store)> {
     let directory = tempfile::tempdir().map_err(failed)?;
     let store = Store::open(&directory.path().join("rsia.sqlite3")).await?;
     Ok((directory, store))
