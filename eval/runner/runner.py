@@ -1411,12 +1411,22 @@ class TwoArmRunner:
             self.host_config_paths_rel_path,
         )
 
-    def build_bwrap_config(self, sb: Any, *, timeout_secs: float | None = None) -> Any:
+    def build_bwrap_config(
+        self,
+        sb: Any,
+        *,
+        extra_env: Mapping[str, str] | None = None,
+        timeout_secs: float | None = None,
+    ) -> Any:
         """Build a BwrapSandboxConfig with forbidden paths covering moved-out and external secrets."""
         parsed = urllib.parse.urlsplit(str(sb.proxy_url))
         if parsed.port is None:
             raise RunnerError(f"proxy_url missing loopback port: {sb.proxy_url!r}")
         forbidden = (sb.moved_out_dir, *self.bwrap_forbidden_paths)
+        default_timeout = min(
+            float(bwrap_mod.MAX_SANDBOX_TIMEOUT_SECS),
+            max(1.0, self.wall_clock_limit_ms / 1000.0),
+        )
         return bwrap_mod.BwrapSandboxConfig(
             worktree_dir=sb.worktree_dir,
             home_dir=sb.home_dir,
@@ -1426,11 +1436,8 @@ class TwoArmRunner:
             ro_bind_paths=self.bwrap_extra_ro_paths,
             forbidden_paths=forbidden,
             forbidden_ancestors=(self.eval_root,),
-            timeout_secs=float(
-                timeout_secs
-                if timeout_secs is not None
-                else max(1.0, self.wall_clock_limit_ms / 1000.0)
-            ),
+            env=extra_env,
+            timeout_secs=float(timeout_secs if timeout_secs is not None else default_timeout),
         )
 
     def run_in_bwrap(
@@ -1442,8 +1449,8 @@ class TwoArmRunner:
         timeout_secs: float | None = None,
     ) -> Any:
         """Run one executor command inside the Linux bwrap sandbox."""
-        cfg = self.build_bwrap_config(sb, timeout_secs=timeout_secs)
-        return bwrap_mod.run_in_bwrap_sandbox(cfg, command_argv, extra_env=extra_env)
+        cfg = self.build_bwrap_config(sb, extra_env=extra_env, timeout_secs=timeout_secs)
+        return bwrap_mod.run_in_bwrap_sandbox(cfg, command_argv)
 
     def _run_pre_first_dispatch_once(self) -> None:
         if self._first_dispatch_checked:

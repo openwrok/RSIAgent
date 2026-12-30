@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 import signal
+import socket
 import socketserver
 import stat
 import subprocess
@@ -288,6 +289,13 @@ with urllib.request.urlopen("http://127.0.0.1:{self.arm_port}/arm", timeout=5) a
 
 print(json.dumps(results))
 """
+        host_inet6_expected = "OK"
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM):
+                pass
+        except OSError as exc:
+            host_inet6_expected = f"ERR:{exc.errno}"
+
         res = bi.run_in_bwrap_sandbox(
             self._config(),
             ["/usr/bin/python3", "-I", "-c", probe],
@@ -302,8 +310,13 @@ print(json.dumps(results))
                 bi.LINUX_EAFNOSUPPORT,
                 f"{key} expected EAFNOSUPPORT ({bi.LINUX_EAFNOSUPPORT}), got {out[key]!r}",
             )
-        for key in ("allow_unix", "allow_inet", "allow_inet6", "allow_socketpair_unix"):
+        for key in ("allow_unix", "allow_inet", "allow_socketpair_unix"):
             self.assertEqual(out[key], "OK", f"{key} unexpectedly failed: {out[key]!r}")
+        self.assertEqual(
+            out["allow_inet6"],
+            host_inet6_expected,
+            f"allow_inet6 expected host result {host_inet6_expected!r}, got {out['allow_inet6']!r}",
+        )
         self.assertEqual(out["proxy_direct_ok"], "PROXY:/ping")
         self.assertEqual(out["proxy_env_ok"], "PROXY:http://model.invalid/v1/messages")
         self.assertEqual(out["arm_ok"], "ARM:/arm")
@@ -379,6 +392,10 @@ report["dev_null_node"] = [dev_null.st_mode & 0o170000, dev_null.st_rdev]
 pathlib.Path("/workspace/written.txt").write_text("ok\\n", encoding="utf-8")
 pathlib.Path("/home/sandbox/note.txt").write_text("ok\\n", encoding="utf-8")
 pathlib.Path("/tmp/scratch.txt").write_text("ok\\n", encoding="utf-8")
+st_tmp = os.statvfs("/tmp")
+report["tmp_size_bytes"] = st_tmp.f_frsize * st_tmp.f_blocks
+st_shm = os.statvfs("/dev/shm")
+report["dev_shm_size_bytes"] = st_shm.f_frsize * st_shm.f_blocks
 for ro_target in (
     "/usr/rsia_ro_probe",
     "/run/rsia-sock/evil.sock",
@@ -465,6 +482,10 @@ print(json.dumps(report))
         self.assertEqual(rep["no_new_privs"], "1")
         self.assertEqual(rep["cap_eff"], "0000000000000000")
         self.assertTrue(rep["stdin_eof"])
+        self.assertGreater(rep["tmp_size_bytes"], 0)
+        self.assertLessEqual(rep["tmp_size_bytes"], bi.DEFAULT_TMPFS_TMP_SIZE_BYTES)
+        self.assertGreater(rep["dev_shm_size_bytes"], 0)
+        self.assertLessEqual(rep["dev_shm_size_bytes"], bi.DEFAULT_TMPFS_DEV_SHM_SIZE_BYTES)
         self.assertEqual((self.worktree / "written.txt").read_text(encoding="utf-8"), "ok\n")
 
     def test_inside_sandbox_seccomp_blocks_x32_and_32bit_kernel_entries(self) -> None:
