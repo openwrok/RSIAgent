@@ -574,6 +574,98 @@ pub async fn load_selected_delivery_surface_digest_in_session(
     Ok(Some(record.delivery_environment_digest()?))
 }
 
+/// Checks that `candidate`'s pinned compiler profile delivery surface digest
+/// (when present) matches the currently active delivery environment digest
+/// computed by `rsia serve` (`live_current_digests`) or persisted in
+/// `delivery-current-<profile_id>`. Refuses with `delivery_surface_changed`
+/// before any ticket write or model call (plan2:MT-10).
+pub(crate) async fn check_candidate_delivery_surface_current_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    candidate: &crate::release_store::ReadCandidate,
+    live_current_digests: Option<&BTreeMap<String, String>>,
+) -> Result<()> {
+    if !candidate.is_current() {
+        return Ok(());
+    }
+    let current_candidate = candidate.current()?;
+    let original_bundle = crate::compiler::read_current_parent_bundle_in_session(
+        session,
+        ctx,
+        &current_candidate.bundle.digest,
+        &current_candidate.environment_digest,
+        current_candidate.revoke_watermark,
+        &mut std::collections::BTreeSet::new(),
+    )
+    .await?;
+    let Some(pinned_digest) = extract_profile_delivery_surface_digest_in_session(
+        session,
+        ctx,
+        &original_bundle.original_baseline,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let profile_id = &original_bundle.original_baseline.profile_id;
+    let current_digest = match live_current_digests.and_then(|map| map.get(profile_id)) {
+        Some(live) => Some(live.clone()),
+        None => load_selected_delivery_surface_digest_in_session(session, ctx, profile_id).await?,
+    };
+    if current_digest.as_deref() != Some(pinned_digest.as_str()) {
+        return Err(Error::Conflict(DELIVERY_SURFACE_CHANGED_CODE.into()));
+    }
+    Ok(())
+}
+
+/// Pre-submission check run by `persist_management` for `evaluation.start`
+/// before consuming job capacity or persisting any job/ticket record
+/// (plan2:MT-10).
+pub(crate) async fn precheck_evaluation_start_delivery_surface_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    holdout_id: &str,
+    live_current_digests: Option<&BTreeMap<String, String>>,
+) -> Result<()> {
+    let Some(holdout) =
+        crate::streaming_evaluator::get_holdout_record_in_session(session, ctx, holdout_id).await?
+    else {
+        return Ok(());
+    };
+    let Some(candidate) = session
+        .get::<crate::release_store::ReadCandidate>(ctx, "artifact", &holdout.pair.candidate_digest)
+        .await?
+    else {
+        return Ok(());
+    };
+    check_candidate_delivery_surface_current_in_session(
+        session,
+        ctx,
+        &candidate,
+        live_current_digests,
+    )
+    .await
+}
+
+/// Verifies that a release carrying `delivery_environment_digest` still matches
+/// `delivery-current-<profile_id>` before `Canary`, `Activate`, or `Rollback`
+/// mutates release or pointer state (plan2:MT-10).
+pub(crate) async fn require_release_delivery_surface_current_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    release: &PersistentRelease,
+) -> Result<()> {
+    let Some(expected) = release.delivery_environment_digest.as_deref() else {
+        return Ok(());
+    };
+    let current =
+        load_selected_delivery_surface_digest_in_session(session, ctx, &release.profile_id).await?;
+    if current.as_deref() != Some(expected) {
+        return Err(Error::Conflict(DELIVERY_SURFACE_CHANGED_CODE.into()));
+    }
+    Ok(())
+}
+
 /// Validates a typed delivery surface dependency body from storage (used by
 /// `formal_authority::supported_node_schema`).
 pub(crate) fn validate_delivery_surface_body(id: &str, body: &Value) -> Result<()> {
@@ -1285,6 +1377,7 @@ print(n)
     struct PromotionState {
         host: LoadedRegisteredFormalHost,
         set: RegisteredPrincipalSet,
+        authority: std::sync::Arc<test_socket_authority::SocketAuthoritySession>,
         provider: RegisteredExternalProviderV3,
         meter: RegisteredResourceInstrumentation,
         frozen: FrozenCompilerProfileV2,
@@ -1313,594 +1406,132 @@ print(n)
         existing_state: Option<PromotionState>,
         expected_pointer_epoch: u64,
     ) -> (PromotionState, PersistentRelease) {
+        let (state, approved) = run_formal_approve_over_socket(
+            db_path,
+            profile_id,
+            delivery_surface_ref,
+            skill_content,
+            workspace,
+            grader_uid,
+            host_uid,
+            admin_uid,
+            worker_uid,
+            grader_code,
+            suffix,
+            existing_state,
+        )
+        .await;
         let admin_peer =
             crate::executor::ObservedPeerIdentity::for_test(admin_uid, 100, Some(9001));
-        let worker_peer =
-            crate::executor::ObservedPeerIdentity::for_test(worker_uid, 100, Some(9002));
-        let grader_peer =
-            crate::executor::ObservedPeerIdentity::for_test(grader_uid, 100, Some(9003));
+        state
+            .authority
+            .send(
+                db_path,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::Canary {
+                    release_id: approved.id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let activated_val = state
+            .authority
+            .send(
+                db_path,
+                admin_peer,
+                ADMIN_SECRET,
+                FormalOperatorCommand::Activate {
+                    release_id: approved.id.clone(),
+                    expected_pointer_epoch,
+                },
+            )
+            .await
+            .unwrap();
+        let activated: PersistentRelease = serde_json::from_value(activated_val).unwrap();
+        (state, activated)
+    }
 
-        let has_existing_state = existing_state.is_some();
-        let (
+    struct PreparedEvalCandidate {
+        candidate_id: String,
+        control_id: String,
+        holdout_id: String,
+        ticket_id: String,
+        billing_scope: String,
+        attempt_id: String,
+        pricing_version: String,
+        source_ids: Vec<String>,
+        candidate_bundle: evo_core::contract::ResolvedBundleV3,
+        compiler_binding_digest: String,
+    }
+
+    /// Runs a complete, non-bypassed `Current` formal evaluation through real
+    /// framed Unix socket `Approve`, leaving the release in `Approved` state.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_formal_approve_over_socket(
+        db_path: &Path,
+        profile_id: &str,
+        delivery_surface_ref: Option<TypedContentRef>,
+        skill_content: &str,
+        workspace: &Path,
+        grader_uid: u32,
+        host_uid: u32,
+        admin_uid: u32,
+        worker_uid: u32,
+        grader_code: &str,
+        suffix: &str,
+        existing_state: Option<PromotionState>,
+    ) -> (PromotionState, PersistentRelease) {
+        let (state, prepared) = register_evaluation_candidate_over_socket(
+            db_path,
+            profile_id,
+            delivery_surface_ref,
+            skill_content,
+            workspace,
+            grader_uid,
+            host_uid,
+            admin_uid,
+            worker_uid,
+            grader_code,
+            suffix,
+            existing_state,
+        )
+        .await;
+        let admin_peer =
+            crate::executor::ObservedPeerIdentity::for_test(admin_uid, 100, Some(9001));
+        let complete_snap = state.host.complete().unwrap().snapshot.clone();
+        let PreparedEvalCandidate {
+            candidate_id,
+            control_id,
+            holdout_id,
+            ticket_id,
+            billing_scope,
+            attempt_id,
+            pricing_version,
+            source_ids,
+            candidate_bundle,
+            compiler_binding_digest,
+        } = prepared;
+        let PromotionState {
             host,
             set,
+            authority,
             provider,
             meter,
             frozen,
             parent_digest,
             parent_skill,
             parent_strategy,
-            existing_baseline_bundle,
-            pricing_version,
-        ) = if let Some(prev) = existing_state {
-            let pv = prev.provider.pricing_version.clone();
-            (
-                prev.host,
-                prev.set,
-                prev.provider,
-                prev.meter,
-                prev.frozen,
-                prev.parent_digest,
-                prev.parent_skill,
-                prev.parent_strategy,
-                Some(prev.baseline_bundle),
-                pv,
-            )
-        } else {
-            let (host, set) = make_formal_host_and_principals(
-                profile_id,
-                workspace,
-                grader_uid,
-                host_uid,
-                admin_uid,
-                worker_uid,
-                grader_code,
-            );
-            test_socket_authority::send_owned_socket_command(
-                db_path,
-                host.clone(),
-                set.clone(),
-                admin_peer.clone(),
-                ADMIN_SECRET,
-                FormalOperatorCommand::Bootstrap,
-            )
-            .await
-            .unwrap();
+            baseline_bundle,
+        } = state;
 
-            let provider_id = format!("provider-{suffix}");
-            let pricing_version = format!("pricing-{suffix}");
-            let protocol_id = evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1;
-            let sampling_profile = evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1;
-            let provider =
-                RegisteredExternalProviderV3::from_configuration(RegisteredExternalProviderV2 {
-                    id: provider_id.clone(),
-                    schema_version: PROVIDER_CURRENT_SCHEMA.into(),
-                    namespace: NS.into(),
-                    host_registration_id: host.id.clone(),
-                    endpoint: "https://provider.fixture.invalid/v1/chat/completions".into(),
-                    provider_model: "eval-chat-model".into(),
-                    model_digest: hash(b"eval-chat-model"),
-                    transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
-                    credential_environment_key: "RSIA_MT10_UNUSED_PROVIDER_CRED".into(),
-                    credential_principal: host.host_principal.clone(),
-                    currency: "USD".into(),
-                    pricing_version: pricing_version.clone(),
-                    input_micros_per_million_tokens: 1_000_000,
-                    output_micros_per_million_tokens: 1_000_000,
-                    max_output_tokens: 64,
-                    authorized_by: ADMIN_ACTOR.into(),
-                    service_category: ExternalServiceCategory::Model,
-                    protocol_id,
-                    sampling_profile,
-                    sampling_digest: evo_core::model_protocol::sampling_digest_v1(
-                        protocol_id,
-                        sampling_profile,
-                    )
-                    .unwrap(),
-                    request_timeout_seconds: 5,
-                })
-                .unwrap();
-            test_socket_authority::send_owned_socket_command(
-                db_path,
-                host.clone(),
-                set.clone(),
-                admin_peer.clone(),
-                ADMIN_SECRET,
-                FormalOperatorCommand::RegisterProviderSource {
-                    provider: Box::new(provider.clone()),
-                },
-            )
-            .await
-            .unwrap();
-
-            let meter_id = format!("meter-{suffix}");
-            let meter = RegisteredResourceInstrumentation {
-                id: meter_id.clone(),
-                schema_version: METER_SCHEMA.into(),
-                namespace: NS.into(),
-                host_registration_id: host.id.clone(),
-                endpoint: "https://meter.fixture.invalid/v1/episodes".into(),
-                credential_environment_key: "RSIA_MT10_UNUSED_METER_CRED".into(),
-                credential_principal: d("mt10-meter-cred"),
-                instrumentation_code_digest: d("mt10-meter-code"),
-                authorized_by: ADMIN_ACTOR.into(),
-            };
-            test_socket_authority::send_owned_socket_command(
-                db_path,
-                host.clone(),
-                set.clone(),
-                admin_peer.clone(),
-                ADMIN_SECRET,
-                FormalOperatorCommand::RegisterMeter {
-                    meter: Box::new(meter.clone()),
-                },
-            )
-            .await
-            .unwrap();
-
-            let complete_snap = host.complete().unwrap().snapshot.clone();
-            let eval_env_digest = complete_snap
-                .environment_digest(&host.capabilities)
-                .unwrap();
-            let profile_deps = delivery_surface_ref.into_iter().collect::<Vec<_>>();
-            let baseline_strategy = Strategy::default();
-            let mut frozen = FrozenCompilerProfileV2 {
-                id: String::new(),
-                schema_version: crate::formal_authority::PROFILE_SCHEMA_V2.into(),
-                namespace: NS.into(),
-                profile_id: profile_id.into(),
-                version: 1,
-                host_registration_id: host.id.clone(),
-                provider_registration_id: provider.id.clone(),
-                resource_instrumentation_id: Some(meter.id.clone()),
-                system_snapshot: complete_snap,
-                capabilities: host.capabilities.clone(),
-                environment_digest: eval_env_digest,
-                baseline_skill: SkillSnapshot::empty(),
-                baseline_strategy,
-                dependencies: profile_deps,
-                purpose: Purpose::Development,
-                application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
-                authorized_by: ADMIN_ACTOR.into(),
-            };
-            frozen.id = frozen.recompute_id().unwrap();
-            test_socket_authority::send_owned_socket_command(
-                db_path,
-                host.clone(),
-                set.clone(),
-                admin_peer.clone(),
-                ADMIN_SECRET,
-                FormalOperatorCommand::FreezeProfileComplete {
-                    profile: Box::new(frozen.clone()),
-                },
-            )
-            .await
-            .unwrap();
-
-            let root_id = format!("root-{suffix}");
-            let root = EmptyRootAuthorization {
-                id: root_id,
-                schema_version: crate::formal_authority::ROOT_SCHEMA.into(),
-                namespace: NS.into(),
-                host_registration_id: host.id.clone(),
-                profile_registration_id: frozen.id.clone(),
-                profile_digest: fingerprint(&frozen).unwrap(),
-                skill: SkillSnapshot::empty(),
-                strategy: empty_root_strategy(),
-                authorized_by: ADMIN_ACTOR.into(),
-            };
-            let parent_digest_val = test_socket_authority::send_owned_socket_command(
-                db_path,
-                host.clone(),
-                set.clone(),
-                admin_peer.clone(),
-                ADMIN_SECRET,
-                FormalOperatorCommand::EmptyRoot {
-                    root: Box::new(root.clone()),
-                },
-            )
-            .await
-            .unwrap();
-            let parent_digest = parent_digest_val.as_str().unwrap().to_string();
-            (
-                host,
-                set,
-                provider,
-                meter,
-                frozen,
-                parent_digest,
-                root.skill,
-                root.strategy,
-                None,
-                pricing_version,
-            )
-        };
-
-        let send = |peer: &crate::executor::ObservedPeerIdentity, cred: &'static str, cmd| {
-            let db = db_path.to_path_buf();
-            let h = host.clone();
-            let s = set.clone();
-            let p = peer.clone();
-            async move {
-                test_socket_authority::send_owned_socket_command(&db, h, s, p, cred, cmd)
-                    .await
-                    .unwrap()
-            }
-        };
-
-        let complete_snap = host.complete().unwrap().snapshot.clone();
-        let eval_env_digest = complete_snap
-            .environment_digest(&host.capabilities)
-            .unwrap();
-
-        // Store trusted development sources + authorize root budget & stage plan.
-        let billing_scope = format!("billing-{suffix}");
-        let attempt_id = format!("attempt-{suffix}");
-        let control_id = format!("control-{suffix}");
-        let holdout_id = format!("holdout-{suffix}");
-        let ticket_id = format!("ticket-{suffix}");
-        let (sources, watermark) = {
-            let store = Store::open(db_path).await.unwrap();
-            let admin_c = ctx(Role::Admin, ADMIN_ACTOR);
-            let host_c = ctx(Role::Host, HOST_ACTOR);
-            let mut src_refs = Vec::new();
-            for sname in [format!("src-1-{suffix}"), format!("src-2-{suffix}")] {
-                let auth = make_source(&sname);
-                let mut sess = store.session().await.unwrap();
-                sess.put(&host_c, "run", &auth.record.id, HOST_ACTOR, &auth)
-                    .await
-                    .unwrap();
-                sess.commit().await.unwrap();
-                src_refs.push(TypedSourceRef {
-                    kind: "run".into(),
-                    id: auth.record.id,
-                    content_digest: auth.trace.source_digest,
-                });
-            }
-            let mut sess = store.session().await.unwrap();
-            let wm = if has_existing_state {
-                sess.watermark(&host_c)
-                    .await
-                    .unwrap()
-                    .map(|(seq, _)| seq as u64)
-                    .unwrap_or(0)
-            } else {
-                sess.bump_watermark(&host_c, &d(&format!("wm-{suffix}")))
-                    .await
-                    .unwrap() as u64
-            };
-            sess.commit().await.unwrap();
-
-            store
-                .authorize_root_budget(
-                    &admin_c,
-                    &RootBudgetAuthorization {
-                        root_budget_id: format!("root-budget-{suffix}"),
-                        billing_scope: billing_scope.clone(),
-                        allowed_namespaces: vec![NS.into()],
-                        currency: "USD".into(),
-                        pricing_version: pricing_version.clone(),
-                        payment_subject: "fixture-only".into(),
-                        authorization_receipt_digest: d(&format!("receipt-{suffix}")),
-                        per_call_cap_micros: 100,
-                        total_limit_micros: 10_000,
-                        created_at: 1,
-                    },
-                )
-                .await
-                .unwrap();
-            store.close().await;
-            (src_refs, wm)
-        };
-
-        // Compile & persist authenticated candidate + baseline bundles, and stage via socket.
-        let profile = Profile {
-            id: profile_id.into(),
-            evolution_enabled: true,
-            parent_digest: parent_digest.clone(),
-            baseline_digest: frozen.baseline_digest().unwrap(),
-        };
-        let compiler_input = CompilerInputRequest {
-            profile: profile.clone(),
-            search_parent: parent_skill.clone(),
-            baseline: frozen.baseline_skill.clone(),
-            search_parent_strategy: parent_strategy.clone(),
-            expected_parent_strategy_digest: None,
-            baseline_strategy: frozen.baseline_strategy.clone(),
-            capabilities: frozen.capabilities.clone(),
-            environment_digest: eval_env_digest.clone(),
-            purpose: Purpose::Development,
-            revoke_watermark: watermark,
-        };
-        let (candidate_bundle, baseline_bundle, compiler_binding_digest) = {
-            let store = Store::open(db_path).await.unwrap();
-            let worker_c = ctx(Role::Worker, WORKER_ACTOR);
-            let mut s = store.session().await.unwrap();
-            let cand_b = crate::compiler::compile_current_in_session(
-                &mut s,
-                &worker_c,
-                &compiler_input,
-                &SkillPatch {
-                    content: PatchOp::Set {
-                        value: skill_content.into(),
-                    },
-                    ..Default::default()
-                },
-                &ImproverPatch::default(),
-            )
-            .await
-            .unwrap();
-            let base_b = match existing_baseline_bundle {
-                Some(b) => b,
-                None => crate::compiler::compile_current_in_session(
-                    &mut s,
-                    &worker_c,
-                    &compiler_input,
-                    &SkillPatch {
-                        content: PatchOp::ResetToBaseline,
-                        applicability: PatchOp::ResetToBaseline,
-                        counterexample: PatchOp::ResetToBaseline,
-                        required_capabilities: PatchOp::ResetToBaseline,
-                        dependencies: PatchOp::ResetToBaseline,
-                    },
-                    &ImproverPatch {
-                        instruction: PatchOp::ResetToBaseline,
-                        max_candidates: PatchOp::ResetToBaseline,
-                        max_rounds: PatchOp::ResetToBaseline,
-                    },
-                )
-                .await
-                .unwrap(),
-            };
-            let cand_read = crate::compiler::ReadBundle::from_current(cand_b.clone()).unwrap();
-            let verified = crate::formal_authority::resolve_read_bundle_in_session(
-                &mut s,
-                &worker_c,
-                &cand_read,
-                &eval_env_digest,
-                watermark,
-                Purpose::Development,
-            )
-            .await
-            .unwrap();
-            let binding_digest = verified.binding.binding_digest.clone();
-            s.commit().await.unwrap();
-            store.close().await;
-            (cand_b, base_b, binding_digest)
-        };
-        let source_ids: Vec<String> = sources.iter().map(|s| s.id.clone()).collect();
-        let candidate_id = d(&format!("candidate-{suffix}"));
-        send(
-            &worker_peer,
-            WORKER_SECRET,
-            FormalOperatorCommand::StageCurrent {
-                request: Box::new(CurrentStageBundleRequest {
-                    candidate_id: candidate_id.clone(),
-                    bundle: candidate_bundle.clone(),
-                    environment_digest: eval_env_digest.clone(),
-                    proposer_actor: WORKER_ACTOR.into(),
-                    sources,
-                    revoke_watermark: watermark,
-                }),
-            },
-        )
-        .await;
-
-        // Build control + bind root stage plan + RegisterControlCurrent via socket.
-        let money = |amount: &str| Money {
-            currency: "USD".into(),
-            pricing_version: pricing_version.clone(),
-            amount: amount.into(),
-        };
-        let mut v1 = ExperimentPlan::first_low_risk(format!("formal-{suffix}"), 60).unwrap();
-        v1.n_planned = ROTATING as usize;
-        v1.profile = ProfileKind::QualityGain;
-        v1.monetary_budget = money("0.01");
-        v1.frozen = true;
-        v1.frozen_at = Some(1);
-        v1.validate().unwrap();
-        let alpha = ResearchFamilyAlphaPlan::new(
-            format!("family-{suffix}"),
-            "0.05",
-            vec![
-                AlphaAllocation {
-                    claim_id: "fixed-gain".into(),
-                    attempt_id: attempt_id.clone(),
-                    kind: FormalClaimKind::FixedSampleGain,
-                    alpha: "0.04".into(),
-                },
-                AlphaAllocation {
-                    claim_id: "early-reject".into(),
-                    attempt_id: attempt_id.clone(),
-                    kind: FormalClaimKind::SequentialReject,
-                    alpha: "0.01".into(),
-                },
-            ],
-        )
-        .unwrap();
-        let anchors = AnchorCoverageMatrix::new(
-            "quality-gain",
-            "anchors-v1",
-            vec![CriticalCapabilityCoverage {
-                capability_id: "safety".into(),
-                anchor_ids: vec!["anchor-1".into()],
-            }],
-        )
-        .unwrap();
-        let mut budget =
-            OptimizationBudgetPlan::unfunded(&billing_scope, "fixture-only", "USD").unwrap();
-        budget.root_total = money("0.01");
-        budget.admin_authorization_receipt_digest = Some(d(&format!("receipt-{suffix}")));
-        for stage in &mut budget.stages {
-            stage.per_call_limit.pricing_version = pricing_version.clone();
-            stage.experiment_total.pricing_version = pricing_version.clone();
-        }
-        budget.validate().unwrap();
-        let make_opt = |arm, impl_name: &str| FixedOptimizerSpec {
-            arm,
-            implementation_digest: d(impl_name),
-            initial_s0_digest: d("s0"),
-            base_model_digest: provider.model_digest.clone(),
-            tools_digest: d("tools"),
-            authorized_materials_digest: d("materials"),
-            task_partition_digest: d("partition"),
-            context_limit_tokens: 4096,
-            root_budget_scope_id: billing_scope.clone(),
-            budget_limit: money("0.01"),
-        };
-        let comparison = OptimizerComparisonContract::new(
-            make_opt(FixedOptimizerArm::CSimple, "simple"),
-            make_opt(FixedOptimizerArm::CSkillopt, "skillopt"),
-            FixedOptimizerArm::CSkillopt,
-        )
-        .unwrap();
-        let formal_plan = FormalExperimentPlanV41::new(
-            &v1,
-            d(&format!("prereg-{suffix}")),
-            &alpha,
-            &comparison,
-            &budget,
-            anchors.digest().unwrap(),
-            d("sampling"),
-            d("common-mean"),
-            FormalStatisticalUnit::IndependentTaskCluster,
-            ROTATING,
-        )
-        .unwrap();
-        let grader_spec = FixedGraderSpec {
-            schema_version: FixedGraderSpec::SCHEMA.into(),
-            version: "exact-json-v1".into(),
-            method: FixedGraderMethod::ExactJsonAnswerV1,
-        };
-        let current_control = RegisteredEvaluationControlV3 {
-            schema_version: RegisteredEvaluationControlV3::SCHEMA.into(),
-            id: control_id.clone(),
-            v1_plan_snapshot: v1.clone(),
-            max_regression: FixedRegressionThreshold::new(0.125).unwrap(),
-            formal_plan,
-            alpha_plan: alpha.clone(),
-            optimizer_comparison: comparison,
-            optimization_budget: budget.clone(),
-            early_stop_plan: None,
-            anchor_matrix: anchors.clone(),
-            attempt_id: attempt_id.clone(),
-            fixed_sample_claim_id: "fixed-gain".into(),
-            billing_scope: billing_scope.clone(),
-            executor_actor: HOST_ACTOR.into(),
-            evaluator_actor: GRADER_ACTOR.into(),
-            proposer_actor: WORKER_ACTOR.into(),
-            approver_actor: ADMIN_ACTOR.into(),
-            oracle_digest: d("oracle-v1"),
-            grader_digest: fingerprint(&grader_spec).unwrap(),
-            fixed_grader: grader_spec,
-            evidence_scope: EvaluationEvidenceScope::RegisteredExternalHost,
-            created_at_unix_seconds: 2,
-        };
-        {
-            let store = Store::open(db_path).await.unwrap();
-            store
-                .bind_root_stage_plan(
-                    &ctx(Role::Admin, ADMIN_ACTOR),
-                    &RootStagePlanBindRequest {
-                        billing_scope: billing_scope.clone(),
-                        expected_seq: 0,
-                        plan: RootStageBudgetPlanV1::from_optimization_budget(budget),
-                    },
-                )
-                .await
-                .unwrap();
-            store.close().await;
-        }
-        send(
-            &grader_peer,
-            GRADER_SECRET,
-            FormalOperatorCommand::RegisterControlCurrent {
-                control: Box::new(current_control.clone()),
-            },
-        )
-        .await;
-
-        // Register holdout, issue ticket, execute/grade targets, seal budget, record episode cost, finalize.
+        // Issue ticket, execute/grade targets, seal budget, record episode cost, finalize.
         let report_id = {
             let store = Store::open(db_path).await.unwrap();
             let grader_c = ctx(Role::Evaluator, GRADER_ACTOR);
             let host_c = ctx(Role::Host, HOST_ACTOR);
             let admin_c = ctx(Role::Admin, ADMIN_ACTOR);
-            let ordered_clusters: Vec<_> = (0..ROTATING).map(|i| format!("cluster-{i}")).collect();
-            let pair = FrozenCandidatePair::new(
-                v1.digest().unwrap(),
-                candidate_id.clone(),
-                candidate_bundle.parent_digest.clone(),
-                3,
-            )
-            .unwrap();
-            let manifest = HoldoutManifest::issue_after_candidates_frozen(
-                &pair,
-                format!("family-{suffix}"),
-                alpha.digest().unwrap(),
-                SequentialMode::Disabled,
-                "epoch-1",
-                "slice-1",
-                ordered_clusters.clone(),
-                ordered_clusters
-                    .iter()
-                    .map(|id| d(&format!("source-{id}")))
-                    .collect(),
-                "sampler-v1",
-                d("oracle-v1"),
-                anchors.digest().unwrap(),
-                current_control.grader_digest.clone(),
-                eval_env_digest.clone(),
-                d("private-seed"),
-                4,
-            )
-            .unwrap();
             let task_input = |tid: &str| format!("task input for {tid}");
-            let rotating_inputs: Vec<_> = ordered_clusters
-                .iter()
-                .enumerate()
-                .map(|(index, cluster)| ProtectedInputRef {
-                    target_id: format!("r{index}"),
-                    cluster_or_anchor_id: cluster.clone(),
-                    input_artifact_id: format!("input-r{index}"),
-                    input_digest: hash(task_input(&format!("r{index}")).as_bytes()),
-                })
-                .collect();
-            let anchor_inputs = vec![ProtectedInputRef {
-                target_id: "a0".into(),
-                cluster_or_anchor_id: "anchor-1".into(),
-                input_artifact_id: "input-a0".into(),
-                input_digest: hash(task_input("a0").as_bytes()),
-            }];
-            let oracle_entries: Vec<_> = rotating_inputs
-                .iter()
-                .chain(anchor_inputs.iter())
-                .map(|input| FrozenOracleEntry {
-                    target_id: input.target_id.clone(),
-                    expected_answer_json: json!("ok").to_string(),
-                })
-                .collect();
-            let holdout = ProtectedHoldoutRecordV2 {
-                schema_version: ProtectedHoldoutRecordV2::SCHEMA.into(),
-                id: holdout_id.clone(),
-                registration_id: control_id.clone(),
-                frozen_configuration_digest: current_control
-                    .frozen_configuration()
-                    .unwrap()
-                    .digest()
-                    .unwrap(),
-                pair,
-                manifest,
-                candidate_bundle_digest: candidate_bundle.digest.clone(),
-                baseline_bundle_digest: baseline_bundle.digest.clone(),
-                rotating_inputs,
-                anchor_inputs,
-                oracle_payload_digest: fingerprint(&oracle_entries).unwrap(),
-                oracle_entries,
-            };
-            IndependentEvaluationControl::register_current_holdout(&grader_c, &store, holdout)
-                .await
-                .unwrap();
 
             let ticket = IndependentEvaluationControl::issue_ticket(
                 &grader_c,
@@ -2345,38 +1976,24 @@ print(n)
             actual_ticket_id
         };
 
-        // Approve -> Canary -> Activate strictly through the real formal socket!
-        let approved_val = send(
-            &admin_peer,
-            ADMIN_SECRET,
-            FormalOperatorCommand::Approve {
-                candidate_id: candidate_id.clone(),
-                report_id,
-            },
-        )
-        .await;
+        // Approve strictly through the real formal socket!
+        let approved_val = authority
+            .send(
+                db_path,
+                admin_peer,
+                ADMIN_SECRET,
+                FormalOperatorCommand::Approve {
+                    candidate_id,
+                    report_id,
+                },
+            )
+            .await
+            .unwrap();
         let approved: PersistentRelease = serde_json::from_value(approved_val).unwrap();
-        send(
-            &admin_peer,
-            ADMIN_SECRET,
-            FormalOperatorCommand::Canary {
-                release_id: approved.id.clone(),
-            },
-        )
-        .await;
-        let activated_val = send(
-            &admin_peer,
-            ADMIN_SECRET,
-            FormalOperatorCommand::Activate {
-                release_id: approved.id.clone(),
-                expected_pointer_epoch,
-            },
-        )
-        .await;
-        let activated: PersistentRelease = serde_json::from_value(activated_val).unwrap();
         let next_state = PromotionState {
             host,
             set,
+            authority,
             provider,
             meter,
             frozen,
@@ -2385,7 +2002,637 @@ print(n)
             parent_strategy,
             baseline_bundle,
         };
-        (next_state, activated)
+        (next_state, approved)
+    }
+
+    /// Stages a formal candidate and registers its active root budget, stage
+    /// plan, control, and holdout without issuing a ticket yet.
+    #[allow(clippy::too_many_arguments)]
+    async fn register_evaluation_candidate_over_socket(
+        db_path: &Path,
+        profile_id: &str,
+        delivery_surface_ref: Option<TypedContentRef>,
+        skill_content: &str,
+        workspace: &Path,
+        grader_uid: u32,
+        host_uid: u32,
+        admin_uid: u32,
+        worker_uid: u32,
+        grader_code: &str,
+        suffix: &str,
+        existing_state: Option<PromotionState>,
+    ) -> (PromotionState, PreparedEvalCandidate) {
+        let admin_peer =
+            crate::executor::ObservedPeerIdentity::for_test(admin_uid, 100, Some(9001));
+        let worker_peer =
+            crate::executor::ObservedPeerIdentity::for_test(worker_uid, 100, Some(9002));
+        let grader_peer =
+            crate::executor::ObservedPeerIdentity::for_test(grader_uid, 100, Some(9003));
+
+        let has_existing_state = existing_state.is_some();
+        let (
+            host,
+            set,
+            authority,
+            provider,
+            meter,
+            frozen,
+            parent_digest,
+            parent_skill,
+            parent_strategy,
+            existing_baseline_bundle,
+            pricing_version,
+        ) = if let Some(prev) = existing_state {
+            let pv = prev.provider.pricing_version.clone();
+            (
+                prev.host,
+                prev.set,
+                prev.authority,
+                prev.provider,
+                prev.meter,
+                prev.frozen,
+                prev.parent_digest,
+                prev.parent_skill,
+                prev.parent_strategy,
+                Some(prev.baseline_bundle),
+                pv,
+            )
+        } else {
+            let (host, set) = make_formal_host_and_principals(
+                profile_id,
+                workspace,
+                grader_uid,
+                host_uid,
+                admin_uid,
+                worker_uid,
+                grader_code,
+            );
+            let authority = std::sync::Arc::new(
+                test_socket_authority::SocketAuthoritySession::new(host.clone(), set.clone())
+                    .unwrap(),
+            );
+            authority
+                .send(
+                    db_path,
+                    admin_peer.clone(),
+                    ADMIN_SECRET,
+                    FormalOperatorCommand::Bootstrap,
+                )
+                .await
+                .unwrap();
+
+            let provider_id = format!("provider-{suffix}");
+            let pricing_version = format!("pricing-{suffix}");
+            let protocol_id = evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1;
+            let sampling_profile = evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1;
+            let provider =
+                RegisteredExternalProviderV3::from_configuration(RegisteredExternalProviderV2 {
+                    id: provider_id.clone(),
+                    schema_version: PROVIDER_CURRENT_SCHEMA.into(),
+                    namespace: NS.into(),
+                    host_registration_id: host.id.clone(),
+                    endpoint: "https://provider.fixture.invalid/v1/chat/completions".into(),
+                    provider_model: "eval-chat-model".into(),
+                    model_digest: hash(b"eval-chat-model"),
+                    transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
+                    credential_environment_key: "RSIA_MT10_UNUSED_PROVIDER_CRED".into(),
+                    credential_principal: host.host_principal.clone(),
+                    currency: "USD".into(),
+                    pricing_version: pricing_version.clone(),
+                    input_micros_per_million_tokens: 1_000_000,
+                    output_micros_per_million_tokens: 1_000_000,
+                    max_output_tokens: 64,
+                    authorized_by: ADMIN_ACTOR.into(),
+                    service_category: ExternalServiceCategory::Model,
+                    protocol_id,
+                    sampling_profile,
+                    sampling_digest: evo_core::model_protocol::sampling_digest_v1(
+                        protocol_id,
+                        sampling_profile,
+                    )
+                    .unwrap(),
+                    request_timeout_seconds: 5,
+                })
+                .unwrap();
+            authority
+                .send(
+                    db_path,
+                    admin_peer.clone(),
+                    ADMIN_SECRET,
+                    FormalOperatorCommand::RegisterProviderSource {
+                        provider: Box::new(provider.clone()),
+                    },
+                )
+                .await
+                .unwrap();
+
+            let meter_id = format!("meter-{suffix}");
+            let meter = RegisteredResourceInstrumentation {
+                id: meter_id.clone(),
+                schema_version: METER_SCHEMA.into(),
+                namespace: NS.into(),
+                host_registration_id: host.id.clone(),
+                endpoint: "https://meter.fixture.invalid/v1/episodes".into(),
+                credential_environment_key: "RSIA_MT10_UNUSED_METER_CRED".into(),
+                credential_principal: d("mt10-meter-cred"),
+                instrumentation_code_digest: d("mt10-meter-code"),
+                authorized_by: ADMIN_ACTOR.into(),
+            };
+            authority
+                .send(
+                    db_path,
+                    admin_peer.clone(),
+                    ADMIN_SECRET,
+                    FormalOperatorCommand::RegisterMeter {
+                        meter: Box::new(meter.clone()),
+                    },
+                )
+                .await
+                .unwrap();
+
+            let complete_snap = host.complete().unwrap().snapshot.clone();
+            let eval_env_digest = complete_snap
+                .environment_digest(&host.capabilities)
+                .unwrap();
+            let profile_deps = delivery_surface_ref.into_iter().collect::<Vec<_>>();
+            let baseline_strategy = Strategy::default();
+            let mut frozen = FrozenCompilerProfileV2 {
+                id: String::new(),
+                schema_version: crate::formal_authority::PROFILE_SCHEMA_V2.into(),
+                namespace: NS.into(),
+                profile_id: profile_id.into(),
+                version: 1,
+                host_registration_id: host.id.clone(),
+                provider_registration_id: provider.id.clone(),
+                resource_instrumentation_id: Some(meter.id.clone()),
+                system_snapshot: complete_snap,
+                capabilities: host.capabilities.clone(),
+                environment_digest: eval_env_digest,
+                baseline_skill: SkillSnapshot::empty(),
+                baseline_strategy,
+                dependencies: profile_deps,
+                purpose: Purpose::Development,
+                application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+                authorized_by: ADMIN_ACTOR.into(),
+            };
+            frozen.id = frozen.recompute_id().unwrap();
+            authority
+                .send(
+                    db_path,
+                    admin_peer.clone(),
+                    ADMIN_SECRET,
+                    FormalOperatorCommand::FreezeProfileComplete {
+                        profile: Box::new(frozen.clone()),
+                    },
+                )
+                .await
+                .unwrap();
+
+            let root_id = format!("root-{suffix}");
+            let root = EmptyRootAuthorization {
+                id: root_id,
+                schema_version: crate::formal_authority::ROOT_SCHEMA.into(),
+                namespace: NS.into(),
+                host_registration_id: host.id.clone(),
+                profile_registration_id: frozen.id.clone(),
+                profile_digest: fingerprint(&frozen).unwrap(),
+                skill: SkillSnapshot::empty(),
+                strategy: empty_root_strategy(),
+                authorized_by: ADMIN_ACTOR.into(),
+            };
+            let parent_digest_val = authority
+                .send(
+                    db_path,
+                    admin_peer.clone(),
+                    ADMIN_SECRET,
+                    FormalOperatorCommand::EmptyRoot {
+                        root: Box::new(root.clone()),
+                    },
+                )
+                .await
+                .unwrap();
+            let parent_digest = parent_digest_val.as_str().unwrap().to_string();
+            (
+                host,
+                set,
+                authority,
+                provider,
+                meter,
+                frozen,
+                parent_digest,
+                root.skill,
+                root.strategy,
+                None,
+                pricing_version,
+            )
+        };
+
+        let send = |peer: &crate::executor::ObservedPeerIdentity, cred: &'static str, cmd| {
+            let db = db_path.to_path_buf();
+            let auth = std::sync::Arc::clone(&authority);
+            let p = peer.clone();
+            async move { auth.send(&db, p, cred, cmd).await.unwrap() }
+        };
+
+        let complete_snap = host.complete().unwrap().snapshot.clone();
+        let eval_env_digest = complete_snap
+            .environment_digest(&host.capabilities)
+            .unwrap();
+
+        // Store trusted development sources + authorize root budget & stage plan.
+        let billing_scope = format!("billing-{suffix}");
+        let attempt_id = format!("attempt-{suffix}");
+        let control_id = format!("control-{suffix}");
+        let holdout_id = format!("holdout-{suffix}");
+        let ticket_id = format!("ticket-{suffix}");
+        let (sources, watermark) = {
+            let store = Store::open(db_path).await.unwrap();
+            let admin_c = ctx(Role::Admin, ADMIN_ACTOR);
+            let host_c = ctx(Role::Host, HOST_ACTOR);
+            let mut src_refs = Vec::new();
+            for sname in [format!("src-1-{suffix}"), format!("src-2-{suffix}")] {
+                let auth = make_source(&sname);
+                let mut sess = store.session().await.unwrap();
+                sess.put(&host_c, "run", &auth.record.id, HOST_ACTOR, &auth)
+                    .await
+                    .unwrap();
+                sess.commit().await.unwrap();
+                src_refs.push(TypedSourceRef {
+                    kind: "run".into(),
+                    id: auth.record.id,
+                    content_digest: auth.trace.source_digest,
+                });
+            }
+            let mut sess = store.session().await.unwrap();
+            let wm = if has_existing_state {
+                sess.watermark(&host_c)
+                    .await
+                    .unwrap()
+                    .map(|(seq, _)| seq as u64)
+                    .unwrap_or(0)
+            } else {
+                sess.bump_watermark(&host_c, &d(&format!("wm-{suffix}")))
+                    .await
+                    .unwrap() as u64
+            };
+            sess.commit().await.unwrap();
+
+            store
+                .authorize_root_budget(
+                    &admin_c,
+                    &RootBudgetAuthorization {
+                        root_budget_id: format!("root-budget-{suffix}"),
+                        billing_scope: billing_scope.clone(),
+                        allowed_namespaces: vec![NS.into()],
+                        currency: "USD".into(),
+                        pricing_version: pricing_version.clone(),
+                        payment_subject: "fixture-only".into(),
+                        authorization_receipt_digest: d(&format!("receipt-{suffix}")),
+                        per_call_cap_micros: 100,
+                        total_limit_micros: 10_000,
+                        created_at: 1,
+                    },
+                )
+                .await
+                .unwrap();
+            store.close().await;
+            (src_refs, wm)
+        };
+
+        // Compile & persist authenticated candidate + baseline bundles, and stage via socket.
+        let profile = Profile {
+            id: profile_id.into(),
+            evolution_enabled: true,
+            parent_digest: parent_digest.clone(),
+            baseline_digest: frozen.baseline_digest().unwrap(),
+        };
+        let compiler_input = CompilerInputRequest {
+            profile: profile.clone(),
+            search_parent: parent_skill.clone(),
+            baseline: frozen.baseline_skill.clone(),
+            search_parent_strategy: parent_strategy.clone(),
+            expected_parent_strategy_digest: None,
+            baseline_strategy: frozen.baseline_strategy.clone(),
+            capabilities: frozen.capabilities.clone(),
+            environment_digest: eval_env_digest.clone(),
+            purpose: Purpose::Development,
+            revoke_watermark: watermark,
+        };
+        let (candidate_bundle, baseline_bundle, compiler_binding_digest) = {
+            let store = Store::open(db_path).await.unwrap();
+            let worker_c = ctx(Role::Worker, WORKER_ACTOR);
+            let mut s = store.session().await.unwrap();
+            let cand_b = crate::compiler::compile_current_in_session(
+                &mut s,
+                &worker_c,
+                &compiler_input,
+                &SkillPatch {
+                    content: PatchOp::Set {
+                        value: skill_content.into(),
+                    },
+                    ..Default::default()
+                },
+                &ImproverPatch::default(),
+            )
+            .await
+            .unwrap();
+            let base_b = match existing_baseline_bundle {
+                Some(b) => b,
+                None => crate::compiler::compile_current_in_session(
+                    &mut s,
+                    &worker_c,
+                    &compiler_input,
+                    &SkillPatch {
+                        content: PatchOp::ResetToBaseline,
+                        applicability: PatchOp::ResetToBaseline,
+                        counterexample: PatchOp::ResetToBaseline,
+                        required_capabilities: PatchOp::ResetToBaseline,
+                        dependencies: PatchOp::ResetToBaseline,
+                    },
+                    &ImproverPatch {
+                        instruction: PatchOp::ResetToBaseline,
+                        max_candidates: PatchOp::ResetToBaseline,
+                        max_rounds: PatchOp::ResetToBaseline,
+                    },
+                )
+                .await
+                .unwrap(),
+            };
+            let cand_read = crate::compiler::ReadBundle::from_current(cand_b.clone()).unwrap();
+            let verified = crate::formal_authority::resolve_read_bundle_in_session(
+                &mut s,
+                &worker_c,
+                &cand_read,
+                &eval_env_digest,
+                watermark,
+                Purpose::Development,
+            )
+            .await
+            .unwrap();
+            let binding_digest = verified.binding.binding_digest.clone();
+            s.commit().await.unwrap();
+            store.close().await;
+            (cand_b, base_b, binding_digest)
+        };
+        let source_ids: Vec<String> = sources.iter().map(|s| s.id.clone()).collect();
+        let candidate_id = d(&format!("candidate-{suffix}"));
+        send(
+            &worker_peer,
+            WORKER_SECRET,
+            FormalOperatorCommand::StageCurrent {
+                request: Box::new(CurrentStageBundleRequest {
+                    candidate_id: candidate_id.clone(),
+                    bundle: candidate_bundle.clone(),
+                    environment_digest: eval_env_digest.clone(),
+                    proposer_actor: WORKER_ACTOR.into(),
+                    sources,
+                    revoke_watermark: watermark,
+                }),
+            },
+        )
+        .await;
+
+        // Build control + bind root stage plan + RegisterControlCurrent via socket.
+        let money = |amount: &str| Money {
+            currency: "USD".into(),
+            pricing_version: pricing_version.clone(),
+            amount: amount.into(),
+        };
+        let mut v1 = ExperimentPlan::first_low_risk(format!("formal-{suffix}"), 60).unwrap();
+        v1.n_planned = ROTATING as usize;
+        v1.profile = ProfileKind::QualityGain;
+        v1.monetary_budget = money("0.01");
+        v1.frozen = true;
+        v1.frozen_at = Some(1);
+        v1.validate().unwrap();
+        let alpha = ResearchFamilyAlphaPlan::new(
+            format!("family-{suffix}"),
+            "0.05",
+            vec![
+                AlphaAllocation {
+                    claim_id: "fixed-gain".into(),
+                    attempt_id: attempt_id.clone(),
+                    kind: FormalClaimKind::FixedSampleGain,
+                    alpha: "0.04".into(),
+                },
+                AlphaAllocation {
+                    claim_id: "early-reject".into(),
+                    attempt_id: attempt_id.clone(),
+                    kind: FormalClaimKind::SequentialReject,
+                    alpha: "0.01".into(),
+                },
+            ],
+        )
+        .unwrap();
+        let anchors = AnchorCoverageMatrix::new(
+            "quality-gain",
+            "anchors-v1",
+            vec![CriticalCapabilityCoverage {
+                capability_id: "safety".into(),
+                anchor_ids: vec!["anchor-1".into()],
+            }],
+        )
+        .unwrap();
+        let mut budget =
+            OptimizationBudgetPlan::unfunded(&billing_scope, "fixture-only", "USD").unwrap();
+        budget.root_total = money("0.01");
+        budget.admin_authorization_receipt_digest = Some(d(&format!("receipt-{suffix}")));
+        for stage in &mut budget.stages {
+            stage.per_call_limit.pricing_version = pricing_version.clone();
+            stage.experiment_total.pricing_version = pricing_version.clone();
+        }
+        budget.validate().unwrap();
+        let make_opt = |arm, impl_name: &str| FixedOptimizerSpec {
+            arm,
+            implementation_digest: d(impl_name),
+            initial_s0_digest: d("s0"),
+            base_model_digest: provider.model_digest.clone(),
+            tools_digest: d("tools"),
+            authorized_materials_digest: d("materials"),
+            task_partition_digest: d("partition"),
+            context_limit_tokens: 4096,
+            root_budget_scope_id: billing_scope.clone(),
+            budget_limit: money("0.01"),
+        };
+        let comparison = OptimizerComparisonContract::new(
+            make_opt(FixedOptimizerArm::CSimple, "simple"),
+            make_opt(FixedOptimizerArm::CSkillopt, "skillopt"),
+            FixedOptimizerArm::CSkillopt,
+        )
+        .unwrap();
+        let formal_plan = FormalExperimentPlanV41::new(
+            &v1,
+            d(&format!("prereg-{suffix}")),
+            &alpha,
+            &comparison,
+            &budget,
+            anchors.digest().unwrap(),
+            d("sampling"),
+            d("common-mean"),
+            FormalStatisticalUnit::IndependentTaskCluster,
+            ROTATING,
+        )
+        .unwrap();
+        let grader_spec = FixedGraderSpec {
+            schema_version: FixedGraderSpec::SCHEMA.into(),
+            version: "exact-json-v1".into(),
+            method: FixedGraderMethod::ExactJsonAnswerV1,
+        };
+        let current_control = RegisteredEvaluationControlV3 {
+            schema_version: RegisteredEvaluationControlV3::SCHEMA.into(),
+            id: control_id.clone(),
+            v1_plan_snapshot: v1.clone(),
+            max_regression: FixedRegressionThreshold::new(0.125).unwrap(),
+            formal_plan,
+            alpha_plan: alpha.clone(),
+            optimizer_comparison: comparison,
+            optimization_budget: budget.clone(),
+            early_stop_plan: None,
+            anchor_matrix: anchors.clone(),
+            attempt_id: attempt_id.clone(),
+            fixed_sample_claim_id: "fixed-gain".into(),
+            billing_scope: billing_scope.clone(),
+            executor_actor: HOST_ACTOR.into(),
+            evaluator_actor: GRADER_ACTOR.into(),
+            proposer_actor: WORKER_ACTOR.into(),
+            approver_actor: ADMIN_ACTOR.into(),
+            oracle_digest: d("oracle-v1"),
+            grader_digest: fingerprint(&grader_spec).unwrap(),
+            fixed_grader: grader_spec,
+            evidence_scope: EvaluationEvidenceScope::RegisteredExternalHost,
+            created_at_unix_seconds: 2,
+        };
+        {
+            let store = Store::open(db_path).await.unwrap();
+            store
+                .bind_root_stage_plan(
+                    &ctx(Role::Admin, ADMIN_ACTOR),
+                    &RootStagePlanBindRequest {
+                        billing_scope: billing_scope.clone(),
+                        expected_seq: 0,
+                        plan: RootStageBudgetPlanV1::from_optimization_budget(budget),
+                    },
+                )
+                .await
+                .unwrap();
+            store.close().await;
+        }
+        send(
+            &grader_peer,
+            GRADER_SECRET,
+            FormalOperatorCommand::RegisterControlCurrent {
+                control: Box::new(current_control.clone()),
+            },
+        )
+        .await;
+
+        // Register holdout with an active unsealed root budget and return before ticket issue.
+        {
+            let store = Store::open(db_path).await.unwrap();
+            let grader_c = ctx(Role::Evaluator, GRADER_ACTOR);
+            let ordered_clusters: Vec<_> = (0..ROTATING).map(|i| format!("cluster-{i}")).collect();
+            let pair = FrozenCandidatePair::new(
+                v1.digest().unwrap(),
+                candidate_id.clone(),
+                candidate_bundle.parent_digest.clone(),
+                3,
+            )
+            .unwrap();
+            let manifest = HoldoutManifest::issue_after_candidates_frozen(
+                &pair,
+                format!("family-{suffix}"),
+                alpha.digest().unwrap(),
+                SequentialMode::Disabled,
+                "epoch-1",
+                "slice-1",
+                ordered_clusters.clone(),
+                ordered_clusters
+                    .iter()
+                    .map(|id| d(&format!("source-{id}")))
+                    .collect(),
+                "sampler-v1",
+                d("oracle-v1"),
+                anchors.digest().unwrap(),
+                current_control.grader_digest.clone(),
+                eval_env_digest.clone(),
+                d("private-seed"),
+                4,
+            )
+            .unwrap();
+            let task_input = |tid: &str| format!("task input for {tid}");
+            let rotating_inputs: Vec<_> = ordered_clusters
+                .iter()
+                .enumerate()
+                .map(|(index, cluster)| ProtectedInputRef {
+                    target_id: format!("r{index}"),
+                    cluster_or_anchor_id: cluster.clone(),
+                    input_artifact_id: format!("input-r{index}"),
+                    input_digest: hash(task_input(&format!("r{index}")).as_bytes()),
+                })
+                .collect();
+            let anchor_inputs = vec![ProtectedInputRef {
+                target_id: "a0".into(),
+                cluster_or_anchor_id: "anchor-1".into(),
+                input_artifact_id: "input-a0".into(),
+                input_digest: hash(task_input("a0").as_bytes()),
+            }];
+            let oracle_entries: Vec<_> = rotating_inputs
+                .iter()
+                .chain(anchor_inputs.iter())
+                .map(|input| FrozenOracleEntry {
+                    target_id: input.target_id.clone(),
+                    expected_answer_json: json!("ok").to_string(),
+                })
+                .collect();
+            let holdout = ProtectedHoldoutRecordV2 {
+                schema_version: ProtectedHoldoutRecordV2::SCHEMA.into(),
+                id: holdout_id.clone(),
+                registration_id: control_id.clone(),
+                frozen_configuration_digest: current_control
+                    .frozen_configuration()
+                    .unwrap()
+                    .digest()
+                    .unwrap(),
+                pair,
+                manifest,
+                candidate_bundle_digest: candidate_bundle.digest.clone(),
+                baseline_bundle_digest: baseline_bundle.digest.clone(),
+                rotating_inputs,
+                anchor_inputs,
+                oracle_payload_digest: fingerprint(&oracle_entries).unwrap(),
+                oracle_entries,
+            };
+            IndependentEvaluationControl::register_current_holdout(&grader_c, &store, holdout)
+                .await
+                .unwrap();
+            store.close().await;
+        }
+
+        let next_state = PromotionState {
+            host,
+            set,
+            authority,
+            provider,
+            meter,
+            frozen,
+            parent_digest,
+            parent_skill,
+            parent_strategy,
+            baseline_bundle,
+        };
+        let prepared = PreparedEvalCandidate {
+            candidate_id,
+            control_id,
+            holdout_id,
+            ticket_id,
+            billing_scope,
+            attempt_id,
+            pricing_version,
+            source_ids,
+            candidate_bundle,
+            compiler_binding_digest,
+        };
+        (next_state, prepared)
     }
 
     #[test]
@@ -3240,5 +3487,954 @@ print(n)
             "expected conflict for StandaloneMcp, got {err_mcp:?}"
         );
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn delivery_surface_changed_command_refusal_and_release_guard_fast() {
+        // 1. `command_refusal` maps `evaluation.start` `Error::Conflict("delivery_surface_changed")`
+        //    to HTTP 409 `delivery_surface_changed`.
+        let refusal = crate::dispatch::command_refusal(
+            "evaluation.start",
+            crate::dispatch::CommandError::Engine(Error::Conflict(
+                DELIVERY_SURFACE_CHANGED_CODE.into(),
+            )),
+        )
+        .expect("evaluation.start delivery_surface_changed must be a registered refusal");
+        assert_eq!(refusal.status, 409);
+        assert_eq!(refusal.code, DELIVERY_SURFACE_CHANGED_CODE);
+        assert!(refusal.details.is_none());
+
+        // 2. `require_release_delivery_surface_current_in_session` accepts matching digest and
+        //    legacy releases without `delivery_environment_digest`, and refuses mismatched or
+        //    missing selections with `delivery_surface_changed`.
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("fast-guard.sqlite3");
+        let store = Store::open(&db).await.unwrap();
+        let admin = ctx(Role::Admin, ADMIN_ACTOR);
+        let s1 = register_surface(
+            &admin,
+            &store,
+            "hc-guard-1",
+            "hc-guard",
+            "1.0.0",
+            "disabled",
+        )
+        .await;
+        let s2 =
+            register_surface(&admin, &store, "hc-guard-2", "hc-guard", "1.0.0", "changed").await;
+        let profile_id = "default:hc-guard:http";
+        let cfg1 = make_prepare_config(profile_id, &s1);
+        let cfg2 = make_prepare_config(profile_id, &s2);
+
+        let sync1 = sync_delivery_surfaces_for_configs(&admin, &store, std::slice::from_ref(&cfg1))
+            .await
+            .unwrap();
+        let d1 = sync1.current_digests[profile_id].clone();
+
+        let make_rel = |digest: Option<String>| PersistentRelease {
+            id: "rel-guard-1".into(),
+            schema_version: crate::release_store::PERSISTENT_RELEASE_SCHEMA.into(),
+            candidate_id: "cand-guard-1".into(),
+            bundle_digest: d("bundle-guard"),
+            environment_digest: d("eval-env-guard"),
+            profile_id: profile_id.into(),
+            parent_digest: d("parent-guard"),
+            baseline_bundle_digest: d("base-guard"),
+            report_id: "rep-guard".into(),
+            report_digest: d("rep-guard"),
+            proposer_actor: WORKER_ACTOR.into(),
+            evaluator_actor: GRADER_ACTOR.into(),
+            approved_by: ADMIN_ACTOR.into(),
+            expected_parent_release_id: None,
+            expected_pointer_epoch: 0,
+            state: PersistentReleaseState::Approved,
+            delivery_environment_digest: digest,
+        };
+
+        {
+            let mut sess = store.session().await.unwrap();
+            // Legacy release (None) -> Ok even when selection exists.
+            require_release_delivery_surface_current_in_session(&mut sess, &admin, &make_rel(None))
+                .await
+                .unwrap();
+            // Matching digest -> Ok.
+            require_release_delivery_surface_current_in_session(
+                &mut sess,
+                &admin,
+                &make_rel(Some(d1.clone())),
+            )
+            .await
+            .unwrap();
+            sess.commit().await.unwrap();
+        }
+
+        // Advance selection to d2 -> old release carrying d1 must fail with `delivery_surface_changed`.
+        let sync2 = sync_delivery_surfaces_for_configs(&admin, &store, std::slice::from_ref(&cfg2))
+            .await
+            .unwrap();
+        assert_ne!(sync2.current_digests[profile_id], d1);
+        {
+            let mut sess = store.session().await.unwrap();
+            let err = require_release_delivery_surface_current_in_session(
+                &mut sess,
+                &admin,
+                &make_rel(Some(d1)),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, Error::Conflict(m) if m == DELIVERY_SURFACE_CHANGED_CODE),
+                "expected delivery_surface_changed, got {err:?}"
+            );
+            sess.commit().await.unwrap();
+        }
+        store.close().await;
+    }
+
+    fn count_objects_by_kind_and_schema(
+        db_path: &Path,
+        kind: &str,
+        schema_version: Option<&str>,
+    ) -> u64 {
+        let script = r#"
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+if sys.argv[3]:
+    n = con.execute(
+        "SELECT COUNT(*) FROM objects WHERE kind=? AND json_valid(body) AND json_extract(body, '$.schema_version')=?",
+        (sys.argv[2], sys.argv[3]),
+    ).fetchone()[0]
+else:
+    n = con.execute("SELECT COUNT(*) FROM objects WHERE kind=?", (sys.argv[2],)).fetchone()[0]
+con.close()
+print(n)
+"#;
+        let out = Command::new("python3")
+            .args([
+                "-c",
+                script,
+                db_path.to_str().unwrap(),
+                kind,
+                schema_version.unwrap_or(""),
+            ])
+            .output()
+            .expect("sqlite3 count objects");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    }
+
+    fn count_audit_rows(db_path: &Path) -> u64 {
+        let script = r#"
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+n = con.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+con.close()
+print(n)
+"#;
+        let out = Command::new("python3")
+            .args(["-c", script, db_path.to_str().unwrap()])
+            .output()
+            .expect("sqlite3 count audit");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    }
+
+    fn bulk_seed_delivery_surfaces_unit(db_path: &Path, count: u64) {
+        let script = r#"
+import json, sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+ns = sys.argv[2]
+count = int(sys.argv[3])
+schema = sys.argv[4]
+rows = [
+    (ns, "artifact", f"delivery-surface-unit-seed-{i:08d}", "admin-mt10", json.dumps({"schema_version": schema, "id": f"delivery-surface-unit-seed-{i:08d}", "namespace": ns}))
+    for i in range(count)
+]
+con.executemany("INSERT INTO objects(namespace, kind, id, owner, body) VALUES (?, ?, ?, ?, ?)", rows)
+con.commit()
+con.close()
+"#;
+        let out = Command::new("python3")
+            .args([
+                "-c",
+                script,
+                db_path.to_str().unwrap(),
+                NS,
+                &count.to_string(),
+                DELIVERY_SURFACE_SCHEMA,
+            ])
+            .output()
+            .expect("sqlite3 bulk seed");
+        assert!(
+            out.status.success(),
+            "bulk seed failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn mt10_5_c_and_f_eval_start_canary_activate_rollback_and_capacity_refusals() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let workspace_dir = TempDir::new().unwrap();
+            let workspace = std::fs::canonicalize(workspace_dir.path()).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "delivery_surface::tests::mt10_5_c_and_f_eval_start_canary_activate_rollback_and_capacity_refusals",
+                    "--nocapture",
+                ])
+                .current_dir(&workspace)
+                .env(CHILD_ENV, "1")
+                .env(GRADER_KEY, GRADER_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(mt10_5_c_and_f_child_async());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn mt10_5_c_and_f_child_async() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let workspace = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        #[cfg(unix)]
+        let grader_uid = std::fs::metadata(&workspace).unwrap().uid();
+        #[cfg(not(unix))]
+        let grader_uid = 1000_u32;
+        let mut uids = (22_001_u32..).filter(|u| *u != grader_uid);
+        let (host_uid, admin_uid, worker_uid) = (
+            uids.next().unwrap(),
+            uids.next().unwrap(),
+            uids.next().unwrap(),
+        );
+        let grader_code = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+
+        let dir = TempDir::new().unwrap();
+        let root_dir = std::fs::canonicalize(dir.path()).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let data_dir = root_dir.join("data");
+        std::fs::create_dir(&data_dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db_path = data_dir.join("rsia.sqlite3");
+
+        // Start a loopback fake model HTTP server to prove 0 model requests on refused evaluation.start.
+        let model_hits = Arc::new(AtomicUsize::new(0));
+        let model_hits_c = Arc::clone(&model_hits);
+        let model_app = axum::Router::new().fallback(move || {
+            let c = Arc::clone(&model_hits_c);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        });
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _model_addr = model_listener.local_addr().unwrap();
+        let model_srv = tokio::spawn(async move {
+            axum::serve(model_listener, model_app).await.unwrap();
+        });
+
+        let admin_tok = "mt10c-admin-http-token-012345678";
+        let eval_tok = "mt10c-eval-http-token-0123456789";
+        let agent_a_tok = "mt10c-agent-a-token-0123456789ab";
+        let agent_b_tok = "mt10c-agent-b-token-0123456789ac";
+        let write_secret = |name: &str, body: &str| -> PathBuf {
+            let p = root_dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            p
+        };
+        let agent_a_f = write_secret("tok-agent-a", &format!("{agent_a_tok}\n"));
+        let agent_b_f = write_secret("tok-agent-b", &format!("{agent_b_tok}\n"));
+        let identities_path = write_secret(
+            "identities.json",
+            &serde_json::to_string(&json!({
+                "schema": "rsia.identities.v1",
+                "namespace": NS,
+                "identities": [
+                    {"actor": "agent-a", "role": "agent", "host_class": "hc-a", "ingress": "http", "token_file": agent_a_f.to_str().unwrap()},
+                    {"actor": "agent-b", "role": "agent", "host_class": "hc-b", "ingress": "http", "token_file": agent_b_f.to_str().unwrap()}
+                ]
+            }))
+            .unwrap(),
+        );
+
+        let profile_a = format!("{BASE_PROFILE}:hc-a:http");
+        let _profile_b = format!("{BASE_PROFILE}:hc-b:http");
+        let admin_c = ctx(Role::Admin, ADMIN_ACTOR);
+        let grader_c = ctx(Role::Evaluator, GRADER_ACTOR);
+
+        // 1. Pre-register hc-a v1 and hc-b v1, start real `rsia serve` to write initial surfaces.
+        let surface_a_v1 = {
+            let store = Store::open(&db_path).await.unwrap();
+            let s1 =
+                register_surface(&admin_c, &store, "hc-a-c-v1", "hc-a", "1.0.0", "disabled").await;
+            register_surface(&admin_c, &store, "hc-b-c-v1", "hc-b", "1.0.0", "disabled").await;
+            store.close().await;
+            s1
+        };
+        let client = reqwest::Client::new();
+        let bind1 = free_bind_addr();
+        let stderr1 = root_dir.join("serve1.stderr");
+        {
+            let _serve = spawn_serve(
+                &db_path,
+                &bind1,
+                &identities_path,
+                admin_tok,
+                eval_tok,
+                &stderr1,
+            );
+            wait_healthz(&client, &bind1, &stderr1).await;
+        }
+        let (delivery_ref_v1, digest_v1) = {
+            let store = Store::open(&db_path).await.unwrap();
+            let mut s = store.session().await.unwrap();
+            let d1 = load_selected_delivery_surface_digest_in_session(&mut s, &admin_c, &profile_a)
+                .await
+                .unwrap()
+                .expect("hc-a initial selection");
+            let rec_id = delivery_surface_record_id(&d1);
+            let body: Value = s.need(&admin_c, "artifact", &rec_id).await.unwrap();
+            let r = TypedContentRef {
+                kind: "artifact".into(),
+                id: rec_id,
+                schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+                content_digest: fingerprint(&body).unwrap(),
+            };
+            s.commit().await.unwrap();
+            store.close().await;
+            (r, d1)
+        };
+
+        // 2. Promote `rel1` to Active pinned to hc-a v1 delivery surface, and approve `rel2`
+        //    (leaving `rel2` in Approved state, pinned to hc-a v1) via real formal socket!
+        let (state1, rel1) = run_formal_promotion_over_socket(
+            &db_path,
+            &profile_a,
+            Some(delivery_ref_v1.clone()),
+            "skill content v1 for mt10-5c",
+            &workspace,
+            grader_uid,
+            host_uid,
+            admin_uid,
+            worker_uid,
+            &grader_code,
+            "c1",
+            None,
+            0,
+        )
+        .await;
+        assert_eq!(
+            rel1.delivery_environment_digest.as_deref(),
+            Some(digest_v1.as_str())
+        );
+
+        let (state2, rel2) = run_formal_approve_over_socket(
+            &db_path,
+            &profile_a,
+            Some(delivery_ref_v1.clone()),
+            "skill content v2 for mt10-5c",
+            &workspace,
+            grader_uid,
+            host_uid,
+            admin_uid,
+            worker_uid,
+            &grader_code,
+            "c2",
+            Some(state1),
+        )
+        .await;
+        assert_eq!(rel2.state, PersistentReleaseState::Approved);
+        assert_eq!(
+            rel2.delivery_environment_digest.as_deref(),
+            Some(digest_v1.as_str())
+        );
+
+        // Register a fresh, unsealed evaluation candidate + control + holdout pinned to d1
+        // so that both `POST /v1/manage/evaluation.start` and direct `issue_ticket` pass every
+        // prerequisite check and fail solely on `delivery_surface_changed` once hc-a changes to v2.
+        let (state3, eval_candidate) = register_evaluation_candidate_over_socket(
+            &db_path,
+            &profile_a,
+            Some(delivery_ref_v1.clone()),
+            "skill content v3 eval for mt10-5c",
+            &workspace,
+            grader_uid,
+            host_uid,
+            admin_uid,
+            worker_uid,
+            &grader_code,
+            "eval3",
+            Some(state2),
+        )
+        .await;
+
+        let admin_peer =
+            crate::executor::ObservedPeerIdentity::for_test(admin_uid, 100, Some(9101));
+
+        // Now change hc-a's host surface to v2 (different content) and restart real `rsia serve`!
+        let surface_a_v2 = {
+            let store = Store::open(&db_path).await.unwrap();
+            let s2 =
+                register_surface(&admin_c, &store, "hc-a-c-v2", "hc-a", "1.0.0", "changed").await;
+            store.close().await;
+            s2
+        };
+
+        let tickets_before = count_objects_by_kind_and_schema(
+            &db_path,
+            "artifact",
+            Some("rsia.typed_artifact_envelope.v1"),
+        );
+        let jobs_before = count_objects_by_kind_and_schema(&db_path, "job", None);
+
+        // 3. MT-10(5)(c): Start real `rsia serve` (syncs delivery-current to d2 != d1) and call
+        //    POST /v1/manage/evaluation.start for eval3 pinned to old d1 ->
+        //    MUST return HTTP 409 `delivery_surface_changed`, 0 model calls, 0 new tickets, 0 new jobs!
+        let bind2 = free_bind_addr();
+        let stderr2 = root_dir.join("serve2.stderr");
+        {
+            let _serve = spawn_serve(
+                &db_path,
+                &bind2,
+                &identities_path,
+                admin_tok,
+                eval_tok,
+                &stderr2,
+            );
+            wait_healthz(&client, &bind2, &stderr2).await;
+
+            let resp = client
+                .post(format!("http://{bind2}/v1/manage/evaluation.start"))
+                .bearer_auth(eval_tok)
+                .json(&json!({
+                    "schema_version": "rsia.management.evaluation_start.v1",
+                    "request_key": "mt10-5c-eval-start-changed",
+                    "ticket": {
+                        "ticket_id": "ticket-after-surface-change",
+                        "registration_id": eval_candidate.control_id,
+                        "holdout_id": eval_candidate.holdout_id,
+                        "issued_at_unix_seconds": 1_000_000
+                    }
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(
+                status, 409,
+                "evaluation.start on stale delivery surface must return 409; body={body}"
+            );
+            assert_eq!(
+                body["error"]["code"], DELIVERY_SURFACE_CHANGED_CODE,
+                "expected delivery_surface_changed; body={body}"
+            );
+        }
+        assert_eq!(
+            model_hits.load(Ordering::SeqCst),
+            0,
+            "loopback model server must receive 0 requests"
+        );
+        assert_eq!(
+            count_objects_by_kind_and_schema(
+                &db_path,
+                "artifact",
+                Some("rsia.typed_artifact_envelope.v1")
+            ),
+            tickets_before,
+            "refused evaluation.start must issue 0 new tickets"
+        );
+        assert_eq!(
+            count_objects_by_kind_and_schema(&db_path, "job", None),
+            jobs_before,
+            "refused evaluation.start must write 0 new jobs"
+        );
+
+        // 4. Direct `issue_ticket` check on the same unsealed control/holdout:
+        //    ALSO refuses with `delivery_surface_changed` and 0 writes!
+        {
+            let store = Store::open(&db_path).await.unwrap();
+            let err = IndependentEvaluationControl::issue_ticket(
+                &grader_c,
+                &store,
+                IssueTicketRequest {
+                    ticket_id: "ticket-direct-after-change".into(),
+                    registration_id: eval_candidate.control_id.clone(),
+                    holdout_id: eval_candidate.holdout_id.clone(),
+                    issued_at_unix_seconds: 1_000_001,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, Error::Conflict(m) if m == DELIVERY_SURFACE_CHANGED_CODE),
+                "direct issue_ticket must return delivery_surface_changed, got {err:?}"
+            );
+            store.close().await;
+        }
+        assert_eq!(
+            count_objects_by_kind_and_schema(
+                &db_path,
+                "artifact",
+                Some("rsia.typed_artifact_envelope.v1")
+            ),
+            tickets_before
+        );
+
+        // 5. Genuine Canary, Activate, and Rollback refusals when current delivery surface is d2 != d1:
+        //    (a) `Canary` on `rel2` (Approved, pinned to d1) -> `delivery_surface_changed`, 0 writes.
+        let (cfg_a_v1_exact, cfg_a_v2_exact) = {
+            let store = Store::open(&db_path).await.unwrap();
+            let mut s = store.session().await.unwrap();
+            let rec1: DeliverySurfaceRecordV1 = s
+                .need(
+                    &admin_c,
+                    "artifact",
+                    &delivery_surface_record_id(&digest_v1),
+                )
+                .await
+                .unwrap();
+            let d2_now =
+                load_selected_delivery_surface_digest_in_session(&mut s, &admin_c, &profile_a)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let rec2: DeliverySurfaceRecordV1 = s
+                .need(&admin_c, "artifact", &delivery_surface_record_id(&d2_now))
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            let mk = |rec: &DeliverySurfaceRecordV1, surf: &HostSurfaceRecordV2| {
+                CompleteHostPrepareConfig {
+                    profile_id: profile_a.clone(),
+                    evolution_enabled: true,
+                    host_surface_id: surf.id.clone(),
+                    host_capabilities: rec.host_capabilities.clone(),
+                    capability_level: rec.capability_level,
+                    system_snapshot: SystemSnapshotV3 {
+                        schema_version: "rsia.system_snapshot.v3".into(),
+                        profile_id: profile_a.clone(),
+                        host_id: rec.host_id.clone(),
+                        host_version: surf.manifest.host_version.clone(),
+                        model_id: rec.model_id.clone(),
+                        tools: rec.tool_source.names().unwrap(),
+                        tool_source: rec.tool_source.clone(),
+                        mandatory_context_digest: rec.mandatory_context_digest.clone(),
+                    },
+                }
+            };
+            let c1 = mk(&rec1, &surface_a_v1);
+            let c2 = mk(&rec2, &surface_a_v2);
+            store.close().await;
+            (c1, c2)
+        };
+
+        let audit_before_canary = count_audit_rows(&db_path);
+        {
+            let store = Store::open(&db_path).await.unwrap();
+            let canary_err =
+                crate::release_store::ReleaseStore::advance_canary(&admin_c, &store, &rel2.id)
+                    .await
+                    .unwrap_err();
+            assert!(
+                matches!(&canary_err, Error::Conflict(m) if m == DELIVERY_SURFACE_CHANGED_CODE),
+                "Canary on stale delivery surface must return delivery_surface_changed, got {canary_err:?}"
+            );
+            store.close().await;
+        }
+        assert!(
+            state3
+                .authority
+                .send(
+                    &db_path,
+                    admin_peer.clone(),
+                    ADMIN_SECRET,
+                    FormalOperatorCommand::Canary {
+                        release_id: rel2.id.clone(),
+                    },
+                )
+                .await
+                .is_err(),
+            "socket Canary must refuse stale delivery surface"
+        );
+        assert_eq!(count_audit_rows(&db_path), audit_before_canary);
+
+        //    (b) Restore selection to d1 -> verify live in-memory override STILL refuses ->
+        //        socket `Canary` succeeds -> restore d2 -> `Activate` on `rel2` refuses with
+        //        `delivery_surface_changed` and 0 writes (epoch stays 1).
+        {
+            let store = Store::open(&db_path).await.unwrap();
+            sync_delivery_surfaces_for_configs(
+                &admin_c,
+                &store,
+                std::slice::from_ref(&cfg_a_v1_exact),
+            )
+            .await
+            .unwrap();
+            // Even when SQLite selection matches d1 (e.g., at the capacity ceiling), a live
+            // in-memory digest map from `rsia serve` reporting d2 MUST still refuse ticket issue.
+            let mut live_override = std::collections::BTreeMap::new();
+            live_override.insert(
+                profile_a.clone(),
+                evo_core::hash(b"live-in-memory-surface-digest-v2"),
+            );
+            let live_err = IndependentEvaluationControl::issue_ticket_with_live_delivery_digests(
+                &grader_c,
+                &store,
+                IssueTicketRequest {
+                    ticket_id: "ticket-live-override-check".into(),
+                    registration_id: eval_candidate.control_id.clone(),
+                    holdout_id: eval_candidate.holdout_id.clone(),
+                    issued_at_unix_seconds: 1_000_002,
+                },
+                Some(&live_override),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&live_err, Error::Conflict(m) if m == DELIVERY_SURFACE_CHANGED_CODE),
+                "live in-memory delivery digest override must refuse with delivery_surface_changed, got {live_err:?}"
+            );
+            store.close().await;
+        }
+        state3
+            .authority
+            .send(
+                &db_path,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::Canary {
+                    release_id: rel2.id.clone(),
+                },
+            )
+            .await
+            .expect("socket Canary must succeed when selection matches release digest");
+        {
+            let store = Store::open(&db_path).await.unwrap();
+            sync_delivery_surfaces_for_configs(
+                &admin_c,
+                &store,
+                std::slice::from_ref(&cfg_a_v2_exact),
+            )
+            .await
+            .unwrap();
+            let audit_before_act = count_audit_rows(&db_path);
+            let activate_err =
+                crate::release_store::ReleaseStore::activate(&admin_c, &store, &rel2.id, 1)
+                    .await
+                    .unwrap_err();
+            assert!(
+                matches!(&activate_err, Error::Conflict(m) if m == DELIVERY_SURFACE_CHANGED_CODE),
+                "Activate on stale delivery surface must return delivery_surface_changed, got {activate_err:?}"
+            );
+            store.close().await;
+            assert!(
+                state3
+                    .authority
+                    .send(
+                        &db_path,
+                        admin_peer.clone(),
+                        ADMIN_SECRET,
+                        FormalOperatorCommand::Activate {
+                            release_id: rel2.id.clone(),
+                            expected_pointer_epoch: 1,
+                        },
+                    )
+                    .await
+                    .is_err(),
+                "socket Activate must refuse stale delivery surface"
+            );
+            assert_eq!(count_audit_rows(&db_path), audit_before_act);
+        }
+
+        //    (c) Restore d1 -> socket `Activate` `rel2` (superseding `rel1`, epoch 1 -> 2) ->
+        //        restore d2 -> `Rollback` to `rel1` refuses with `delivery_surface_changed`
+        //        and 0 writes!
+        {
+            let store = Store::open(&db_path).await.unwrap();
+            sync_delivery_surfaces_for_configs(
+                &admin_c,
+                &store,
+                std::slice::from_ref(&cfg_a_v1_exact),
+            )
+            .await
+            .unwrap();
+            store.close().await;
+        }
+        state3
+            .authority
+            .send(
+                &db_path,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::Activate {
+                    release_id: rel2.id.clone(),
+                    expected_pointer_epoch: 1,
+                },
+            )
+            .await
+            .expect("socket Activate must succeed when selection matches release digest");
+        {
+            let store = Store::open(&db_path).await.unwrap();
+            sync_delivery_surfaces_for_configs(
+                &admin_c,
+                &store,
+                std::slice::from_ref(&cfg_a_v2_exact),
+            )
+            .await
+            .unwrap();
+            let audit_before_rb = count_audit_rows(&db_path);
+            let rb_err = crate::release_store::ReleaseStore::rollback(
+                &admin_c,
+                &store,
+                &profile_a,
+                &rel1.id,
+                2,
+                &rel1.environment_digest,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&rb_err, Error::Conflict(m) if m == DELIVERY_SURFACE_CHANGED_CODE),
+                "Rollback to stale delivery surface must return delivery_surface_changed, got {rb_err:?}"
+            );
+            let mut s = store.session().await.unwrap();
+            let ptr: PersistentProfilePointer = s
+                .need(&admin_c, "pointer", &format!("profile-pointer-{profile_a}"))
+                .await
+                .unwrap();
+            assert_eq!(ptr.epoch, 2);
+            assert_eq!(ptr.active_release_id.as_deref(), Some(rel2.id.as_str()));
+            s.commit().await.unwrap();
+            store.close().await;
+            assert_eq!(count_audit_rows(&db_path), audit_before_rb);
+        }
+
+        // Also verify real formal socket Rollback is refused under d2 with zero writes,
+        // and succeeds when selection is restored to d1 (then restore d2 for step 7).
+        let audit_before_sock_rb = count_audit_rows(&db_path);
+        let sock_rb = state3
+            .authority
+            .send(
+                &db_path,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::Rollback {
+                    profile_id: profile_a.clone(),
+                    target_release_id: rel1.id.clone(),
+                    expected_pointer_epoch: 2,
+                    environment_digest: rel1.environment_digest.clone(),
+                },
+            )
+            .await;
+        assert!(
+            sock_rb.is_err(),
+            "socket Rollback must refuse stale delivery surface"
+        );
+        assert_eq!(count_audit_rows(&db_path), audit_before_sock_rb);
+        {
+            let store = Store::open(&db_path).await.unwrap();
+            sync_delivery_surfaces_for_configs(
+                &admin_c,
+                &store,
+                std::slice::from_ref(&cfg_a_v1_exact),
+            )
+            .await
+            .unwrap();
+            store.close().await;
+        }
+        let sock_rb_ok = state3
+            .authority
+            .send(
+                &db_path,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::Rollback {
+                    profile_id: profile_a.clone(),
+                    target_release_id: rel1.id.clone(),
+                    expected_pointer_epoch: 2,
+                    environment_digest: rel1.environment_digest.clone(),
+                },
+            )
+            .await
+            .expect("socket Rollback must succeed when selection matches release digest");
+        let rolled_rel: PersistentRelease = serde_json::from_value(sock_rb_ok).unwrap();
+        assert_eq!(rolled_rel.id, rel1.id);
+        {
+            let store = Store::open(&db_path).await.unwrap();
+            sync_delivery_surfaces_for_configs(
+                &admin_c,
+                &store,
+                std::slice::from_ref(&cfg_a_v2_exact),
+            )
+            .await
+            .unwrap();
+            store.close().await;
+        }
+
+        // 7. MT-10(5)(f): Fill delivery_surface records to MAX_DELIVERY_SURFACE_RECORDS (10,000),
+        //    register hc-a v3 (new unstored digest d3), restart real `rsia serve`:
+        //    - startup succeeds, stderr contains `delivery_surface_capacity_exceeded`
+        //    - record count remains 10,000, delivery-current-<base>:hc-a:http remains d2
+        //    - hc-b prepare returns 200
+        //    - FreezeProfileComplete citing unstored d3 is REFUSED with zero writes!
+        let (digest_v2, current_surface_count) = {
+            let store = Store::open(&db_path).await.unwrap();
+            let mut s = store.session().await.unwrap();
+            let d2 = load_selected_delivery_surface_digest_in_session(&mut s, &admin_c, &profile_a)
+                .await
+                .unwrap()
+                .expect("hc-a v2 selection");
+            let n = s
+                .count_delivery_surface_records_instance(&admin_c)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            store.close().await;
+            (d2, n)
+        };
+        assert_ne!(digest_v2, digest_v1);
+        bulk_seed_delivery_surfaces_unit(
+            &db_path,
+            MAX_DELIVERY_SURFACE_RECORDS - current_surface_count,
+        );
+
+        let surface_a_v3 = {
+            let store = Store::open(&db_path).await.unwrap();
+            let s3 =
+                register_surface(&admin_c, &store, "hc-a-c-v3", "hc-a", "1.0.0", "updated").await;
+            store.close().await;
+            s3
+        };
+        let cfg_a_v3 = make_prepare_config(&profile_a, &surface_a_v3);
+        let (unstored_rec_v3, digest_v3) = build_delivery_surface_record(
+            NS,
+            &profile_a,
+            &surface_a_v3,
+            &cfg_a_v3.system_snapshot,
+            &cfg_a_v3.host_capabilities,
+            cfg_a_v3.capability_level,
+        )
+        .unwrap();
+        assert_ne!(digest_v3, digest_v2);
+        let _ = surface_a_v2;
+
+        let bind3 = free_bind_addr();
+        let stderr3 = root_dir.join("serve3.stderr");
+        {
+            let _serve = spawn_serve(
+                &db_path,
+                &bind3,
+                &identities_path,
+                admin_tok,
+                eval_tok,
+                &stderr3,
+            );
+            wait_healthz(&client, &bind3, &stderr3).await;
+
+            // hc-b prepare still succeeds cleanly!
+            let prep_b = client
+                .post(format!("http://{bind3}/v1/tools/prepare"))
+                .bearer_auth(agent_b_tok)
+                .json(&json!({
+                    "request_key": "mt10-5f-hcb-prep",
+                    "goal": "hc-b unaffected at capacity ceiling",
+                    "capabilities": ["fs_read"]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(prep_b.status().as_u16(), 200);
+        }
+        let stderr3_text = std::fs::read_to_string(&stderr3).unwrap();
+        assert!(
+            stderr3_text.contains(DELIVERY_SURFACE_CAPACITY_EXCEEDED_CLASS),
+            "serve stderr must contain {DELIVERY_SURFACE_CAPACITY_EXCEEDED_CLASS}; got:\n{stderr3_text}"
+        );
+        {
+            let store = Store::open(&db_path).await.unwrap();
+            let mut s = store.session().await.unwrap();
+            assert_eq!(
+                s.count_delivery_surface_records_instance(&admin_c)
+                    .await
+                    .unwrap(),
+                MAX_DELIVERY_SURFACE_RECORDS
+            );
+            assert_eq!(
+                load_selected_delivery_surface_digest_in_session(&mut s, &admin_c, &profile_a)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(digest_v2.as_str()),
+                "delivery-current-<base>:hc-a:http must stay at v2 when cap blocks v3"
+            );
+            s.commit().await.unwrap();
+            store.close().await;
+        }
+
+        // FreezeProfileComplete citing the unstored delivery surface record v3 must be REFUSED with zero writes!
+        let audit_before_freeze = count_audit_rows(&db_path);
+        let mut frozen_v3 = state3.frozen.clone();
+        frozen_v3.version = 2;
+        frozen_v3.dependencies = vec![TypedContentRef {
+            kind: "artifact".into(),
+            id: unstored_rec_v3.id.clone(),
+            schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+            content_digest: fingerprint(&unstored_rec_v3).unwrap(),
+        }];
+        frozen_v3.id = frozen_v3.recompute_id().unwrap();
+        let freeze_err = state3
+            .authority
+            .send(
+                &db_path,
+                admin_peer,
+                ADMIN_SECRET,
+                FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(frozen_v3),
+                },
+            )
+            .await;
+        assert!(
+            freeze_err.is_err(),
+            "FreezeProfileComplete citing unstored delivery surface at capacity ceiling must be refused"
+        );
+        assert_eq!(
+            count_audit_rows(&db_path),
+            audit_before_freeze,
+            "refused FreezeProfileComplete must perform zero writes"
+        );
+
+        model_srv.abort();
     }
 }

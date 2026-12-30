@@ -835,6 +835,12 @@ impl ReleaseStore {
             return Err(Error::Forbidden);
         }
         revalidate_current_release(&mut session, ctx, &release).await?;
+        crate::delivery_surface::require_release_delivery_surface_current_in_session(
+            &mut session,
+            ctx,
+            &release,
+        )
+        .await?;
         release.state = PersistentReleaseState::Canary;
         write_release_state(&mut session, ctx, &release).await?;
         session.audit(ctx, "release.canary", release_id).await?;
@@ -855,6 +861,12 @@ impl ReleaseStore {
             return Err(Error::Forbidden);
         }
         revalidate_current_release(&mut session, ctx, &release).await?;
+        crate::delivery_surface::require_release_delivery_surface_current_in_session(
+            &mut session,
+            ctx,
+            &release,
+        )
+        .await?;
         cas_pointer_in_session(
             &mut session,
             ctx,
@@ -1959,6 +1971,12 @@ impl ReleaseStore {
             ));
         }
         revalidate_current_release(&mut session, ctx, &target).await?;
+        crate::delivery_surface::require_release_delivery_surface_current_in_session(
+            &mut session,
+            ctx,
+            &target,
+        )
+        .await?;
         cas_pointer_in_session(
             &mut session,
             ctx,

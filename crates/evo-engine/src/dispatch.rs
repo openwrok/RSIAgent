@@ -33,7 +33,7 @@ use evo_core::{Context, Error, Result, Role, fingerprint, hash, identifier, now}
 use evo_storage::{Session, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -755,6 +755,7 @@ pub struct ManagementDispatcher {
     active_workers: Arc<Mutex<BTreeSet<String>>>,
     optimization_runtime: Option<Arc<crate::optimization::ManagementOptimizationRuntime>>,
     command_config: CommandConfig,
+    live_delivery_digests: Arc<std::sync::RwLock<Option<BTreeMap<String, String>>>>,
 }
 
 impl ManagementDispatcher {
@@ -791,7 +792,25 @@ impl ManagementDispatcher {
             active_workers: Arc::new(Mutex::new(BTreeSet::new())),
             optimization_runtime: runtime.map(Arc::new),
             command_config: CommandConfig::default(),
+            live_delivery_digests: Arc::new(std::sync::RwLock::new(None)),
         })
+    }
+
+    /// Updates the in-memory map of current delivery environment digests
+    /// computed by `rsia serve` at startup or after `host_surface.register`
+    /// (plan2:MT-10).
+    pub fn set_live_delivery_digests(&self, digests: BTreeMap<String, String>) {
+        *self
+            .live_delivery_digests
+            .write()
+            .expect("live delivery digests lock poisoned") = Some(digests);
+    }
+
+    fn live_delivery_digests_snapshot(&self) -> Option<BTreeMap<String, String>> {
+        self.live_delivery_digests
+            .read()
+            .expect("live delivery digests lock poisoned")
+            .clone()
     }
 
     /// Called by the trusted startup path after its data-directory writer lock.
@@ -882,7 +901,15 @@ impl ManagementDispatcher {
         payload: Value,
     ) -> Result<VersionedManagementJob> {
         self.require_trusted(ctx)?;
-        let job = persist_management(ctx, &self.store, operation, payload).await?;
+        let live_delivery = self.live_delivery_digests_snapshot();
+        let job = persist_management_with_live_delivery(
+            ctx,
+            &self.store,
+            operation,
+            payload,
+            live_delivery.as_ref(),
+        )
+        .await?;
         if !is_terminal(job.identity().state) {
             self.spawn_job(job.identity().id.to_owned())?;
         }
@@ -1198,6 +1225,7 @@ impl ManagementDispatcher {
         let control = WorkerControl::new();
         let worker_control = control.clone();
         let optimization_runtime = self.optimization_runtime.clone();
+        let live_delivery_digests = self.live_delivery_digests_snapshot();
         let mut handle = tokio::spawn(async move {
             let request =
                 match crate::boxed(|| load_private_request(&worker_ctx, &store, &worker_job)).await
@@ -1217,13 +1245,14 @@ impl ManagementDispatcher {
                     }
                 };
             match crate::boxed(|| {
-                execute_request(
+                execute_request_with_live_delivery(
                     &worker_ctx,
                     &store,
                     &worker_job,
                     request,
                     &worker_control,
                     optimization_runtime.as_deref(),
+                    live_delivery_digests.as_ref(),
                 )
             })
             .await
@@ -1612,11 +1641,22 @@ impl ParsedRequest {
     }
 }
 
+#[cfg(test)]
 async fn persist_management(
     ctx: &Context,
     store: &Store,
     operation: &str,
     payload: Value,
+) -> Result<VersionedManagementJob> {
+    persist_management_with_live_delivery(ctx, store, operation, payload, None).await
+}
+
+async fn persist_management_with_live_delivery(
+    ctx: &Context,
+    store: &Store,
+    operation: &str,
+    payload: Value,
+    live_delivery_digests: Option<&BTreeMap<String, String>>,
 ) -> Result<VersionedManagementJob> {
     let entry = evo_core::management_registry::lookup(operation)
         .ok_or_else(|| Error::Invalid("unknown_management_operation".into()))?;
@@ -1700,6 +1740,15 @@ async fn persist_management(
             &mut session,
             ctx,
             &enable.runner_contract_digest,
+        )
+        .await?;
+    }
+    if let ParsedRequest::EvaluationStart(eval_start) = &request {
+        crate::delivery_surface::precheck_evaluation_start_delivery_surface_in_session(
+            &mut session,
+            ctx,
+            &eval_start.ticket.holdout_id,
+            live_delivery_digests,
         )
         .await?;
     }
@@ -2595,6 +2644,7 @@ enum ObservedWorkerExit {
     Restarted,
 }
 
+#[cfg(test)]
 async fn execute_request(
     ctx: &Context,
     store: &Store,
@@ -2602,6 +2652,27 @@ async fn execute_request(
     request: ParsedRequest,
     control: &WorkerControl,
     optimization_runtime: Option<&crate::optimization::ManagementOptimizationRuntime>,
+) -> Result<ObservedWorkerExit> {
+    execute_request_with_live_delivery(
+        ctx,
+        store,
+        claimed,
+        request,
+        control,
+        optimization_runtime,
+        None,
+    )
+    .await
+}
+
+async fn execute_request_with_live_delivery(
+    ctx: &Context,
+    store: &Store,
+    claimed: &ManagementJobV2,
+    request: ParsedRequest,
+    control: &WorkerControl,
+    optimization_runtime: Option<&crate::optimization::ManagementOptimizationRuntime>,
+    live_delivery_digests: Option<&BTreeMap<String, String>>,
 ) -> Result<ObservedWorkerExit> {
     let mut job = claimed.clone();
     let result = match request {
@@ -2616,7 +2687,10 @@ async fn execute_request(
             .await
         }
         ParsedRequest::EvaluationStart(request) => {
-            return crate::boxed(|| run_evaluation_start(ctx, store, job, request, control)).await;
+            return crate::boxed(|| {
+                run_evaluation_start(ctx, store, job, request, control, live_delivery_digests)
+            })
+            .await;
         }
         ParsedRequest::EvaluationStatus(request) => {
             return crate::boxed(|| run_evaluation_status(ctx, store, job, request, control)).await;
@@ -3098,12 +3172,14 @@ async fn run_evaluation_start(
     mut job: ManagementJobV2,
     request: EvaluationStartRequest,
     control: &WorkerControl,
+    live_delivery_digests: Option<&BTreeMap<String, String>>,
 ) -> Result<ObservedWorkerExit> {
     checkpoint_claim(ctx, store, &job, "before_ticket_issue", control).await?;
-    let issued = match IndependentEvaluationControl::issue_ticket(
+    let issued = match IndependentEvaluationControl::issue_ticket_with_live_delivery_digests(
         ctx,
         store,
         request.ticket.engine_request(),
+        live_delivery_digests,
     )
     .await
     {
@@ -8766,6 +8842,11 @@ fn error_code(error: &Error) -> &'static str {
         Error::Invalid(_) => "invalid_input",
         Error::Forbidden => "forbidden",
         Error::NotFound => "not_found",
+        Error::Conflict(reason)
+            if reason == crate::delivery_surface::DELIVERY_SURFACE_CHANGED_CODE =>
+        {
+            crate::delivery_surface::DELIVERY_SURFACE_CHANGED_CODE
+        }
         Error::Conflict(_) | Error::Capacity(_) => "conflict",
         Error::Budget => "budget_unavailable",
         Error::Cancelled => "cancelled",
@@ -10065,6 +10146,20 @@ print(json.dumps(result,sort_keys=True))
             );
             store.close().await;
         }
+    }
+
+    #[test]
+    fn delivery_surface_changed_maps_to_its_own_job_error_code() {
+        assert_eq!(
+            error_code(&Error::Conflict(
+                crate::delivery_surface::DELIVERY_SURFACE_CHANGED_CODE.into()
+            )),
+            crate::delivery_surface::DELIVERY_SURFACE_CHANGED_CODE
+        );
+        assert_eq!(
+            error_code(&Error::Conflict("other conflict".into())),
+            "conflict"
+        );
     }
 }
 

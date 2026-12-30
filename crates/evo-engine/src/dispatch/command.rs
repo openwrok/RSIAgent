@@ -106,6 +106,7 @@ const ERROR_CODES: &[(&str, &str, u16)] = &[
     ("service.routing.bind", "routing_service_code_changed", 409),
     ("service.routing.bind", "routing_binding_conflict", 409),
     ("service.routing.bind", "routing_capacity_exceeded", 409),
+    ("evaluation.start", "delivery_surface_changed", 409),
 ];
 
 /// The refusal an error of `operation` answers with: a registered refusal, or

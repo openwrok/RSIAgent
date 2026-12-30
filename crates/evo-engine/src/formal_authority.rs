@@ -12191,6 +12191,122 @@ pub(crate) mod test_socket_authority {
     use crate::executor::ObservedPeerIdentity;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// Reusable test authority handle that performs `PrincipalAuthorityService::new`
+    /// (including `current_exe` digest verification) once per host registration
+    /// while still executing every command over a real framed `UnixStream::pair()`
+    /// with fresh data-directory lock and store open/close (plan2:MT-10).
+    pub(crate) struct SocketAuthoritySession {
+        host: LoadedRegisteredFormalHost,
+        principals: RegisteredPrincipalSet,
+        grader: Context,
+        observed: crate::executor::ObservedProcessIdentity,
+    }
+
+    impl SocketAuthoritySession {
+        pub(crate) fn new(
+            host: LoadedRegisteredFormalHost,
+            principals: RegisteredPrincipalSet,
+        ) -> Result<Self> {
+            let service = PrincipalAuthorityService::new(host, principals)?;
+            Ok(Self {
+                host: service.host,
+                principals: service.principals,
+                grader: service.grader,
+                observed: service.observed,
+            })
+        }
+
+        pub(crate) async fn send(
+            &self,
+            database: &std::path::Path,
+            peer: ObservedPeerIdentity,
+            credential: &str,
+            command: FormalOperatorCommand,
+        ) -> Result<Value> {
+            let (data_lock, gate) = crate::data_directory_lock::mount_gate(database, None)
+                .await
+                .map_err(|e| Error::Conflict(e.to_string()))?;
+            let store = Store::open(database).await?;
+            let service = PrincipalAuthorityService {
+                host: self.host.clone(),
+                principals: self.principals.clone(),
+                grader: self.grader.clone(),
+                observed: self.observed.clone(),
+            };
+            let owner = OwnedPrincipalAuthority {
+                service,
+                store,
+                _data_lock: data_lock,
+            };
+            gate.admit().map_err(|e| Error::Conflict(e.to_string()))?;
+
+            let (mut server, mut client) =
+                tokio::net::UnixStream::pair().map_err(|_| Error::Internal)?;
+            let request = serde_json::to_vec(&serde_json::json!({
+                "credential": credential,
+                "command": command,
+            }))
+            .map_err(|_| Error::Internal)?;
+
+            let serve_fut = async {
+                let size = server.read_u32().await.map_err(|_| Error::Forbidden)? as usize;
+                if size == 0 || size > 1024 * 1024 {
+                    return Err(Error::Forbidden);
+                }
+                let mut bytes = vec![0; size];
+                server
+                    .read_exact(&mut bytes)
+                    .await
+                    .map_err(|_| Error::Forbidden)?;
+                let mut envelope: OperatorEnvelope = strict_raw_object(&bytes, 1024 * 1024)?;
+                let role = envelope.command.role();
+                let p = authenticate_operator_peer(
+                    &owner.service.principals,
+                    &peer,
+                    &envelope.credential,
+                    &envelope.command,
+                )?;
+                envelope.credential.clear();
+                bytes.fill(0);
+                let ctx = Context::new(&owner.service.host.namespace, &p.actor, role)?;
+                let cap = OperatorCredential {
+                    namespace: ctx.namespace().into(),
+                    actor: ctx.actor().into(),
+                    role,
+                    host_digest: fingerprint(&owner.service.host)?,
+                    principals: owner.service.principals.clone(),
+                    peer,
+                    authority: owner.service.observed.clone(),
+                    operation: envelope.command.operation().into(),
+                    request_digest: envelope.command.authentication_digest()?,
+                };
+                let result = OPERATOR_CREDENTIAL
+                    .scope(cap, owner.execute(&ctx, envelope.command))
+                    .await;
+                let response = write_operator_response(&mut server, &result).await;
+                operator_result_after_response(result, response)
+            };
+            let client_fut = async {
+                client
+                    .write_u32(u32::try_from(request.len()).unwrap())
+                    .await
+                    .unwrap();
+                client.write_all(&request).await.unwrap();
+                let size = client.read_u32().await.unwrap() as usize;
+                let mut resp = vec![0; size];
+                client.read_exact(&mut resp).await.unwrap();
+                serde_json::from_slice::<Value>(&resp).unwrap()
+            };
+            let (served, wire_resp) = tokio::join!(serve_fut, client_fut);
+            owner.store.close().await;
+            drop(owner);
+            if served.is_ok() {
+                assert_eq!(wire_resp["status"], "complete");
+            }
+            served
+        }
+    }
+
     /// Drives an authenticated [`FormalOperatorCommand`] over a real framed
     /// Unix socket pair against [`OwnedPrincipalAuthority`] with a test peer
     /// identity (plan2:MT-10). Compiled only in `#[cfg(test)]`.
@@ -12202,81 +12318,8 @@ pub(crate) mod test_socket_authority {
         credential: &str,
         command: FormalOperatorCommand,
     ) -> Result<Value> {
-        let (data_lock, gate) = crate::data_directory_lock::mount_gate(database, None)
+        SocketAuthoritySession::new(host, principals)?
+            .send(database, peer, credential, command)
             .await
-            .map_err(|e| Error::Conflict(e.to_string()))?;
-        let store = Store::open(database).await?;
-        let service = PrincipalAuthorityService::new(host, principals)?;
-        let owner = OwnedPrincipalAuthority {
-            service,
-            store,
-            _data_lock: data_lock,
-        };
-        gate.admit().map_err(|e| Error::Conflict(e.to_string()))?;
-
-        let (mut server, mut client) =
-            tokio::net::UnixStream::pair().map_err(|_| Error::Internal)?;
-        let request = serde_json::to_vec(&serde_json::json!({
-            "credential": credential,
-            "command": command,
-        }))
-        .map_err(|_| Error::Internal)?;
-
-        let serve_fut = async {
-            let size = server.read_u32().await.map_err(|_| Error::Forbidden)? as usize;
-            if size == 0 || size > 1024 * 1024 {
-                return Err(Error::Forbidden);
-            }
-            let mut bytes = vec![0; size];
-            server
-                .read_exact(&mut bytes)
-                .await
-                .map_err(|_| Error::Forbidden)?;
-            let mut envelope: OperatorEnvelope = strict_raw_object(&bytes, 1024 * 1024)?;
-            let role = envelope.command.role();
-            let p = authenticate_operator_peer(
-                &owner.service.principals,
-                &peer,
-                &envelope.credential,
-                &envelope.command,
-            )?;
-            envelope.credential.clear();
-            bytes.fill(0);
-            let ctx = Context::new(&owner.service.host.namespace, &p.actor, role)?;
-            let cap = OperatorCredential {
-                namespace: ctx.namespace().into(),
-                actor: ctx.actor().into(),
-                role,
-                host_digest: fingerprint(&owner.service.host)?,
-                principals: owner.service.principals.clone(),
-                peer,
-                authority: owner.service.observed.clone(),
-                operation: envelope.command.operation().into(),
-                request_digest: envelope.command.authentication_digest()?,
-            };
-            let result = OPERATOR_CREDENTIAL
-                .scope(cap, owner.execute(&ctx, envelope.command))
-                .await;
-            let response = write_operator_response(&mut server, &result).await;
-            operator_result_after_response(result, response)
-        };
-        let client_fut = async {
-            client
-                .write_u32(u32::try_from(request.len()).unwrap())
-                .await
-                .unwrap();
-            client.write_all(&request).await.unwrap();
-            let size = client.read_u32().await.unwrap() as usize;
-            let mut resp = vec![0; size];
-            client.read_exact(&mut resp).await.unwrap();
-            serde_json::from_slice::<Value>(&resp).unwrap()
-        };
-        let (served, wire_resp) = tokio::join!(serve_fut, client_fut);
-        owner.store.close().await;
-        drop(owner);
-        if served.is_ok() {
-            assert_eq!(wire_resp["status"], "complete");
-        }
-        served
     }
 }

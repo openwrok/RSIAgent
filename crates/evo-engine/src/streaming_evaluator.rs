@@ -2814,6 +2814,15 @@ impl IndependentEvaluationControl {
         store: &Store,
         request: IssueTicketRequest,
     ) -> Result<ReadEvaluationTicket> {
+        Self::issue_ticket_with_live_delivery_digests(ctx, store, request, None).await
+    }
+
+    pub(crate) async fn issue_ticket_with_live_delivery_digests(
+        ctx: &Context,
+        store: &Store,
+        request: IssueTicketRequest,
+        live_delivery_digests: Option<&BTreeMap<String, String>>,
+    ) -> Result<ReadEvaluationTicket> {
         ctx.require(&[Role::Evaluator])?;
         identifier(&request.ticket_id)?;
         identifier(&request.registration_id)?;
@@ -2894,6 +2903,13 @@ impl IndependentEvaluationControl {
         };
         control.current()?;
         holdout.current()?;
+        crate::delivery_surface::check_candidate_delivery_surface_current_in_session(
+            &mut session,
+            ctx,
+            &candidate,
+            live_delivery_digests,
+        )
+        .await?;
         crate::formal_authority::require_current_provider_sources(
             &mut session,
             ctx,
@@ -5916,6 +5932,14 @@ pub(crate) fn validate_content_envelope(id: &str, body: &Value) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+pub(crate) async fn get_holdout_record_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    holdout_id: &str,
+) -> Result<Option<ReadProtectedHoldoutRecord>> {
+    get_record(session, ctx, HOLDOUT_KIND, holdout_id).await
 }
 
 async fn get_record<T: DeserializeOwned>(
