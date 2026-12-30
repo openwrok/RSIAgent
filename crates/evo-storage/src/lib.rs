@@ -603,6 +603,27 @@ pub enum ManagementResultV2 {
     Seed(ManagementSeedResultV2),
     Revocation(ManagementRevocationResultV2),
     ProbeCompose(ManagementProbeComposeResultV2),
+    ServiceRegistration(ManagementServiceRegistrationResultV2),
+}
+
+/// Closed management results of `service.register` (plan2:AM-38, plan2:H2-09).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "result", deny_unknown_fields)]
+pub enum ManagementServiceRegistrationResultV2 {
+    ServiceRegistered {
+        service_id: String,
+        revision: u32,
+        registration_digest: String,
+        model_digest: String,
+        pricing_version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        smoke_billing_scope: Option<String>,
+    },
+    ServiceRetired {
+        service_id: String,
+        revision: u32,
+        registration_digest: String,
+    },
 }
 
 /// Closed management results of `development.probe_compose.{enable,disable}`
@@ -1556,6 +1577,60 @@ fn probe_compose_result_binding_is_valid(job: &ManagementJobV2) -> bool {
     }
 }
 
+fn service_registration_result_binding_is_valid(job: &ManagementJobV2) -> bool {
+    let valid_service_id = |value: &str| {
+        (1..=64).contains(&value.len())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let valid_smoke_scope = |service_id: &str, scope: &str| {
+        let prefix = format!("smoke:{service_id}:");
+        scope.len() <= 128
+            && scope.strip_prefix(&prefix).is_some_and(|suffix| {
+                suffix.len() == 16
+                    && suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+    };
+    match job.result.as_ref() {
+        Some(ManagementResultV2::ServiceRegistration(
+            ManagementServiceRegistrationResultV2::ServiceRegistered {
+                service_id,
+                revision,
+                registration_digest,
+                model_digest,
+                pricing_version,
+                smoke_billing_scope,
+            },
+        )) => {
+            job.operation == "service.register"
+                && valid_service_id(service_id)
+                && *revision == 1
+                && storage_sha256_is_valid(registration_digest)
+                && storage_sha256_is_valid(model_digest)
+                && storage_sha256_is_valid(pricing_version)
+                && smoke_billing_scope
+                    .as_deref()
+                    .is_none_or(|scope| valid_smoke_scope(service_id, scope))
+        }
+        Some(ManagementResultV2::ServiceRegistration(
+            ManagementServiceRegistrationResultV2::ServiceRetired {
+                service_id,
+                revision,
+                registration_digest,
+            },
+        )) => {
+            job.operation == "service.register"
+                && valid_service_id(service_id)
+                && *revision == 2
+                && storage_sha256_is_valid(registration_digest)
+        }
+        _ => true,
+    }
+}
+
 fn storage_sha256_is_valid(value: &str) -> bool {
     value.len() == 64
         && value
@@ -1667,6 +1742,7 @@ fn management_job_from_value(value: Value) -> Result<VersionedManagementJob> {
                 || !budget_result_binding_is_valid(&job)
                 || !revocation_result_binding_is_valid(&job)
                 || !probe_compose_result_binding_is_valid(&job)
+                || !service_registration_result_binding_is_valid(&job)
             {
                 return Err(invalid_shape());
             }
@@ -11306,5 +11382,139 @@ mod q03_publication_tests {
         let derived: Value = next.need(&admin, "artifact", "derived").await.unwrap();
         assert_eq!(derived["created_at"], valid_now);
         next.commit().await.unwrap();
+    }
+
+    #[test]
+    fn service_registration_management_result_validates_strictly_and_preserves_old_jobs() {
+        let digest_a = "a".repeat(64);
+        let digest_b = "b".repeat(64);
+        let digest_c = "c".repeat(64);
+        let old_job = json!({
+            "id": "management-job-old",
+            "schema_version": MANAGEMENT_JOB_V2_SCHEMA,
+            "operation": "backup.create",
+            "request_key": "k-old",
+            "payload_digest": digest_a,
+            "owner_actor": "admin",
+            "owner_role": "admin",
+            "state": "queued",
+            "step": "accepted",
+            "private_input_ref": "management-input-old",
+            "result": null,
+            "error_code": null,
+            "cancel_requested": false,
+            "lease_token": null,
+            "lease_until": 0,
+            "generation": 0,
+            "diagnostics": [],
+            "created_at": 1
+        });
+        let raw_old = serde_json::to_string(&old_job).unwrap();
+        let decoded = decode_management_job(&raw_old).unwrap();
+        let VersionedManagementJob::V2(v2_old) = decoded else {
+            panic!("expected V2");
+        };
+        assert_eq!(serde_json::to_value(&v2_old).unwrap(), old_job);
+
+        let registered = json!({
+            "id": "management-job-reg",
+            "schema_version": MANAGEMENT_JOB_V2_SCHEMA,
+            "operation": "service.register",
+            "request_key": "k-reg",
+            "payload_digest": digest_a,
+            "owner_actor": "admin",
+            "owner_role": "admin",
+            "state": "succeeded",
+            "step": "service_registered",
+            "private_input_ref": "management-input-reg",
+            "result": {
+                "result": "service_registered",
+                "service_id": "svc-1",
+                "revision": 1,
+                "registration_digest": digest_a,
+                "model_digest": digest_b,
+                "pricing_version": digest_c,
+                "smoke_billing_scope": "smoke:svc-1:0123456789abcdef"
+            },
+            "error_code": null,
+            "cancel_requested": false,
+            "lease_token": null,
+            "lease_until": 0,
+            "generation": 1,
+            "diagnostics": [],
+            "created_at": 1
+        });
+        let decoded = decode_management_job(&registered.to_string()).unwrap();
+        let VersionedManagementJob::V2(v2_reg) = decoded else {
+            panic!("expected V2");
+        };
+        assert_eq!(serde_json::to_value(&v2_reg).unwrap(), registered);
+
+        let retired = json!({
+            "id": "management-job-ret",
+            "schema_version": MANAGEMENT_JOB_V2_SCHEMA,
+            "operation": "service.register",
+            "request_key": "k-ret",
+            "payload_digest": digest_a,
+            "owner_actor": "admin",
+            "owner_role": "admin",
+            "state": "succeeded",
+            "step": "service_retired",
+            "private_input_ref": "management-input-ret",
+            "result": {
+                "result": "service_retired",
+                "service_id": "svc-1",
+                "revision": 2,
+                "registration_digest": digest_a
+            },
+            "error_code": null,
+            "cancel_requested": false,
+            "lease_token": null,
+            "lease_until": 0,
+            "generation": 1,
+            "diagnostics": [],
+            "created_at": 1
+        });
+        let decoded = decode_management_job(&retired.to_string()).unwrap();
+        let VersionedManagementJob::V2(v2_ret) = decoded else {
+            panic!("expected V2");
+        };
+        assert_eq!(serde_json::to_value(&v2_ret).unwrap(), retired);
+
+        // Wrong operation, wrong revision, bad digest, and mismatched smoke scope are refused.
+        for mut bad in [
+            {
+                let mut v = registered.clone();
+                v["operation"] = json!("backup.create");
+                v
+            },
+            {
+                let mut v = registered.clone();
+                v["result"]["revision"] = json!(2);
+                v
+            },
+            {
+                let mut v = registered.clone();
+                v["result"]["smoke_billing_scope"] = json!("smoke:other:0123456789abcdef");
+                v
+            },
+            {
+                let mut v = retired.clone();
+                v["result"]["revision"] = json!(1);
+                v
+            },
+            {
+                let mut v = retired.clone();
+                v["result"]["registration_digest"] = json!("not-a-digest");
+                v
+            },
+        ] {
+            assert!(
+                decode_management_job(&bad.to_string()).is_err(),
+                "expected refusal for {bad}"
+            );
+            bad["result"]["extra"] = json!(1);
+            assert!(decode_management_job(&bad.to_string()).is_err());
+        }
     }
 }

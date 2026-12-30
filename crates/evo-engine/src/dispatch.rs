@@ -140,8 +140,8 @@ pub use evo_storage::{
     ManagementOptimizationResultV2, ManagementOptimizationStageRef, ManagementPartialResultV2,
     ManagementPendingTerminalState, ManagementProbeComposeResultV2, ManagementResult,
     ManagementResultV2, ManagementRevocationResultV2, ManagementRevocationSourceKind,
-    ManagementSeedClassification, ManagementSeedResultV2, ManagementTraceExportResultV2,
-    VersionedManagementJob,
+    ManagementSeedClassification, ManagementSeedResultV2, ManagementServiceRegistrationResultV2,
+    ManagementTraceExportResultV2, VersionedManagementJob,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2044,6 +2044,8 @@ impl JobOutcome {
             // Probe-compose enable/disable facts commit the persisted
             // terminal management job state and audit record in one transaction.
             Some(ManagementResultV2::ProbeCompose(_)) => true,
+            // Service registration/retirement commits a registration row and audit.
+            Some(ManagementResultV2::ServiceRegistration(_)) => true,
             Some(ManagementResultV2::Original(
                 ManagementResult::EvaluationStatus { .. }
                 | ManagementResult::EvaluationStatusReadV2 { .. },
@@ -8986,6 +8988,7 @@ fn stored_result_has_side_effect(result: Option<&ManagementResultV2>) -> bool {
         Some(ManagementResultV2::Seed(_)) => true,
         Some(ManagementResultV2::Revocation(_)) => true,
         Some(ManagementResultV2::ProbeCompose(_)) => true,
+        Some(ManagementResultV2::ServiceRegistration(_)) => true,
         Some(ManagementResultV2::Original(
             ManagementResult::EvaluationStatus { .. }
             | ManagementResult::EvaluationStatusReadV2 { .. },
@@ -9914,6 +9917,20 @@ pub enum ManagementCommittedEffect {
         ledger_entry: Option<String>,
         withdrawn_record_id: Option<String>,
     },
+    ServiceRegistered {
+        service_id: String,
+        revision: u32,
+        registration_digest: String,
+        model_digest: String,
+        pricing_version: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        smoke_billing_scope: Option<String>,
+    },
+    ServiceRetired {
+        service_id: String,
+        revision: u32,
+        registration_digest: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -10239,6 +10256,34 @@ fn committed_effects(result: Option<&ManagementResultV2>) -> Vec<ManagementCommi
             reason: reason.clone(),
             ledger_entry: ledger_entry.clone(),
             withdrawn_record_id: withdrawn_record_id.clone(),
+        }],
+        Some(ManagementResultV2::ServiceRegistration(
+            ManagementServiceRegistrationResultV2::ServiceRegistered {
+                service_id,
+                revision,
+                registration_digest,
+                model_digest,
+                pricing_version,
+                smoke_billing_scope,
+            },
+        )) => vec![ManagementCommittedEffect::ServiceRegistered {
+            service_id: service_id.clone(),
+            revision: *revision,
+            registration_digest: registration_digest.clone(),
+            model_digest: model_digest.clone(),
+            pricing_version: pricing_version.clone(),
+            smoke_billing_scope: smoke_billing_scope.clone(),
+        }],
+        Some(ManagementResultV2::ServiceRegistration(
+            ManagementServiceRegistrationResultV2::ServiceRetired {
+                service_id,
+                revision,
+                registration_digest,
+            },
+        )) => vec![ManagementCommittedEffect::ServiceRetired {
+            service_id: service_id.clone(),
+            revision: *revision,
+            registration_digest: registration_digest.clone(),
         }],
         Some(ManagementResultV2::Original(
             ManagementResult::EvaluationStatus { .. }
