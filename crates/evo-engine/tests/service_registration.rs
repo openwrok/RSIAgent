@@ -1531,8 +1531,33 @@ async fn bounded_chat_smoke_transport_sends_through_send_bounded_chat_on_loopbac
         assert!(captured[0].contains("Bearer smoke-secret"));
     }
 
-    // 4. 302 redirect, HTTP 503, model mismatch, and empty content (under
-    // frozen `bounded_chat.rs`) all return Uncertain after 1 request.
+    // 4. Empty content with valid protocol fields and usage passes smoke
+    // (plan2:H2-09).
+    let empty_content_json = json!({
+        "id": "chatcmpl-smoke-empty",
+        "model": "example-model",
+        "choices": [{"message": {"content": ""}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 0},
+    })
+    .to_string();
+    {
+        let (ep, reqs) = one_shot_http(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{empty_content_json}",
+            empty_content_json.len()
+        ));
+        let mut s = base_spec.clone();
+        s.endpoint = ep;
+        let SmokeOutcome::Passed(charge) = transport.send(&s).await else {
+            panic!("empty content with full usage must pass smoke");
+        };
+        assert_eq!(charge.amount_micros, 10);
+        assert_eq!(charge.provider_request_id, "chatcmpl-smoke-empty");
+        assert_eq!(charge.output_digest, Some(hash(b"")));
+        assert_eq!(reqs.lock().unwrap().len(), 1);
+    }
+
+    // 5. 302 redirect, HTTP 503, model mismatch, non-string content, and
+    // missing choices all return Uncertain after 1 request.
     let mismatch_json = json!({
         "id": "chatcmpl-smoke-2",
         "model": "other-model",
@@ -1540,10 +1565,17 @@ async fn bounded_chat_smoke_transport_sends_through_send_bounded_chat_on_loopbac
         "usage": {"prompt_tokens": 10, "completion_tokens": 5},
     })
     .to_string();
-    let empty_content_json = json!({
+    let non_string_content_json = json!({
         "id": "chatcmpl-smoke-3",
         "model": "example-model",
-        "choices": [{"message": {"content": ""}, "finish_reason": "stop"}],
+        "choices": [{"message": {"content": 123}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 0},
+    })
+    .to_string();
+    let empty_choices_json = json!({
+        "id": "chatcmpl-smoke-4",
+        "model": "example-model",
+        "choices": [],
         "usage": {"prompt_tokens": 10, "completion_tokens": 0},
     })
     .to_string();
@@ -1555,8 +1587,12 @@ async fn bounded_chat_smoke_transport_sends_through_send_bounded_chat_on_loopbac
             mismatch_json.len()
         ),
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{empty_content_json}",
-            empty_content_json.len()
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{non_string_content_json}",
+            non_string_content_json.len()
+        ),
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{empty_choices_json}",
+            empty_choices_json.len()
         ),
     ] {
         let (ep, reqs) = one_shot_http(http_resp);
@@ -1717,15 +1753,18 @@ async fn stopping_parent_after_opening_sub_root_aborts_before_dispatch_with_zero
     session.commit().await.unwrap();
 }
 
-/// T2 (Ruling 17): empty-string and null `content` responses with complete usage
-/// map to `smoke_uncertain`, write no registration row, hold the full sub-root
-/// reservation with the sub-root stopped, and charge the parent root once.
-// Temporary deviation from the plan2:H2-09 empty-content rule (Ruling 17 A1):
-// under frozen `bounded_chat.rs`, empty or null `content` with complete usage
-// maps to `smoke_uncertain` until the follow-up empty-output switch lands.
+/// Empty-string, null, and missing `content` responses with valid protocol
+/// fields and complete usage pass remote smoke registration (plan2:H2-09),
+/// settle actual cost, stop the sub-root with `smoke_complete`, charge the
+/// parent root once, and write revision 1.
 #[tokio::test]
-async fn empty_and_null_content_with_full_usage_map_to_smoke_uncertain() {
-    for (tag, content_val) in [("empty", json!("")), ("null", Value::Null)] {
+async fn empty_null_and_missing_content_with_full_usage_pass_smoke_and_register_service() {
+    let cases = [
+        ("empty", json!({"content": ""})),
+        ("null", json!({"content": Value::Null})),
+        ("missing", json!({})),
+    ];
+    for (tag, message_val) in cases {
         let (dir, store) = funded().await;
         let req_key = format!("reg-empty-{tag}");
         let svc_id = format!("svc-empty-{tag}");
@@ -1733,7 +1772,7 @@ async fn empty_and_null_content_with_full_usage_map_to_smoke_uncertain() {
         let resp_json = json!({
             "id": format!("chatcmpl-empty-{tag}"),
             "model": "example-model",
-            "choices": [{"message": {"content": content_val}, "finish_reason": "stop"}],
+            "choices": [{"message": message_val, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
         })
         .to_string();
@@ -1751,10 +1790,9 @@ async fn empty_and_null_content_with_full_usage_map_to_smoke_uncertain() {
             sends: sends.clone(),
         };
 
-        conflict(
-            run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport).await,
-            "smoke_uncertain",
-        );
+        run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport)
+            .await
+            .unwrap();
         assert_eq!(sends.load(Ordering::SeqCst), 1, "{tag}");
         assert_eq!(seen.lock().unwrap().len(), 1, "{tag}");
 
@@ -1767,8 +1805,8 @@ async fn empty_and_null_content_with_full_usage_map_to_smoke_uncertain() {
         assert!(sub_root.stopped, "{tag}");
         assert_eq!(sub_root.stop_reason.as_deref(), Some("smoke_complete"));
         assert_eq!(sub_root.total_limit_micros, 200, "{tag}");
-        assert_eq!(sub_root.reserved_micros, 200, "{tag}");
-        assert_eq!(sub_root.spent_micros, 0, "{tag}");
+        assert_eq!(sub_root.reserved_micros, 0, "{tag}");
+        assert_eq!(sub_root.spent_micros, 10, "{tag}");
 
         let call_id = format!("smoke-call-{}", &hash(scope.as_bytes())[..32]);
         let call = store
@@ -1776,7 +1814,8 @@ async fn empty_and_null_content_with_full_usage_map_to_smoke_uncertain() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(call.state, BudgetCallState::Uncertain, "{tag}");
+        assert_eq!(call.state, BudgetCallState::Finalized, "{tag}");
+        assert_eq!(call.actual_cost_micros, Some(10), "{tag}");
         assert!(call.execution_closed, "{tag}");
 
         assert_eq!(parent_total(&store).await, PARENT_TOTAL - 200, "{tag}");
@@ -1790,11 +1829,15 @@ async fn empty_and_null_content_with_full_usage_map_to_smoke_uncertain() {
         assert_eq!(limit_amend_rows, 1, "{tag}");
 
         let mut session = store.session().await.unwrap();
-        session
-            .check_service_admissible(&admin(NS), &svc_id)
+        conflict(
+            session.check_service_admissible(&admin(NS), &svc_id).await,
+            "service_already_registered",
+        );
+        session.commit().await.unwrap();
+        let stored = bind(&store, &svc_id, &transport_code_digest())
             .await
             .unwrap();
-        session.commit().await.unwrap();
+        verify_stored_registration(NS, &stored).unwrap();
     }
 }
 
@@ -2088,6 +2131,512 @@ async fn prepare_rejects_unparseable_endpoint_and_invalid_credential_header_with
                 .is_none(),
             "{tag}: prepare refusal must not reserve any call"
         );
+        let mut session = store.session().await.unwrap();
+        session
+            .check_service_admissible(&admin(NS), &svc_id)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+}
+
+/// Empty/null/missing content combined with missing, non-integer, or negative
+/// usage tokens must always settle as `SmokeOutcome::Uncertain` (never defaulting
+/// missing tokens to 0).
+#[tokio::test]
+async fn empty_output_with_missing_non_integer_or_negative_usage_is_uncertain() {
+    let usage_cases: [(&str, Value); 8] = [
+        ("missing-prompt", json!({"completion_tokens": 5})),
+        ("missing-completion", json!({"prompt_tokens": 10})),
+        ("missing-both", json!({})),
+        (
+            "float-prompt",
+            json!({"prompt_tokens": 1.5, "completion_tokens": 5}),
+        ),
+        (
+            "float-completion",
+            json!({"prompt_tokens": 10, "completion_tokens": 2.5}),
+        ),
+        (
+            "string-prompt",
+            json!({"prompt_tokens": "10", "completion_tokens": 5}),
+        ),
+        (
+            "negative-prompt",
+            json!({"prompt_tokens": -1, "completion_tokens": 5}),
+        ),
+        (
+            "negative-completion",
+            json!({"prompt_tokens": 10, "completion_tokens": -1}),
+        ),
+    ];
+    let message_cases: [(&str, Value); 3] = [
+        ("empty", json!({"content": ""})),
+        ("null", json!({"content": Value::Null})),
+        ("missing", json!({})),
+    ];
+    let transport = BoundedChatSmokeTransport::with_credential_lookup(|key| {
+        (key == "EXAMPLE_API_KEY").then(|| "smoke-secret".into())
+    });
+    for (m_tag, msg) in &message_cases {
+        for (u_tag, usage) in &usage_cases {
+            let body = priced(
+                &format!("req-{m_tag}-{u_tag}"),
+                "svc-bad-usage",
+                1_000_000,
+                2_000_000,
+            );
+            let mut spec = smoke_request_spec(NS, &accepted(&body)).unwrap();
+            let resp_json = json!({
+                "id": format!("chatcmpl-{m_tag}-{u_tag}"),
+                "model": "example-model",
+                "choices": [{"message": msg, "finish_reason": "stop"}],
+                "usage": usage,
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                resp_json.len()
+            );
+            let (endpoint, _) = one_shot_http(http);
+            spec.endpoint = endpoint;
+            assert_eq!(
+                transport.send(&spec).await,
+                SmokeOutcome::Uncertain,
+                "{m_tag}/{u_tag}: empty output with invalid usage must be Uncertain"
+            );
+        }
+    }
+}
+
+/// With `allow_empty_output = true`, non-empty content still undergoes length
+/// (<= 256 KiB) and NUL validation (without rejecting whitespace-only text),
+/// non-string content is still rejected, non-empty valid content is preserved
+/// (not cleared), and `null`, missing, and `""` all yield the exact digest of
+/// the empty string.
+#[tokio::test]
+async fn allow_empty_true_validates_non_empty_content_preserves_output_and_unifies_empty_digests() {
+    let transport = BoundedChatSmokeTransport::with_credential_lookup(|key| {
+        (key == "EXAMPLE_API_KEY").then(|| "smoke-secret".into())
+    });
+    let oversized = "x".repeat(256 * 1024 + 1);
+    for (tag, bad_content) in [
+        ("nul-mid", json!("ok\0bad")),
+        ("nul-whitespace", json!(" \0\n")),
+        ("nul-only", json!("\0")),
+        ("over-256kib", json!(oversized)),
+        ("number", json!(123)),
+        ("array", json!(["a"])),
+        ("object", json!({"k": "v"})),
+        ("bool", json!(true)),
+    ] {
+        let body = priced(
+            &format!("req-bad-text-{tag}"),
+            "svc-bad-text",
+            1_000_000,
+            2_000_000,
+        );
+        let mut spec = smoke_request_spec(NS, &accepted(&body)).unwrap();
+        let resp_json = json!({
+            "id": format!("chatcmpl-bad-text-{tag}"),
+            "model": "example-model",
+            "choices": [{"message": {"content": bad_content}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        })
+        .to_string();
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+            resp_json.len()
+        );
+        let (endpoint, _) = one_shot_http(http);
+        spec.endpoint = endpoint;
+        assert_eq!(
+            transport.send(&spec).await,
+            SmokeOutcome::Uncertain,
+            "{tag}: invalid content must remain Uncertain under allow_empty_output = true"
+        );
+    }
+
+    // Valid non-empty content (including whitespace-only and exact 256 KiB
+    // boundary) must pass and be preserved (never cleared to empty string).
+    let exact_limit = "x".repeat(256 * 1024);
+    for (tag, content) in [
+        ("pong", "pong"),
+        ("whitespace", " \n"),
+        ("exact-256kib", exact_limit.as_str()),
+    ] {
+        let body = priced(&format!("req-keep-{tag}"), "svc-keep", 1_000_000, 2_000_000);
+        let mut spec = smoke_request_spec(NS, &accepted(&body)).unwrap();
+        let resp_json = json!({
+            "id": format!("chatcmpl-keep-{tag}"),
+            "model": "example-model",
+            "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        })
+        .to_string();
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+            resp_json.len()
+        );
+        let (endpoint, _) = one_shot_http(http);
+        spec.endpoint = endpoint;
+        let SmokeOutcome::Passed(charge) = transport.send(&spec).await else {
+            panic!("{tag}: valid smoke response must pass");
+        };
+        assert_eq!(
+            charge.output_digest.as_deref(),
+            Some(hash(content.as_bytes()).as_str()),
+            "{tag}: output digest must preserve exact returned content"
+        );
+        assert_ne!(
+            charge.output_digest.as_deref(),
+            Some(hash(b"").as_str()),
+            "{tag}: non-empty content must not be cleared to empty string"
+        );
+    }
+
+    // null, missing, and "" must all produce identical output_digest == hash(b"").
+    let expected_empty_digest = hash(b"");
+    let mut observed_digests = Vec::new();
+    for (tag, msg) in [
+        ("empty", json!({"content": ""})),
+        ("null", json!({"content": Value::Null})),
+        ("missing", json!({})),
+    ] {
+        let body = priced(
+            &format!("req-digest-{tag}"),
+            "svc-digest",
+            1_000_000,
+            2_000_000,
+        );
+        let mut spec = smoke_request_spec(NS, &accepted(&body)).unwrap();
+        let resp_json = json!({
+            "id": format!("chatcmpl-digest-{tag}"),
+            "model": "example-model",
+            "choices": [{"message": msg, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        })
+        .to_string();
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+            resp_json.len()
+        );
+        let (endpoint, _) = one_shot_http(http);
+        spec.endpoint = endpoint;
+        let SmokeOutcome::Passed(charge) = transport.send(&spec).await else {
+            panic!("{tag}: empty smoke response must pass");
+        };
+        assert_eq!(
+            charge.output_digest.as_deref(),
+            Some(expected_empty_digest.as_str()),
+            "{tag}: output_digest must equal hash(b\"\")"
+        );
+        observed_digests.push(charge.output_digest.unwrap());
+    }
+    assert_eq!(observed_digests[0], observed_digests[1]);
+    assert_eq!(observed_digests[1], observed_digests[2]);
+}
+
+/// Missing, null, empty, or malformed response `id` must settle as
+/// `SmokeOutcome::Uncertain` for both empty and non-empty outputs.
+#[tokio::test]
+async fn missing_or_invalid_response_id_is_uncertain() {
+    let transport = BoundedChatSmokeTransport::with_credential_lookup(|key| {
+        (key == "EXAMPLE_API_KEY").then(|| "smoke-secret".into())
+    });
+    let id_cases: [(&str, Option<Value>); 5] = [
+        ("omitted", None),
+        ("null", Some(Value::Null)),
+        ("empty", Some(json!(""))),
+        ("spaces", Some(json!("chatcmpl bad id"))),
+        ("newline", Some(json!("chatcmpl\nbad"))),
+    ];
+    for (c_tag, content) in [("empty", ""), ("non-empty", "pong")] {
+        for (id_tag, id_val) in &id_cases {
+            let body = priced(
+                &format!("req-id-{c_tag}-{id_tag}"),
+                "svc-bad-id",
+                1_000_000,
+                2_000_000,
+            );
+            let mut spec = smoke_request_spec(NS, &accepted(&body)).unwrap();
+            let mut payload = json!({
+                "model": "example-model",
+                "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            });
+            if let Some(val) = id_val {
+                payload["id"] = val.clone();
+            }
+            let resp_json = payload.to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                resp_json.len()
+            );
+            let (endpoint, _) = one_shot_http(http);
+            spec.endpoint = endpoint;
+            assert_eq!(
+                transport.send(&spec).await,
+                SmokeOutcome::Uncertain,
+                "{c_tag}/{id_tag}: missing or invalid response id must be Uncertain"
+            );
+        }
+    }
+}
+
+/// Smoke responses reporting `prompt_tokens == 0` (whether `0/0` with empty
+/// output or `0/5` with empty/non-empty output) must settle as `smoke_uncertain`,
+/// write no registration row, and keep the smoke budget reservation held
+/// (plan2:H2-09).
+#[tokio::test]
+async fn zero_input_tokens_is_uncertain_holds_reservation_and_does_not_register() {
+    let cases: [(&str, Value, u64); 5] = [
+        ("zero-zero-empty", json!({"content": ""}), 0),
+        ("zero-zero-null", json!({"content": Value::Null}), 0),
+        ("zero-zero-missing", json!({}), 0),
+        ("zero-five-empty", json!({"content": ""}), 5),
+        ("zero-five-pong", json!({"content": "pong"}), 5),
+    ];
+    for (tag, message_val, completion_tokens) in cases {
+        let (_dir, store) = funded().await;
+        let req_key = format!("reg-zero-in-{tag}");
+        let svc_id = format!("svc-zero-in-{tag}");
+        let body = priced(&req_key, &svc_id, 1_000_000, 2_000_000);
+        let resp_json = json!({
+            "id": format!("chatcmpl-zero-in-{tag}"),
+            "model": "example-model",
+            "choices": [{"message": message_val, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": completion_tokens},
+        })
+        .to_string();
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+            resp_json.len()
+        );
+        let (endpoint, seen) = one_shot_http(http_resp);
+        let sends = Arc::new(AtomicUsize::new(0));
+        let transport = RewriteEndpointSmokeTransport {
+            endpoint,
+            inner: BoundedChatSmokeTransport::with_credential_lookup(|key| {
+                (key == "EXAMPLE_API_KEY").then(|| "smoke-secret".into())
+            }),
+            sends: sends.clone(),
+        };
+
+        conflict(
+            run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport).await,
+            "smoke_uncertain",
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 1, "{tag}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "{tag}");
+
+        let scope = smoke_billing_scope(NS, "admin-1", &svc_id, &req_key).unwrap();
+        let sub_root = store
+            .root_budget(&admin(NS), &scope)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected_reserve = i64::try_from(smoke_cost_micros(1_000_000, 2_000_000)).unwrap();
+        assert!(sub_root.stopped, "{tag}");
+        assert_eq!(sub_root.spent_micros, 0, "{tag}");
+        assert_eq!(
+            sub_root.reserved_micros, expected_reserve,
+            "{tag}: uncertain smoke must hold the reservation"
+        );
+        assert_eq!(
+            parent_total(&store).await,
+            PARENT_TOTAL - expected_reserve,
+            "{tag}"
+        );
+
+        let call_id = format!("smoke-call-{}", &hash(scope.as_bytes())[..32]);
+        let call = store
+            .budget_call(&admin(NS), &scope, &call_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call.state, BudgetCallState::Uncertain, "{tag}");
+        assert_eq!(call.actual_cost_micros, None, "{tag}");
+        assert!(call.execution_closed, "{tag}");
+
+        let mut session = store.session().await.unwrap();
+        session
+            .check_service_admissible(&admin(NS), &svc_id)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+}
+
+/// Smoke responses with positive `prompt_tokens` pass and register revision 1
+/// when `completion_tokens == 0` with `""`, when `content` is whitespace-only
+/// (`" \n"` with `10/1`), or when refusal, `content_filter`, or tool calls
+/// return `content: null` or omit `content` (plan2:H2-09).
+#[tokio::test]
+async fn zero_output_tokens_whitespace_content_and_null_outcomes_pass_smoke_and_register() {
+    let cases: [(&str, Value, &str, u64, i64); 6] = [
+        ("in10-out0-empty", json!({"content": ""}), "stop", 0, 10),
+        ("in10-out1-ws", json!({"content": " \n"}), "stop", 1, 12),
+        (
+            "refusal-null",
+            json!({"role": "assistant", "content": Value::Null, "refusal": "cannot comply"}),
+            "stop",
+            1,
+            12,
+        ),
+        (
+            "content-filter-null",
+            json!({"role": "assistant", "content": Value::Null}),
+            "content_filter",
+            0,
+            10,
+        ),
+        (
+            "tool-calls-null",
+            json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}]
+            }),
+            "tool_calls",
+            3,
+            16,
+        ),
+        (
+            "tool-calls-missing",
+            json!({
+                "role": "assistant",
+                "tool_calls": [{"id": "call_2", "type": "function", "function": {"name": "ping", "arguments": "{}"}}]
+            }),
+            "tool_calls",
+            3,
+            16,
+        ),
+    ];
+    for (tag, message_val, finish_reason, completion_tokens, expected_cost) in cases {
+        let (_dir, store) = funded().await;
+        let req_key = format!("reg-pass-{tag}");
+        let svc_id = format!("svc-pass-{tag}");
+        let body = priced(&req_key, &svc_id, 1_000_000, 2_000_000);
+        let resp_json = json!({
+            "id": format!("chatcmpl-pass-{tag}"),
+            "model": "example-model",
+            "choices": [{"message": message_val, "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": completion_tokens},
+        })
+        .to_string();
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+            resp_json.len()
+        );
+        let (endpoint, seen) = one_shot_http(http_resp);
+        let sends = Arc::new(AtomicUsize::new(0));
+        let transport = RewriteEndpointSmokeTransport {
+            endpoint,
+            inner: BoundedChatSmokeTransport::with_credential_lookup(|key| {
+                (key == "EXAMPLE_API_KEY").then(|| "smoke-secret".into())
+            }),
+            sends: sends.clone(),
+        };
+
+        run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport)
+            .await
+            .unwrap();
+        assert_eq!(sends.load(Ordering::SeqCst), 1, "{tag}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "{tag}");
+
+        let scope = smoke_billing_scope(NS, "admin-1", &svc_id, &req_key).unwrap();
+        let sub_root = store
+            .root_budget(&admin(NS), &scope)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sub_root.stopped, "{tag}");
+        assert_eq!(sub_root.stop_reason.as_deref(), Some("smoke_complete"));
+        assert_eq!(sub_root.reserved_micros, 0, "{tag}");
+        assert_eq!(sub_root.spent_micros, expected_cost, "{tag}");
+
+        let call_id = format!("smoke-call-{}", &hash(scope.as_bytes())[..32]);
+        let call = store
+            .budget_call(&admin(NS), &scope, &call_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call.state, BudgetCallState::Finalized, "{tag}");
+        assert_eq!(call.actual_cost_micros, Some(expected_cost), "{tag}");
+        assert!(call.execution_closed, "{tag}");
+
+        let mut session = store.session().await.unwrap();
+        conflict(
+            session.check_service_admissible(&admin(NS), &svc_id).await,
+            "service_already_registered",
+        );
+        session.commit().await.unwrap();
+        let stored = bind(&store, &svc_id, &transport_code_digest())
+            .await
+            .unwrap();
+        verify_stored_registration(NS, &stored).unwrap();
+    }
+}
+
+/// Smoke responses whose `content` contains a NUL byte settle as
+/// `smoke_uncertain`, hold the smoke reservation, and write no registration
+/// row (plan2:H2-09).
+#[tokio::test]
+async fn nul_content_in_smoke_is_uncertain_holds_reservation_and_does_not_register() {
+    for (tag, bad_content) in [("mid", "ok\0bad"), ("ws", " \0\n")] {
+        let (_dir, store) = funded().await;
+        let req_key = format!("reg-nul-{tag}");
+        let svc_id = format!("svc-nul-{tag}");
+        let body = priced(&req_key, &svc_id, 1_000_000, 2_000_000);
+        let resp_json = json!({
+            "id": format!("chatcmpl-nul-{tag}"),
+            "model": "example-model",
+            "choices": [{"message": {"content": bad_content}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 1},
+        })
+        .to_string();
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+            resp_json.len()
+        );
+        let (endpoint, _) = one_shot_http(http_resp);
+        let sends = Arc::new(AtomicUsize::new(0));
+        let transport = RewriteEndpointSmokeTransport {
+            endpoint,
+            inner: BoundedChatSmokeTransport::with_credential_lookup(|key| {
+                (key == "EXAMPLE_API_KEY").then(|| "smoke-secret".into())
+            }),
+            sends: sends.clone(),
+        };
+
+        conflict(
+            run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport).await,
+            "smoke_uncertain",
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 1, "{tag}");
+
+        let scope = smoke_billing_scope(NS, "admin-1", &svc_id, &req_key).unwrap();
+        let sub_root = store
+            .root_budget(&admin(NS), &scope)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected_reserve = i64::try_from(smoke_cost_micros(1_000_000, 2_000_000)).unwrap();
+        assert!(sub_root.stopped, "{tag}");
+        assert_eq!(sub_root.spent_micros, 0, "{tag}");
+        assert_eq!(sub_root.reserved_micros, expected_reserve, "{tag}");
+
+        let call_id = format!("smoke-call-{}", &hash(scope.as_bytes())[..32]);
+        let call = store
+            .budget_call(&admin(NS), &scope, &call_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call.state, BudgetCallState::Uncertain, "{tag}");
+        assert_eq!(call.actual_cost_micros, None, "{tag}");
+        assert!(call.execution_closed, "{tag}");
+
         let mut session = store.session().await.unwrap();
         session
             .check_service_admissible(&admin(NS), &svc_id)

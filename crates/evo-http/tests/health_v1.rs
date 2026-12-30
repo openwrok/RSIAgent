@@ -869,7 +869,11 @@ async fn phase_two_names_are_refused_over_http_without_writing() {
                 wired_plane += 1;
                 // A wired command refuses the empty body at its own parser.
                 match op.name {
-                    "budget.root.amend" | "service.routing.bind" => "invalid_input",
+                    "budget.root.amend"
+                    | "service.routing.bind"
+                    | "memory.bank.create"
+                    | "memory.bank.configure"
+                    | "memory.bank.archive" => "invalid_input",
                     _ => "management_operation_not_wired",
                 }
             } else {
