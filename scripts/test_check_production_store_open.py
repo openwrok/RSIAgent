@@ -72,6 +72,38 @@ class ProductionOpenTests(unittest.TestCase):
         path.write_text(original)
         self.assertEqual(check_tree(self.root), [])
 
+    def test_benchmark_commented_out_temp_open_cannot_mask_real_database(self):
+        path = self.root / "apps/rsia-bench/src/capacity.rs"
+        original = path.read_text()
+        temp_lines = (
+            '    let directory = tempfile::tempdir().map_err(failed)?;\n'
+            '    let store = Store::open(&directory.path().join("rsia.sqlite3")).await?;'
+        )
+        self.assertIn(temp_lines, original)
+        real_open = (
+            '    let directory = tempfile::tempdir().map_err(failed)?;\n'
+            '    let store = Store::open(std::path::Path::new("/var/lib/rsia/rsia.sqlite3")).await?;'
+        )
+        variants = (
+            ("block_comment", f"    /*\n{temp_lines}\n    */\n{real_open}"),
+            (
+                "line_comments",
+                "\n".join(f"    // {line.strip()}" for line in temp_lines.splitlines())
+                + f"\n{real_open}",
+            ),
+            (
+                "string_literal",
+                '    let _decoy = r#"let directory = tempfile::tempdir().map_err(failed)?; let store = Store::open(&directory.path().join("rsia.sqlite3")).await?;"#;\n'
+                + real_open,
+            ),
+        )
+        for label, replacement in variants:
+            with self.subTest(variant=label):
+                path.write_text(original.replace(temp_lines, replacement, 1))
+                self.assertTrue(check_tree(self.root))
+                path.write_text(original)
+                self.assertEqual(check_tree(self.root), [])
+
     def test_current_production_tree_is_registered(self):
         self.assertEqual(check_tree(ROOT), [])
 
