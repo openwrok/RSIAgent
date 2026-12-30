@@ -1,20 +1,27 @@
 //! H-1 closeout integration verification (`plan2:H1-01`, `plan2:H1-02`,
-//! `plan2:H1-05`, `plan2:H1-06`, `plan2:H1-07`, `plan2:H3-03`).
+//! `plan2:H1-05`, `plan2:H1-06`, `plan2:H3-01`).
 //!
 //! Covers:
 //! 1. Registry S1 counts (`109 / 91 / 14 / 3 / 1 / 48`) and all 10 H-1/H-3 views wired.
 //! 2. Complete 6-principal × 109-operation + static route HTTP authorization matrix
 //!    with byte-for-byte zero writes.
 //! 3. Revocation sentinel zero-leak across all 10 wired views over HTTP (pre- and
-//!    post-cleanup) with exact revoked stubs and zero writes.
-//! 4. All 8 view-dedicated indexes in the view-projection schema (plus `revoke_cleanup_jobs_open`)
-//!    hit by `EXPLAIN QUERY PLAN` on >=1,000-row tables with zero bare `SCAN`, zero
-//!    `USE TEMP B-TREE`, zero `AUTOMATIC`, and 2-page keyset pagination with zero gaps
-//!    and zero Phase-1 `evo_core::Job` decoys.
-//! 5. Live loopback HTTP view load (1,000 requests on 9 H-1 views and 1,000 requests on
-//!    10 H-3 views, half default `page_size=25` and half max `page_size`) verifying
-//!    `P99 <= 200 ms`, every response `<= 448 KiB`, plus concurrent Phase-1 mixed
-//!    workload verifying `prepare P95 <= 500 ms`.
+//!    post-`Complete` cleanup) with exact revoked stubs, cleared post-cleanup
+//!    `revoke_cleanup_pending` findings, and zero writes.
+//! 4. All 8 view-dedicated indexes in the view-projection schema (plus
+//!    `revoke_cleanup_jobs_open`) hit by `EXPLAIN QUERY PLAN` on >=1,000-row tables
+//!    with zero bare `SCAN`, zero `USE TEMP B-TREE`, zero `AUTOMATIC`, consecutive
+//!    2-page keyset pagination with zero gaps/duplicates across every wired paged
+//!    view (`view.candidates.list`, `view.candidates.pending`, `view.reports.list`,
+//!    `view.jobs.list`, `view.budget.summary`, `view.findings.list`, plus HTTP
+//!    keyset cursor advancement on `view.skills.list` and `view.skills.search`),
+//!    page-size upper-bound refusals, and zero Phase-1 `evo_core::Job` decoys.
+//! 5. Small-scale loopback HTTP functional smoke check across 9 H-1 views, 10 H-3
+//!    views, and small-scale concurrent Phase-1 tool calls verifying HTTP 200,
+//!    valid JSON envelopes, zero errors, and every response `<= 448 KiB`. This is
+//!    a functional smoke check only and NOT a formal `plan2:H1-07` or `plan2:H3-03`
+//!    load/latency conclusion; latency and degradation conclusions belong solely to
+//!    the dedicated `plan2:D-45` benchmark suite (`apps/rsia-bench`).
 
 use axum::{
     body::Body,
@@ -51,7 +58,6 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::time::Instant;
 use tower::ServiceExt;
 
 const NS: &str = "h1-closeout-ns";
@@ -602,12 +608,26 @@ async fn send_raw(
     (status, json)
 }
 
-fn nearest_rank_ms(latencies_ms: &[f64], pct: f64) -> f64 {
-    assert!(!latencies_ms.is_empty());
-    let mut sorted = latencies_ms.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let rank = ((pct / 100.0) * (sorted.len() as f64)).ceil() as usize;
-    sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
+fn encode_test_cursor(view: &str, filter: &Value, last_key: Value) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let filter_sha = canonical_fingerprint(filter).unwrap();
+    let raw = serde_json::to_vec(&json!({
+        "v": "rsia.view_cursor.v1",
+        "view": view,
+        "filter_sha256": filter_sha,
+        "last_key": last_key,
+    }))
+    .unwrap();
+    let mut out = String::new();
+    for chunk in raw.chunks(3) {
+        let mut buf = [0u8; 3];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from_be_bytes([0, buf[0], buf[1], buf[2]]);
+        for i in 0..=chunk.len() {
+            out.push(char::from(ALPHABET[((bits >> (18 - 6 * i)) & 63) as usize]));
+        }
+    }
+    out
 }
 
 /// H1-01: verify exact S1 registry counts (`109 / 91 / 14 / 3 / 1 / 48`),
@@ -867,10 +887,12 @@ async fn h1_05_revocation_sentinel_zero_leak_across_all_ten_wired_views() {
     .await;
 
     // Seed a projected revoked report with sentinel + a live report linked via edge to run-h1-rev.
+    // Use `development_run_receipt_v1` (one of the registered typed artifact envelopes
+    // preserved by lifecycle cleanup) so `LifecycleStore::cleanup_step` runs cleanly to Complete.
     let rev_rep_id = "rep-h1-rev-live";
     let rev_rep_phys = format!(
         "e05-{}",
-        fingerprint(&("formal_evaluation_v2", rev_rep_id)).unwrap()
+        fingerprint(&("development_run_receipt_v1", rev_rep_id)).unwrap()
     );
     let mut s = store.session().await.unwrap();
     s.put(
@@ -881,7 +903,7 @@ async fn h1_05_revocation_sentinel_zero_leak_across_all_ten_wired_views() {
         &json!({
             "schema_version": "rsia.typed_artifact_envelope.v1",
             "id": rev_rep_phys,
-            "record_kind": "formal_evaluation_v2",
+            "record_kind": "development_run_receipt_v1",
             "payload": {"verdict": sentinel}
         }),
     )
@@ -907,7 +929,7 @@ async fn h1_05_revocation_sentinel_zero_leak_across_all_ten_wired_views() {
         "INSERT INTO view_report_index(\
          namespace,seq,report_id,report_digest,record_kind,report_kind,verdict,\
          grader_isolation,applicable_config_json,model_unverified,state,created_at_ms\
-         ) VALUES(?1,1,?2,?3,'formal_evaluation_v2','formal',?4,'distinct_uid',?5,0,'active',1700000001000)",
+         ) VALUES(?1,1,?2,?3,'development_run_receipt_v1','descriptive',?4,'distinct_uid',?5,0,'active',1700000001000)",
     )
     .bind(NS)
     .bind(rev_rep_id)
@@ -1041,13 +1063,22 @@ async fn h1_05_revocation_sentinel_zero_leak_across_all_ten_wired_views() {
                 "view.skills.search" => {
                     assert_eq!(resp["items"], json!([]));
                 }
-                "view.findings.list" if phase == "pre-cleanup" => {
+                "view.findings.list" => {
                     let items = resp["items"].as_array().unwrap();
-                    assert!(
-                        items.iter().any(|it| it["kind"] == "revoke_cleanup_pending"
-                            && it["subject_id"] == "run-h1-rev"),
-                        "{phase} view.findings.list must list id-only revoke_cleanup_pending: {resp}"
-                    );
+                    let has_pending = items.iter().any(|it| {
+                        it["kind"] == "revoke_cleanup_pending" && it["subject_id"] == "run-h1-rev"
+                    });
+                    if phase == "pre-cleanup" {
+                        assert!(
+                            has_pending,
+                            "{phase} view.findings.list must list id-only revoke_cleanup_pending: {resp}"
+                        );
+                    } else {
+                        assert!(
+                            !has_pending,
+                            "{phase} view.findings.list must clear revoke_cleanup_pending after Complete cleanup: {resp}"
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -1065,17 +1096,19 @@ async fn h1_05_revocation_sentinel_zero_leak_across_all_ten_wired_views() {
 
         if phase == "pre-cleanup" {
             let mut cur = rev_job.clone();
-            for _ in 0..8 {
+            for _ in 0..16 {
                 if cur.state == CleanupState::Complete {
                     break;
                 }
-                match LifecycleStore::cleanup_step(&admin, &store, &cur.job_id, 64, old_s + 10)
+                cur = LifecycleStore::cleanup_step(&admin, &store, &cur.job_id, 64, old_s + 10)
                     .await
-                {
-                    Ok(next) => cur = next,
-                    Err(_) => break,
-                }
+                    .unwrap();
             }
+            assert_eq!(
+                cur.state,
+                CleanupState::Complete,
+                "revocation cleanup must finish in Complete state: {cur:?}"
+            );
         }
     }
 
@@ -1253,6 +1286,32 @@ async fn h1_06_all_eight_view_indexes_hit_on_1000_row_tables_with_two_page_keyse
             .unwrap();
     }
 
+    // Seed an active skill release on `h1-06-skills-prof` so HTTP pagination and
+    // cursor tests also exercise `view.skills.list` and `view.skills.search`.
+    let host = Context::new(NS, "gateway-host", Role::Host).unwrap();
+    let skill_src = authority("run-h1-06-skill", "clean h1-06 skill trace");
+    store_trace_authority(&store, &host, &skill_src)
+        .await
+        .unwrap();
+    let mut s = store.session().await.unwrap();
+    let wm = u64::try_from(s.bump_watermark(&host, &d("wm-h1-06")).await.unwrap()).unwrap();
+    s.commit().await.unwrap();
+    let _ = seed_candidate_release_and_pointer(
+        &store,
+        &db_path,
+        &admin,
+        "h1-06-skills-prof",
+        "cand-h1-06-skill",
+        "rel-h1-06-skill",
+        "Skill guidance containing pagination_check_token for H1-06 verification.\n",
+        "run-h1-06-skill",
+        &skill_src.trace.source_digest,
+        wm,
+        true,
+        1_051,
+    )
+    .await;
+
     let rw_pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
         .await
         .unwrap();
@@ -1316,7 +1375,8 @@ async fn h1_06_all_eight_view_indexes_hit_on_1000_row_tables_with_two_page_keyse
         );
     }
 
-    // Two-page keyset pagination across every paginated view over HTTP -> zero gaps, zero duplicates, zero decoys, zero writes.
+    // Two-page keyset pagination across every wired paginated view over HTTP ->
+    // zero gaps, zero duplicates, zero decoys, zero writes (`plan2:H1-06`).
     let app = router(state);
     let before_ver = data_version(&db_path).await;
     let before_snap = persistent_snapshot(&db_path).await;
@@ -1327,8 +1387,26 @@ async fn h1_06_all_eight_view_indexes_hit_on_1000_row_tables_with_two_page_keyse
         ("view.reports.list", "report_id", 25usize),
         ("view.jobs.list", "job_id", 25usize),
         ("view.budget.summary", "billing_scope", 25usize),
+        ("view.findings.list", "finding_key", 4usize),
     ] {
         let uri = format!("/v1/manage/{op}");
+        let (sf, full) = send_raw(
+            &app,
+            "POST",
+            &uri,
+            Some(OBSERVER_TOKEN),
+            &json!({"page_size": page_size * 2}).to_string(),
+        )
+        .await;
+        assert_eq!(sf, StatusCode::OK, "{op} full: {full}");
+        let full_ids: Vec<&str> = full["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it[id_field].as_str().unwrap())
+            .collect();
+        assert_eq!(full_ids.len(), page_size * 2, "{op} full len");
+
         let (s1, p1) = send_raw(
             &app,
             "POST",
@@ -1362,12 +1440,221 @@ async fn h1_06_all_eight_view_indexes_hit_on_1000_row_tables_with_two_page_keyse
             .collect();
         let unique: BTreeSet<&str> = ids.iter().copied().collect();
         assert_eq!(unique.len(), page_size * 2, "{op} duplicate across pages");
+        assert_eq!(
+            ids, full_ids,
+            "{op} two-page keyset concat must match unpaginated prefix with zero gaps"
+        );
         if op == "view.jobs.list" {
             assert!(
                 ids.iter().all(|id| !id.starts_with("phase1-decoy-job-")),
                 "Phase-1 Job decoy leaked into view.jobs.list: {ids:?}"
             );
         }
+        if op == "view.findings.list" {
+            let (sm, mismatch) = send_raw(
+                &app,
+                "POST",
+                &uri,
+                Some(OBSERVER_TOKEN),
+                &json!({"page_size": page_size, "severity": "warn", "cursor": cur}).to_string(),
+            )
+            .await;
+            assert_eq!(
+                sm,
+                StatusCode::BAD_REQUEST,
+                "{op} filter mismatch: {mismatch}"
+            );
+            assert_eq!(mismatch, json!({"error": {"code": "invalid_cursor"}}));
+        }
+    }
+
+    // Active profile holds at most one skill bundle; exercise HTTP keyset cursor
+    // pagination (`before -> item`, `at -> empty`, and filter-mismatch refusal) on
+    // both `view.skills.list` and `view.skills.search` with zero gaps/duplicates.
+    {
+        let list_filter = json!({"profile_id": "h1-06-skills-prof"});
+        let (s1, p1) = send_raw(
+            &app,
+            "POST",
+            "/v1/manage/view.skills.list",
+            Some(OBSERVER_TOKEN),
+            &json!({"profile_id": "h1-06-skills-prof", "page_size": 1}).to_string(),
+        )
+        .await;
+        assert_eq!(s1, StatusCode::OK, "view.skills.list p1: {p1}");
+        assert_eq!(p1["items"].as_array().unwrap().len(), 1);
+        assert_eq!(p1["items"][0]["skill_id"], "cand-h1-06-skill");
+        assert!(p1["next_cursor"].is_null());
+
+        let before_cur =
+            encode_test_cursor("view.skills.list", &list_filter, json!(["cand-h1-06-a"]));
+        let (sb, pb) = send_raw(
+            &app,
+            "POST",
+            "/v1/manage/view.skills.list",
+            Some(OBSERVER_TOKEN),
+            &json!({"profile_id": "h1-06-skills-prof", "page_size": 1, "cursor": before_cur})
+                .to_string(),
+        )
+        .await;
+        assert_eq!(sb, StatusCode::OK, "view.skills.list before_cur: {pb}");
+        assert_eq!(pb["items"].as_array().unwrap().len(), 1);
+        assert_eq!(pb["items"][0]["skill_id"], "cand-h1-06-skill");
+
+        let at_cur = encode_test_cursor(
+            "view.skills.list",
+            &list_filter,
+            json!(["cand-h1-06-skill"]),
+        );
+        let (sa, pa) = send_raw(
+            &app,
+            "POST",
+            "/v1/manage/view.skills.list",
+            Some(OBSERVER_TOKEN),
+            &json!({"profile_id": "h1-06-skills-prof", "page_size": 1, "cursor": at_cur})
+                .to_string(),
+        )
+        .await;
+        assert_eq!(sa, StatusCode::OK, "view.skills.list at_cur: {pa}");
+        assert_eq!(pa["items"], json!([]));
+        assert!(pa["next_cursor"].is_null());
+
+        let (sm, pm) = send_raw(
+            &app,
+            "POST",
+            "/v1/manage/view.skills.list",
+            Some(OBSERVER_TOKEN),
+            &json!({"profile_id": "default", "page_size": 1, "cursor": before_cur}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            sm,
+            StatusCode::BAD_REQUEST,
+            "view.skills.list mismatch: {pm}"
+        );
+        assert_eq!(pm, json!({"error": {"code": "invalid_cursor"}}));
+    }
+
+    {
+        let search_filter = json!({
+            "profile_id": "h1-06-skills-prof",
+            "query": "pagination_check_token",
+        });
+        let (s1, p1) = send_raw(
+            &app,
+            "POST",
+            "/v1/manage/view.skills.search",
+            Some(OBSERVER_TOKEN),
+            &json!({
+                "profile_id": "h1-06-skills-prof",
+                "query": "pagination_check_token",
+                "page_size": 1
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(s1, StatusCode::OK, "view.skills.search p1: {p1}");
+        assert_eq!(p1["items"].as_array().unwrap().len(), 1);
+        assert_eq!(p1["items"][0]["skill_id"], "cand-h1-06-skill");
+        let score = p1["items"][0]["score"].as_i64().unwrap();
+        assert!(score >= 1);
+        assert!(p1["next_cursor"].is_null());
+
+        let before_cur = encode_test_cursor(
+            "view.skills.search",
+            &search_filter,
+            json!([score + 1, "zzz"]),
+        );
+        let (sb, pb) = send_raw(
+            &app,
+            "POST",
+            "/v1/manage/view.skills.search",
+            Some(OBSERVER_TOKEN),
+            &json!({
+                "profile_id": "h1-06-skills-prof",
+                "query": "pagination_check_token",
+                "page_size": 1,
+                "cursor": before_cur
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(sb, StatusCode::OK, "view.skills.search before_cur: {pb}");
+        assert_eq!(pb["items"].as_array().unwrap().len(), 1);
+        assert_eq!(pb["items"][0]["skill_id"], "cand-h1-06-skill");
+
+        let at_cur = encode_test_cursor(
+            "view.skills.search",
+            &search_filter,
+            json!([score, "cand-h1-06-skill"]),
+        );
+        let (sa, pa) = send_raw(
+            &app,
+            "POST",
+            "/v1/manage/view.skills.search",
+            Some(OBSERVER_TOKEN),
+            &json!({
+                "profile_id": "h1-06-skills-prof",
+                "query": "pagination_check_token",
+                "page_size": 1,
+                "cursor": at_cur
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(sa, StatusCode::OK, "view.skills.search at_cur: {pa}");
+        assert_eq!(pa["items"], json!([]));
+        assert!(pa["next_cursor"].is_null());
+
+        let (sm, pm) = send_raw(
+            &app,
+            "POST",
+            "/v1/manage/view.skills.search",
+            Some(OBSERVER_TOKEN),
+            &json!({
+                "profile_id": "h1-06-skills-prof",
+                "query": "other_token",
+                "page_size": 1,
+                "cursor": before_cur
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(
+            sm,
+            StatusCode::BAD_REQUEST,
+            "view.skills.search mismatch: {pm}"
+        );
+        assert_eq!(pm, json!({"error": {"code": "invalid_cursor"}}));
+    }
+
+    // Over-limit `page_size` MUST be refused with 400 `view_bound_exceeded` across all 8 paged views.
+    for (op, over_body) in [
+        ("view.candidates.list", json!({"page_size": 101})),
+        ("view.candidates.pending", json!({"page_size": 101})),
+        ("view.reports.list", json!({"page_size": 101})),
+        ("view.jobs.list", json!({"page_size": 101})),
+        ("view.budget.summary", json!({"page_size": 101})),
+        (
+            "view.skills.list",
+            json!({"profile_id": "h1-06-skills-prof", "page_size": 51}),
+        ),
+        (
+            "view.skills.search",
+            json!({"profile_id": "h1-06-skills-prof", "query": "pagination_check_token", "page_size": 51}),
+        ),
+        ("view.findings.list", json!({"page_size": 51})),
+    ] {
+        let (so, po) = send_raw(
+            &app,
+            "POST",
+            &format!("/v1/manage/{op}"),
+            Some(OBSERVER_TOKEN),
+            &over_body.to_string(),
+        )
+        .await;
+        assert_eq!(so, StatusCode::BAD_REQUEST, "{op} over page_size: {po}");
+        assert_eq!(po, json!({"error": {"code": "view_bound_exceeded"}}));
     }
 
     assert_eq!(data_version(&db_path).await, before_ver, "zero writes");
@@ -1379,13 +1666,17 @@ async fn h1_06_all_eight_view_indexes_hit_on_1000_row_tables_with_two_page_keyse
     store.close().await;
 }
 
-/// H1-07 & H3-03(2)(3): 1,000-request live loopback HTTP view load across both
-/// 9 H-1 views and 10 H-3 views (half default `page_size=25`, half max
-/// `page_size`) verifying `P99 <= 200 ms`, every response JCS `<= 448 KiB`,
-/// plus concurrent Phase-1 mixed workload verifying `prepare P95 <= 500 ms`
-/// (`plan2:D-45`, `plan2:H1-07`, `plan2:H3-03`).
+/// Small-scale loopback functional smoke check across 9 H-1 views, 10 H-3
+/// views, and concurrent Phase-1 tool calls (`prepare`/`feedback`/`propose`/
+/// `inspect` = 4:2:1:1): verifies HTTP 200, valid JSON response envelopes,
+/// zero errors, and every view response `<= 448 KiB`.
+///
+/// NOTE: This is a small-scale smoke check only and does NOT produce a formal
+/// `plan2:H1-07` or `plan2:H3-03` load/latency conclusion. Latency and
+/// degradation thresholds are intentionally NOT asserted inside `cargo test`
+/// and belong exclusively to the dedicated `plan2:D-45` benchmark suite.
 #[tokio::test]
-async fn h1_07_and_h3_03_views_1000_request_load_p99_under_200ms_and_448kib_cap() {
+async fn h1_closeout_views_and_mixed_loopback_functional_smoke_cap_448kib() {
     let (_dir, db_path, store, state) = build_http_fixture().await;
     let admin = Context::new(NS, "admin-1", Role::Admin).unwrap();
     let host = Context::new(NS, "gateway-host", Role::Host).unwrap();
@@ -1509,10 +1800,10 @@ async fn h1_07_and_h3_03_views_1000_request_load_p99_under_200ms_and_448kib_cap(
         ("view.findings.list", Some(50)),
     ];
 
-    // Run 1,000 requests round-robin on H-1 (9 views) and 1,000 requests on H-3 (10 views).
+    // Small-scale loopback smoke across H-1 (9 views) and H-3 (10 views):
+    // assert HTTP 200, valid view JSON envelope, and `<= 448 KiB` payload cap
+    // without hard P99 timing assertions inside `cargo test`.
     for (label, slice) in [("h1-9", &h3_views[..9]), ("h3-10", &h3_views[..10])] {
-        let mut latencies = Vec::with_capacity(1_000);
-        let mut max_bytes = 0usize;
         for i in 0..1_000usize {
             let (name, max_ps) = slice[i % slice.len()];
             let round = i / slice.len();
@@ -1532,7 +1823,6 @@ async fn h1_07_and_h3_03_views_1000_request_load_p99_under_200ms_and_448kib_cap(
                     .unwrap()
                     .insert("page_size".into(), json!(page_size));
             }
-            let start = Instant::now();
             let resp = client
                 .post(format!("{base_url}/v1/manage/{name}"))
                 .bearer_auth(OBSERVER_TOKEN)
@@ -1542,7 +1832,6 @@ async fn h1_07_and_h3_03_views_1000_request_load_p99_under_200ms_and_448kib_cap(
                 .unwrap();
             let status = resp.status();
             let bytes = resp.bytes().await.unwrap();
-            let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
             assert_eq!(
                 status,
                 StatusCode::OK,
@@ -1554,24 +1843,18 @@ async fn h1_07_and_h3_03_views_1000_request_load_p99_under_200ms_and_448kib_cap(
                 "{label} {name} exceeded 448 KiB: {}",
                 bytes.len()
             );
-            max_bytes = max_bytes.max(bytes.len());
-            latencies.push(elapsed_ms);
+            let val: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(val["as_of_ms"].is_i64(), "{label} {name}: {val}");
+            assert!(val["items"].is_array(), "{label} {name}: {val}");
         }
-        let p99 = nearest_rank_ms(&latencies, 99.0);
-        eprintln!("h1_closeout {label}: n=1000 p99={p99:.2}ms max_bytes={max_bytes}");
-        assert!(
-            p99 <= 200.0,
-            "{label} 1,000-request views P99 exceeded 200 ms: p99={p99:.2}ms max_bytes={max_bytes}"
-        );
     }
 
-    // Concurrent Phase-1 mixed workload (`prepare` / `feedback` / `propose` / `inspect` = 4:2:1:1)
-    // alongside Observer views -> prepare P95 <= 500 ms and views P99 <= 200 ms.
+    // Small-scale concurrent smoke (80 mixed tool calls alongside 100 Observer view
+    // calls): asserts functional correctness, valid JSON, and `<= 448 KiB` cap only.
     let view_task = {
         let client = client.clone();
         let base_url = base_url.clone();
         tokio::spawn(async move {
-            let mut lats = Vec::with_capacity(100);
             for i in 0..100usize {
                 let (name, max_ps) = h3_views[i % h3_views.len()];
                 let mut body = match name {
@@ -1590,7 +1873,6 @@ async fn h1_07_and_h3_03_views_1000_request_load_p99_under_200ms_and_448kib_cap(
                         json!(if i.is_multiple_of(2) { 25 } else { m }),
                     );
                 }
-                let start = Instant::now();
                 let resp = client
                     .post(format!("{base_url}/v1/manage/{name}"))
                     .bearer_auth(OBSERVER_TOKEN)
@@ -1601,27 +1883,26 @@ async fn h1_07_and_h3_03_views_1000_request_load_p99_under_200ms_and_448kib_cap(
                 assert_eq!(resp.status(), StatusCode::OK, "concurrent {name}");
                 let bytes = resp.bytes().await.unwrap();
                 assert!(bytes.len() <= RESPONSE_MAX_BYTES);
-                lats.push(start.elapsed().as_secs_f64() * 1_000.0);
+                let val: Value = serde_json::from_slice(&bytes).unwrap();
+                assert!(val["as_of_ms"].is_i64(), "concurrent {name}: {val}");
+                assert!(val["items"].is_array(), "concurrent {name}: {val}");
             }
-            nearest_rank_ms(&lats, 99.0)
         })
     };
 
-    let mut prepare_latencies = Vec::new();
     let mut last_run_id = String::new();
     let mut last_snapshot_id = String::new();
     for i in 0..80usize {
         let slot = i % 8;
-        let rk = format!("bench-m-0-{}", i % 20);
+        let rk = format!("smoke-m-0-{}", i % 20);
         match slot {
             0..=3 => {
-                let start = Instant::now();
                 let resp = client
                     .post(format!("{base_url}/v1/tools/prepare"))
                     .bearer_auth(AGENT_TOKEN)
                     .json(&json!({
                         "request_key": rk,
-                        "goal": "h1 closeout mixed workload",
+                        "goal": "h1 closeout mixed smoke",
                         "capabilities": []
                     }))
                     .send()
@@ -1631,7 +1912,6 @@ async fn h1_07_and_h3_03_views_1000_request_load_p99_under_200ms_and_448kib_cap(
                 let val: Value = resp.json().await.unwrap();
                 last_run_id = val["run"]["id"].as_str().unwrap().to_owned();
                 last_snapshot_id = val["run"]["snapshot_id"].as_str().unwrap().to_owned();
-                prepare_latencies.push(start.elapsed().as_secs_f64() * 1_000.0);
             }
             4 | 5 => {
                 let resp = client
@@ -1641,7 +1921,7 @@ async fn h1_07_and_h3_03_views_1000_request_load_p99_under_200ms_and_448kib_cap(
                         "request_key": format!("fb-{i}"),
                         "run_id": last_run_id,
                         "outcome": "success",
-                        "details": "mixed check"
+                        "details": "mixed smoke"
                     }))
                     .send()
                     .await
@@ -1679,19 +1959,7 @@ async fn h1_07_and_h3_03_views_1000_request_load_p99_under_200ms_and_448kib_cap(
             }
         }
     }
-    let concurrent_views_p99 = view_task.await.unwrap();
-    let prepare_p95 = nearest_rank_ms(&prepare_latencies, 95.0);
-    eprintln!(
-        "h1_closeout mixed: concurrent_views_p99={concurrent_views_p99:.2}ms prepare_p95={prepare_p95:.2}ms"
-    );
-    assert!(
-        concurrent_views_p99 <= 200.0,
-        "concurrent views P99 exceeded 200ms: {concurrent_views_p99:.2}ms"
-    );
-    assert!(
-        prepare_p95 <= 500.0,
-        "concurrent prepare P95 exceeded 500ms: {prepare_p95:.2}ms"
-    );
+    view_task.await.unwrap();
 
     server.abort();
     store.close().await;
