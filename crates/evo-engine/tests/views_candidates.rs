@@ -1017,31 +1017,31 @@ async fn candidate_views_zero_leak_on_revocation_and_conflict_on_tamper_or_missi
         .unwrap();
     }
 
-    // Seed view_candidate_index rows for cand-revoked and cand-live (both still pending).
+    // Live projection writes during stage_current_bundle produce exactly one
+    // view_candidate_index row for each of the four staged candidates.
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
         .await
         .unwrap();
-    for (seq, cid, bundle) in [
-        (1i64, &rev_cid, &rev_bundle),
-        (2i64, &live_cid, &live_bundle),
-    ] {
-        sqlx::query(
-            "INSERT INTO view_candidate_index
-             (namespace, seq, candidate_id, parent_digest, bundle_digest, edit_manifest_digest,
-              report_id, report_digest, profile_id, proposer_actor, state, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, 'proposer-1', 'pending', ?8)",
+    let total_indexed: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM view_candidate_index WHERE namespace = ?1")
+            .bind(NS)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(total_indexed, 4);
+    for cid in [&rev_cid, &live_cid, &tamper_cid, &orphan_cid] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM view_candidate_index WHERE namespace = ?1 AND candidate_id = ?2",
         )
         .bind(NS)
-        .bind(seq)
         .bind(cid)
-        .bind(&bundle.parent_digest)
-        .bind(&bundle.digest)
-        .bind(d(&format!("em-{cid}")))
-        .bind(profile_id)
-        .bind(1_700_000_000_000 + seq * 1_000)
-        .execute(&pool)
+        .fetch_one(&pool)
         .await
         .unwrap();
+        assert_eq!(
+            count, 1,
+            "expected exactly one live-projected view_candidate_index row for {cid}"
+        );
     }
 
     // Revoke rev_src AND unrelated_src (before cleanup runs).
