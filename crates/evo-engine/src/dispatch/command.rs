@@ -106,6 +106,40 @@ const ERROR_CODES: &[(&str, &str, u16)] = &[
     ("service.routing.bind", "routing_service_code_changed", 409),
     ("service.routing.bind", "routing_binding_conflict", 409),
     ("service.routing.bind", "routing_capacity_exceeded", 409),
+    ("development.edit_template.register", "invalid_input", 400),
+    ("development.edit_template.register", "already_exists", 409),
+    (
+        "development.edit_template.register",
+        "dev_channel_forbidden_formal_instance",
+        409,
+    ),
+    (
+        "development.edit_template.register",
+        "dev_parent_revoked",
+        409,
+    ),
+    (
+        "development.edit_template.register",
+        "zero_skill_bundle_missing",
+        409,
+    ),
+    (
+        "development.edit_template.register",
+        "parent_ambiguous",
+        409,
+    ),
+    (
+        "development.edit_template.register",
+        "parent_release_unusable",
+        409,
+    ),
+    (
+        "development.edit_template.register",
+        "step_inputs_mismatch",
+        409,
+    ),
+    ("development.improver_patch.register", "invalid_input", 400),
+    ("development.improver_patch.register", "already_exists", 409),
 ];
 
 /// Submit-time structured refusals for wired `AsyncJob` operations whose
@@ -325,7 +359,7 @@ mod tests {
         &memory_records_correct::OPERATIONS,
         &budget_amend::OPERATIONS,
         &service_routing::OPERATIONS,
-        &optimization_sources::OPERATIONS,
+        &["optimization.source_selection.grant"],
         &memory_policy::OPERATIONS,
         &dev_channel::OPERATIONS,
         &findings_ack::OPERATIONS,
